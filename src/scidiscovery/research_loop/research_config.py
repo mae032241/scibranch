@@ -355,6 +355,31 @@ def prepare(config=None, *, validate_only=False, **options):
     return controller.prepare(**normalize(options), validate_only=validate_only)
 
 
+def _worker_capabilities(settings, *, scope):
+    """Project the validated W settings through the native invocation selector."""
+    from . import profiles
+    job = dict(role='W', native_profile=profiles.selected(settings, 'W'))
+    worker = (settings.get('role_profiles') or {}).get('W', {})
+    if 'subagents' in worker:
+        job['native_subagents'] = worker['subagents']
+    backend = backends.selected(settings).for_job(job)
+    permissions = backend.permissions(settings)
+    subagents = permissions['effective']['subagents']
+    return dict(scope=scope, role='W', backend=backend.name, profile=job['native_profile'],
+        native_permissions=permissions, native_subagents=backend.subagent_capability(),
+        complete_native_authorship_supported=backend.complete_authorship,
+        formal_review=dict(opted_in=settings.get('formal_review_policy') is not None,
+            qualification_guaranteed=False),
+        token_accounting=dict(observation=backend.observation_capability('tokens'),
+            reported_tokens='lower_bound', complete_coverage_guaranteed=False,
+            subagent_usage_coverage='not_enabled' if subagents is False else 'unknown'),
+        limitations=[
+            'Native permissions declare access; they do not prove tool availability or isolation.',
+            'Authorship capability and formal-review opt-in do not guarantee qualification.',
+            'Reported tokens retain known lower bounds; missing child usage is unknown, never zero. '
+            'Disabling subagents does not prove complete metering or authorship.'])
+
+
 def inspect(*, config=None, root=None, view='frozen'):
     """Read declarations and operational revisions without binding a new node."""
     if view not in {'frozen', 'current'}:
@@ -383,12 +408,15 @@ def inspect(*, config=None, root=None, view='frozen'):
                 pending_revision=state['revision'] if state['pending'] else None,
                 effective_from=state['effective_from'],
                 active=to_document(root, active),
-                pending=state['configuration'] if state['pending'] else None)
+                pending=state['configuration'] if state['pending'] else None,
+                worker_capabilities=_worker_capabilities(active, scope='active'))
         return dict(status='config_inspected', source='frozen_instance',
-                    instance=str(root), settings=settings)
+                    instance=str(root), settings=settings,
+                    worker_capabilities=_worker_capabilities(settings, scope='frozen'))
     settings = prepare(config, validate_only=True)
     settings.pop('goal_id', None)
-    return dict(status='config_checked', source='research_config', settings=settings)
+    return dict(status='config_checked', source='research_config', settings=settings,
+                worker_capabilities=_worker_capabilities(settings, scope='configuration'))
 
 
 def to_document(root, settings=None):

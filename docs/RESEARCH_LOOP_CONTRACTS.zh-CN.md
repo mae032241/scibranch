@@ -99,6 +99,8 @@ W 自愿 `decision` 请求收口，在原预算仍可用时先进入一次提交
 
 新标准单命令 Codex 及受支持 Pi 准备默认冻结同 session 的普通 W fragment，`worker_fragment_policy.max_context_windows=1`；TOML 的 `policies.worker_context_windows` 仅接受 1 或 2。`stage_intent=continue` 续接同一 W 任务；`handoff` 封存当前结果并转新 W，`revise_h` 请求 H 咨询，`review` 请求普通 A 反思。有职责标记的 W 还可用 `extract` 请求 E 的有界证据帮助；H/A/E 咨询均须具体 `consultation_question`，绑定准确请求 W、证据和材料，H/E 答复直接返回 W，由 W 判断后续研究。W 用 `decision` 请求提交前 Final A。咨询仍是单 writer 下串行 job，使用 `purpose=worker_consultation` 和精确 W 返回绑定；咨询结束后，以原 W 与咨询原件为输入新建逻辑 W 任务。当前任务冻结 `worker_continuity_version=1`，通过统一 `Backend` 能力与会话校验，在支持时续接原生 W 会话；原 workspace/home 与新调用分别验证。这是串行续接，不是同 thread 嵌套调用。不支持、profile/backend 改变、继承来源、共享 home/session 不可用或上下文需轮换时明确使用新上下文；失败或未确认的续接不自动重放。只有验证后的 outcome 可报告 `same_session`，请求状态不当成功。Pi 当前不支持 `consultation_resume`，H/A/E 咨询返回明确使用 `new_context`；同一逻辑任务的 fragment、补填及受管执行唤醒仍可按各自门槛追加到准确原 Pi session。普通 A 咨询不计正式评估周期，不更新主线、候选推荐或资格。
 
+新 H 咨询任务冻结 `worker_consultation_action=wait`，回答后直接交回 W，无须编造计划或派发工作；旧冻结任务保留原 Schema。E 返回时提示 W 核对准确来源、范围、数值单位、缺失与限制。上下文轮换拒绝反馈指向 `stage_intent=handoff`；方向反思反馈指向 `continue` 的既有评估路线，主动 `review` 仍由 W 提供具体咨询问题。
+
 新准备在配置了 `max_context_windows` 时另冻结 `worker_fragment_policy.context_handoff_version=2`（公开声明为 `policies.worker_context_handoff_version=2`），独立于 A 职责标记。已启动窗口数为一个初始窗口加已接受的完成压缩次数；同 session 续接保留计数并去重压缩事件。最后一个允许完整使用的窗口占用达到 90% 时只提示准备安全 checkpoint。压缩后继续在新窗口工作，只有已启动窗口数超过 `max_context_windows` 且当前有效窗口占用严格大于 70% 时才要求交新 W。因此 max=1 可用一个完整窗口及压缩后窗口的 70% 空间，max=2 可用两个完整窗口及下个压缩窗口的 70%；压缩事件或计数本身不直接触发交接。缺失或过期占比保持未知，不新增停止条件。实际交接在下一受支持可观察边界封存 W 部分结果，不自动 A；新调用暂停，原调用仍可查询、收集和核对。仅支持版本 2；旧版本或缺失 handoff 标记的冻结策略明确拒绝。标准 Codex 的既有原生 helper 通过必需的 `PostCompact`、`PostModelRequest` hooks 接收小型控制事实，native stdout 只提供这些事实与有界助手文字，不观察工具、输入或输出正文，也不扫描私有 rollout。Pi 由前述受控 observer 提供持久化边界元数据。缺少必需 hooks 时在启动前明确 unsupported，不能在未知覆盖下反复新建 W；这是受支持启动路径的能力，不保证任意后端均具备。时间和原调用状态沿用既有 owner。新 W 不重置共享 token、活动时间、步骤、执行消费、权限或 unknown 原调用。W 时间和累计 token 目标仍为建议，真实共享和单实验限制继续有效。直接 API 显式 `worker_fragment_policy=None` 可禁用普通 fragment。协议 29、30、31、32 实例保留匹配旧 runtime；协议 33 在科学解释前拒绝旧原件，不迁移或修改旧设置。旧 A 规划权限和咨询输入选择不能按当前 W 主导合同重新解释，历史试验保持不变。
 
 ### 科学导航与证据记忆
@@ -110,7 +112,8 @@ JSON UTF-8 的 4096 字节。现有 `run`、`query`、`collect` 回执、停写 
 新 W 与普通／受保护 Final A 任务使用相同语义。accepted-prefix 单节点 publisher 将上次
 发布视图与当前已接受 inventory 合并；任务消费者不重开调用记录、科学输出或历史日志来
 重建摘要。fragment 简报在 checkpoint capture 时生成，绑定到 continuation intent，
-启动时写入 `work/science-resume.json`；含作者摘录和执行事实的整份简报仍不超过 4096 字节。
+启动时写入 `work/science-resume.json`；含执行事实、停写输出的作者声明与研究记忆（标明未封存、
+引用未经 publisher 核验）、笔记和文件名的整份简报不超过 16384 字节，每行整行保留或按计数省略。
 
 视图注明作用域与截至点、原调用 ID、已观察状态、可用的选定代码身份、结果可用性及现有
 公开入口。计数只覆盖该范围，省略行和额外覆盖未知明确保留。迟到观察不回写旧冻结任务或
@@ -162,6 +165,9 @@ checkpoint 和已接受公开导航交给后继 W、Final A。可选 `research_m
 共享研究导航复用既有封存原件、accepted prefix、history/lineage 和候选目录。H/W 各自追加作者原文，既有单节点 publisher 在 `indexes.research` 给出最近 W 理解、H 竞争解释、普通 A 正式评估与独立列出的 A 咨询原件入口，引用 summary、scientific_result 和 limitations。未决问题保留作者原文；已存候选、提名及判别工作沿用既有索引。摘录显式标记截断，完整原件始终可读。控制层不代写科学总结、排名或推断置信度，不新增可改 ledger 数据库或通用必填科学字段。候选可用不等于有资格。预算、私有绑定、cursor、token 不进入科学页；正式独立审查保留中性的精确 subject 输入。
 
 v3 的 W 可在同一派生研究导航维护 `research_memory`：主动选择竞争候选的准确引用，保留数据及评价口径、带 `supports/opposes/unknown` 关系的原件证据、失败条件、未解问题和限制。可选 `clues` 在没有候选时保留作者观察、适用条件、有限负结论及开放问题；每条至少有一项非空科学陈述和非空准确证据，有限负结论还须给出适用条件，不自动否定整个机制。当前候选与成果只绑定本次已加载观察和留存材料；历史选择按准确已接受候选点查。框架不排名、不解释证据真伪，也不读取科学文字给出的任意路径。无效可选条目保留原件及诊断，不触发补填；坏更新不抹掉上次可用记忆。咨询返回、压缩与换 W 保留所选问题、条件性负结果和准确原件入口；完整候选池和科学原件沿用现有索引，不另建数据库或授执行权限。
+拒收更新时，交接缩略视图分别指出沿用的记忆与新提交快照入口，展示代表性诊断并计数省略项；其后仍按既有顺序优先保留科学内容。证据引用与完整科学陈述一起保留，不剥掉引用后留下事实断言。
+
+新机制 ID 使用当前 W 命名空间 `wNNN.name`，例如第 1 步的 `w001.baseline`；拒绝反馈给出准确当前前缀与有界已有 ID 导航。显式实现选择含未解析 ID 时保持整组拒绝，不自动补名或部分执行。
 
 H 咨询围绕 W 的具体问题、相关原件和候选缺口，给出替代机制、表示和廉价区分办法，也可说明没有有用增量。E 咨询将有界证据与局限返回同一 W。普通 A 给出诊断或说明无实质问题，由 W 判断如何响应。Final A 独立核对关键交付主张、复现及限制，沿用既有准确权限。
 
@@ -285,7 +291,8 @@ H 提供可修订的机制问题、不同预测和比较建议，不把暂定方
 
 任务只冻结实际消费的可选字段，额外科学内容留在原文，可选说明不形成格式补填门槛。
 W 交付核准确留存观察事实，真实 missing/blocked 和宿主例外保留 partial；显式请求评估本身不代表工作未完成。缺真实工作仍走有界续工，不要求重复 finding 表。科学判断保留在准确作者证据中；实际 action、FINAL 路由、输入选择、独立资格与执行权限仍显式检查。
-可选 progress 省略不制造进展或累计 unknown 暂停；显式 unknown 保留配置含义。
+可选 progress 省略不制造进展或累计 unknown 暂停；显式 unknown 将判断缺口交给 agent，
+不触发自动暂停，也不阻止下一角色处理该缺口。
 输入选择的 null 保留、`[]` 清空、有效列表替换；未解析列表不部分应用或静默继承。
 已登记候选与其精确封存实现，可在 call/output/material 绑定一致时用同一可读引用选择；
 相同字节而不同来源不合并身份，任意实现不自动成为候选。
@@ -592,6 +599,8 @@ reconcile 再消费；unknown 或不可用事实须核对或明确报告障碍�
 留存 Codex routing-discovery 失败信封及 Pi 在原生失败边界的准确 `fetch failed` 仍是连接诊断，
 不授恢复权限。普通 agent/tool 正文不授恢复许可。无 session 的启动重试仍须明确原生临时失败
 与未接受证据；缺身份不能证明未接受。既有 session 重试无需 `not_accepted`。
+仅因原 session 不可续接受阻时，普通任务改走显式新上下文重入（`context_reason=automatic_session_unavailable`），
+共用同一自动次数与等待上限；其他门槛仍停止并报告各自原因。
 清理、不可变身份、权限、暂停和原预算门槛均保留；未知外部效果只核对同一原调用，不能自动重提。
 已知完成不因失败恢复重开。原生传输及合成进程证据不授真实服务商推理恢复、完整用量或科学结果资格。
 原生会话是可变运行状态。接续通过选定 Backend 核对稳定会话、任务、工作目录、安全路径和
@@ -626,8 +635,9 @@ improve 及无 search 普通任务。完整或不适用的交付判定
 计实际服务等待，启动前重新准入，不反复重建完整预算快照。暂停停止服务等待，保留原安排及已记录消费。
 服务端 retry hint 超过单次退避或累计剩余等待上限时停止，不截短提示绕过上限。
 
-原 native 尚活或身份未核清、受管调用 running/unknown 时不启动替代 native，仍由既有准确
-原调用入口核对。恢复保留原模型/profile、home、权限、accepted-call 身份及消费，不重新
+替代 attempt 沿原 native writer 的实际生命周期及准确身份处理。受管调用的 unknown 连同
+具体原因和缺失观察交给下一 agent，不阻止角色交接或独立工作；该原调用仍由准确入口
+对账。恢复保留原模型/profile、home、权限、accepted-call 身份及消费，不重新
 提交未知外部工作，也不新增预算。正式完成、显式等待和用户暂停保持原边界。protected
 FINAL 与 closeout 禁用自动科学续工，原有限输出补填另守原策略；上述有界输出格式协商
 可沿用精确原 final claim，不新增角色、claim 或科学额度。普通 closeout 只收集仍活着的
@@ -642,14 +652,15 @@ Final A 使用既有完成策略，不新增探索周期；缺原件或权限如
 外部交付仅限原身份的有限 `submit` 与同操作 `confirm`，未知效果核对原调用。
 共享预算拒绝保留准确待执行路线；新 W 或咨询返回拒绝保留 `role_admission_refused` 及实际原因，
 不转 H 重规划，也不重置已有 author-correction 的身份和已消费额度。
-作者未解决的选择沿原有有限澄清路径处理，不虚构实验或证据；活动或未知原调用阻止替代澄清。
+作者未解决的选择沿原有有限澄清路径处理，不虚构实验或证据；
+澄清仍须绑定准确原身份并确认 native writer 已停止；未知原调用的具体错误随澄清交给 agent，
+不因未知本身独立拒绝澄清。
 
 普通控制收口分别保留以下边界：
 
 | 封存选择或控制事实 | 后续边界 |
 | --- | --- |
-| H `wait`，无 pending/未知执行 | 持久 FINAL；缺冻结完成能力则 `final_unavailable`。 |
-| H `wait`，存在 pending/未知执行 | 保留等待及同一原调用。 |
+| H `wait` | 进入持久 FINAL；缺冻结完成能力则 `final_unavailable`。保留原调用的 running、pending 或未知事实及具体错误，不重提调用、不虚构终态；W 自身的显式 managed-wait 协议另行保留。 |
 | W 自愿 `decision`，原预算可用 | 提交前 Final A 可准确交付、全部拒绝，或要求一次有界补正后至多一次再评估。 |
 | 共享预算耗尽 | protected Final A 只读原件；候选非空仍可全部拒绝，不新增工作。 |
 | 已知完成但输出需修复 | 仅使用原冻结有限修复权限；耗尽返回 `output_repair_unavailable`。 |
@@ -659,14 +670,15 @@ Final A 使用既有完成策略，不新增探索周期；缺原件或权限如
 | 原有可选 H/A 角色准入路径被拒 | 保留其原有有界 H author-correction 及当前准入门槛。 |
 | 共享预算不能启动新动作 | 进入既有 FINAL，适用时保留准确待执行路线。 |
 | 已核验外部终态，但唤醒时间额度耗尽 | 保留终态证据，返回 `managed_execution_terminal_wake_deadline`，不绕过唤醒准入；仍 pending 的截止继续为 `managed_execution_wait_deadline`。 |
-| 实际执行或清理未知 | 保留原未决边界，不重放、不补作者、不虚构清理。 |
+| 实际执行、提交或清理未知 | 核对同一原副作用，保留具体错误、身份和已耗预算；不得重放、替代原调用或虚构清理，未知本身不冻结独立角色判断或交接。 |
 
 预算修订后重建历史时，已准入的普通后继保持准确科学路线；当前角色份额只约束新准入，包括已准备但尚无 native acceptance 的后继。
 
 新 `prepare` 冻结 `final_a_completion_policy` version 1。普通状态检查剩余共享额度能否启动下一动作；该模式不为 protected FINAL 预扣共享 token、时间或步数，也不在启动时预付整个节点 token 目标。已报告 token 余额为正即通过普通 token 启动检查，仍须满足原有限时间、步数、完整性与执行门槛。H/W/A/E 单节点 token 目标统一为 soft，达线提示收口，不仅因达线拒绝新受管实验或强制转 A，原节点可以完成原结果；author closeout 的 token permit 同样为软目标，有限时间仍强制执行。协议 33 仅接受 soft 节点设置及最终 A 策略 v1；旧协议、hard 设置和缺少最终策略的旧格式均明确拒绝，不迁移。不能启动便在现有控制账本进入持久 FINAL。每个 FINAL 周期通过 `final_a_return` 只接受一个精确原始 A，基于已有已接受 W 给结论、明确选择，并说明未满足目标与缺失输入。共享 token、总时间或步数预算不足、为零或超额均不否决这次 A；有原件与交付权限时由 host 执行其原授权提交和同操作确认，输出真实结果。缺少 W、原件、权限或未核对原执行时明确未提交，不制造科学结果。未配置可选节点预算时，原冻结全局 token/时间设置提供最终调用的参考目标与有限单次时长。
 
 W 的上下文窗口复核门禁或旧冻结时间节奏另行保留。账单缺失或计量覆盖未知本身不阻断普通推进：已报告消费保留下界，缺口继续标为未知，
-不补零、不退款、不授重放；真实执行、提交或清理未知仍通过各自的原调用核对门禁。
+不补零、不退款、不授重放；真实执行、提交或清理未知仍须按各自原调用核对，
+其门禁约束该原副作用，不因未知本身冻结独立角色判断或交接。
 
 符合资格的标准 Codex 声明通过本地 [PostToolUse hook](https://learn.chatgpt.com/docs/hooks)，
 在下一本地工具安全边界读取当前 `work/budget-status.json`，注入短 developer 收口提醒；

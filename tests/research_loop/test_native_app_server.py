@@ -59,6 +59,41 @@ def test_current_turn_advice_is_queued_once_without_a_new_turn(tmp_path):
     assert backends.Codex.event(None, selected[0]) == dict(turn_input=events[-1])
 
 
+@pytest.mark.parametrize('uncertainty',['send_failure','missing_ack'])
+def test_advice_uncertainty_retains_safe_cause_without_failing_or_replaying_main_turn(tmp_path,uncertainty):
+    transport,_,events,sent=ready(tmp_path)
+    request=dict(input_id='a'*32,payload='Private advice prompt',
+        payload_sha256=hashlib.sha256(b'Private advice prompt').hexdigest(),
+        binding=dict(channel_id='b'*32,thread='thread-one',turn='turn-one'))
+    attempts=[]
+    send=transport.send
+    def steer(value):
+        attempts.append(value['method'])
+        if uncertainty=='send_failure':
+            raise OSError(5,'Private advice prompt cookie=private-cookie','/private/native/socket')
+        send(value)
+    transport.send=steer
+    transport.queue_input(request)
+    if uncertainty=='missing_ack':transport.finish_inputs()
+    transport.queue_input(request)
+    receipt=events[-1]
+    assert receipt['type']=='turn.input' and receipt['status']=='unknown'
+    assert receipt['input_id']==request['input_id']
+    if uncertainty=='send_failure':
+        assert receipt['public_error']['code']=='OSError'
+        assert 'errno=5' in receipt['public_error']['diagnostic']
+    else:
+        assert receipt['public_error']['code']=='steer_acknowledgement_missing'
+        assert 'no matching native acknowledgement' in receipt['public_error']['diagnostic']
+    assert attempts==['turn/steer']
+    assert not transport.finished and not transport.completed
+    assert transport.turn=='turn-one'
+    assert [item['method'] for item in sent].count('turn/start')==1
+    assert not any(event['type']=='transport.diagnostic' for event in events)
+    assert all(private not in json.dumps(events) for private in
+        ('Private advice prompt','private-cookie','/private/native/socket'))
+
+
 def test_real_typed_latest_context_reaches_neutral_meter_without_cumulative_ratio(tmp_path):
     transport,d,events,sent=ready(tmp_path)
     transport.receive(dict(method='thread/tokenUsage/updated',params=dict(threadId=transport.thread,
@@ -329,7 +364,7 @@ def test_terminal_hydration_skips_opaque_items_and_preserves_exact_metadata(monk
         turn=dict(id='turn-one',status='completed',error={}))) ]
 
 
-def test_transport_diagnostics_have_only_fixed_stage_and_code(monkeypatch,capsys):
+def test_transport_diagnostics_keep_exact_stage_code_and_safe_exception_type(monkeypatch,capsys):
     def failed(*args,**kwargs):
         error=ValueError('SECRET_NATIVE_BODY /private/binding')
         error._scid_transport_stage='turn_completion'
@@ -337,9 +372,15 @@ def test_transport_diagnostics_have_only_fixed_stage_and_code(monkeypatch,capsys
     monkeypatch.setattr(rpc,'run',failed)
     monkeypatch.setattr(rpc.sys,'stdin',io.StringIO('Private prompt'))
     assert rpc.main([])==1
-    error=capsys.readouterr().err
-    assert 'SECRET' not in error and '/private' not in error
-    assert json.loads(error.split(': ',1)[1])==dict(error_stage='turn_completion',error_code='native_projection_invalid')
+    captured=capsys.readouterr()
+    for public in (captured.out,captured.err):
+        assert 'SECRET' not in public and '/private' not in public and 'Private prompt' not in public
+    error=json.loads(captured.err.split(': ',1)[1])
+    assert error['error_stage']=='turn_completion' and error['error_code']=='native_projection_invalid'
+    assert set(error)=={'error_stage','error_code','public_error'}
+    assert error['public_error']['code']=='ValueError'
+    assert 'no safe scalar exception message is available' in error['public_error']['diagnostic']
+    assert json.loads(captured.out)['diagnostic']['public_error']==error['public_error']
 
 
 def test_new_backend_must_implement_full_explicit_contract():

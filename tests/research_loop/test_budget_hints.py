@@ -501,16 +501,20 @@ def test_soft_native_stdin_has_budget_advice_and_prelaunch_hint(tmp_path,role):
     assert local['inflight_usage_unknown'] and local['reporting_delay_unmeasured']
     assert ordinary['token_usage_unknown']  # This current native task has no outcome or usage before submission.
     assert 'unknown_usage' not in ordinary
-    for text in ('limits/permissions bind.','work/budget-status.json','input has cache',
-            'unknown!=0','no grant'):
+    for text in ('work/budget-status.json','input tokens already include cached tokens',
+            'an unknown value does not mean zero','it grants nothing'):
         assert text in prompt
     if role=='H':
-        assert 'Follow-up targets advise; no grant/required handoff.' in prompt
+        assert 'Follow-up targets are advice; they grant nothing and do not require a handoff.' in prompt
     if role=='W':
-        assert 'Targets soft' not in prompt and 'Follow-up targets' not in prompt
+        assert 'The original limits and permissions apply.' in prompt
+        assert 'Budget targets are advisory' not in prompt and 'Follow-up targets' not in prompt
+    else:
+        assert 'the limits and permissions are binding.' in prompt
     if role=='A':
-        assert ('Complete the requested judgment; follow role_contract. Soft targets do not end research. '
-            'Shared tokens<=0 or time<=0: retain originals/gaps; final-return admission and permissions hold.') in prompt
+        assert ('Complete the judgment you were asked for and follow role_contract. Advisory targets do not end the research. '
+            'If the shared token or time balance is zero or below, keep the originals and gaps as they are; '
+            'the final-return admission and permissions still hold.') in prompt
     assert c.read(execution.record(root,step)/'native-outcome.json')['stop_reason'] is None
 
 
@@ -518,5 +522,5 @@ def test_ordinary_worker_prompt_does_not_describe_node_soft_targets(advice):
     root,job,intent,_,_,_,_=advice(role='W')
     prompt,_,_=native.render_scientific_request(job,c.read(c.workspace(root,1)/'science-task.json'),intent,
         backend_name='codex',instruction_transport='developer')
-    assert 'Targets soft' not in prompt and 'Follow-up targets' not in prompt
-    assert 'limits/permissions bind' in prompt
+    assert 'Budget targets are advisory' not in prompt and 'Follow-up targets' not in prompt
+    assert 'The original limits and permissions apply.' in prompt

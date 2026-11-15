@@ -15,7 +15,7 @@ from .output_repair import OutputRepairRequired
 
 VERSION = 1
 MAX_BYTES = 64_000
-MAX_BRIEF_BYTES = 4096
+MAX_BRIEF_BYTES = 16384
 MAX_MATERIALS = 128
 NATIVE_ORIGINALS = ('native-intent.json', 'native-outcome.json', 'usage.json',
                     'science-output.json', 'experiment-config.json', 'work-evidence.json')
@@ -225,7 +225,7 @@ def _clip(value, limit):
     return data[:limit].decode('utf-8', errors='ignore'), len(data) > limit
 
 
-def end_stage(root, job, record, reason, *, inventory, work_exit=None):
+def end_stage(root, job, record, reason, *, inventory, work_exit=None, public_error=None):
     """Record why control ended this stage without rewriting scientific bytes."""
     from .protocol import require_current
     require_current(root,job)
@@ -234,39 +234,66 @@ def end_stage(root, job, record, reason, *, inventory, work_exit=None):
     value = dict(version=VERSION, binding=saved['binding'], reason=reason,
                  checkpoint_ref=c.record_ref(record / 'checkpoint.json'),
                  raw_ref=c.file_ref(c.regular(record / 'science-output.json')),
-                 **(dict(work_exit=work_exit) if work_exit is not None else {}))
+                 **(dict(work_exit=work_exit) if work_exit is not None else {}),
+                 **(dict(public_error=public_error) if public_error is not None else {}))
+    _validate_public_error(value)
     path = record / 'stage-end.json'
     if path.exists() or path.is_symlink():
-        if stage_end(root, job, record) != value:
+        if inventory.stage_end != value:
             raise ValueError('Scientific stage ending changed its original control reason')
     else:
         if not isinstance(reason, str) or not reason.strip() or len(reason) > 128:
             raise ValueError('Stage ending requires a bounded control reason')
         c.write(path, value)
         path.chmod(0o400)
+    inventory.stage_end=value
     return value
+
+
+def _validate_public_error(value):
+    error=value.get('public_error')
+    if error is None:return
+    allowed={'call_id','code','diagnostic','returncode','signal','timed_out','terminal_observed',
+        'cleanup_confirmed','transport_complete','cleanup','diagnostic_truncated'}
+    if (not isinstance(error,dict) or not {'call_id','code','diagnostic'}<=set(error) or set(error)-allowed
+            or any(not isinstance(error.get(key),str) or not error[key].strip()
+                for key in ('call_id','code','diagnostic'))
+            or any(type(error[key]) is not int for key in ('returncode','signal') if key in error)
+            or any(type(error[key]) is not bool for key in ('timed_out','terminal_observed',
+                'cleanup_confirmed','transport_complete','diagnostic_truncated') if key in error)
+            or 'cleanup' in error and error['cleanup'] not in {'observed_group_cleaned','cleanup_unknown','unknown'}
+            or len(_bytes(error))>4096):
+        raise ValueError('Scientific stage ending lost its exact public execution error')
 
 
 def stage_end(root, job, record):
     root, record = Path(root), Path(record)
     value = c.read(c.regular(record / 'stage-end.json'))
-    if (value.get('version') != VERSION or value.get('binding') != _binding(root, job, record)
-            or value.get('checkpoint_ref') != c.record_ref(c.regular(record / 'checkpoint.json'))
-            or value.get('raw_ref') != c.file_ref(c.regular(record / 'science-output.json'))
+    return validate_stage_end_from_facts(value,binding=_binding(root,job,record),
+        checkpoint_ref=c.record_ref(c.regular(record/'checkpoint.json')),
+        raw_ref=c.file_ref(c.regular(record/'science-output.json')))
+
+
+def validate_stage_end_from_facts(value,*,binding,checkpoint_ref,raw_ref):
+    """Validate the ending at its owner's already-accepted native cutoff."""
+    if (value.get('version') != VERSION or value.get('binding') != binding
+            or value.get('checkpoint_ref') != checkpoint_ref
+            or value.get('raw_ref') != raw_ref
             or not isinstance(value.get('reason'), str) or not value['reason'].strip() or len(value['reason']) > 128):
         raise ValueError('Scientific stage ending differs from its exact fragment originals')
+    _validate_public_error(value)
     return value
 
 
 def _make_brief(job, value, *, science, execution_view,research_note_view=None):
     """Freeze the bounded public preview at the producer's accepted cutoff."""
-    from . import execution_facts, research_notes
+    from . import execution_facts, research_notes, research_memory
     result = dict(version=1, execution_facts=deepcopy(execution_view), task='science-task.json', science_status=value['science']['status'], scientific_summary=None,
                   current_understanding=None, limitations=[], omitted_limitations=0, direct_files=[],
                   omitted_files=value['omitted_materials'], truncated=False,
                   material_status=value['material_status'],
                   missing_native_originals=value['missing_native_originals'],
-                  original_access='Read sealed parents and lineage originals through science-task.json. The previous fragment full text is not mounted; this preview is incomplete when omissions are reported.',
+                  original_access='Read sealed parents and lineage originals through science-task.json. The stopped fragment\'s full output is not mounted. This brief carries its authored rows whole and counts every row it leaves out.',
                   interpretation='Current understanding and limitations are authored claims, not independently verified observations. Unstated questions remain unknown.',
                   scope='Fragment preview; original task and permissions remain binding. No restart or scientific qualification is granted.')
     if (isinstance(research_note_view,dict) and isinstance(research_note_view.get('notes'),list)
@@ -275,48 +302,45 @@ def _make_brief(job, value, *, science, execution_view,research_note_view=None):
             if len(_bytes(research_note_view))<=MAX_BRIEF_BYTES:
                 result['research_notes']=deepcopy(research_note_view)
         except (TypeError,ValueError,OverflowError):pass
-    if science is not None:
-        result['scientific_summary'], a = _clip(science['summary'], 384)
-        result['current_understanding'], b = _clip(science['scientific_result'], 1400)
-        result['limitations'],result['omitted_limitations']=c._whole_limitations(science['limitations'],byte_limit=1536)
-        result['truncated'] = a or b or result['omitted_limitations']>0
-        result['stage_intent']=science['stage_intent']
+    # This output has not been sealed into public memory. Its authored rows are
+    # carried as written, labelled once as unverified; they never become
+    # accepted scientific originals here.
+    memory=(science or {}).get('research_memory')
+    preview=research_memory.preview(science,memory=memory if isinstance(memory,dict) else None,
+        source=dict(source_step=job['step'],source_role=job['role'],attempt=value['binding']['attempt'],
+            task='science-task.json',original_access='The stopped fragment\'s full output is not mounted.'))
+    if isinstance(memory,dict):
+        preview['memory_scope']=('This research memory comes from an output that was never sealed. Its candidates, '
+            'clues and evidence references are as W wrote them and were not verified by the publisher.')
+    if science is not None:result['stage_intent']=science['stage_intent']
     plan=job.get('history',{}).get('view',{}).get('mechanisms',{}).get('unfinished_plan')
     if plan is not None and isinstance(plan.get('index'),str) and len(plan['index'].encode())<=512:
         result['unfinished_mechanisms']=dict(count=plan['remaining_count'],index=plan['index'],
             interpretation='Original unconsumed opportunities, not proof of scientifically untested mechanisms. Read the index for all entries.')
-    for row in value['materials']:
-        name, clipped = _clip(row['name'], 256)
-        result['direct_files'].append(dict(name=name, name_truncated=clipped,
-            retention=row['original']['retention']))
-    while len(_bytes(result)) > MAX_BRIEF_BYTES and result['direct_files']:
-        result['direct_files'].pop()
-        result['omitted_files'] += 1
-    # UTF-8 lengths alone do not bound JSON: quotes, backslashes and controls
-    # expand during encoding. Trim only scientific excerpts using the actual
-    # bytes written by c.write, preserving diagnosis and omission metadata.
-    for field in ('current_understanding', 'scientific_summary'):
-        while len(_bytes(result)) > MAX_BRIEF_BYTES and result[field]:
-            result[field] = _clip(result[field], len(result[field].encode()) // 2)[0]
-            result['truncated'] = True
-    while len(_bytes(result)) > MAX_BRIEF_BYTES and result['limitations']:
-        result['limitations'].pop();result['omitted_limitations']+=1;result['truncated']=True
-    # Select against the complete packet; refitting must retain excerpts and
-    # revision labels and recompute unresolved visibility after the final trim.
+    files=[dict(name=row['name'],name_truncated=False,retention=row['original']['retention'])
+        for row in value['materials']]
+    # Select against the complete written packet. Scientific claims are atomic;
+    # an excerpt cannot shed its scope or limitations to make room for itself.
     view=result['execution_facts']
     notes=result.get('research_notes')
     calls=view.get('calls',[])
-    if len(_bytes(result))>MAX_BRIEF_BYTES:
+    if len(_bytes(dict(result,**preview)))>MAX_BRIEF_BYTES:
         calls=execution_facts.compact_rows(calls)
         view=dict(view,calls=calls)
     note_rows=notes.get('notes',[]) if isinstance(notes,dict) else []
-    candidates=[('calls',row) for row in calls]+[('notes',row) for row in note_rows]
+    claims=research_memory.preview_rows(preview)
+    candidates=([('calls',row) for row in calls]+[('claims',row) for row in claims]
+        +[('notes',row) for row in note_rows]+[('files',row) for row in files])
     def build(selected):
         packet=dict(result,execution_facts=execution_facts.with_rows(view,
             [row for kind,row in selected if kind=='calls']))
         if isinstance(notes,dict):
             packet['research_notes']=research_notes.with_rows(notes,
                 [row for kind,row in selected if kind=='notes'])
+        packet.update(research_memory.with_preview_rows(preview,
+            [row for kind,row in selected if kind=='claims']))
+        packet['direct_files']=[row for kind,row in selected if kind=='files']
+        packet['omitted_files']=value['omitted_materials']+len(files)-len(packet['direct_files'])
         packet['truncated']=result['truncated'] or len(selected)<len(candidates)
         return packet
     if len(_bytes(build([]))) > MAX_BRIEF_BYTES:
@@ -334,8 +358,10 @@ def _make_brief(job, value, *, science, execution_view,research_note_view=None):
     unresolved=execution_facts.PENDING_EXECUTION_STATES|{'unknown'}
     order=execution_facts.priority_indices(calls)
     priority=([index for index in order if calls[index]['status'] in unresolved]
-        +[len(calls)+index for index in execution_facts.head_tail_indices(len(note_rows))]
-        +[index for index in order if calls[index]['status'] not in unresolved])
+        +list(range(len(calls),len(calls)+len(claims)))
+        +[len(calls)+len(claims)+index for index in execution_facts.head_tail_indices(len(note_rows))]
+        +[index for index in order if calls[index]['status'] not in unresolved]
+        +list(range(len(calls)+len(claims)+len(note_rows),len(candidates))))
     return execution_facts.fit_rows(candidates,priority=priority,build=build,max_bytes=MAX_BRIEF_BYTES)
 
 

@@ -37,11 +37,12 @@ def _validate_directory_target(directory, observation, *, root):
     return directory
 
 
-def unstarted_result(request, note=PREFLIGHT_FAILED):
+def unstarted_result(request, note=PREFLIGHT_FAILED, *, diagnostic=None):
     """A failed local start says nothing about an earlier operation's effects."""
     return dict(operation_id=request['operation_id'], candidate_id=request['candidate_id'],
         artifact_ref=request['artifact_ref'],
-        status='failed' if request['phase'] == 'promote' else 'unknown', note=note)
+        status='failed' if request['phase'] == 'promote' else 'unknown', note=note,
+        **(dict(diagnostic=diagnostic) if diagnostic is not None else {}))
 
 
 def descriptor(directory, *, python=sys.executable):
@@ -135,11 +136,15 @@ def leaf(request):
         original = destination / 'manifest.json'
         if original.resolve()!=original:raise ValueError('Exact bounded delivery manifest required')
         actual = json.loads(original.read_text())
-        if actual == manifest and all(_file_size(destination / name) == digest['size_bytes'] for name, digest in manifest['objects'].items()):
+        if actual != manifest:
+            diagnostic = 'Delivered manifest differs from the exact original operation manifest'
+        elif not all(_file_size(destination / name) == digest['size_bytes'] for name, digest in manifest['objects'].items()):
+            diagnostic = 'A delivered object size differs from the exact original manifest'
+        else:
             return dict(reply, status='confirmed', note='exact_local_directory_delivery_confirmed')
-    except (OSError, ValueError):
-        pass
-    return dict(reply, status='unknown', note='exact_local_directory_delivery_not_confirmed')
+    except (OSError, ValueError) as error:
+        diagnostic = type(error).__name__ + ': ' + str(error)
+    return dict(reply, status='unknown', note='exact_local_directory_delivery_not_confirmed', diagnostic=diagnostic)
 
 
 def isolate(request, adapter):
@@ -197,8 +202,9 @@ def isolated_entry(request, adapter):
     """Only failures before the namespace exec are known to precede any effect.
 
     Once exec succeeds this process no longer owns error handling: a failed
-    namespace or leaf remains uncertain to its caller. Keep arbitrary details
-    in host stderr and return only the fixed, identity-bound public result.
+    namespace or leaf remains uncertain to its caller. Arbitrary host details
+    stay in stderr; the delivery owner cleans that retained stream and binds
+    its diagnostic to this operation's leaf record.
     """
     try:
         with tempfile.TemporaryFile(mode='w+',encoding='utf-8') as stream:

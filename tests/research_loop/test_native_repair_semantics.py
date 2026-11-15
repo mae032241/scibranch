@@ -64,7 +64,8 @@ if not resume:
  (work/'work/original-plan.json').write_text(json.dumps(payload))
 else:
  assert transcript.read_bytes()==b'opaque native original\n'
- assert 'Fix diagnosed JSON/layout only' in prompt and 'No work/rerun/resubmit' in prompt
+ assert 'Fix only the JSON or layout problem diagnosed below' in prompt
+ assert 'Do no new work, rerun nothing and resubmit nothing.' in prompt
  assert 'No prior experiment is implied.' in prompt
  payload=json.loads((work/'work/original-plan.json').read_text())
  payload['search_plan']['focus']['index']=1

@@ -34,7 +34,10 @@ if role=='W':
  time.sleep(5)
  raise SystemExit(9)
 assert role=='A'
-assert 'Protected FINAL:' in prompt and 'no new role/audit/experiment' in prompt
+assert 'protected final return' in prompt
+assert 'without starting a new role, audit or experiment' in prompt
+assert 'reference token, time or step ceilings does not cancel this return' in prompt
+assert 'original call limits, permissions and delivery qualification still apply' in prompt
 assert 'final_a_return' not in prompt and 'control-ledger' not in prompt
 if config.get('live_crossing'):
  live(275001)

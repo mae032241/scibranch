@@ -1,5 +1,6 @@
 """Common admission boundaries, real local/cov CLI, no native models."""
 import json
+import signal
 from pathlib import Path
 import sys
 
@@ -84,11 +85,28 @@ def test_managed_call_keeps_finite_execution_limit_after_soft_target(managed, mo
     else:
         config=json.loads(managed.config.read_text());config.pop('execution_interface')
         config['max_seconds']=.1
-        managed.config.write_text(json.dumps(experiments.freeze(config,managed.executor,path=managed.config)))
-    result=managed.cli('run','--script',managed.source(slow=True),'--new-plan',expected=2)
-    assert result['status']=='unknown' and result['returncode']!=0
-    terminal=c.read(managed.records/'calls'/result['call_id']/'terminal.json')
-    assert terminal['cleanup_confirmed'] is True
+        config=experiments.freeze(config,managed.executor,path=managed.config)
+        managed.config.write_text(json.dumps(config))
+    result=managed.cli('run','--script',managed.source(slow=True),'--new-plan',expected=1)
+    assert result['status']=='known_failed'
+    assert result['returncode'] in {-signal.SIGTERM,-signal.SIGKILL}
+    call=result['call_id'];directory=managed.records/'calls'/call
+    accepted=c.read(directory/'accepted.json')
+    terminal=c.read(directory/'terminal.json')
+    process=c.read(directory/'process.json')
+    assert accepted['call_id']==call and accepted['scope']==config['scope']
+    assert accepted['config_record']['admission']['mode']==mode
+    assert accepted['config_record']['max_seconds']==.1
+    assert terminal['deadline_reached'] is True and terminal['cleanup_confirmed'] is True
+    assert terminal['transport_complete'] is False and terminal['returncode']==result['returncode']
+    assert process['task_ref']==dict(path=str(directory/'accepted.json'))
+    assert not native.runtime.process_matches(process,process['task_ref'])
+    originals={name:(directory/name).read_bytes() for name in ('accepted.json','terminal.json','completed.json')}
+    queried=managed.cli('query','--call-id',call)
+    assert queried['call_id']==call and queried['state']=='failed'
+    assert queried['returncode']==result['returncode']
+    assert experiments.Records(config).calls()==[directory]
+    assert all((directory/name).read_bytes()==raw for name,raw in originals.items())
 
 
 @pytest.mark.process_e2e

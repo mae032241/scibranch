@@ -24,7 +24,7 @@ def test_pending_capture_contention_never_publishes_missing_evidence(tmp_path, m
     assert not list(root.glob('**/pending-execution-set.json'))
 
 
-def test_sealed_accepted_unknown_remains_a_global_blocker(tmp_path, monkeypatch):
+def test_sealed_accepted_unknown_is_retained_without_live_blocking(tmp_path, monkeypatch):
     from scidiscovery.research_loop import accepted_budget
     root=tmp_path.resolve()
     unknown=dict(source_step=2,call_id='original',status='unknown',origin_identity='branch',recovery_ref=None)
@@ -34,7 +34,7 @@ def test_sealed_accepted_unknown_remains_a_global_blocker(tmp_path, monkeypatch)
     latest=[None]
     monkeypatch.setattr(execution_recovery,'latest',lambda *_,**__:latest[0])
     assert execution_recovery.pending(root)
-    assert execution_recovery.pending(root,unknown_only=True)
+    assert not execution_recovery.pending(root,live_only=True)
     assert not execution_recovery.pending(root,ignore=(2,'original'))
     # Only an appended exact-call terminal fact supersedes the frozen unknown.
     latest[0]=dict(version=2,source_step=2,call_id='original',phase='terminal',row=dict(call_id='original',status='known_success'))
@@ -386,10 +386,19 @@ def terminal_create_publication(monkeypatch):
 def test_original_unknown_recovery_retains_export_without_repeating_submission(terminal_code,fixed_code,monkeypatch):
     row=terminal_code();_,tree,_=_terminal_recovery_subject(row,monkeypatch,existing=False)
     (row['directory']/'execution-observation.json').unlink();fixed_code['cleaned'].clear()
-    monkeypatch.setattr(e,'load',lambda *args,**options:object())
-    monkeypatch.setattr(e,'record_observation',lambda *args,**options:None)
+    adapter=object();loads=[];observations=[]
+    def load(config):
+        loads.append(config);return adapter
+    def observe(config,actual,call):
+        assert actual is adapter and call==row['accepted']['call_id']
+        observations.append(call);return None
+    monkeypatch.setattr(e,'load',load)
+    monkeypatch.setattr(e,'record_observation',observe)
     result=execution_recovery.create(row['root'],row['job']['step'])
     assert result['status']=='execution_recovery_pending' and result['unresolved']==1
+    assert len(loads)==1 and observations==[row['accepted']['call_id']]
+    assert result['unresolved_calls']==[dict(call_id=row['accepted']['call_id'],public_error=dict(
+        code='original_terminal_unverified',diagnostic='Same-call reconciliation retained no verified terminal observation for this original call.'))]
     assert tree.exists() and fixed_code['cleaned']==[]
 
 
@@ -439,6 +448,7 @@ def test_original_terminal_recovery_retries_exact_export_cleanup(terminal_code,f
     originals={name:(row['directory']/name).read_bytes() for name in
         ('accepted.json','completed.json','submission.json','terminal.json','execution-observation.json')}
     fixed_code['cleaned'].clear()
+    monkeypatch.setattr(e,'record_observation',lambda *args,**options:pytest.fail('Saved terminal recovery queried its provider again'))
     assert execution_recovery.create(row['root'],row['job']['step'])['status']=='execution_recovered'
     assert not tree.exists() and fixed_code['cleaned']==[row['key']]
     saved=path.read_bytes()

@@ -40,8 +40,8 @@ def author_choices(root,job,payload,*,inventory):
                 and row.get('subject') in {'focus','next_focus','search_plan','search_review'}):
             from .scientific_intent import focus_diagnostic
             row=focus_diagnostic(job,code=row['code'])
-        detail=(f'Correct {job["role"]} output implementation_selection: use an array of exact current/history input IDs; [] clears; '
-            'null keeps only an already resolved selection. Unresolved choice: '+str(row.get('subject',''))[:96]+'.'
+        detail=('Unresolved implementation_selection: '+str(row.get('subject',''))[:96]+'. '
+            +c.implementation_guidance(job)
             if row['code']=='implementation_unresolved' else
             row['message']+'. Correct only the diagnosed field.' if row.get('expected') is not None else
             'Correct '+str(row.get('subject','scientific action'))[:128]+': '+row['code']+

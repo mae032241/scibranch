@@ -148,3 +148,88 @@ def test_actual_fragment_guard_uses_current_70_instead_of_started_count(tmp_path
         assert accepted['attempt']==1 and accepted['continuation_kind']=='fragment'
         assert accepted['budget_slice']['previous_tokens']==30
         assert len(launched)==1 and len(execution.records(root,1))==2
+
+
+@pytest.mark.parametrize('reason',[
+    'worker_context_review_due','worker_context_observation_unknown','worker_progress_review_due'])
+@pytest.mark.parametrize('intent',['continue','handoff','review'])
+def test_review_refusal_output_validation_and_route_match_actual_stage_intent(tmp_path,reason,intent):
+    from scidiscovery.research_loop import managed_wait
+    from test_worker_e_consultation import QUESTION, publish
+    root,job,_,_,_=context_scene(tmp_path)
+    hint=managed_wait.handoff({},dict(status='review_required',accepted=False,reason=reason),'run')
+    assert hint['action']=='finalize_response'
+    result=publish(root,job,stage_intent=intent,
+        consultation_question=QUESTION if intent=='review' else None,
+        ending=reason if intent=='continue' else 'worker_'+intent)
+    original=(root/'native-evidence/001/science-output.json').read_bytes()
+    route=controller._route(root,1,'W',result,job,None,None)
+    expected='A' if intent=='review' or intent=='continue' and reason=='worker_progress_review_due' else 'W'
+    assert route.role==expected and route.current_w==1
+    if intent=='review':
+        assert route.evidence_return==dict(role='W',step=1) and QUESTION in route.instruction
+    else:
+        assert route.evidence_return is None
+        if expected=='A':assert 'core scientific direction' in route.instruction
+        else:assert 'previous W' in route.instruction
+    assert (root/'native-evidence/001/science-output.json').read_bytes()==original
+
+
+@pytest.mark.parametrize('reason',[
+    'worker_context_review_due','worker_context_observation_unknown','worker_progress_review_due'])
+def test_refusal_does_not_supply_a_missing_worker_review_question(tmp_path,reason):
+    from scidiscovery.research_loop import managed_wait
+    from scidiscovery.research_loop.output_repair import OutputRepairRequired
+    from test_worker_e_consultation import publish
+    root,job,_,_,_=context_scene(tmp_path)
+    hint=managed_wait.handoff({},dict(status='review_required',accepted=False,reason=reason),'run')
+    assert 'consultation_question' not in hint or hint['consultation_question'] is None
+    with pytest.raises(OutputRepairRequired,match='consultation_question'):
+        publish(root,job,stage_intent='review',consultation_question=None,ending='worker_review')
+    assert not (root/'native-evidence/001/result-identity.json').exists()
+
+
+def test_real_context_review_seals_continuing_worker_then_routes_to_new_worker(tmp_path,monkeypatch):
+    from unittest.mock import patch
+    from scidiscovery.research_loop import continuation, execution, handoff_state, profiles, runtime
+    from test_adaptive_a_budget import _publish_synthetic
+    from test_direct_public_collect import stopped_attempt
+    root,job,_,_,_=context_scene(tmp_path,context='new_context')
+    record=c.host_record(c.workspace(root,1));output=record/'science-output.json';write=c.write
+    def scientific(path,value):
+        if path==output:value=dict(value,stage_intent='continue',consultation_question=None)
+        return write(path,value)
+    anchor=budget.accept_node(root,job)
+    intent=dict(step=1,task_ref=c.record_ref(root/'jobs/001.json'),budget_slice=anchor,
+        **profiles.binding(c.settings(root,job),job))
+    c.write(record/'native-intent.json',intent);accepted_budget.accept_native(root,1,record,intent)
+    with patch.object(c,'write',scientific):
+        _publish_synthetic(root,job,tokens=30,intent=intent,record=record)
+    _,processes=stopped_attempt(root,job,record,monkeypatch)
+    for name,value in processes.items():
+        value.update(boot_id=intent['budget_slice']['boot_id'],ppid=1)
+        c.write(record/name,value)
+    c.write(record/'bridge-outcome.json',dict(process=processes['bridge-process.json'],cleanup='observed_group_cleaned'))
+    outcome=c.read(record/'native-outcome.json')
+    outcome.update(terminal_observed=True,native_backend='codex',
+        metering=dict(outcome['metering'],**observation(2,701)))
+    c.write(record/'native-outcome.json',outcome)
+    c.write(record/'usage-observation.json',outcome['metering'])
+    originals={path:path.read_bytes() for path in (root/'jobs/001.json',record/'native-intent.json',output)}
+    assert not (record/'stage-end.json').exists()
+    assert not (record/'result-identity.json').exists()
+    monkeypatch.setattr(runtime,'start',lambda *args,**kwargs:pytest.fail('Due context must seal without launching another native turn'))
+    inventory=c.accept_current_inventory(root,1)
+    continuation.seal_or_repair(root,1,inventory=inventory)
+    review=c.read(budget._review_directory(root,job)/'review.json')
+    assert review['pending'] and review['reason']=='worker_context_review_due'
+    assert review['stage_anchor']==intent['task_ref']
+    assert review['native_attempt']==dict(number=0,execution_key=execution.identity(root,1))
+    assert checkpoint.stage_end(root,job,record)['reason']=='worker_context_review_due'
+    result=handoff_state.read_sealed(root,1)
+    assert result['stage_intent']=='continue' and result['consultation_question'] is None
+    route=controller._route(root,1,'W',result,job,None,None)
+    assert route.role=='W' and route.current_w==1 and route.evidence_return is None
+    assert 'previous W' in route.instruction
+    assert len(execution.records(root,1))==1
+    assert all(path.read_bytes()==original for path,original in originals.items())

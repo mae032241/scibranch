@@ -105,19 +105,19 @@ def test_checkpoint_capture_freezes_brief_from_loaded_metadata(tmp_path,monkeypa
     monkeypatch.setattr(checkpoint,'_science_for_inventory',forbidden)
     monkeypatch.setattr(Path,'read_text',forbidden)
     assert checkpoint.brief(checkpoint=saved)==expected
-    assert len(checkpoint._bytes(expected))<=4096
+    assert len(checkpoint._bytes(expected))<=checkpoint.MAX_BRIEF_BYTES
     saved['resume_brief']['execution_facts']['calls'].clear()
     assert expected['execution_facts']['calls']
 
 
 def test_fragment_brief_bounds_multibyte_escaped_author_claims_and_execution_rows():
     rows=[fact(f'{index:04d}-call','unknown') for index in range(60)]
-    value=dict(science=dict(status='present'),materials=[],omitted_materials=0,
+    value=dict(binding=dict(attempt=2),science=dict(status='present'),materials=[],omitted_materials=0,
         material_status='observed',missing_native_originals=[])
     science=dict(summary='中文\\\"'*1000,scientific_result='中文\\\"'*4000,
         limitations=['中文\\\"'*200]*40,stage_intent='decision')
-    brief=checkpoint._make_brief(dict(history={}),value,science=science,execution_view=view(rows))
-    assert len(checkpoint._bytes(brief))<=4096
+    brief=checkpoint._make_brief(dict(step=2,role='W',history={}),value,science=science,execution_view=view(rows))
+    assert len(checkpoint._bytes(brief))<=checkpoint.MAX_BRIEF_BYTES
     assert brief['execution_facts']['unresolved_calls']==60
     assert brief['truncated']
     assert brief['execution_facts']['omitted_rows']+len(brief['execution_facts']['calls'])==60
@@ -134,9 +134,9 @@ def test_result_locators_require_exact_published_slots_and_do_not_cross_context(
     current=view([fact(outputs=accepted_outputs)],refs={call_id:dict(result=locators)})
     assert current['calls'][0]['scientific_result']=='available'
     assert current['calls'][0]['result_access']=='directly_readable'
-    value=dict(science=dict(status='missing'),materials=[],omitted_materials=0,
+    value=dict(binding=dict(attempt=2),science=dict(status='missing'),materials=[],omitted_materials=0,
         material_status='observed',missing_native_originals=[])
-    frozen=checkpoint._make_brief(dict(history={}),value,science=None,execution_view=current)
+    frozen=checkpoint._make_brief(dict(step=2,role='W',history={}),value,science=None,execution_view=current)
     saved=checkpoint.brief(checkpoint=dict(resume_brief=frozen))
     public=saved['execution_facts']['calls'][0]['navigation']['result'][0]
     assert (work/public).read_text()=='accepted retained output'
@@ -229,3 +229,34 @@ def test_resolved_head_tail_and_whole_envelope_fitting_skip_oversized_candidates
         max_bytes=200)
     assert result['rows']==candidates[1:] and result['omitted']==1
     assert len(facts.serialized_bytes(result))<=200
+
+
+def test_public_error_survives_unknown_projection_compaction_and_successor_without_reads(monkeypatch):
+    error=dict(code='TimeoutError',diagnostic='Original status query timed out before its terminal response',
+        returncode=0,cleanup_confirmed=True,transport_complete=False,
+        path='/private/binding.json',token='private-value')
+    accepted=dict(call_id='0001-unknown')
+    observed=dict(public_result=dict(public_error=error),note='/private/raw-error')
+    def forbidden(*args,**kwargs):pytest.fail('Error projection acquired new originals')
+    for method in ('open','read_text','read_bytes','stat','resolve'):
+        monkeypatch.setattr(Path,method,forbidden)
+    item=facts.accepted_fact(call_id=accepted['call_id'],status='unknown',accepted=accepted,
+        observed=observed,outputs=None,observation_basis='accepted_call')
+    assert item['public_error']=={key:error[key] for key in
+        ('code','diagnostic','returncode','cleanup_confirmed','transport_complete')}
+    current=view([item])
+    assert current['calls'][0]['public_error']['diagnostic']==error['diagnostic']
+    assert facts.compact_rows(current['calls'])[0]['public_error']==item['public_error']
+    combined=facts.combine(None,current,scope=dict(kind='accepted_sources',node='current'),
+        source_cutoff=2,node_count=1,navigation=[])
+    assert combined['calls'][0]['public_error']==item['public_error']
+    assert combined['calls'][0]['status']=='unknown'
+    assert '/private' not in json.dumps(combined) and 'private-value' not in json.dumps(combined)
+
+
+def test_unknown_without_recorded_exception_names_the_missing_terminal_evidence():
+    item=fact('0001-missing-terminal','unknown')
+    error=view([item])['calls'][0]['public_error']
+    assert error['code']=='terminal_evidence_missing'
+    assert 'terminal success/failure' in error['diagnostic']
+    assert 'do not resubmit' in error['diagnostic']

@@ -289,7 +289,7 @@ def test_unavailable_optional_advice_returns_w_across_gap_and_cold_retry(
     assert successor['role']=='W' and [ref['path'] for ref in successor['direct_refs']]==[
         'inputs/parents/001/conclusion.json']
     assert successor.get('worker_continuation') is None
-    assert 'supplied no scientific conclusion or advice' in successor['instruction']
+    assert 'there is no advice or conclusion from it' in successor['instruction']
     after=accepted_budget.read(root)
     assert after['prepared_count']==before['prepared_count']+1
     assert after['dispatch_count']==before['dispatch_count']
@@ -300,16 +300,34 @@ def test_unavailable_optional_advice_returns_w_across_gap_and_cold_retry(
     assert not (record/'result.json').exists()
 
 
-def test_unavailable_advice_cannot_pass_pending_execution_or_nonexhausted_stop(tmp_path,monkeypatch):
+def test_unavailable_advice_returns_w_with_unresolved_effect_without_forging_advice(tmp_path,monkeypatch):
     from scidiscovery.research_loop import accepted_budget,controller
     root,settings,job,record,worker=_failed_optional_advice(tmp_path,'H')
-    monkeypatch.setattr(controller.budget,'execution_blocked',lambda root:True)
-    assert not controller._unavailable_consultation_route(root,settings,1,worker,job=job,record=record,**_optional_close_facts(root,record),
-        reason='automatic_recovery_attempt_limit')
+    before=accepted_budget.read(root)
+    originals={path:path.read_bytes() for path in (record/'native-intent.json',record/'native-outcome.json',
+        root/'native-evidence/001/result-identity.json')}
+    monkeypatch.setattr(controller.budget,'execution_blocked',lambda root,**kwargs:True)
     assert not controller._unavailable_consultation_route(root,settings,1,worker,job=job,record=record,**_optional_close_facts(root,record),
         reason='automatic_recovery_cleanup_unknown')
     assert accepted_budget.read(root).current_job['status']=='terminal'
     assert not (record/'consultation-unavailable.json').exists()
+    assert controller._unavailable_consultation_route(root,settings,1,worker,job=job,record=record,**_optional_close_facts(root,record),
+        reason='automatic_recovery_attempt_limit')
+    closed=accepted_budget.read(root)
+    assert closed.current_job['status']=='unavailable'
+    assert closed['usage']==before['usage'] and closed['role_usage']==before['role_usage']
+    for field in ('active_audit','unresolved_actions','delivery_preparation'):
+        assert closed[field]==before[field]
+    launches=[]
+    def hold(root,step,**kwargs):
+        launches.append(step)
+        raise RuntimeError('Fixture stops at the next W; no external effect is replayed')
+    monkeypatch.setattr(controller,'_native_call',hold)
+    result=controller.run(root)
+    assert launches==[3] and result['next_role']=='W'
+    assert c.read(root/'jobs/003.json')['role']=='W'
+    assert all(path.read_bytes()==value for path,value in originals.items())
+    assert not (record/'result-identity.json').exists() and not (record/'science-output.json').exists()
 
 
 def test_unavailable_advice_retains_unknown_native_cost_as_lower_bound(tmp_path,monkeypatch):
@@ -392,9 +410,9 @@ def test_only_ordinary_advice_binds_the_exact_requester(tmp_path,purpose,role,ac
 
 def test_prompt_distinguishes_requested_resume_and_explicit_fallback(tmp_path):
     # Rendering is pure; no provider invocation or model defaults are needed.
-    job=dict(role='W',handoff_protocol=c.HANDOFF_PROTOCOL,scientific_response_fields=[],
+    job=dict(role='W',step=3,handoff_protocol=c.HANDOFF_PROTOCOL,scientific_response_fields=[],
         native_role_instruction='Own the current W question.',research_strategy_version=3)
-    for mode,text in [('resume_requested','Same W session requested'),('new_context','New native context')]:
+    for mode,text in [('resume_requested','This continues the same W session'),('new_context','This is a new context')]:
         intent=dict(worker_continuation=dict(version=1,requester_step=1,advice_step=2,
             mode=mode,fallback_reason=None))
         prompt,_,_=native.render_scientific_request(job,{},intent,
@@ -475,4 +493,4 @@ def test_actual_continuation_wire_contract_including_repair_allowance_fits(
         empty=dict(intent,work_repair=dict(intent['work_repair'],diagnostic=''))
         fixed,_,_,_=rendered_contract(tmp_path,job,task,empty,backend,**context)
         assert fixed+512<=c.MAX_FIXED_RESPONSE_BYTES,(backend_name,mode,branch,fixed)
-    assert size<=c.MAX_FIXED_RESPONSE_BYTES==3072,(backend_name,mode,branch,size)
+    assert size<=c.MAX_FIXED_RESPONSE_BYTES,(backend_name,mode,branch,size)

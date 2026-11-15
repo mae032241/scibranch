@@ -83,7 +83,7 @@ def test_missing_native_bill_after_operator_resume_allows_original_scope_admissi
     assert {path: path.read_bytes() for path in originals} == originals
 
 
-def test_unknown_managed_call_after_operator_resume_queries_original_without_resubmission(
+def test_unknown_managed_call_after_operator_resume_preserves_original_and_allows_independent_run(
         tmp_path, monkeypatch, remote_registry, capsys):
     root, record, target = accepted_scene(tmp_path, monkeypatch)
     _, original_config = _configure(root)
@@ -113,29 +113,51 @@ def test_unknown_managed_call_after_operator_resume_queries_original_without_res
     assert e.original_configuration(config, call) == original_config
 
     queried = []
+    prepared_calls=[];submitted_calls=[]
+    prepare=DifferentExternalIdentity.prepare
+    submit=DifferentExternalIdentity.submit
+    status_details=DifferentExternalIdentity.status_details
     def unknown_original(adapter, reference):
-        assert reference == call
-        assert adapter.config['native_attempt'] == accepted['native_attempt']
-        assert adapter.records.external(reference) == external
-        queried.append((reference, external))
-        return dict(state='unknown', call_id=reference)
+        if reference==call:
+            assert adapter.config['native_attempt'] == accepted['native_attempt']
+            assert adapter.records.external(reference) == external
+            queried.append((reference, external))
+            return dict(state='unknown', call_id=reference)
+        assert adapter.config['native_attempt']==config['native_attempt']
+        return status_details(adapter,reference)
+    def prepare_independent(adapter,descriptor,**options):
+        assert descriptor.name!=call
+        assert adapter.config['native_attempt']==config['native_attempt']
+        prepared_calls.append(descriptor.name)
+        return prepare(adapter,descriptor,**options)
+    def submit_independent(adapter,descriptor):
+        assert descriptor.name!=call
+        assert adapter.config['native_attempt']==config['native_attempt']
+        submitted_calls.append(descriptor.name)
+        return submit(adapter,descriptor)
     monkeypatch.setattr(DifferentExternalIdentity, 'status_details', unknown_original)
-    monkeypatch.setattr(DifferentExternalIdentity, 'prepare',
-        lambda *args, **kwargs: pytest.fail('unknown original was prepared again'))
-    monkeypatch.setattr(DifferentExternalIdentity, 'submit',
-        lambda *args, **kwargs: pytest.fail('unknown original was submitted again'))
+    monkeypatch.setattr(DifferentExternalIdentity,'prepare',prepare_independent)
+    monkeypatch.setattr(DifferentExternalIdentity,'submit',submit_independent)
 
     assert e.main(['--config', str(path), 'query', '--call-id', call]) == 0
     assert json.loads(capsys.readouterr().out)['call_id'] == call
     assert e.main(['--config', str(path), 'reconcile', '--call-id', call]) == 2
     reconciled = json.loads(capsys.readouterr().out)
     assert reconciled['status'] == 'unknown' and reconciled['call_id'] == call
-    # The public dispatch reaches _original_dispatch_state, which selects the
-    # old interface and returns the accepted identity before any new prepare.
-    refused = e.dispatch_descriptor(config, payload)
-    assert refused['status'] == 'unknown' and refused['call_id'] == call
+    assert prepared_calls==submitted_calls==[]
+    # An explicit new run owns its new identity and the resumed attempt. It
+    # leaves the earlier uncertain original available for same-call queries.
+    independent=e.dispatch_descriptor(config,payload)
+    new_call=independent['call_id']
+    assert independent['status']=='unknown' and new_call!=call
+    assert prepared_calls==submitted_calls==[new_call]
+    assert e.Records(config).accepted(new_call)['native_attempt']==config['native_attempt']
+    assert e.Records(config).external(new_call)=='remote-'+new_call
+    assert e.main(['--config',str(path),'query','--call-id',call])==0
+    assert json.loads(capsys.readouterr().out)['call_id']==call
     assert queried and all(row == (call, external) for row in queried)
-    assert [item.name for item in e.Records(config).calls()] == [call]
+    assert {item.name for item in e.Records(config).calls()} == {call,new_call}
+    assert prepared_calls==submitted_calls==[new_call]
     assert e.Records(config).accepted(call) == accepted
     assert e.Records(config).external(call) == external
     assert not (records.directory(call)/'execution-observation.json').exists()

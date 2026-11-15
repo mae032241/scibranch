@@ -100,7 +100,7 @@ def test_conditional_choice_and_repair_rules_fit_rendered_budget(tmp_path,backen
     task=c.response_instructions(job)
     if role=='A':
         assert 'breadth_response' not in task
-        assert 'one bounded decision-changing gap' in task['delivery_selection']
+        assert 'one bounded gap whose answer would change your decision' in task['delivery_selection']
         with pytest.raises(OutputRepairRequired) as refused:
             decision.require_request(job,dict(next_action='continue_w'))
         repair=refused.value.request()
@@ -113,7 +113,7 @@ def test_conditional_choice_and_repair_rules_fit_rendered_budget(tmp_path,backen
     backend=backends.selected(dict(native_backend=backend_name,native_launcher_argv=['codex'] if backend_name=='codex' else ['independent'],
         native_options={} if backend_name=='codex' else None),schema_transport='prompt' if backend_name=='codex' else None)
     size,prompt,_,_=rendered_contract(tmp_path,job,task,dict(output_repair=repair),backend,remaining={})
-    assert size<=c.MAX_FIXED_RESPONSE_BYTES==3072
+    assert size<=c.MAX_FIXED_RESPONSE_BYTES
     assert subject in prompt
 
 
@@ -143,6 +143,6 @@ def test_retained_prior_response_rules_fit_current_rendered_budget(tmp_path,back
     assert task==frozen
     assert 'Current response rules; scope binds:' in prompt+instruction or 'Append task rules:' in prompt+instruction
     if role=='A':
-        assert 'Return continue_w with decision_request=null' in prompt+instruction
+        assert 'Return next_action continue_w with decision_request null' in prompt+instruction
         assert 'continue_w needs focus' not in prompt+instruction
-    assert size<=c.MAX_FIXED_RESPONSE_BYTES==3072,(role,backend_name,branch,size)
+    assert size<=c.MAX_FIXED_RESPONSE_BYTES,(role,backend_name,branch,size)

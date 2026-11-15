@@ -67,6 +67,31 @@ def test_only_native_failure_events_can_supply_classification():
     assert decide(dict(outcome(), native_failure=None))['action'] == 'stop'
 
 
+def test_unknown_native_failure_retains_redacted_original_message_without_authority():
+    event=dict(type='turn.failed',error=dict(message='Original RPC response ended before acknowledgement; '
+        'path=/host/private/session.json token=synthetic-hidden-token'))
+    original=copy.deepcopy(event)
+    failure=recovery.classify(event)
+    assert failure['category']=='unknown' and failure['not_accepted'] is False
+    assert 'Original RPC response ended before acknowledgement' in failure['message']
+    assert '/host/private' not in failure['message'] and 'synthetic-hidden-token' not in failure['message']
+    assert recovery.combine([failure])['message']==failure['message']
+    assert decide(dict(outcome(),native_failure=failure),available=False)['action']=='stop'
+    assert event==original
+
+
+def test_unknown_rpc_rejection_retains_redacted_message_and_original_authority_facts():
+    backend=backends.Codex(dict(native_launcher_argv=['codex']))
+    event=dict(type='error',message='Original RPC stream ended; token=synthetic-hidden-token',
+        rpc_rejection=dict(code=-32000,stage=2,not_accepted=False))
+    failure=backend.event(event)['failure']
+    assert failure['category']=='unknown' and failure['codes']==['native_rpc_rejected']
+    assert failure['rpc_code']==-32000 and failure['submission_stage']==2
+    assert failure['not_accepted'] is False
+    assert 'Original RPC stream ended' in failure['message']
+    assert 'synthetic-hidden-token' not in failure['message']
+
+
 def stopped_process_facts(**changes):
     return {**dict(native_started=True, process_id=dict(pid=123, task_ref=dict(path='exact-original')),
         returncode=7, terminal_observed=False, native_failure=None, error=None, stop=None,
@@ -324,11 +349,13 @@ def test_generic_terminal_wrapper_preserves_structured_permanent_failure():
     assert recovery.combine([failure(), recovery.classify(dict(type='turn.failed'))])['category'] == 'temporary'
 
 
-def test_codex_adapter_keeps_failure_projection_without_public_error_prose():
+def test_codex_adapter_keeps_redacted_native_cause_without_public_event_prose():
     backend = backends.Codex(dict(native_launcher_argv=['codex']))
-    event = dict(type='turn.failed', error=dict(code='service_unavailable', status=503, message='private request'))
+    event = dict(type='turn.failed', error=dict(code='service_unavailable', status=503,
+        message='Original socket failed at /private/native/request; token=synthetic-hidden-token'))
     assert backend.event(event)['failure']['category'] == 'temporary'
-    assert 'private request' not in str(backend.event(event))
+    assert 'Original socket failed' in backend.event(event)['failure']['message']
+    assert '/private/native' not in str(backend.event(event)) and 'synthetic-hidden-token' not in str(backend.event(event))
     assert backend.public_events(event) == []
 
 
@@ -688,14 +715,18 @@ def test_independent_automatic_grant_does_not_reinterpret_output_only(tmp_path, 
     assert decision['counters'] == dict(continues=0,retries=0,wait_seconds=0.)
 
 
-def test_living_original_and_unknown_managed_call_never_start_replacement(tmp_path, monkeypatch):
+def test_live_native_owner_blocks_replacement_but_managed_unknown_does_not_block_independent_recovery(tmp_path, monkeypatch):
     root, _ = arbiter_instance(tmp_path, monkeypatch)
     monkeypatch.setattr(runtime, 'process_matches', lambda *_:True)
     assert continuation.automatic_decision(root, 1)['action'] == 'none'
     monkeypatch.setattr(runtime, 'process_matches', lambda *_:False)
-    monkeypatch.setattr(history, 'managed_calls', lambda *_:[dict(status='unknown')])
-    inventory=SimpleNamespace(job=c.read(root/'jobs/001.json'))
-    assert continuation.automatic_decision(root, 1,inventory=inventory)['reason'] == 'automatic_recovery_managed_execution_pending'
+    original=dict(call_id='retained-original',status='unknown')
+    monkeypatch.setattr(history, 'managed_calls', lambda *_:[original])
+    inventory=SimpleNamespace(job=c.read(root/'jobs/001.json'),managed_calls=[original])
+    decision=continuation.automatic_decision(root, 1,inventory=inventory)
+    assert decision['action']=='retry' and decision['reason']=='native_temporary'
+    assert decision['startup_retry'] is False
+    assert original==dict(call_id='retained-original',status='unknown')
 
 
 @pytest.mark.parametrize('boundary', ['pause','final_only','closeout','final_barrier'])

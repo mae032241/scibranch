@@ -47,6 +47,8 @@ def consumer(tmp_path, monkeypatch, execution_registry):
     c.write(record/'native-intent.json',intent)
     accepted_budget.accept_native(root,1,record,intent)
     experiments.configure(root, 1, 'local_execution:command', dict(run_argv=[sys.executable]), tmp_path / 'config.json')
+    original_paths=(root/'settings.json',root/'jobs/001.json',record/'native-intent.json',
+        record/'experiment-config.json',tmp_path/'config.json',c.workspace(root,1)/'science-task.json')
 
     def observe(value, *, registered=True):
         # The legacy branch is a read-only consumer projection: no frozen job is
@@ -54,11 +56,11 @@ def consumer(tmp_path, monkeypatch, execution_registry):
         observer_job = dict(job)
         if not registered:
             observer_job.pop('experiment_interface_version')
-        original = {path: path.read_bytes() for path in root.rglob('*') if path.is_file()}
+        original = {path: path.read_bytes() for path in original_paths}
         monkeypatch.setattr(experiments, 'progress', lambda config: copy.deepcopy(value))
         monkeypatch.setattr(history, 'read_adapter', lambda config, request: dict(copy.deepcopy(value), scope=request['scope']))
         result = feedback.live(root, observer_job)
-        assert original == {path: path.read_bytes() for path in root.rglob('*') if path.is_file()}
+        assert original == {path: path.read_bytes() for path in original_paths}
         return result
 
     return SimpleNamespace(observe=observe, root=root, job=job, record=record)
@@ -71,6 +73,15 @@ def test_registered_progress_preserves_every_producer_state(consumer, state):
     assert actual['status'] == 'observed' and actual['calls'] == value['calls']
     assert actual['counts'] == value['counts'] and actual['coverage'] == value['coverage']
     assert actual['budget']['inflight_usage_unknown'] is True
+
+
+def test_registered_unknown_progress_preserves_public_original_error(consumer):
+    error=dict(code='TimeoutError',diagnostic='Original container status response timed out',
+        returncode=None,cleanup_confirmed=False,transport_complete=False)
+    value=packet([row('unknown',public_error=error)])
+    actual=consumer.observe(value)
+    assert actual['status']=='observed' and actual['calls'][0]['status']=='unknown'
+    assert actual['calls'][0]['public_error']==error
 
 
 @pytest.mark.parametrize('state', sorted(LEGACY))

@@ -46,9 +46,10 @@ CAPABILITIES = {'smoke', 'audit'}  # Explicit optional adapter phases; legacy ad
 
 
 class DeliveryUnresolved(ValueError):
-    def __init__(self, code):
+    def __init__(self, code, *, diagnostic=None):
         self.code = code
-        super().__init__(code)
+        self.diagnostic = diagnostic
+        super().__init__(code + (': ' + diagnostic if diagnostic else ''))
 
 
 class PreparationUnavailable(DeliveryUnresolved):
@@ -491,10 +492,24 @@ def freeze_sources(root, source_nodes, *, candidate_id=None, job=None):
                 candidate_id=None, artifact_ref=None, root=str(root), source_roots=spec['source_roots'],
                 candidates=projected,inputs=spec['inputs'],object_refs=resolve_objects,
                 config=spec['config'],target=spec['target'],stage=str(stage),deadline_boottime=deadline)
-            resolved = _call(spec, request, deadline - time.clock_gettime(time.CLOCK_BOOTTIME), evidence=leaf_output(root))
+            diagnostics, record_diagnostic = _diagnostic_recorder(root, spec, request)
+            try:
+                resolved = _call(spec, request, deadline - time.clock_gettime(time.CLOCK_BOOTTIME),
+                    evidence=leaf_output(root), on_diagnostic=record_diagnostic)
+            except DeliveryUnresolved as error:
+                if diagnostics:raise DeliveryUnresolved(error.code, diagnostic=diagnostics[-1]) from error
+                raise
             if (not isinstance(resolved,dict) or set(resolved)-{'capabilities'}!={'items'}
                     or not isinstance(resolved['items'],list) or not isinstance(resolved.get('capabilities',[]),list)):
-                raise DeliveryUnresolved('delivery_resolver_unavailable')
+                if resolved is not None or not diagnostics:
+                    problem = ('Adapter resolver reply must be an object; received ' + type(resolved).__name__
+                        if not isinstance(resolved, dict) else
+                        'Adapter resolver reply is missing required fact: items' if 'items' not in resolved else
+                        'Adapter resolver reply contains unexpected fields' if set(resolved)-{'items','capabilities'} else
+                        'Adapter resolver reply items must be a list' if not isinstance(resolved['items'], list) else
+                        'Adapter resolver reply capabilities must be a list')
+                    record_diagnostic(dict(message=problem))
+                raise DeliveryUnresolved('delivery_resolver_unavailable', diagnostic=diagnostics[-1])
             for item in resolved['items']:
                 if not isinstance(item,dict) or item.get('candidate_id') not in mapping:
                     raise ValueError('Resolver candidate escaped its exact original instance')
@@ -503,7 +518,8 @@ def freeze_sources(root, source_nodes, *, candidate_id=None, job=None):
     declared = value.get('capabilities', []) if isinstance(value, dict) else None
     if (not isinstance(value, dict) or set(value) - {'capabilities'} != {'items'} or not isinstance(value['items'], list)
             or not isinstance(declared, list) or not all(isinstance(name, str) for name in declared) or not set(declared) <= CAPABILITIES):
-        raise DeliveryUnresolved('delivery_resolver_unavailable')
+        record_diagnostic(dict(message='Adapter resolver capabilities must name only supported smoke/audit phases'))
+        raise DeliveryUnresolved('delivery_resolver_unavailable', diagnostic=diagnostics[-1])
     candidate_originals = {row['candidate_id']: row for row in candidates}
     items, seen = list(direct), set()
     static = {}
@@ -755,7 +771,7 @@ def prepare_binding(root, job, result):
             except DeliveryUnresolved as error:
                 if error.code == 'delivery_source_unavailable':
                     raise
-                raise PreparationUnavailable(error.code) from error
+                raise PreparationUnavailable(error.code, diagnostic=error.diagnostic) from error
     return binding(root, job, result)
 
 
@@ -822,6 +838,51 @@ def _result(binding, status, note, *, cleanup_confirmed=True):
                 cleanup_confirmed=cleanup_confirmed)
 
 
+def _diagnostic_recorder(root, spec, request):
+    """Project each observed leaf cause once; raw streams stay host-only."""
+    from . import public_output
+    from scidiscovery.plugin_runtime.diagnostics import redact
+    clean = public_output.cleaner(root, dict(delivery_policy=dict(adapter=spec)))
+    diagnostics = []
+    leaf_ref = None
+    def record(detail):
+        nonlocal leaf_ref
+        if detail.get('leaf_ref') is not None:leaf_ref = detail['leaf_ref']
+        if 'message' not in detail:return  # Keep the owner-produced ref for reply validation.
+        prefix = f"operation_id={request['operation_id']}; phase={request['phase']}"
+        reference = leaf_ref
+        if reference is not None:prefix += '; leaf_output=' + reference
+        reference = detail.get('reference')
+        if reference is not None:prefix += '; original_record=' + reference
+        message = clean(redact(detail['message']))
+        stderr = detail.get('stderr')
+        if stderr:message += '\nstderr: ' + clean(redact(stderr))
+        value = prefix + '\n' + message
+        if len(value.encode()) > 4096:
+            value = value.encode()[:4000].decode(errors='ignore') + '\n[diagnostic truncated; original retained in leaf output]'
+        diagnostics[:] = [value]
+    return diagnostics, record
+
+
+def _reply_problem(value, request, allowed, *, optional=()):
+    """Name missing or inconsistent receipt facts without echoing private values."""
+    if not isinstance(value, dict):return 'Adapter reply must be an object; received ' + type(value).__name__
+    required = {'status', 'operation_id', 'candidate_id', 'artifact_ref', 'note'}
+    missing = required - set(value)
+    if missing:return 'Adapter reply is missing required facts: ' + ', '.join(sorted(missing))
+    if set(value) - required - set(optional):return 'Adapter reply contains unexpected receipt fields'
+    mismatched = [key for key in ('operation_id', 'candidate_id', 'artifact_ref') if value[key] != request[key]]
+    if mismatched:return 'Adapter reply differs from the original request: ' + ', '.join(mismatched)
+    if not isinstance(value['status'], str) or value['status'] not in allowed:return 'Adapter reply has an unsupported status for this phase'
+    if not isinstance(value['note'], str):return 'Adapter reply note must be text'
+    if len(value['note'].encode()) > 1024:return 'Adapter reply note exceeds 1024 UTF-8 bytes'
+    if 'diagnostic' in value and (not isinstance(value['diagnostic'], str) or len(value['diagnostic'].encode()) > 4096):
+        return 'Adapter reply diagnostic must be text within 4096 UTF-8 bytes'
+    if 'recovery' in value and (not isinstance(value['recovery'], str) or value['recovery'] not in {'none', 'author_repair', 'control_retry'}):
+        return 'Adapter reply has an unsupported recovery declaration'
+    return None
+
+
 def leaf_output(root):
     return Path(root) / 'host-delivery/leaf-output'
 
@@ -868,20 +929,32 @@ def _keep(evidence, request, outcome, returncode, streams):
             index['streams'][label] = entry
         with (directory / (stem + '.json')).open('x') as stream:stream.write(json.dumps(index, sort_keys=True) + '\n')
         (directory / (stem + '.json')).chmod(0o400)
+        return 'host-delivery/leaf-output/' + stem + '.json'
     except (OSError, StopIteration):
         pass  # Diagnostics never change the bounded delivery outcome.
 
 
-def _call(spec, request, seconds, *, on_process=None, evidence=None):
-    if seconds <= 0:return None
+def _call(spec, request, seconds, *, on_process=None, evidence=None, on_diagnostic=None):
+    leaf_ref = None
+    leaf_stderr = None
+    errors = bytearray()
+    def report(message):
+        if on_diagnostic is not None:
+            on_diagnostic(dict(message=message, stderr=leaf_stderr or bytes(errors).decode(errors='replace'), leaf_ref=leaf_ref))
+    if seconds <= 0:
+        report('TimeoutError: phase allowance expired before leaf dispatch')
+        return None
     replay_deadline = None
     if request.get('phase') == 'replay' or 'deadline_boottime' in request:
         bound = request.get('deadline_boottime')
         if type(bound) not in (int, float) or not 0 < bound < float('inf'):
+            report('ValueError: original leaf deadline is missing or invalid')
             return None
         now = time.clock_gettime(time.CLOCK_BOOTTIME)
         replay_deadline = min(bound, now + seconds)
-        if replay_deadline <= now:return None
+        if replay_deadline <= now:
+            report('TimeoutError: original leaf deadline expired before dispatch')
+            return None
     code=None
     if request.get('context',{}).get('source_code_version') is not None:
         accepted=Path(request['context']['accepted']['path'])
@@ -900,31 +973,38 @@ def _call(spec, request, seconds, *, on_process=None, evidence=None):
     runtime._subreaper()  # Same actual ownership cleanup used by native runners.
     output, errors, totals = bytearray(), bytearray(), dict(stdout=0, stderr=0)
     def keep(outcome, returncode=None):
+        nonlocal leaf_ref, leaf_stderr
         streams = dict(stdout=(totals['stdout'], bytes(output[-MAX_LEAF_TAIL:])), stderr=(totals['stderr'], bytes(errors)))
         if request.get('phase') in ('audit', 'smoke', 'replay') and request.get('stage'):
             for name in ('stdout', 'stderr'):
                 found = _tail(Path(request['stage']) / 'scratch' / f"{request['phase']}.{name}")
                 if found is not None:streams[request['phase'] + '.' + name] = found
-        _keep(evidence, request, outcome, returncode, streams)
+        leaf_stderr = '\n'.join(label + ': ' + data.decode(errors='replace')
+            for label, (_, data) in streams.items() if 'stderr' in label and data)
+        leaf_ref = _keep(evidence, request, outcome, returncode, streams)
     with tempfile.TemporaryFile(mode='w+',encoding='utf-8') as input_file, tempfile.TemporaryFile() as output_file:
         json.dump(request,input_file,ensure_ascii=False,allow_nan=False,sort_keys=True);input_file.flush();input_file.seek(0)
         if replay_deadline is not None and time.clock_gettime(time.CLOCK_BOOTTIME) >= replay_deadline:
+            report('TimeoutError: original leaf deadline expired before dispatch')
             return None
         try:
             process = subprocess.Popen([*spec['launcher_argv'], spec['adapter']], stdin=input_file,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={'PATH': os.defpath}, start_new_session=True)
         except OSError as error:
             cleanup_code()  # Popen established that this leaf never started.
+            errors.extend((type(error).__name__ + ': ' + str(error)).encode()[-MAX_LEAF_TAIL:]);totals['stderr'] = len(errors)
+            keep('process_unavailable')
+            report(type(error).__name__ + ': leaf process could not start: ' + str(error))
             if request.get('phase')=='audit':raise DeliveryUnresolved('delivery_audit_process_unavailable') from error
             if request.get('phase') in {'promote', 'confirm'}:
-                errors.extend(str(error).encode()[-MAX_LEAF_TAIL:]);totals['stderr'] = len(errors)
-                keep('process_unavailable')
                 from . import generic_delivery
                 return generic_delivery.unstarted_result(request, 'delivery_process_unavailable')
             raise
         identity = None
         failed = False
         cleanup = False
+        cleanup_error = None
+        cleanup_observation = None
         child_completed = False
         try:
             identity = runtime.process_identity(process.pid, request['operation_id'])
@@ -960,8 +1040,10 @@ def _call(spec, request, seconds, *, on_process=None, evidence=None):
                     if process.poll() is None:process.kill()
                 process.wait(timeout=5)
                 if identity is not None:
-                    cleanup = runtime.cleanup_owned_group(identity) == 'observed_group_cleaned'
-            except (OSError, ValueError, subprocess.TimeoutExpired):
+                    cleanup_observation = runtime.cleanup_owned_group(identity)
+                    cleanup = cleanup_observation == 'observed_group_cleaned'
+            except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+                cleanup_error = type(error).__name__ + ': ' + str(error)
                 cleanup = False  # Keep the original call error, if one is propagating.
             finally:
                 for stream in (process.stdout, process.stderr):
@@ -972,20 +1054,33 @@ def _call(spec, request, seconds, *, on_process=None, evidence=None):
                     else 'child_failed' if child_completed else 'child_stopped')
                 keep(outcome, process.returncode)
         if not cleanup:
+            report(f'Leaf process cleanup could not be confirmed; returncode={process.returncode}; deadline_exceeded={failed}; '
+                f'cleanup_observation={cleanup_observation}; cleanup_error={cleanup_error}')
             raise DeliveryUnresolved('delivery_cleanup_unknown')
         if failed:
+            report(f'TimeoutError: leaf exceeded its original phase deadline; allowance_seconds={seconds}; returncode={process.returncode}; cleanup_confirmed=True')
             if request.get('phase') == 'audit':
                 raise DeliveryUnresolved('delivery_audit_timeout')
             return None
         if process.returncode:
+            report(f'Leaf process exited with returncode={process.returncode}; cleanup_confirmed=True')
             if request.get('phase')=='audit':raise DeliveryUnresolved('delivery_audit_process_failed')
             return None
         if replay_deadline is not None and time.clock_gettime(time.CLOCK_BOOTTIME) >= replay_deadline:
+            report('TimeoutError: original leaf deadline expired before its reply could be accepted; cleanup_confirmed=True')
             return None
         output_file.seek(0)
         try:value=json.load(output_file)
-        except (ValueError,UnicodeDecodeError):return None
-        if isinstance(value,dict) and value.get('status') not in {None,'unknown'}:cleanup_code()
+        except (ValueError,UnicodeDecodeError) as error:
+            report(type(error).__name__ + ': leaf did not return a valid JSON reply: ' + str(error))
+            return None
+        if on_diagnostic is not None:on_diagnostic(dict(leaf_ref=leaf_ref))
+        if isinstance(value, dict) and isinstance(value.get('status'), str) and value['status'] in {'unknown', 'failed', 'engineering_error', 'unclassified'}:
+            message = 'Adapter reported status=' + value['status']
+            if isinstance(value.get('note'), str):message += '; note=' + value['note']
+            if isinstance(value.get('diagnostic'), str):message += '\n' + value['diagnostic']
+            report(message)
+        if isinstance(value,dict) and isinstance(value.get('status'), str) and value['status'] != 'unknown':cleanup_code()
         return value
 
 
@@ -1038,15 +1133,27 @@ def leaf_phase(root, source, operation_id, phase, seconds, *, on_process=None, j
             from . import audit_recovery
             value, _, _ = audit_recovery.run(root, spec, source, request, seconds, on_process=on_process, job=job, deadline=deadline)
             return value
-        value = _call(spec, request, max(0, deadline - time.clock_gettime(time.CLOCK_BOOTTIME)), on_process=on_process, evidence=leaf_output(root))
+        diagnostics, record_diagnostic = _diagnostic_recorder(root, spec, request)
+        try:
+            value = _call(spec, request, max(0, deadline - time.clock_gettime(time.CLOCK_BOOTTIME)), on_process=on_process,
+                evidence=leaf_output(root), on_diagnostic=record_diagnostic)
+        except DeliveryUnresolved as error:
+            if error.code != 'delivery_cleanup_unknown':raise
+            return dict(status='unknown', note=error.code, cleanup_confirmed=False,
+                **(dict(diagnostic=diagnostics[-1]) if diagnostics else {}))
     if value is None:
-        return dict(status='failed' if phase == 'audit' else 'unknown', note='bounded_' + phase + '_unverified', cleanup_confirmed=True)
+        if not diagnostics:record_diagnostic(dict(message='No adapter reply was returned for the original phase'))
+        return dict(status='failed' if phase == 'audit' else 'unknown', note='bounded_' + phase + '_unverified', cleanup_confirmed=True,
+            diagnostic=diagnostics[-1])
     allowed = {'ok', 'failed', 'unknown'} if phase == 'smoke' else {'audited', 'failed', 'unknown'}
-    if (not isinstance(value, dict) or set(value) != {'status', 'operation_id', 'candidate_id', 'artifact_ref', 'note'}
-            or any(value.get(key) != request[key] for key in ('operation_id', 'candidate_id', 'artifact_ref'))
-            or value['status'] not in allowed or not isinstance(value['note'], str) or len(value['note'].encode()) > 1024):
-        return dict(status='failed' if phase == 'audit' else 'unknown', note='invalid_' + phase + '_result', cleanup_confirmed=True)
-    return dict(status=value['status'], note=value['note'], cleanup_confirmed=True)
+    problem = _reply_problem(value, request, allowed, optional={'diagnostic'})
+    if problem:
+        record_diagnostic(dict(message=problem))
+        return dict(status='failed' if phase == 'audit' else 'unknown', note='invalid_' + phase + '_result', cleanup_confirmed=True,
+            diagnostic=diagnostics[-1])
+    if not diagnostics and 'diagnostic' in value:record_diagnostic(dict(message=value['diagnostic']))
+    return dict(status=value['status'], note=value['note'], cleanup_confirmed=True,
+        **(dict(diagnostic=diagnostics[-1]) if diagnostics else {}))
 
 
 @owner_effect
@@ -1097,12 +1204,14 @@ def invoke(root, intent, max_seconds, *, on_process=None, audit_only=False):
         from . import generic_delivery
         if audit_only or error.code != generic_delivery.PREFLIGHT_FAILED:raise
         diagnostic = traceback.format_exc().encode()
-        _keep(leaf_output(root), dict(operation_id=bound['operation_id'],
-            phase='promote' if intent['action_kind'] == 'submit' else 'confirm'),
+        request = dict(operation_id=bound['operation_id'], phase='promote' if intent['action_kind'] == 'submit' else 'confirm')
+        reference = _keep(leaf_output(root), request,
             'preflight_failed', None, dict(stderr=(len(diagnostic), diagnostic[-MAX_LEAF_TAIL:])))
         # No leaf was dispatched for this accepted action. Confirmation still
         # cannot decide whether the original, earlier submit had an effect.
-        return _result(bound, 'failed' if intent['action_kind'] == 'submit' else 'unknown', error.code)
+        diagnostics, record_diagnostic = _diagnostic_recorder(root, dict(target=bound['target']), request)
+        record_diagnostic(dict(message=type(error.__cause__ or error).__name__ + ': ' + str(error.__cause__ or error), leaf_ref=reference))
+        return dict(_result(bound, 'failed' if intent['action_kind'] == 'submit' else 'unknown', error.code), diagnostic=diagnostics[-1])
     if audit_only:
         candidate_audit.validate_binding(root, intent)
     elif binding(root, job, handoff_state.read_sealed(root, step)) != bound:
@@ -1122,20 +1231,25 @@ def invoke(root, intent, max_seconds, *, on_process=None, audit_only=False):
                         return dict(_result(bound, 'audited', value['note']), cleanup_confirmed=value['cleanup_confirmed'])
                     continue
                 return dict(_result(bound, value['status'], value['note'], cleanup_confirmed=value['cleanup_confirmed']), failure_phase='audit',recovery=value.get('recovery','none'),**(dict(diagnostic=value['diagnostic']) if 'diagnostic' in value else {}))
+            phase_request = dict(request, phase=phase, target=spec['target'])
+            diagnostics, record_diagnostic = _diagnostic_recorder(root, spec, phase_request)
             try:
-                value = _call(spec, dict(request, phase=phase, target=spec['target']), remaining, on_process=on_process,
-                              evidence=leaf_output(root)) if remaining > 0 else None
+                value = _call(spec, phase_request, remaining, on_process=on_process,
+                              evidence=leaf_output(root), on_diagnostic=record_diagnostic)
             except DeliveryUnresolved as error:
                 if error.code != 'delivery_cleanup_unknown':raise
-                return _result(bound, 'unknown', 'cleanup_unknown', cleanup_confirmed=False)
+                if not diagnostics:record_diagnostic(dict(message=type(error).__name__ + ': ' + error.code))
+                return dict(_result(bound, 'unknown', 'cleanup_unknown', cleanup_confirmed=False), diagnostic=diagnostics[-1])
             if value is None:
+                if not diagnostics:record_diagnostic(dict(message='No adapter reply was returned for the original phase'))
                 result = _result(bound, 'failed' if phase == 'audit' else 'unknown', 'bounded_' + phase + '_unverified')
-                return dict(result, failure_phase='audit') if phase == 'audit' else result
-            if (not isinstance(value, dict) or set(value) != {'status', 'operation_id', 'candidate_id', 'artifact_ref', 'note'}
-                    or any(value.get(key) != request[key] for key in ('operation_id', 'candidate_id', 'artifact_ref'))
-                    or not isinstance(value['note'], str) or len(value['note'].encode()) > 1024):
+                return dict(result, diagnostic=diagnostics[-1], **(dict(failure_phase='audit') if phase == 'audit' else {}))
+            problem = _reply_problem(value, request, {'confirmed', 'failed', 'unknown'}, optional={'diagnostic'})
+            if problem:
+                record_diagnostic(dict(message=problem))
                 result = _result(bound, 'failed' if phase == 'audit' else 'unknown', 'invalid_' + phase + '_result')
-                return dict(result, failure_phase='audit') if phase == 'audit' else result
+                return dict(result, diagnostic=diagnostics[-1], **(dict(failure_phase='audit') if phase == 'audit' else {}))
+            if not diagnostics and 'diagnostic' in value:record_diagnostic(dict(message=value['diagnostic']))
             value=dict(value,candidate_id=bound['candidate_id'])
             if phase == 'audit' and value['status'] == 'audited':
                 if audit_only:
@@ -1144,5 +1258,6 @@ def invoke(root, intent, max_seconds, *, on_process=None, audit_only=False):
             if value['status'] not in ('confirmed', 'failed', 'unknown') or phase == 'audit' and value['status'] == 'confirmed':
                 result = _result(bound, 'failed' if phase == 'audit' else 'unknown', 'invalid_phase_result')
                 return dict(result, failure_phase='audit') if phase == 'audit' else result
-            return dict(value, cleanup_confirmed=True, **(dict(failure_phase=phase) if value['status'] == 'failed' else {}))
+            return dict(value, cleanup_confirmed=True, **(dict(diagnostic=diagnostics[-1]) if diagnostics else {}),
+                **(dict(failure_phase=phase) if value['status'] == 'failed' else {}))
     raise AssertionError('Delivery phase produced no bounded outcome')

@@ -564,8 +564,9 @@ def test_native_failure_owner_rechecks_current_original_before_offering_resume(r
     monkeypatch.setattr(controller.budget,'snapshot',lambda root:dict(max_tokens=100,
         seconds_remaining=0. if blocked=='budget' else 30.))
     stopped=controller.continuation.technical_stop(scene.root,job,scene.record,outcome)
-    assert stopped['recovery_available'] is (blocked is None)
-    assert stopped['supported_actions']==(['worker-resume'] if blocked is None else [])
+    available=blocked in {None,'managed_execution'}
+    assert stopped['recovery_available'] is available
+    assert stopped['supported_actions']==(['worker-resume'] if available else [])
     assert stopped['native_intent_ref']==contracts.record_ref(scene.record/'native-intent.json')
 
 
@@ -693,36 +694,6 @@ def test_runner_budget_recheck_rejects_changed_automatic_successor(accepted_with
     supplied = dict(scene.intent, automatic_recovery=dict(action='retry', source_attempt=9))
     with pytest.raises(ValueError, match='exact accepted intent'):
         budget._node_duration(scene.root, scene.job, supplied, scene.limits)
-
-
-@pytest.mark.parametrize('unknown, allowed', [([1], True), ([1, 2], False)])
-def test_automatic_admission_never_ignores_other_tasks_unknown_usage(tmp_path, monkeypatch, unknown, allowed):
-    from scidiscovery.research_loop import protocol
-    root = tmp_path / 'instance'
-    job = dict(step=1, role='H')
-    contracts.write(root / 'jobs/001.json', job)
-    decision = dict(action='retry', source_attempt=0)
-    policy = dict(max_observed_tokens=100, max_seconds=30.)
-    limits = dict(max_tokens=1000, max_seconds=100., seconds_remaining=100., advance_seconds=2.)
-    monkeypatch.setattr(protocol, 'require_current', lambda root, job: None)
-    monkeypatch.setattr(budget, 'final_a_barrier', lambda root: None)
-    monkeypatch.setattr(controller.continuation, 'automatic_decision', lambda root, step, *, inventory=None: decision)
-    monkeypatch.setattr(budget, '_attempt_consumption', lambda root, job, paths, **options: (10, 2.))
-    monkeypatch.setattr(budget, 'node_limits', lambda root, job, *, settings=None: policy)
-    monkeypatch.setattr(budget, '_observe_node_clock', lambda root: (limits, dict(boot_id='fixture')))
-    monkeypatch.setattr(controller.native, 'usage', lambda root: dict(unknown_steps=unknown,
-        blocking_unknown_steps=unknown, observed_tokens=10, accounted_tokens=10))
-    monkeypatch.setattr(budget.contracts, 'settings', lambda root, job=None: {})
-    monkeypatch.setattr(budget, 'node_mode', lambda root: 'soft')
-    monkeypatch.setattr(budget, 'delivery_reserve', lambda settings: dict(tokens=0, seconds=0., steps=0))
-    monkeypatch.setattr(budget, 'step_limit', lambda root: 5)
-    monkeypatch.setattr(budget, 'used_steps', lambda root: 1)
-    if allowed:
-        anchor = budget.accept_continuation(root, job, [], automatic_recovery=decision)
-        assert anchor['previous_tokens'] == 10 and anchor['previous_seconds'] == 2.
-    else:
-        with pytest.raises(budget.NodeBudgetUnavailable, match='worker_resume_budget_unavailable'):
-            budget.accept_continuation(root, job, [], automatic_recovery=decision)
 
 
 def test_waiting_recovery_remains_visible_in_existing_role_facts():

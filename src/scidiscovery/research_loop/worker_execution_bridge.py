@@ -288,7 +288,8 @@ def _exception_details(error):
 
 def _publish_diagnostic(server,error,submission_ref):
     """Publish troubleshooting views; failures never change execution facts."""
-    from . import contracts as c
+    from . import contracts as c,experiments as e
+    from scidiscovery.plugin_runtime.diagnostics import redact,exception_facts
     try:
         reference='D'+uuid.uuid4().hex
         original,public,frames=_exception_details(error)
@@ -311,17 +312,37 @@ def _publish_diagnostic(server,error,submission_ref):
         path=directory/(reference+'.json')
         if path.resolve()!=path or path.exists():return None
         source=[{key:clean(value,None) if isinstance(value,str) else value for key,value in frame.items()} for frame in frames]
-        c.write(path,dict(binding,note=clean(str(error),None),traceback=clean(public,None),
+        causes=exception_facts(error,layer='execution_bridge',action='submission',safe_only=True)['causes']
+        if isinstance(error,e.CallerError):causes[0]['message']=e.caller_feedback(error)['note']
+        causes=[dict(item,message=redact(clean(item['message'],2048))) for item in causes]
+        note='\n'.join(f"{item['type']}: {item['message']}" for item in causes)
+        public='\n'.join(f"{frame['module']}:{frame['line']} in {frame['function']}" for frame in source)
+        c.write(path,dict(binding,note=redact(clean(note,None)),traceback=public+'\n'+redact(clean(note,None)),
+            causes=causes,
             frames=source,purpose='Troubleshooting only; this diagnostic does not establish scientific evidence or execution acceptance.'))
         relative=path.relative_to(server.work).as_posix()
         return dict(reference=reference,path=relative,
-            read_hint='Read this task-relative JSON file on demand for the original exception chain and source frames. '
+            read_hint='Read this task-relative JSON file on demand for safe exception facts and source frames; private exception text remains in host originals. '
                 'Use it to diagnose this response; preserve its accepted/unknown state and never replay an unknown call.',
             **(dict(source_location=source[-1]) if source else {}))
     except Exception:return None
 
 
 def _with_diagnostic(server,response,error,submission_ref):
+    from . import experiments as e
+    from scidiscovery.plugin_runtime.diagnostics import redact,exception_facts
+    facts=exception_facts(error,layer='execution_bridge',action='submission',safe_only=True)
+    if isinstance(error,e.CallerError):facts['causes'][0]['message']=e.caller_feedback(error)['note']
+    note='\n'.join(f"{item['type']}: {item['message']}" for item in facts['causes'])
+    # The response must carry a useful cause even if diagnostic publication
+    # itself fails. Use the existing instance cleaner, never raw host text.
+    clean=getattr(server,'diagnostic_clean',None)
+    if callable(clean):
+        try:note=clean(note,2048)
+        except Exception:pass
+    note=redact(note)
+    response=dict(response,result=dict(response['result'],
+        public_error=dict(code=type(error).__name__,diagnostic=note)))
     diagnostic=_publish_diagnostic(server,error,submission_ref)
     if diagnostic is not None:
         response=dict(response,result=dict(response['result'],diagnostic=diagnostic))
@@ -375,7 +396,8 @@ def _execute(server, arguments, *, submission_ref=None, claim_binding=None):
     deadline=budget_limits.minimum(shared_deadline,
         time.clock_gettime(time.CLOCK_BOOTTIME)+config['max_seconds']+8)
     c.write(server.record/'bridge-operation.json',dict(boot_id=budget.clock_stamp()['boot_id'],deadline_boottime=deadline))
-    if server.stop.is_set():return _unknown()
+    if server.stop.is_set():return _unknown(note='The original task submission lifetime ended before command dispatch. '
+        'No command response was acquired; inspect the original submission and reconcile any original call without replay.')
     out=io.StringIO();err=io.StringIO()
     def trusted_launch(body,accepted,command,cwd):
         expected={key:value for key,value in config.items() if key!='execution_interface'}
@@ -424,10 +446,11 @@ def _execute(server, arguments, *, submission_ref=None, claim_binding=None):
     return dict(code=code,result=result)
 
 
-def _unknown():
+def _unknown(*, note=None):
     from . import managed_wait
     return dict(code=2,result=dict(status='unknown',
-        note='Preserve the original submission and reconcile its original call; no automatic replay',
+        note=note or 'The original submission has no verified response and terminal acknowledgement. '
+            'Preserve the submission and reconcile its original call; no automatic replay.',
         handoff=managed_wait.handoff(None,{},'run')))
 
 
@@ -580,15 +603,24 @@ def _verify_calls(config, calls, *, arguments=None, response=None, notes=()):
 
 
 def _pending_cache(response,calls):
-    result=_unknown();original=response.get('result',{})
-    result['result'].update({key:original[key] for key in ('diagnostic','related_diagnostics') if key in original})
+    result=_unknown(note='The retained response does not establish a terminal observation or submission retirement '
+        'for every original call. Reconcile those same calls; do not replay the submission.')
+    original=response.get('result',{})
+    # These are already public response fields. Keep the original cause even
+    # when its historical pending state cannot be asserted as current. Never
+    # reread diagnostics or turn a retained process returncode into acceptance.
+    result['result'].update({key:original[key] for key in ('error','public_error','diagnostic','related_diagnostics',
+        'terminal_reason','returncode','timed_out','cleanup') if key in original})
+    if isinstance(original.get('note'),str):
+        result['result']['note']=original['note']+' '+result['result']['note']
     reference=original.get('call_id')
     if reference is None and len(calls)==1:reference=calls[0]['call_id']
     if reference is not None:result['result']['call_id']=reference
     if 'state' in original:result['result']['state']='unknown'
     if isinstance(original.get('calls'),list):
         result['result']['calls']=[dict(
-            {key:row[key] for key in ('call_id','mechanism_ref') if key in row},status='unknown')
+            {key:row[key] for key in ('call_id','mechanism_ref','error','public_error','note','diagnostic',
+                'related_diagnostics','terminal_reason','returncode','timed_out','cleanup') if key in row},status='unknown')
             for row in original['calls']]
     return result
 
@@ -676,7 +708,8 @@ def _handle(server, raw, *, retained=False):
                 _publish(response_path,_encoded(response))
                 c.write(outcome,dict(submission=e.proof(claim/'binding.json'),response=e.proof(response_path),calls=calls,
                     **(dict(notes=note_proofs) if note_proofs else {})))
-            else:response=_unknown()
+            else:response=_unknown(note='The submission reference was already claimed, but its original response and '
+                'verified outcome acknowledgement are incomplete. Inspect the original claim and reconcile the same call; do not replay.')
         else:
             _publish(claim/'submit.json',raw)
             binding=dict(step=server.client['step'],attempt=server.client['attempt'],
@@ -698,7 +731,8 @@ def _handle(server, raw, *, retained=False):
                             'Read earlier retained files from the assigned inputs/history node index and its material IDs. '
                             'Preserve any existing unknown submission and reconcile it with its original owner. '
                             'Do not resubmit the earlier experiment.',error='call_outside_current_task')
-                if retained:response=_unknown()
+                if retained:response=_unknown(note='This submission was present when the bridge started, without a verified '
+                    'original response acknowledgement. Preserve its exact reference and reconcile the original call; do not replay.')
                 elif isinstance(request['arguments'],list) and request['arguments'][:1]==['note']:
                     original_claim=_note_claim_binding(binding,e.proof(claim/'binding.json'),reference)
                     response=_execute(server,request['arguments'],submission_ref=reference,claim_binding=original_claim)
@@ -1121,8 +1155,16 @@ def main(argv=None):
         else:
             response=client(arguments[1],scientific)
     except e.CallerError as error:response=dict(code=2,result=e.caller_feedback(error))
-    except (OSError,ValueError):
-        response=dict(code=3,result=dict(status='unknown',note='Scientific submission result is unavailable; preserve original calls'))
+    except (OSError,ValueError) as error:
+        from scidiscovery.plugin_runtime.diagnostics import redact,exception_facts
+        # The thin client has no host configuration. Reuse the existing pure
+        # path/credential redaction without resolving private task bindings.
+        cause=(exception_facts(error,layer='execution_bridge',action='client',safe_only=True)['causes'][0]['message']
+            if isinstance(error,OSError) else str(error))
+        note=redact(f'{type(error).__name__}: {cause}')[:2048]
+        response=dict(code=3,result=dict(status='unknown',
+            note=note+'. Preserve the original submission reference; reconcile its response and original call without replay.',
+            public_error=dict(code=type(error).__name__,diagnostic=note)))
     if (arguments[2:3]!=['note'] and response['result'].get('status') in {'unknown','integrity_error','caller_error'}
             and not isinstance(response['result'].get('handoff'),dict)):
         from . import managed_wait

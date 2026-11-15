@@ -35,7 +35,7 @@ MAX_BUNDLE_FILES = 128
 
 
 def task_shape(profile):
-    """The three explicit local cohort shapes; no core task dispatch exists."""
+    """Explicit original task inputs and delivery targets; no core dispatch."""
     if profile == "symbolic-regression":
         return dict(runtime="python", argv=[CONTAINER_PYTHON, "-B", "-u"],
             public_files=[("/app/regressor.py", "regressor.py")],
@@ -44,12 +44,41 @@ def task_shape(profile):
         return dict(runtime="shell", argv=["/usr/bin/Rscript", "--vanilla"],
             public_files=[("/root/project/" + name, name) for name in
                 ("starter_code.R", "helper_functions.R", "evaluation_contract.md", "run_public_check.R")],
-            artifact="/root/project", bundle=True)
+            artifact="/root/project", bundle=True, bundle_files={name: "/root/project/" + name
+                for name in ("starter_code.R", "helper_functions.R")})
     if profile == "small-area-equivalence":
         return dict(runtime="python", argv=[CONTAINER_PYTHON, "-B", "-u"],
             public_files=[("/root/" + name, name) for name in
                 ("draw_contract.py", "task_contract.json", "validate_submission.py")],
             artifact="/app/small_area_submission", bundle=True)
+    if profile == "diag-chipseq":
+        return dict(runtime="python", argv=[CONTAINER_PYTHON, "-B", "-u"],
+            public_files=[], artifact="/app/output", bundle=True,
+            bundle_files={name: "/app/output/" + name for name in
+                ("sample_qc.tsv", "experiment_summary.tsv", "peak_effects.tsv")})
+    if profile == "genomic-model-ranking":
+        return dict(runtime="python", argv=[CONTAINER_PYTHON, "-B", "-u"],
+            public_files=[], artifact="/app/submission", bundle=True,
+            bundle_files={name: "/app/submission/" + name for name in
+                ("predictions.csv", "model_ranking.json", "predict.py")})
+    if profile == "eeg-erp-recovery":
+        return dict(runtime="python", argv=[CONTAINER_PYTHON, "-B", "-u"],
+            public_files=[("/app/data/metadata.json", "metadata.json")],
+            artifact="/app/results", bundle=True,
+            bundle_files={name: "/app/results/" + name for name in
+                ("erp_features.csv", "erp_waveforms.csv", "qc_report.json")})
+    if profile == "ode-law-discovery":
+        return dict(runtime="python", argv=["/usr/bin/python3", "-B", "-u"],
+            public_files=[("/data/" + name, name) for name in
+                ("metadata.json", "grammar.json", "check_submission.py")],
+            artifact="/results", bundle=True,
+            bundle_files={name: "/results/" + name for name in
+                ("equations.json", "predictions.csv", "report.md")})
+    if profile == "xrd-multiphase-qpa":
+        return dict(runtime="python", argv=[CONTAINER_PYTHON, "-B", "-u"],
+            public_files=[("/workspace/data/" + name, name) for name in
+                ("grain_size_um.json", "internal_standard.json", "instrument.json", "xrf.json")],
+            artifact="/workspace/output/results.csv", bundle=False)
     raise ValueError("unsupported explicit task_profile")
 
 
@@ -84,6 +113,50 @@ def task_navigation(profile):
             "resources. Confirmed regular files are published under /app/small_area_submission. "
             "Python's standard-library tarfile can create it. Do not put task_contract.json or draw_contract.py in the TAR: their original container "
             "bytes remain untouched and Harbor collects them under the original task contract.\n")
+    if profile == "diag-chipseq":
+        return common + ("Execute Python entries; the original environment also provides R, which authored "
+            "Python code may invoke as a subprocess. Public inputs remain at /app/data/sample_metadata.tsv, "
+            "/app/data/host_ip_counts.tsv, /app/data/spikein_ip_counts.tsv, "
+            "/app/data/input_reference_counts.tsv, /app/data/input_reference_region_counts.tsv and "
+            "/app/data/peak_metadata.tsv. No public inputs are copied to the host public directory. "
+            "Nominate and deliver one TAR artifact containing exactly the regular files sample_qc.tsv, "
+            "experiment_summary.tsv and peak_effects.tsv at the archive root. Their exact confirmed bytes "
+            "are published to /app/output/sample_qc.tsv, /app/output/experiment_summary.tsv and "
+            "/app/output/peak_effects.tsv, respectively.\n")
+    if profile == "genomic-model-ranking":
+        return common + ("Execute Python entries. Public inputs remain at /app/data/examples.csv, "
+            "/app/data/candidate_scores.csv and /app/data/baseline_evaluation.csv. No public inputs are "
+            "copied to the host public directory. Nominate and deliver one TAR artifact containing exactly "
+            "the regular files predictions.csv, model_ranking.json and predict.py at the archive root. "
+            "Their exact confirmed bytes are published to /app/submission/predictions.csv, "
+            "/app/submission/model_ranking.json and /app/submission/predict.py, respectively. Preserve "
+            "the original task's predict.py command interface.\n")
+    if profile == "eeg-erp-recovery":
+        return common + ("Execute Python entries. Public inputs remain at /app/data/eeg.npy, "
+            "/app/data/stimulus_trigger.npy, /app/data/events.tsv, /app/data/channels.tsv, "
+            "/app/data/metadata.json and /app/data/dev_reference_features.csv. The host metadata.json "
+            "is an exact copy of /app/data/metadata.json; the other inputs stay in the container. "
+            "Nominate and deliver one TAR artifact containing exactly the regular files erp_features.csv, "
+            "erp_waveforms.csv and qc_report.json at the archive root. Their exact confirmed bytes are "
+            "published to /app/results/erp_features.csv, /app/results/erp_waveforms.csv and "
+            "/app/results/qc_report.json, respectively.\n")
+    if profile == "ode-law-discovery":
+        return common + ("Execute Python entries with /usr/bin/python3. Public inputs remain at /data/train_trajectories.csv, "
+            "/data/validation_trajectories.csv, /data/test_initial_conditions.csv, /data/metadata.json, "
+            "/data/grammar.json and /data/check_submission.py. Host metadata.json, grammar.json and "
+            "check_submission.py are exact copies of those original /data files; trajectories stay in the "
+            "container. Nominate and deliver one TAR artifact containing exactly the regular files "
+            "equations.json, predictions.csv and report.md at the archive root. Their exact confirmed "
+            "bytes are published to /results/equations.json, /results/predictions.csv and /results/report.md, "
+            "respectively.\n")
+    if profile == "xrd-multiphase-qpa":
+        return common + ("Execute Python entries. Public inputs remain under /workspace/data/patterns/ "
+            "and /workspace/data/cifs/, and at /workspace/data/grain_size_um.json, "
+            "/workspace/data/internal_standard.json, /workspace/data/instrument.json and "
+            "/workspace/data/xrf.json. Host grain_size_um.json, internal_standard.json, instrument.json "
+            "and xrf.json are exact copies from those original container paths; patterns and CIFs stay "
+            "in the container. Nominate and deliver the retained results.csv itself as the artifact. "
+            "Its exact confirmed bytes go to /workspace/output/results.csv.\n")
     raise ValueError("unsupported explicit task_profile")
 
 
@@ -128,6 +201,7 @@ def bundle_delivery_files(artifact, profile, destination, *, context=None):
     shape = task_shape(profile)
     if not shape["bundle"]:
         raise ValueError("this task delivers its single original file directly")
+    exact_files = shape.get("bundle_files")
     destination = Path(destination)
     with Path(artifact).open("rb") as raw, tarfile.open(
             fileobj=_ArchiveReader(raw, context), mode="r:*") as archive:
@@ -142,8 +216,8 @@ def bundle_delivery_files(artifact, profile, destination, *, context=None):
                     or path.as_posix() != name or any(part in {"", ".", ".."} for part in name.split("/"))
                     or len(name.encode("utf-8")) > 4096):
                 raise ValueError("delivery TAR contains an invalid relative path")
-            if profile == "highdim-mediation-debiasing":
-                allowed = not item.isdir() and name in {"starter_code.R", "helper_functions.R"}
+            if exact_files is not None:
+                allowed = not item.isdir() and name in exact_files
             else:
                 allowed = path.parts[0] == "small_area_submission" and (item.isdir() or len(path.parts) >= 2)
             if not allowed:
@@ -158,9 +232,8 @@ def bundle_delivery_files(artifact, profile, destination, *, context=None):
             selected.append((item, path))
         if len(selected) > MAX_BUNDLE_FILES:
             raise ValueError("delivery TAR exceeds its file count bound")
-        expected = {"starter_code.R", "helper_functions.R"}
-        if profile == "highdim-mediation-debiasing" and names != expected:
-            raise ValueError("delivery TAR must contain both declared R files")
+        if exact_files is not None and names != set(exact_files):
+            raise ValueError("delivery TAR must contain every declared task artifact file")
         if profile == "small-area-equivalence" and "small_area_submission/solve.py" not in names:
             raise ValueError("delivery TAR must include small_area_submission/solve.py")
         if any(PurePosixPath(name).parent.as_posix() in names or
@@ -190,9 +263,8 @@ def bundle_delivery_files(artifact, profile, destination, *, context=None):
             if size != item.size:
                 raise ValueError("delivery TAR file is incomplete")
             target.chmod(0o600 | (item.mode & 0o111))
-            original = (PurePosixPath("/root/project") / path if profile == "highdim-mediation-debiasing"
-                        else PurePosixPath("/app") / path)
-            delivered.append((target, original.as_posix()))
+            original = exact_files[path.as_posix()] if exact_files is not None else str(PurePosixPath("/app") / path)
+            delivered.append((target, original))
     context.remaining_seconds()
     return delivered
 
@@ -472,7 +544,7 @@ async def bind_main_container(environment, private_root, task_profile="symbolic-
             probe += ("import numpy,scipy,sklearn; "
                 "assert (numpy.__version__,scipy.__version__,sklearn.__version__)==('2.0.0','1.14.0','1.5.0'); ")
         probe += "print('scid-original-environment-ok')"
-        probe_argv = [CONTAINER_PYTHON, "-I", "-c", probe]
+        probe_argv = [shape["argv"][0], "-I", "-c", probe]
     try:
         checked = await _command([*engine, "exec", "--user", user, container_id,
             *probe_argv], timeout=15)

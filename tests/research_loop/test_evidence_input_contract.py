@@ -24,11 +24,11 @@ def test_selection_contract_exposes_exact_history_ids_and_deferred_input_binding
     instructions = c.response_instructions(dict(role=role))
     text = instructions['stage_response' if role == 'W' else 'implementation_reuse']
     if role == 'W':
-        assert 'implementation_selection:null=keep;[]=clear;IDs=inputs.' in text
+        assert 'implementation_selection: null keeps the current inputs, [] clears them, and a list of IDs selects those.' in text
     else:
         assert text.count(c.IMPLEMENTATION_REUSE) == 1
-        assert 'null=keep; []=clear;' in text
-        assert 'current/history IDs=next-node inputs' in text
+        assert 'null keeps the current selection, [] clears it' in text
+        assert 'a list of current or history IDs selects those' in text
     assert 'implementation_selection' not in c.result_schema(role)['required']
 
 
@@ -65,4 +65,4 @@ def test_repair_projects_existing_terminal_status_without_reopening_source(
     assert 'terminal history, not lifecycle restoration' in observation['scope']
     assert 'PRIVATE-' not in json.dumps(public)
     assert job == saved
-    assert 'exact scientific observation' in guidance.WORK_UNITS['repair']
+    assert 'Repair the exact observation' in guidance.WORK_UNITS['repair']

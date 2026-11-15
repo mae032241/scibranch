@@ -192,7 +192,7 @@ def test_bounded_multibyte_brief_preserves_omissions_and_no_host_bindings(sealed
     raw = checkpoint._bytes(view)
     assert len(raw) <= checkpoint.MAX_BRIEF_BYTES and view['truncated']
     assert len(view['direct_files']) + view['omitted_files'] == len(saved['materials'])
-    assert view['omitted_files'] > 0
+    assert view['omitted_summary']==1 and view['omitted_understanding']==1
     assert str(root) not in raw.decode() and 'sha256' not in raw.decode() and 'stage_owner' not in raw.decode()
     assert {path: path.read_bytes() for path in before} == before
 
@@ -207,6 +207,47 @@ def test_json_escaping_is_bounded_even_without_direct_files(fragment):
     assert view['truncated'] and view['omitted_limitations'] > 0
     assert view['direct_files'] == [] and view['omitted_files'] == 0
     assert view['science_status'] == 'present'
+
+
+def test_checkpoint_keeps_complete_short_claim_advice_and_labelled_unsealed_memory_rows(fragment,monkeypatch):
+    root,job,record=fragment
+    limits=['Only this public split; target performance remains unknown.']
+    advice=dict(action='Change initialization',reason='The current failure is limited to zero initialization')
+    science(record,summary='A conditional failure was observed.',scientific_result='未完成。'*3000,
+        limitations=limits,research_memory=dict(question='Does nonzero initialization retain the effect?',
+            next_step=advice,candidates=[dict(candidate='unaccepted',evidence=[dict(ref='inputs/private/unbound.json')])],
+            clues=[dict(limited_negative='Failure occurred only at zero initialization',applicability='This optimizer only',
+                evidence=[dict(ref='inputs/private/counterevidence.json',relation='opposes',note='Conditional failure')])]))
+    saved=capture_fragment(root,job,record)
+    def no_original_read(*args,**kwargs):raise AssertionError('Saved brief must consume accepted values only')
+    monkeypatch.setattr(c,'read',no_original_read)
+    monkeypatch.setattr(c,'regular',no_original_read)
+    view=checkpoint.brief(checkpoint=saved)
+    assert view['scientific_summary']=='A conditional failure was observed.' and view['limitations']==limits
+    assert view['current_understanding'] is None and view['omitted_understanding']==1
+    assert view['question']=='Does nonzero initialization retain the effect?' and view['next_step']==advice
+    memory=saved['resume_brief']
+    # Unsealed rows travel whole, as authored, under one unverified-scope label.
+    assert view['candidates']==[dict(candidate='unaccepted',evidence=[dict(ref='inputs/private/unbound.json')])]
+    assert view['clues'][0]['limited_negative']=='Failure occurred only at zero initialization'
+    assert view['clues'][0]['applicability']=='This optimizer only'
+    assert view['omitted_candidates']==0 and view['omitted_clues']==0
+    assert view['truncated']
+    assert 'never sealed' in view['memory_scope'] and 'not verified' in view['memory_scope']
+    assert memory==view
+    assert len(checkpoint._bytes(view))<=checkpoint.MAX_BRIEF_BYTES
+    view['limitations'].append('Later edit')
+    assert checkpoint.brief(checkpoint=saved)['limitations']==limits
+
+
+def test_checkpoint_cannot_keep_a_conclusion_after_omitting_its_large_limitations(fragment):
+    root,job,record=fragment
+    science(record,summary='A superficially strong conclusion.',scientific_result='A superficially strong result.',
+        limitations=['仅这些条件适用。'*2000])
+    view=checkpoint.brief(checkpoint=capture_fragment(root,job,record))
+    assert view['scientific_summary'] is None and view['current_understanding'] is None
+    assert view['limitations']==[] and view['omitted_limitations']==1
+    assert view['omitted_summary']==1 and view['omitted_understanding']==1
 
 
 def test_only_sealed_terminal_outputs_are_archived_not_drafts_scratch_or_ancestor_inputs(sealed_fragment):
@@ -290,8 +331,11 @@ if role=='W':
         (work/'artifacts/current.txt').write_text('later fragment result')
         assert 'work/science-resume.json' in prompt or case in {'missing','failure'}
         if 'work/science-resume.json' in prompt:
-            packet=work/'work/science-resume.json';assert len(packet.read_bytes())<=4096
-            assert json.loads(packet.read_text())['science_status']=='present'
+            packet=work/'work/science-resume.json';assert len(packet.read_bytes())<=16384
+            # A fragment brief follows authored science; a new-context reentry
+            # after a failure carries the stopped attempt's missing science.
+            assert json.loads(packet.read_text())['science_status']==(
+                'present' if case not in {'missing','failure'} else 'missing')
     if number==0 and case=='failure':
         print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'cached_input_tokens':3,'output_tokens':4}}),flush=True)
         sys.exit(7)
@@ -357,7 +401,7 @@ def test_internal_runner_two_fragments_keep_one_w_stage_and_original_call(intern
     root = internal_fragment_instance(context=context)
     result=fragment_run(root,context)
     if context=='same_session':
-        assert result['status']=='output_repair_unavailable',result
+        assert result['status']=='recovery_unavailable',result
         assert result['reason']=='worker_resume_metadata_unavailable',result
         record=execution.origin(root,1)
         assert len(execution.records(root,1))==1

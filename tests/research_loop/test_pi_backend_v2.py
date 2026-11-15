@@ -925,9 +925,6 @@ def installed_pi_fixture(tmp_path, monkeypatch, record_property):
     agent = tmp_path/'fixture-agent'; agent.mkdir(mode=0o700)
     monkeypatch.setenv('PI_CODING_AGENT_DIR', str(agent)); monkeypatch.setenv('PI_OFFLINE', '1')
     monkeypatch.setenv('NO_PROXY', '127.0.0.1,localhost')
-    version = subprocess.run([launcher, '--version'], env=dict(os.environ), cwd=tmp_path,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=4, check=True)
-    record_property('pi_version', version.stdout.decode().strip())
     return launcher, agent
 
 

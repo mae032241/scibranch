@@ -27,7 +27,7 @@ def prepare(tmp_path, advice=guidance.ADVISORY_WORKER_FIRST, *, research_strateg
 
 def test_only_current_role_literal_is_delivered_and_retained_bytes_are_stable(tmp_path,monkeypatch):
     root=prepare(tmp_path);stored=c.settings(root)['role_guidance']
-    assert sum(len(text.encode()) for text in stored.values())<=2560
+    assert sum(len(text.encode()) for text in stored.values())<=guidance.MAX_BYTES
     assert 'exp run' not in stored['W'] and 'lineage-status' not in stored['W']
     for step,role in enumerate(['H','W','A','E'],1):
         job,work,record=finish(root,step,role,[step-1] if step>1 else [])
@@ -40,7 +40,7 @@ def test_only_current_role_literal_is_delivered_and_retained_bytes_are_stable(tm
         assert prompt.count(stored[role]) == 1
         if role == 'H':
             assert stored['H'] in prompt
-            assert 'alternative mechanisms' in prompt and 'W' in prompt
+            assert 'mechanisms, representations or decompositions W has not considered' in prompt and 'W' in prompt
             assert job['role_purpose_instruction']==guidance.role_contract(job)
         assert 'scientific_work_unit' not in schema['properties']
         originals={p:p.read_bytes() for p in (root/'jobs'/f'{step:03d}.json',work/'science-task.json',record/'result-identity.json')}
@@ -80,11 +80,17 @@ def test_author_and_formal_review_requests_exclude_ordinary_batch_planning(tmp_p
         assert 'stage_intent=decision' in prompt
         assert 'no consultation, handoff or continued work' in prompt
         assert 'no experiment/training/refinement/submission/replay/backend query/collection' in prompt
+        if role == 'W':
+            assert 'Read science-task.json' in prompt
+            assert 'State the conditions under which each negative result holds' in task['reading_order']
+            assert 'keep evidence used to adapt the method separate from evidence used for the final claim' in task['reading_order']
     else:
         assert 'Do not edit the subject' in prompt
+        assert 'Read science-task.json and exact reviewed inputs' in prompt
+        assert 'Assess evidence independently before requester explanations' in prompt
 
 
-@pytest.mark.parametrize('bad',[{},dict(guidance.ADVISORY_WORKER_FIRST,X='unexpected'),{**guidance.ADVISORY_WORKER_FIRST,'H':''},{**guidance.ADVISORY_WORKER_FIRST,'H':'机'*1000}])
+@pytest.mark.parametrize('bad',[{},dict(guidance.ADVISORY_WORKER_FIRST,X='unexpected'),{**guidance.ADVISORY_WORKER_FIRST,'H':''},{**guidance.ADVISORY_WORKER_FIRST,'H':'机'*guidance.MAX_BYTES}])
 def test_invalid_or_oversized_guidance_does_not_prepare(tmp_path,bad):
     with pytest.raises(ValueError):prepare(tmp_path,bad)
     assert not (tmp_path/'instance').exists()

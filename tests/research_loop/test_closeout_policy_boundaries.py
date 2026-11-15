@@ -44,11 +44,18 @@ def test_h_wait_without_pending_enters_one_final(tmp_path, monkeypatch):
     assert not (root / 'jobs/002.json').exists() and not budget.closeout_state(root)['actions']
 
 
-def test_h_wait_with_pending_preserves_wait_without_final(tmp_path, monkeypatch):
+def test_h_wait_with_unresolved_original_returns_one_final_author(tmp_path, monkeypatch):
     from test_history_handoff import finish
     root = _policy_scene(tmp_path)
-    finish(root, 1, 'H', [], action='wait')
+    _,_,record=finish(root, 1, 'H', [], action='wait')
+    original=(record/'science-output.json').read_bytes()
     monkeypatch.setattr(budget, 'execution_blocked', lambda root, **kwargs: True)
-    monkeypatch.setattr(controller, '_run_final', lambda *args: pytest.fail('Pending original cannot grant FINAL'))
-    assert controller.run(root)['status'] == 'wait'
-    assert budget.closeout_state(root)['begin'] is None and not (root / 'jobs/002.json').exists()
+    calls=[]
+    monkeypatch.setattr(controller,'_run_final',lambda root,begin,*,sources=None:
+        calls.append(begin) or dict(status='final_boundary'))
+    assert controller.run(root)['status']=='final_boundary'
+    begin=budget.closeout_state(root)['begin']
+    assert calls==[begin] and begin['mode']=='final' and begin['source_cutoff']==1
+    assert begin['first_step']==2 and begin['stop_reason']=='scientific_wait'
+    assert (record/'science-output.json').read_bytes()==original
+    assert not (root/'jobs/002.json').exists() and not budget.closeout_state(root)['actions']

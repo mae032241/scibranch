@@ -79,7 +79,13 @@ def live(root, job):
     result = dict(version=VERSION, status='unavailable', calls=[], counts=None, omitted_count=None,
         coverage='unavailable', observed_at=None, budget=advisory,
         limitation='Budget notification capability is reported separately; advice is also available on explicit query. Unmanaged work is not covered.')
-    config = c.settings(root).get('history_observer')
+    settings=c.settings(root)
+    config = settings.get('history_observer')
+    def unavailable(error, operation):
+        from . import public_output
+        clean=public_output.cleaner(root,settings)
+        return dict(result,public_error=dict(code=type(error).__name__,
+            diagnostic=clean(f'{operation}: {type(error).__name__}: {error}',2048)))
     registered=job.get('experiment_interface_version')==1
     if job.get('live_feedback_version') != VERSION or (not registered and (config is None or config.get('contract_version') != 2)):
         return result
@@ -90,8 +96,8 @@ def live(root, job):
     task = c.record_ref(root / 'jobs' / f'{job["step"]:03d}.json')
     try:
         intent = c.read(c.regular(intent_path))
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        return result
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        return unavailable(error,'Original live-feedback intent could not be decoded')
     except (OSError, ValueError, RecursionError) as error:
         raise history.ObserverIntegrityError('Live feedback original intent cannot be read') from error
     if not isinstance(intent, dict) or intent.get('task_ref') != task:
@@ -142,6 +148,7 @@ def live(root, job):
         if registered:
             shapes += tuple(fields | {'returncode', 'result'} for fields in shapes)
             shapes += tuple(fields | {'native_state'} for fields in shapes)
+            shapes += tuple(fields | {'public_error'} for fields in shapes)
         for row in value['calls']:
             retired = (registered and isinstance(row, dict) and set(row) == {'call_id', 'status', 'candidate_id'}
                 and row['status'] == 'not_submitted' and row['candidate_id'] is None)
@@ -156,6 +163,8 @@ def live(root, job):
             if 'result' in row and (not registered or row['returncode'] is not None and type(row['returncode']) is not int
                     or not isinstance(row['result'],dict)):
                 raise ValueError('Registered result observation is malformed')
+            if 'public_error' in row and not isinstance(row['public_error'],dict):
+                raise ValueError('Registered public error observation is malformed')
             if 'mechanism_ref' in row:
                 if not isinstance(row['mechanism_ref'],str):
                     raise history.ObserverIntegrityError('Progress mechanism identity is malformed')
@@ -173,8 +182,8 @@ def live(root, job):
             raise ValueError('Progress observation exceeds byte bound')
     except history.ObserverIntegrityError:
         raise
-    except (OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired):
-        return result
+    except (OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired) as error:
+        return unavailable(error,'Live execution feedback could not be observed')
     result.update(status='observed', **{key: value[key] for key in ('calls', 'counts', 'omitted_count', 'coverage', 'observed_at')})
     result['qualification'] = 'Completion metadata only; source/model integrity, audit and target suitability are not established.'
     return result

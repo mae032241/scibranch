@@ -1033,6 +1033,8 @@ class Codex(Backend):
                     failure=dict(category='permanent' if code in {-32700,-32600,-32601,-32602} else 'unknown',
                         event_type='error',codes=['native_rpc_rejected'],statuses=[],retry_after_seconds=None,
                         message_patterns=[],not_accepted=rejection['not_accepted'],rpc_code=code,submission_stage=stage)
+                    cause=native_recovery.classify(value)
+                    failure.update({key:cause[key] for key in ('message','message_truncated') if key in cause})
                     return dict(failed=True,failure=failure,terminal_failure=False)
             return dict(failed=True, failure=native_recovery.classify(value),terminal_failure=kind!='error')
         if isinstance(kind,str) and kind.startswith(('turn.','item.','thread.')):

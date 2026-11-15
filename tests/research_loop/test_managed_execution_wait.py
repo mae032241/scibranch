@@ -163,8 +163,10 @@ if role=='W':
    (work/'work/final-handoff.json').write_text(json.dumps(handoff))
  else:
   assert (app_server or thread in args) and (work/'work/original-call').exists()
-  repair='Fix diagnosed JSON/layout only' in prompt
-  if not repair:assert 'Same task/scope/permissions/budget' in prompt
+  repair='Fix only the JSON or layout problem diagnosed below and return the complete JSON.' in prompt
+  if not repair:
+   assert 'This continues the same task, with the same scope, permissions and budget.' in prompt
+   assert 'Do not rerun an accepted call or one whose outcome is unknown.' in prompt
   (work/'work/wake-prompt').write_text(prompt)
   packet=json.loads((work/'work/execution-results.json').read_text())
   assert len(packet['executions'])==1
@@ -402,7 +404,7 @@ def test_default_cli_completion_wake_keeps_distinct_followup_execution_under_ori
     assert (work/'work/consumed-result').read_text()=='known_success'
     assert (work/'work/new-call-accepted').read_text()!=call
     prompt=(work/'work/wake-prompt').read_text()
-    assert 'continue original W work' in prompt and 'Read work/execution-results.json' in prompt
+    assert 'continue your original work' in prompt and 'Read work/execution-results.json' in prompt
     assert 'Output-only:' not in prompt
     assert 'handoff.action' in prompt
     assert result['reason']=='scientific_delivery_declined'
@@ -487,6 +489,7 @@ def test_default_rpc_temporary_failure_after_result_read_never_replays_wake_or_m
     assert intent['budget_slice']['previous_tokens']==12
     failed=c.read(chain[1]/'native-outcome.json')
     assert failed['native_failure']['category']=='unknown' and failed['native_failure']['not_accepted'] is False
+    assert failed['native_failure']['rpc_code']==-32000 and failed['native_failure']['submission_stage']==3
     assert failed['terminal_observed'] is False
     assert all(diagnostic[key]==value for key,value in failed['technical_diagnostic'].items())
     assert diagnostic['budgets_preserved'] is True
@@ -513,7 +516,7 @@ def test_output_only_without_explicit_wake_diagnoses_before_waiting_for_terminal
     root,_=standard_instance(tmp_path,monkeypatch,wake=wake)
     original=(root/'settings.json').read_bytes()
     reply=run_cli(root);result=json.loads(reply.stdout)
-    assert reply.returncode==2 and result['status']=='output_repair_unavailable',result
+    assert reply.returncode==2 and result['status']=='recovery_unavailable',result
     assert result['reason']=='worker_execution_wake_unauthorized'
     current=accepted_budget.read(root).current_job
     step=current['step'];assert (step,current['role'])==(1,'W')
@@ -617,6 +620,80 @@ def test_persisted_wake_intent_without_process_is_unknown_and_never_relaunched(t
     assert result['status']=='native_outcome_unsealed' and (current/'native-intent.json').read_bytes()==before
     assert len(execution.records(root,1))==2 and len(e.Records(config).calls())==1
     assert (c.workspace(root,1)/'work/launches').read_text()=='exec\n'
+
+
+@pytest.mark.parametrize('fault,reason,code',[
+    ('unknown','managed_execution_status_unknown','original_state_unknown'),
+    ('query-error','managed_execution_operation_failed','OSError'),
+    ('returned-error','managed_execution_status_unknown','BackendError'),
+    ('large-returned-error','managed_execution_status_unknown','BackendError'),
+    ('unverified-terminal','managed_execution_terminal_unverified','terminal_observation_unverified'),
+])
+def test_wait_uncertainty_hands_original_and_real_error_to_next_agent_without_wake(
+        tmp_path,composed_registry,monkeypatch,fault,reason,code):
+    import errno
+    from scidiscovery.research_loop import checkpoint, managed_wait, runtime
+    root,_=standard_instance(tmp_path,monkeypatch,adaptive_batches=1)
+    config,call=stop_at_waiting(root)
+    record=execution.origin(root,1);records=e.Records(config);directory=records.directory(call)
+    originals={path:path.read_bytes() for path in (
+        record/'native-intent.json',record/'native-outcome.json',record/'science-output.json',
+        record/'checkpoint.json',record/'execution-wait.json',directory/'accepted.json',directory/'submission.json')}
+    before=budget.snapshot(root);meter=accepted_budget.usage(root)
+    adapter=e.load(config)
+    if fault=='unknown':
+        backend=directory/'backend-accepted.json';value=c.read(backend)
+        value['state']='unknown';c.write(backend,value)
+    elif fault=='query-error':
+        def failed(*args,**kwargs):raise OSError(errno.EIO,'Synthetic original status observation failed')
+        monkeypatch.setattr(type(adapter),'status_details',failed)
+    elif fault in {'returned-error','large-returned-error'}:
+        diagnostic=('The original backend lookup returned its exact retained transport error' if fault=='returned-error'
+            else 'The original backend lookup failed: '+('"\\\x01中文'*2000))
+        monkeypatch.setattr(type(adapter),'status_details',lambda *args,**kwargs:dict(
+            state='unknown',call_id=call,public_error=dict(code='BackendError',
+                diagnostic=diagnostic,returncode=0,cleanup_confirmed=True,transport_complete=False)))
+    else:
+        adapter.complete(call)
+        monkeypatch.setattr(e,'record_observation',lambda *args,**kwargs:None)
+    monkeypatch.setattr(runtime,'start',lambda *args,**kwargs:pytest.fail('Uncertain original must not be replayed or woken'))
+    managed_wait.wait_and_wake(root,1)
+    job=c.read(root/'jobs/001.json')
+    ended=checkpoint.stage_end(root,job,record)
+    assert ended['reason']==reason
+    error=ended['public_error']
+    assert error['call_id']==call and error['code']==code and error['diagnostic']
+    if fault=='returned-error':assert 'exact retained transport error' in error['diagnostic']
+    if fault in {'returned-error','large-returned-error'}:
+        assert error['returncode']==0 and error['cleanup_confirmed'] is True
+        assert error['transport_complete'] is False
+    if fault=='large-returned-error':
+        assert len(checkpoint._bytes(error))<=4096
+        assert error.get('diagnostic_truncated') is True
+    seal=c.read(record/'result-identity.json')
+    assert seal['control_outcome']['execution_wait_error']==error
+    fact=c.read(root/seal['observations']['path'])['managed_calls'][0]
+    assert fact['call_id']==call and fact['status']=='unknown'
+    if fault=='unverified-terminal':
+        # Raw provider receipts may exist without a qualified observation.
+        # Retain those originals without promoting them to terminal science.
+        assert fact['completed'] is not None
+        assert not fact.get('observation') and not fact.get('outputs')
+    else:
+        assert fact['completed'] is None and fact['terminal'] is None
+    result=c.read(record/'result.json')
+    route=controller._route(root,1,'W',result,job,None,1)
+    assert route.role=='A'
+    c.build_job(root,2,route.role,route.parents,instruction=route.instruction,
+        evidence_return=route.evidence_return)
+    packet=c.read(c.workspace(root,2)/'science-task.json')
+    assert call in json.dumps(packet) and code in json.dumps(packet)
+    assert len(execution.records(root,1))==1 and len(records.calls())==1
+    assert not (directory/'execution-observation.json').exists()
+    assert {path:path.read_bytes() for path in originals}==originals
+    assert (c.workspace(root,1)/'work/launches').read_text()=='exec\n'
+    assert accepted_budget.usage(root)['observed_tokens']>=meter['observed_tokens']
+    assert budget.snapshot(root)['consumed_seconds']>=before['consumed_seconds']
 
 
 @pytest.mark.parametrize('fault',['accepted','submission','retained-proof'])

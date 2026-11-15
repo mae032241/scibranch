@@ -120,6 +120,16 @@ def request(value, *, batch=True):
     return copy.deepcopy(value)
 
 
+def identity_instructions(scope):
+    """Describe the exact current namespace without creating an identity."""
+    prefix=f'w{scope["step"]:03d}.'
+    return ('New declare/merge mechanism_ref must start with '+prefix+
+        ' followed by an ASCII letter, then only ASCII letters, digits, underscore or hyphen; '
+        'for example '+prefix+'m1 or '+prefix+'control_test. '
+        'Reuse an existing exact ID for revise/retire/resume; merge requires explicit exact predecessors. '
+        'IDs and predecessors are never filled in or renamed for you.')
+
+
 def evolve(state, declared, *, scope, original_ref):
     """Apply only explicit identity operations; revisions never reset call usage."""
     validate_state(state,scope);request(dict(declarations=declared),batch=False)
@@ -129,7 +139,7 @@ def evolve(state, declared, *, scope, original_ref):
         prior=rows.get(ref)
         if action in {'declare','merge'} and prior is None:
             if re.fullmatch(r'w'+f'{scope["step"]:03d}'+r'\.[A-Za-z][A-Za-z0-9_-]*',ref) is None:
-                raise ValueError('New mechanism escaped the current W identity')
+                raise ValueError('New mechanism escaped the current W identity. '+identity_instructions(scope))
         elif prior is None:raise ValueError('Mechanism revision is outside this task declared scope')
         predecessors=declaration.get('predecessors',(prior or {}).get('predecessors',[]))
         if any(parent not in rows or parent==ref for parent in predecessors):
@@ -178,7 +188,14 @@ def prepare(config,state,value):
             source_role=row['source_role'],job_ref=copy.deepcopy(config['scope']['job_ref']),grant=None,
             catalog_binding=None,research_binding=snapshot)
     except (ValueError,TypeError,KeyError) as error:
-        raise OpportunityRequired(str(error),reason='worker_research_declaration_required') from error
+        ids=[ref for ref in state['mechanisms'] if public_text(ref,128)==ref][:4]
+        detail=str(error)
+        if 'New mechanism escaped the current W identity' not in detail:
+            detail+='. '+identity_instructions(config['scope'])
+        detail+=' Existing declared IDs (active or retired): '+json.dumps(ids,ensure_ascii=False)+'.'
+        omitted=len(state['mechanisms'])-len(ids)
+        if omitted:detail+=' '+str(omitted)+' more omitted; consult the retained declaration/lineage originals for their exact IDs.'
+        raise OpportunityRequired(detail,reason='worker_research_declaration_required') from error
 
 
 def publish(config,previous,current):

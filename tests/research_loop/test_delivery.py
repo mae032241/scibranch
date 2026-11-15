@@ -510,3 +510,101 @@ def test_selected_sources_ignore_missing_unconsumed_science(tmp_path,monkeypatch
         objects=objects,artifact_origin=c.file_ref(selected),context=dict(kind='managed_local_result'))
     refs=dict(items=[source],omitted_count=0,source_nodes=nodes)
     assert delivery.validate_sources(root,refs)==refs
+
+
+def test_audit_transport_error_reaches_caller_when_no_retry_budget_remains(tmp_path, monkeypatch):
+    from scidiscovery.research_loop import audit_recovery, candidate_audit
+    request = dict(operation_id='c'*64, candidate_id='original', artifact_ref={})
+    calls = []
+    def failed(spec, item, seconds, **kwargs):
+        calls.append(item)
+        kwargs['on_diagnostic'](dict(message='Leaf process exited with returncode=9; cleanup_confirmed=True',
+            stderr='OSError: adapter unavailable endpoint=private.invalid token=private-value',
+            leaf_ref='host-delivery/leaf-output/' + 'c'*64 + '-audit-1.json'))
+        raise delivery.DeliveryUnresolved('delivery_audit_process_failed')
+    monkeypatch.setattr(delivery, '_call', failed)
+    monkeypatch.setattr(candidate_audit, 'mark_dispatch', lambda *args: None)
+    monkeypatch.setattr(budget, 'snapshot', lambda root: dict(seconds_remaining=0, max_tokens=10))
+    monkeypatch.setattr(native, 'usage', lambda root: dict(unknown_steps=[], observed_tokens=0))
+    monkeypatch.setattr(delivery, '_settings', lambda *args: dict(delivery_policy=dict(
+        cleanup_seconds=1, confirm_seconds=1, submit_seconds=1, closeout_a=dict(max_seconds=1))))
+    result, original, _ = audit_recovery.run(tmp_path, {}, {}, request, 10)
+    assert result['status'] == 'engineering_error' and result['note'] == 'audit_process_failed'
+    assert result['cleanup_confirmed'] is True and original is request and len(calls) == 1
+    assert 'returncode=9' in result['diagnostic'] and 'OSError: adapter unavailable' in result['diagnostic']
+    assert 'operation_id=' + 'c'*64 in result['diagnostic'] and 'host-delivery/leaf-output/' in result['diagnostic']
+    assert 'private.invalid' not in result['diagnostic'] and 'private-value' not in result['diagnostic']
+
+
+def test_invalid_audit_reply_names_missing_original_receipt_fact(tmp_path, monkeypatch):
+    from scidiscovery.research_loop import audit_recovery, candidate_audit
+    request = dict(operation_id='b'*64, candidate_id='original', artifact_ref={})
+    monkeypatch.setattr(candidate_audit, 'mark_dispatch', lambda *args: None)
+    def incomplete(*args, **kwargs):
+        kwargs['on_diagnostic'](dict(leaf_ref='host-delivery/leaf-output/' + 'b'*64 + '-audit-1.json'))
+        return dict(status='audited', candidate_id='original', artifact_ref={}, note='incomplete receipt')
+    monkeypatch.setattr(delivery, '_call', incomplete)
+    result, original, _ = audit_recovery.run(tmp_path, {}, {}, request, 10)
+    assert result['status'] == 'unclassified' and result['note'] == 'audit_receipt_invalid'
+    assert 'missing required facts: operation_id' in result['diagnostic']
+    assert 'operation_id=' + 'b'*64 in result['diagnostic'] and original is request
+    assert 'host-delivery/leaf-output/' + 'b'*64 + '-audit-1.json' in result['diagnostic']
+
+
+@pytest.mark.parametrize('damage', ['manifest_missing', 'manifest_changed', 'object_changed'])
+def test_directory_confirmation_retains_concrete_failure_without_promoting(tmp_path, monkeypatch, damage):
+    from scidiscovery.research_loop import generic_delivery
+    operation = 'a'*64
+    destination = tmp_path / operation
+    destination.mkdir()
+    manifest = dict(objects={'artifact': dict(size_bytes=4)})
+    if damage != 'manifest_missing':c.write(destination / 'manifest.json', {} if damage == 'manifest_changed' else manifest)
+    (destination / 'artifact').write_bytes(b'changed bytes')
+    monkeypatch.setattr(generic_delivery, '_guard', lambda request: None)
+    monkeypatch.setattr(generic_delivery, '_manifest', lambda request: manifest)
+    monkeypatch.setattr(generic_delivery, 'Path', lambda value: tmp_path if value == '/target' else Path(value))
+    result = generic_delivery.leaf(dict(phase='confirm', operation_id=operation, candidate_id='original', artifact_ref={}))
+    assert result['status'] == 'unknown' and result['operation_id'] == operation
+    assert ('FileNotFoundError' if damage == 'manifest_missing' else 'manifest differs' if damage == 'manifest_changed'
+        else 'object size differs') in result['diagnostic']
+    assert (destination / 'artifact').read_bytes() == b'changed bytes'
+
+
+def test_source_resolver_failure_preserves_clean_cause_and_exact_operation(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from scidiscovery.research_loop import candidate_refs, generic_results, originals, protocol
+    source_ref = dict(path='source.json', size_bytes=1)
+    seal = dict(observations={}, raw_ref=source_ref)
+    fact = dict(binding=dict(source_ref=source_ref), contexts=[],
+        candidates=[dict(id='original', status='available', evidence=[])])
+    spec = dict(inputs=[], source_roots=[], config={}, target={})
+    monkeypatch.setattr(protocol, 'require_current', lambda root: None)
+    monkeypatch.setattr(budget, 'snapshot', lambda root: dict(seconds_remaining=100))
+    monkeypatch.setattr(budget, 'closeout_state', lambda root: dict(begin=None))
+    monkeypatch.setattr(budget, 'final_a_barrier', lambda root: None)
+    monkeypatch.setattr(delivery, '_settings', lambda *args: dict(delivery_policy=dict(cleanup_seconds=5),
+        storage_policy=None, history_observer=None, handoff_protocol=c.HANDOFF_PROTOCOL))
+    monkeypatch.setattr(delivery, '_adapter', lambda *args, **kwargs: spec)
+    monkeypatch.setattr(delivery.history, '_source', lambda *args: ({}, None, seal, 'exact-seal'))
+    monkeypatch.setattr(delivery.history, 'read_observation', lambda *args: fact)
+    monkeypatch.setattr(originals, 'node', lambda *args: SimpleNamespace(origin_identity=None))
+    monkeypatch.setattr(originals, 'identity_key', lambda identity: 'exact-origin')
+    monkeypatch.setattr(candidate_refs, 'original_id', lambda origin, identity: identity)
+    monkeypatch.setattr(generic_results, 'sources', lambda *args, **kwargs: None)
+    calls = []
+    def unresolved(spec, request, seconds, **kwargs):
+        calls.append(request)
+        kwargs['on_diagnostic'](dict(message='TimeoutError: resolver exceeded its original phase deadline',
+            stderr='OSError: resolver transport endpoint=private.invalid token=private-value',
+            leaf_ref='host-delivery/leaf-output/' + request['operation_id'] + '-resolve-1.json'))
+        return None
+    monkeypatch.setattr(delivery, '_call', unresolved)
+    freeze = getattr(delivery.freeze_sources, '__wrapped__', delivery.freeze_sources)
+    with pytest.raises(delivery.DeliveryUnresolved) as caught:
+        freeze(tmp_path, [dict(step=1, seal_ref='exact-seal')])
+    error = caught.value
+    assert error.code == 'delivery_resolver_unavailable' and len(calls) == 1
+    assert 'TimeoutError: resolver exceeded' in error.diagnostic and error.diagnostic in str(error)
+    assert 'OSError: resolver transport' in error.diagnostic and 'phase=resolve' in error.diagnostic
+    assert calls[0]['operation_id'] in error.diagnostic and '-resolve-1.json' in error.diagnostic
+    assert 'private.invalid' not in error.diagnostic and 'private-value' not in error.diagnostic

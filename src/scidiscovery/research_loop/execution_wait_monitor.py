@@ -71,20 +71,31 @@ def _heartbeat(root, step):
                 states={str(k): str(v)[:40] for k, v in states.items()})
 
 
-def process_observation(identity, binding):
+def process_observation(identity, binding, *, errors=None, clean=None):
     """Optional local identity probe; unavailable PID namespaces stay unknown."""
+    def unavailable(code, message, error=None):
+        if errors is not None:
+            if error is not None:
+                if callable(clean):message=clean(f'{message}: {type(error).__name__}: {error}',2048)
+                elif isinstance(error,OSError) and error.errno is not None:
+                    message+=f': {type(error).__name__}, errno={error.errno}: {os.strerror(error.errno)}'
+                else:message+=f': {type(error).__name__}; no public diagnostic cleaner is available'
+            errors.append(dict(code=code,diagnostic=message))
+        return None
     keys = ('pid', 'start_ticks', 'pgid', 'sid')
     if (not isinstance(identity, dict) or identity.get('task_ref') != binding
             or not isinstance(identity.get('boot_id'), str) or not identity['boot_id']
             or any(type(identity.get(key)) is not int or identity[key] <= 0 for key in keys)):
-        return None
+        return unavailable('process_identity_incomplete',
+            'The original process receipt lacks a matching task binding or complete PID, boot and start identity.')
     try:
         current = runtime.process_identity(identity['pid'], binding)
-    except (OSError, ValueError, IndexError, KeyError, TypeError):
-        return None
+    except (OSError, ValueError, IndexError, KeyError, TypeError) as error:
+        return unavailable(type(error).__name__,'The exact original process identity could not be probed',error)
     if (not isinstance(current, dict) or not isinstance(current.get('state'), str)
             or not current['state'] or any(key not in current for key in (*keys, 'boot_id'))):
-        return None
+        return unavailable('process_probe_incomplete',
+            'The process probe returned no complete boot/start identity or native process state.')
     return (current['state'] not in {'Z', 'X', 'x'}
             and all(current[key] == identity[key] for key in (*keys, 'boot_id')))
 
@@ -163,11 +174,19 @@ def _call(directory, flags, heartbeat, now, include_logs, clean):
                queried_state=(heartbeat or {}).get('states', {}).get(directory.name), logs=[])
     try:
         identity = json.loads((directory / 'process.json').read_text(encoding='utf-8'))
-    except (OSError, ValueError):
+    except (OSError, ValueError) as error:
         identity = None
+        note=(clean(f'{type(error).__name__}: {error}',2048) if callable(clean) else
+            f'{type(error).__name__}: the original process receipt could not be read; exact process liveness is unavailable')
+        row['public_error']=dict(code=type(error).__name__,diagnostic=note)
     if isinstance(identity, dict) and type(identity.get('pid')) is int:
-        alive = process_observation(identity, dict(path=str(directory / 'accepted.json')))
+        errors=[]
+        alive = process_observation(identity, dict(path=str(directory / 'accepted.json')),errors=errors,clean=clean)
         row['process'] = dict(pid=identity['pid'], alive=alive)
+        if errors:row['public_error']=errors[-1]
+    elif identity is not None:
+        row['public_error']=dict(code='process_identity_incomplete',
+            diagnostic='The original process receipt has no exact integer PID and complete task/process identity; liveness is unavailable.')
     newest = None
     for name in LOG_NAMES:
         path = directory / name

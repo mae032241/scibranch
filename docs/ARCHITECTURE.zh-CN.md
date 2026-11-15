@@ -89,6 +89,11 @@ Final A。accepted-prefix publisher 保留其冻结历史，不扫描旧日志�
 省略量明确展示；执行成功不证明科学结论有效。覆盖范围与读取限制见
 [执行事实视图](RESEARCH_LOOP_CONTRACTS.zh-CN.md#execution-facts)。
 
+未确认的执行状态是交给 agent 处理的错误事实。反馈和交接保留准确原调用、具体原因和
+缺失的观察；`unknown` 本身不能拒绝角色交接、造成无限等待，或阻止 agent 明确请求的
+独立新实验。进程终止与输出完整性分别记录：非零退出和清理均已确认时，执行为失败，
+即使输出不完整。对账保留原始记录及已消费预算，不重放原调用。
+
 W 读到结果后可及时记录[可选作者笔记](RESEARCH_LOOP_CONTRACTS.zh-CN.md#research-notes)，
 持续保存并保留修订，进入既有恢复／导航路径，与执行事实分列。
 

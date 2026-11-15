@@ -29,10 +29,15 @@ from .contracts import (ACTIONS, actions, ROLE_INSTRUCTIONS, record_ref, file_re
                         native_outcome)
 
 
-RESUME_INSTRUCTION = 'Same task/scope/permissions/budget; no accepted unknown-call replay.'
-OUTPUT_REPAIR_INSTRUCTION = 'Fix diagnosed JSON/layout only; full JSON; keep science/plans/limits. No work/rerun/resubmit; W grants unchanged; no prior experiment implied: '
-WORK_REPAIR_INSTRUCTION = 'Fill assigned gaps; original scope/permissions/budget; reuse results; no unknown-call replay; retain obstacles/limits: '
-FRAGMENT_INSTRUCTION = 'Read work/science-resume.json; follow stage_response.'
+RESUME_INSTRUCTION = ('This continues the same task, with the same scope, permissions and budget. '
+    'Do not rerun an accepted call or one whose outcome is unknown.')
+OUTPUT_REPAIR_INSTRUCTION = ('Fix only the JSON or layout problem diagnosed below and return the complete JSON. '
+    'Keep the science, plans and limitations as they were. Do no new work, rerun nothing and resubmit nothing. '
+    'W\'s grants are unchanged, and this repair does not imply that any earlier experiment took place: ')
+WORK_REPAIR_INSTRUCTION = ('Fill the assigned gaps listed below, within the original scope, permissions and budget. '
+    'Reuse existing results, do not rerun a call whose outcome is unknown, and keep the recorded obstacles and limitations: ')
+FRAGMENT_INSTRUCTION = 'Read work/science-resume.json, then follow stage_response.'
+NEW_CONTEXT_INSTRUCTION = 'Read work/science-resume.json first: the stopped attempt\'s frozen brief.'
 OPERATOR_INTERRUPT_VERSION = 1
 
 
@@ -103,38 +108,44 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
         format_rule+=backends.renderer(backend_name).response_guidance(schema)
         # The same developer layer follows the complete frozen scientific literal.
         instruction+='\n'+format_rule
-        prompt=('Read science-task.json/inputs; JSON only; declared writes. '
-            'work/budget-status.json: stale/partial/no grant; unknown!=0; input has cache.')
+        prompt=('Read science-task.json and the inputs it names. Your final response must be a single JSON object, '
+            'and you may write only to the declared directories. work/budget-status.json shows budget use: it can be '
+            'stale or partial, an unknown value does not mean zero, input tokens already include cached tokens, '
+            'and it grants nothing.')
         if final_return:
-            prompt+=(' Protected FINAL: conclude now; no new role/audit/experiment. '
-                'Reference token/time/step ceilings do not revoke this accepted return; original call limits, '
+            prompt+=(' This is the protected final return: conclude now, without starting a new role, audit or experiment. '
+                'Reaching the reference token, time or step ceilings does not cancel this return, but the original call limits, '
                 'permissions and delivery qualification still apply.')
         else:
-            prompt+=(' Original limits/permissions bind.' if ordinary_w else ' Targets soft; limits/permissions bind.')
+            prompt+=(' The original limits and permissions apply.' if ordinary_w else
+                ' Budget targets are advisory; the limits and permissions are binding.')
             if (job['role'] in {'A','H','W'} and not author
                     and not intent.get('output_repair') and not intent.get('work_repair')
                     and purpose(job) not in {'closeout','worker_consultation','delivery_review','delivery_correction'} and not job.get('final_report') and not job.get('final_only')):
-                prompt+=' Goals remain.'
+                prompt+=' The research goals are unchanged.'
                 if job['role']=='H':
-                    prompt+=' Follow-up targets advise; no grant/required handoff.'
+                    prompt+=' Follow-up targets are advice; they grant nothing and do not require a handoff.'
                 elif job['role']=='A':
-                    prompt+=(' Complete the requested judgment; follow role_contract. Soft targets do not end research. '
-                        'Shared tokens<=0 or time<=0: retain originals/gaps; final-return admission and permissions hold.')
-                if job['role']=='W':prompt+=' Wait 10-30s on pending originals within deadlines.'
+                    prompt+=(' Complete the judgment you were asked for and follow role_contract. Advisory targets do not end the research. '
+                        'If the shared token or time balance is zero or below, keep the originals and gaps as they are; '
+                        'the final-return admission and permissions still hold.')
+                if job['role']=='W':prompt+=' While original calls are pending, wait 10-30 seconds between checks, within their deadlines.'
     if budget_status:
         if any(key in budget_status and budget_status[key] is None for key in (
                 'shared_seconds_remaining', 'shared_observed_tokens_remaining')):
-            prompt+=' Null balances=unlimited.'
+            prompt+=' A null balance means that dimension is unlimited.'
         prompt+='\n'+json.dumps(budget_status,ensure_ascii=False,separators=(',',':'))
     if execution_interface is not None and not author:
         prompt+='\nExecution: '+json.dumps(dict(command=managed_command,
             lifecycle=execution_interface['capabilities'],result_protocol=execution_interface['result_protocol']),
             ensure_ascii=False,separators=(',',':'))
-        prompt+=' Read capabilities/describe; exact IDs; capture freezes code/; other outputs/logs.'
+        prompt+=(' Use the capabilities and describe commands to learn this interface, and refer to calls by their exact IDs. '
+            'Capture freezes the contents of code/; outputs and logs are kept separately.')
     if job['role']=='W' and ('managed_execution_wait' in job or execution_interface is not None or intent.get('execution_wake')):
-        prompt+=' handoff.action:finalize_response=JSON;return_control=wait.'
+        prompt+=(' In an execution result, handoff.action finalize_response means return your final JSON now, and '
+            'return_control means end this turn so the host can wait for the pending call and wake you.')
     if job['role']=='W' and not author:
-        prompt+=' engineering_check: sample, no training/audit.'
+        prompt+=' engineering_check in a result is a sampled engineering check; it is not a training run or an audit.'
     if remaining is not None:
         prompt+='\n'+json.dumps(remaining,separators=(',',':'))
         if not intent.get('output_repair') and not intent.get('work_repair'):
@@ -144,16 +155,16 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
         prompt+='\n'+(WORK_REPAIR_INSTRUCTION if intent.get('work_repair') else OUTPUT_REPAIR_INSTRUCTION)
         prompt+=json.dumps({key:request[key] for key in ('code','diagnostic')},ensure_ascii=False,separators=(',',':'))
     if intent.get('execution_wake'):
-        prompt+=' Read work/execution-results.json; continue original W work; never replay accepted calls.'
+        prompt+=' Read work/execution-results.json and continue your original work; never rerun an accepted call.'
     if intent.get('worker_continuation'):
         continuity=intent['worker_continuation']
-        prompt+=(' Same W session requested; use current task/advice/permissions.'
+        prompt+=(' This continues the same W session; use the current task, advice and permissions.'
             if continuity['mode']=='resume_requested' else
-            ' New native context; retain W question/evidence.')
+            ' This is a new context; W\'s question and evidence are retained in the task.')
         # Repair instructions already prohibit rerun/resubmit or unknown-call
         # replay; ordinary continuation still needs its explicit prohibition.
         if not intent.get('output_repair') and not intent.get('work_repair'):
-            prompt+=' No unknown-call replay.'
+            prompt+=' Do not rerun a call whose outcome is unknown.'
     if intent.get('continuation_kind')=='fragment':prompt+='\n'+FRAGMENT_INSTRUCTION
     if intent.get('continuation_kind')=='operator_resume':
         prompt+=(' Operator explicitly continued this same interrupted task. Preserve prior work, consumed budgets and context history. '
@@ -161,10 +172,12 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             'never replay an accepted or unknown experiment. This new model turn grants no new experiment permission. '
             'Native context mode: '+intent['context_mode']+'.')
     if intent.get('continuation_kind')=='reentry' and intent.get('explicit_recovery'):
-        prompt+=(' Explicit recovery of this same interrupted task; keep partial files, evidence, consumed budgets and context history. '
+        prompt+=(' '+('Automatic' if intent.get('automatic_recovery') else 'Explicit')+' recovery of this same interrupted task; keep partial files, evidence, consumed budgets and context history. '
             'Inspect original experiment handles first. Query/reconcile uncertain originals; never replay an accepted or unknown experiment. '
             'Missing billing/authorship stays incomplete and grants no extra qualification or permission. Native context mode: '
             +intent['context_mode']+'.')
+    if intent.get('continuation_kind') in {'reentry','operator_resume'} and intent.get('context_mode')=='new_context':
+        prompt+=' '+NEW_CONTEXT_INSTRUCTION
     if author:
         prompt+=(' Author-only closeout: read '+author['facts']+'. Completed originals only; '
             'no experiment/training/refinement/submission/replay/backend query/collection. '
@@ -466,7 +479,20 @@ def run_native(root: Path, step: int, attempt=0):
         continuation.validate_automatic(root, step, intent)
     if intent.get('continuation_kind') == 'operator_resume':
         from . import continuation
-        continuation.validate_operator_resume(root,step,intent,execution.record(root,step,attempt-1))
+        prior=execution.record(root,step,attempt-1)
+        accepted_intent=None
+        if intent.get('context_mode')=='new_context' and 'science_resume' not in intent:
+            from . import accepted_budget
+            accepted=accepted_budget.native_attempt(root,step,record)
+            if accepted is None:raise ValueError('Operator continuation has no accepted budget original')
+            accepted_intent=accepted['intent']
+        continuation.validate_operator_resume(root,step,intent,prior,
+            source=read(_contracts.regular(prior/'native-intent.json')),
+            outcome=read(_contracts.regular(prior/'native-outcome.json')),
+            interrupt=read(_contracts.regular(prior/'interrupt.request')),
+            saved_checkpoint=(continuation.stopped_checkpoint(prior)
+                if intent.get('context_mode')=='new_context' else None),
+            accepted_intent=accepted_intent)
     if not attempt and job.get('worker_continuation') is not None:
         from . import continuation
         consultation_context=continuation.consultation_intent(job,intent,settings=settings,backend=backend)
@@ -524,6 +550,9 @@ def run_native(root: Path, step: int, attempt=0):
         prior=execution.record(root,step,attempt-1)
         if intent['fragment_checkpoint']['path']!=(prior/'checkpoint.json').relative_to(root).as_posix():
             raise ValueError('Native fragment checkpoint changed before launch')
+        write_science_resume(work, intent=intent)
+    elif intent.get('continuation_kind') in {'reentry','operator_resume'} and intent.get('context_mode')=='new_context':
+        # Replace any older fragment brief; this attempt's frozen brief is current.
         write_science_resume(work, intent=intent)
     author_limits=None;author=None
     author_context_facts=None
@@ -1058,16 +1087,24 @@ def run_native(root: Path, step: int, attempt=0):
         try:
             outcome['budget_slice'] = control_budget.node_report(root, job, intent, meter)
             outcome['budget_slice']['usage_observed'] = observed
-        except ValueError:
-            stop = outcome['stop_reason'] = 'node_slice_meter_unknown'
-            outcome['budget_slice'] = dict(status='unknown')
+        except ValueError as failure:
+            from . import public_output
+            from scidiscovery.plugin_runtime.diagnostics import redact
+            note=redact(public_output.cleaner(root,settings)(
+                f'Node budget report could not be computed: {type(failure).__name__}: {failure}',2048))
+            outcome['budget_slice'] = dict(status='unknown',usage_observed=observed,
+                public_error=dict(code=type(failure).__name__,diagnostic=note))
     if search_intent.get('search_slice') is not None:
         try:
             outcome['search_slice'] = search.report(root, job, search_intent, meter)
             if intent.get('budget_slice') is not None:outcome['search_slice'] = outcome['budget_slice']
-        except ValueError:
-            stop = outcome['stop_reason'] = 'w_slice_meter_unknown'
-            outcome['search_slice'] = dict(status='unknown')
+        except ValueError as failure:
+            from . import public_output
+            from scidiscovery.plugin_runtime.diagnostics import redact
+            note=redact(public_output.cleaner(root,settings)(
+                f'Worker search budget report could not be computed: {type(failure).__name__}: {failure}',2048))
+            outcome['search_slice'] = dict(status='unknown',usage_observed=observed,
+                public_error=dict(code=type(failure).__name__,diagnostic=note))
     if technical_diagnostic is None and stop in {'native_metadata_unavailable','native_metadata_unsupported'}:
         # Required delivery faults are observed by this invocation's metadata
         # owner. Untyped provider failures keep their existing recovery facts;

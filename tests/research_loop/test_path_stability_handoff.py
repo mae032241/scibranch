@@ -110,10 +110,33 @@ def assert_request(root, job, expected):
     prompt, _, _ = native.render_scientific_request(job, task, {}, backend_name='codex',
         instruction_transport='prompt')
     assert 'science-task.json' in prompt
-    catalogue = task['lineage']['candidates']
-    assert catalogue['candidate_count'] == 2
-    assert catalogue['index'] == task['lineage']['indexes']['candidates']
-    assert catalogue['index']
+    # Compact previews may omit candidate details. Follow the task's exact
+    # public node links to the complete candidate entity originals instead.
+    prefix = job['history']['prefix']
+    public = accepted_prefix.visibility(root, prefix)
+    linked = task['lineage']['indexes']['candidates']
+    assert linked
+    candidates = {}
+    visited = set()
+    for _ in range(prefix['count']):
+        relative = linked.removeprefix('inputs/history/')
+        assert relative not in visited
+        visited.add(relative)
+        node = c.read(public / relative)
+        assert node['step'] <= prefix['cutoff']
+        for entity in node['entities']:
+            if entity['kind'] != 'candidate':
+                continue
+            original = c.read(public / entity['page'].removeprefix('inputs/history/'))
+            assert original['first_step'] == 2
+            assert original['observation']['id'] == entity['reference']
+            candidates[entity['reference']] = original['observation']
+        linked = node['previous']
+        if linked is None:
+            break
+    assert linked is None and len(visited) == prefix['count']
+    assert len(candidates) == 2
+    assert {row['label'] for row in candidates.values()} == {'retained-process', 'rival-process'}
     reused = {row['path'] for row in task['reused_implementations']}
     assert SELECTED_PATHS <= reused
     selected = {row['material']['path']: row for row in job['selected_inputs']}
@@ -134,12 +157,14 @@ def assert_request(root, job, expected):
     assert 'sha256' not in json.dumps(task)
     # Full candidate availability and selected evaluation-driver reachability
     # are independent facts. Neither establishes an automatic scientific choice.
-    for identity, implementation in [('retained-process', 'W002-I003'), ('rival-process', 'W002-I004')]:
+    for identity, implementation, name in [('retained-process', 'W002-I003', 'retained-flow.json'),
+            ('rival-process', 'W002-I004', 'rival-flow.json')]:
         assert candidate_refs.is_available(root, job, identity)
-        binding, = history.candidate_materials(root, job, candidate_id=identity)
+        linked_candidate, = [row for row in candidates.values() if row['label'] == identity]
+        binding, = history.candidate_materials(root, job, candidate_id=linked_candidate['id'])
         assert binding['implementation_id'] == implementation
-        assert originals.material_path(root, binding['material']).read_bytes() == expected[
-            Path(binding['material']['path']).name]
+        assert Path(binding['material']['path']).name == name
+        assert originals.material_path(root, binding['material']).read_bytes() == expected[name]
     return task
 
 
@@ -225,6 +250,6 @@ def test_all_candidates_rejected_and_missing_evaluation_input_allow_finite_final
     assert c.read(record / 'science-output.json')['limitations'] == [MISSING]
     prompt, _, _ = native.render_scientific_request(job, c.read(work / 'science-task.json'), {},
         backend_name='codex', instruction_transport='prompt', final_return=True)
-    assert 'Protected FINAL: conclude now; no new role/audit/experiment.' in prompt
-    assert 'Goals remain.' not in prompt
+    assert 'This is the protected final return: conclude now, without starting a new role, audit or experiment.' in prompt
+    assert 'The research goals are unchanged.' not in prompt
     assert not (root / 'jobs/004.json').exists()

@@ -239,3 +239,41 @@ def test_native_resume_writer_degrades_an_unavailable_optional_view(tmp_path, va
     packet = c.read(tmp_path / 'work/science-resume.json')
     assert packet['diagnostic'] == 'science_resume_view_unavailable'
     assert packet['task'] == 'science-task.json'
+
+
+@pytest.mark.process_e2e
+def test_ordinary_handoff_retains_unknown_local_transport_error(tmp_path,monkeypatch,execution_registry):
+    import sys
+    import time
+    from scidiscovery.research_loop import experiments as e,worker_execution_bridge as bridge
+    from scidiscovery.research_loop.local_experiments import LocalExecution
+    from test_nonlocal_execution_observation import case,research
+    root,job,config,_=case(tmp_path,monkeypatch,executor='local_execution:command')
+    script=c.workspace(root,2)/'code/transport.py'
+    script.write_text('import subprocess,sys\n'
+        'subprocess.Popen([sys.executable,"-c","import time;time.sleep(30)"])\n')
+    monkeypatch.setattr(LocalExecution,'_execution_deadline',lambda self,accepted:time.monotonic()+.3)
+    token=bridge._LOCAL_LAUNCH.set(lambda config,accepted,command,cwd:(command,cwd,None))
+    try:
+        result=e.dispatch(config,script,new=True,mechanism=research(root,'1'))
+    finally:bridge._LOCAL_LAUNCH.reset(token)
+    assert result['status']=='unknown' and result['returncode']==0
+    error=result['public_error']
+    directory=e.Records(config).directory(result['call_id'])
+    terminal=c.read(directory/'terminal.json')
+    assert terminal['deadline_reached'] is True and terminal['returncode']==0
+    assert terminal['cleanup_confirmed'] is True and terminal['transport_complete'] is False
+    assert error['code']=='execution_time_limit'
+    assert error['diagnostic']=='Original local command reached its execution time limit.'
+    assert error['returncode']==0 and error['cleanup_confirmed'] is True and error['transport_complete'] is False
+    originals={name:(directory/name).read_bytes() for name in ('accepted.json','terminal.json','completed.json')}
+    assert not (directory/'execution-observation.json').exists()
+    finish(root,2,'W',[1],stage_intent='handoff',preserve_native_intent=True,
+        mechanism_findings=[dict(mechanism='w002.m1',basis='observed',finding='Transport is incomplete; execution remains unknown.')])
+    successor=c.build_job(root,3,'W',[2])
+    packet=c.read(c.workspace(root,3)/'science-task.json')
+    assert packet['execution_facts']==successor['history']['execution_facts']
+    fact=next(row for row in packet['execution_facts']['calls'] if row['call_id']==result['call_id'])
+    assert fact['status']=='unknown' and fact['public_error']==error
+    assert all((directory/name).read_bytes()==raw for name,raw in originals.items())
+    assert not (directory/'execution-observation.json').exists()

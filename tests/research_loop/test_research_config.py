@@ -29,6 +29,99 @@ max_steps = 8
     return path
 
 
+def worker_capability_declaration(tmp_path, monkeypatch, extra=''):
+    launcher = tmp_path / 'codex'
+    launcher.write_text('# synthetic launcher identity; never executed\n')
+    launcher.chmod(0o700)
+    monkeypatch.setenv('CODEX_HOME', str(tmp_path / 'native-home'))
+    monkeypatch.setattr(backends.shutil, 'which', lambda executable: str(launcher))
+    monkeypatch.setattr(backends.Codex, 'launch', lambda *a, **k: pytest.fail('inspector launched a model'))
+    config = declaration(tmp_path, '\n[executor]\nmode = "external"\n' + extra)
+    config.write_text(config.read_text().replace('launcher = ["never-launched"]',
+        'launcher = ' + json.dumps([str(launcher)])))
+    return config
+
+
+@pytest.mark.parametrize('extra,expected', [
+    ('', True),
+    ('\n[permissions]\nsubagents = false\n', False),
+    ('\n[permissions]\nsubagents = false\n[agent.roles.W]\nsubagents = true\n', True),
+    ('\n[permissions]\nsubagents = true\n[agent.roles.W]\nsubagents = false\n', False),
+    ('\n[agent.workers.solo]\nsubagents = false\n[agent.roles.W]\nworker = "solo"\n', False),
+])
+def test_inspector_projects_effective_worker_permissions_without_changing_originals(
+        tmp_path, monkeypatch, extra, expected):
+    config = worker_capability_declaration(tmp_path, monkeypatch,
+        extra + '\n[policies]\nformal_review = true\n')
+    original = config.read_bytes()
+    checked = research_config.inspect(config=config)
+    summary = checked['worker_capabilities']
+    assert summary['scope'] == 'configuration' and summary['role'] == 'W'
+    assert summary['native_permissions']['effective']['subagents'] is expected
+    assert summary['native_subagents']['status'] == 'supported'
+    assert summary['complete_native_authorship_supported'] is (not expected)
+    assert summary['formal_review'] == dict(opted_in=True, qualification_guaranteed=False)
+    accounting = summary['token_accounting']
+    assert accounting['reported_tokens'] == 'lower_bound'
+    assert accounting['complete_coverage_guaranteed'] is False
+    assert accounting['subagent_usage_coverage'] == ('unknown' if expected else 'not_enabled')
+    assert config.read_bytes() == original and not (tmp_path / 'instance').exists()
+    research_config.prepare(config)
+    root = tmp_path / 'instance'
+    frozen = (root / 'settings.json').read_bytes()
+    inspected = research_config.inspect(root=root)
+    assert inspected['worker_capabilities'] == dict(summary, scope='frozen')
+    assert (root / 'settings.json').read_bytes() == frozen
+    assert config.read_bytes() == original
+
+
+def test_inspector_does_not_infer_authorship_or_metering_from_disabled_subagents(tmp_path):
+    config = declaration(tmp_path, '\n[agent.roles.W]\nsubagents = false\n')
+    original = config.read_bytes()
+    summary = research_config.inspect(config=config)['worker_capabilities']
+    assert summary['native_subagents']['status'] == 'unsupported'
+    assert summary['native_permissions']['effective']['subagents'] == 'unknown'
+    assert summary['complete_native_authorship_supported'] is False
+    assert summary['token_accounting']['complete_coverage_guaranteed'] is False
+    assert summary['token_accounting']['subagent_usage_coverage'] == 'unknown'
+    assert config.read_bytes() == original and not (tmp_path / 'instance').exists()
+
+
+def test_current_inspector_scopes_worker_capabilities_to_active_revision_with_pending_change(
+        tmp_path, monkeypatch):
+    from scidiscovery.research_loop import configuration_updates
+    config = worker_capability_declaration(tmp_path, monkeypatch)
+    research_config.prepare(config)
+    root = tmp_path / 'instance'
+    document = research_config.to_document(root)
+    document['agent']['roles']['W']['subagents'] = False
+    configuration_updates.submit(root, document, expected_revision=0)
+    c.build_job(root, 1, 'W', [])
+    document['agent']['roles']['W']['subagents'] = True
+    pending = configuration_updates.submit(root, document, expected_revision=1)
+    originals = [config, root / 'settings.json',
+        root / 'host-control/configuration/revisions/000001.json',
+        root / 'host-control/configuration/revisions/000002.json',
+        root / 'host-control/configuration/identities/000001.json',
+        root / 'host-control/configuration/identities/000002.json',
+        root / 'jobs/001.json']
+    before = {path: path.read_bytes() for path in originals}
+    inspected = research_config.inspect(root=root, view='current')
+    assert inspected['active_revision'] == 1 and inspected['pending_revision'] == 2
+    assert inspected['active']['agent']['roles']['W']['subagents'] is False
+    assert inspected['pending'] == pending['configuration']
+    assert inspected['pending']['agent']['roles']['W']['subagents'] is True
+    summary = inspected['worker_capabilities']
+    assert summary['scope'] == 'active'
+    assert summary['native_permissions']['effective']['subagents'] is False
+    assert summary['complete_native_authorship_supported'] is True
+    assert 'worker_capabilities' not in inspected['pending']
+    frozen = research_config.inspect(root=root)['worker_capabilities']
+    assert frozen['scope'] == 'frozen'
+    assert frozen['native_permissions']['effective']['subagents'] is True
+    assert {path: path.read_bytes() for path in originals} == before
+
+
 def test_project_declaration_roundtrip_preserves_frozen_identity(tmp_path):
     project = dict(base_root='/exact/base', editable=['src', 'tools'], scratch=['build'], outputs=['out'])
     path = declaration(tmp_path, '\n[project]\nbase_root = "/exact/base"\n'

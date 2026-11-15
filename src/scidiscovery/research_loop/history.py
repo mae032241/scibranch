@@ -21,6 +21,9 @@ TEXT_CHARS = 8192
 MAX_PAGE_BYTES = 64_000
 MAX_HISTORY_BYTES = 32 * 1024 * 1024
 MAX_BRIEF_BYTES = 4096
+# A sealed W->W research preview (and the lineage view that carries it) may use
+# this larger bound; lineage navigation itself stays within MAX_BRIEF_BYTES.
+MAX_HANDOFF_PREVIEW_BYTES = 16384
 
 
 class UnresolvedImplementation(ValueError):
@@ -443,7 +446,7 @@ def _managed_status_from_chain(root,row,*,chain,context=None,verify_files=True):
     # Compatibility is restricted to the existing local receipt contract.
     if not ('local_observation_version' in accepted or 'receipt_transport' in accepted):return 'unknown'
     terminal=c.read(root/row['terminal']['snapshot']) if row.get('terminal') is not None else None
-    return experiments.local_terminal_status(accepted,completed,terminal)
+    return experiments.local_terminal_status(accepted,completed,terminal,historical=True)
 
 
 def _managed_outputs(interface, completed, observed):
@@ -620,7 +623,8 @@ def _observe_managed_calls_from_facts(root,job,*,chain,scope,context=None,call_i
                 interface=interface,context=context,verify_files=False)
             terminal=_managed_proof(root,terminal_path,observed['native_terminal'],context=context)
         if metadata is not None:
-            metadata[directory.name]=dict(accepted=accepted,observed=observed)
+            metadata[directory.name]=dict(accepted=accepted,observed=observed,
+                **(dict(public_error=value['public_error']) if isinstance(value.get('public_error'),dict) else {}))
         retired_path=directory/'submission-retirement.json'
         if retired_path.exists() or retired_path.is_symlink():
             retirement_config=dict(record_dir=str(records.root),scope=scope,execution_interface=interface,breadth=(job.get('search') or {}).get('breadth'))
@@ -815,7 +819,7 @@ def validate_managed_original(source,job,rows,*,controls_only=False):
                 status = experiments.verify_observation(value,native_proof,interface=interface,verify_files=not controls_only,source=source)
             elif interface.get('observation_version') is None:
                 terminal = c.read(proof_path(row['terminal'])) if row.get('terminal') else None
-                status = experiments.local_terminal_status(accepted, completed, terminal)
+                status = experiments.local_terminal_status(accepted, completed, terminal,historical=True)
             frozen=c.read(proof_path(row['observation'])) if row.get('observation') is not None else {}
             expected_outputs=_managed_outputs(interface,completed,frozen or None)
             if (len(row.get('outputs',[]))!=len(expected_outputs) or any(

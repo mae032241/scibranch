@@ -1024,12 +1024,17 @@ def transition(root, phase, reason, *, operation_context=None):
             _append(root, settings, events, parent, kind='clock', phase=phase, reason=reason)
 
 
-def execution_blocked(root, *, ignore_operation=None, include_managed=True, ignore_recovery=None):
-    """Unknown or live originals prohibit inactive time and amendments."""
+class DeliveryBlocked(RuntimeError):
+    """Delivery admission found a live or unresolved original; nothing was accepted."""
+
+
+def execution_blocked(root, *, ignore_operation=None, include_managed=True):
+    """Live originals and unresolved delivery/audit operations prohibit inactive time and amendments.
+
+    A managed experiment call with an unknown outcome is a retained fact, not a
+    block; only a latest pending native state counts, through managed_wait."""
     from . import runtime, execution
     settings = contracts.settings(root)
-    from . import execution_recovery
-    if execution_recovery.pending(root,unknown_only=not include_managed,ignore=ignore_recovery):return True
     from . import delivery
     from . import audit_recovery
     if audit_recovery.blocked(root):
@@ -2261,16 +2266,6 @@ def node_admission(root, job, *, ignore_step=None, intent=None, final_report=Non
     accepted = final_a_return(root, job, intent, events=events) if intent is not None else None
     report = validate_final_report_inputs(root, job, events=events) if job.get('final_report') is not None else None
     final_admission = final_a_admission(root, job, events=events)
-    if final_admission is not None:
-        unknown_scope = dict(version=2, basis='final_state', step=job['step'])
-    elif report is not None:
-        unknown_scope = dict(basis='protected_final_report', selection=dict(stopped_original=report['stopped_original']))
-    else:
-        unknown_scope = accepted
-        if intent is None and begin is not None and begin['mode'] == 'final':
-            unknown_scope = dict(selection=dict(stopped_original=begin.get('stopped_original')))
-    if final_a_usage_unknown(unknown_scope, meter, ignore_step=ignore_step):
-        return 'usage_unknown'
     if intent is not None:
         if accepted is not None:
             _node_duration(root, job, intent, limits)
@@ -2414,9 +2409,7 @@ def accept_continuation(root, job, paths, *, output_repair=None, automatic_recov
     node_mode(root)
     reserve = (closeout_floor(settings, preparation_seconds=closeout_state(root)['begin']['preparation_seconds'])
         if job.get('purpose') == 'closeout' else delivery_reserve(settings)) or dict(tokens=0, seconds=0, steps=0)
-    unknown = _usage_unknown(meter, (job['step'],) if automatic_recovery is not None or operator_resume is not None or interruption_ref is not None else ())
-    if (unknown
-            or budget_limits.reached(budget_limits.remaining(
+    if (budget_limits.reached(budget_limits.remaining(
                 limits['max_tokens'], meter.get('accounted_tokens', meter['observed_tokens'])), reserve['tokens'])
             or budget_limits.reached(limits['seconds_remaining'], reserve['seconds'])
             or step_limit(root) - used_steps(root) < 1 + reserve['steps']):
@@ -2513,12 +2506,21 @@ def audit_used_steps(root, *, events=None):
     from . import execution
     from . import fork_runtime
     prepared = fork_runtime.local_steps(root)
-    continuations = sum(1 for step in prepared for record,intent in execution.accepted_intents(root,step)
-        if record != execution.origin(root,step) and intent.get('continuation_kind') != 'reentry')
+    for step in prepared:
+        for _record, _intent in execution.accepted_intents(root, step):
+            pass  # Retain the full audit's existing original/lifecycle validation.
+    # Acceptance owns the frozen charge. In particular, old automatic reentry
+    # events retain their accepted zero charge while new ones consume a step;
+    # reclassifying historical intents here would silently rewrite that fact.
+    accepted_events = audit_events(root)[0] if events is None else events
+    continuations = (accepted_events.state['continuation_count']
+        if isinstance(accepted_events, accepted_budget.AcceptedEvents) else
+        next((event['head_updates']['continuation_count'] for event in reversed(accepted_events)
+            if event['kind'] == 'native_accept'), 0))
     from . import candidate_audit
     from . import audit_recovery
     audits = sum(1 for _ in candidate_audit.intents(root)) + sum(1 for _ in audit_recovery.intents(root))
-    return fork_runtime.node_count(root, prepared) + continuations + len(closeout_state(root, events=events)['actions']) + audits
+    return fork_runtime.node_count(root, prepared) + continuations + len(closeout_state(root, events=accepted_events)['actions']) + audits
 
 
 def _selection_accounts_job(root, job, selected_used):
@@ -2545,8 +2547,6 @@ def exploration_admission(root, job, *, ignore_step=None, intent=None,
     if meter is None:
         meter = native.usage(root)
     node = node_limits(root, job, settings=settings)
-    if _usage_unknown(meter, () if ignore_step is None else (ignore_step,)):
-        return 'usage_unknown'
     node_mode(root, settings=settings)
     if budget_limits.reached(budget_limits.remaining(
             limits['max_tokens'], meter.get('accounted_tokens', meter['observed_tokens'])), reserve['tokens']):
@@ -2591,8 +2591,10 @@ def accept_action(root, kind, operation_id, decision, binding, max_seconds):
     if (settings.get('delivery_policy') is None or settings['delivery_policy']['adapter'] is None
             or begin is None or begin['mode'] not in {'model', 'final'}):
         raise ValueError('External delivery requires its frozen model closeout authorization')
-    if kind not in {'submit', 'confirm'} or execution_blocked(root, ignore_operation=operation_id if kind == 'confirm' else None):
-        raise RuntimeError('Delivery action is blocked by an original unresolved execution')
+    if kind not in {'submit', 'confirm'}:
+        raise ValueError('Unknown delivery action kind')
+    if execution_blocked(root, ignore_operation=operation_id if kind == 'confirm' else None):
+        raise DeliveryBlocked('Delivery action is blocked by an original unresolved execution')
     from . import native
     meter = native.usage(root)
     limits = snapshot(root)
@@ -2614,8 +2616,7 @@ def accept_action(root, kind, operation_id, decision, binding, max_seconds):
         raise NodeBudgetUnavailable('final_a_return_consumed')
     # The final exception covers shared billing, not unresolved execution:
     # the original-effect gate above and the sealed-choice gate still apply.
-    if final_return is None and not direct and (_usage_unknown(meter)
-            or budget_limits.reached(budget_limits.remaining(
+    if final_return is None and not direct and (budget_limits.reached(budget_limits.remaining(
                 limits['max_tokens'], meter.get('accounted_tokens', meter['observed_tokens'])))):
         raise NodeBudgetUnavailable('closeout_budget_unavailable')
     if final_return is None and not direct and (limits['seconds_remaining'] is not None
@@ -3024,8 +3025,7 @@ def publish_review(root,job,intent,limits,meter,*,facts,observed,context_observa
             max_context_windows=context_max,context_observation=context_observation,
             context_handoff_version=(settings.get('worker_fragment_policy') or {}).get('context_handoff_version'))
         ordinary_w=budget_notice.ordinary_worker(job,intent)
-        reason=('shared_usage_unknown' if _usage_unknown(shared, (job['step'],)) else
-            'reserve_reached' if budget_limits.reached(available_seconds) or budget_limits.reached(available_tokens) else
+        reason=('reserve_reached' if budget_limits.reached(available_seconds) or budget_limits.reached(available_tokens) else
             'worker_direction_review_due' if direction_review is not None else
             budget_notice.worker_context_reason(context_max,context_observation,version=(settings.get('worker_fragment_policy') or {}).get('context_handoff_version')) if context_max is not None and progress_due else
             'worker_progress_review_due' if progress_due else

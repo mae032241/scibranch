@@ -276,10 +276,6 @@ def _technical_restart_gate(root, job, paths, intents, outcomes, *, head, settin
     if (head.current_job is None or head.current_job['step'] != job['step']
             or head.current_job['job_ref'] != c.record_ref(root/'jobs'/f'{job["step"]:03d}.json')):
         raise ResumeUnavailable('technical_restart_current_job_changed')
-    if (head['active_audit'] is not None or head['unresolved_actions']
-            or head['delivery_preparation']['unresolved_ref'] is not None
-            or budget.execution_blocked(root)):
-        raise ResumeUnavailable('technical_restart_original_execution_unresolved')
     if any((execution.origin(root,later)/'native-intent.json').exists()
             for later in fork_runtime.local_steps(root,include_native=True) if later > job['step']):
         raise ResumeUnavailable('worker_resume_successor_present')
@@ -341,17 +337,14 @@ def technical_stop_facts(root, job, record, outcome):
     if not native_recovery.never_started(outcome):
         original=intents[-1]
         if not _native_failure_scope(job,original,outcome):return None,None
-        from . import backends, correction, execution_recovery, profiles
+        from . import backends, correction, profiles
         available=False;reason=None
         try:
             if (head.current_job is None or head.current_job['step']!=job['step']
                     or head.current_job['job_ref']!=c.record_ref(root/'jobs'/f'{job["step"]:03d}.json')):
                 raise ResumeUnavailable('unexpected_recovery_current_job_changed')
-            if (head['closeout'] is not None or head['final_return'] is not None
-                    or head['active_audit'] is not None or head['unresolved_actions']
-                    or head['delivery_preparation']['unresolved_ref'] is not None
-                    or budget.execution_blocked(root) or execution_recovery.pending(root)):
-                raise ResumeUnavailable('automatic_recovery_managed_execution_pending')
+            if head['closeout'] is not None or head['final_return'] is not None:
+                raise ResumeUnavailable('operator_resume_special_scope_requires_existing_recovery')
             if correction.gate(root,job['step']-1) is not None:
                 raise ResumeUnavailable('worker_resume_correction_paused')
             _native_writer_facts(record,outcome)
@@ -643,11 +636,6 @@ def automatic_decision(root, step, *, inventory=None):
                 or c.record_ref(last / name) != outcome.get('execution_processes', {}).get(name)):
             raise ValueError('Automatic recovery original process identity changed')
         if runtime.process_matches(receipt, binding):return dict(base, reason='worker_resume_original_running')
-    from . import history, execution_recovery
-    if execution_recovery.pending(root):return stop('automatic_recovery_managed_execution_pending')
-    if job['role'] == 'W' and inventory is not None and any(row['status'] not in {'known_success','known_failed','not_submitted'}
-            for row in history.managed_calls(inventory)):
-        return stop('automatic_recovery_managed_execution_pending')
     outcome = format_outcome or automatic_source(root, step, last)
     try:_automatic_session(root, step, last, outcome);available = True
     except ResumeUnavailable:available = False
@@ -661,8 +649,18 @@ def automatic_decision(root, step, *, inventory=None):
         return dict(base, **decided, work_repair=work_request)
     decided = native_recovery.decision(outcome, limits, used, session_available=available,
         activity_observed=outcome.get('native_activity_observed', False),
-        jitter=((len(paths) * 37 % 101) / 50. - 1))
+        jitter=((len(paths) * 37 % 101) / 50. - 1),
+        new_context_available=not available and _automatic_new_context_scope(job, original))
     return dict(base, **decided)
+
+
+def _automatic_new_context_scope(job, original):
+    """The explicit new-context reentry scope, without operator-only admission."""
+    return not (job.get('formal_review') or job.get('final_only') or job.get('final_report')
+        or job.get('purpose') in {'closeout', 'delivery_review', 'delivery_correction'}
+        or original.get('continuation_kind') == 'author_closeout'
+        or original.get('output_repair') or original.get('work_repair')
+        or not isinstance(original.get('budget_slice'), dict))
 
 
 def validate_automatic(root, step, intent, *, prior_record=None, prior_intents=None, inventory=None):
@@ -742,7 +740,7 @@ def _automatic_start_locked(root, step, decision, *, inventory=None, recovery_wa
     current = automatic_decision(root, step,inventory=inventory)
     if current != decision or current['action'] not in {'continue','retry'}:
         raise ResumeUnavailable('automatic_recovery_decision_stale')
-    validate_launcher(root, step)
+    if current.get('new_context') is None:validate_launcher(root, step)
     job = validate_task(root, step,inventory=inventory)
     if inventory is None:
         from . import handoff_state
@@ -768,6 +766,12 @@ def _automatic_start_locked(root, step, decision, *, inventory=None, recovery_wa
                 or c.read(state_path).get('status') != 'ready'):
             raise ValueError('Automatic recovery wait differs from its durable original')
         request['wait_record'] = recovery_wait['record_ref']
+    if current.get('new_context') is not None:
+        # The original session cannot resume. Reuse the explicit new-context
+        # reentry owner; this request spends the same automatic attempt limits.
+        return _reenter_locked(root, step, explicit=True, expected_attempt=len(paths)-1,
+            native_intent_ref=dict(path=str(last / 'native-intent.json')), new_context=True,
+            automatic=request, context_reason=current['new_context'], inventory=inventory, job=job)
     budget.transition(root, 'advance', 'accepted_automatic_recovery')
     anchor = budget.accept_continuation(root, job, paths, automatic_recovery=current,inventory=inventory)
     settings = configuration_updates.for_step(root, step)
@@ -999,7 +1003,32 @@ def interruption(root, job, record):
     return saved
 
 
-def validate_reentry(root, job, intent, prior, *, saved, original, settings, source_session, accepted_anchor):
+def stopped_checkpoint(record):
+    """The stopped attempt's saved checkpoint, or None when it was never captured."""
+    path = Path(record) / 'checkpoint.json'
+    return c.read(c.regular(path)) if path.exists() or path.is_symlink() else None
+
+
+def new_context_brief(saved_checkpoint):
+    """The frozen public brief a new native context reads first.
+
+    An absent checkpoint yields the existing explicit unavailable brief; the
+    field is never omitted, so no older workspace brief can pass as current.
+    """
+    return checkpoint.brief(checkpoint=saved_checkpoint or {})
+
+
+def _validate_new_context_brief(intent, saved_checkpoint, *, accepted_intent=None):
+    # Historical accepted intents predate the brief field. Only their exact
+    # ledger original permits absence; a new producer must always freeze it.
+    if 'science_resume' not in intent and intent == accepted_intent:return
+    expected = new_context_brief(saved_checkpoint) if intent.get('context_mode') == 'new_context' else None
+    if intent.get('science_resume') != expected:
+        raise ValueError('New-context resume brief differs from its stopped original checkpoint')
+
+
+def validate_reentry(root, job, intent, prior, *, saved, original, settings, source_session, accepted_anchor,
+        saved_checkpoint=None, accepted_intent=None):
     """Pure retained reentry validation; the operation owner acquires facts."""
     anchor = intent.get('budget_slice', {})
     expected = dict(original['budget_slice'], boot_id=anchor.get('boot_id'),
@@ -1008,10 +1037,8 @@ def validate_reentry(root, job, intent, prior, *, saved, original, settings, sou
         previous_seconds=saved['budget_slice']['advance_seconds'])
     if intent.get('explicit_recovery') is True and isinstance(accepted_anchor,dict):
         expected.update({key:accepted_anchor.get(key) for key in ('boot_id','advance_seconds','shared_limits')})
-    policy = settings.get('resume_policy') or {}
-    default_home = policy.get('native_home') if policy.get('output_only') else None
-    home = original.get('native_home', original.get('session', {}).get('home',
-        default_home or str(root / 'native-homes' / f'{job["step"]:03d}')))
+    home = str(execution.home_from_intent(root, job['step'], intent=original,
+        policy=settings.get('resume_policy') or {}))
     selected = intent.get('session') or {}
     mode=intent.get('context_mode','same_session')
     if (intent.get('interruption') != dict(path=str(prior/'interruption.json'))
@@ -1019,10 +1046,22 @@ def validate_reentry(root, job, intent, prior, *, saved, original, settings, sou
             or anchor != expected or anchor != accepted_anchor or mode not in {'same_session','new_context'}):
         raise ValueError('Reentry changed its original session or consumed budget')
     if mode=='new_context':
-        if (intent.get('session') is not None or intent.get('native_home') != str(root/'native-homes'/
-                f'{job["step"]:03d}'/f'context-{intent["attempt"]:03d}')
+        retained = intent.get('native_home_mode') == 'retained'
+        policy = settings.get('resume_policy') or {}
+        expected_home = home if retained else str(root/'native-homes'/
+            f'{job["step"]:03d}'/f'context-{intent["attempt"]:03d}')
+        if (intent.get('session') is not None or intent.get('native_home') != expected_home
+                or intent.get('native_home_mode') not in {None, 'retained'}
+                or retained and intent.get('automatic_recovery') is None
+                or retained and not (policy.get('output_only') and policy.get('native_home'))
                 or intent.get('explicit_recovery') is not True):
             raise ValueError('New-context reentry changed its explicit original scope')
+    if intent.get('automatic_recovery') is not None and (mode!='new_context'
+            or intent.get('context_reason')!='automatic_session_unavailable'
+            or intent.get('recovery_new_context') is not True):
+        raise ValueError('Automatic new-context reentry changed its original scope')
+    _validate_new_context_brief(intent, saved_checkpoint, accepted_intent=accepted_intent)
+    if mode=='new_context':pass
     elif (selected.get('home') != home or not isinstance(source_session,dict) or selected != source_session):
         raise ValueError('Reentry changed its original session')
 
@@ -1061,13 +1100,13 @@ def _owner_interruption_proof(record, binding, outcome, stamp):
         outcome_ref=dict(path=str(record/'native-outcome.json')))
 
 
-def _reenter_locked(root, step, *, explicit=False, expected_attempt=None, native_intent_ref=None, new_context=False):
-    inventory=None
+def _reenter_locked(root, step, *, explicit=False, expected_attempt=None, native_intent_ref=None, new_context=False,
+        automatic=None, context_reason=None, inventory=None, job=None):
     from .protocol import require_current
     require_current(root)
     # Reentry continues an already accepted full task. The policy's output-only
     # restriction still governs new repairs, not this interrupted task.
-    job = validate_task(root, step,inventory=inventory)
+    if job is None:job = validate_task(root, step,inventory=inventory)
     require_current(root, job)
     paths = execution.records(root, step); prior = paths[-1]
     if explicit:
@@ -1175,8 +1214,9 @@ def _reenter_locked(root, step, *, explicit=False, expected_attempt=None, native
         if accepted_source['status']!='closed':
             accepted_budget.accept_terminal(root,step,prior,meter=settled_meter,unknown=True)
             accepted_source=dict(accepted_source,status='closed')
-        anchor=budget.accept_continuation(root,job,paths,interruption_ref=dict(path=str(marker)))
+        anchor=budget.accept_continuation(root,job,paths,interruption_ref=dict(path=str(marker)),inventory=inventory)
     number = len(paths); record = execution.origin(root, step) / 'continuations' / f'{number:03d}'
+    stopped = stopped_checkpoint(prior) if mode == 'new_context' else None
     record.mkdir(parents=True, exist_ok=True)
     intent = dict(step=step, attempt=number, continuation_kind='reentry',
         operator_interrupt_version=native.OPERATOR_INTERRUPT_VERSION, **profile_binding,
@@ -1187,9 +1227,18 @@ def _reenter_locked(root, step, *, explicit=False, expected_attempt=None, native
     if session_ref is not None:intent['session']=session_ref
     else:
         intent.update(native_home=str(root/'native-homes'/f'{step:03d}'/f'context-{number:03d}'),
-            context_reason='operator_selected_new_context' if new_context else 'native_resume_unsupported_backend')
+            context_reason=context_reason or ('operator_selected_new_context' if new_context else 'native_resume_unsupported_backend'),
+            science_resume=new_context_brief(stopped))
+    if automatic is not None:
+        intent['automatic_recovery']=automatic
+        policy=settings.get('resume_policy') or {}
+        # A frozen shared home carries native auth/config. Providers whose
+        # homes are private session stores retain fresh attempt storage.
+        if policy.get('output_only') and policy.get('native_home'):
+            intent.update(native_home_mode='retained',
+                native_home=str(execution.home_from_intent(root, step, intent=original,policy=policy)))
     validate_reentry(root,job,intent,prior,saved=saved,original=original,settings=settings,
-        source_session=session_ref,accepted_anchor=anchor)
+        source_session=session_ref,accepted_anchor=anchor,saved_checkpoint=stopped)
     from . import accepted_budget
     # A reboot ends this local writer without producing a native outcome.
     # Close its accepted accounting with the retained observed lower bound;
@@ -1201,7 +1250,7 @@ def _reenter_locked(root, step, *, explicit=False, expected_attempt=None, native
     if accepted_source['status']!='closed':
         accepted_budget.accept_terminal(root,step,prior,meter=meter,unknown=True)
     accepted_budget.accept_native(root,step,record,intent)
-    if explicit:(root/'pause.request').unlink(missing_ok=True)
+    if explicit and automatic is None:(root/'pause.request').unlink(missing_ok=True)
     runtime.start(root, step, number)
     return intent
 
@@ -1252,8 +1301,7 @@ def seal_or_repair(root, step, *, inventory):
             from . import managed_wait
             managed_wait.before_seal(root,job,record,inventory=inventory)
         if checkpoint.enabled_for_policy(job,settings=inventory.policy) and not (execution.origin(root, step) / 'result-identity.json').exists():
-            if (record / 'stage-end.json').exists():
-                checkpoint.stage_end(root, job, record)
+            if inventory.stage_end is not None:
                 return c.seal_result_from_inventory(root, step,inventory=inventory)
             saved = checkpoint.validate(root, job, record,inventory=inventory)
             outcome=inventory.native_outcome
@@ -1272,10 +1320,10 @@ def seal_or_repair(root, step, *, inventory):
                 from . import worker_delivery
                 delivery=worker_delivery.assessment(root,job,science,record,inventory=inventory)
                 if science['stage_intent']!='continue':worker_delivery.require_output_clarification(science,delivery)
-                if (science['stage_intent'] in {'handoff','revise_h','review','extract'} or review_required and science['stage_intent']=='continue') and (
-                        any(call['status']=='unknown' for call in inventory.managed_calls)
-                        or ((job.get('search') or {}).get('breadth') or {}).get('prior_unknown')):
-                    raise ResumeUnavailable('worker_handoff_original_execution_unknown')
+                # An unresolved managed result is a retained scientific limit,
+                # not ownership of this stopped native writer. The checkpoint
+                # and sealed execution facts carry its exact original call to
+                # every successor; handing off never authorizes resubmission.
                 if science['stage_intent'] in {'handoff','revise_h','review','extract'}:
                     # Explicit ordinary W handoffs retain incomplete work; the
                     # original stopped-writer and managed-wait gates above still apply.
@@ -1445,7 +1493,20 @@ def validate_repair_chain(root, step, chain):
     for number, record in enumerate(chain[1:], 1):
         intent = c.read(c.regular(record / 'native-intent.json'))
         if intent.get('continuation_kind') == 'operator_resume':
-            validate_operator_resume(root,step,intent,chain[number-1])
+            prior=chain[number-1]
+            accepted_intent=None
+            if intent.get('context_mode')=='new_context' and 'science_resume' not in intent:
+                from . import accepted_budget
+                accepted=accepted_budget.native_attempt(root,step,record)
+                if accepted is None:raise ValueError('Operator continuation has no accepted budget original')
+                accepted_intent=accepted['intent']
+            validate_operator_resume(root,step,intent,prior,
+                source=c.read(c.regular(prior/'native-intent.json')),
+                outcome=c.read(c.regular(prior/'native-outcome.json')),
+                interrupt=c.read(c.regular(prior/'interrupt.request')),
+                saved_checkpoint=(stopped_checkpoint(prior)
+                    if intent.get('context_mode')=='new_context' else None),
+                accepted_intent=accepted_intent)
         if intent.get('output_repair') is not None or intent.get('work_repair') is not None:
             # execution.records already verified task/attempt/previous identities.
             # Avoid terminal -> scientific projection -> terminal recursion.
@@ -1619,9 +1680,9 @@ def operator_resume_source(record, intent, outcome, request):
             or outcome.get('native_started') is False and outcome.get('cleanup') is None))
 
 
-def validate_operator_resume(root, step, intent, prior):
-    source = c.read(c.regular(prior/'native-intent.json'))
-    outcome = c.read(c.regular(prior/'native-outcome.json'))
+def validate_operator_resume(root, step, intent, prior, *, source, outcome, interrupt, saved_checkpoint,
+        accepted_intent=None):
+    """Pure validation of facts acquired once by the operation owner."""
     if (intent.get('continuation_kind') != 'operator_resume'
             or not operator_resume_source(prior, source, outcome, intent.get('operator_resume'))
             or intent.get('attempt') != source.get('attempt', 0) + 1
@@ -1634,9 +1695,10 @@ def validate_operator_resume(root, step, intent, prior):
                     root/'native-homes'/f'{step:03d}'/f'context-{intent["attempt"]:03d}'))
             or intent.get('context_mode') == 'same_session' and (
                 not isinstance(intent.get('session'),dict) or intent.get('operator_new_context') is not False)
-            or c.read(c.regular(prior/'interrupt.request')) != native.interrupt_binding(
+            or interrupt != native.interrupt_binding(
                 prior, step, source.get('attempt', 0), source)):
         raise ValueError('Operator continuation changed its exact interrupted original')
+    _validate_new_context_brief(intent, saved_checkpoint, accepted_intent=accepted_intent)
 
 
 def _start_operator_resume(root, step, *, expected_attempt, native_intent_ref, new_context=False):
@@ -1681,7 +1743,8 @@ def _start_operator_resume(root, step, *, expected_attempt, native_intent_ref, n
         raise ResumeUnavailable('operator_resume_current_job_changed')
     if correction.gate(root,step-1) is not None:
         raise ResumeUnavailable('worker_resume_correction_paused')
-    if c.read(c.regular(source/'interrupt.request')) != native.interrupt_binding(source,step,expected_attempt,original):
+    interrupt=c.read(c.regular(source/'interrupt.request'))
+    if interrupt != native.interrupt_binding(source,step,expected_attempt,original):
         raise ValueError('Operator continuation lost its exact interrupt request')
     binding = execution.identity(root,step,expected_attempt)
     missing_process_receipts=[]
@@ -1728,13 +1791,16 @@ def _start_operator_resume(root, step, *, expected_attempt, native_intent_ref, n
         operator_interrupt_version=native.OPERATOR_INTERRUPT_VERSION,context_mode=mode,
         **profiles.binding(settings,job),task_ref=task,root_intent_ref=c.record_ref(paths[0]/'native-intent.json'),
         previous=execution.proof(source),budget_slice=anchor)
+    stopped = stopped_checkpoint(source) if mode=='new_context' else None
     if session_ref is not None:intent['session']=session_ref
     else:
         intent['native_home']=str(root/'native-homes'/f'{step:03d}'/f'context-{number:03d}')
         intent['context_reason']='operator_selected_new_context' if new_context else 'native_resume_unsupported_backend'
+        intent['science_resume']=new_context_brief(stopped)
     if missing_process_receipts:
         intent['source_missing_process_receipts']=missing_process_receipts
-    validate_operator_resume(root,step,intent,source)
+    validate_operator_resume(root,step,intent,source,source=original,outcome=outcome,
+        interrupt=interrupt,saved_checkpoint=stopped)
     record.mkdir(parents=True,exist_ok=True)
     accepted_budget.accept_native(root,step,record,intent)
     (root/'pause.request').unlink(missing_ok=True)

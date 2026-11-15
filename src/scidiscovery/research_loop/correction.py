@@ -179,8 +179,9 @@ def project(root, before_step=None):
                     review_request=None, triggers=[], eligible=[], permit=None)
     if enabled:
         limits = policy(limits)
-    # Disabling future assessments cannot revoke an already published pause.
-    # Replay each original policy so its exact acknowledgment remains required.
+    # Replay each original policy to verify published facts. A published
+    # no-progress pause retains its exact acknowledgment requirement; a gap in
+    # knowledge alone remains advice to the next scientific author.
     events = _view_events(root)
     published = {event['trigger']['trigger_id']: event['trigger'] for event in events if event['kind'] == 'trigger'}
     acks = {}
@@ -256,13 +257,18 @@ def project(root, before_step=None):
             review = reviews[verdict]
             if review is None and counters[verdict] >= limits['review_after']:
                 trigger = _trigger(root, step, seal, REASONS[verdict], 'review')
-                triggers.append(trigger)
-                reviews[verdict] = dict(trigger=trigger, response_h=None, after_h=0)
+                # Replay an already-published historical gap exactly, but an
+                # unconfirmed assessment creates no new routing authority.
+                if verdict!='unknown' or trigger['trigger_id'] in published:
+                    triggers.append(trigger)
+                    reviews[verdict] = dict(trigger=trigger, response_h=None, after_h=0)
             elif review is not None and review['response_h'] is not None:
                 review['after_h'] += 1
                 if review['after_h'] >= limits['pause_after'] and not sticky:
-                    pause = _trigger(root, step, seal, REASONS[verdict], 'pause')
-                    triggers.append(pause)
+                    trigger = _trigger(root, step, seal, REASONS[verdict], 'pause')
+                    if verdict!='unknown' or trigger['trigger_id'] in published:
+                        pause=trigger
+                        triggers.append(pause)
         # One eligible A spends the permit even when its verdict changes
         # buckets. Unknown cannot erase an already unresolved no-progress
         # issue; genuine progress above can clear the original reviews.
@@ -272,8 +278,10 @@ def project(root, before_step=None):
             if unresolved:
                 reason = next((REASONS[kind] for kind in unresolved
                                if REASONS[kind] == consumed_pause['reason']), REASONS[unresolved[0]])
-                pause = _trigger(root, step, seal, reason, 'pause')
-                triggers.append(pause)
+                trigger = _trigger(root, step, seal, reason, 'pause')
+                if reason!=REASONS['unknown'] or trigger['trigger_id'] in published:
+                    pause=trigger
+                    triggers.append(pause)
         permit = None
     expected = {item['trigger_id']: item for item in triggers}
     for key, value in published.items():
@@ -291,8 +299,13 @@ def project(root, before_step=None):
         if ack is not None and ack['cutoff'] in known_eligible:
             permit = ack
         pause = dict(**pause, published=pause['trigger_id'] in published)
-    pending = [value['trigger'] for value in reviews.values()
-               if value is not None and value['response_h'] is None]
+    # Historical original records remain verifiable. Their old unknown-only
+    # decision supplies uncertainty to successors, not an active host pause or
+    # a mandatory H detour under current routing.
+    if pause is not None and pause['reason']==REASONS['unknown']:
+        pause=permit=None
+    pending = [value['trigger'] for kind,value in reviews.items()
+               if kind!='unknown' and value is not None and value['response_h'] is None]
     if not enabled:
         triggers = [item for item in triggers if item['trigger_id'] in published]
         if pause is not None and not pause['published']:

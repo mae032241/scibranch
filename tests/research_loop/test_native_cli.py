@@ -632,6 +632,7 @@ def test_running_session_tokens_project_before_terminal_without_double_count(tmp
                     meter=contracts.read(record/'usage.json')
                     current=contracts.read(record/'usage-observation.json')
                     if (meter['input_tokens']+meter['output_tokens']==expected
+                            and current['tokens']==meter
                             and (marker!='tokens-written' or current['context'].get('total_tokens')==22)):break
                 time.sleep(.02)
             else:pytest.fail('Current hook usage was not published')

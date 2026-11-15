@@ -355,7 +355,7 @@ def test_durable_accepted_cli_only_publishes_original_inode(tmp_path, monkeypatc
 
 
 @pytest.mark.process_e2e
-def test_partial_discard_retains_unknown_and_blocks_prepare_and_pending(tmp_path, monkeypatch, remote_registry, capsys):
+def test_partial_discard_retains_unknown_and_captures_pending_without_replay(tmp_path, monkeypatch, remote_registry, capsys):
     write = c.write
     with monkeypatch.context() as patch:
         def no_native(path, value):
@@ -374,11 +374,6 @@ def test_partial_discard_retains_unknown_and_blocks_prepare_and_pending(tmp_path
     assert _maintain(root, row, 'discard-partial')['status'] == 'partial_discarded'
     rows = recovery.retained_preparations(root, Path(config['record_dir']))
     assert len(rows) == 1 and rows[0]['resolved'] is False
-    result = e.dispatch(config, _payload(root), new=True, mechanism=research(root, '1'))
-    assert result['status'] == 'unknown' and result['call_id'] == row['call_id']
-    descriptor = LocalFileDescriptor(**c.read(Path(row['binding']['path']))['prepared'])
-    with pytest.raises((e.ConcurrentExecution, e.IntegrityError, recovery.PreparationError)):
-        e.Records(config).accept(descriptor, dict(parent=dict(candidate_id=None)), config['execution_interface'], mechanism=research(root, '1'))
     assert counter.read_text().splitlines() == ['prepare']
     # There is deliberately no allocation, authority contract, accepted call or
     # original native cleanup proof; none may turn the retained binding into None.
@@ -407,7 +402,7 @@ def test_partial_discard_retains_unknown_and_blocks_prepare_and_pending(tmp_path
                 finding='Original host preparation remains unknown; no scientific observation was claimed.') for label in ('P', 'Q')])
     assert (root / ref['path']).read_bytes() == before
     from scidiscovery.research_loop import execution_recovery
-    assert execution_recovery.pending(root) and execution_recovery.pending(root, unknown_only=True)
+    assert execution_recovery.pending(root) and not execution_recovery.pending(root, live_only=True)
     with pytest.raises(archive.files.ArchiveError, match='Retained original host preparation'):
         archive._quiescent(root)
 
@@ -698,7 +693,7 @@ def test_authorized_original_recovery_preserves_permission_reservation_budget_an
 
 
 @pytest.mark.process_e2e
-def test_unsealed_authority_partial_discard_blocks_ordinary_and_direct_prepare(chain, capsys, monkeypatch):
+def test_unsealed_authority_partial_discard_preserves_original_claim_without_replay(chain, capsys, monkeypatch):
     from tcad_artifact import managed_execution
     from scidiscovery.research_loop import breadth, execution_authority as authority, formal_review
     root, backend, output, active, config, _ = _reviewed_execution(chain, capsys)
@@ -734,6 +729,15 @@ def test_unsealed_authority_partial_discard_blocks_ordinary_and_direct_prepare(c
         operation=lambda: e.main(['--config', str(active), 'run', '--payload', str(output), '--research', str(Path(active).with_name('research.json'))]))
     assert counter.read_text().splitlines() == ['prepare']
     assert not (execution.origin(root, 6) / 'result-identity.json').exists()
+    binding_path=Path(row['binding']['path']);binding=c.read(binding_path)
+    refs=binding['authority_originals']
+    originals={binding_path:binding_path.read_bytes()}
+    for proof in refs.values():
+        original=Path(proof['path'])
+        if not original.is_absolute():original=root/original
+        originals[original]=original.read_bytes()
+    accounting=budget.execution_accounting(root)
+    reservation=budget.execution_reservation(root,refs['reservation'])
     def forbidden(*args, **kwargs):
         pytest.fail('Retained unknown reached a second prepare/admission/submit')
     for target, name in ((backend, 'prepare'), (backend, 'submit'), (breadth, 'admit'),
@@ -743,13 +747,14 @@ def test_unsealed_authority_partial_discard_blocks_ordinary_and_direct_prepare(c
         max_seconds=20, authorization_note='Original unsealed snapshot only')
     assert result['status'] == 'partial_discarded'
     assert counter.read_text().splitlines() == ['prepare']
-    assert e.main(['--config', str(active), 'run', '--payload', str(output), '--research', str(Path(active).with_name('research.json'))]) == 2
-    result = json.loads(capsys.readouterr().out)
-    assert result['status'] == 'unknown' and result['call_id'] == call
-    descriptor = LocalFileDescriptor(**c.read(Path(row['binding']['path']))['prepared'])
-    with pytest.raises(e.ConcurrentExecution):
-        e.Records(config).accept(descriptor, dict(parent=dict(candidate_id=None)), config['execution_interface'])
+    repeated=recovery.maintain(root,6,call,row['snapshot_token'],action='discard-partial',
+        max_seconds=20,authorization_note='Revisit the exact already discarded original')
+    assert repeated['status']=='partial_discarded' and repeated['external_preparation_state']=='unknown'
     assert counter.read_text().splitlines() == ['prepare']
+    assert budget.execution_accounting(root)==accounting
+    assert budget.execution_reservation(root,refs['reservation'])==reservation
+    assert all(original.read_bytes()==raw for original,raw in originals.items())
+    assert e.Records(config).calls()==[]
     ref = execution_resume.capture_pending(root, c.read(root / 'jobs/006.json'))
     captured = q._read(root, ref)
     assert captured['complete'] is False

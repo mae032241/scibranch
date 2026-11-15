@@ -39,9 +39,8 @@ def waiting(tmp_path, monkeypatch, *, state, seconds):
     ('running', 'managed_execution_wait_deadline'),
     ('known_success', 'managed_execution_terminal_wake_deadline'),
     ('known_failed', 'managed_execution_terminal_wake_deadline'),
-    ('unknown', 'managed_execution_status_unknown'),
 ])
-def test_expired_wait_distinguishes_pending_terminal_and_unknown(tmp_path, monkeypatch, state, reason):
+def test_expired_wait_distinguishes_pending_and_terminal(tmp_path, monkeypatch, state, reason):
     saved, _, queries, wakes = waiting(tmp_path, monkeypatch, state=state, seconds=0)
     with pytest.raises(managed_wait.ExecutionWaiting) as stopped:
         managed_wait.wait_and_wake(tmp_path, 1)
@@ -117,3 +116,41 @@ def test_caller_error_words_do_not_authorize_corrected_execution(status, monkeyp
         note='This request was not accepted; remove unsupported --change-intent.', call_id='original-call'), 'run')
     assert result['action'] == 'reconcile_or_stop'
     assert 'never' in result['instruction'].lower() or 'preserve' in result['instruction'].lower()
+
+
+@pytest.mark.parametrize('reason', ['worker_context_review_due','worker_context_observation_unknown'])
+def test_context_refusal_requests_handoff_without_inventing_review_question(reason, monkeypatch):
+    monkeypatch.setattr(managed_wait.e, 'Records', lambda *args: pytest.fail('Rejected request has no original to query'))
+    result=managed_wait.handoff({},dict(status='review_required',accepted=False,reason=reason),'run')
+    assert result['action']=='finalize_response' and result['reason']==reason
+    assert 'stage_intent=handoff' in result['instruction']
+    assert 'research_memory' in result['instruction']
+    assert 'unknown observation alone does not prevent handoff' in result['instruction']
+    assert 'stage_intent=review' not in result['instruction']
+    assert 'call_id' not in result and 'poll_interval_seconds' not in result
+
+
+def test_progress_refusal_uses_existing_reflection_route_without_fabricating_question(monkeypatch):
+    monkeypatch.setattr(managed_wait.e, 'Records', lambda *args: pytest.fail('Rejected request has no original to query'))
+    result=managed_wait.handoff({},dict(status='review_required',accepted=False,
+        reason='worker_progress_review_due'),'run')
+    assert 'stage_intent=continue' in result['instruction']
+    assert 'own concrete, nonblank consultation_question' in result['instruction']
+    assert 'do not invent one' in result['instruction']
+    assert 'separately accepted original calls' in result['instruction']
+
+
+def test_nonwake_pending_hint_spaces_same_call_queries_without_extending_deadline(monkeypatch):
+    config=dict(execution_interface=dict(capabilities=dict(query=True)))
+    monkeypatch.setattr(managed_wait.e,'Records',lambda *args:SimpleNamespace(
+        accepted=lambda call:None,external=lambda call:'original-external-run'))
+    monkeypatch.setattr(managed_wait.e,'original_configuration',lambda *args:config)
+    monkeypatch.setattr(managed_wait.e,'_retained_observation',lambda *args:None)
+    monkeypatch.setattr(managed_wait.experiment_client,'root_for_configuration',lambda *args,**kwargs:None)
+    result=managed_wait.handoff(config,dict(status='running',call_id='original-call'),'query')
+    assert result['action']=='poll_original' and result['call_id']=='original-call'
+    assert result['poll_interval_seconds']==10
+    assert 'space queries farther apart' in result['instruction']
+    assert 'original finite external-call deadline' in result['instruction']
+    assert 'never rerun or resubmit this call' in result['instruction']
+    assert managed_wait.POLL_SECONDS==1

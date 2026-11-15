@@ -232,11 +232,17 @@ def test_admitted_action_preflight_failure_never_starts_or_recreates_target(tmp_
         except ValueError as error:
             raise delivery.PreparationUnavailable(generic_delivery.PREFLIGHT_FAILED) from error
     monkeypatch.setattr(delivery, '_adapter', unavailable)
+    monkeypatch.setattr(delivery, '_settings', lambda *args, **kwargs:
+        pytest.fail('Preflight error formatting must reuse accepted target facts'))
     monkeypatch.setattr(delivery.subprocess, 'Popen', lambda *args, **kwargs:
         pytest.fail('Known local preflight failure must not dispatch a process'))
     result = delivery.invoke(root, intent, 10)
     assert result['status'] == status and result['note'] == generic_delivery.PREFLIGHT_FAILED
     assert result['cleanup_confirmed'] and not target.exists()
+    assert 'ValueError: private frozen target' in result['diagnostic']
+    assert 'operation_id=' + intent['operation_id'] in result['diagnostic']
+    assert 'phase=' + ('promote' if kind == 'submit' else 'confirm') in result['diagnostic']
+    assert 'host-delivery/leaf-output/' in result['diagnostic']
     assert 'private-directory' not in json.dumps(result)
     diagnostic = c.read(root / delivery.leaf_refs(root, intent['operation_id'])[0]['path'])
     saved = delivery.leaf_output(root) / diagnostic['streams']['stderr']['path']

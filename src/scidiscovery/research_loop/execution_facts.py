@@ -9,6 +9,7 @@ import json
 import re
 
 from scidiscovery.operations.execution import PENDING_EXECUTION_STATES
+from scidiscovery.plugin_runtime.diagnostics import redact
 
 VERSION = 1
 MAX_BYTES = 4096
@@ -60,9 +61,9 @@ def with_rows(value, rows):
 
 
 def compact_rows(rows):
-    """Keep exact unresolved identity, status, origin and reconciliation only."""
+    """Keep unresolved identity, status, cause and same-call reconciliation."""
     return [dict({key:item for key,item in row.items() if key in {'call_id','status','node',
-        'observation_basis','scientific_result','native_state'}},
+        'observation_basis','scientific_result','native_state','public_error'}},
         navigation={key:item for key,item in row.get('navigation',{}).items() if key=='reconcile'})
         if row['status'] in _UNRESOLVED else row for row in rows]
 
@@ -137,8 +138,33 @@ def _code(value):
     return result
 
 
+def _public_error(value):
+    """Keep a producer-cleaned diagnosis, never raw private observation fields.
+
+    The owner uses its existing public cleaner before supplying this value.
+    Process facts explain uncertainty; they cannot establish an accepted result.
+    """
+    if not isinstance(value,dict):return None
+    result={}
+    code=value.get('code')
+    if isinstance(code,str) and re.fullmatch(r'[A-Za-z0-9_.-]{1,128}',code):result['code']=code
+    diagnostic=value.get('diagnostic')
+    if isinstance(diagnostic,str) and diagnostic:
+        cleaned=redact(diagnostic).encode('utf-8')
+        result['diagnostic']=cleaned[:1024].decode('utf-8',errors='ignore')
+        if len(cleaned)>1024:result['diagnostic_truncated']=True
+    if value.get('diagnostic_truncated') is True:result['diagnostic_truncated']=True
+    for key in ('returncode','signal'):
+        if type(value.get(key)) is int:result[key]=value[key]
+    for key in ('timed_out','terminal_observed','cleanup_confirmed','transport_complete'):
+        if type(value.get(key)) is bool:result[key]=value[key]
+    cleanup=value.get('cleanup')
+    if cleanup in {'observed_group_cleaned','cleanup_unknown','unknown'}:result['cleanup']=cleanup
+    return result or None
+
+
 def accepted_fact(*, call_id, status, accepted, observed, outputs,
-                  observation_basis, native_state=None):
+                  observation_basis, native_state=None, public_error=None):
     """Reduce owner-loaded accepted metadata, without opening its references."""
     if not isinstance(call_id, str) or _ID.fullmatch(call_id) is None:
         raise ValueError('Execution fact requires an exact public call identity')
@@ -166,6 +192,13 @@ def accepted_fact(*, call_id, status, accepted, observed, outputs,
         result['native_attempt'] = attempt
     if isinstance(native_state,str) and native_state in _NATIVE_STATES:
         result['native_state'] = native_state
+    error=_public_error(public_error if public_error is not None else
+        public.get('public_error') if isinstance(public,dict) else None)
+    if error is not None:result['public_error']=error
+    elif status=='unknown':
+        result['public_error']=dict(code='terminal_evidence_missing',
+            diagnostic='No accepted terminal success/failure or verified submission retirement resolves this original call. '
+                'Inspect its retained diagnostics and reconcile the same call; do not resubmit.')
     return result
 
 
@@ -226,6 +259,8 @@ def render(*, facts, scope, public_refs, coverage, omitted_calls=0, max_bytes=MA
         if isinstance(fact.get('native_state'),str) and fact['native_state'] in _NATIVE_STATES:
             row['native_state'] = fact['native_state']
         row['selected_code'] = _code(fact.get('selected_code'))
+        error=_public_error(fact.get('public_error'))
+        if error is not None:row['public_error']=error
         refs = public_refs.get(call_id, {})
         navigation = {}
         for kind in ('result', 'code', 'reconcile'):

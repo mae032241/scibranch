@@ -62,10 +62,17 @@ def handoff(config,result,command,call_id=None):
     if (result.get('accepted') is False and result.get('status')=='review_required'
             and result.get('reason') in {'worker_progress_review_due',
                 'worker_context_review_due','worker_context_observation_unknown'}):
+        context=result['reason'] in {'worker_context_review_due','worker_context_observation_unknown'}
+        route=('The context must rotate; this is not a request for scientific critique. '
+            'Return normal scientific JSON with stage_intent=handoff and a complete research_memory for the next W. '
+            if context else
+            'A routine direction reflection is due for this W stage. '
+            'Return normal scientific JSON with stage_intent=continue for the existing assessment route. '
+            'Use stage_intent=review only if you have your own concrete, nonblank consultation_question for A; do not invent one to satisfy this notice. ')
         return hint('finalize_response',result['reason'],
-            'This new execution was not accepted. Independent A assessment is due for this W stage. '
+            'This new execution was not accepted. '+route+
             'Consume verified results from separately accepted original calls; reconcile or wait for those same calls as required. '
-            'Return normal scientific JSON with stage_intent=review, retaining findings, uncertainty and any unresolved original-call limitations. '
+            'Retain findings, uncertainty and any unresolved original-call limitations; an unknown observation alone does not prevent handoff. '
             'Do not submit another batch, repair this request, rerun or resubmit accepted calls.')
     if (result.get('accepted') is False
             and (result.get('status'),result.get('reason')) in {
@@ -136,8 +143,8 @@ def handoff(config,result,command,call_id=None):
                 'Return normal scientific JSON now with this pending original call and limitations. The host monitors this same call; wake still requires the original session and budget.')
         if action=='reconcile_or_stop':return stop('original_terminal_unverified' if state in {'known_success','known_failed'} else 'original_state_or_query_unavailable')
         return hint(action,'host_wake_unavailable',
-            'Query only this same original call in this native turn at poll_interval_seconds while pending and queryable, until handoff changes or an original finite external-call deadline, resource boundary or host stop is reached. Shared soft targets do not terminate this accepted node; reported usage is a lower bound and unknown coverage is not zero usage. Shared ceilings are checked before the next node or wake. No query-count limit. At an actual stop, return normal scientific JSON with the pending limitation.',
-            poll_interval_seconds=POLL_SECONDS)
+            'Query only this same original call in this native turn while pending and queryable. Use poll_interval_seconds as an initial interval; if the state is unchanged, space queries farther apart to match expected completion, within the original finite external-call deadline. Query sooner when a status-change notification arrives. Do not repeat unchanged status text. Stop when handoff changes, an original resource boundary or host stop is reached. Shared soft targets do not terminate this accepted node; reported usage is a lower bound and unknown coverage is not zero usage. Shared ceilings are checked before the next node or wake. At an actual stop, return normal scientific JSON with the pending limitation; never rerun or resubmit this call.',
+            poll_interval_seconds=10.)
     except (OSError,ValueError,KeyError,TypeError):
         return stop('original_handoff_unverified')
 
@@ -183,6 +190,10 @@ def before_seal(root,job,record,*,inventory):
     if (type(outcome.get('returncode')) is not int or outcome.get('returncode')!=0 or outcome.get('stop_reason')
             or outcome.get('usage',{}).get('unknown_steps') and not budget.native_completion_known(outcome, configuration_updates.for_job(root, job))
             or outcome.get('raw_ref')!=c.file_ref(c.regular(record/'science-output.json'))):return
+    # The owner already accepted this ending against the exact stopped native
+    # originals. Its observation cutoff stays frozen across seal reentry; a
+    # second query cannot replace that fact or rewrite its control reason.
+    if inventory.stage_end is not None:return
     if (record/NAME).exists():
         validate(root,job,record)
         raise ExecutionWaiting()
@@ -199,12 +210,32 @@ def before_seal(root,job,record,*,inventory):
             e.verify_observation(c.read(observed),lambda item:Path(item['path']),interface=config['execution_interface'])
             continue
         if not config['execution_interface']['capabilities']['query']:continue
-        adapter=e.load(config)
-        details=adapter.status_details(directory.name)
-        state=execution_status(details.get('state'))
-        if state not in PENDING_EXECUTION_STATES and state not in {'known_success','known_failed'}:continue
+        try:
+            adapter=e.load(config)
+            details=adapter.status_details(directory.name)
+            state=execution_status(details.get('state'))
+        except e.IntegrityError:raise
+        except Exception as error:
+            note=e._diagnostic(error,'Original execution status query failed',config=config,detail=True)
+            _retain_unresolved_execution(root,job,record,'managed_execution_operation_failed',inventory=inventory,
+                public_error=dict(call_id=directory.name,code=type(error).__name__,diagnostic=note))
+            return
+        if state not in PENDING_EXECUTION_STATES and state not in {'known_success','known_failed'}:
+            if isinstance(details.get('public_error'),dict):
+                _retain_unresolved_execution(root,job,record,'managed_execution_status_unknown',inventory=inventory,
+                    public_error=_unknown_error(directory.name,details))
+                return
+            continue
         # A terminal first seen after this native turn also needs W consumption.
-        if state not in PENDING_EXECUTION_STATES and e.record_observation(config,adapter,directory.name) is None:continue
+        if state not in PENDING_EXECUTION_STATES:
+            try:observed_original=e.record_observation(config,adapter,directory.name)
+            except e.IntegrityError:raise
+            except Exception as error:
+                note=e._diagnostic(error,'Original execution terminal observation failed',config=config,detail=True)
+                _retain_unresolved_execution(root,job,record,'managed_execution_operation_failed',inventory=inventory,
+                    public_error=dict(call_id=directory.name,code=type(error).__name__,diagnostic=note))
+                return
+            if observed_original is None:continue
         calls.append(dict(accepted=e.proof(directory/'accepted.json'),submission=e.proof(directory/'submission.json'),
             config=e.proof(path),external_run_id=external,observed_state=details['state']))
     if not calls:return
@@ -220,7 +251,7 @@ def before_seal(root,job,record,*,inventory):
 def pending(root):
     """Read-only clock classification; no backend query and no new authority."""
     from . import execution_recovery,accepted_budget
-    if execution_recovery.pending(root):return True
+    if execution_recovery.pending(root,live_only=True):return True
     current=accepted_budget.read(root).current_job
     if current is None or current['status']=='sealed' or current['native_record'] is None:return False
     job=c.read(Path(root)/'jobs'/f'{current["step"]:03d}.json')
@@ -235,14 +266,57 @@ def pending(root):
     return False
 
 
+def _unknown_error(call,details):
+    supplied=details.get('public_error')
+    if isinstance(supplied,dict) and isinstance(supplied.get('diagnostic'),str) and supplied['diagnostic'].strip():
+        return dict(supplied,call_id=call,code=supplied.get('code') or 'original_state_unknown',diagnostic=supplied['diagnostic'])
+    return dict(call_id=call,code='original_state_unknown',
+        diagnostic='This same accepted call has no known execution state or verified terminal result. Reconcile the original call; never resubmit it.')
+
+
+def _retain_unresolved_execution(root,job,record,reason,*,inventory,public_error):
+    """Publish the already-stopped owner's error without recursive sealing."""
+    from . import execution_facts, public_output
+    clean=public_output.cleaner(root,inventory.policy)
+    original=inventory.managed_call_metadata[public_error['call_id']].get('public_error') or {}
+    merged=dict(original,**public_error)
+    merged.update(code=clean(str(public_error['code']),128) or 'original_operation_unavailable',
+        diagnostic=clean(public_error['diagnostic'],2048) or
+            'The original operation supplied no readable public diagnostic; its result remains unconfirmed.')
+    normalized=execution_facts._public_error(merged) or {}
+    normalized.setdefault('code','original_operation_unavailable')
+    normalized.setdefault('diagnostic','The original operation supplied no readable public diagnostic; its result remains unconfirmed.')
+    public_error=dict(call_id=public_error['call_id'],**normalized)
+    while len(checkpoint._bytes(public_error))>4096:
+        # JSON escaping can exceed the envelope even when UTF-8 text fits.
+        # Presentation capacity cannot prevent the original call's handoff.
+        diagnostic=public_error['diagnostic'].encode('utf-8')
+        public_error=dict(public_error,diagnostic_truncated=True,diagnostic=diagnostic[:len(diagnostic)//2].decode('utf-8',errors='ignore')+
+            ' [Diagnostic truncated; the original host diagnostic is retained.]')
+    checkpoint.end_stage(root,inventory.job,record,reason,inventory=inventory,public_error=public_error)
+    # Mutations pass their new accepted fact forward. The seal consumer must
+    # not reopen this just-published diagnostic or query the original again.
+    view=inventory.execution_fact_view
+    rows=[dict(row,public_error={key:value for key,value in public_error.items() if key!='call_id'})
+        if row['call_id']==public_error['call_id'] else row for row in view.get('calls',[])]
+    inventory.execution_fact_view=execution_facts.with_rows(view,rows)
+    inventory.managed_call_metadata[public_error['call_id']]['public_error']=public_error
+
+
+def _end_unresolved_wait(root,job,record,reason,*,states,public_error):
+    """Hand the stopped author's exact output and unresolved calls onward."""
+    from . import continuation, execution_wait_monitor
+    execution_wait_monitor.record_poll(root,job['step'],states)
+    inventory=c.accept_current_inventory(root,job['step'])
+    _retain_unresolved_execution(root,job,record,reason,inventory=inventory,public_error=public_error)
+    return continuation.seal_or_repair(root,job['step'],inventory=inventory)
+
+
 def wait_and_wake(root,step):
     """The owning run process monitors without native turns; restart uses the same facts."""
     root=Path(root);job=c.read(root/'jobs'/f'{step:03d}.json');record=execution.record(root,step)
     value=validate(root,job,record)
-    # Retain the original checkpoint, but diagnose a frozen missing capability
-    # before spending the remaining wall budget monitoring an unwakeable task.
     from . import continuation
-    continuation.validate_wake_policy(root,step)
     from . import execution_wait_monitor
     while True:
         terminals=[];has_pending=False;states={}
@@ -252,23 +326,60 @@ def wait_and_wake(root,step):
             if path.exists():
                 e.verify_observation(c.read(path),lambda proof:Path(proof['path']),interface=config['execution_interface'])
             else:
-                adapter=e.load(config)
                 if not config['execution_interface']['capabilities']['query']:
-                    raise ExecutionWaiting('managed_execution_query_unavailable')
-                state=execution_status(adapter.status_details(accepted['call_id']).get('state'))
+                    states[accepted['call_id']]='unknown'
+                    _end_unresolved_wait(root,job,record,'managed_execution_query_unavailable',states=states,
+                        public_error=dict(call_id=accepted['call_id'],code='query_unavailable',
+                            diagnostic='The original execution interface cannot query this accepted call. Its result remains unresolved; never resubmit it.'))
+                    return
+                try:
+                    adapter=e.load(config)
+                    details=adapter.status_details(accepted['call_id'])
+                    state=execution_status(details.get('state'))
+                except e.IntegrityError:raise
+                except Exception as error:
+                    note=e._diagnostic(error,'Original execution status query failed',config=config,detail=True)
+                    states[accepted['call_id']]='unknown'
+                    _end_unresolved_wait(root,job,record,'managed_execution_operation_failed',states=states,
+                        public_error=dict(call_id=accepted['call_id'],code=type(error).__name__,diagnostic=note))
+                    return
                 states[Path(item['accepted']['path']).parent.name]=state
                 action=handoff_action(state,original_bound=True,query=True,wake_authorized=True)
                 if action=='return_control':has_pending=True;continue
-                if state not in {'known_success','known_failed'}:raise ExecutionWaiting('managed_execution_status_unknown')
-                if e.record_observation(config,adapter,accepted['call_id']) is None:
-                    raise ExecutionWaiting('managed_execution_terminal_unverified')
+                if state not in {'known_success','known_failed'}:
+                    # The stopped W has already returned its scientific JSON.
+                    # Losing an external observation cannot force that author
+                    # to keep ownership forever or authorize another turn.
+                    # Seal its honest original contribution and let the next
+                    # role reason from the retained same-call unknown facts.
+                    _end_unresolved_wait(root,job,record,'managed_execution_status_unknown',states=states,
+                        public_error=_unknown_error(accepted['call_id'],details))
+                    return
+                try:observed_original=e.record_observation(config,adapter,accepted['call_id'])
+                except e.IntegrityError:raise
+                except Exception as error:
+                    note=e._diagnostic(error,'Original execution terminal observation failed',config=config,detail=True)
+                    _end_unresolved_wait(root,job,record,'managed_execution_operation_failed',states=states,
+                        public_error=dict(call_id=accepted['call_id'],code=type(error).__name__,diagnostic=note))
+                    return
+                if observed_original is None:
+                    _end_unresolved_wait(root,job,record,'managed_execution_terminal_unverified',states=states,
+                        public_error=dict(call_id=accepted['call_id'],code='terminal_observation_unverified',
+                            diagnostic='The reported terminal state has no verified original terminal result and retained output receipts. Preserve the same call and its unconfirmed result; never resubmit it.'))
+                    return
             observed=c.read(path)
             if handoff_action(observed['status'],original_bound=True,query=config['execution_interface']['capabilities']['query'],
                     wake_authorized=True,terminal_verified=True)!='consume_terminal':
-                raise ExecutionWaiting('managed_execution_terminal_unverified')
+                _end_unresolved_wait(root,job,record,'managed_execution_terminal_unverified',states=states,
+                    public_error=dict(call_id=accepted['call_id'],code='terminal_observation_unverified',
+                        diagnostic='The retained observation does not qualify as a verified terminal result for the same original call. Preserve its limitations; never resubmit it.'))
+                return
             terminals.append(e.proof(path))
             states[Path(item['accepted']['path']).parent.name]=observed['status']
         execution_wait_monitor.record_poll(root,step,states)
+        # An uncertain original above ends this wait without any wake. Check
+        # wake permission only for calls whose known state can justify it.
+        continuation.validate_wake_policy(root,step)
         if (root/'pause.request').exists():raise ExecutionWaiting('paused_before_execution_wake')
         remaining=budget.snapshot(root)['seconds_remaining']
         if budget_limits.reached(remaining):

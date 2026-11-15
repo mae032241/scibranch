@@ -109,9 +109,32 @@ Scope, missing results and omissions remain explicit. Execution success does not
 establish scientific validity. See [execution facts](RESEARCH_LOOP_CONTRACTS.md#execution-facts)
 for the view's coverage and reading limits.
 
+An unresolved execution state is an error fact for the agent to handle. Feedback
+retains the original call, the concrete cause and the missing observations across
+handoffs. `unknown` alone never refuses a role handoff, suspends it indefinitely,
+or blocks an independently requested experiment. Process termination and output
+completeness are separate facts: a confirmed nonzero exit with confirmed cleanup
+is a failed execution even when its output is incomplete. Reconciliation keeps
+the original records and consumed budget; it does not replay the original call.
+
 W may preserve optional [authored notes](RESEARCH_LOOP_CONTRACTS.md#research-notes)
 after reading a result. They persist during the task, retain revisions and enter
 existing recovery/navigation paths, separately from execution facts.
+
+New W starts from the existing compact task and `lineage` view, using
+`lineage.research_preview` when provided (bounded to 16384 bytes with the view).
+A W continuing a sealed W handoff then reads the previous W's complete
+`conclusion.json`; other lineage views and exact originals are opened where a
+decision needs them.
+The preview projects existing authored research memory, notes and original indexes;
+it adds no mutable scientific authority. Complete entries retain applicability and
+limitations, with visible omissions and readable expansion entries. Optional authored
+next-step advice includes its reason; W decides whether to follow it. Fragment
+resume previews remain within 16384 bytes and do not redefine the original task,
+permissions, budgets or unknown-call reconciliation.
+Absent prior memory or new preview fields remain valid for first W tasks and
+retained sealed or fork source views; control invents no authored understanding
+and does not reread science to backfill them.
 
 New nodes bind an exact operational configuration revision. Saving edits queues
 future settings; it does not change existing tasks, reset budgets or launch work.

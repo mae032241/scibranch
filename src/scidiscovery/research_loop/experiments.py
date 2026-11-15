@@ -410,7 +410,7 @@ def _status_view(value):
     """Status metadata is a control object; scientific metrics retain their names."""
     result = {key: value[key] for key in ('state', 'call_id', 'candidate_id', 'evaluation_key',
         'metric', 'direction', 'wall_seconds', 'parent_candidate', 'returncode', 'result',
-        'submission_disposition') if key in value}
+        'submission_disposition','public_error') if key in value}
     if isinstance(result.get('result'),dict):result['result']=_run_view(result['result'])
     return result
 
@@ -420,7 +420,7 @@ def _scientific_result(value):
     # Metric names and author-owned output labels are preserved verbatim.
     result = {key:value[key] for key in ('status','metrics','outputs','candidates','diagnostic',
         'metrics_omitted_count','outputs_omitted_count','diagnostics','details_ref',
-        'candidates_omitted_count','diagnostics_omitted_count') if key in value}
+        'candidates_omitted_count','diagnostics_omitted_count','detail') if key in value}
     # The optional-result parser emits fixed field diagnostics, never exception
     # text or control objects. Preserve that bounded explanation at every view.
     if value.get('status') == 'invalid' and value.get('diagnostic') in {'result_json_invalid','result_io'} and isinstance(value.get('detail'),str):
@@ -457,9 +457,12 @@ def _execution_feedback(result, *, accepted, observed, command, operation_starte
         execution_status(result.get('state',result.get('status'))))
     call_id=accepted['call_id']
     outputs=frozen.get('scientific_outputs',frozen.get('outputs',[])) if frozen is not None else None
+    public_error=result.get('public_error')
+    if public_error is None and frozen is not None:public_error=(frozen.get('public_result') or {}).get('public_error')
     fact=execution_facts.accepted_fact(call_id=call_id,status=status,accepted=accepted,
         observed=frozen,outputs=outputs,observation_basis=basis,
-        native_state=frozen.get('native_state') if frozen is not None else result.get('state'))
+        native_state=frozen.get('native_state') if frozen is not None else result.get('state'),
+        public_error=public_error)
     # A host path is never made public by dropping its prefix. Only an accepted
     # output in the existing mounted publication slot gets its declared alias.
     aliases=[]
@@ -533,7 +536,7 @@ def scientific_result(config, accepted, completed, observation):
     """Read the frozen public projection; legacy records gain no new meaning."""
     if 'public_result' in observation:
         return _run_view(observation['public_result'])
-    result={key:completed[key] for key in ('status','native_state','returncode','wall_seconds') if key in completed}
+    result={key:completed[key] for key in ('status','native_state','returncode','wall_seconds','public_error') if key in completed}
     if config['execution_interface'].get('result_protocol')==LOCAL_RESULT_PROTOCOL and isinstance(completed.get('result'),dict):
         result['result']=_scientific_result(completed['result'])
     return result
@@ -585,9 +588,10 @@ def _validate_author_file_failure(observation,accepted):
         raise IntegrityError('Author file diagnosis differs from its verified Local failure')
 
 
-def _diagnostic(error, fallback, *, config=None, detail=False):
+def _diagnostic(error, fallback, *, config=None, detail=True):
     # Keep the full exception in host diagnostics. Explicit detailed feedback
     # uses the existing public cleaner for known private paths and credentials.
+    from scidiscovery.plugin_runtime.diagnostics import redact,exception_facts
     reported=_report_diagnostic(error)
     if not reported and isinstance(config,dict) and isinstance(config.get('record_dir'),str):
         try:
@@ -598,19 +602,25 @@ def _diagnostic(error, fallback, *, config=None, detail=False):
                 note=''.join(traceback.format_exception(error))))
         except (OSError,ValueError,TypeError):pass
     if detail and isinstance(config,dict):
+        # OSError.strerror is arbitrary provider text, not the OS errno's
+        # meaning. Only the latter is public; the full original was retained
+        # above before any safe projection.
+        message=(exception_facts(error,layer='execution',action='diagnostic',safe_only=True)['causes'][0]['message']
+            if isinstance(error,OSError) else str(error))
+        public=f'{fallback}: {type(error).__name__}: {message}'
         reporter=_DIAGNOSTIC_REPORTER.get()
         if reporter is not None:
-            try:return reporter['clean'](f'{fallback}: {type(error).__name__}: {error}',2048)
-            except Exception:return f'{fallback}: {type(error).__name__}; detailed diagnostic view unavailable'
+            try:return redact(reporter['clean'](public,2048))
+            except Exception:return redact(f'{fallback}: {type(error).__name__}; detailed diagnostic view unavailable')
         from . import public_output,experiment_client,contracts as c
         try:
             root=experiment_client.root_for_configuration(config,allow_standalone=True)
             settings=c.settings(root) if root is not None else config
             clean=public_output.cleaner(root if root is not None else Path(config['record_dir']).parent,settings)
-            return clean(f'{fallback}: {type(error).__name__}: {error}',2048)
+            return redact(clean(public,2048))
         except (OSError,ValueError,KeyError,TypeError):
-            return f'{fallback}: {type(error).__name__}; original diagnostic retained privately; public diagnostic context unavailable'
-    return fallback
+            return redact(f'{fallback}: {type(error).__name__}; original diagnostic retained privately; public diagnostic context unavailable')
+    return redact(fallback)
 
 
 def _candidate_view(config, value):
@@ -742,7 +752,13 @@ def scientific_outputs(config, observation, *, adapter=None, include_logs=False,
             storage.check(context)
             return value
         completed=original(observation['completed'])
-        if any(completed.get(key)!=observation.get(key) for key in ('call_id','scope','mechanism_binding','status')):
+        accepted=original(observation['accepted'])
+        status=completed.get('status')
+        if config['execution_interface'].get('terminal_evidence')=='local_process':
+            terminal=original(observation['native_terminal'])
+            status=local_terminal_status(accepted,completed,terminal)
+        if (any(completed.get(key)!=observation.get(key) for key in ('call_id','scope','mechanism_binding'))
+                or status!=observation.get('status')):
             raise IntegrityError('Scientific outputs differ from their exact completed call')
         def collected(source):
             matches=[]
@@ -765,7 +781,6 @@ def scientific_outputs(config, observation, *, adapter=None, include_logs=False,
             inventory=storage.Inventory(limits,context=context)
             for item in selected:
                 inventory.entry();inventory.file(item.size_bytes)
-            accepted=original(observation['accepted'])
             if any(accepted.get(key)!=observation.get(key) for key in ('call_id','scope','mechanism_binding')):
                 raise IntegrityError('Scientific logs differ from their exact accepted call')
             directory=Path(config['record_dir'])/'calls'/observation['call_id']
@@ -1379,10 +1394,6 @@ class Records:
         from . import preparation_recovery, experiment_client
         operation_context = storage.Deadline(self.config['max_seconds'],operation_context)
         instance=client_facts['root']
-        if instance is not None:
-            unresolved=[row for row in preparation_recovery.retained_preparations(instance,self.root,context=operation_context)
-                if not row['resolved']]
-            if unresolved:raise ConcurrentExecution('Original host preparation is unresolved; preserve its exact call without replay')
         inventory = storage.Inventory(self.config.get('storage_policy'),context=operation_context)
         original=proof(descriptor.local_path,context=operation_context)
         if original['size_bytes']!=descriptor.size_bytes:
@@ -1619,15 +1630,69 @@ def _dispatch_script(config,script,*,client_facts,parent=None,new=False,change=N
             command_options=command_options,_source_script=str(logical),client_facts=client_facts)
 
 
-def local_terminal_status(accepted, completed, terminal):
-    """Legacy local originals only; no fabricated POSIX receipts for other backends."""
+def local_process_status(terminal):
+    """A confirmed nonzero exit is failure even when output transport stopped."""
+    if not isinstance(terminal,dict) or terminal.get('cleanup_confirmed') is not True:
+        return 'unknown'
+    code=terminal.get('returncode')
+    if type(code) is not int:return 'unknown'
+    if code!=0:return 'known_failed'
+    return 'known_success' if terminal.get('transport_complete') is True else 'unknown'
+
+
+def local_process_error(terminal):
+    """Fixed public diagnostics for observed process facts and missing evidence."""
+    if not isinstance(terminal,dict):
+        return dict(code='terminal_evidence_missing',diagnostic='Original local process has no terminal receipt; its exit and cleanup are unconfirmed.')
+    if terminal.get('cleanup_confirmed') is not True:
+        code,note='execution_cleanup_unknown','Original local process group cleanup is unconfirmed.'
+    elif type(terminal.get('returncode')) is not int:
+        code,note='execution_returncode_unknown','Original local process exit status is unavailable.'
+    elif terminal.get('deadline_reached') is True:
+        code,note='execution_time_limit','Original local command reached its execution time limit.'
+    elif terminal.get('storage_limit_reached') is True:
+        code,note='execution_log_storage_limit','Original local command exceeded its retained log storage limit.'
+    elif terminal.get('returncode')!=0:
+        code,note='execution_nonzero_exit','Original local command exited with a nonzero status.'
+    elif terminal.get('transport_complete') is not True:
+        code,note='execution_transport_incomplete','Original local process exited, but its output transport is incomplete; success is unverified.'
+    else:return None
+    result=dict(code=code,diagnostic=note,cleanup_confirmed=terminal.get('cleanup_confirmed') is True,
+        transport_complete=terminal.get('transport_complete') is True)
+    if type(terminal.get('returncode')) is int:
+        result['returncode']=terminal['returncode']
+        if terminal['returncode']<0:result['signal']=-terminal['returncode']
+    return result
+
+
+def local_terminal_status(accepted, completed, terminal, *, historical=False):
+    """Classify exact local originals, including legacy unknown failure receipts."""
     if not isinstance(completed,dict) or not isinstance(terminal,dict):return 'unknown'
     if any(value.get(key)!=accepted.get(key) for value in (completed,terminal)
            for key in ('call_id','scope','mechanism_binding')):return 'unknown'
-    if (terminal.get('cleanup_confirmed') is not True or terminal.get('transport_complete') is not True
-            or type(terminal.get('returncode')) is not int):return 'unknown'
-    expected='known_success' if terminal['returncode']==0 else 'known_failed'
-    return expected if completed.get('status')==expected else 'unknown'
+    if historical and terminal.get('transport_complete') is not True:return 'unknown'
+    expected=local_process_status(terminal)
+    if completed.get('returncode',terminal.get('returncode'))!=terminal.get('returncode'):return 'unknown'
+    if completed.get('status')==expected:return expected
+    # Old Local producers bound known failure to complete output transport.
+    # Reconcile the same immutable receipt; no new command or success is inferred.
+    if (expected=='known_failed' and completed.get('status')=='unknown'
+            and terminal.get('transport_complete') is not True
+            and not historical
+            and (accepted.get('interface',{}).get('executor')=='local_execution:command'
+                or accepted.get('interface',{}).get('executor')=='cov_execution:experiment'
+                    and completed.get('result',{}).get('diagnostic')=='cov_receipt_unavailable')):
+        return expected
+    return 'unknown'
+
+
+def local_terminal_result(accepted,completed,terminal):
+    """Derive a current view without changing any retained completion bytes."""
+    status=local_terminal_status(accepted,completed,terminal)
+    result=dict(completed,status=status)
+    error=local_process_error(terminal)
+    if error is not None:result['public_error']=error
+    return result
 
 
 def verify_observation(value, original, *, interface=None, context=None, verify_files=True, source=None):
@@ -1661,9 +1726,12 @@ def verify_observation(value, original, *, interface=None, context=None, verify_
         raise IntegrityError('Frozen scientific projection contract is incomplete')
     accepted=decoded(value['accepted']);completed=decoded(value['completed'])
     submission=decoded(value['submission'])
+    terminal=(decoded(value['native_terminal'])
+        if value.get('interface',{}).get('terminal_evidence')=='local_process' else None)
+    terminal_status=(local_terminal_status(accepted,completed,terminal) if terminal is not None else completed.get('status'))
     if (value.get('interface')!=accepted.get('interface') or interface is not None and value.get('interface')!=interface
             or value.get('status') not in {'known_success','known_failed'}
-            or value['status']!=completed.get('status')
+            or value['status']!=terminal_status
             or value.get('external_run_id')!=submission.get('external_run_id')
             or not isinstance(value.get('external_run_id'),str)):
         raise IntegrityError('Execution observation differs from accepted interface or terminal result')
@@ -1746,7 +1814,6 @@ def verify_observation(value, original, *, interface=None, context=None, verify_
             raise IntegrityError('Frozen scientific output lost its exact descriptor')
         names.add(descriptor.name)
     if value['interface'].get('terminal_evidence')=='local_process':
-        terminal=decoded(value['native_terminal'])
         if local_terminal_status(accepted,completed,terminal)!=value['status']:
             raise IntegrityError('Local observation lacks confirmed cleanup, transport or exit status')
     elif value['interface'].get('terminal_evidence')!='adapter_result':
@@ -1932,7 +1999,7 @@ def reconcile_saved_observation(config, adapter, call_id, *, operation_context=N
 
 
 @_configuration_effect
-def record_observation(config, adapter, call_id, *, collected=None, operation_context=None):
+def record_observation(config, adapter, call_id, *, collected=None, operation_context=None, status_details=None):
     """Freeze one backend-verified terminal projection while executing its protocol.
 
     The adapter owns its native terminal evidence. In particular local adapters
@@ -1958,7 +2025,8 @@ def record_observation(config, adapter, call_id, *, collected=None, operation_co
         and 'code_version' in accepted)
     external=records.external(call_id)
     if external is None:return None
-    details=adapter.status_details(call_id);state=details.get('state')
+    details=adapter.status_details(call_id) if status_details is None else status_details
+    state=details.get('state')
     status=execution_status(state)
     records.live_status(call_id,status,accepted=accepted)
     if status not in {'known_success','known_failed'}:return None
@@ -1966,7 +2034,11 @@ def record_observation(config, adapter, call_id, *, collected=None, operation_co
     completion=directory/'completed.json'
     if result.get('status')=='unknown' and not completion.exists() and not completion.is_symlink():return None
     completed=json.loads(read(directory/'completed.json'))
-    if (result!=completed or completed.get('status')!=status
+    projected=(local_terminal_result(accepted,completed,json.loads(read(directory/'terminal.json')))
+        if (config['execution_interface'].get('executor')=='local_execution:command'
+            or config['execution_interface'].get('executor')=='cov_execution:experiment'
+                and completed.get('result',{}).get('diagnostic')=='cov_receipt_unavailable') else completed)
+    if (result!=projected or projected.get('status')!=status
             or any(completed.get(key)!=accepted.get(key) for key in ('call_id','scope','mechanism_binding'))):
         raise IntegrityError('Adapter terminal projection differs from accepted completion')
     if (state=='cancelled' or 'native_state' in completed) and completed.get('native_state')!=state:
@@ -2061,7 +2133,8 @@ def _dispatch_descriptor_operation(config,payload,*,client_facts,parent=None,new
             return dict(status='known_not_started',accepted=False,error='local_cleanup_failed',
                 note='Local temporary preparation could not be cleaned; this dispatch did not submit an execution.')
         except BlockingIOError:return dict(status='unknown',note='Original accepted execution still owns its lease')
-        except ConcurrentExecution as error:return dict(status='unknown',note=str(error))
+        except ConcurrentExecution as error:return dict(status='unknown',
+            note=_diagnostic(error,'Original execution is unresolved',config=config))
 
 
 def _admission_conflict(config, expected_calls):
@@ -2112,27 +2185,10 @@ def _dispatch_descriptor(config, payload, *, client_facts, parent=None, new=Fals
         return _submit_descriptor(config,adapter,capabilities,descriptor,accepted)
 
 
-def _pending_dispatch(config, instance):
-    from . import preparation_recovery, execution_recovery, storage_policy as storage
-    if instance is None:return None
-    unresolved=[row for row in preparation_recovery.retained_preparations(instance,Path(config['record_dir']),context=storage.Deadline(65)) if not row['resolved']]
-    if unresolved:
-        row=unresolved[0]
-        return dict(status='unknown',call_id=row['call_id'],
-            note='Original host preparation is unresolved; no new preparation or submission is permitted.')
-    if execution_recovery.pending(instance):
-        return dict(status='unknown',note='Original host execution recovery is unresolved; preserve its identity without a new call.')
-    return None
-
-
 def _original_dispatch_state(config, payload, *, parent=None, new=False, change=None, command_options=None):
     from .protocol import require_scope
     require_scope(config.get('scope'))
     _require_new_execution(config)
-    from . import experiment_client, experiments as common
-    instance=experiment_client.root_for_configuration(config,allow_standalone=True)
-    pending=_pending_dispatch(config,instance)
-    if pending is not None:return pending
     repair=config.get('engineering_repair')
     if repair is not None and (parent!=repair['candidate_id'] or new or not change or Records(config).calls()):
         raise ValueError('Engineering repair allows one exact parent candidate call with a declared change')
@@ -2149,24 +2205,8 @@ def _original_dispatch_state(config, payload, *, parent=None, new=False, change=
         raise UnsupportedExecution('Implementation does not support managed admission')
     records = Records(config)
     before=records.calls()
-    for path in before:
-        if retirement(original_configuration(config,path.name),path.name,verify_files=False) is not None:continue
-        try:
-            original,prior=original_adapter(config,path.name,'query')
-            details=prior.status_details(path.name)
-            state=execution_status(details.get('state'))
-            if state not in {'known_success','known_failed'} or records.external(path.name) is None:
-                return dict(status=state if state in PENDING_EXECUTION_STATES and records.external(path.name) is not None else 'unknown',
-                    call_id=path.name,note='Preserve original execution; query its identity instead of replay')
-            observed=reconcile_saved_observation(original,prior,path.name)
-        except (ReviewRequired,common.ReviewRequired,breadth.OpportunityRequired):
-            return dict(status='unknown',call_id=path.name,
-                note='Original accepted execution outcome is unknown; reconcile this exact call without resubmission.')
-        if observed is None:
-            return dict(status='unknown',call_id=path.name,
-                note='Original terminal execution has no verified observation; preserve its identity.')
-        if details.get('state')=='cancelled' and observed.get('native_state')!='cancelled':
-            raise IntegrityError('Original cancellation has no bound native terminal observation')
+    # A new explicit run owns a new call. Prior uncertainty remains attached
+    # to its original identity; it neither replays that call nor freezes this one.
     expected_calls=[path.name for path in before]
     return adapter,capabilities,expected_calls
 
@@ -2184,8 +2224,6 @@ def _local_metadata(adapter,descriptor,**options):
 def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, client_facts, parent=None, new=False, change=None, mechanism=None, command_options=None,_source_script=None):
     from . import code_versions, experiment_client, preparation_recovery, experiments as common, storage_policy as storage
     instance=client_facts['root']
-    pending=_pending_dispatch(config,instance)
-    if pending is not None:return pending
     if [path.name for path in records.calls()]!=expected_calls:return None
     logical=Path(_source_script or payload.local_path).absolute()
     selection=(experiment_client._observe_code_selection(config,logical,resolved=payload.local_path,
@@ -2350,9 +2388,10 @@ def _accepted_failure(config,call_id,error,operation,*,operation_started=True):
     # names are not public diagnostics. Retain their complete chain privately.
     if isinstance(error,OSError) and type(error.errno) is int and error.errno in errno.errorcode:
         category+=f' ({errno.errorcode[error.errno]}: {os.strerror(error.errno)})'
-    _diagnostic(error,f'{operation} failed',config=config)
+    diagnostic=_diagnostic(error,f'{operation} failed',config=config)
     status='integrity_error' if integrity else ('review_required' if review else 'unavailable') if not operation_started else 'unknown'
-    result=dict(status=status,accepted=True,call_id=call_id)
+    result=dict(status=status,accepted=True,call_id=call_id,
+        public_error=dict(code=type(error).__name__,diagnostic=diagnostic))
     if status=='integrity_error':
         result['note']=f'{operation} failed its original integrity check ({category}). Preserve this exact call and originals; report the integrity failure. Do not repair host originals or resubmit.'
     elif status in {'unavailable','review_required'}:
@@ -2394,6 +2433,9 @@ def _submit_descriptor(config, adapter, capabilities, prepared, accepted):
         observed=record_observation(config,adapter,call_id)
         operation='result'
         result=json.loads(read(observed['completed']['path'])) if observed is not None else adapter.result(call_id)
+        if observed is not None and result.get('status')!=observed['status']:
+            result=dict(result,status=observed['status'],
+                public_error=observed.get('public_result',{}).get('public_error'))
         if observed is None and capabilities.query and records.external(call_id) is not None:
             state=execution_status(adapter.status_details(call_id).get('state'))
             records.live_status(call_id,state,accepted=accepted)
@@ -2424,8 +2466,9 @@ def progress(config):
             details = prior.status_details(path.name)
             accepted=Records(config).accepted(path.name)
             binding=accepted.get('mechanism_binding')
-        except (FileNotFoundError,json.JSONDecodeError,UnicodeDecodeError):
-            details=dict(state='unknown')
+        except (FileNotFoundError,json.JSONDecodeError,UnicodeDecodeError) as error:
+            note=_diagnostic(error,'Original execution progress metadata could not be read',config=config,detail=True)
+            details=dict(state='unknown',public_error=dict(code=type(error).__name__,diagnostic=note))
         except IntegrityError:
             raise
         except (OSError,KeyError,TypeError,AttributeError,RecursionError) as error:
@@ -2437,6 +2480,7 @@ def progress(config):
             evaluation_key=details.get('evaluation_key'), metric=details.get('metric'), direction=details.get('direction'),
             wall_seconds=details.get('wall_seconds'), parent_candidate=details.get('parent_candidate'),
             **(dict(native_state='cancelled') if details.get('state')=='cancelled' else {}),
+            **(dict(public_error=details['public_error']) if isinstance(details.get('public_error'),dict) else {}),
             **(dict(returncode=details['returncode'],result=_run_view(details['result'])) if details.get('result') is not None else {})))
     return dict(version=1, calls=rows[-16:], counts=counts, omitted_count=max(0, len(rows)-16),
         coverage='partial' if counts['unknown'] else 'complete', observed_at=time.time())
@@ -2815,20 +2859,32 @@ def main(argv=None):
             original_operation_started=True
             if args.command=='query':result=adapter.status_details(args.call_id)
             elif args.command=='reconcile':
-                observed=record_observation(config,adapter,args.call_id)
+                observed=reconcile_saved_observation(config,adapter,args.call_id)
+                details={}
+                if observed is None:
+                    submission=Records(config).directory(args.call_id)/'submission.json'
+                    if not submission.exists() and not submission.is_symlink():
+                        details=dict(state='unknown',public_error=dict(code='submission_binding_missing',
+                            diagnostic='The original call has no exact submission receipt binding an external execution; its state is unverified.'))
+                    else:
+                        details=adapter.status_details(args.call_id)
+                        observed=record_observation(config,adapter,args.call_id,status_details=details)
                 from . import replay_check
                 replay_check.complete(config, adapter, args.call_id, observed)
                 _cleanup_terminal_code_export(config,args.call_id,observed)
-                state=execution_status(adapter.status_details(args.call_id).get('state')) if observed is None and Records(config).external(args.call_id) is not None else 'unknown'
+                state=execution_status(details.get('state'))
                 pending=state in PENDING_EXECUTION_STATES
                 result=dict(call_id=args.call_id,status=observed['status'] if observed is not None else state if pending else 'unknown',
                     **(dict(native_state=observed['native_state']) if observed is not None and 'native_state' in observed else {}),
-                    note='Original terminal observation frozen; no new submission.' if observed is not None else 'Original accepted execution is '+state+'.' if pending else 'Original execution has no verified terminal observation.')
+                    note='Original terminal observation frozen; no new submission.' if observed is not None else 'Original accepted execution is '+state+'.' if pending else 'Original execution has no verified terminal observation.',
+                    **(dict(public_error=details['public_error']) if details.get('public_error') is not None else
+                       dict(public_error=observed['public_result']['public_error']) if observed is not None and observed.get('public_result',{}).get('public_error') is not None else {}))
             elif args.command=='lookup':
                 records=Records(config)
                 descriptor=LocalFileDescriptor.model_validate(accepted['prepared'])
                 found=adapter.lookup_submission(descriptor)
-                if found is None:result=dict(state='unknown',call_id=args.call_id)
+                if found is None:result=dict(state='unknown',call_id=args.call_id,
+                    public_error=dict(code='submission_lookup_unresolved',diagnostic='Original submission lookup found no confirmed external execution; absence does not prove non-submission.'))
                 else:
                     records.bind_external(args.call_id,*found)
                     result=adapter.status_details(args.call_id)
@@ -2940,6 +2996,9 @@ def main(argv=None):
         code=3
     finally:owner_lease.close()
     if result.get('status')=='integrity_error':code=3
+    if (result.get('status') in {'unknown','unresolved','unavailable','integrity_error'}
+            and result.get('public_error') is None and isinstance(result.get('note'),str)):
+        result=dict(result,public_error=dict(code='execution_evidence_unresolved',diagnostic=result['note']))
     if (args.command in {'run','query','lookup','collect','cancel','reconcile'}
             or args.command in {'compile','research-declare'} and result.get('status')=='caller_error'
             and result.get('accepted') is False):

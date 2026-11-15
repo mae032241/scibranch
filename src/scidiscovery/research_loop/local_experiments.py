@@ -259,7 +259,6 @@ class LocalExecution:
                 e.verify_observation(json.loads(e.read(observation)),lambda item:Path(item['path']),
                     interface=accepted.get('interface'),verify_files=False)
             state=self.records.state(call_id)
-            if state=='unknown':return state
             terminal=json.loads(e.read(directory/'terminal.json'))
             completed=json.loads(e.read(directory/'completed.json'))
             controls={str(directory/name) for name in ('accepted.json','process.json','terminal.json')}
@@ -268,11 +267,12 @@ class LocalExecution:
                     actual=e.proof(item['path'])
                     if any(actual.get(key)!=saved for key,saved in item.items()):
                         raise e.IntegrityError('Completed execution control original changed')
-            if e.local_terminal_status(accepted,completed,terminal)=='unknown':
-                return 'unknown'
-            if state!=('succeeded' if terminal['returncode']==0 else 'failed'):
+            status=e.local_terminal_status(accepted,completed,terminal)
+            if status=='unknown':return 'unknown'
+            expected='succeeded' if status=='known_success' else 'failed'
+            if state not in {expected,'unknown'}:
                 raise e.IntegrityError('Completed local execution differs from its transport')
-            return state
+            return expected
         return 'running' if identity and runtime.process_matches(identity,identity['task_ref']) else 'unknown'
 
     def _recover_completion(self,call_id):
@@ -297,10 +297,8 @@ class LocalExecution:
             terminal=json.loads(e.read(directory/'terminal.json'))
             if terminal.get('call_id')!=call_id or terminal.get('scope')!=accepted['scope']:
                 raise e.IntegrityError('Original Local terminal owner changed')
-            if (terminal.get('cleanup_confirmed') is not True
-                    or terminal.get('transport_complete') is not True
-                    or type(terminal.get('returncode')) is not int):return
-            completed=self.completion(directory,accepted,terminal['returncode'],True,True,
+            if e.local_process_status(terminal)=='unknown':return
+            completed=self.completion(directory,accepted,terminal['returncode'],True,terminal.get('transport_complete') is True,
                 context=storage.Deadline(self.config['max_seconds']), _recovering=True)
             self.records.publish(call_id,'completed.json',completed)
 
@@ -331,7 +329,7 @@ class LocalExecution:
         storage_root = experiment_client.root_for_configuration(self.config, allow_standalone=True) or self.records.root
         limits = storage.configuration(self.config.get('storage_policy'))
         log_inventory = storage.Inventory(limits)
-        log_limited = False
+        log_limited = False;deadline_reached=False
         with (directory/'stdout.raw').open('xb') as out,(directory/'stderr.raw').open('xb') as err:
             command=self.command(accepted)
             from . import worker_execution_bridge
@@ -368,6 +366,7 @@ class LocalExecution:
                             except TimeoutError:
                                 break
                         if log_limited or time.monotonic()>=deadline:
+                            deadline_reached=time.monotonic()>=deadline
                             transport_complete=False
                             break
             except BaseException:
@@ -399,7 +398,8 @@ class LocalExecution:
             atomic_files._finish(err,0o400)
         self.records.publish(call_id,'terminal.json',dict(returncode=returncode,cleanup_confirmed=cleanup,
             transport_complete=transport_complete,wall_seconds=time.monotonic()-started,
-            **(dict(storage_limit_reached=True) if log_limited else {})))
+            **(dict(storage_limit_reached=True) if log_limited else {}),
+            **(dict(deadline_reached=True) if deadline_reached else {})))
         # Output publication can fail after the child and its writers stopped.
         # Retain those execution facts before invoking the output adapter.
         if finish is not None:finish(returncode,cleanup,transport_complete)
@@ -427,7 +427,9 @@ class LocalExecution:
             # The original completion, rather than a new output inventory, owns
             # the backend result and its saved ordinary file identities.
             return self.result(accepted['call_id'])
-        known=cleanup and transport_complete and type(returncode) is int
+        terminal=json.loads(e.read(directory/'terminal.json'))
+        process_terminal=dict(terminal,returncode=returncode,cleanup_confirmed=cleanup,transport_complete=transport_complete)
+        status=e.local_process_status(process_terminal)
         script=[accepted['script']]
         project_run=False
         if 'code_version' in accepted:
@@ -437,10 +439,12 @@ class LocalExecution:
             # directory code selection without consuming current base bytes.
             project_run=accepted.get('base_identity') is not None
             if e._code_export_entry(root,accepted) is not None:script=[]
-        original=dict(call_id=accepted['call_id'],status=('known_success' if returncode==0 else 'known_failed') if known else 'unknown',
+        original=dict(call_id=accepted['call_id'],status=status,
             candidate_id=None,run_id=None,model=None,parent=accepted['parent'],change_intent=None,scope=accepted['scope'],
             proofs=[e.proof(directory/name) for name in ('accepted.json','process.json','stdout.raw','stderr.raw','terminal.json')]+script,
             note='Original local command outcome; no domain metric or candidate qualification')
+        error=e.local_process_error(process_terminal)
+        if error is not None:original['public_error']=error
         if accepted.get('local_observation_version')!=1:return original
         outputs=[];result=dict(status='not_requested',metrics=[],outputs=[])
         if ('entry' in accepted or 'code_version' in accepted
@@ -505,7 +509,12 @@ class LocalExecution:
                 except storage.StorageQuotaExceeded:
                     result=dict(status='unavailable',metrics=[],outputs=[],diagnostic='managed_output_storage_limit')
                 except (OSError,ValueError) as error:
-                    result=dict(status='unavailable',metrics=[],outputs=[],diagnostic='managed_output_io' if isinstance(error,OSError) else 'managed_output_invalid')
+                    diagnostic=('managed_output_deadline' if isinstance(error,TimeoutError) else
+                        'managed_output_io' if isinstance(error,OSError) else 'managed_output_invalid')
+                    detail=e._diagnostic(error,'Original local output collection failed',config=self.config)
+                    result=dict(status='unavailable',metrics=[],outputs=[],diagnostic=diagnostic,detail=detail)
+                    if 'public_error' not in original:
+                        original['public_error']=dict(code=diagnostic,diagnostic=detail)
         terminal=json.loads(e.read(directory/'terminal.json'))
         completed=dict(original,
             outputs=outputs,result=result,wall_seconds=terminal.get('wall_seconds'),returncode=returncode,
@@ -599,7 +608,11 @@ class LocalExecution:
         directory=self.records.directory(call_id)
         self._recover_completion(call_id)
         path=directory/'completed.json'
-        if not path.exists():return dict(status='unknown',call_id=call_id,note='Original execution has no confirmed completion')
+        if not path.exists():
+            terminal=directory/'terminal.json'
+            return dict(status='unknown',call_id=call_id,note='Original execution has no confirmed completion',
+                public_error=e.local_process_error(json.loads(e.read(terminal)) if terminal.exists() else None) or
+                    dict(code='completion_evidence_missing',diagnostic='Original local process has terminal evidence but no confirmed completion receipt.'))
         result=json.loads(e.read(path))
         if result['call_id']!=call_id or result['scope']!=self.config['scope']:
             raise e.IntegrityError('Completed execution binding changed')
@@ -616,7 +629,8 @@ class LocalExecution:
                 original=e.proof(directory/'inputs'/item['name'])
                 if any(original[key]!=item[key] for key in ('size_bytes',)):
                     raise e.IntegrityError('Accepted input snapshot changed')
-        return result
+        terminal=directory/'terminal.json'
+        return e.local_terminal_result(accepted,result,json.loads(e.read(terminal)) if terminal.exists() else None)
 
     @e.record_effect
     def status(self,external_run_id):
@@ -625,13 +639,11 @@ class LocalExecution:
     @e.record_effect
     def status_details(self,external_run_id):
         state=self._state(external_run_id)
-        result={}
-        if state in {'succeeded','failed'}:
-            result=json.loads(e.read(self.records.directory(external_run_id)/'completed.json'))
-            if result['status']=='unknown':state='unknown'
+        result=self.result(external_run_id)
         return dict(state=state,call_id=external_run_id,candidate_id=None,evaluation_key=None,metric=None,
             direction=None,wall_seconds=result.get('wall_seconds'),returncode=result.get('returncode'),
-            result=self.public_result(result).get('result'),parent_candidate=None)
+            result=self.public_result(result).get('result'),parent_candidate=None,
+            **(dict(public_error=result['public_error']) if result.get('public_error') is not None else {}))
 
     def cancel(self,external_run_id):
         raise e.UnsupportedExecution('Original command cancellation is not declared')
@@ -665,7 +677,7 @@ class LocalExecution:
 
     @staticmethod
     def public_result(result):
-        view={key:result[key] for key in ('call_id','status','note','returncode','wall_seconds') if key in result}
+        view={key:result[key] for key in ('call_id','status','note','returncode','wall_seconds','public_error') if key in result}
         if 'result' in result:
             original=result['result'];compact={key:value for key,value in original.items() if key not in {'metrics','outputs','candidates','diagnostics'}}
             # These are display projections. Exact declarations remain in the

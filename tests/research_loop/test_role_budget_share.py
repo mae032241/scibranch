@@ -164,28 +164,20 @@ def test_final_review_and_one_bounded_correction_ignore_optional_share(tmp_path,
     assert controller.run(root)['status'] == 'finish' and len(launched) == 4
 
 
-@pytest.mark.parametrize('blocked', ['unknown', 'tokens'])
-def test_optional_consultation_cannot_bypass_unknown_or_shared_budget(tmp_path, monkeypatch, blocked):
+def test_optional_consultation_cannot_bypass_shared_budget(tmp_path, monkeypatch):
     root = scene(tmp_path)
     launched = drive(monkeypatch, {1: dict(stage_intent='revise_h', tokens=100_000)})
-    if blocked == 'tokens':
-        budget.amend(root, max_tokens=100_000, authorization_note='Authorize exactly the first W observation')
+    budget.amend(root, max_tokens=100_000, authorization_note='Authorize exactly the first W observation')
     execute = native.execute_native
     def block_after_worker(root, step):
         assert step == 1, 'Blocked consultation launched native work'
         execute(root, step)
-        if blocked == 'unknown':
-            monkeypatch.setattr(budget, 'execution_blocked', lambda root, **kwargs: True)
-            monkeypatch.setattr(role_share, 'usage', lambda *args: dict(thinking=3_500_000, E=0))
     monkeypatch.setattr(native, 'execute_native', block_after_worker)
     monkeypatch.setattr(controller, '_run_final', lambda root, begin, **kwargs: dict(status='final_boundary'))
     result = controller.run(root)
     assert launched == [(1, 'W')] and not (root / 'jobs/002.json').exists()
     assert native.usage(root)['observed_tokens'] == 100_000
-    if blocked == 'unknown':
-        assert result['status'] == 'waiting_execution' and budget.closeout_state(root)['begin'] is None, result
-    else:
-        assert result['status'] == 'final_boundary' and budget.closeout_state(root)['begin']['mode'] == 'final', result
+    assert result['status'] == 'final_boundary' and budget.closeout_state(root)['begin']['mode'] == 'final', result
 
 
 def test_admission_correction_cannot_relabel_required_worker_review(tmp_path):

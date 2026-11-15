@@ -248,7 +248,12 @@ def test_generic_exception_links_full_chain_but_redacts_host_paths_and_credentia
     diagnostic=response['result']['diagnostic']
     view=(server.work/diagnostic['path']).read_text()
     private=(server.diagnostic.parent/(diagnostic['reference']+'.json')).read_text()
-    assert 'OSError' in view and 'RuntimeError' in view and 'direct cause' in view
+    causes=json.loads(view)['causes']
+    assert causes[0]['type']=='RuntimeError' and causes[0]['relation']=='root' and causes[0]['parent'] is None
+    assert causes[1]['type']=='OSError' and causes[1]['relation']=='cause' and causes[1]['parent']==0
+    assert causes[1]['errno']==errno.EIO and 'EIO' in causes[1]['message']
+    assert 'direct cause' in private
+    assert 'Unusual adapter failure' in private and 'Unusual adapter failure' not in view
     assert credential in private and str(server.claims) in private
     assert credential not in view and str(server.work.parent) not in view
     assert credential not in json.dumps(response) and str(server.work.parent) not in json.dumps(response)
@@ -368,12 +373,53 @@ def test_exception_group_view_keeps_all_sixteen_original_members(research_bridge
     diagnostic=response['result']['diagnostic']
     view=json.loads((server.work/diagnostic['path']).read_bytes())
     private=json.loads((server.diagnostic.parent/(diagnostic['reference']+'.json')).read_bytes())
+    assert view['causes'][0]['type']=='ExceptionGroup' and view['causes'][0]['relation']=='root'
+    assert view['causes'][0]['parent'] is None
+    members=[item for item in view['causes'] if item['relation']=='member']
+    assert len(members)==16
+    assert [item['member_index'] for item in members]==list(range(16))
+    assert all(item['parent']==0 and item['type']=='RuntimeError' for item in members)
     for index in range(16):
-        assert f'Unique group member {index:02d}' in view['traceback']
+        assert f'Unique group member {index:02d}' not in json.dumps(view)
         assert f'Unique group member {index:02d}' in private['traceback']
     assert len([frame for frame in view['frames'] if frame['function']=='grouped'])==17
     assert str(Path(__file__).resolve()) not in view['traceback']
     assert str(server.work.parent) not in json.dumps(view)
+    dispatch.assert_not_called();server.launch.assert_not_called()
+
+
+def test_group_member_upstream_diagnostic_stays_attached_to_its_actual_member(research_bridge):
+    import builtins
+    group_type=getattr(builtins,'ExceptionGroup',None)
+    if group_type is None:pytest.skip('Native ExceptionGroup requires Python 3.11')
+    server,main,dispatch=research_bridge
+    (server.work/'work/research.json').write_text('{}')
+    private_member='opaque-private-group-member'
+    private_upstream='opaque-private-upstream-material'
+    def grouped(argv):
+        errors=[]
+        for index in range(2):
+            try:raise RuntimeError(f'{private_member}-{index}')
+            except RuntimeError as error:
+                if index==1:
+                    error.engineering=dict(layer='private-provider-layer',
+                        causes=[dict(type='private-provider-type',message=private_upstream)])
+                errors.append(error)
+        raise group_type('Private provider group',errors)
+    main.side_effect=grouped
+    response,_=submit(server,['run','--script','code/explore.py','--research','work/research.json'])
+    reference=response['result']['diagnostic']
+    view=json.loads((server.work/reference['path']).read_bytes())
+    causes=view['causes']
+    owner=next(index for index,item in enumerate(causes)
+        if item['relation']=='member' and item['member_index']==1)
+    upstream,= [item for item in causes if item['relation']=='upstream']
+    assert upstream['parent']==owner and owner!=0
+    assert causes[owner]['type']=='RuntimeError' and causes[owner]['parent']==0
+    assert all(secret not in json.dumps(view) for secret in
+        (private_member,private_upstream,'private-provider-layer','private-provider-type'))
+    original=json.loads((server.diagnostic.parent/(reference['reference']+'.json')).read_bytes())
+    assert private_member+'-1' in original['traceback']
     dispatch.assert_not_called();server.launch.assert_not_called()
 
 
@@ -393,6 +439,6 @@ def test_detailed_owner_feedback_reuses_produced_cleaner_without_reloading(resea
     main.side_effect=classified
     response,_=submit(server,['run','--script','code/explore.py','--research','work/research.json'])
     assert response['result']['status']=='unknown'
-    assert '[private]' in response['result']['note'] and '[credential]' in response['result']['note']
+    assert '[private]' in response['result']['note'] and '[redacted]' in response['result']['note']
     assert 'private-owner-token' not in response['result']['note']
     assert 'diagnostic' in response['result']

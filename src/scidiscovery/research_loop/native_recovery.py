@@ -5,6 +5,7 @@ import json
 import math
 import re
 
+from scidiscovery.plugin_runtime.diagnostics import redact
 
 DEFAULT_POLICY = dict(enabled=True, max_attempts=8, max_continues=8, max_retries=8,
     initial_backoff_seconds=5, max_backoff_seconds=300,
@@ -73,8 +74,8 @@ def _json_error_layers(layers):
     """Read bounded provider envelopes, without granting acceptance evidence.
 
     Only a complete JSON error envelope is eligible; arbitrary embedded JSON or
-    prose is not a provider fact. Decoded fields are allowlisted so private
-    messages, headers, paths and unrecognized code strings never enter output.
+    prose is not a provider fact. Decoded classification fields are allowlisted;
+    only the error's own redacted message is retained for troubleshooting.
     """
     pending = [(layer, 0) for layer in layers]
     projected = []
@@ -99,6 +100,9 @@ def _json_error_layers(layers):
             for key in ('status', 'status_code', 'http_status_code'):
                 value = child.get(key)
                 if type(value) is int and 100 <= value <= 599:fields[key] = value
+            message=child.get('message')
+            if child is not envelope and isinstance(message,str) and not message.lstrip().startswith('{'):
+                fields['message']=redact(message)
             projected.append(fields)
             pending.append((child, depth + 1))
     return projected
@@ -129,10 +133,10 @@ def _native_message(layers):
 
 
 def classify(event):
-    """Never inspect agent messages, tool output, or unqualified error prose.
+    """Classify native failure facts and retain their redacted troubleshooting cause.
 
-    The caller retains the complete original JSONL. This projection deliberately
-    does not contain native error messages, paths, headers, or credentials.
+    Error prose never grants recovery authority. Agent messages/tool outputs are
+    excluded, and arbitrary JSON envelope fields are not public diagnostics.
     """
     if not isinstance(event, dict) or event.get('type') not in {
             'error', 'turn.failed', 'turn.incomplete', 'turn.interrupted'}:
@@ -156,11 +160,20 @@ def classify(event):
                 else 'unknown')
     retry = [value for layer in layers for key in ('retry_after_seconds', 'retry_after')
              if type(value := layer.get(key)) in (int, float) and math.isfinite(value) and value >= 0]
-    return dict(category=category, event_type=event['type'],
+    result=dict(category=category, event_type=event['type'],
         codes=sorted(codes - {'error', 'turn.failed', 'turn.incomplete', 'turn.interrupted'}),
         statuses=sorted(statuses), retry_after_seconds=max(retry, default=None),
         message_patterns=sorted({pattern for _, _, pattern in messages}),
         not_accepted=any(layer.get('accepted') is False or layer.get('request_started') is False for layer in native_layers))
+    diagnostic=list(dict.fromkeys(redact(message) for layer in layers
+        if isinstance(message:=layer.get('message'),str) and message and not message.lstrip().startswith('{')))
+    if diagnostic:
+        original='\n'.join(diagnostic).encode('utf-8',errors='replace')
+        result['message']=original[:2048].decode('utf-8',errors='ignore')
+        if len(original)>2048:result['message_truncated']=True
+    elif category=='unknown':
+        result['message']='The native failure event supplies no public error message or recognized failure code; inspect the retained original transport before resolving this same call.'
+    return result
 
 
 def format_rejection(event):
@@ -231,8 +244,15 @@ def combine(failures, *, completed_before=None):
     rank = dict(permanent=4, unknown=0, temporary=2, incomplete=1)
     selected = max(failures, key=lambda item:rank[item['category']])
     retry = [item['retry_after_seconds'] for item in failures if item.get('retry_after_seconds') is not None]
-    return dict(selected, retry_after_seconds=max(retry, default=None),
+    result=dict(selected, retry_after_seconds=max(retry, default=None),
                 not_accepted=all(item.get('not_accepted') is True for item in failures))
+    messages=list(dict.fromkeys(redact(item['message']) for item in failures
+        if isinstance(item.get('message'),str) and item['message']))
+    if messages:
+        original='\n'.join(messages).encode('utf-8',errors='replace')
+        result['message']=original[:2048].decode('utf-8',errors='ignore')
+        if len(original)>2048 or any(item.get('message_truncated') for item in failures):result['message_truncated']=True
+    return result
 
 
 def counters(intents):
@@ -303,8 +323,14 @@ def work_decision(limits, used, *, session_available):
         delay_seconds=0., retry_after_seconds=None)
 
 
-def decision(outcome, limits, used, *, session_available, activity_observed=False, jitter=0.):
-    """Choose one action after lifecycle, exact-process and managed-call gates."""
+def decision(outcome, limits, used, *, session_available, activity_observed=False, jitter=0.,
+        new_context_available=False):
+    """Choose one action after lifecycle, exact-process and managed-call gates.
+
+    new_context_available means the caller verified that the only remaining
+    obstacle is the unavailable original session; the same finite limits then
+    admit one explicit new native context instead of a session resume.
+    """
     result = dict(action='stop', reason='automatic_recovery_unknown_failure', counters=dict(used))
     if not limits['enabled']:return dict(result, action='none', reason='automatic_recovery_disabled')
     failure = outcome.get('native_failure')
@@ -321,16 +347,21 @@ def decision(outcome, limits, used, *, session_available, activity_observed=Fals
         return dict(result, reason='automatic_recovery_attempt_limit')
     # Diagnosis does not revoke the finite same-session recovery grant. A new
     # submission still needs the existing positive temporary rejection proof.
+    fresh = False
     if category in {'permanent', 'unknown'} and not session_available:
-        return dict(result, reason='automatic_recovery_' + category + '_failure')
+        if not new_context_available:
+            return dict(result, reason='automatic_recovery_' + category + '_failure')
+        fresh = True
     action = 'continue' if category == 'incomplete' else 'retry'
     key = 'retries' if action == 'retry' else 'continues'
     cap = limits['max_retries' if action == 'retry' else 'max_continues']
     if used[key] >= cap:return dict(result, reason='automatic_recovery_' + action + '_limit')
-    startup = not session_available
+    startup = not session_available and not fresh
     if startup and (category != 'temporary' or failure.get('not_accepted') is not True or activity_observed
                     or outcome.get('thread_id') is not None):
-        return dict(result, reason='automatic_recovery_session_unavailable')
+        if not new_context_available:
+            return dict(result, reason='automatic_recovery_session_unavailable')
+        startup, fresh = False, True
     backoff_index = (used['retries'] + used['continues']
         if limits.get('max_attempts') is not None else used[key])
     delay = min(limits['max_backoff_seconds'], limits['initial_backoff_seconds'] * 2 ** backoff_index)
@@ -340,5 +371,7 @@ def decision(outcome, limits, used, *, session_available, activity_observed=Fals
         return dict(result, reason='automatic_recovery_retry_after_limit')
     if used['wait_seconds'] + delay > limits['max_wait_seconds']:
         return dict(result, reason='automatic_recovery_wait_limit')
-    return dict(result, action=action, reason='native_' + category, delay_seconds=delay,
+    result = dict(result, action=action, reason='native_' + category, delay_seconds=delay,
                 startup_retry=startup, retry_after_seconds=failure.get('retry_after_seconds'))
+    if fresh:result['new_context'] = 'automatic_session_unavailable'
+    return result

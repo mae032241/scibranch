@@ -300,22 +300,24 @@ class CovExecution(LocalExecution):
     @e.record_effect
     def result(self,call_id):
         directory=self.records.directory(call_id);accepted=self.records.accepted(call_id)
-        result=cov._completed(directory,verify_source='code_version' not in accepted)
+        result=cov._completed(directory,verify_source='code_version' not in accepted,current=True)
         if result is None and (directory/'terminal.json').exists():
             with ExitStack() as writer:
                 try:writer.enter_context(self._execution_writer_lease(call_id))
                 except BlockingIOError:
-                    return dict(status='unknown',call_id=call_id,note='Original call has no completion')
+                    return dict(status='unknown',call_id=call_id,note='Original call completion writer still owns its lease',
+                        public_error=dict(code='completion_writer_busy',diagnostic='The original completion writer still owns this call; no second execution was submitted.'))
                 # The original writer or another recovery reader may have
                 # completed since our first read. Only its saved result wins.
-                result=cov._completed(directory,verify_source='code_version' not in accepted)
+                result=cov._completed(directory,verify_source='code_version' not in accepted,current=True)
                 if result is None:
                     terminal=json.loads(e.read(directory/'terminal.json'))
                     result=self.completion(directory,accepted,terminal.get('returncode'),
                         terminal.get('cleanup_confirmed'),terminal.get('transport_complete'))
                     self.records.publish(call_id,'completed.json',result)
-                    result=cov._completed(directory,verify_source='code_version' not in accepted)
-        return result if result is not None else dict(status='unknown',call_id=call_id,note='Original call has no completion')
+                    result=cov._completed(directory,verify_source='code_version' not in accepted,current=True)
+        return result if result is not None else dict(status='unknown',call_id=call_id,note='Original call has no completion',
+            public_error=e.local_process_error(None))
 
     @e.record_effect
     def collect_original(self,call_id):
@@ -336,20 +338,23 @@ class CovExecution(LocalExecution):
     @e.record_effect
     def status_details(self,call_id):
         directory=self.records.directory(call_id)
-        self.result(call_id)  # Reconcile retained terminal/output facts, never execute.
+        result=self.result(call_id)  # Reconcile retained terminal/output facts, never execute.
         state=self._state(call_id)
-        result=cov._completed(directory,verify_assets=False)
         accepted=json.loads(e.read(directory/'accepted.json'))
         row=json.loads(e.read(directory/'row.json')) if result and result.get('candidate_id') is not None else {}
-        if result and result['status']=='unknown':state='unknown'
-        return dict(state=state,call_id=call_id,candidate_id=result['candidate_id'] if result else None,
+        # Missing completion is expected while the exact process is still running.
+        if state!='running' and result and result['status']=='unknown':state='unknown'
+        return dict(state=state,call_id=call_id,candidate_id=result.get('candidate_id') if result else None,
             evaluation_key=self.config['evaluation_key'],metric=row.get('val_score') if cov._finite(row.get('val_score')) else None,
             direction='max',wall_seconds=row.get('wall_seconds') if cov._finite(row.get('wall_seconds')) else None,
             parent_candidate=accepted['parent']['candidate_id'],
-            **(dict(result=result['result'],returncode=result.get('returncode')) if result and cov.output_unavailable(result) else {}))
+            **(dict(result=result['result'],returncode=result.get('returncode')) if result and cov.output_unavailable(result) else {}),
+            **(dict(public_error=result['public_error']) if result and result.get('public_error') is not None else {}))
 
     def public_result(self,result):
-        return cov.public_feedback(self.config,result,include_model=True) if 'proofs' in result else super().public_result(result)
+        view=cov.public_feedback(self.config,result,include_model=True) if 'proofs' in result else super().public_result(result)
+        if result.get('public_error') is not None:view=dict(view,public_error=result['public_error'])
+        return view
 
 
 def build(context):

@@ -110,7 +110,9 @@ def app_server_launcher(*, repair_source=False, repair_child=False, science=None
         "repair=(repair_source and (work/'work/output-kind').exists() or "
         "repair_child and (work.parents[2]/'host-runtime/fork/manifest.json').exists())\n"
         "if repair and not resumed:text='{bad JSON'\n"
-        "if resumed:assert 'Fix diagnosed JSON/layout only' in prompt\n")
+        "if resumed:\n"
+        " assert 'Fix only the JSON or layout problem diagnosed below' in prompt\n"
+        " assert 'Do no new work, rerun nothing and resubmit nothing.' in prompt\n")
     program = rpc_launcher[:begin] + science + rpc_launcher[end:]
     program = program.replace("start=request['params']", "start=request['params'];resumed=request['method']=='thread/resume'")
     program = program.replace(

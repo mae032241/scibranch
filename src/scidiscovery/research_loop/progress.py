@@ -56,6 +56,10 @@ def read(root, step, *, attempt=0, cursor=None, limit_bytes=65536, tail=False):
         raise ValueError('Progress requires an exact positive node, nonnegative attempt and 1024–262144 byte page')
     root = Path(root).expanduser().resolve()
     settings = contracts.settings(root)
+    clean = public_output.cleaner(root, settings)
+    def diagnostic(error, operation):
+        return dict(code=type(error).__name__,
+            diagnostic=clean(f'{operation}: {type(error).__name__}: {error}',2048))
     head = accepted_budget.load(root, base=settings)
     current = head.current_job
     job = (current if isinstance(current, dict) and current.get('step') == step
@@ -86,15 +90,22 @@ def read(root, step, *, attempt=0, cursor=None, limit_bytes=65536, tail=False):
             runtime_binding = dict(path=str(intent_path)) if attempt else job['job_ref']
             if intent.get('task_ref') != job['job_ref']:
                 result['state'] = 'unknown'
+                result['public_error']=dict(code='native_task_identity_changed',
+                    diagnostic='The original native intent does not bind this accepted job; no exact live-process or terminal conclusion can be inferred.')
             else:
                 for name in ('runner-process.json', 'native-process.json'):
                     try:owner=contracts.read(contracts.regular(record/name, limit=4096))
                     except FileNotFoundError:continue
-                    except (OSError,ValueError,TypeError):
-                        result['state']='unknown';continue
+                    except (OSError,ValueError,TypeError) as error:
+                        result['state']='unknown'
+                        result.setdefault('observation_errors',[]).append(diagnostic(error,f'Original {name} could not be read'))
+                        continue
                     result['state']='unknown'
                     if runtime.process_live(owner,runtime_binding):
                         result['state']='running';break
+                if result['state']!='running':
+                    result.setdefault('public_error',dict(code='native_process_unconfirmed',
+                        diagnostic='No exact live runner/native process identity was observed. A verified native terminal outcome is required to resolve this lifecycle state.'))
             if type(intent.get('prepared_at')) in (int, float):
                 result['prepared_at'] = intent['prepared_at']
         meter_path = record / 'usage.json'
@@ -108,8 +119,10 @@ def read(root, step, *, attempt=0, cursor=None, limit_bytes=65536, tail=False):
                 result['usage'].update(safe['usage'], coverage='observed')
         if (record / 'native-outcome.json').exists():
             result['state'] = 'native_outcome_present'
+            if result.get('public_error',{}).get('code')=='native_process_unconfirmed':result.pop('public_error')
         if result['sealed_conclusion']['available']:
             result['state'] = 'seal_present_unverified'
+            if result.get('public_error',{}).get('code')=='native_process_unconfirmed':result.pop('public_error')
         if observation_path.exists():
             observation = contracts.read(contracts.regular(observation_path, limit=MAX_BYTES))
             if observation.get('coverage') in {'live', 'terminal', 'unknown'}:
@@ -118,8 +131,9 @@ def read(root, step, *, attempt=0, cursor=None, limit_bytes=65536, tail=False):
             result['context_windows'] = native_usage.context_windows(observation.get('context_windows'))
             if observation.get('coverage') in {'live', 'terminal'}:
                 result['context'] = native_usage.context(observation.get('context'))
-    except (OSError, ValueError, TypeError, KeyError):
+    except (OSError, ValueError, TypeError, KeyError) as error:
         result['observation_state'] = 'unavailable'
+        result.setdefault('observation_errors',[]).append(diagnostic(error,'Original native progress metadata could not be observed'))
         result['context'] = dict(status='unavailable')
         result['context_windows'] = native_usage.context_windows(None)
     result.setdefault('usage', dict(coverage='unknown'))
@@ -164,7 +178,6 @@ def read(root, step, *, attempt=0, cursor=None, limit_bytes=65536, tail=False):
                 omitted = int(not skipping)
                 skipping = True
             backend = backends.selected(settings)
-            clean = public_output.cleaner(root, settings)
             malformed = 0
             for line in complete:
                 try:
@@ -201,8 +214,9 @@ def read(root, step, *, attempt=0, cursor=None, limit_bytes=65536, tail=False):
                         malformed_lines=malformed, omitted_oversize_lines=omitted)
     except FileNotFoundError:
         return dict(result, stream_state='missing', restart_required=previous is not None)
-    except (OSError, ValueError):
-        return dict(result, status='progress_unavailable', stream_state='unavailable', restart_required=False)
+    except (OSError, ValueError) as error:
+        return dict(result, status='progress_unavailable', stream_state='unavailable', restart_required=False,
+            public_error=diagnostic(error,'Original native progress transport could not be read'))
 
 
 def tail(root, step, *, attempt=0, limit_bytes=65536):

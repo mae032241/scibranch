@@ -39,35 +39,39 @@ def test_role_planning_uses_control_allowance_without_rewriting_science(tmp_path
     assert job['research_strategy_version']==3
     if role=='W':assert job['step']==1 and job['direct_refs']==[]
     assert c.settings(root)['role_guidance']==guidance.ADVISORY_WORKER_FIRST
-    assert 'Goals remain.' in prompt
-    assert 'work/budget-status.json: stale/partial/no grant; unknown!=0; input has cache.' in prompt
+    assert 'The research goals are unchanged.' in prompt
+    for text in ('work/budget-status.json shows budget use','stale or partial','an unknown value does not mean zero',
+            'input tokens already include cached tokens','it grants nothing'):
+        assert text in prompt
     if role=='W':
-        assert 'Original limits/permissions bind.' in prompt
-        assert 'Targets soft;' not in prompt
+        assert 'The original limits and permissions apply.' in prompt
+        assert 'Budget targets are advisory;' not in prompt
     else:
-        assert 'Targets soft; limits/permissions bind.' in prompt
+        assert 'Budget targets are advisory; the limits and permissions are binding.' in prompt
     assert task['role_contract']==guidance.role_contract(job)
     if role=='W':
         # guidance.role_contract and contracts.response_instructions deliberately
         # carry v3 W authority once in stage_response, not a second role banner.
         assert task['stage_response']==c.response_instructions(job)['stage_response']
         assert job['native_role_instruction']==guidance.ADVISORY_WORKER_FIRST['W']
-        assert 'No unknown-call replay' in instruction
+        assert 'never submit it again' in instruction
     if role=='A':
-        assert ('Complete the requested judgment; follow role_contract. Soft targets do not end research. '
-            'Shared tokens<=0 or time<=0: retain originals/gaps; final-return admission and permissions hold.') in prompt
+        assert ('Complete the judgment you were asked for and follow role_contract. Advisory targets do not end the research. '
+            'If the shared token or time balance is zero or below, keep the originals and gaps as they are; '
+            'the final-return admission and permissions still hold.') in prompt
         assert 'delivery_selection' not in c.response_instructions(job)
         assert 'deliver eligible candidate or finish with gaps from originals' not in prompt
     elif role=='H':
-        assert 'Follow-up targets advise; no grant/required handoff.' in prompt
+        assert 'Follow-up targets are advice; they grant nothing and do not require a handoff.' in prompt
     if role=='W':
-        assert 'Follow-up targets advise' not in prompt
-        assert 'stage_intent:continue=W;' in task['stage_response']
-        assert prompt.count('Wait 10-30s on pending originals within deadlines.')==1
-        assert 'decision=pre-delivery Final A. Advice returns W; no grant.' in task['stage_response']
-        assert 'review=A advice' in task['stage_response']
+        assert 'Follow-up targets are advice' not in prompt
+        assert 'stage_intent says what happens after this response:\n  continue: you keep working as W.' in task['stage_response']
+        assert prompt.count('While original calls are pending, wait 10-30 seconds between checks, within their deadlines.')==1
+        assert 'decision: hand over to the final A before delivery.' in task['stage_response']
+        assert 'The reply comes back to you as advice and grants nothing.' in task['stage_response']
+        assert 'review: ask A to critique your reasoning.' in task['stage_response']
     else:
-        assert 'Wait 10-30s' not in prompt
+        assert 'wait 10-30 seconds between checks' not in prompt
     # The renderer serializes status after the request body's first paragraph;
     # prompt transport prepends the complete instruction, and W has trailing advice.
     if transport=='prompt':
@@ -79,7 +83,7 @@ def test_role_planning_uses_control_allowance_without_rewriting_science(tmp_path
     delivered_status,status_end=json.JSONDecoder().raw_decode(serialized_status)
     assert delivered_status==status
     if role=='W':
-        assert serialized_status[status_end:].endswith(' engineering_check: sample, no training/audit.')
+        assert serialized_status[status_end:].endswith(' engineering_check in a result is a sampled engineering check; it is not a training run or an audit.')
     else:
         assert serialized_status[status_end:]==''
     assert schema==c.result_schema(role,job['handoff_protocol'],'selection' in job,**c.response_options(job))
@@ -100,8 +104,9 @@ def test_a_delta_reading_advice_reaches_actual_backend_without_changing_frozen_i
     schema_path=work/'response.schema.json';c.write(schema_path,schema)
     packet=backend.request(prompt,schema=schema_path,profile={},work=work,response_schema=schema)
     delivered=packet.decode() if backend_name=='codex' else json.loads(packet)['prompt']
-    assert ('Complete the requested judgment; follow role_contract. Soft targets do not end research. '
-        'Shared tokens<=0 or time<=0: retain originals/gaps; final-return admission and permissions hold.') in delivered
+    assert ('Complete the judgment you were asked for and follow role_contract. Advisory targets do not end the research. '
+            'If the shared token or time balance is zero or below, keep the originals and gaps as they are; '
+            'the final-return admission and permissions still hold.') in delivered
     assert instruction.startswith(job['native_role_instruction']+'\n')
     assert job['native_role_instruction']==guidance.ADVISORY_WORKER_FIRST['A']
     assert task['role_contract']==guidance.role_contract(job)
@@ -136,11 +141,11 @@ def test_restricted_returns_do_not_expand_scientific_scope(tmp_path,variant,role
         task['review_instruction']='Independently assess the exact original.'
     prompt,instruction,schema=native.render_scientific_request(job,task,intent,backend_name=backend_name,
         instruction_transport=transport,**options)
-    for text in ('Goals remain.','Follow-up targets advise','Wait 10-30s'):
+    for text in ('The research goals are unchanged.','Follow-up targets are advice','wait 10-30 seconds between checks'):
         assert text not in prompt
     if variant in {'output_repair','output_only_repair'}:
-        assert 'No work/rerun/resubmit; W grants unchanged; no prior experiment implied:' in prompt
-    if variant=='final':assert 'Protected FINAL: conclude now; no new role/audit/experiment' in prompt
+        assert 'Do no new work, rerun nothing and resubmit nothing.' in prompt
+    if variant=='final':assert 'This is the protected final return: conclude now, without starting a new role, audit or experiment' in prompt
     assert schema==c.result_schema(role,job['handoff_protocol'],**c.response_options(job))
     if variant=='formal_review':assert instruction==task['review_instruction']
     else:assert instruction.startswith(job['native_role_instruction']+'\n')
@@ -153,18 +158,18 @@ def test_custom_frozen_instruction_is_retained_with_launcher_level_budget_advice
         instruction_transport='prompt')
     assert instruction.startswith(custom['H']+'\n') and prompt.startswith(custom['H']+'\n')
     assert c.settings(root)['role_guidance']==custom
-    assert 'Targets soft; limits/permissions bind.' in prompt
-    assert 'Follow-up targets advise; no grant/required handoff.' in prompt
+    assert 'Budget targets are advisory; the limits and permissions are binding.' in prompt
+    assert 'Follow-up targets are advice; they grant nothing and do not require a handoff.' in prompt
 
 
 @pytest.mark.parametrize('unit,expected',[
-    ('screen',('using fair controls','Reuse adequate evidence; report observations and obstacles.',
-        'Calls alone do not establish screening.')),
-    ('improve',('Sustained exploration of the focused scientific mechanism toward unmet goals',
-        'adapt from observations/residuals','beyond a batch or weak result')),
-    ('validate',('stop when resolved or blocked, without a new search',)),
-    ('repair',('Repair the exact scientific observation','declared mechanism and original allowance',
-        'Preserve checks/accepted evidence','reconcile unknown calls, never replay')),
+    ('screen',('fair controls','Reuse evidence that is already adequate','report what you observed and what blocked you',
+        'Running calls is not the same as having screened a mechanism.')),
+    ('improve',('Keep exploring the focused mechanism toward the goals that are still unmet',
+        'Adapt to what the observations and residuals show','one batch or one weak result is not the end of the direction')),
+    ('validate',('Stop when it is resolved or blocked','This is not a new search')),
+    ('repair',('Repair the exact observation','under its declared mechanism','within its original allowance',
+        'Keep the existing checks and accepted evidence','reconcile it; never run it again')),
 ])
 def test_work_unit_task_retains_exact_requirements_with_decision_led_improvement(tmp_path,unit,expected):
     # Explicit work-unit recipes retain their scientific requirements.
@@ -186,12 +191,12 @@ def test_work_unit_task_retains_exact_requirements_with_decision_led_improvement
     assert task['question'].startswith(job['instruction']+'\n')
     assert task['question'].endswith('\nWork unit: '+guidance.WORK_UNITS[unit])
     assert instruction.startswith(job['native_role_instruction']+'\n')
-    assert 'Own research/methods' in instruction
-    assert 'No unknown-call replay' in instruction
-    assert 'Original limits/permissions bind.' in prompt
-    assert 'Targets soft;' not in prompt and 'Follow-up targets advise' not in prompt
-    assert 'stage_intent:continue=W;' in task['stage_response']
-    assert prompt.endswith(' engineering_check: sample, no training/audit.')
+    assert 'you own this research: its direction, methods and conclusions' in instruction
+    assert 'never submit it again' in instruction
+    assert 'The original limits and permissions apply.' in prompt
+    assert 'Budget targets are advisory;' not in prompt and 'Follow-up targets are advice' not in prompt
+    assert 'stage_intent says what happens after this response:\n  continue: you keep working as W.' in task['stage_response']
+    assert prompt.endswith(' engineering_check in a result is a sampled engineering check; it is not a training run or an audit.')
     for text in expected:assert text in task['question']
     assert all(path.read_bytes()==value for path,value in originals.items())
 
@@ -208,24 +213,25 @@ def test_worker_handoff_distinguishes_final_scientific_response_from_pending_wai
     else:options=dict(execution_interface=dict(capabilities={},result_protocol={}),managed_command=['original-tool'])
     prompt,instruction,schema=native.render_scientific_request(job,task,intent,backend_name='codex',
         instruction_transport=transport,**options)
-    assert prompt.count('handoff.action:finalize_response=JSON;return_control=wait.')==1
+    assert prompt.count('handoff.action finalize_response means return your final JSON now, and return_control means end this turn so the host can wait for the pending call and wake you.')==1
     assert 'poll pending originals' not in prompt
-    assert prompt.count('Wait 10-30s on pending originals within deadlines.')==1
-    assert 'Original limits/permissions bind.' in prompt
-    assert 'Targets soft;' not in prompt and 'Follow-up targets advise' not in prompt
-    assert prompt.count('engineering_check: sample, no training/audit.')==1
-    assert 'stage_intent:continue=W;' in task['stage_response']
+    assert prompt.count('While original calls are pending, wait 10-30 seconds between checks, within their deadlines.')==1
+    assert 'The original limits and permissions apply.' in prompt
+    assert 'Budget targets are advisory;' not in prompt and 'Follow-up targets are advice' not in prompt
+    assert prompt.count('engineering_check in a result is a sampled engineering check; it is not a training run or an audit.')==1
+    assert 'stage_intent says what happens after this response:\n  continue: you keep working as W.' in task['stage_response']
     assert instruction.startswith(job['native_role_instruction']+'\n')
-    assert 'decision=pre-delivery Final A. Advice returns W; no grant.' in task['stage_response']
+    assert 'decision: hand over to the final A before delivery.' in task['stage_response']
+    assert 'The reply comes back to you as advice and grants nothing.' in task['stage_response']
     assert schema==c.result_schema('W',job['handoff_protocol'],'selection' in job,**c.response_options(job))
     if waiting=='interface':
         managed=json.JSONDecoder().raw_decode(prompt.split('Execution: ',1)[1])[0]
         assert managed==dict(command=['original-tool'],lifecycle={},result_protocol={})
-        assert 'Read capabilities/describe; exact IDs; capture freezes code/; other outputs/logs.' in prompt
+        assert 'Use the capabilities and describe commands to learn this interface, and refer to calls by their exact IDs. Capture freezes the contents of code/; outputs and logs are kept separately.' in prompt
     if waiting=='wake':
-        assert 'Read work/execution-results.json; continue original W work; never replay accepted calls.' in prompt
+        assert 'Read work/execution-results.json and continue your original work; never rerun an accepted call.' in prompt
         assert 'output repair' not in prompt and 'Author-only closeout' not in prompt
-        assert 'Advice returns W; no grant.' in task['stage_response']
+        assert 'The reply comes back to you as advice and grants nothing.' in task['stage_response']
         assert intent==dict(execution_wake=True)
     # Rendering wake/wait advice cannot alter frozen permissions or the task.
     assert all(path.read_bytes()==value for path,value in originals.items())

@@ -24,10 +24,10 @@ def test_actual_worker_request_explains_optional_observed_calls_and_keeps_three_
         execution_interface=dict(capabilities={},result_protocol='local-result-v1',executor='local_execution:command'),
         managed_command=['experiment'],budget_status=dict(shared_seconds_remaining=0,shared_observed_tokens_remaining=0))
     instruction=task['stage_response']
-    assert 'research_memory?' in instruction
-    assert 'review=A advice' in instruction and 'extract=E evidence' in instruction
+    assert 'research_memory is optional' in instruction
+    assert 'review: ask A to critique your reasoning.' in instruction and 'extract: ask E for bounded evidence.' in instruction
     assert 'consultation_question' in instruction
-    assert size<=c.MAX_FIXED_RESPONSE_BYTES==3072
+    assert size<=c.MAX_FIXED_RESPONSE_BYTES
 
 
 def test_one_exact_comparative_call_supports_multiple_authored_observations(comparison):

@@ -340,8 +340,13 @@ def test_public_compile_exact_review_and_existing_run_keep_native_original(chain
     assert all(accepted['tcad']['payload'][key] == original[key] for key in ('size_bytes',))
     assert c.read(output) == dict(worker_implementation_version=1, implementation_ref='I001')
     assert accepted['execution_reservation'] is not None
-    assert e.main(['--config', str(active), 'run', '--payload', str(output), '--research', str(Path(str(active)).with_name('research.json'))]) == 2
+    originals={path:path.read_bytes() for path in (
+        e.Records(current).directory(result['call_id'])/'accepted.json',
+        e.Records(current).directory(result['call_id'])/'submission.json')}
+    assert e.main(['--config',str(active),'query','--call-id',result['call_id']]) == 0
     assert json.loads(capsys.readouterr().out)['call_id'] == result['call_id'] and backend.submits == 1
+    assert e.Records(current).accepted(result['call_id'])==accepted
+    assert {path:path.read_bytes() for path in originals}==originals
     assert output.read_bytes() == before
 
 
@@ -711,7 +716,8 @@ def test_known_native_authors_with_unknown_restrictions_can_review_but_not_execu
     assert e.main(['--config', str(active), 'run', '--payload', str(output), '--research', str(Path(str(active)).with_name('research.json'))]) == 2
     response=capsys.readouterr().out;result=json.loads(response)
     assert result['status']=='unresolved' and 'call_id' not in result
-    assert result['note']=='Execution request could not be resolved; check declared inputs and preserve any original call'
+    assert result['note'].startswith('Execution request could not be resolved; check declared inputs and preserve any original call')
+    assert 'ValueError: Execution source restrictions are unknown or restricted' in result['note']
     assert all(private not in response for private in (str(root),str(output),str(active),'operator.key','nonce_hash','receipt_hmac'))
     assert e.Records(current).calls()==[] and output.read_bytes()==before
     assert budget.execution_accounting(root)['reservation_count']==0
@@ -852,7 +858,7 @@ def test_late_decision_public_resume_preserves_call_pending_prefix_and_cancelled
     assert 'execution_recoveries' not in old_job['history']
     refs=recovery.prefix(root,9);view=recovery.call_view(root,[],refs)
     assert view[(6,call)]['native_state']=='queued' and view[(6,call)]['row']['status']=='unknown'
-    assert recovery.resolved(root,refs)=={} and recovery.pending(root) and not recovery.pending(root,unknown_only=True)
+    assert recovery.resolved(root,refs)=={} and recovery.pending(root) and recovery.pending(root,live_only=True)
     count=len(refs);assert _resume(root,call)['status']=='execution_resume_recorded'
     assert len(recovery.prefix(root,9))==count and backend.submits==1
     backend.state='cancelling';_resume(root,call)

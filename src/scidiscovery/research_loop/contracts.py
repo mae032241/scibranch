@@ -32,11 +32,11 @@ ACTIONS = {
     'H': ('experiment', 'analyze', 'extract', 'wait'),
     'A': ('continue_w', 'revise_h', 'extract', 'wait', 'finish', 'deliver'),
 }
-MAX_FIXED_RESPONSE_BYTES = 3072
+MAX_FIXED_RESPONSE_BYTES = 12288
 AUTHOR_EVIDENCE_GUIDANCE = guidance.ASSESSMENT_SCOPE
 NATIVE_TASK_INSTRUCTION = (
-    'Read science-task.json/exact inputs; honor goal/checks/scope/permissions/budget. '
-    'Return JSON; no hashes/manifests/validators.')
+    'Read science-task.json and the exact inputs it names. Respect the goal, checks, scope, permissions and budget it states. '
+    'Return JSON; you do not need to produce hashes, manifests or validators.')
 PORTFOLIO_RESPONSE = (
     'After W except wait: portfolio_review={main_line:ref|null,reason,discriminating_work:null|{mechanism_refs,question,next_action:continue_w|revise_h|extract}}. '
     'Optional work_updates[{work_ref,action:execute|defer|withdraw,reason}]; omitted=keep. '
@@ -44,10 +44,20 @@ PORTFOLIO_RESPONSE = (
 FINAL_COVERAGE_RESPONSE = (
     'finish/deliver: final_coverage[{mechanism_ref,status:deep|screened_pending|ruled_out|unexplored,reason}] for all refs.')
 IMPLEMENTATION_REUSE = (
-    'implementation_selection: null=keep; []=clear; current/history IDs=next-node inputs.')
+    'implementation_selection: null keeps resolved inputs; [] clears; exact ID lists replace. '
+    'Selection is atomic: any unresolved ID refuses the whole selection.')
+STAGE_INTENT_HEADER = 'stage_intent says what happens after this response:\n'
 
 
 ROLE_INSTRUCTIONS = guidance.ADVISORY_WORKER_FIRST
+
+
+def implementation_guidance(job):
+    """Bounded navigation over this task's already frozen public options."""
+    options=job.get('history',{}).get('view',{}).get('implementation_options',[])
+    ids=[row['id'] for row in options[:4]]
+    return ('ID preview: '+', '.join(ids)+'. More: lineage.implementation_options / lineage.indexes; '
+        'follow index/next_page (preview may omit IDs). '+IMPLEMENTATION_REUSE)
 
 
 def read(path: Path):
@@ -257,6 +267,8 @@ def response_options(job):
         final_decline=bool(job.get('final_only')),
         worker_consultation_question=True,
         advisory_assessment=guidance.advisory_assessment(job),
+        worker_consultation_wait=(job.get('purpose')=='worker_consultation' and job['role']=='H'
+            and job.get('worker_consultation_action')=='wait'),
         worker_evidence_consultation=(job.get('advisory_scope_version')==1
             and guidance.purpose(job)=='research' and delivery_review.scope(job) is None
             and not any(job.get(key) for key in ('engineering_repair','author_correction','correction_request'))),
@@ -335,7 +347,7 @@ def supervision_binding(value, *, step, research_strategy_version=None, supervis
         adaptive_cutoff=dict(value['adaptive_cutoff']),budget_scope=copy.deepcopy(value['budget_scope']))
 
 
-def result_schema(role: str,protocol=CURRENT,comparison=False,*,formal_review=False,review_enabled=False,final_only=False,final_delivery=False,auxiliary_fields=None,final_decline=False,delivery_review=None,delivery_correction=False,worker_consultation_question=False,advisory_assessment=False,worker_evidence_consultation=False):
+def result_schema(role: str,protocol=CURRENT,comparison=False,*,formal_review=False,review_enabled=False,final_only=False,final_delivery=False,auxiliary_fields=None,final_decline=False,delivery_review=None,delivery_correction=False,worker_consultation_question=False,advisory_assessment=False,worker_evidence_consultation=False,worker_consultation_wait=False):
     """Required transport fields only; authored scientific content stays open."""
     from .protocol import _current
     _current(protocol,'Scientific result schema')
@@ -347,6 +359,7 @@ def result_schema(role: str,protocol=CURRENT,comparison=False,*,formal_review=Fa
         limitations=dict(type='array',items=dict(type='string')))
     if role in ACTIONS:
         choices=list(actions(role,review_enabled=review_enabled))
+        if role=='H' and worker_consultation_wait:choices=['wait']
         if advisory_assessment:choices=[choice for choice in choices if choice=='continue_w']
         if final_only:choices=(['deliver','finish'] if final_delivery else ['finish']) if final_decline else ['deliver'] if final_delivery else ['finish']
         elif delivery_review is not None:choices=['deliver','finish']+(['continue_w'] if delivery_review==0 else [])
@@ -362,7 +375,7 @@ def result_schema(role: str,protocol=CURRENT,comparison=False,*,formal_review=Fa
 
 def response_instructions(job):
     """The current fixed output instructions shown in the scientific task."""
-    fields=dict(implementation_reuse=IMPLEMENTATION_REUSE)
+    fields=dict(implementation_reuse=implementation_guidance(job))
     contract=job.get('role_purpose_instruction',guidance.role_contract(job))
     if contract:fields['role_contract']=contract
     if job.get('formal_review'):
@@ -377,36 +390,59 @@ def response_instructions(job):
         fields['implementation_reuse']=('The requesting W input materials and implementation selection carry forward unchanged. '
             'Consultation implementation_selection is retained as authored text only; it cannot clear or replace those inputs.')
     if job['role']=='A' and job.get('purpose')!='worker_consultation':
-        fields['delivery_selection']='deliver: candidate_recommendation+rationale; output/receipt gaps; partial OK.'
+        fields['delivery_selection']=('To deliver, give candidate_recommendation and your rationale, and state any gaps in '
+            'outputs or receipts; a delivery with stated gaps is acceptable.')
         if job.get('purpose')=='closeout':
-            fields['closeout_response']=('FINAL: follow action options; no new work/audit.' if job.get('final_only') else 'Closeout: deliver/audit/finish/wait; no exploration.')
+            fields['closeout_response']=('This is the final step: choose one of the action options. No new work or audit is possible.'
+                if job.get('final_only') else 'This is closeout: choose deliver, audit, finish or wait. No new exploration is possible.')
     elif job['role']=='W':
         fields.pop('implementation_reuse')
         context=(job.get('worker_fragment_policy') or {}).get('context')
-        fields['stage_response']=('stage_intent:continue=W;handoff=new W;revise_h=H advice;review=A advice;decision=pre-delivery Final A. Advice returns W; no grant. '
-            'revise_h/review require nonblank consultation_question. '
-            'implementation_selection:null=keep;[]=clear;IDs=inputs. '
-            'research_memory?:{question,candidates?:[{candidate,data,evaluation,evidence:[{ref,relation:supports|opposes|unknown,note}],failure_condition,open_question,limitations:[]}],'
-            'clues?:[{observed_fact?,applicability?,limited_negative?,open_question?,evidence:[{ref,relation:supports|opposes|unknown,note}]}]}; '
-            'clue:nonblank statement field+nonempty evidence; limited_negative needs applicability. Exact originals. '
-            'Continuation:'+(context if isinstance(context,str) else json.dumps(context,ensure_ascii=False,separators=(',',':'))
-                if job.get('worker_fragment_policy') else 'unavailable')+'; session/usage/authorization bind.')
+        extract=response_options(job)['worker_evidence_consultation']
+        fields['stage_response']=(STAGE_INTENT_HEADER
+            +'  continue: you keep working as W.\n'
+            '  handoff: a new W continues from your research_memory.\n'
+            '  revise_h: ask H for alternatives.\n'
+            '  review: ask A to critique your reasoning.\n'
+            +('  extract: ask E for bounded evidence.\n' if extract else '')
+            +'  decision: hand over to the final A before delivery.\n'
+            +('revise_h, review and extract' if extract else 'revise_h and review')
+            +' need a nonblank consultation_question. The reply comes back to you as advice and grants nothing.\n'
+            +implementation_guidance(job)+'\n'
+            'research_memory is optional and is a complete snapshot; omit it or return null to keep the previous one. Shape:\n'
+            '  {question, candidates?: [{candidate, data, evaluation, evidence: [{ref, relation: supports|opposes|unknown, note}], '
+            'failure_condition, open_question, limitations: []}], '
+            'clues?: [{observed_fact?, applicability?, limited_negative?, open_question?, evidence: [{ref, relation, note}]}], '
+            'next_step?: {action, reason}}\n'
+            'A missing candidates or clues list means an empty list. Each clue needs at least one nonblank observed_fact, '
+            'limited_negative or open_question, and nonempty evidence; a limited_negative also needs applicability. '
+            'Every ref must be an exact original.\n'
+            'Continuation of this W: '+(context if isinstance(context,str) else json.dumps(context,ensure_ascii=False,separators=(',',':'))
+                if job.get('worker_fragment_policy') else 'unavailable')
+            +'. The session, usage and authorisation stay bound to this task.')
+        from . import worker_research
+        if worker_research.applicable(job):
+            fields['mechanism_identity']=worker_research.identity_instructions(job)
     scoped=delivery_review.binding(job)
     if scoped is not None and scoped['kind']=='delivery_review':
-        fields['delivery_selection']=('deliver=accept exact existing candidate_recommendation with rationale; finish=decline all with no recommendation and truthful limits. '
-            +('continue_w=one bounded decision-changing gap; concrete decision_request required; W chooses methods.' if scoped['corrections_used']==0 else
-              'Correction consumed: no further work route.'))
+        fields['delivery_selection']=('deliver accepts one exact existing candidate: give candidate_recommendation and your rationale. '
+            'finish declines every candidate: give no recommendation and state the limits truthfully. '
+            +('continue_w asks W, once only, to close one bounded gap whose answer would change your decision: give '
+              'decision_request {decision: candidate|mechanism|compliance, question, change_criterion} with a nonblank '
+              'question and change_criterion. W chooses the methods.' if scoped['corrections_used']==0 else
+              'The one correction has been used, so no further work can be requested.'))
     elif scoped is not None:
         fields.pop('breadth_response',None)
-        fields['stage_response']=('stage_intent:continue=same bounded correction W;handoff=retain this exact gap in a new W context;decision=one final A reassessment. '
-            'Resolve only the requesting A decision_request using existing authorization; W chooses methods. No H/A consultation or new search; search_plan:null/omitted. '
-            'implementation_selection:null=keep;[]=clear;IDs=inputs. Original budgets and unknown-call reconciliation hold.')
+        fields['stage_response']=(STAGE_INTENT_HEADER
+            +'  continue: you keep working on this same correction.\n'
+            '  handoff: a new W context takes over this exact gap.\n'
+            '  decision: return to the final A for its one reassessment.\n'
+            'Resolve only the gap in the requesting A\'s decision_request, within the existing authorisation; you choose the methods. '
+            'No H or A consultation and no new search: leave search_plan null or omitted.\n'
+            'implementation_selection: null keeps the current inputs, [] clears them, and a list of IDs selects those. '
+            'The original budgets still apply, and a call whose outcome is unknown must be reconciled, not rerun.')
     if guidance.advisory_assessment(job):
         fields.pop('delivery_selection',None)
-    if response_options(job)['worker_evidence_consultation'] and job['role']=='W':
-        fields['stage_response']=fields['stage_response'].replace(
-            'review=A advice;decision=', 'review=A advice;extract=E evidence;decision=').replace(
-            'revise_h/review require', 'revise_h/review/extract require')
     return fields
 
 
@@ -443,7 +479,7 @@ def scientific_diagnostics(job, payload):
         if payload.get(field) is not None and scientific_field(job,payload,field) is None]
 
 
-def science_payload(path: Path, role: str, protocol=CURRENT, comparison=False,*,formal_review=False,review_enabled=False,final_only=False,final_delivery=False,auxiliary_fields=None,final_decline=False,delivery_review=None,delivery_correction=False,worker_consultation_question=False,advisory_assessment=False,worker_evidence_consultation=False):
+def science_payload(path: Path, role: str, protocol=CURRENT, comparison=False,*,formal_review=False,review_enabled=False,final_only=False,final_delivery=False,auxiliary_fields=None,final_decline=False,delivery_review=None,delivery_correction=False,worker_consultation_question=False,advisory_assessment=False,worker_evidence_consultation=False,worker_consultation_wait=False):
     import jsonschema
     from .output_repair import OutputRepairRequired
     original = regular(path)
@@ -455,7 +491,7 @@ def science_payload(path: Path, role: str, protocol=CURRENT, comparison=False,*,
         final_only=final_only,final_delivery=final_delivery,auxiliary_fields=auxiliary_fields,
         final_decline=final_decline,delivery_review=delivery_review,delivery_correction=delivery_correction,
         worker_consultation_question=worker_consultation_question,advisory_assessment=advisory_assessment,
-        worker_evidence_consultation=worker_evidence_consultation)
+        worker_evidence_consultation=worker_evidence_consultation,worker_consultation_wait=worker_consultation_wait)
     try:
         jsonschema.Draft202012Validator(schema).validate(value)
     except jsonschema.ValidationError as error:
@@ -976,7 +1012,10 @@ def consultation_view(job):
     return dict(purpose='worker_consultation',
         question=job['consultation_question'],
         requester=f'inputs/parents/{job["evidence_return"]["step"]:03d}/conclusion.json',
-        return_role='W',scope=('Bounded evidence for the exact W question; return to the requesting W with original materials and missing evidence. No scientific decision or execution grant.' if job['role']=='E' else 'Fallible advice on the exact W question; W judges and resumes autonomous research. No formal review verdict or execution grant.'))
+        return_role='W',scope=('Find the evidence for W\'s exact question and return it to the requesting W, with the original '
+            'materials and a statement of what is missing. This is not a scientific decision.' if job['role']=='E' else
+            'Give advice on W\'s exact question. It can be wrong; W judges it and continues its own research. '
+            'This is not a formal review verdict.'))
 
 
 def _science_view(job, root, *, parent_sources, policy, qualified_materials, execution_fact_view):
@@ -996,7 +1035,9 @@ def _science_view(job, root, *, parent_sources, policy, qualified_materials, exe
     ordinary = (delivery_review.scope(job) is None and job.get('purpose') is None and not any(job.get(key) for key in
         ('final_report', 'final_only', 'engineering_repair', 'author_correction', 'correction_request')))
     if ordinary and job['role']=='W':
-        question=job['instruction']+'\nOwn research and adapt in this W session. Declare/revise stable mechanisms and experiment_question before managed experiments; use retained originals and candidate memory. Initial exploration may have no candidate or mature hypothesis.'
+        question=job['instruction']+('\nThis is your research session. Declare or revise the mechanisms you are testing and the '
+            'experiment_question before managed experiments, and build on the retained originals and candidate memory. '
+            'Early exploration does not need a candidate or a mature hypothesis.')
     if job.get('scientific_work_unit'):
         question += '\nWork unit: ' + job['scientific_work_unit']
     if job.get('selection_protocol', 0) != job['history']['view']['candidates'].get('selection_protocol', 0):
@@ -1031,15 +1072,26 @@ def _science_view(job, root, *, parent_sources, policy, qualified_materials, exe
         'H':('W','A','E','H'), 'W':('W','H','A','E'),
         'A':('W','E','H','A'), 'E':('A','H','W','E')}
     reading={
-        'H':'Original constraints/counts/commitments, direct W observations/counterevidence and A judgments, then unresolved H questions. Check prior directions against subsequent W work; revise H scientific judgments from observations.',
-        'W':'Original objective and constraints, retained W candidate memory and unresolved questions, then relevant observations and H/A advice.',
-        'A':'The concrete assessment question and latest W changes, then relevant prior A/H evidence and unresolved alternatives. Judge what can change this decision; retain material limitations.',
-        'E':'Exact requester question and constraints, then requested original evidence.'}
+        'H':'Read W\'s question first, then what W has already tried: its observations, counterevidence, candidate memory and clues, and any A advice. Check earlier suggestions against what W did afterwards before proposing something new.',
+        'W':'Read the original objective and constraints, then the retained W candidate memory and open questions, then the observations and H/A advice that bear on your task.',
+        'A':'Read the concrete assessment question and W\'s latest changes, then the earlier A/H material and the alternatives that are still open. Judge what could change this decision and keep the material limitations.',
+        'E':'Read the requester\'s exact question and constraints, then the original evidence it asks for.'}
     notes=job.get('history',{}).get('research_notes') or {}
-    if job['role']=='W':
-        reading['W']+=' After relevant observations, read available author research_notes and their exact original links; same-task notes are indexed at work/execution-results/research-notes/index.json when present.'
+    if ordinary and job['role']=='W':
+        reading['W']=('Start with the compact task and lineage view. It gives the current question, the original constraints (under global) and, when a previous W left one, lineage.research_preview: that W\'s understanding and where it applies, the key counterevidence and open questions, and a suggested next step. '
+            'If research_preview is absent, no summary was written; do not reconstruct one by rereading old science. '
+            'What a previous author judged or suggested is a claim to weigh, not a verified fact or an instruction. '
+            'If the compact view is enough for the decision in front of you, act. Otherwise open only what the decision needs: the relevant lineage views, execution_facts, research_notes and the exact linked originals. Stop reading when you have enough. '
+            'You do not need to reread what you have already read unchanged in this session, including after a consultation that returned to the same session; a new context starts again from the compact view. '
+            'research_memory is optional and is a complete snapshot: what you return replaces the previous one, so carry forward the counterevidence and applicability that still matter and drop what is stale. Leaving research_memory out keeps the existing snapshot. Its next_step (action and reason) is your suggestion to a successor, not an instruction. '
+            'The original objective and hard constraints still apply, and information that is missing or omitted stays missing. '
+            'When notes exist for this task they are indexed at work/execution-results/research-notes/index.json.')
+    elif job['role']=='W':
+        reading['W']+=' After the relevant observations, read the available research_notes and their linked originals; notes for this task are indexed at work/execution-results/research-notes/index.json when present.'
     elif job['role']=='A' and (notes.get('notes') or notes.get('navigation')):
-        reading['A']+=' At the relevant evidence and limitations, read author research_notes and their exact original links, including navigation when preview rows are omitted; these remain author claims.'
+        reading['A']+=' Where they bear on the evidence and limitations, read the author\'s research_notes and their linked originals, following navigation when preview rows are omitted. Notes are the author\'s claims.'
+    if job['role']=='W':
+        reading['W']+=' State the conditions under which each negative result holds. Keep candidates, their lineage and their results distinct, and keep evidence used to adapt the method separate from evidence used for the final claim.'
     parents=[_parent_view(job,ref,source=parent_sources[int(Path(ref['path']).parts[2])] if root is not None else None,
         limitation_bytes=1024//max(1,len(job['direct_refs']))) for ref in job['direct_refs']]
     order=priorities[job['role']]
@@ -1101,11 +1153,14 @@ def _science_view(job, root, *, parent_sources, policy, qualified_materials, exe
             index='work/execution-results/research-notes/index.json',
             scope='Optional after reading results; index exists after notes. Author claims and exact originals persist across same-task attempts; optionally curate into research_memory.'))
            if job['role']=='W' else {}),
-        'reading_order':reading[job['role']]+' Read each parent conclusion first; its history_alias and matching history-index pages expose the same scientific source, not independent evidence. lineage.indexes.research locates the latest shared H/W/A authored understanding, limitations and direction supervision. Use its exact original links and lineage indexes on demand for decision-relevant gaps; a new role turn does not require rereading the full history. Use existing reports/artifact_index for exact entries to local observations, counterevidence, untested combinations and open questions; do not manufacture clues. Use native file/shell tools: inspect JSON keys/shapes, then needed fields or line ranges; size combined batch returns for every inner/outer tool limit. Analyze large numeric arrays with your own local code and report needed results with exact source locators; originals remain available. Reuse unchanged originals fully read this session; fill gaps/conflicts/truncation, including later pages and limitations.'
-            +(' A judges independently; no routine redo of old observations. Parent claims are not qualification.'
-              if job['role']=='A' else ' A verifies independently. Parents are claims.')
-            +' Check execution facts only at calls addressable by the current experiment client. For history use assigned originals or select exact frozen-history I IDs for next-node inputs after return. Retained identity alone implies neither readable material nor queryable calls. Prose/requested_evidence/evidence_requests do not bind inputs; do not search private control records.'
-            +' Omissions: conclusion/index/next_page.',
+        'reading_order':reading[job['role']]
+            +(' A parent conclusion, its history_alias and the matching history-index pages are the same source, not independent evidence.'
+              if ordinary and job['role']=='W' else ' Read each parent conclusion first. A parent conclusion, its history_alias and the matching history-index pages are the same source, not independent evidence. lineage.indexes.research points to the latest H/W/A understanding, limitations and direction supervision; follow its links where a decision depends on a gap. A new role turn does not require rereading the whole history.')
+            +' reports/artifact_index gives exact entries for local observations, counterevidence, untested combinations and open questions; use what is there and do not invent clues. Use your own file and shell tools: look at JSON keys and shapes first, then read the fields or line ranges you need, and keep each batch of output within your tool limits. Analyse large numeric arrays with your own code and report the results with exact source locations; the originals stay available. You do not need to reread unchanged originals you have fully read in this session; where something was truncated or conflicts, read the later pages and the limitations.'
+            +(' Judge independently. Do not redo W\'s observations as routine; recheck the ones a decision rests on. What a parent states is a claim.'
+              if job['role']=='A' else ' A will assess independently. What a parent states is a claim.')
+            +' You can query execution facts only for calls the current experiment client can address. For older history, use the originals assigned to you, or select exact frozen-history I IDs as inputs for the next node when you return. A retained identity does not by itself mean the material is readable or the call is queryable. Free text such as requested_evidence or evidence_requests does not bind inputs. Do not search private control records.'
+            +' Where something is omitted, follow conclusion, index or next_page.',
         'reused_implementations':[dict(label=row['label'],path=row['material']['path']) for row in job.get('selected_inputs',[])],
         'lineage': _role_lineage(job,parents),
         'input_selection_status': job['input_selection_status'], 'control_diagnostics': job['control_diagnostics'],
@@ -1141,6 +1196,7 @@ class CurrentInventory:
     additional_inputs: bool = False
     delivery: dict | None = None
     checkpoint: dict | None = None
+    stage_end: dict | None = None
     materials: list = field(default_factory=list)
     mutable_materials: list = field(default_factory=list)
     observation: dict | None = None
@@ -1258,6 +1314,16 @@ def accept_current_inventory(root: Path, step: int):
         if history._managed_config_for_inventory(job,inventory) else [])
     history._validate_managed_for_inventory(root,job,calls,inventory=inventory)
     inventory.managed_calls=calls
+    ending=record/'stage-end.json'
+    if ending.exists():
+        inventory.stage_end=checkpoint.validate_stage_end_from_facts(read(regular(ending)),
+            binding=checkpoint._binding_for_inventory(root,job,record,inventory),
+            checkpoint_ref=record_ref(record/'checkpoint.json'),raw_ref=outcome.get('raw_ref'))
+        error=inventory.stage_end.get('public_error')
+        if error is not None:
+            if error['call_id'] not in inventory.managed_call_metadata:
+                raise ValueError('Scientific stage ending lost its exact accepted execution call')
+            inventory.managed_call_metadata[error['call_id']]['public_error']=error
     from . import worker_research
     if worker_research.applicable(job):
         from . import experiment_client
@@ -1278,7 +1344,8 @@ def accept_current_inventory(root: Path, step: int):
             accepted=metadata['accepted'],observed=metadata['observed'],
             outputs=inventory.scientific_outputs.get(row['call_id']),
             observation_basis='accepted_terminal' if metadata['observed'] is not None else 'accepted_call',
-            native_state=(row.get('execution') or {}).get('native_state')))
+            native_state=(row.get('execution') or {}).get('native_state'),
+            public_error=metadata.get('public_error')))
     fact_scope=dict(kind='stopped_worker',node=f'{job["role"]}{step:03d}',attempt=inventory.attempt)
     public_refs={}
     work=workspace(root,step)
@@ -1979,6 +2046,9 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
                handoff_protocol=protocol, worker_view_version=1, lineage_projection_version=1)
     if consultation:
         job['purpose']='worker_consultation'
+        if role=='H':
+            # Existing jobs return above with their original wider frozen schema.
+            job['worker_consultation_action']='wait'
         if policy.get('advisory_scope_version')==1:
             job['consultation_question']=parent_facts[evidence_return['step']]['payload']['consultation_question']
     if retained is not None:
@@ -2082,7 +2152,11 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
             job['candidate_audit'] = receipt
     state = None
     from . import history
-    history_cutoff = final_report['source_cutoff'] if final_report else source_cutoff
+    # The closeout source cutoff freezes exploration and delivery inputs. Its
+    # later accepted A/W contributions still belong to the current branch and
+    # must remain visible to the next closeout author through that same prefix.
+    history_cutoff = (final_report['source_cutoff'] if final_report else
+        None if purpose=='closeout' else source_cutoff)
     extra_steps = [parent for parent in parents if history_cutoff is not None and parent > history_cutoff]
     from . import lineage
     if retained is not None:
@@ -2093,7 +2167,7 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
         job['history']=review_binding['history'];options=[]
     else:
         job['history'],state=lineage.bind_from_facts(root,step,role,protocol,base=base,head=head,policy=policy,
-            source_cutoff=final_report['source_cutoff'] if final_report else source_cutoff,extra_steps=extra_steps,selection_protocol=selection_protocol,
+            source_cutoff=history_cutoff,extra_steps=extra_steps,selection_protocol=selection_protocol,
             audit_projection_version=audit_projection_version,adjacent_audit=job.get('candidate_audit'),
             worker_view_version=1,assessment_job=job if role=='A' else None,source_rows=parent_sources)
         options = []
@@ -2756,11 +2830,6 @@ def _seal_result(root,step,*,inventory):
         from . import author_closeout
         if intent.get('continuation_kind')=='author_closeout':
             author_closeout.validate_intent(root,job,intent)
-            from . import native
-            current_usage=native.usage(root)
-            if (outcome['usage'].get('blocking_unknown_steps')!=current_usage.get('blocking_unknown_steps')
-                    or current_usage.get('blocking_unknown_steps',current_usage['unknown_steps'])):
-                raise ValueError('Author closeout lacks verified current usage accounting')
     raw_path = native_record / 'science-output.json'
     pending = native_record / 'result.pending.json'
     if outcome.get('output_status') == 'missing':
@@ -2778,11 +2847,6 @@ def _seal_result(root,step,*,inventory):
     if job['role']=='W':
         from . import managed_wait
         managed_wait.before_seal(root,job,native_record,inventory=inventory)
-        if (value.get('stage_intent') in {'handoff','revise_h','review','extract'} and (
-                any(call['status']=='unknown' for call in inventory.managed_calls)
-                or ((job.get('search') or {}).get('breadth') or {}).get('prior_unknown'))):
-            from .continuation import ResumeUnavailable
-            raise ResumeUnavailable('worker_handoff_original_execution_unknown')
         if worker_delivery.applicable(job):
             from . import checkpoint
             if not (native_record/'checkpoint.json').exists():
@@ -2802,6 +2866,9 @@ def _seal_result(root,step,*,inventory):
         error.inventory=inventory
         inventory.output_error=error
         raise
+    wait_error=(inventory.stage_end or {}).get('public_error')
+    if wait_error is not None:
+        control=dict(control,execution_wait_error=wait_error)
     from . import correction
     correction.validate_payload(root, job, value)
     materials = collect_materials(root, step,inventory=inventory)

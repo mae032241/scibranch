@@ -306,8 +306,8 @@ def test_resume_and_worker_context_controls_use_exact_old_and_new_policies(tmp_p
     assert continuation.validate_launcher(root, 2) == limits
     with pytest.raises(continuation.ResumeUnavailable, match='unsupported'):
         continuation.validate_launcher(root, 1)
-    assert 'Continuation:new_context;' in c.read(c.workspace(root, 3) / 'science-task.json')['stage_response']
-    assert 'Continuation:same_session;' in c.read(c.workspace(root, 2) / 'science-task.json')['stage_response']
+    assert 'Continuation of this W: new_context.' in c.read(c.workspace(root, 3) / 'science-task.json')['stage_response']
+    assert 'Continuation of this W: same_session.' in c.read(c.workspace(root, 2) / 'science-task.json')['stage_response']
     assert checkpoint.enabled(root, latest)
 
 

@@ -130,7 +130,7 @@ def test_explicit_operator_resume_preserves_missing_billing_and_exact_original(t
         continuation.start(root,1,**resume_options(target,new_context=True))
 
 
-@pytest.mark.parametrize('failure',['non_operator','cleanup_unknown','attempt_stale','other_job_unknown','steps_exhausted'])
+@pytest.mark.parametrize('failure',['non_operator','cleanup_unknown','attempt_stale','steps_exhausted'])
 def test_explicit_operator_resume_rejects_unqualified_source_or_budget(tmp_path,monkeypatch,failure):
     root,record,target=stopped_original(tmp_path,monkeypatch)
     options=resume_options(target)
@@ -140,10 +140,6 @@ def test_explicit_operator_resume_rejects_unqualified_source_or_budget(tmp_path,
     elif failure=='cleanup_unknown':
         outcome['cleanup']='cleanup_unknown';c.write(record/'native-outcome.json',outcome)
     elif failure=='attempt_stale':options['expected_attempt']=1
-    elif failure=='other_job_unknown':
-        usage=native.usage(root)
-        monkeypatch.setattr(native,'usage',lambda *args,**kwargs:dict(usage,
-            blocking_unknown_steps=[1,2],blocking_unknown_count=2))
     else:
         monkeypatch.setattr(budget,'used_steps',lambda *args,**kwargs:budget.step_limit(root))
     monkeypatch.setattr(runtime,'start',lambda *args:pytest.fail('unqualified successor launched'))

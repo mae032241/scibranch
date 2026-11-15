@@ -41,6 +41,9 @@ def transport_diagnostic(value):
             or any(type(value.get(key)) is not bool for key in ('thread_bound', 'turn_bound'))):
         return None
     result = {key: value[key] for key in ('phase', 'code', 'original_call_state', 'thread_bound', 'turn_bound')}
+    from .execution_facts import _public_error
+    error=_public_error(value.get('public_error'))
+    if error is not None:result['public_error']=error
     result['next_action'] = {'not_submitted': 'recheck_before_same_task_restart',
         'unknown': 'reconcile_original_without_replay', 'terminal': 'inspect_terminal_original'}[result['original_call_state']]
     return result

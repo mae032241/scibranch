@@ -119,12 +119,11 @@ def test_explicit_prelaunch_replacement_is_same_job_and_cumulative_without_zero_
     assert execution.validate_records(root,1)==execution.records(root,1)
 
 
-@pytest.mark.parametrize('block',['running','native_process','unresolved','paused','steps','activity','accounting'])
+@pytest.mark.parametrize('block',['running','native_process','paused','steps','activity','accounting'])
 def test_prelaunch_recovery_rechecks_original_liveness_and_current_gates(tmp_path,monkeypatch,block):
     root,job,first=prelaunch_instance(tmp_path)
     if block=='running':monkeypatch.setattr(runtime,'process_matches',lambda *args:True)
     elif block=='native_process':c.write(first/'native-process.json',{})
-    elif block=='unresolved':monkeypatch.setattr(budget,'execution_blocked',lambda *args,**kwargs:True)
     elif block=='paused':c.write(root/'pause.request',dict(reason='operator pause'))
     elif block=='steps':monkeypatch.setattr(budget,'used_steps',lambda *args,**kwargs:5)
     elif block=='accounting':

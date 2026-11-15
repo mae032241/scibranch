@@ -101,14 +101,15 @@ if step in (1,3) or CORRECTION and step==5:
   declared=call(['research-declare','--research',str(declaration)])
   assert declared['status']=='research_declared' and declared['research']['mechanisms'][0]['mechanism_ref']=='w001.m1'
  elif step==3:
-  assert mechanism in json.dumps(task),task
   # Read the exact assigned scientific original, not a host control record.
   prior=json.loads((work/'inputs/parents/001/conclusion.json').read_text())
   assert 'This protocol fixture supplies no scientific qualification.' in json.dumps(prior)
   navigation=json.loads((work/task['lineage']['indexes']['research']).read_text())
   assert navigation['latest_w']['source_step']==1 and navigation['latest_h']['source_step']==2,navigation
   catalog=json.loads((work/task['lineage']['mechanisms']['catalog']['path']).read_text())
-  retained=next(row for row in catalog['mechanisms'] if row['mechanism_ref']==mechanism)
+  matches=[row for row in catalog['mechanisms'] if row['mechanism_ref']==mechanism]
+  assert len(matches)==1,catalog
+  retained=matches[0]
   assert retained['minimal_test']==question,retained
  else:
   assert 'revise_h' not in properties['stage_intent']['enum'] and 'review' not in properties['stage_intent']['enum'],properties
@@ -122,16 +123,21 @@ if step in (1,3) or CORRECTION and step==5:
    exploration=True,predecessors=['w001.bridge'])]
  batch.write_text(json.dumps(purpose))
  if step==5:
-  catalog=json.loads((work/task['lineage']['mechanisms']['catalog']['path']).read_text())
-  numbers={row['mechanism_ref']:str(row['ordinal']) for row in catalog['mechanisms']}
-  denied=[]
-  for retired in ('w001.m1','w001.bridge'):
-   number=numbers[retired]
-   refused=bridge.client(work/'work/experiment',['run','--payload',str(packet),'--new-plan','--mechanism',number])
+  denied=[];available=None
+  # The public refusal supplies selectors even when the compact task omits its catalog.
+  for outside in ('999','1000'):
+   refused=bridge.client(work/'work/experiment',['run','--payload',str(packet),'--new-plan','--mechanism',outside])
    assert refused['code']==2 and refused['result'].get('accepted') is False,refused
-   denied.append(dict(mechanism_ref=retired,number=number,result=refused['result']))
+   assert refused['result']['status']=='unresolved' and refused['result']['reason']=='mechanism_choice_required',refused
+   choices=refused['result']['available_mechanisms']
+   assert len(choices)==1 and choices[0]['mechanism_ref']==mechanism,refused
+   if available is None:available=choices
+   else:assert choices==available,refused
+   denied.append(dict(selector=outside,result=refused['result']))
+  number=available[0]['number']
+  assert isinstance(number,str) and number.isdecimal() and int(number)>0,available
   (work/'work/correction-refusals.json').write_text(json.dumps(denied))
-  result=call(['run','--payload',str(packet),'--new-plan','--mechanism',numbers[mechanism]])
+  result=call(['run','--payload',str(packet),'--new-plan','--mechanism',number])
  else:
   result=call(['run','--payload',str(packet),'--new-plan','--research',str(batch)])
  assert result['status']=='known_success',result
@@ -240,6 +246,8 @@ def test_real_protocol_bounded_correction_uses_only_the_source_w_runtime_combina
     assert [c.read(root/'jobs'/f'{step:03d}.json')['role'] for step in range(1,7)]==['W','H','W','A','W','A']
     job=c.read(root/'jobs/005.json')
     assert job['evidence_return']['kind']=='delivery_correction'
+    assert job['evidence_return']['corrections_used']==1
+    assert job['search']['bounded_correction']['mechanism_refs']==['w001.terminal']
     frozen=job['search']['breadth']
     assert frozen['restricted_combination'] is True
     assert [row['mechanism_ref'] for row in frozen['mechanisms']]==['w001.terminal']

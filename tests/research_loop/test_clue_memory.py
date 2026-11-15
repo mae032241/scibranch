@@ -84,6 +84,70 @@ def test_partial_malformed_update_cannot_erase_prior_usable_clues():
     assert result['update_diagnostics'][0]['pointer']=='/research_memory/clues/1'
 
 
+@pytest.mark.parametrize('evidence',[
+    [dict(ref='missing.json',relation='supports',note='The only claimed original is unavailable')],
+    [dict(ref='missing.json',relation='opposes',note='The only counterevidence is unavailable')],
+    [dict(ref='inputs/history/observation.json',relation='supports',note='One bound original'),
+     dict(ref='missing.json',relation='opposes',note='Do not discard the opposing original')],
+])
+def test_rejected_clue_snapshot_is_visible_without_mixing_new_claims_with_old_memory(evidence):
+    prior=dict(candidate_memory=project(clue_memory()))
+    prior['candidate_memory']['next_step']=dict(action='Read the prior observation',reason='The old question remains unresolved')
+    update=clue_memory();update['question']='A new question in the rejected snapshot'
+    update['next_step']=dict(action='Try the new proposal',reason='New authored reasoning')
+    update['clues'][0]['observed_fact']='A valid new observation'
+    update['clues'].append(dict(observed_fact='Claim requiring all authored evidence',
+        applicability='This initialization only',limited_negative='No gain under this condition',evidence=evidence))
+    before=copy.deepcopy(update)
+    projected=project(update)
+    assert len(projected['clues'])==1
+    assert projected['clues'][0]['observed_fact']=='A valid new observation'
+    source=dict(original='inputs/history/later-scientific-original.json')
+    retained=research_memory.retain(prior,dict(role='W',research_strategy_version=3),
+        dict(research_memory=update),source=source,
+        facts=dict(candidates={},references={'inputs/history/observation.json':'inputs/history/observation.json'}))
+    preview=research_memory.fit_preview(research_memory.preview(dict(summary='A new authored summary',limitations=[]),
+        memory=retained,source=source),max_bytes=4096)
+    assert update==before
+    for field in ('question','next_step','clues'):
+        assert preview[field]==prior['candidate_memory'][field]
+    assert preview['memory_source']==prior['candidate_memory']['source']
+    assert preview['update_source']==source
+    assert preview['update_diagnostics']==[dict(pointer='/research_memory/clues/1',reason='evidence_original_unavailable')]
+    assert preview['omitted_update_diagnostics']==0
+    assert 'Memory update rejected' in preview['interpretation']
+
+
+def test_missing_memory_facts_exposes_rejected_original_with_and_without_prior_memory():
+    source=dict(original='inputs/history/new-scientific-original.json')
+    for prior in ({},dict(candidate_memory=project(clue_memory()))):
+        retained=research_memory.retain(prior,dict(role='W',research_strategy_version=3),
+            dict(research_memory=clue_memory()),source=source,facts=None)
+        preview=research_memory.preview({},memory=retained,source=source)
+        assert preview['update_source']==source
+        assert preview['update_diagnostics']==[dict(pointer='/research_memory',reason='accepted_memory_facts_unavailable')]
+        if prior:
+            assert preview['memory_source']==prior['candidate_memory']['source']
+            assert 'Retained memory: memory_source' in preview['interpretation']
+        else:
+            assert preview['memory_source'] is None
+            assert 'No usable prior memory is available' in preview['interpretation']
+            assert 'Retained memory' not in preview['interpretation']
+
+
+def test_invalid_first_clue_has_no_old_snapshot_or_unsupported_claim_to_retain():
+    value=clue_memory('missing.json')
+    source=dict(original='inputs/history/first-scientific-original.json')
+    memory=research_memory.retain({},dict(role='W',research_strategy_version=3),
+        dict(research_memory=value),source=source,facts=dict(candidates={},references={}))
+    assert memory['question']==value['question'] and memory['source']==source
+    assert memory['clues']==[]
+    assert memory['diagnostics']==[dict(pointer='/research_memory/clues/0',reason='evidence_original_unavailable')]
+    preview=research_memory.preview({},memory=memory,source=source)
+    assert preview['clues']==[] and preview['update_source'] is None
+    assert 'Memory update rejected' not in preview['interpretation']
+
+
 def test_clue_original_binding_uses_prefix_metadata_without_candidate_or_science_reads(constant_prefix_memory_job,monkeypatch):
     root,job,original=constant_prefix_memory_job
     value=clue_memory(original)
@@ -110,4 +174,4 @@ def test_clues_and_existing_candidate_shapes_can_be_explicitly_cleared():
     result=research_memory.retain(prior,dict(role='W',research_strategy_version=3),
         dict(research_memory=dict(question='Reconsider',candidates=[])),source=dict(original='later.json'),
         facts=dict(candidates={},references={}))
-    assert result['candidates']==[] and 'clues' not in result and result['diagnostics']==[]
+    assert result['candidates']==[] and result['clues']==[] and result['diagnostics']==[]

@@ -217,6 +217,35 @@ def w_payload():
         candidate_nominations=None)
 
 
+def test_mixed_implementation_choice_stays_atomic_and_reports_bounded_frozen_ids(scene,monkeypatch):
+    from copy import deepcopy
+    from types import SimpleNamespace
+    from scidiscovery.research_loop import candidate_refs
+    from scidiscovery.research_loop.output_repair import OutputRepairRequired
+    job=c.build_job(scene,1,'W',[])
+    job['history']['view']['implementation_options']=[dict(id=f'H001-I{index:03d}') for index in range(1,7)]
+    job['selected_inputs']=[dict(label='previous exact selection')]
+    original_job=deepcopy(job)
+    payload=dict(implementation_selection=['H001-I001','typo'])
+    monkeypatch.setattr(candidate_refs,'resolve_reference',lambda root,job,identity:identity)
+    monkeypatch.setattr(candidate_refs,'is_available',lambda *args:False)
+    def resolve(root,identity,prefix):
+        if identity=='H001-I001':return dict(path='inputs/parents/001/artifacts/candidate.py')
+        raise semantic.history.UnresolvedImplementation('Implementation selection requires a listed scientific object ID')
+    monkeypatch.setattr(semantic.history,'resolve_implementation',resolve)
+    diagnostics=[]
+    assert c._accept_selected_inputs(c.workspace(scene,1),payload,job,diagnostics)==[]
+    assert diagnostics==[dict(code='implementation_unresolved',subject='typo')]
+    inventory=SimpleNamespace(root=scene,job=job,interpretation=dict(diagnostics=[]),selection_diagnostics=diagnostics)
+    with pytest.raises(OutputRepairRequired) as refused:
+        semantic.author_choices(scene,job,payload,inventory=inventory)
+    message=str(refused.value)
+    assert 'typo' in message and 'any unresolved ID refuses the whole selection' in message
+    assert 'H001-I001' in message and 'H001-I004' in message and 'H001-I005' not in message
+    assert 'lineage.indexes' in message and 'full JSON preserving all other original' in message
+    assert job==original_job and payload['implementation_selection']==['H001-I001','typo']
+
+
 @pytest.mark.parametrize('changed', ['raw', 'job'])
 def test_integrity_corruption_is_not_semantic_author_recovery(scene, monkeypatch, changed):
     c.build_job(scene, 1, 'W', [])

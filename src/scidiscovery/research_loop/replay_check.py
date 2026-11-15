@@ -135,8 +135,10 @@ def public(config, call_id):
         declared,_=e.registration(config['execution_interface']['executor'])
         return _preview(records.directory(call_id),records.accepted(call_id),
             scientific=config.get('worker_view_version')==1,config_projection=declared.engineering_feedback)
-    except (OSError, ValueError, KeyError, TypeError):
-        return dict(status='unknown', note='engineering_feedback_original_unavailable')
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        note=e._diagnostic(error,'Engineering feedback original could not be read',config=config,detail=True)
+        return dict(status='unknown', note='engineering_feedback_original_unavailable',
+            public_error=dict(code=type(error).__name__,diagnostic=note))
 
 
 @e._configuration_effect

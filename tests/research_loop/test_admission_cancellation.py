@@ -233,18 +233,22 @@ def test_accepted_provider_admission_error_preserves_original_call(tmp_path, mon
     result=_cli(root,capsys,'run','--payload',source,'--new-plan','--research',_research_file(root,config))
     call_id=effect.read_text();records=e.Records(config);directory=records.directory(call_id)
     accepted=(directory/'accepted.json').read_bytes()
+    originals={path:path.read_bytes() for path in (directory/'accepted.json',directory/'completed.json',directory/'remote-terminal.json')}
     assert c.read(directory/'remote-terminal.json')['call_id']==call_id
     assert c.read(directory/'completed.json')['status']=='known_success'
     assert result['status']=='unknown' and result['call_id']==call_id
     assert result.get('accepted') is not False and result['handoff']['call_id']==call_id
     assert result['handoff']['reason']!='execution_not_accepted'
-    # The repeated request reports the same unknown original; a review error keeps exit 3.
-    repeated=_cli(root,capsys,'run','--payload',source,'--new-plan','--research',_research_file(root,config),
-        expected=3 if hook=='public_result' else 2)
-    assert repeated['status']=='unknown' and repeated['call_id']==call_id
-    assert repeated.get('accepted') is not False and repeated['handoff']['call_id']==call_id
-    assert submitted==[call_id] and [path.name for path in records.calls()]==[call_id]
+    # A distinct explicit CLI run owns a new call; it is not a transport retry.
+    repeated=_cli(root,capsys,'run','--payload',_source(root,'independent.py'),'--new-plan',
+        '--research',_research_file(root,config,'Q'))
+    next_call=repeated['call_id']
+    assert repeated['status']=='unknown' and next_call!=call_id
+    assert repeated.get('accepted') is not False and repeated['handoff']['call_id']==next_call
+    assert repeated['public_error']['code']==error.__name__
+    assert submitted==[call_id,next_call] and [path.name for path in records.calls()]==[call_id,next_call]
     assert (directory/'accepted.json').read_bytes()==accepted
+    assert all(path.read_bytes()==raw for path,raw in originals.items())
 
 
 def test_third_party_postprepare_admission_refusal_returns_exact_pending_call(tmp_path, monkeypatch, remote_registry, capsys):
@@ -267,8 +271,12 @@ def test_third_party_postprepare_admission_refusal_returns_exact_pending_call(tm
     original=Path(rows[0]['binding']['path']).read_bytes()
     def forbidden(*args,**kwargs):pytest.fail('Unknown external preparation was admitted or prepared again')
     monkeypatch.setattr(DifferentExternalIdentity,'prepare',forbidden)
-    repeated=_cli(root,capsys,'run','--payload',source,'--new-plan','--research',_research_file(root,config))
-    assert repeated['status']=='unknown' and repeated['call_id']==first['call_id']
+    independent=_cli(root,capsys,'run','--payload',_source(root,'independent.py'),'--new-plan',
+        '--research',_research_file(root,config,'Q'))
+    assert independent['status']=='budget_exhausted' and independent['accepted'] is False
+    assert independent['reason']=='shared_budget_exhausted'
+    assert 'call_id' not in independent and independent['handoff']['reason']=='shared_budget_exhausted'
+    assert effect.read_text()==first['call_id'] and e.Records(config).calls()==[]
     assert Path(rows[0]['binding']['path']).read_bytes()==original
 
 
@@ -307,11 +315,21 @@ def test_bridge_keeps_verified_preparation_unknown_and_cached_retry_without_prep
     cached=c.read(directory/'response.json')
     assert cached['code']==2 and cached['result']['status']=='unknown' and cached['result']['call_id']==call
     assert all(path.read_bytes()==value for path,value in originals.items())
-    bridge._handle(server,bridge._encoded(dict(request,submission_ref='S002')))
+    independent=dict(submission_ref='S002',arguments=['run','--payload',str(_source(root,'independent.py')),
+        '--new-plan','--research',_research_file(root,config,'Q')])
+    bridge._handle(server,bridge._encoded(independent))
     repeated=c.read(directory/'response.json')
-    assert repeated['code']==2 and repeated['result']['status']=='unknown' and repeated['result']['call_id']==call
+    assert repeated['code']==2 and repeated['result']['status']=='budget_exhausted'
+    assert repeated['result']['accepted'] is False and 'call_id' not in repeated['result']
+    assert repeated['result']['reason']=='shared_budget_exhausted'
+    assert repeated['result']['handoff']['reason']=='shared_budget_exhausted'
     assert effect.read_text().splitlines()==[call]
-    assert not diagnostic.exists()
+    assert all(path.read_bytes()==value for path,value in originals.items())
+    failure=c.read(diagnostic)
+    assert failure['submission_ref']==independent['submission_ref']
+    assert failure['error']=='_AdmissionBudgetRefused'
+    assert failure['note']==repeated['result']['reason']=='shared_budget_exhausted'
+    assert 'reserve_reached' in failure['traceback'] or 'shared_budget_exhausted' in failure['traceback']
     with pytest.raises(e.IntegrityError):
         bridge._response_calls(server,request,dict(result=dict(status='unknown',call_id='unbound-missing-call')),set())
 
@@ -555,7 +573,10 @@ raise SystemExit(e.main(['--config',str(client),'run','--payload',str(payload),'
 
 def test_accepted_local_without_process_or_submission_remains_original_unknown(tmp_path, monkeypatch, execution_registry, capsys):
     root,_,config,_=case(tmp_path,monkeypatch,executor='local_execution:command')
-    def uncertain(*args,**kwargs):raise BlockingIOError('Original submission acknowledgement is unavailable')
+    submitted=[]
+    def uncertain(self,descriptor):
+        submitted.append(descriptor.name)
+        raise BlockingIOError('Original submission acknowledgement is unavailable')
     monkeypatch.setattr(LocalExecution,'submit',uncertain)
     source=_source(root)
     first=_cli(root,capsys,'run','--script',source,'--research',_research_file(root,config))
@@ -564,14 +585,20 @@ def test_accepted_local_without_process_or_submission_remains_original_unknown(t
     accepted=(directory/'accepted.json').read_bytes()
     assert not (directory/'process.json').exists() and not (directory/'submission.json').exists()
     _no_host_preparation(root,config)
-    def forbidden(*args,**kwargs):pytest.fail('Accepted unknown was prepared or submitted again')
-    monkeypatch.setattr(LocalExecution,'prepare',forbidden)
-    monkeypatch.setattr(LocalExecution,'submit',forbidden)
-    repeat=_cli(root,capsys,'run','--script',source,'--research',_research_file(root,config,'Q'))
-    assert repeat['status']=='unknown' and repeat['call_id']==call
+    prepare=LocalExecution.prepare;prepared=[]
+    def independent_prepare(self,payload,**options):
+        assert payload.name!=call
+        prepared.append(payload.name)
+        return prepare(self,payload,**options)
+    monkeypatch.setattr(LocalExecution,'prepare',independent_prepare)
+    repeat=_cli(root,capsys,'run','--script',_source(root,'independent.py'),'--research',_research_file(root,config,'Q'))
+    assert repeat['status']=='unknown' and repeat['call_id']!=call
+    assert prepared==[repeat['call_id']] and submitted==[call,repeat['call_id']]
     assert _cli(root,capsys,'query','--call-id',call,expected=0)['state']=='unknown'
     assert _cli(root,capsys,'cancel','--call-id',call)['status']=='unavailable'
-    assert (directory/'accepted.json').read_bytes()==accepted and len(e.Records(config).calls())==1
+    assert submitted==[call,repeat['call_id']]
+    assert (directory/'accepted.json').read_bytes()==accepted and len(e.Records(config).calls())==2
+    assert not (directory/'process.json').exists() and not (directory/'submission.json').exists()
 
 
 def test_preadmission_local_race_keeps_competitor_identity_when_query_is_unavailable(tmp_path, monkeypatch, execution_registry, capsys):

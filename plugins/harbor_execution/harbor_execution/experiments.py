@@ -11,6 +11,7 @@ from scidiscovery.operations.execution import (AdapterCapability, ExecutionInter
     LifecycleCapabilities, LocalFileDescriptor, execution_status)
 from scidiscovery.operations.runtime_plugins import RuntimePluginContribution, RuntimePluginFactory
 from scidiscovery.plugin_runtime.workspace import atomic_json
+from scidiscovery.plugin_runtime.diagnostics import redact
 from scidiscovery.research_loop import experiments as e, storage_policy as storage
 from scidiscovery.research_loop.experiment_client import frozen_code_directory_capability
 from scidiscovery.research_loop.local_experiments import LocalExecution, RESULT_SCHEMA, artifact_directory
@@ -192,10 +193,9 @@ class HarborExecution:
             return facts.terminal
         if facts.intent is None:
             return dict(call_id=accepted["call_id"], state="accepted", returncode=None)
-        try:
-            value = self.backend.state(accepted["call_id"])
-        except BackendError:
-            return dict(call_id=accepted["call_id"], state="unknown", returncode=None)
+        # The common operation owner publishes a cleaned exception diagnosis.
+        # A transport exception must not become a bare native unknown state.
+        value = self.backend.state(accepted["call_id"])
         return self._retain_native(facts, value)
 
     @e.record_effect
@@ -254,11 +254,8 @@ class HarborExecution:
                 target=self._target, deadline_epoch=deadline)
             e.write(self.records.directory(submission.name) / "harbor-dispatch.json", intent)
             facts = replace(facts, intent=intent)
-            try:
-                value = self.backend.launch(submission.name, code_root, entry, accepted["arguments"], deadline_epoch=deadline)
-                state = self._retain_native(facts, value)["state"]
-            except BackendError:
-                state = "unknown"
+            value = self.backend.launch(submission.name, code_root, entry, accepted["arguments"], deadline_epoch=deadline)
+            state = self._retain_native(facts, value)["state"]
             return self.records.bind_external(submission.name, submission.name, state)
 
     @e.record_effect
@@ -269,6 +266,14 @@ class HarborExecution:
         result = dict(call_id=call_id, state=native["state"], candidate_id=None,
             evaluation_key=None, metric=None, direction=None, parent_candidate=None,
             returncode=native.get("returncode"))
+        if native["state"] == "unknown":
+            result["public_error"] = dict(code="native_terminal_missing",
+                diagnostic="The original container call has no confirmed native terminal returncode and descendant-cleanup receipt. "
+                    "Reconcile this same call; do not launch it again.",
+                terminal_observed=False,
+                cleanup="observed_group_cleaned" if native.get("cleanup_confirmed") is True else "cleanup_unknown")
+            if isinstance(native.get("reason"),str):
+                result["public_error"]["diagnostic"] += " Native observation: " + redact(native["reason"])[:240]
         if native.get("state") in _TERMINAL:
             result["cleanup_confirmed"] = True
             diagnostic = self._collection_feedback(accepted)
@@ -293,10 +298,7 @@ class HarborExecution:
                 return native["state"]
             if facts.intent is None:
                 raise e.UnsupportedExecution("This accepted call has no dispatched original to cancel")
-            try:
-                return self._retain_native(facts, self.backend.cancel(external_run_id))["state"]
-            except BackendError:
-                return "unknown"
+            return self._retain_native(facts, self.backend.cancel(external_run_id))["state"]
 
     @e.record_effect
     def cancel_original(self, call_id):
@@ -477,11 +479,15 @@ class HarborExecution:
             return saved
         native = self._native(facts)
         if native["state"] not in _TERMINAL:
-            return dict(call_id=call_id, status="unknown", note="Original execution has no confirmed terminal result; preserve its identity.")
+            return dict(call_id=call_id, status="unknown", native_state=native["state"],
+                note="Original execution has no confirmed terminal returncode and descendant-cleanup receipt; reconcile this same call without relaunch."
+                    + (" Native observation: " + redact(native["reason"])[:240] if isinstance(native.get("reason"),str) else ""))
         facts = replace(facts, terminal=native)
         diagnostic = self._collection_feedback(accepted)
         if diagnostic is not None and not retry_collection:
-            return dict(call_id=call_id, status="unknown", note=diagnostic["note"])
+            return dict(call_id=call_id, status="unknown", native_state=native["state"],
+                returncode=native.get("returncode"), note=diagnostic["note"],
+                **(dict(public_error=diagnostic["public_error"]) if "public_error" in diagnostic else {}))
         # A native terminal marker alone cannot finish collection while another
         # host writer owns file transfer and publication.
         try:
@@ -493,13 +499,22 @@ class HarborExecution:
                         code, note = "collection_storage_limit", "Output collection reached the frozen storage limit; preserve the known native outcome and request an explicit retention limit change before retrying this call's collection."
                     else:
                         code, note = "collection_transport_unavailable", "Output transfer is unavailable; preserve the known native outcome and retry collection for this exact call when transport is available."
-                        e._diagnostic(error, "Task-container output transfer unavailable", config=self.config)
+                    cause = e._diagnostic(error, "Task-container output collection failed", config=self.config, detail=True)
+                    public_error = dict(code=type(error).__name__, diagnostic=cause,
+                        returncode=native.get("returncode"), terminal_observed=True,
+                        cleanup="observed_group_cleaned")
+                    note += " " + cause
                     note += " Use query for the known native state; collect retries only this original call's outputs."
                     atomic_json(self.records.directory(call_id) / "harbor-collection-diagnostic.json",
-                        dict(call_id=call_id, scope=accepted["scope"], code=code, note=note))
-                    return dict(call_id=call_id, status="unknown", note=note)
-        except BlockingIOError:
-            return dict(call_id=call_id, status="unknown", note="Original output collection still owns its writer lease; retry this exact call.")
+                        dict(call_id=call_id, scope=accepted["scope"], code=code, note=note, public_error=public_error))
+                    return dict(call_id=call_id, status="unknown", native_state=native["state"],
+                        returncode=native.get("returncode"), note=note, public_error=public_error)
+        except BlockingIOError as error:
+            note = e._diagnostic(error, "Original output collection still owns its writer lease; retry this exact call",
+                config=self.config, detail=True)
+            return dict(call_id=call_id, status="unknown", native_state=native["state"],
+                returncode=native.get("returncode"), note=note,
+                public_error=dict(code=type(error).__name__, diagnostic=note, terminal_observed=True))
 
     @e.record_effect
     def result(self, call_id):
@@ -513,7 +528,7 @@ class HarborExecution:
         external_run_id = facts.accepted["call_id"]
         result = self._result(facts, retry_collection=True)
         if result.get("status") not in {"known_success", "known_failed"}:
-            raise e.UnsupportedExecution("Original output collection is unresolved; preserve this call")
+            raise e.UnsupportedExecution(result.get("note", "Original output collection is unresolved; preserve this call"))
         value = json.loads(e.read(self.records.directory(external_run_id) / "collected.json"))
         directory = self.records.directory(external_run_id)
         logs = [item for name in ("stdout", "stderr") for item in result["proofs"]

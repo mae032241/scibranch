@@ -130,6 +130,26 @@ configuration page for operational changes from the next new node; never edit
 修改 TOML 只影响未来新实例；已有实例通过当前研究配置页调整后续节点，不能手改
 `settings.json`。累计预算修订沿用原账本和准入条件，也可使用 `budget-amend`。
 
+Inspection also returns a derived, read-only `worker_capabilities` summary for W's
+effective role profile and native permissions, including the default subagents
+permission and explicit global, named Worker or role overrides. Its `scope` is
+`configuration` for a checked declaration, `frozen` for base instance settings,
+and `active` for the current view's active settings. A separate pending declaration
+remains unchanged and has no capability summary. This projection uses validated
+settings; it neither probes provider services nor changes frozen permissions.
+Enabled native subagents leave child usage unknown and can prevent complete native
+authorship proof. Formal-review opt-in does not guarantee qualification; disabling
+subagents also does not establish complete authorship or token coverage. Reported
+tokens remain known lower bounds, and missing usage is never counted as zero.
+
+查看还返回派生、只读的 `worker_capabilities`，展示 W 实际角色配置与原生权限，包括
+默认子代理权限及明确的全局、命名 Worker、角色覆盖。检查声明的 `scope` 为
+`configuration`，基础冻结设置为 `frozen`；current 视图仅对已生效设置标为 `active`。
+独立的 pending 声明保持原样，不附带能力摘要。该投影复用已校验设置，不探测 provider
+服务、不修改冻结权限。启用原生子代理时，子代用量未知，也可能无法证明完整原生作者集合。
+开启 formal review 仅表示选择该策略，不保证科学资格；关闭子代理同样不能证明作者或
+token 覆盖完整。已报 token 保留为已知下界，缺失用量绝不补零。
+
 Reading the configuration and queuing edits use verified ledger ceilings, without
 calculating current time consumption. They remain available when the current clock
 cannot verify an open interval. Applying changes to a new node, actual budget
@@ -248,6 +268,48 @@ continuity and observation requirements are described below and in the contracts
 只有窗口数超额且当前新鲜占用严格大于 70% 才交接。压缩／计数本身或占用未知不停止工作。
 交接封存部分结果并交新 W，不自动 A，也不重置原预算。咨询后新逻辑 W 任务可能续接经验证
 的原生 session，编号变化本身不证明窗口轮换；准确续接与观测条件见下文及研究循环合同。
+
+New W reads the existing compact task and `lineage` view first, using
+`lineage.research_preview` only when provided, and starts useful work when that
+view is sufficient. It expands existing views or exact originals only for
+omissions, conflicts or precise
+material needs relevant to the current decision. The preview carries authored
+questions, understanding and applicability, counterevidence or unresolved issues,
+and readable expansion entries; unavailable information remains unknown. Optional
+`research_memory.next_step = {action, reason}` uses two nonblank strings for the
+author's proposed next step and rationale, not a route or execution grant.
+Omitted or null `research_memory` retains the prior snapshot. A supplied valid
+snapshot replaces it: absent `candidates`/`clues` are empty, so question-only
+or question-plus-next-step snapshots clear prior rows. Malformed snapshots retain
+prior memory with diagnostics; legacy partial-candidate handling is unchanged.
+Complete semantic entries keep their scope and limitations together; oversized
+entries are omitted whole with visible omissions and exact reading entries.
+A short authored summary travels with its complete limitations. Existing research
+memory, authored notes and original indexes remain the sources; control projects
+facts and bounded previews,
+while W owns scientific choices. Fragment `work/science-resume.json` keeps its
+4096-byte bound. Original tasks, permissions, budgets and unknown-call
+reconciliation remain binding.
+The guidance applies to new ordinary W tasks; retained frozen tasks and fork
+source views are not rewritten. A first W without prior memory and retained sealed
+or fork source views without the new preview fields remain valid. Control neither
+invents an author's understanding nor rereads science to backfill those fields.
+
+新 W 先读已有的紧凑任务与 `lineage` 视图，仅在提供时使用 `lineage.research_preview`；
+足够支持当前工作就开始。只为本次决策相关的省略、冲突或精确材料需要，展开既有视图或
+准确原件。预览传递作者的问题、理解与适用范围、反证或未决事项及可读展开入口；缺失
+信息仍为未知。可选 `research_memory.next_step = {action, reason}` 以两个非空字符串
+记录作者建议的下一步及理由，不控制路由或授予执行许可。
+省略或将整个 `research_memory` 设为 null 会保留旧快照；提供合法快照则替换它，
+缺省的 `candidates`／`clues` 为空，因此仅问题或问题加下一步的快照会清空旧条目。
+无效快照保留旧记忆并记录诊断；既有部分候选条目处理方式不变。完整语义条目将范围与限制一起
+保留；超长条目整体省略，并明确省略及准确阅读入口；短作者摘要与完整 limitations 一起传递。
+来源仍为既有研究记忆、作者笔记与原件索引，控制层只投影事实与有界预览，科学取舍归 W。
+fragment 的 `work/science-resume.json` 仍以 4096 字节为界。原始任务、权限、预算与
+未知调用核对义务保持约束力。
+该提示用于新建普通 W 任务；已冻结任务及 fork 留存的原来源视图不重写。首 W 没有既有
+研究记忆、旧封存或 fork 来源视图没有新增预览字段均合法；控制层不补造作者理解，也不为
+补齐这些字段重读科学原件。
 
 Native subagent permission can be declared as a separate boolean in
 `[agent.roles.W]` (or an explicitly selected named Worker profile). Role values

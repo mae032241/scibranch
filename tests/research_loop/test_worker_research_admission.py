@@ -69,6 +69,32 @@ def test_live_admission_requires_scoped_declared_identity_and_batch(tmp_path,bat
     with pytest.raises(breadth.OpportunityRequired):research.prepare(selected,research.initial(selected),batch_request)
 
 
+def test_bad_new_identity_reports_current_namespace_and_bounded_existing_ids_without_rewriting(tmp_path):
+    selected=config(tmp_path,step=12);state=research.initial(selected)
+    for number in range(6):
+        state,_=research.prepare(selected,state,batch(f'w012.m{number}'))
+    original=copy.deepcopy(state);authored=batch('m1');request_original=copy.deepcopy(authored)
+    with pytest.raises(breadth.OpportunityRequired) as refused:
+        research.prepare(selected,state,authored)
+    message=str(refused.value)
+    assert 'w012.' in message and 'w012.control_test' in message
+    assert 'ASCII letter' in message and 'underscore or hyphen' in message
+    assert 'w012.m0' in message and 'w012.m3' in message
+    assert 'w012.m4' not in message and '2 more omitted' in message
+    assert state==original and authored==request_original
+    assert not Path(selected['record_dir']).exists()
+
+
+def test_predecessor_refusal_navigates_existing_identity_without_repairing_it(tmp_path):
+    selected=config(tmp_path);state,_=research.prepare(selected,research.initial(selected),batch())
+    original=copy.deepcopy(state)
+    authored=batch('w001.merged',action='merge',predecessors=['m1'])
+    with pytest.raises(breadth.OpportunityRequired,match='predecessor is outside') as refused:
+        research.prepare(selected,state,authored)
+    assert 'w001.m1' in str(refused.value)
+    assert state==original and authored['declarations'][0]['predecessors']==['m1']
+
+
 def test_explicit_revision_preserves_old_call_binding(tmp_path):
     selected=config(tmp_path)
     initial=research.initial(selected)

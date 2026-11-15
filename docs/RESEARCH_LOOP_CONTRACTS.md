@@ -134,7 +134,7 @@ representation search and implementation or optimizer diagnosis are valid purpos
 Declarations can revise, merge, retire or resume exact identities within the same W
 session; a new hypothesis does not require a preliminary H or W handoff. Each call
 retains the exact declaration revision and original batch purpose. Control checks
-identity and structure, without deciding scientific novelty or truth.
+identity and structure, without deciding scientific novelty or truth. New mechanism IDs use the current W namespace (`wNNN.name`, for example `w001.baseline` at step 1); declaration feedback reports the exact current prefix and a bounded list of existing IDs. Unresolved explicit implementation choices reject the whole selection and point to the frozen candidate index.
 
 Research preflight uses the existing writer lease: it first admits the current
 attempt and checks pause, host review and remaining budgets, then publishes the
@@ -215,9 +215,9 @@ and starts a new W; `revise_h` asks H for consultation and `review` asks A for
 reflection. Marked W can use `extract` to ask E for bounded evidence help. These
 consultations require the authored `consultation_question` and bind exact requester,
 evidence and materials. H/E answer that question and return directly to W, without
-ordinary A selecting the next research step. W uses `decision` for pre-delivery Final A. Consultation is a
+ordinary A selecting the next research step. Context-rotation refusals request `handoff`; a progress-reflection refusal requests `continue` along the existing assessment route. An explicit `review` still requires W's own concrete question. W uses `decision` for pre-delivery Final A. Consultation is a
 serial job with `purpose=worker_consultation` and an exact W return binding. Its
-return creates a successor W job with the exact preceding W and advice originals.
+return creates a successor W job with the exact preceding W and advice originals. Newly created H consultations freeze `worker_consultation_action=wait`: H answers W and returns without dispatching work or inventing a plan. Previously frozen tasks retain their original schema. E returns with extraction-specific guidance to check exact sources, scope, units, missing evidence and limitations.
 Current jobs freeze
 `worker_continuity_version=1`: the selected
 Backend may resume the original native W session after validating its original
@@ -275,7 +275,9 @@ the prior published view with the current accepted inventory; task consumers do
 not reopen call records, scientific outputs or historical logs to reconstruct it.
 The fragment brief is produced at checkpoint capture, bound into the continuation
 intent and written to `work/science-resume.json`; the whole brief remains within
-4096 bytes, including excerpts and execution facts.
+16384 bytes, including execution facts, the stopped output's authored claims and
+research memory (labelled as unsealed and unverified by the publisher), notes and
+file names. Rows are kept whole or omitted with a count.
 
 The view names its scope and cutoff, original call IDs, observed status, selected
 code identity when available, result availability and existing public navigation.
@@ -373,7 +375,7 @@ requires at least one nonblank statement and nonempty exact evidence; a limited
 negative also requires applicability. A clue grants no candidate qualification.
 The framework neither ranks these selections nor reads evidence paths supplied as
 scientific text. Invalid optional entries receive diagnostics and remain in the
-complete original. A malformed update cannot erase the last usable memory.
+complete original. A malformed update cannot erase the last usable memory. If an update is rejected, the handoff preview identifies the retained memory and the submitted snapshot, exposes a representative diagnostic and counts omitted diagnostics. Scientific rows keep their existing priority after that notice; evidence references and their complete claims remain indivisible.
 Consultation returns, compaction and a fresh W retain the chosen question,
 conditional negative results and original locators. Full scientific originals and
 the complete candidate pool remain in their existing indexes; this view adds no
@@ -710,7 +712,8 @@ real work can still require bounded continuation; a repetitive findings table is
 required. Scientific judgments remain in exact authored evidence. Actual actions, final routing,
 input selection, independent qualification and execution permission remain explicit.
 Omitted optional progress advice neither invents progress nor accumulates an unknown
-pause; an explicit unknown retains its configured meaning.
+pause. An explicit unknown reports an assessment gap to the agent; it does not
+create an automatic pause or prevent the next role from handling that gap.
 
 For input selection, null retains, `[]` clears and a valid list replaces the exact
 bound objects; an unresolved list is never partially applied or silently inherited.
@@ -1229,7 +1232,10 @@ exact native-boundary `fetch failed` remain connection diagnostics, not permissi
 Ordinary agent/tool text supplies no recovery authority. A startup retry without
 a session requires explicit native temporary failure and non-acceptance evidence;
 missing identity is no proof of nonacceptance. Existing-session retry needs no
-`not_accepted` claim. Cleanup, identity, permissions, pause and all original
+`not_accepted` claim. When the unavailable original session is the only obstacle,
+an ordinary task instead takes the explicit new-context reentry
+(`context_reason=automatic_session_unavailable`) within the same automatic limits;
+other gates still stop and report their own reason. Cleanup, identity, permissions, pause and all original
 budgets remain mandatory. Unknown external effects require same-call
 reconciliation and cannot be automatically resubmitted. Known completion is never
 reopened as native failure. Native transport and synthetic-process evidence does
@@ -1298,9 +1304,11 @@ waiting and preserves its original schedule and recorded consumption.
 Server retry hints exceeding the single-backoff or remaining cumulative limit
 stop recovery instead of being shortened to bypass that limit.
 
-Live or unverified native processes and running/unknown managed calls block a
-replacement native attempt; existing exact-call reconciliation remains responsible
-for those calls. Recovery preserves the original model/profile, home, permissions,
+The native writer's actual lifecycle and original identity govern replacement
+attempts. An unknown managed call is carried into the next agent's error feedback,
+along with its concrete cause and missing observations; it does not block role
+handoff or independent work. Exact-call reconciliation remains responsible for
+that original. Recovery preserves the original model/profile, home, permissions,
 accepted-call identities and consumption. It neither resubmits unknown external
 work nor grants more budget. Formal completion, explicit waits and user pause keep
 their existing boundaries. Automatic scientific-work recovery is disabled for
@@ -1357,10 +1365,11 @@ Protocol 33 accepts only soft node settings and final-A policy v1. Older protoco
 hard settings and missing final-A policies are rejected without migration. A denied start
 advances the existing control journal to durable `FINAL` (`closeout_begin` mode
 `final`); it never reclassifies an ordinary A as final from the remaining balance.
-An H `wait` with no pending or unknown external execution enters the existing
-durable FINAL phase; pending originals retain their waiting mechanism. This
-uses the required frozen final-A completion capability; it does not invent a
-scientific conclusion or execution grant.
+An H `wait` enters the existing durable FINAL phase. Each original external
+call retains its running, pending or unknown status and concrete error; this
+final assessment neither resubmits it nor invents a terminal result. W's explicit
+managed-wait protocol remains separate. FINAL uses the required frozen final-A
+completion capability; it does not invent a scientific conclusion or execution grant.
 W `decision` enters pre-delivery Final A while original allowance remains;
 exhaustion enters protected final-only reporting. Final A retains its own
 completion policy without another exploration cycle. Missing evidence or authority
@@ -1369,14 +1378,15 @@ route. A refused new W or consultation return records `role_admission_refused` a
 its actual reason, without H replanning or resetting correction allowances.
 Unresolved author-owned choices retain their existing bounded author-correction
 identity and consumed allowance; no new evidence or experiment is invented.
-Live or unknown originals prevent a replacement clarification.
+Clarification still requires the exact original identity and a stopped native
+writer. Unknown original-call errors and unresolved facts pass to the next agent
+without independently denying clarification.
 
 The ordinary control boundaries remain distinct:
 
 | Retained choice or control fact | Next boundary |
 | --- | --- |
-| H `wait`, no pending/unknown execution | Durable FINAL; `final_unavailable` if its frozen capability is absent. |
-| H `wait`, pending/unknown execution | Preserve waiting and the original call. |
+| H `wait` | Durable FINAL; `final_unavailable` if its frozen capability is absent. Preserve original running, pending or unknown call facts and errors without resubmission or invented termination. |
 | W `decision`, budget available | Pre-delivery Final A: exact delivery, reject-all finish, or one bounded correction followed by at most one reassessment. |
 | Shared budget exhausted | Protected Final A from originals only; reject-all finish remains available despite candidate inventory. |
 | Known completed output needs repair | Use only its frozen finite repair permission; exhaustion reports `output_repair_unavailable`. |
@@ -1386,7 +1396,7 @@ The ordinary control boundaries remain distinct:
 | Existing optional H/A role-admission path refused | Retain its existing bounded H author-correction path and current admission gates. |
 | Shared new-action budget denied | Enter existing FINAL, preserving the pending route where applicable. |
 | External terminal verified, wake wall budget exhausted | Preserve terminal evidence and report `managed_execution_terminal_wake_deadline`; do not wake without admission. Still-pending deadline remains `managed_execution_wait_deadline`. |
-| Actual execution or cleanup unknown | Preserve the original unresolved boundary; no replay, replacement or invented cleanup. |
+| Actual execution, submission or cleanup unknown | Reconcile that same original effect and retain its concrete error, identity and consumed budget. Never replay, replace the original call or invent cleanup; uncertainty alone does not freeze independent role judgment or handoff. |
 
 Already accepted ordinary successors retain their exact scientific route when
 replayed after a budget amendment. Current role shares apply to new admission,

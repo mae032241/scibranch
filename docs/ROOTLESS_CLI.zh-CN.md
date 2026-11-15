@@ -452,6 +452,10 @@ TOML 对应 `[policies.resume.automatic_recovery]`，CLI 通过原
 均可在同一任务内有限退避后恢复，不仅凭 permanent/unknown 分类立即终止。Pi 原生错误边界的
 精确 `fetch failed` 归为连接故障；不扫描普通 agent/tool 正文。既有 session 重试不要求
 `not_accepted` 字段；无 session 的启动重试仍须明确的原生临时故障及未接受证据，不能凭缺身份推断。
+若唯一障碍是原 session 不可续接，普通任务改用与操作员 `--new-context` 相同的显式新上下文重入，
+记录 `context_reason=automatic_session_unavailable`，计入同一自动次数与等待上限；清理未确认、原进程仍在运行、
+暂停/修正暂停、收尾或 final、特殊范围、原调用未知及预算不足仍停止，结果状态为 `recovery_unavailable`
+或 `automatic_recovery_stopped` 并给出真实原因，`output_repair_unavailable` 只用于输出补填未能启动。
 未知外部执行必须先对账原调用，不能自动重提。原身份、清理、权限、共享预算和暂停门槛均保留；
 有界等待不是科学完成或资格证明，也不修复认证、配额或配置本身。
 

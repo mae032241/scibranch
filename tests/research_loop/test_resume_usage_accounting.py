@@ -1,7 +1,9 @@
 """Current same-session attempts persist their proven delta once."""
+import time
+
 import pytest
 
-from scidiscovery.research_loop import accepted_budget, budget, contracts as c, continuation, controller, native, execution
+from scidiscovery.research_loop import accepted_budget, budget, contracts as c, continuation, controller, native, execution, runtime
 
 
 BASELINE = dict(input_tokens=2017365, cached_input_tokens=1926656, output_tokens=22940)
@@ -30,6 +32,14 @@ def test_real_resume_transport_counts_attempt_delta_and_retains_raw_terminal(tmp
     assert session['workspace']==str(c.workspace(root,1)) and session['home']==str(root.parent/'native-home')
     assert c.read(first/'usage.json')==BASELINE
     assert outcome['budget_notification']['status']=='available'
+    # The runner exits before its detached watchdog's next outcome poll.
+    # Recovery requires every exact original owner to have stopped writing.
+    watchdog=c.read(first/'watchdog-process.json');binding=c.record_ref(root/'jobs/001.json')
+    assert watchdog['task_ref']==binding
+    until=time.monotonic()+3
+    while runtime.process_matches(watchdog,binding):
+        assert time.monotonic()<until,dict(phase='original_watchdog_cleanup',record=str(first),watchdog=watchdog)
+        time.sleep(.02)
     originals={path:path.read_bytes() for path in first.iterdir() if path.is_file()}
     # Explicit same-call recovery retains the failed native terminal and its
     # independent hook sum; it creates no replay of scientific managed work.

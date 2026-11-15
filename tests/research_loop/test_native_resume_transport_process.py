@@ -130,9 +130,18 @@ def test_same_thread_resume_context_before_binding_requires_original_terminal(tm
 def test_resume_process_rejection_or_missing_terminal_never_replays(tmp_path,mode,phase,code,bound):
     with adapter(tmp_path,mode=mode) as (process,event,events,pending,requests,gate):
         while (value:=event())['type']!='transport.diagnostic':pass
-        assert value['diagnostic']==dict(phase=phase,code=code,
+        expected=dict(phase=phase,code=code,
             original_call_state='unknown',thread_bound=True,turn_bound=bound)
+        if mode!='no-terminal':
+            expected['public_error']=dict(code='ValueError',
+                diagnostic='ValueError: no safe scalar exception message is available; '
+                    'inspect the original transport diagnostic without replaying the call')
+        assert value['diagnostic']==expected
         assert process.wait(timeout=3)==1
+        private_output=process.stderr.read().decode('utf-8',errors='replace')
+        assert 'Private deterministic request' not in private_output+json.dumps(events)
+        if mode!='no-terminal':
+            assert not any(row['type']=='context.reported' for row in events)
         assert not pending.exists()
         assert not any(row['type']=='turn.completed' for row in events)
         assert request_methods(requests).count('thread/resume')==1

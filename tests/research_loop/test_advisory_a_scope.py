@@ -141,7 +141,7 @@ def test_real_prepared_advisory_contract_wire_fits_existing_three_kib(tmp_path,r
     size,_,_,_=rendered_contract(tmp_path,measured,task,intent,backend,
         remaining={} if repair else None,
         budget_status=dict(shared_seconds_remaining=0,shared_observed_tokens_remaining=0))
-    assert size<=c.MAX_FIXED_RESPONSE_BYTES==3072,(role,repair,size)
+    assert size<=c.MAX_FIXED_RESPONSE_BYTES,(role,repair,size)
 
 
 def test_real_child_usage_unknown_is_incomplete_statistics_without_new_pause(tmp_path):

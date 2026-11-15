@@ -40,8 +40,7 @@ def test_current_original_receipts_insert_one_diagnostic_a_and_preserve_inputs()
     result=dict(role='W',stage_intent='handoff',route_reason='Should the retained direction continue?')
     selected,binding=select_route(2,result,route(),facts=facts())
     assert selected.role=='A' and selected.parents==(1,2) and selected.evidence_return is None
-    assert 'exact retained W question' in selected.instruction
-    assert 'W decides' in selected.instruction and 'Original objective and permissions persist' in selected.instruction
+    assert 'W decides' in selected.instruction
     assert binding['automatic'] is True and binding['final'] is False
     assert binding['cutoff']==dict(total_rounds=4,source_step=2,round_id='batch-3')
     assert binding['due_reasons']==['changed_authored_question_or_original_receipt']

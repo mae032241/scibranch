@@ -624,7 +624,8 @@ def maintain(root, step, call_id, *, action, max_seconds, authorization_note):
         if directory.resolve() != directory:
             raise e.IntegrityError('Original maintenance call namespace changed')
         if not (directory / 'accepted.json').exists():
-            return dict(status='unknown', call_id=call_id, note='No original accepted call; maintenance cannot prepare or submit.')
+            return dict(status='unknown', call_id=call_id, note='No original accepted call; maintenance cannot prepare or submit.',
+                public_error=dict(code='accepted_evidence_missing',diagnostic='The exact original call has no accepted receipt; maintenance cannot establish a submitted identity.'))
         accepted = c.read(c.regular(directory / 'accepted.json'))
         attempt = accepted['native_attempt']['number']
         config = c.read(c.regular(execution.record(root, step, attempt) / 'experiment-config.json'))
@@ -654,10 +655,12 @@ def maintain(root, step, call_id, *, action, max_seconds, authorization_note):
             else:
                 if not e.lifecycle_capabilities(adapter).collect:
                     raise e.UnsupportedExecution('Original collection is unavailable')
-                observed = e.record_observation(config, adapter, call_id, operation_context=window.context)
+                details = adapter.status_details(call_id)
+                observed = e.record_observation(config, adapter, call_id, operation_context=window.context,status_details=details)
                 result = dict(call_id=call_id, status=observed['status'] if observed is not None else 'unknown',
                     **(dict(native_state=observed['native_state']) if observed is not None and 'native_state' in observed else {}),
-                    note='Original terminal facts retained; no new submission.' if observed is not None else 'No verified original terminal observation.')
+                    note='Original terminal facts retained; no new submission.' if observed is not None else 'No verified original terminal observation.',
+                    **(dict(public_error=details['public_error']) if details.get('public_error') is not None else {}))
         except Exception as error:
             q._save(root, window.directory / 'outcome.json', dict(operation=window.operation,
                 status='unknown', error_type=type(error).__name__, diagnostic=str(error)))
@@ -695,8 +698,8 @@ def resume(root,step,call_id,*,max_seconds,authorization_note,request_valid_seco
     writers=_resume_writers(root,job,pending) if prior is None and row['disposition']=='unprepared' else ()
     _observe_resume_writers(writers)
     operation=_RecoveryAdmission(root,job,seal,sha,allocation,config,max_seconds=max_seconds,note=authorization_note,valid_seconds=request_valid_seconds,writers=writers)
-    if budget.execution_blocked(root,include_managed=False,ignore_recovery=(step,call_id)):
-        raise ValueError('Another live or unknown original owner blocks host recovery')
+    if budget.execution_blocked(root,include_managed=False):
+        raise ValueError('Another live or unresolved original owner blocks host recovery')
     records=e.Records(config)
     budget.transition(root,'advance','execution_resume',operation_context=operation.context)
     if prior is not None or row['disposition']!='unprepared':
@@ -705,7 +708,8 @@ def resume(root,step,call_id,*,max_seconds,authorization_note,request_valid_seco
         if directory.resolve()!=directory:
             raise e.IntegrityError('Execution call namespace changed')
         if not (directory/'accepted.json').exists():
-            return dict(status='unknown',call_id=call_id,note='Preparation or recovery intent may have started; no fresh dispatch is permitted.')
+            return dict(status='unknown',call_id=call_id,note='Preparation or recovery intent may have started; no fresh dispatch is permitted.',
+                public_error=dict(code='accepted_evidence_missing',diagnostic='The original preparation or recovery intent has no accepted receipt; submission remains unverified.'))
         records.directory(call_id)
         adapter=e.load(config,host_services=operation.services())
         if prior is None:
@@ -720,7 +724,8 @@ def resume(root,step,call_id,*,max_seconds,authorization_note,request_valid_seco
         with authority.writer(root,context=operation.context):verify_pending_set(root,seal,allocation,unprepared=True)
         from . import preparation_recovery
         if any(not row['resolved'] for row in preparation_recovery.retained_preparations(root,records.root,context=operation.context)):
-            return dict(status='unknown',call_id=call_id,note='Retained original host preparation blocks fresh preparation without replay.')
+            return dict(status='unknown',call_id=call_id,note='Retained original host preparation blocks fresh preparation without replay.',
+                public_error=dict(code='preparation_evidence_unresolved',diagnostic='Retained original host preparation lacks a resolved prepared or permanent non-submission receipt.'))
         operation.check();operation.opportunity()
         adapter=e.load(config,host_services=operation.services())
         identity=original['binding']['payload_alias'];q._check(identity)
@@ -757,10 +762,11 @@ def resume(root,step,call_id,*,max_seconds,authorization_note,request_valid_seco
             e.record_observation(config,adapter,call_id,operation_context=operation.context)
     if (prior is not None and prior.get('version')==2) or operation.base is not None:
         row=c.accept_recovery_call(root,job,call_id,context=operation.context)
-        _publish(root,job,operation.base or {key:prior[key] for key in ('source_step','call_id','scope','seal_ref','pending_set','allocation','request','decision','admission','origin')},adapter,row=row,context=operation.context)
+        detail=_publish(root,job,operation.base or {key:prior[key] for key in ('source_step','call_id','scope','seal_ref','pending_set','allocation','request','decision','admission','origin')},adapter,row=row,context=operation.context)
     else:
         return recovery.create(root,step)
-    return dict(status='execution_resume_recorded',call_id=call_id,note='Original execution facts appended; the sealed scientific conclusion is unchanged.')
+    return dict(status='execution_resume_recorded',call_id=call_id,note='Original execution facts appended; the sealed scientific conclusion is unchanged.',
+        **(dict(public_error=detail['public_error']) if detail and detail.get('public_error') is not None else {}))
 
 
 def _publish(root,job,base,adapter,*,row,query=True,context=None):
@@ -773,10 +779,11 @@ def _publish(root,job,base,adapter,*,row,query=True,context=None):
     submission=q._ref(root,path) if path.exists() else None
     current=recovery.latest(root,job['step'],base['call_id'])
     if current is not None and all(current.get(key)==value for key,value in
-            dict(phase=phase,row=row,native_state=state,submission=submission).items()):return
+            dict(phase=phase,row=row,native_state=state,submission=submission).items()):return detail
     proof=None
     if detail is not None:
         data=e.encoded(detail);path=root/'host-history/objects'/uuid.uuid4().hex
         proof=q._save(root,path,detail)
     recovery.append(root,base,phase,row=row,query=proof,native_state=state,
                     submission=submission,context=context)
+    return detail

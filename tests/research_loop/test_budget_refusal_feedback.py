@@ -125,7 +125,7 @@ def test_provider_exception_text_cannot_claim_budget_refusal(cli, error, expecte
     e._BudgetAdmissionUnavailable('review_deadline_reached'),
     e._AdmissionBudgetRefused('reserve_reached'),
 ])
-def test_accepted_provider_refusal_keeps_original_unknown(tmp_path, monkeypatch, error, remote_registry):
+def test_accepted_provider_refusal_keeps_original_unknown(tmp_path, monkeypatch, error, remote_registry, capsys):
     scope = dict(handoff_protocol=protocol.CURRENT, step=2, role='W',
         job_ref=dict(path='/fixture/jobs/002.json'),
         execution_key=dict(path='/fixture/native-evidence/002/native-intent.json'), mechanism_ref=None)
@@ -152,9 +152,15 @@ def test_accepted_provider_refusal_keeps_original_unknown(tmp_path, monkeypatch,
     assert not {'reason', 'budget_exhausted', 'budget_unavailable'}.intersection(result)
     assert 'private/provider/path' not in json.dumps(result)
     assert 'Never resubmit' in result['note']
-    # A second run must reconcile this exact accepted original, not call submit.
-    blocked = e._original_dispatch_state(config, prepared)
-    assert blocked['status'] == 'unknown' and blocked['call_id'] == prepared.name
+    # A new explicit run may pass admission while this original stays unknown.
+    # Exact reconciliation uses lookup/query and cannot submit it a second time.
+    selected,capabilities,expected_calls=e._original_dispatch_state(config,prepared)
+    assert selected is adapter and capabilities.lookup_submission
+    assert expected_calls==[prepared.name]
+    path=tmp_path/'config.json';path.write_bytes(e.encoded(config))
+    assert e.main(['--config',str(path),'reconcile','--call-id',prepared.name])==2
+    reconciled=json.loads(capsys.readouterr().out)
+    assert reconciled['status']=='unknown' and reconciled['call_id']==prepared.name
     assert submissions == [prepared.name] and records.external(prepared.name) is None
     assert (records.directory(prepared.name) / 'accepted.json').read_bytes() == original
     assert records.calls() == [records.directory(prepared.name)]

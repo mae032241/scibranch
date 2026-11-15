@@ -201,7 +201,20 @@ def validate_records(root, step):
         if kind not in {'repair', 'fragment', 'execution_wake','author_closeout','reentry','automatic_recovery','technical_restart','operator_resume'} or kind == 'fragment' and not fragments:
             raise ValueError('Native continuation kind differs from its frozen policy')
         if kind == 'operator_resume':
-            continuation.validate_operator_resume(root,step,intent,result[-1])
+            prior=result[-1]
+            accepted_intent=None
+            if intent.get('context_mode')=='new_context' and 'science_resume' not in intent:
+                from . import accepted_budget
+                accepted=accepted_budget.native_attempt(root,step,path)
+                if accepted is None:raise ValueError('Operator continuation has no accepted budget original')
+                accepted_intent=accepted['intent']
+            continuation.validate_operator_resume(root,step,intent,prior,
+                source=c.read(c.regular(prior/'native-intent.json')),
+                outcome=c.read(c.regular(prior/'native-outcome.json')),
+                interrupt=c.read(c.regular(prior/'interrupt.request')),
+                saved_checkpoint=(continuation.stopped_checkpoint(prior)
+                    if intent.get('context_mode')=='new_context' else None),
+                accepted_intent=accepted_intent)
         if kind == 'technical_restart':
             previous_intents=[c.read(c.regular(item/'native-intent.json')) for item in result]
             outcomes=[c.read(c.regular(item/'native-outcome.json')) for item in result]
@@ -228,7 +241,9 @@ def validate_records(root, step):
             accepted=accepted_budget.native_attempt(root,step,path)
             if accepted is None:raise ValueError('Reentry has no accepted budget original')
             continuation.validate_reentry(root,job,intent,prior,saved=saved,original=source,
-                settings=settings,source_session=selected,accepted_anchor=accepted['intent'].get('budget_slice'))
+                settings=settings,source_session=selected,accepted_anchor=accepted['intent'].get('budget_slice'),
+                saved_checkpoint=(continuation.stopped_checkpoint(prior)
+                    if intent.get('context_mode')=='new_context' else None),accepted_intent=accepted['intent'])
         if kind=='author_closeout':
             if verified_authors is not None:
                 author_closeout.require_intent_eligibility(root,job,intent,verified=verified_authors[number])
@@ -292,6 +307,13 @@ def identity(root, step, attempt=None):
     return c.record_ref(path / 'native-intent.json') if path != origin(root, step) else c.record_ref(root / 'jobs' / f'{step:03d}.json')
 
 
+def home_from_intent(root, step, *, intent, policy):
+    """Pure home selection from the owner's frozen intent and resume policy."""
+    base = Path(root) / 'native-homes' / f'{step:03d}'
+    inherited=policy.get('native_home') if policy.get('output_only') else None
+    return Path(intent.get('native_home', intent.get('session', {}).get('home', str(inherited or base))))
+
+
 def home(root, step, attempt=0):
     """Read the accepted native home; rotation never changes the scientific job."""
     root = Path(root)
@@ -300,7 +322,7 @@ def home(root, step, attempt=0):
     base = root / 'native-homes' / f'{step:03d}'
     policy=configuration_updates.for_step(root, step).get('resume_policy') or {}
     inherited=Path(policy['native_home']) if policy.get('output_only') and policy.get('native_home') else None
-    selected = Path(intent.get('native_home', intent.get('session', {}).get('home', str(inherited or base))))
+    selected = home_from_intent(root, step, intent=intent, policy=policy)
     if (selected.resolve() != selected or selected != base and selected != inherited and
             (selected.parent != base or not selected.name.startswith('context-')
              or not selected.name[8:].isdigit())):

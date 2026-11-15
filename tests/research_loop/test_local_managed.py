@@ -186,8 +186,13 @@ def test_r2_unknown_cleanup_never_upgrades_execution_or_collects(local,monkeypat
     monkeypatch.setattr(runtime,'cleanup_owned_group',lambda identity:'unknown')
     result=e.dispatch(config,script,command_options=dict(experiment_directory=str(root),arguments=[]))
     assert result['status']=='unknown' and result['result']['status']=='unavailable' and result['outputs']==[]
-    assert e.dispatch(config,script)['status']=='unknown'
-    assert len(e.Records(config).calls())==1
+    assert result['public_error']['code']=='execution_cleanup_unknown'
+    original=e.Records(config).directory(result['call_id'])/'terminal.json'
+    saved=original.read_bytes()
+    script.write_text('print("independent new experiment")\n')
+    followup=e.dispatch(config,script,command_options=dict(experiment_directory=str(root),arguments=[]))
+    assert followup['status']=='unknown' and followup['call_id']!=result['call_id']
+    assert original.read_bytes()==saved and len(e.Records(config).calls())==2
 
 
 @pytest.mark.parametrize('launcher,mode,expected',[(['codex'],None,'local'),(['custom'],None,'external'),
@@ -334,3 +339,83 @@ def test_standalone_scientific_logs_share_explicit_records_namespace(local):
     assert views[0]==views[1]
     assert all((path.read_bytes(),path.stat().st_ino)==original for path,original in saved.items())
     assert views[0].stat().st_mode & 0o777==0o400
+
+
+@pytest.mark.process_e2e
+def test_timeout_confirmed_termination_is_failed_with_original_error(local,monkeypatch):
+    import time
+    root,script,config,_=local
+    script.write_text('import time\nprint("started",flush=True)\ntime.sleep(30)\n')
+    monkeypatch.setattr(LocalExecution,'_execution_deadline',lambda self,accepted:time.monotonic()+.2)
+    result=e.dispatch(config,script,command_options=dict(experiment_directory=str(root),arguments=[]))
+    directory=e.Records(config).directory(result['call_id'])
+    terminal=c.read(directory/'terminal.json')
+    assert terminal['cleanup_confirmed'] is True and terminal['transport_complete'] is False
+    assert terminal['returncode']<0 and terminal['deadline_reached'] is True
+    assert result['status']=='known_failed'
+    assert result['public_error']['code']=='execution_time_limit'
+    assert result['public_error']['returncode']==terminal['returncode']
+    adapter=e.load(config)
+    assert adapter.status_details(result['call_id'])['state']=='failed'
+    assert adapter.status_details(result['call_id'])['public_error']==result['public_error']
+    assert e.verify_observation(c.read(directory/'execution-observation.json'),lambda item:Path(item['path']))=='known_failed'
+
+
+@pytest.mark.process_e2e
+def test_legacy_unknown_failure_receipt_reconciles_same_call_without_replay(local,monkeypatch):
+    import time
+    root,script,config,_=local
+    marker=root/'calls.txt'
+    script.write_text('import pathlib,time\npathlib.Path('+repr(str(marker))+').write_text("executed once")\ntime.sleep(30)\n')
+    monkeypatch.setattr(LocalExecution,'_execution_deadline',lambda self,accepted:time.monotonic()+.2)
+    completion=LocalExecution.completion
+    def legacy(self,*args,**kwargs):
+        value=completion(self,*args,**kwargs)
+        return dict(value,status='unknown')
+    monkeypatch.setattr(LocalExecution,'completion',legacy)
+    record=e.record_observation
+    monkeypatch.setattr(e,'record_observation',lambda *args,**kwargs:None)
+    result=e.dispatch(config,script,command_options=dict(experiment_directory=str(root),arguments=[]))
+    call=result['call_id'];directory=e.Records(config).directory(call)
+    original={name:(directory/name).read_bytes() for name in ('accepted.json','terminal.json','completed.json')}
+    assert c.read(directory/'completed.json')['status']=='unknown'
+    monkeypatch.setattr(e,'record_observation',record)
+    monkeypatch.setattr(LocalExecution,'_execute',lambda *args:pytest.fail('Original command must never replay'))
+    adapter=e.load(config)
+    assert adapter.lookup_submission(e.LocalFileDescriptor.model_validate(c.read(directory/'accepted.json')['prepared']))==(call,'failed')
+    observed=e.record_observation(config,adapter,call)
+    assert observed['status']=='known_failed' and adapter.result(call)['status']=='known_failed'
+    assert any(item.name.endswith('/stderr.txt') for item in e.scientific_outputs(config,observed,include_logs=True))
+    assert e.verify_observation(observed,lambda item:Path(item['path']),verify_files=False)=='known_failed'
+    assert e.record_observation(config,adapter,call)==observed
+    assert all((directory/name).read_bytes()==data for name,data in original.items())
+    assert marker.read_text()=='executed once' and len(e.Records(config).calls())==1
+
+
+def test_missing_terminal_receipt_returns_specific_missing_evidence(local,monkeypatch):
+    root,script,config,_=local
+    monkeypatch.setattr(LocalExecution,'_execute',lambda *args:None)
+    result=e.dispatch(config,script,command_options=dict(experiment_directory=str(root),arguments=[]))
+    assert result['status']=='unknown'
+    assert result['public_error']['code']=='terminal_evidence_missing'
+    adapter=e.load(config)
+    detail=adapter.status_details(result['call_id'])
+    assert detail['state']=='unknown' and detail['public_error']==result['public_error']
+    assert not (e.Records(config).directory(result['call_id'])/'execution-observation.json').exists()
+
+
+@pytest.mark.process_e2e
+def test_new_explicit_local_run_proceeds_after_missing_original_terminal(local,monkeypatch):
+    root,script,config,_=local
+    with monkeypatch.context() as patch:
+        patch.setattr(LocalExecution,'_execute',lambda *args:None)
+        unknown=e.dispatch(config,script,command_options=dict(experiment_directory=str(root),arguments=[]))
+    old=e.Records(config).directory(unknown['call_id'])
+    original={name:(old/name).read_bytes() for name in ('accepted.json','submission.json')}
+    assert unknown['status']=='unknown' and unknown['public_error']['code']=='terminal_evidence_missing'
+    script.write_text('print("new independent request")\n')
+    result=e.dispatch(config,script,command_options=dict(experiment_directory=str(root),arguments=['new-experiment']))
+    assert result['status']=='known_success' and result['call_id']!=unknown['call_id']
+    assert len(e.Records(config).calls())==2
+    assert all((old/name).read_bytes()==raw for name,raw in original.items())
+    assert e.load(config).result(unknown['call_id'])['public_error']==unknown['public_error']

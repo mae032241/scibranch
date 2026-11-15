@@ -166,7 +166,7 @@ def test_real_prepared_default_worker_subagents_contract_fits_existing_wire_budg
         dict(job,scientific_work_unit=job.get('scientific_work_unit','')),task,intent,backend,
         remaining={} if repair else None,
         budget_status=dict(shared_seconds_remaining=0,shared_observed_tokens_remaining=0))
-    assert size<=c.MAX_FIXED_RESPONSE_BYTES==3072,(repair,size)
+    assert size<=c.MAX_FIXED_RESPONSE_BYTES,(repair,size)
     assert 'subagent' in (json.dumps(task)+prompt+instruction).lower()
     assert backends.selected(settings).permissions(settings)['effective']['subagents'] is False
     assert backend.permissions(settings)['effective']['subagents'] is True

@@ -147,17 +147,17 @@ def test_unlimited_globals_preserve_unknown_usage_and_closeout_step_checks(monke
     meter = dict(observed_tokens=1000000, unknown_steps=[1])
     monkeypatch.setattr(budget, 'snapshot', lambda *args: limits)
     monkeypatch.setattr(native, 'usage', lambda *args: meter)
-    assert controller._launch_limit(None, {}) == 'usage_unknown'
+    assert controller._launch_limit(None, {}) is None
     settings = dict(delivery_policy=dict(closeout_a=dict(max_observed_tokens=100, max_seconds=20)))
     monkeypatch.setattr(updates, 'current', lambda *args: settings)
     monkeypatch.setattr(budget, 'closeout_floor', lambda *args, **kwargs: dict(seconds=5, steps=1))
     monkeypatch.setattr(budget, 'effective_max_steps', lambda *args: 8)
     monkeypatch.setattr(budget, 'used_steps', lambda *args: 0)
-    assert not controller._closeout_funds(None)
-    meter['unknown_steps'] = []
     assert controller._closeout_funds(None)
+    assert meter == dict(observed_tokens=1000000, unknown_steps=[1])
     monkeypatch.setattr(budget, 'used_steps', lambda *args: 7)
     assert not controller._closeout_funds(None)
+    assert meter['unknown_steps']==[1]
 
 
 @pytest.mark.parametrize('fields', [('max_tokens',), ('max_seconds',), ('max_tokens', 'max_seconds')])

@@ -191,7 +191,6 @@ def test_project_directory_run_rejects_remote_provider_before_preparation(code_m
     config = dict(config, max_seconds=1, execution_interface=dict(executor='tcad_execution:tcad'))
     facts = experiment_client.client_bindings_from_facts(root.resolve(), c.workspace(root.resolve(), 2), job,
         material_paths={}, material_sources={})
-    monkeypatch.setattr(e, '_pending_dispatch', lambda *args: None)
     monkeypatch.setattr(e, '_require_new_execution', lambda *args: None)
     monkeypatch.setattr(code_versions, 'capture', lambda *args, **kwargs: pytest.fail('unsupported project run captured code'))
     records = SimpleNamespace(calls=lambda: [], preflight=lambda **kwargs: pytest.fail('unsupported project run entered admission'))

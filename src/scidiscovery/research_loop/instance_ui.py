@@ -1074,7 +1074,7 @@ class InstanceUI:
         for row in reversed(rows):
             result = row.get('result') or {}
             stopped = result.get('status') in {'native_stopped', 'native_outcome_unsealed', 'seal_pending',
-                'output_repair_required', 'output_repair_unavailable'}
+                'output_repair_required', 'output_repair_unavailable', 'recovery_unavailable'}
             label = ('研究推进已停止，原任务待核对' if stopped else '控制请求已结束；请核对研究状态') \
                 if row['kind'] == 'controller' and row['status'] == 'applied' else labels.get(row['status'], '请求已记录')
             body += '<section><h2>' + label + '</h2><p>' + ('预算调整' if row['kind'] in {'budget', 'budget_amend'} else '研究控制') + '</p>'
@@ -1735,6 +1735,7 @@ class InstanceUI:
                     'seal_pending': '本次控制请求已停止推进：阶段结论封存待修复（seal_pending）。请核对原任务。',
                     'output_repair_required': '本次控制请求已停止推进：原任务输出待修复（output_repair_required）。请核对原任务。',
                     'output_repair_unavailable': '本次控制请求已停止推进：原任务输出暂无法修复（output_repair_unavailable）。请核对原任务。',
+                    'recovery_unavailable': '本次控制请求已停止推进：原任务暂无法接续（recovery_unavailable）；停止原因见记录。请核对原任务，勿重复提交。',
                     'closeout_native_unsealed': '本次控制请求已停止推进：原收尾任务尚未封存（closeout_native_unsealed）。请核对同一原任务，勿重复提交。',
                     'waiting_execution': '本次控制请求已结束，正在等待原实验执行；控制进程已停止监视（waiting_execution），实验本身不受影响。可在总览点击唤醒 W，勿重复提交。',
                 }
@@ -2947,7 +2948,7 @@ class InstanceUI:
             result = receipt.get('result') or {}
             if receipt.get('status') == 'failed' or result.get('status') in {
                     'native_stopped', 'native_outcome_unsealed', 'seal_pending', 'output_repair_required',
-                    'output_repair_unavailable'}:
+                    'output_repair_unavailable', 'recovery_unavailable'}:
                 raise ui_errors.ControlFailure('Control receipt failure: ' + json.dumps(receipt, ensure_ascii=False))
         return 303, b'', {'Location': location}
 

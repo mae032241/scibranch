@@ -791,8 +791,6 @@ def _validate_unavailable_transition(state,event):
     receipt=event.get('receipt')
     if (current is None or current['status']!='terminal' or state['current_native'] is not None
             or state['closeout'] is not None or state['final_return'] is not None
-            or state['active_audit'] is not None or state['unresolved_actions']
-            or state['delivery_preparation']['unresolved_ref'] is not None
             or not isinstance(receipt,dict) or receipt.get('version')!=1
             or receipt.get('job_ref')!=current['job_ref']
             or receipt.get('step')!=current['step'] or current['role'] not in {'H','A','E'}
@@ -863,7 +861,7 @@ def unavailable_consultation(root, *, head):
 
 def close_unavailable_consultation(root, *, base, job, record, intent, outcome, stopped_writer, receipt):
     """Close optional advice under its original ledger, without scientific output."""
-    from . import budget, continuation, execution_recovery
+    from . import budget, continuation
     root=Path(root);record=Path(record)
     with budget._ledger_writer_from_base(root,base=base):
         state=recover(root,load(root,base=base))
@@ -872,8 +870,6 @@ def close_unavailable_consultation(root, *, base, job, record, intent, outcome, 
                 raise ValueError('Unavailable consultation replay changed its original receipt')
             return state
         source=native_attempt(root,job['step'],record,head=state)
-        if budget.execution_blocked(root) or execution_recovery.pending(root):
-            raise ValueError('Unavailable consultation retains unresolved original execution')
         if (source is None or source['status']!='closed' or source['intent']!=intent
                 or not continuation._native_failure_scope(job,intent,outcome)
                 or stopped_writer!=receipt.get('stopped_writer')
@@ -1027,7 +1023,13 @@ def accept_native(root, step, record, intent):
             raise ValueError('Native intent changed its accepted task')
         row = dict(step=step, record=relative, intent=intent, status='open')
         row['accepted_seq'] = state['seq']+1
-        continuation = int('attempt' in intent and intent.get('continuation_kind') != 'reentry')
+        # Ordinary interrupted/reboot reentry retains its existing task step.
+        # Automatic replacement is a new bounded attempt even when its native
+        # context is created through that same reentry owner. Freeze its cost
+        # in this acceptance's existing cumulative accounting; never reprice
+        # previously accepted events from a later interpretation of intent.
+        continuation = int('attempt' in intent and (intent.get('continuation_kind') != 'reentry'
+            or intent.get('automatic_recovery') is not None))
         fields = dict(step=step, record=relative)
         if intent.get('budget_slice') is not None:
             fields['native_floor'] = {key: intent['budget_slice'][key] for key in ('boot_id', 'advance_seconds')}

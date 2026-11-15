@@ -109,7 +109,7 @@ def cov_completed(wrapper):
     from scidiscovery.operations.execution import LocalFileDescriptor
     from scidiscovery.research_loop import storage_policy as storage
 
-    def create(*, cleanup=True, transport_complete=True, returncode=0):
+    def create(*, cleanup=True, transport_complete=True, returncode=0,legacy_unknown=False):
         config=json.loads(wrapper.config.read_text())
         adapter=CovExecution(config)
         call='fixture-call'
@@ -138,6 +138,9 @@ def cov_completed(wrapper):
         adapter.records.bind_external(call,call,'succeeded')
         result=adapter.completion(directory,accepted,returncode,cleanup,transport_complete,
             context=storage.Deadline(10))
+        if legacy_unknown:
+            result=dict(result,status='unknown')
+            result.pop('public_error',None)
         adapter.records.publish(call,'completed.json',result)
         return dict(adapter=adapter,config=config,accepted=accepted,directory=directory,model=model,
             completed=adapter.result(call),row=row)
@@ -263,3 +266,27 @@ def test_ordinary_and_json_shaped_logs_do_not_replace_independent_receipt(wrappe
     preview=wrapper.cli('lineage-status')
     assert preview['counts']['known_success']==1 and preview['calls'][0]['metric']==.5
     assert wrapper.calls()==before
+
+
+@pytest.mark.parametrize('legacy_unknown',[False,True],ids=['new-failure','frozen-unknown'])
+def test_cov_interrupted_transport_preserves_failure_and_reconciles_original(cov_completed,legacy_unknown,monkeypatch):
+    from cov_execution.experiments import CovExecution
+    row=cov_completed(returncode=-15,transport_complete=False,legacy_unknown=legacy_unknown)
+    directory=row['directory'];adapter=row['adapter'];call=row['accepted']['call_id']
+    originals={name:(directory/name).read_bytes() for name in ('accepted.json','terminal.json','completed.json')}
+    raw=json.loads(originals['completed.json'])
+    assert raw['status']==('unknown' if legacy_unknown else 'known_failed')
+    assert cov_lineage._completed(directory)['status']==raw['status']
+    assert row['completed']['status']=='known_failed'
+    scope=dict(row['config']['scope'],execution_keys=[row['config']['scope']['execution_key']])
+    progress=cov_lineage._progress(row['config'],scope)
+    assert progress['calls'][0]['status']=='known_failed'
+    assert progress['calls'][0]['public_error']['returncode']==-15
+    monkeypatch.setattr(CovExecution,'_execute',lambda *args:pytest.fail('Reconciliation must not replay'))
+    assert adapter.status_details(call)['state']=='failed'
+    assert adapter.status_details(call)['public_error']['returncode']==-15
+    observed=experiments.record_observation(row['config'],adapter,call)
+    assert observed['status']=='known_failed'
+    assert experiments.verify_observation(observed,lambda proof:Path(proof['path']),verify_files=False)=='known_failed'
+    assert all((directory/name).read_bytes()==original for name,original in originals.items())
+    assert row['completed']['model'] is None and row['completed']['candidate_id'] is None

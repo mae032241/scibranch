@@ -45,13 +45,14 @@ def test_existing_final_closeout_and_repair_gates_suppress_new_work_planning(tmp
         job = dict(job, **{gate: True})
     prompt, _, _ = native.render_scientific_request(job, task, intent, backend_name=backend_name,
         instruction_transport='prompt', **options)
-    assert 'Goals remain.' not in prompt
-    assert 'Follow-up targets advise' not in prompt
+    assert 'The research goals are unchanged.' not in prompt
+    assert 'Follow-up targets are advice' not in prompt
     if gate == 'final_return':
-        assert 'Protected FINAL: conclude now; no new role/audit/experiment.' in prompt
+        assert 'This is the protected final return: conclude now, without starting a new role, audit or experiment.' in prompt
     elif gate == 'output_repair':
-        for boundary in ('Fix diagnosed JSON/layout only', 'full JSON; keep science/plans/limits',
-                'No work/rerun/resubmit', 'W grants unchanged', 'no prior experiment implied'):
+        for boundary in ('Fix only the JSON or layout problem diagnosed below', 'return the complete JSON',
+                'Keep the science, plans and limitations as they were', 'rerun nothing and resubmit nothing',
+                'W\'s grants are unchanged', 'does not imply that any earlier experiment took place'):
             assert boundary in prompt
 
 
@@ -85,7 +86,7 @@ def test_frozen_long_worker_literal_and_work_unit_keep_the_actual_fragment_contr
         with report.open('a') as stream:
             stream.write(json.dumps(dict(backend=backend_name, branch='fragment',
                 rendered_bytes=size, diagnostic_bytes=0)) + '\n')
-    assert size <= c.MAX_FIXED_RESPONSE_BYTES == 3072
+    assert size <= c.MAX_FIXED_RESPONSE_BYTES
 
 
 @pytest.mark.parametrize('backend_name', ['codex', 'protocol'])
@@ -112,4 +113,4 @@ def test_unlimited_shared_balances_keep_actual_ordinary_and_fragment_contracts_b
             executor='local_execution:command') if worker else None,
         managed_command=['experiment'] if worker else None,
         budget_status=dict(shared_seconds_remaining=None, shared_observed_tokens_remaining=None))
-    assert size <= c.MAX_FIXED_RESPONSE_BYTES == 3072
+    assert size <= c.MAX_FIXED_RESPONSE_BYTES

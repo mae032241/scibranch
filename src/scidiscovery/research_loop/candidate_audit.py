@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+from scidiscovery.plugin_runtime.diagnostics import exception_facts, redact
 
 from . import configuration_updates
 from . import budget, contracts as c, delivery, execution, handoff_state, native
@@ -235,6 +236,7 @@ def public_receipt(root, ref):
     result = value['result']
     return dict(candidate_id=value['candidate_id'], status=result['status'],
                 note=result['note'], scope=SCOPE,**(dict(diagnostic=result['diagnostic']) if 'diagnostic' in result else {}),
+                **(dict(public_error=result['public_error']) if 'public_error' in result else {}),
                 qualification=('passed' if result['status'] == 'audited' else 'rejected' if result['status'] == 'rejected' else 'not_completed'),
                 artifact_scope='exact frozen artifact; does not establish target performance')
 
@@ -400,8 +402,6 @@ def execute(root, job, payload):
         reserve['tokens'] += policy['closeout_a']['max_observed_tokens']
         reserve['seconds'] += policy['closeout_a']['max_seconds']
         reserve['steps'] += 1  # One actual follow-up A, plus the external actions.
-    if meter.get('blocking_unknown_steps',meter['unknown_steps']):
-        return 'candidate_audit_usage_unknown'
     seconds_unavailable = (limits['seconds_remaining'] <= policy['submit_seconds'] + reserve['seconds'] if soft_closeout else
         limits['seconds_remaining'] < policy['submit_seconds'] + reserve['seconds'])
     tokens_unavailable = (limits['max_tokens'] - meter.get('accounted_tokens',meter['observed_tokens']) <= reserve['tokens'] if soft_closeout else
@@ -451,13 +451,26 @@ def execute(root, job, payload):
                                  on_process=process, audit_only=True)
         return finish(result['status'], result['note'], cleanup=result['cleanup_confirmed'], result=result)
     except delivery.DeliveryUnresolved as error:
-        return finish('unknown', error.code, cleanup=error.code != 'delivery_cleanup_unknown')
+        from . import public_output
+        clean=public_output.cleaner(root,settings)
+        facts=exception_facts(error,layer='candidate_audit',action='audit')
+        cause=redact(clean('\n'.join(f"{item['type']}: {item['message']}" for item in facts['causes']),2048))
+        cleanup=error.code != 'delivery_cleanup_unknown'
+        return finish('unknown',error.code,cleanup=cleanup,
+            result=dict(status='unknown',note=error.code,cleanup_confirmed=cleanup,
+                diagnostic=cause,public_error=dict(code=type(error).__name__,diagnostic=cause)))
     except Exception as error:
         # A fence without a process receipt may already have crossed Popen.
         c.write(directory/'diagnostic.json',dict(error=type(error).__name__,note=str(error)))
         preflight=_preflight_absent(root,directory,intent)
-        return finish('engineering_error' if preflight else 'unknown',
-            'candidate_audit_preflight_failed' if preflight else 'candidate_audit_dispatch_unknown',cleanup=preflight)
+        from . import public_output
+        clean=public_output.cleaner(root,settings)
+        facts=exception_facts(error,layer='candidate_audit',action='audit')
+        cause=redact(clean('\n'.join(f"{item['type']}: {item['message']}" for item in facts['causes']),2048))
+        status='engineering_error' if preflight else 'unknown'
+        note='candidate_audit_preflight_failed' if preflight else 'candidate_audit_dispatch_unknown'
+        return finish(status,note,cleanup=preflight,result=dict(status=status,note=note,cleanup_confirmed=preflight,
+            diagnostic=cause,public_error=dict(code=type(error).__name__,diagnostic=cause)))
 
 
 def collect_refs(root, sources, *, step, adjacent=None):

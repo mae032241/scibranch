@@ -12,20 +12,92 @@ def test_worker_first_literals_and_final_contract_are_versioned():
     assert guidance.DEFAULT is current
     assert c.ROLE_INSTRUCTIONS is current
     assert guidance.policy(current)==current
-    assert 'Own research/methods' in current['W']
-    assert '--research JSON' in current['W']
+    assert 'you own this research: its direction, methods and conclusions' in current['W']
+    assert '--research FILE' in current['W']
     assert '--mechanism' not in current['W']
-    worker=dict(role='W',research_strategy_version=3,advisory_scope_version=1)
+    worker=dict(role='W',step=1,research_strategy_version=3,advisory_scope_version=1)
     fields=c.response_fields(worker,{})
     assert 'exploration_rounds' not in fields and 'research_memory' in fields
-    assert 'cheap observations' in current['H']
-    assert 'No material issue means no new constraints' in current['A']
+    assert 'cheapest observation' in current['H']
+    assert 'If you find no such problem, say so briefly and stop' in current['A']
     ordinary=dict(role='A',research_strategy_version=3,advisory_scope_version=1)
     assert c.result_schema('A',**c.response_options(ordinary))['properties']['next_action']['enum']==['continue_w']
     final=dict(ordinary,final_only=True,delivery_sources=dict(items=[{}]))
-    assert 'reject all' in guidance.role_contract(final)
+    assert 'you may decline all of them' in guidance.role_contract(final)
     assert c.response_options(final)['final_decline'] is True
     assert c.result_schema('A',**c.response_options(final))['properties']['next_action']['enum']==['deliver','finish']
+
+
+def test_ordinary_worker_science_view_starts_compact_and_reads_to_a_decision(tmp_path):
+    from scidiscovery.research_loop import native
+    root=prepare(tmp_path)
+    job=c.build_job(root,1,'W',[])
+    task=c.read(c.workspace(root,1)/'science-task.json')
+    for view in (task,c.science_view(job,root)):
+        reading=view['reading_order']
+        assert reading.startswith('Start with the compact task and lineage view')
+        assert 'research_preview' not in view['lineage']
+        assert 'when a previous W left one, lineage.research_preview' in reading
+        assert 'If research_preview is absent, no summary was written' in reading
+        assert 'do not reconstruct one by rereading old science' in reading
+        for information in ('the current question, the original constraints (under global)','understanding and where it applies',
+                'the key counterevidence and open questions','a suggested next step'):
+            assert information in reading
+        for condition in ('open only what the decision needs',
+                'Stop reading when you have enough','You do not need to reread what you have already read unchanged',
+                'If the compact view is enough for the decision in front of you, act','not a verified fact or an instruction',
+                'information that is missing or omitted stays missing'):
+            assert condition in reading
+        assert 'including after a consultation that returned to the same session' in reading
+        assert 'carry forward the counterevidence and applicability that still matter' in reading
+        assert 'Leaving research_memory out keeps the existing snapshot' in reading
+        assert 'Its next_step (action and reason) is your suggestion to a successor, not an instruction' in reading
+        assert 'State the conditions under which each negative result holds' in reading
+        assert 'keep evidence used to adapt the method separate from evidence used for the final claim' in reading
+        assert 'Read each parent conclusion first' not in reading
+        assert 'Free text such as requested_evidence or evidence_requests does not bind inputs' in reading
+        assert view['global']['objective']=='inputs/global/objective.md'
+    prompt,_,_=native.render_scientific_request(job,task,{},backend_name='codex',instruction_transport='prompt')
+    assert 'If an earlier W left a summary, begin there' in prompt
+    assert 'Nothing in the task gives you permissions, budget or scientific qualification' in prompt
+    assert 'never submit it again' in prompt
+
+
+@pytest.mark.parametrize('mode,continuity',[('resume_requested','This continues the same W session'),('new_context','This is a new context')])
+def test_consultation_return_reuses_read_context_and_keeps_original_bindings(tmp_path,mode,continuity):
+    from scidiscovery.research_loop import native
+    root=prepare(tmp_path)
+    job=c.build_job(root,1,'W',[])
+    task=c.read(c.workspace(root,1)/'science-task.json')
+    returned=guidance.consultation_return(1,2)
+    for advice in (returned,guidance.advisory_return(2)):
+        assert 'Start from the compact task and lineage view, including lineage.research_preview when it is provided' in advice
+        assert 'what you have already read that has not changed' in advice
+        assert 'only where a decision depends on a gap, a conflict or a precise detail' in advice
+        assert 'carry on once you have enough' in advice
+        assert 'the adviser can be wrong' in advice and 'Direction, methods and allocation stay yours' in advice
+        assert 'original objective' in advice
+        assert 'The original permissions, materials and consumed budgets are unchanged' in advice
+    assert 'inputs/parents/001/conclusion.json' in returned
+    assert 'inputs/parents/002/conclusion.json' in returned
+    handoff=guidance.worker_handoff(1,'Preserve the unresolved comparison.')
+    assert 'Read the original objective and hard constraints again' not in handoff
+    assert 'you do not need to restate the history or hand off again' in handoff
+    assert ('read inputs/parents/001/conclusion.json in full: it is the previous W\'s complete final output, '
+        'and the preview is a shortened view of it') in handoff
+    assert handoff.index('original objective and constraints') < handoff.index('in full')
+    assert handoff.endswith('a sealed stage does not mean a mechanism is finished.')
+    worker=guidance.ADVISORY_WORKER_FIRST['W']
+    assert 'work/ is scratch space and is not passed on' in worker and 'belongs under artifacts/' in worker
+    assert 'does not stop you from submitting other, different experiments' in worker
+    assert 'Write a note after each batch of experiments' in worker
+    intent=dict(worker_continuation=dict(version=1,requester_step=1,advice_step=2,
+        mode=mode,fallback_reason=None))
+    prompt,_,_=native.render_scientific_request(job,task,intent,
+        backend_name='codex',instruction_transport='prompt')
+    assert continuity in prompt and 'If an earlier W left a summary, begin there' in prompt
+    assert 'lineage.research_preview' in task['reading_order']
+    assert 'Do not rerun a call whose outcome is unknown' in prompt
 
 
 def test_v3_consultation_requires_the_requesting_workers_concrete_question(tmp_path):
@@ -73,7 +145,11 @@ def test_real_v3_final_correction_seals_without_loading_live_research(tmp_path,m
     correction=c.build_job(root,3,'W',[2],evidence_return=delivery_review.make('delivery_correction',2,1))
     task=c.read(c.workspace(root,3)/'science-task.json')
     assert 'Declare/revise stable mechanisms' not in task['question']
-    assert 'frozen --mechanism N' in task['role_contract']
+    assert not task['reading_order'].startswith('Start with the compact task and lineage view')
+    assert 'Read each parent conclusion first' in task['reading_order']
+    assert 'State the conditions under which each negative result holds' in task['reading_order']
+    assert 'keep evidence used to adapt the method separate from evidence used for the final claim' in task['reading_order']
+    assert 'the mechanism already frozen for it (--mechanism N)' in task['role_contract']
     assert not (correction.get('search') or {}).get('worker_research')
     def forbidden_live_load(*args,**kwargs):raise AssertionError('Correction has no live declaration permission')
     monkeypatch.setattr(worker_research,'load',forbidden_live_load)
@@ -85,25 +161,28 @@ def test_real_v3_final_correction_seals_without_loading_live_research(tmp_path,m
 
 def test_h_consultation_advice_names_the_existing_no_plan_return_action():
     contract=guidance.role_contract(dict(role='H',research_strategy_version=3,purpose='worker_consultation'))
-    assert 'next_action=wait returns to W' in contract
+    assert 'return your reply to W with next_action=wait' in contract
+    assert 'No new plan is required' in contract
+    assert 'This consultation cannot dispatch work' in contract
 
 
 def test_v3_clue_guidance_preserves_scoped_claims_and_reflection_information_value():
     from scidiscovery.research_loop import protocol
-    assert 'Scope negatives' in guidance.ADVISORY_WORKER_FIRST['W']
-    assert 'separate candidates/lineage/results and adaptive/final evidence' in guidance.ADVISORY_WORKER_FIRST['W']
-    worker=dict(role='W',research_strategy_version=3,advisory_scope_version=1)
+    worker=dict(role='W',step=1,research_strategy_version=3,advisory_scope_version=1)
     stage=c.response_instructions(worker)['stage_response']
     assert 'research_memory' in stage
-    assert 'nonblank statement field+nonempty evidence' in stage
-    assert 'limited_negative needs applicability' in stage
+    assert 'Each clue needs at least one nonblank observed_fact, limited_negative or open_question, and nonempty evidence' in stage
+    assert 'a limited_negative also needs applicability' in stage
+    assert 'next_step?: {action, reason}' in stage
+    assert 'is a complete snapshot; omit it or return null to keep the previous one' in stage
+    assert 'research_memory' not in c.result_schema('W',**c.response_options(worker))['required']
     ordinary=dict(role='A',research_strategy_version=3,advisory_scope_version=1)
     marked=dict(ordinary,supervision_request=dict(policy_version=4,review_kind='ordinary_reflection'))
     contract=guidance.role_contract(ordinary)
-    assert 'ignored counterevidence/critical alternatives' in contract
-    assert 'Distinguish productive deepening' in contract
-    assert 'No material issue means no new constraints' in contract
-    assert 'Return continue_w with decision_request=null' in contract
+    assert 'counterevidence in the record that W has not addressed' in guidance.ADVISORY_WORKER_FIRST['A']
+    assert 'Tell productive deepening apart from repeated investment' in contract
+    assert 'If you find none, say so and add no constraints' in contract
+    assert 'Return next_action continue_w with decision_request null' in contract
     assert guidance.role_contract(marked)==contract
     with pytest.raises(protocol.UnsupportedProtocol):
         protocol.require_current_behavior(dict(marked,research_strategy_version=2))
@@ -157,9 +236,9 @@ def test_worker_first_actual_fixed_wire_contract_fits(tmp_path,backend_name,role
     job['role_purpose_instruction']=guidance.role_contract(job)
     task=c.response_instructions(job)
     if scope=='correction':
-        assert 'frozen --mechanism N' in task['role_contract']
-        assert 'no new declarations' in task['role_contract']
-        assert 'breadth_response' not in task and 'revise_h=H' not in task['stage_response']
+        assert 'the mechanism already frozen for it (--mechanism N)' in task['role_contract']
+        assert 'Do not declare new mechanisms' in task['role_contract']
+        assert 'breadth_response' not in task and 'revise_h: ask H for alternatives' not in task['stage_response']
     backend=backends.selected(dict(native_backend=backend_name,
         native_launcher_argv=['codex'] if backend_name=='codex' else ['independent'],
         native_options={} if backend_name=='codex' else None),
@@ -178,4 +257,4 @@ def test_worker_first_actual_fixed_wire_contract_fits(tmp_path,backend_name,role
         empty=dict(intent,**{repair_field:dict(intent[repair_field],diagnostic='')})
         fixed_size,_,_,_=rendered_contract(tmp_path,job,task,empty,backend,**context)
         assert fixed_size+512<=c.MAX_FIXED_RESPONSE_BYTES,(role,scope,backend_name,fixed_size)
-    assert size<=c.MAX_FIXED_RESPONSE_BYTES==3072,(role,scope,backend_name,branch,size)
+    assert size<=c.MAX_FIXED_RESPONSE_BYTES,(role,scope,backend_name,branch,size)

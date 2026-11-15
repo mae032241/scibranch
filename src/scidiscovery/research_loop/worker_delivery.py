@@ -260,6 +260,18 @@ def _evidence_key(row):
     return (json.dumps(proof.get('origin_identity'),sort_keys=True),proof['path'],proof.get('snapshot'))
 
 
+def _retained_unknown_matches(saved,current):
+    """Later receipts can fill a gap without replacing any saved original."""
+    if (set(saved)-{'accepted','completed','terminal','observation','originals','outputs'}
+            or saved.get('accepted')!=current.get('accepted')):
+        return False
+    for key in ('completed','terminal','observation'):
+        if saved.get(key) is not None and saved[key]!=current.get(key):return False
+    for key in ('originals','outputs'):
+        if any(proof not in current.get(key,[]) for proof in saved.get(key,[])):return False
+    return True
+
+
 def _validate(root,job,record,*,inventory,source_attempt=None):
     value=c.read(c.regular(record/FACT_NAME,limit=None))
     if source_attempt is None:source_attempt=inventory.attempt
@@ -303,10 +315,11 @@ def _validate(root,job,record,*,inventory,source_attempt=None):
                     mechanism=call.get('mechanism_binding')
                     if call['status'] in {'known_success','known_failed'} and mechanism is not None:
                         proofs=dict(mechanism_ref=mechanism['mechanism_ref'],**proofs)
-                    elif call['status']!='unknown':continue
+                    elif call['status'] not in {'unknown','known_success','known_failed'}:continue
                     current[_evidence_key(proofs)]=(proofs,mechanism)
             own=current.get(_evidence_key(row))
-            if own is None or row!=own[0]:
+            retained_unknown=row in value['unknown'] and own is not None and _retained_unknown_matches(row,own[0])
+            if own is None or row!=own[0] and not retained_unknown:
                 raise history.ObserverIntegrityError('Worker evidence has no exact current or frozen observation')
             mechanism=own[1]
         if 'mechanism_ref' in row:
@@ -376,15 +389,17 @@ def assessment(root,job,science,record,*,inventory,source_attempt=None):
         None  # The owner supplies accepted delivery facts in inventory.
     facts=validate(root,job,record,inventory=inventory,source_attempt=source_attempt)
     file_correction=facts.get('file_correction')
-    if facts['capacity'] or facts['unknown'] or facts['prior_unknown']:correction=file_correction=None
+    partial_reason=('work_evidence_capacity' if facts['capacity'] else
+        'original_execution_unknown' if facts['unknown'] or facts['prior_unknown'] else None)
     file_blocked=(finding_coverage(science,[],[file_correction['mechanism_ref']])['blocked'] if file_correction else set())
     authored_end=('worker_'+science['stage_intent']
         if science.get('stage_intent') in {'decision','handoff','revise_h','review','extract'} else None)
     file_reason='scientific_blocked' if file_blocked else authored_end
     if not applicable(job):
         active=correction or file_correction
-        return dict(status='partial' if file_correction and file_reason else 'incomplete' if active else 'not_applicable',
-            missing=[active['mechanism_ref']] if active else [],blocked=sorted(file_blocked),reason=file_reason if file_correction else None,
+        reason=partial_reason or (file_reason if file_correction else None)
+        return dict(status='partial' if reason else 'incomplete' if active else 'not_applicable',
+            missing=[active['mechanism_ref']] if active else [],blocked=sorted(file_blocked),reason=reason,
             **(dict(facts_ref=c.record_ref(c.regular(record/FACT_NAME))) if active else {}),
             **(dict(caller_correction=correction) if correction else {}),
             **(dict(file_correction=file_correction) if file_correction else {}))
@@ -394,17 +409,16 @@ def assessment(root,job,science,record,*,inventory,source_attempt=None):
     missing=sorted(expected-known-blocked)
     # A route request ends the author's stage, not its observed coverage. Only
     # actual missing work makes that authored end a partial delivery exception.
-    reason=('work_evidence_capacity' if facts['capacity'] else 'original_execution_unknown' if facts['unknown'] or facts['prior_unknown']
-        else 'scientific_blocked' if blocked else authored_end if missing else None)
+    reason=partial_reason or ('scientific_blocked' if blocked else authored_end if missing else None)
     if correction is not None:
         # This exact rejected request has no observation, even if earlier work
         # on that mechanism is retained. A later accepted correction suppresses
         # the refusal at the bridge producer before this consumer sees it.
         missing=sorted(set(missing)|{correction['mechanism_ref']})
-        reason=None
+        if partial_reason is None:reason=None
     if file_correction is not None:
         missing=sorted(set(missing)|{file_correction['mechanism_ref']})
-        reason=file_reason or reason
+        reason=partial_reason or file_reason or reason
     return dict(status='partial' if reason else 'incomplete' if missing else 'complete',missing=missing,blocked=sorted(blocked),reason=reason,
         facts_ref=c.record_ref(c.regular(record/FACT_NAME)),
         **(dict(reference_clarification=sorted(coverage['unresolved'])) if facts['evidence'] and coverage['unresolved'] else {}),
@@ -611,7 +625,7 @@ def validate_exit(root,job,record,value):
             actual_only=True
             needed_tokens=0 if soft or actual_only else max(0,value['limits']['max_observed_tokens']-tokens)
             needed_seconds=0. if soft else max(0.,value['limits']['max_seconds']-seconds)
-            if not (meter.get('blocking_unknown_steps', meter['unknown_steps']) or shared['max_tokens']-meter.get('accounted_tokens', meter['observed_tokens'])<needed_tokens+reserve['tokens']
+            if not (shared['max_tokens']-meter.get('accounted_tokens', meter['observed_tokens'])<needed_tokens+reserve['tokens']
                     or shared['seconds_remaining']<needed_seconds+reserve['seconds']
                     or (soft or actual_only) and shared['max_tokens']-meter.get('accounted_tokens', meter['observed_tokens'])<=reserve['tokens']
                     or soft and shared['seconds_remaining']<=reserve['seconds']

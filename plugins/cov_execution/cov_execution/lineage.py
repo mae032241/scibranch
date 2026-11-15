@@ -128,7 +128,7 @@ def output_unavailable(result):
     return isinstance(result.get('result'),dict) and result['result'].get('status')=='unavailable'
 
 
-def _completed(directory, *, verify_assets=True, verify_source=True):
+def _completed(directory, *, verify_assets=True, verify_source=True, current=False):
     path = directory/'completed.json'
     if not path.exists():return None
     result = json.loads(_read(path))
@@ -158,12 +158,13 @@ def _completed(directory, *, verify_assets=True, verify_source=True):
         terminal=json.loads(_read(directory/'terminal.json'))
         from scidiscovery.research_loop import experiments
         required={str(directory/name) for name in ('accepted.json','stdout.raw','stderr.raw','terminal.json')}
-        known=(terminal.get('cleanup_confirmed') is True and terminal.get('transport_complete') is True
-            and type(terminal.get('returncode')) is int)
-        expected=('known_success' if terminal['returncode']==0 else 'known_failed') if known else 'unknown'
+        expected=experiments.local_process_status(terminal)
+        legacy_unknown=(result.get('status')=='unknown' and expected=='known_failed'
+            and terminal.get('transport_complete') is not True
+            and result['result'].get('diagnostic')=='cov_receipt_unavailable')
         if (any(result.get(key) is not None for key in ('candidate_id','run_id','model'))
                 or not required.issubset({proof['path'] for proof in result['proofs']})
-                or result['status']!=expected
+                or result['status']!=expected and not legacy_unknown
                 or any(terminal.get(key)!=accepted.get(key) for key in ('call_id','scope','mechanism_binding'))
                 or result['status']!='unknown' and experiments.local_terminal_status(accepted,result,terminal)!=result['status']
                 or result.get('returncode')!=terminal.get('returncode')
@@ -197,6 +198,8 @@ def _completed(directory, *, verify_assets=True, verify_source=True):
             raise IntegrityError('Completion lacks original transport proofs')
     elif result['status']!='unknown' or any(result[key] is not None for key in ('candidate_id','run_id','model')):
         raise IntegrityError('Unknown completion acquired an experiment identity')
+    if current and output_unavailable(result):
+        return experiments.local_terminal_result(accepted,result,terminal)
     return result
 
 
@@ -345,7 +348,7 @@ def _progress(config, scope):
         state, accepted, completed = 'unknown', None, None
         metric = wall = parent = None
         try:
-            completed = _completed(directory, verify_assets=False)
+            completed = _completed(directory, verify_assets=False,current=True)
             if not (directory / 'accepted.json').exists():
                 raise FileNotFoundError('Acceptance has not been published')
             accepted = json.loads(_read(directory / 'accepted.json'))
@@ -393,7 +396,8 @@ def _progress(config, scope):
         rows.append(dict(call_id=directory.name, status=state,
             candidate_id=completed['candidate_id'] if completed is not None else None,
             evaluation_key=config['evaluation_key'], metric=metric, direction='max', wall_seconds=wall,
-            parent_candidate=parent))
+            parent_candidate=parent,
+            **(dict(public_error=completed['public_error']) if completed is not None and completed.get('public_error') is not None else {})))
     return dict(version=1, scope=scope, calls=rows[-16:], counts=counts, omitted_count=max(0, len(rows)-16),
                 coverage='partial' if counts['unknown'] else 'complete', observed_at=time.time())
 

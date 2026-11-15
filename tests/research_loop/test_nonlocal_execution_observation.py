@@ -148,8 +148,11 @@ def test_remote_unknown_is_preserved_without_replay_or_worker_qualification(tmp_
     assert not (directory/'execution-observation.json').exists()
     assert observe_calls(root,job,config)[0]['status']=='unknown'
     package=c.workspace(root,2)/'code/another';package.write_bytes(b'never submitted')
-    assert e.dispatch(config,package,new=True,mechanism=research(root,'2'))['status']=='unknown'
-    assert len(e.Records(config).calls())==1
+    originals={name:(directory/name).read_bytes() for name in ('accepted.json','completed.json','submission.json')}
+    followup=e.dispatch(config,package,new=True,mechanism=research(root,'2'))
+    assert followup['status']=='unknown' and followup['call_id']!=result['call_id']
+    assert len(e.Records(config).calls())==2
+    assert all((directory/name).read_bytes()==raw for name,raw in originals.items())
     accepted=c.read(directory/'accepted.json');completed=c.read(directory/'completed.json')
     assert not worker_delivery._candidate(root,accepted,completed,None)
 
@@ -231,3 +234,29 @@ def test_managed_outputs_first_configured_on_later_attempt_use_that_host_interfa
     head=accepted_budget.accept_terminal(root,2,later,meter=meter,unknown=False)
     assert head.current_job['reported_tokens']==17 and head['current_native'] is None
     assert len(e.Records(current).calls())==1
+
+
+@pytest.mark.parametrize('executor',['local_execution:command','cov_execution:experiment'])
+def test_pre_observation_archived_unknown_keeps_its_original_meaning(tmp_path,monkeypatch,executor):
+    from scidiscovery.research_loop import originals
+    scope=dict(step=2,role='W')
+    accepted=dict(call_id='original',scope=scope,mechanism_binding=None,
+        interface=dict(executor=executor),local_observation_version=1)
+    terminal=dict(call_id='original',scope=scope,mechanism_binding=None,
+        returncode=-15,cleanup_confirmed=True,transport_complete=False)
+    completed=dict(call_id='original',scope=scope,mechanism_binding=None,status='unknown',returncode=-15,
+        result=dict(status='unavailable',diagnostic='cov_receipt_unavailable'))
+    row=dict(call_id='original',scope=scope,mechanism_binding=None,status='unknown',observation=None)
+    for name,value in (('accepted',accepted),('completed',completed),('terminal',terminal)):
+        path=tmp_path/(name+'.json');c.write(path,value)
+        row[name]=dict(snapshot=path.name,retention='archived')
+    saved={name:(tmp_path/(name+'.json')).read_bytes() for name in ('accepted','completed','terminal')}
+    monkeypatch.setattr(originals,'inherited',lambda *args:False)
+    monkeypatch.setattr(history,'_validate_proof',lambda *args,**kwargs:None)
+    monkeypatch.setattr(history,'_retained_resolver',lambda *args,**kwargs:{})
+    monkeypatch.setattr(history,'_execution_interface_from_chain',lambda *args:accepted['interface'])
+    monkeypatch.setattr(history,'_check_call_binding',lambda *args:None)
+    assert e.local_terminal_status(accepted,completed,terminal)=='known_failed'
+    assert history._managed_status_from_chain(tmp_path,row,chain=[])=='unknown'
+    history._validate_managed_from_facts(tmp_path,dict(step=2),[row],chain=[],scope=scope)
+    assert all((tmp_path/(name+'.json')).read_bytes()==original for name,original in saved.items())

@@ -316,6 +316,10 @@ def research_navigation(prior, job, payload, *, node_path, supervision_state=Non
             if retained_memory is _MEMORY_UNPRODUCED else retained_memory)
         if memory is not None:result['candidate_memory']=memory
         result['unresolved_questions']='Read candidate_memory.question, candidate entries and candidate-independent clues: authored observations, applicability, limited negatives and open questions, then their exact scientific originals. Exploratory candidates, declared lineage and results are distinct; a limited negative does not reject a whole mechanism.'
+    if role=='W':
+        from . import research_memory
+        authored['handoff']=research_memory.fit_preview(research_memory.preview(payload,
+            memory=result.get('candidate_memory'),source=result['current_author']),max_bytes=history.MAX_HANDOFF_PREVIEW_BYTES)
     return result
 
 
@@ -415,8 +419,18 @@ def brief(records, state, graph, candidates, indexes, *, selection_protocol=0):
     return bounded_brief(value)
 
 
-def bounded_brief(value):
-    """Drop only navigation excerpts with explicit omissions, never bound identities."""
+def bounded_brief(value, *, research_preview=None):
+    """Drop only navigation excerpts with explicit omissions, never bound identities.
+
+    Navigation stays within MAX_BRIEF_BYTES. A W research preview is then fitted
+    by whole rows into MAX_HANDOFF_PREVIEW_BYTES for the complete view, also when
+    an already-bounded view carrying one is bounded again in place.
+    """
+    if research_preview is None and isinstance(value.get('research_preview'),dict):
+        research_preview=value['research_preview']
+    if research_preview is not None:
+        from . import research_memory
+        value['research_preview']=research_memory.with_preview_rows(research_preview,[])
     value['recent_omitted_count']=value['node_count']-len(value['recent'])
     def size():return len((json.dumps(value,ensure_ascii=False,indent=2,allow_nan=False)+'\n').encode())
     while size()>history.MAX_BRIEF_BYTES and value['recent']:
@@ -475,6 +489,10 @@ def bounded_brief(value):
                 distinct_candidate_count=nominations['distinct_candidate_count'],preview_in_index=True)
             if nominations.get('diagnostics'):
                 value['candidates']['nominations'].update(diagnostic_count=len(nominations['diagnostics']),diagnostics_in_index=True)
+    if research_preview is not None:
+        fitted=research_memory.fit_preview(research_preview,max_bytes=history.MAX_HANDOFF_PREVIEW_BYTES,
+            build=lambda preview:dict(value,research_preview=preview))
+        value['research_preview']=fitted['research_preview']
     return value
 
 
@@ -876,7 +894,10 @@ def bind_from_facts(root, step, role, protocol, *, base, head, policy,
         relationships=dict(count=summary['relation_count'],coverage=summary['coverage'],
             scope='Declared relationships; read exact node navigation for original facts.'),
         access='Read the indexed node and its previous links for complete history; exact public entity pages support point choices. Unread history remains unknown.')
-    binding=dict(prefix=prefix,breadth_snapshot=head['search_ref'],inputs=[],view=bounded_brief(view))
+    research=(tip or {}).get('research') or {}
+    research_preview=(research.get('latest_w') or {}).get('handoff')
+    binding=dict(prefix=prefix,breadth_snapshot=head['search_ref'],inputs=[],
+        view=bounded_brief(view,research_preview=research_preview))
     if tip is not None and tip.get('execution_facts') is not None:
         binding['execution_facts']=tip['execution_facts']
     if tip is not None and tip.get('research_notes') is not None:

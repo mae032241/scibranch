@@ -16,6 +16,17 @@ from test_nonlocal_execution_observation import research_path
 # Every case exercises the real experiments CLI in separate local processes.
 pytestmark = pytest.mark.process_e2e
 
+# The fixture's exact per-call receipt namespace; snapshots include missing slots.
+CALL_RECEIPTS = ('accepted.json','backend-accepted.json','backend-terminal.json',
+    'completed.json','submission.json','execution-observation.json','source.py',
+    'process.json','terminal.json','collected.json','submission-retirement.json')
+
+
+def call_originals(directory):
+    return {directory/name:(directory/name).read_bytes() if (directory/name).is_file() else None
+        for name in CALL_RECEIPTS}
+
+
 
 @pytest.fixture
 def composed_registry(tmp_path,monkeypatch):
@@ -92,10 +103,10 @@ def test_async_without_collect_reconciles_same_call_before_seal(tmp_path,compose
     assert cli('reconcile','--call-id',call,expected=2)['status']=='running'
     assert len(e.Records(config).calls())==1 and not (directory/'execution-observation.json').exists()
     e.load(config).complete(call)
-    before={p:p.read_bytes() for p in directory.rglob('*') if p.is_file()}
+    before=call_originals(directory)
     assert cli('query','--call-id',call)['state']==state
     assert cli('lookup','--call-id',call)['state']==state
-    assert before=={p:p.read_bytes() for p in directory.rglob('*') if p.is_file()}
+    assert before==call_originals(directory)
     assert cli('collect','--call-id',call,expected=2)['status']=='unavailable'
     assert cli('reconcile','--call-id',call)['status']==outcome
     observed=c.read(directory/'execution-observation.json')
@@ -112,10 +123,10 @@ def test_async_without_collect_reconciles_same_call_before_seal(tmp_path,compose
         assert fact['managed_calls'][0]['execution']['native_state']=='cancelled'
         assert fact['candidates']==[]
     (e.Records(config).root/'forbid-backend-reads').write_text('Repeated reconciliation must reuse the original projection.')
-    before={p:p.read_bytes() for p in directory.rglob('*') if p.is_file()}
+    before=call_originals(directory)
     assert cli('reconcile','--call-id',call)['status']==outcome
     c.validate(c.workspace(root,2))
-    assert before=={p:p.read_bytes() for p in directory.rglob('*') if p.is_file()}
+    assert before==call_originals(directory)
 
 
 def test_late_reconcile_preserves_old_sealed_unknown_without_explicit_recovery(tmp_path,composed_registry,monkeypatch):
@@ -158,25 +169,28 @@ def test_reconcile_rejects_changed_original_identity_and_native_evidence(tmp_pat
     assert len(e.Records(config).calls())==1 and not (directory/'execution-observation.json').exists()
 
 
-def test_pending_and_unknown_originals_block_new_calls_without_fabricated_running(tmp_path,composed_registry):
+def test_explicit_new_runs_preserve_pending_originals_without_fabricated_running(tmp_path,composed_registry):
     root,job,config,cli,call=case(tmp_path,dict(collect=False,query_state='queued'))
     directory=e.Records(config).directory(call);accepted=c.read(directory/'accepted.json')
-    source=c.workspace(root,2)/'code/second';source.write_bytes(b'no second submission')
     for state in ('accepted','submitted','queued','running','cancelling','unknown','unrecognized'):
         path=directory/'backend-accepted.json';backend=c.read(path);backend['state']=state;c.write(path,backend)
-        before={p:p.read_bytes() for p in directory.rglob('*') if p.is_file()}
+        before=call_originals(directory)
         expected='unknown' if state in {'unknown','unrecognized'} else state
-        result=cli('run','--payload',source,'--new-plan',expected=2)
+        result=cli('reconcile','--call-id',call,expected=2)
         assert result['call_id']==call and result['status']==expected
         progress=e.progress(config)
         assert progress['counts'][expected]==1 and progress['calls'][0]['status']==expected
-        if state in {'queued','cancelling'}:
-            assert cli('run','--payload',source,'--new-plan',expected=2)['status']==state
-            assert cli('reconcile','--call-id',call,expected=2)['status']==state
         assert accepted==c.read(directory/'accepted.json') and len(e.Records(config).calls())==1
-        assert before=={p:p.read_bytes() for p in directory.rglob('*') if p.is_file()}
-    # A pending string without the original external binding is still unknown.
+        assert before==call_originals(directory)
+    before=call_originals(directory)
+    source=c.workspace(root,2)/'code/second';source.write_bytes(b'explicit independent submission')
+    independent=cli('run','--payload',source,'--new-plan',expected=2)
+    assert independent['call_id']!=call and independent['status']=='queued'
+    assert len(e.Records(config).calls())==2 and before==call_originals(directory)
+    # A provider's pending string without the exact external binding stays unknown.
     backend['state']='queued';c.write(path,backend);(directory/'submission.json').unlink()
-    assert cli('run','--payload',source,'--new-plan',expected=2)['status']=='unknown'
-    assert cli('reconcile','--call-id',call,expected=2)['status']=='unknown'
-    assert len(e.Records(config).calls())==1
+    before=call_originals(directory)
+    unresolved=cli('reconcile','--call-id',call,expected=2)
+    assert unresolved['status']=='unknown'
+    assert unresolved['public_error']['code']=='submission_binding_missing'
+    assert len(e.Records(config).calls())==2 and before==call_originals(directory)

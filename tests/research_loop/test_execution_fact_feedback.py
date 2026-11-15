@@ -189,6 +189,21 @@ def test_projection_preserves_arbitrary_adapter_values_and_performs_no_reads(mon
     assert '/private' not in json.dumps(value['execution_facts'])
 
 
+def test_registered_progress_keeps_original_provider_error_without_requery(
+        live_fragment,live_terminal_code,monkeypatch):
+    row=live_terminal_code();call=row['accepted']['call_id']
+    error=dict(code='TimeoutError',diagnostic='Original terminal response timed out',
+        cleanup_confirmed=False,transport_complete=False)
+    queries=[]
+    def details(self,call_id):
+        queries.append(call_id)
+        return dict(call_id=call_id,state='unknown',public_error=error)
+    monkeypatch.setattr(LocalExecution,'status_details',details)
+    result=e.progress(row['config'])
+    assert queries==[call]
+    assert result['calls'][0]['status']=='unknown' and result['calls'][0]['public_error']==error
+
+
 @pytest.mark.parametrize('state',['accepted','submitted','queued','running','cancelling'])
 def test_live_feedback_retains_supported_pending_states(state):
     accepted=dict(call_id='pending-original',native_attempt=dict(number=1))
@@ -271,3 +286,116 @@ def test_optional_render_failure_preserves_cli_reply_but_identity_failure_stays_
     reply=worker_execution_bridge._execute(server,['query','--call-id',call])
     assert reply['code']==3 and reply['result']['status']=='integrity_error'
     assert 'execution_facts' not in reply['result']
+
+
+def test_retained_unknown_keeps_original_public_cause_and_diagnostic():
+    error=dict(code='TimeoutError',diagnostic='Original query lost its terminal response')
+    original=dict(code=3,result=dict(status='unknown',call_id='original-call',state='running',
+        note='Transport closed before the original response.',public_error=error,
+        diagnostic=dict(path='work/experiment/diagnostics/Doriginal.json'),
+        calls=[dict(call_id='original-call',status='unknown',public_error=error)]))
+    retained=worker_execution_bridge._pending_cache(original,[dict(call_id='original-call')])['result']
+    assert retained['status']==retained['state']=='unknown'
+    assert retained['public_error']==error and retained['calls'][0]['public_error']==error
+    assert retained['diagnostic']==original['result']['diagnostic']
+    assert 'Transport closed before the original response' in retained['note']
+    assert 'terminal observation' in retained['note'] and 'do not replay' in retained['note']
+
+
+def test_bridge_publication_failure_still_returns_clean_original_cause(tmp_path,monkeypatch):
+    import errno
+    from scidiscovery.research_loop import public_output
+    server=SimpleNamespace(configuration={},diagnostic_clean=public_output.cleaner(tmp_path,{}))
+    monkeypatch.setattr(worker_execution_bridge,'_publish_diagnostic',lambda *args:None)
+    reply=worker_execution_bridge._with_diagnostic(server,dict(code=3,result=dict(status='unknown')),
+        TimeoutError(errno.ETIMEDOUT,f'Original private socket at {tmp_path}; token=synthetic-hidden-token'),'S001')
+    result=reply['result']
+    assert result['status']=='unknown' and result['public_error']['code']=='TimeoutError'
+    assert 'ETIMEDOUT' in result['public_error']['diagnostic']
+    assert str(tmp_path) not in json.dumps(result) and 'synthetic-hidden-token' not in json.dumps(result)
+
+
+def test_bridge_keeps_opaque_provider_text_private_and_publishes_actual_errno_and_frames(tmp_path):
+    from scidiscovery.research_loop import public_output
+    private='hidden-operator@198.51.100.47 via hidden-jump.internal; opaque-ssh-material-8364'
+    work=tmp_path/'task';directory=work/'work/experiment';directory.mkdir(parents=True)
+    host=tmp_path/'private';host.mkdir()
+    server=SimpleNamespace(work=work,directory=directory,diagnostic=host/'latest.json',
+        client=dict(step=2,attempt=0),diagnostic_clean=public_output.cleaner(tmp_path,{}))
+    try:raise OSError(5,private)
+    except OSError as error:reference=worker_execution_bridge._publish_diagnostic(server,error,'S001')
+    public=c.read(work/reference['path'])
+    original=c.read(host/(reference['reference']+'.json'))
+    assert private in original['note'] and private in original['traceback']
+    assert public['submission_ref']=='S001' and public['error']=='OSError'
+    assert public['causes'][0]['errno']==5 and 'EIO' in public['note']
+    assert public['frames'] and reference['source_location']
+    assert all(secret not in json.dumps(public) for secret in
+        ('hidden-operator','198.51.100.47','hidden-jump.internal','opaque-ssh-material-8364'))
+
+
+def test_thin_client_unknown_returns_clean_transport_exception(tmp_path,monkeypatch,capsys):
+    def failed(*args,**kwargs):
+        raise ValueError('Original submission slot was replaced; token=synthetic-hidden-token')
+    monkeypatch.setattr(worker_execution_bridge,'client',failed)
+    assert worker_execution_bridge.main(['--submission-directory',str(tmp_path),'query','--call-id','original'])==3
+    result=json.loads(capsys.readouterr().out)
+    assert result['status']=='unknown' and result['public_error']['code']=='ValueError'
+    assert 'Original submission slot was replaced' in result['public_error']['diagnostic']
+    assert 'synthetic-hidden-token' not in json.dumps(result)
+
+
+def test_candidate_audit_receipt_retains_unknown_execution_cause_for_next_role(tmp_path,monkeypatch):
+    from scidiscovery.research_loop import candidate_audit
+    reference=dict(step=2,path='candidate-audit/outcome.json')
+    error=dict(code='TimeoutError',diagnostic='Original audit adapter response ended before its cleanup acknowledgement')
+    outcome=dict(candidate_id='candidate-original',result=dict(status='unknown',
+        note='candidate_audit_dispatch_unknown',cleanup_confirmed=False,
+        diagnostic=error['diagnostic'],public_error=error))
+    monkeypatch.setattr(candidate_audit,'receipt_ref',lambda *args:reference)
+    monkeypatch.setattr(candidate_audit,'_outcome',lambda *args:deepcopy(outcome))
+    public=candidate_audit.public_receipt(tmp_path,reference)
+    assert public['status']=='unknown' and public['qualification']=='not_completed'
+    assert public['public_error']==error and public['diagnostic']==error['diagnostic']
+
+
+def test_transport_destination_redaction_preserves_real_cause_and_host_process_prose():
+    from scidiscovery.plugin_runtime.diagnostics import redact
+    for target in ('destination hidden-node.internal', 'host="hidden-node.internal"',
+            'endpoint=https://hidden-node.internal:8443/rpc', 'hostname node-private'):
+        message='ConnectionResetError: errno=104; '+target+'; original response ended before acknowledgement'
+        public=redact(message)
+        assert 'hidden-node.internal' not in public and 'node-private' not in public
+        assert 'ConnectionResetError: errno=104' in public
+        assert 'original response ended before acknowledgement' in public
+    assert redact('The host process exited before its terminal receipt')=='The host process exited before its terminal receipt'
+
+
+def test_native_transport_exception_keeps_safe_actual_cause_without_request_body():
+    from scidiscovery.research_loop import native_app_server,native_usage
+    error=OSError(5,'private request prompt=hidden-control cookie=hidden-cookie','/private/native/request.json')
+    captured=[]
+    transport=native_app_server.Transport({},emit=captured.append,send=lambda value:None)
+    transport.turn_submission_possible=True
+    transport.diagnostic('rpc_response','native_io_error',error=error)
+    selected=native_usage.actionable_stop(dict(technical_diagnostic=captured[0]['diagnostic']))
+    assert selected['original_call_state']=='unknown'
+    assert selected['public_error']['code']=='OSError'
+    assert 'errno=5' in selected['public_error']['diagnostic']
+    assert 'Input/output' in selected['public_error']['diagnostic']
+    assert all(private not in json.dumps(selected) for private in
+        ('hidden-control','hidden-cookie','/private/native/request.json'))
+
+
+def test_optional_engineering_read_failure_keeps_actual_clean_cause(tmp_path,monkeypatch):
+    from scidiscovery.research_loop import replay_check,public_output
+    def failed(*args,**kwargs):raise OSError(5,'Original engineering receipt could not be read','/private/host/outcome.json')
+    monkeypatch.setattr(e,'Records',failed)
+    errors=[]
+    with e.diagnostic_reporter(errors.append,clean=public_output.cleaner(tmp_path,{})):
+        result=replay_check.public({},'original-call')
+    assert result['status']=='unknown' and result['public_error']['code']=='OSError'
+    assert 'Engineering feedback original could not be read' in result['public_error']['diagnostic']
+    assert 'EIO' in result['public_error']['diagnostic']
+    assert '/private/host' not in json.dumps(result)
+    assert len(errors)==1 and isinstance(errors[0],OSError)

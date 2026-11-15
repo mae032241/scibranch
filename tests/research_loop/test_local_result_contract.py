@@ -354,3 +354,21 @@ def test_terminal_only_local_reconciles_same_call_after_writer_stops(local, monk
     assert all((directory/name).read_bytes() == original for name, original in controls.items())
     assert len(records.calls()) == 1
     assert adapter.result(call) == result
+
+
+@pytest.mark.parametrize('returncode,transport,cleanup,status',[
+    (-15,False,True,'known_failed'),(1,False,True,'known_failed'),
+    (0,False,True,'unknown'),(0,True,False,'unknown'),(None,True,True,'unknown'),
+    (0,True,True,'known_success'),
+])
+def test_local_terminal_classification_never_invents_success(returncode,transport,cleanup,status):
+    accepted=dict(call_id='original',scope=dict(step=2),interface=dict(executor='local_execution:command'))
+    terminal=dict(call_id='original',scope=accepted['scope'],returncode=returncode,
+        transport_complete=transport,cleanup_confirmed=cleanup)
+    assert e.local_process_status(terminal)==status
+    # Frozen legacy unknown is reconciled only for an observed failed process.
+    completed=dict(call_id='original',scope=accepted['scope'],status='unknown',returncode=returncode)
+    reconciled=e.local_terminal_result(accepted,completed,terminal)
+    assert reconciled['status']==('known_failed' if status=='known_failed' and not transport else 'unknown')
+    if status=='unknown':assert reconciled['public_error']['diagnostic']
+    assert completed['status']=='unknown'

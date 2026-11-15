@@ -707,13 +707,12 @@ def test_generic_git_preparation_reader_preserves_published_calls_without_code_c
     assert not fixed_code['exports'][(root,job['step'],accepted['call_id'])].exists()
     rows=recovery.retained_preparations(root,records.root)
     assert len(rows)==1 and rows[0]['resolved'] is True and rows[0]['status']=='published'
-    assert e._pending_dispatch(config,root) is None
     if prepared_kind=='transformed-control':
         packet=Path(accepted['script']['path'])
         assert packet.exists() and packet==Path(accepted['prepared']['local_path'])
         replacement=packet.with_name('replacement-control');replacement.write_bytes(packet.read_bytes());replacement.replace(packet)
         with pytest.raises(recovery.PreparationError,match='code lost its host preparation binding'):
-            e._pending_dispatch(config,root)
+            recovery.retained_preparations(root,records.root)
         assert len(records.calls())==1 and len(adapter.prepared)==1
     else:
         successor=_Adapter();_,second=_prepare(config,source,adapter=successor)

@@ -45,6 +45,10 @@ def test_repair_requires_explicit_worker_node_policy(monkeypatch):
 
 
 @pytest.mark.parametrize('fault',['unknown','blocked'])
-def test_uncertain_usage_or_external_action_never_becomes_repair_funds(monkeypatch,fault):
+def test_uncertain_usage_or_external_action_does_not_refuse_author_budget(monkeypatch,fault):
     balances(monkeypatch,tokens=2000000,seconds=1200,**{fault:True})
+    assert controller._repair_funds(Path('/unused'))
+    # Native author admission preserves the gap and cannot replay the effect.
+    # A real exhausted balance still refuses that author budget.
+    balances(monkeypatch,tokens=0,seconds=1200,**{fault:True})
     assert not controller._repair_funds(Path('/unused'))

@@ -71,3 +71,35 @@ def test_formal_dispatch_budget_gate_accepts_historical_billing_unknown(complete
     monkeypatch.setattr(experiments,'review_status',lambda config:dict(requested=False))
     stamp,seconds=authority._remaining(root,dict(scope=dict(step=1),native_attempt=dict(number=0)))
     assert seconds>0 and stamp['boot_id']==budget.clock_stamp()['boot_id']
+
+
+def test_historical_missing_measurement_does_not_refuse_next_role_or_same_task(
+        completed_without_meter,monkeypatch):
+    root,job,record=completed_without_meter
+    monkeypatch.setattr(runtime,'process_matches',lambda *args:False)
+    # Retain the lower bound and its explicit gap; the gap is neither zero
+    # consumption nor evidence that any actual ceiling has been exhausted.
+    missing=dict(observed_tokens=17,accounted_tokens=17,unknown_steps=[9],
+        blocking_unknown_steps=[9],accounting_basis='observed_lower_bound')
+    monkeypatch.setattr(native,'usage',lambda *args,**kwargs:dict(missing))
+    assert controller._launch_limit(root,c.settings(root)) is None
+    assert budget.node_admission(root,dict(role='A',step=2)) is None
+    anchor=budget.accept_continuation(root,job,[record])
+    assert anchor['previous_tokens']==0 and anchor['previous_seconds']==1.
+    assert native.usage(root)==missing and not (record/'usage.json').exists()
+    # The same missing measurement cannot conceal a real exhausted token cap.
+    missing.update(observed_tokens=1000,accounted_tokens=1000)
+    assert controller._launch_limit(root,c.settings(root))=='token_limit'
+    assert budget.node_admission(root,dict(role='A',step=2))=='node_budget_unavailable_tokens'
+    with pytest.raises(budget.NodeBudgetUnavailable,match='worker_resume_budget_unavailable'):
+        budget.accept_continuation(root,job,[record])
+
+
+def test_unknown_usage_keeps_real_closeout_reserve_enforced(completed_without_meter,monkeypatch):
+    root,job,record=completed_without_meter
+    monkeypatch.setattr(budget,'delivery_reserve',lambda settings:dict(tokens=20,seconds=2,steps=1))
+    missing=dict(observed_tokens=17,accounted_tokens=17,unknown_steps=[9],blocking_unknown_steps=[9])
+    monkeypatch.setattr(native,'usage',lambda *args,**kwargs:dict(missing))
+    assert budget.exploration_admission(root,dict(role='A',step=2)) is None
+    missing.update(observed_tokens=980,accounted_tokens=980)
+    assert budget.exploration_admission(root,dict(role='A',step=2))=='closeout_reserve_tokens'

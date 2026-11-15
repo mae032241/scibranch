@@ -6,7 +6,7 @@ from unittest.mock import patch
 import pytest
 
 from scidiscovery.research_loop import (
-    accepted_budget, backends, budget, continuation, contracts as c, controller,
+    accepted_budget, backends, budget, checkpoint, continuation, contracts as c, controller,
     delivery_review, handoff_state, supervision,
 )
 from scidiscovery.research_loop.output_repair import OutputRepairRequired
@@ -19,7 +19,7 @@ def instance(tmp_path, **changes):
     return _prepare_publication_instance(tmp_path, search_policy=None, supervision_policy=None, **changes)
 
 
-def publish(root, job, *, tokens=30, files=None, **authored):
+def publish(root, job, *, tokens=30, files=None, ending=None, **authored):
     output=c.host_record(c.workspace(root,job['step']))/'science-output.json'
     write=c.write
     def original(path,value):
@@ -37,6 +37,9 @@ def publish(root, job, *, tokens=30, files=None, **authored):
     accepted_budget.accept_native(root,job['step'],record,intent)
     with patch.object(c,'write',original):
         _publish_synthetic(root,job,tokens=tokens,intent=intent,record=record)
+    if ending is not None:
+        inventory=c.accept_current_inventory(root,job['step'])
+        checkpoint.end_stage(root,job,record,ending,inventory=inventory)
     c.seal_result(root,job['step'])
     return handoff_state.read_sealed(root,job['step'])
 
@@ -65,12 +68,18 @@ def test_real_worker_evidence_return_keeps_question_materials_budget_and_continu
         implementation_selection=[],files={} if missing else {'evidence.txt':'bounded extracted source'})
     result=controller._route(root,2,'E',returned,extractor,proposed.current_h,proposed.current_w)
     assert result.role=='W' and result.parents==(1,2) and result.evidence_return is None
+    assert 'The extraction you asked for' in result.instruction
+    assert 'extractor can be wrong' in result.instruction
+    assert 'exact source originals and locations' in result.instruction
+    assert 'requested scope' in result.instruction and 'missing evidence' in result.instruction
+    assert all(f'inputs/parents/{step:03d}/conclusion.json' in result.instruction for step in (1,2))
     successor=next_job(root,result,3)
     actual={row['path']:row for row in successor['direct_materials']}
     assert all(actual[row['path']]==row for row in before)
     assert successor['worker_continuation']['requester_step']==1
     assert successor['worker_continuation']['advice_step']==2
     assert (root/'native-evidence/001/science-output.json').read_bytes()==original
+    assert successor['instruction']==result.instruction
     assert accepted_budget.read(root)['usage']['input_tokens']==60
     policy=c.settings(root,successor)
     plan=continuation.consultation_launch(root,successor,settings=policy,
@@ -114,6 +123,9 @@ def test_hypothesis_consultation_still_returns_same_requesting_worker(tmp_path):
     request=publish(root,worker,stage_intent='revise_h',consultation_question=QUESTION)
     route=controller._route(root,1,'W',request,worker,None,None)
     consultant=next_job(root,route,2)
+    assert 'next_action=wait' in consultant['role_purpose_instruction']
+    assert 'No new plan is required' in consultant['role_purpose_instruction']
+    assert 'cannot dispatch work' in consultant['role_purpose_instruction']
     advice=publish(root,consultant,next_action='wait',search_plan=None)
     returned=controller._route(root,2,'H',advice,consultant,route.current_h,route.current_w)
     successor=next_job(root,returned,3)

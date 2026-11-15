@@ -179,7 +179,7 @@ def test_current_owner_retains_prevalidated_pending_control_metadata(tmp_path, m
             execution_recovery.pending(root)
     else:
         assert execution_recovery.pending(root)
-        assert execution_recovery.pending(root,unknown_only=True)
+        assert not execution_recovery.pending(root,live_only=True)
         assert not execution_recovery.pending(root,ignore=(1,'original'))
 
 
@@ -200,7 +200,7 @@ def test_resume_intent_without_managed_row_is_accepted_before_original_file(tmp_
         assert not (root/reference['path']).exists()
         _forbid_discovery(patch)
         assert execution_recovery.pending(root)
-        assert execution_recovery.pending(root,unknown_only=True)
+        assert not execution_recovery.pending(root,live_only=True)
         assert not execution_recovery.pending(root,ignore=(1,call))
         assert execution_recovery.latest(root,1,call) == value
         assert not (root/reference['path']).exists() and (root/accepted.HEAD).read_bytes() == before
@@ -212,7 +212,7 @@ def test_resume_intent_without_managed_row_is_accepted_before_original_file(tmp_
     running = dict(value,phase='status',row=dict(call_id=call,status='unknown'),native_state='running')
     running_ref = dict(path=f'{execution_recovery.DIRECTORY}/001/{call}/000002.json')
     execution_recovery._publish_fact(root,head,1,call,running_ref,running)
-    assert execution_recovery.pending(root) and not execution_recovery.pending(root,unknown_only=True)
+    assert execution_recovery.pending(root) and execution_recovery.pending(root,live_only=True)
     head = accepted.read(root)
     terminal = dict(value,phase='terminal',row=dict(call_id=call,status='known_failed'))
     terminal_ref = dict(path=f'{execution_recovery.DIRECTORY}/001/{call}/000003.json')

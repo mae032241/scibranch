@@ -66,14 +66,22 @@ def test_async_original_call_reconciles_without_collect_or_resubmit(tmp_path,mon
     current,path=advance(root,'composed_execution:fixture',dict(options,terminal_status='known_failed' if terminal=='known_success' else 'known_success'))
     assert cli('query','--call-id',call,config_file=path)['state']=='running'
     assert cli('reconcile','--call-id',call,config_file=path,expected=2)['status']=='running'
-    package=c.workspace(root,2)/'code/replay';package.write_bytes(b'not accepted while running')
-    assert cli('run','--payload',package,'--new-plan','--research',research_path(root,'2'),config_file=path,expected=2)['call_id']==call
+    directory=e.Records(old).directory(call)
+    originals={directory/name:(directory/name).read_bytes()
+        for name in ('accepted.json','backend-accepted.json','submission.json')}
+    original_config=projection(root,old).read_bytes()
+    assert e.original_configuration(current,call)==old
+    looked_up=cli('lookup','--call-id',call,config_file=path)
+    assert looked_up['call_id']==call and looked_up['state']=='running'
     assert len(e.Records(current).calls())==1
+    assert all(original.read_bytes()==data for original,data in originals.items())
+    assert projection(root,old).read_bytes()==original_config
     e.load(old).complete(call)
     assert cli('query','--call-id',call,config_file=path)['state']==('succeeded' if terminal=='known_success' else 'failed')
     assert not (e.Records(old).directory(call)/'execution-observation.json').exists()
     assert cli('reconcile','--call-id',call,config_file=path)['status']==terminal
     observed=e.Records(old).directory(call)/'execution-observation.json';before=observed.read_bytes()
+    (e.Records(old).root/'forbid-backend-reads').write_text('Use the accepted original projection without another backend query.')
     assert cli('reconcile','--call-id',call,config_file=path)['status']==terminal
     assert observed.read_bytes()==before and len(e.Records(current).calls())==1
     assert cli('collect','--call-id',call,config_file=path,expected=2)['status']=='unavailable'

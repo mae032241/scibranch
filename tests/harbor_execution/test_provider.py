@@ -153,7 +153,8 @@ def test_admission_and_lost_reply_reconcile_same_call_without_resubmission(tmp_p
     backend.lose_reply = True
     backend.before_launch = lambda call: pytest.fail("dispatch intent must precede Docker effects") if not (
         adapter.records.directory(call) / "harbor-dispatch.json").exists() else None
-    assert dispatch(adapter, prepared, accepted) == (prepared.name, "unknown")
+    with pytest.raises(BackendError, match="private transport target"):
+        dispatch(adapter, prepared, accepted)
     assert (adapter.records.directory(prepared.name) / "harbor-dispatch.json").exists()
     assert adapter.lookup_submission(prepared) == (prepared.name, "running")
     assert adapter.submit(prepared) == (prepared.name, "running")
@@ -165,6 +166,22 @@ def test_admission_and_lost_reply_reconcile_same_call_without_resubmission(tmp_p
     adapter.dispatch_lease(accepted)
     assert adapter.submit(prepared) == (prepared.name, "unknown")
     assert len(backend.launches) == 1
+
+
+@pytest.mark.parametrize("operation", ["status_details", "cancel_original"])
+def test_backend_failure_reaches_operation_owner_without_erasing_original(tmp_path, registered, monkeypatch, operation):
+    _, adapter, backend, prepared, accepted = case(tmp_path, registered)
+    dispatch(adapter, prepared, accepted)
+    original = (adapter.records.directory(prepared.name) / "harbor-dispatch.json").read_bytes()
+    failure = BackendError("synthetic original Docker response unavailable")
+    def failed(*args, **kwargs):
+        raise failure
+    monkeypatch.setattr(backend, "state" if operation == "status_details" else "cancel", failed)
+    with pytest.raises(BackendError) as caught:
+        getattr(adapter, operation)(prepared.name)
+    assert caught.value is failure
+    assert len(backend.launches) == 1
+    assert (adapter.records.directory(prepared.name) / "harbor-dispatch.json").read_bytes() == original
 
 
 def test_call_owner_loads_acceptance_once_and_validation_is_pure(tmp_path, registered, monkeypatch):
@@ -374,6 +391,11 @@ def test_recovery_adopts_atomic_final_after_interrupted_collection(tmp_path, reg
     backend.after_read = interrupted
     result = adapter.result(prepared.name)
     assert result["status"] == "unknown" and "Output transfer is unavailable" in result["note"]
+    assert "host response lost after atomic transfer" in result["public_error"]["diagnostic"]
+    assert result["public_error"]["code"] == "BackendError"
+    assert result["native_state"] == "succeeded" and result["returncode"] == 0
+    retained = adapter.result(prepared.name)
+    assert retained["public_error"] == result["public_error"]
     assert adapter.status(prepared.name) == "succeeded"
     adapter.collect_original(prepared.name)
     assert adapter.result(prepared.name)["status"] == "known_success"

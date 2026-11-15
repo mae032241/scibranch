@@ -33,7 +33,12 @@ def test_all_roles_have_one_lineage_brief_and_exact_scientific_return(tmp_path):
         assert job['lineage_projection_version']==1
         assert 'lineage' in view and 'history' not in view and 'search' not in view
         assert 'implementation_options' not in view
-        assert len(written(view['lineage']))<=4096
+        envelope=view['lineage']
+        limit=(history.MAX_HANDOFF_PREVIEW_BYTES if 'research_preview' in envelope
+            else history.MAX_BRIEF_BYTES)
+        assert len(written(envelope))<=limit
+        navigation={key:value for key,value in envelope.items() if key!='research_preview'}
+        assert len(written(navigation))<=history.MAX_BRIEF_BYTES
         assert c.read_scientific_output(record/'science-output.json')['scientific_result'] == 'Complete original scientific text '*30
         assert c.validate(work)['summary']=='A contribution'
 

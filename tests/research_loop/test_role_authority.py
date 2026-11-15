@@ -81,7 +81,7 @@ def test_ordinary_a_advice_does_not_replace_an_explicit_host_question(tmp_path,s
     # Even identical authored advice is not a binding W task proposal.
     assert 'decision_context' not in job and job['instruction']==instruction
     assert view['question'].startswith(instruction+'\n') and view['question'].count(instruction)==1
-    assert view['question'].count('Own research and adapt in this W session.')==1
+    assert view['question'].count('This is your research session.')==1
     assert 'inputs/parents/002/conclusion.json' in [row['path'] for row in job['direct_refs']]
 
 

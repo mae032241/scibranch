@@ -178,11 +178,12 @@ def test_registered_unknown_measurement_and_failed_unknown_execution_keep_distin
     assert facts[0]['status'] == 'unknown' and 'execution' not in facts[0]
     directory = e.Records(config).directory(unknown)
     before = {directory/name: (directory/name).read_bytes()
-        for name in ('accepted.json', 'completed.json', 'submission.json')}
+        for name in ('accepted.json', 'completed.json', 'submission.json', 'remote-terminal.json')}
+    # Revisit this exact accepted identity without creating a new run request.
     assert e.main(['--config', str(c.workspace(root, 2) / 'work/experiment-config.json'),
-        'run', '--payload', str(source), '--new-plan', '--research', research_path(root, '2')]) == 2
+        'query', '--call-id', unknown]) == 0
     repeated = json.loads(capsys.readouterr().out)
-    assert repeated['status'] == 'unknown' and repeated['call_id'] == unknown
+    assert repeated['state'] == 'unknown' and repeated['call_id'] == unknown
     assert len(e.Records(config).calls()) == 1 and submissions == [unknown]
     assert e.Records(config).accepted(unknown) == accepted
     assert all(path.read_bytes() == data for path, data in before.items())

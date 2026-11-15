@@ -115,7 +115,8 @@ def recover_preflight(root, operation):
                 or intent.get('initial_result',{}).get('status')!='engineering_error'
                 or intent['initial_result'].get('cleanup_confirmed') is not True):
             return None
-        result=dict(status='engineering_error',note='audit_recovery_preflight_not_dispatched',cleanup_confirmed=True)
+        result=dict(status='engineering_error',note='audit_recovery_preflight_not_dispatched',cleanup_confirmed=True,
+            **(dict(diagnostic=intent['initial_result']['diagnostic']) if 'diagnostic' in intent['initial_result'] else {}))
         _save(outcome,dict(intent_ref=c.record_ref(path),process_ref=None,**result))
         from . import accepted_budget
         accepted_budget.finish_audit(root,operation)
@@ -130,39 +131,46 @@ def run(root, spec, source, request, seconds, *, on_process=None, author_require
     deadline = deadline if deadline is not None else time.clock_gettime(time.CLOCK_BOOTTIME) + seconds
 
     def call(item, callback, *, retry=False):
+        phase_request = dict(item, phase='audit')
+        diagnostics, record_diagnostic = delivery._diagnostic_recorder(root, spec, phase_request)
         if deadline-time.clock_gettime(time.CLOCK_BOOTTIME)<=0:
-            return dict(status='engineering_error',note='audit_transport_timeout',cleanup_confirmed=True)
+            record_diagnostic(dict(message='TimeoutError: original audit deadline expired before leaf dispatch'))
+            return dict(status='engineering_error',note='audit_transport_timeout',cleanup_confirmed=True,diagnostic=diagnostics[-1])
         try:
             if retry:
                 _save(directory/'dispatch.json',dict(intent_ref=c.record_ref(intent_path),operation_id=request['operation_id']))
             else:
                 from . import candidate_audit
                 candidate_audit.mark_dispatch(root,job,request['operation_id'])
-            value = delivery._call(spec, dict(item, phase='audit'),
+            value = delivery._call(spec, phase_request,
                 max(0, deadline-time.clock_gettime(time.CLOCK_BOOTTIME)), on_process=callback,
-                evidence=delivery.leaf_output(root))
+                evidence=delivery.leaf_output(root), on_diagnostic=record_diagnostic)
         except delivery.DeliveryUnresolved as error:
+            if not diagnostics:record_diagnostic(dict(message=type(error).__name__ + ': ' + error.code))
             if error.code == 'delivery_cleanup_unknown':
-                return dict(status='unknown', note=error.code, cleanup_confirmed=False)
+                return dict(status='unknown', note=error.code, cleanup_confirmed=False,diagnostic=diagnostics[-1])
             code = {'delivery_audit_timeout':'audit_transport_timeout',
                     'delivery_audit_capacity':'audit_output_capacity',
                     'delivery_audit_process_failed':'audit_process_failed','delivery_audit_process_unavailable':'audit_process_unavailable'}.get(error.code)
             if code is None:raise
-            return dict(status='engineering_error', note=code, cleanup_confirmed=True)
-        if (not isinstance(value, dict) or set(value)-{'diagnostic','recovery'} != {'status','operation_id','candidate_id','artifact_ref','note'}
-                or any(value.get(k) != request[k] for k in ('operation_id','candidate_id','artifact_ref'))
-                or value.get('recovery','none') not in {'none','author_repair','control_retry'}
-                or value.get('status') not in AUDIT_STATUSES or not isinstance(value.get('note'), str)
-                or len(value['note'].encode()) > 1024 or 'diagnostic' in value and (not isinstance(value['diagnostic'],str) or len(value['diagnostic'].encode())>4096)):
-            return dict(status='unclassified', note='audit_receipt_invalid', cleanup_confirmed=True)
-        return dict(status=value['status'], note=value['note'], cleanup_confirmed=True,recovery=value.get('recovery','none'),**(dict(diagnostic=value['diagnostic']) if 'diagnostic' in value else {}))
+            return dict(status='engineering_error', note=code, cleanup_confirmed=True,diagnostic=diagnostics[-1])
+        problem = delivery._reply_problem(value, request, AUDIT_STATUSES, optional={'diagnostic', 'recovery'})
+        if problem:
+            if value is not None or not diagnostics:record_diagnostic(dict(message=problem))
+            return dict(status='unclassified', note='audit_receipt_invalid', cleanup_confirmed=True,diagnostic=diagnostics[-1])
+        if not diagnostics and 'diagnostic' in value:record_diagnostic(dict(message=value['diagnostic']))
+        return dict(status=value['status'], note=value['note'], cleanup_confirmed=True,recovery=value.get('recovery','none'),
+            **(dict(diagnostic=diagnostics[-1]) if diagnostics else {}))
 
     directory = root / 'host-delivery/audit-recovery' / request['operation_id']
     intent_path, outcome_path = directory/'intent.json', directory/'outcome.json'
     if intent_path.exists():
         # The caller's original intent normally prevents this path on restart.
         # Still refuse to reconstruct a successful scratch audit for promotion.
-        return dict(status='unknown', note='audit_recovery_already_accepted', cleanup_confirmed=False), request, deadline
+        diagnostics, record_diagnostic = delivery._diagnostic_recorder(root, spec, dict(request, phase='audit'))
+        record_diagnostic(dict(message='An accepted audit retry already exists; its original outcome has not been collected by this call. Reconcile that exact original; no leaf was dispatched by this call.',
+            reference=intent_path.relative_to(root).as_posix()))
+        return dict(status='unknown', note='audit_recovery_already_accepted', cleanup_confirmed=False,diagnostic=diagnostics[-1]), request, deadline
     result = call(request, on_process)
     if result['status'] != 'engineering_error' or not result['cleanup_confirmed']:
         return result, request, deadline
@@ -171,7 +179,7 @@ def run(root, spec, source, request, seconds, *, on_process=None, author_require
     # Only framework transport failures have a pre-authorized control retry.
     # A provider declaration classifies diagnostics but cannot grant retries.
     if result['note'] not in CONTROL_CODES:
-        return dict(status='unclassified',note='audit_engineering_reason_unclassified',cleanup_confirmed=True),request,deadline
+        return dict(result,status='unclassified',note='audit_engineering_reason_unclassified'),request,deadline
     limits, meter = budget.snapshot(root), native.usage(root)
     settings = delivery._settings(root, job)
     policy=settings['delivery_policy']
@@ -208,6 +216,10 @@ def run(root, spec, source, request, seconds, *, on_process=None, author_require
         preflight=not (directory/'dispatch.json').exists()
         result=dict(status='engineering_error' if preflight else 'unknown',
             note='audit_recovery_preflight_failed' if preflight else 'audit_recovery_dispatch_unknown',cleanup_confirmed=preflight)
+        diagnostics, record_diagnostic = delivery._diagnostic_recorder(root, spec, dict(request, phase='audit'))
+        record_diagnostic(dict(message=type(error).__name__ + ': ' + str(error),
+            reference=(directory/'diagnostic.json').relative_to(root).as_posix()))
+        result['diagnostic'] = diagnostics[-1]
     _save(outcome_path, dict(intent_ref=c.record_ref(intent_path),process_ref=c.record_ref(directory/'process.json') if (directory/'process.json').exists() else None, **result))
     accepted_budget.finish_audit(root,request['operation_id'])
     return result, fresh, deadline

@@ -209,7 +209,10 @@ def test_managed_result_resumes_terminal_receipt_before_collected(tmp_path, inte
         return publish(call, filename, value)
     wrapper.records.publish = interrupt
     if interruption == 'exception':
-        assert wrapper.result(call)['status'] == 'unknown'
+        result=wrapper.result(call)
+        assert result['status'] == 'unknown' and result['native_state'] == 'succeeded'
+        assert result['public_error']['code'] == 'RuntimeError'
+        assert 'interrupted between terminal receipt and collected' in result['public_error']['diagnostic']
     else:
         child = multiprocessing.get_context('fork').Process(target=wrapper.result, args=(call,))
         child.start()
@@ -236,3 +239,18 @@ def test_managed_result_resumes_terminal_receipt_before_collected(tmp_path, inte
     assert [e.proof(item['local_path']) for item in receipt['outputs']] == originals
     assert json.loads((directory / 'collected.json').read_bytes())['outputs'] == receipt['outputs']
     assert backend.events.count('submit') == 1
+
+
+def test_managed_query_failure_preserves_real_cause_without_collect_or_resubmit(tmp_path, monkeypatch):
+    wrapper, backend, call, trace = _managed_receipt_case(tmp_path)
+    secret='token=synthetic-hidden-value'
+    def failed(*args, **kwargs):
+        raise RuntimeError('SSH response ended before terminal receipt; '+secret)
+    monkeypatch.setattr(wrapper,'_query',failed)
+    result=wrapper.result(call)
+    assert result['status']=='unknown'
+    assert result['public_error']['code']=='RuntimeError'
+    assert 'SSH response ended before terminal receipt' in result['public_error']['diagnostic']
+    assert secret not in json.dumps(result)
+    assert backend.events.count('submit')==1
+    assert not trace.exists()

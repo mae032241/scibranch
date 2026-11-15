@@ -273,11 +273,11 @@ def test_fresh_review_projection_uses_context_cadence_and_keeps_token_only_targe
     assert publish()['reason'] is None
 
 
-def test_shared_limits_and_unknown_usage_keep_priority_over_worker_review_cadence(review_producer):
+def test_shared_limits_keep_priority_and_unknown_usage_retains_worker_review_cadence(review_producer):
     state, publish = review_producer
     state['unknown'] = True
-    assert publish()['reason'] == 'shared_usage_unknown'
-    state['unknown'] = False
+    assert publish()['reason'] == 'worker_context_review_due'
+    assert state['unknown'] is True
     state['observed_tokens'] = state['limits']['max_tokens']
     assert publish()['reason'] == 'reserve_reached'
     state['observed_tokens'] = 14

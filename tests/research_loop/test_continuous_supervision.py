@@ -160,7 +160,6 @@ def test_real_admission_refuses_new_work_but_cli_can_query_and_collect_original(
             assert identity==call_id;operations.append('collect');return []
     adapter=OriginalProvider()
     monkeypatch.setattr(experiments.Records,'calls',lambda self:[])
-    monkeypatch.setattr(experiments,'_pending_dispatch',lambda *args:None)
     records=experiments.Records(config)
     # The real preflight rejects before adapter.prepare or call acceptance.
     with pytest.raises(experiments._AdmissionReviewRequired,match='worker_direction_review_due'):

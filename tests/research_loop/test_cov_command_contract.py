@@ -39,7 +39,8 @@ def test_other_admission_errors_keep_unresolved_classification(wrapper, capsys):
         '--parent-plan', 'absent-candidate']) == 2
     result = json.loads(capsys.readouterr().out)
     assert result['status'] == 'unresolved'
-    assert result['note'] == 'Execution request could not be resolved; check declared inputs and preserve any original call'
+    assert result['note'].startswith('Execution request could not be resolved; check declared inputs and preserve any original call:')
+    assert 'ValueError: parent_plan_unresolved' in result['note']
     assert 'accepted' not in result and wrapper.accepted() == [] and wrapper.calls() == b''
 
 

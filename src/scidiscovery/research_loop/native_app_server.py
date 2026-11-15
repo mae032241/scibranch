@@ -455,13 +455,15 @@ class Transport:
             self.send(dict(id=identity, method='turn/steer', params=dict(threadId=self.thread,
                 expectedTurnId=self.turn, input=[dict(type='text', text=request['payload'])],
                 clientUserMessageId=request['input_id'])))
-        except (OSError, ValueError):
+        except (OSError, ValueError) as error:
             self.input_pending.pop(identity, None)
-            self.emit(Inbox.receipt(request, 'unknown'))
+            self.emit(Inbox.receipt(request, 'unknown',public_error=exception_diagnostic(error)))
 
     def finish_inputs(self):
         for request in self.input_pending.values():
-            self.emit(Inbox.receipt(request, 'unknown'))
+            self.emit(Inbox.receipt(request, 'unknown',public_error=dict(code='steer_acknowledgement_missing',
+                diagnostic='The original turn/steer advice has no matching native acknowledgement before transport closure. '
+                    'This concerns only advice delivery; it does not establish failure of the main native turn.')))
         self.input_pending.clear()
 
     def initialize(self):
@@ -534,8 +536,12 @@ class Transport:
                 else:
                     error = message.get('error')
                     code = error.get('code') if isinstance(error, dict) else None
+                    if type(code) is not int or not -(2**31)<=code<2**31:code=None
                     rejected = type(code) is int and code in {-32700, -32600, -32601, -32602}
                     self.emit(Inbox.receipt(request, 'unavailable' if rejected else 'unknown',
+                        public_error=dict(code='steer_rpc_response_unverified',
+                            diagnostic=f'The original turn/steer response has native RPC code {code} and no matching turn acknowledgement. '
+                                'No safe public provider message was supplied; the main native turn remains independent.'),
                         **(dict(not_submitted=True) if rejected else {})))
                 return
             if message.get('id') != self.stage:
@@ -544,7 +550,8 @@ class Transport:
                 error=message['error'];code=error.get('code') if isinstance(error,dict) else None
                 if type(code) is not int or not -(2**31)<=code<2**31:code=None
                 self.emit(dict(type='error',rpc_rejection=dict(code=code,stage=self.stage,
-                    not_accepted=self.stage<3 or code in {-32700,-32600,-32601,-32602})))
+                    not_accepted=self.stage<3 or code in {-32700,-32600,-32601,-32602}),
+                    message=f'Native RPC rejected the original request with code {code}, stage {self.stage}; no safe public provider message was supplied.'))
                 raise ValueError('Native RPC submission response unavailable')
             if not isinstance(message.get('result'),dict):
                 raise ValueError('Native RPC submission response unavailable')
@@ -681,11 +688,12 @@ class Transport:
     def close(self):
         if self.final is not None:self.final.close();self.final=None
 
-    def diagnostic(self, phase, code):
+    def diagnostic(self, phase, code, *, error=None):
         selected=dict(phase=phase,code=code,
             original_call_state='terminal' if self.finished else
                 'unknown' if self.turn_submission_possible else 'not_submitted',
             thread_bound=self.thread is not None,turn_bound=self.turn is not None)
+        if error is not None:selected['public_error']=exception_diagnostic(error)
         self.emit(dict(type='transport.diagnostic',diagnostic=selected))
 
     def _bind_turn(self, turn):
@@ -760,7 +768,7 @@ def run(argv, prompt, *, output=sys.stdout, input_path=None):
         return 0 if transport.completed else 1
     except Exception as error:
         error._scid_transport_stage=phase
-        transport.diagnostic(phase,diagnostic_code(error))
+        transport.diagnostic(phase,diagnostic_code(error),error=error)
         error._scid_diagnostic_emitted=True
         raise
     finally:
@@ -776,7 +784,7 @@ def run(argv, prompt, *, output=sys.stdout, input_path=None):
             process.stdout.close()
         except Exception as error:
             error._scid_transport_stage='native_cleanup'
-            transport.diagnostic('native_cleanup',diagnostic_code(error))
+            transport.diagnostic('native_cleanup',diagnostic_code(error),error=error)
             error._scid_diagnostic_emitted=True
             raise
 
@@ -794,14 +802,40 @@ def diagnostic_code(error):
     return codes.get(str(error),'native_io_error' if isinstance(error,OSError) else 'native_projection_invalid')
 
 
+def exception_diagnostic(error):
+    """Expose actual safe exception scalars from the standalone shim.
+
+    Do not stringify arbitrary errors: their args can contain a request, prompt,
+    launch declaration or provider body. The outer owner applies its existing
+    public cleaner to this small diagnosis before any role consumes it.
+    """
+    kind=type(error).__name__
+    note=kind;result=dict(code=kind)
+    if isinstance(error,OSError) and type(error.errno) is int:
+        note+=f': errno={error.errno}: {os.strerror(error.errno)}'
+    elif isinstance(error,json.JSONDecodeError):
+        note+=f': {error.msg[:256]} at line {error.lineno}, column {error.colno}'
+    elif isinstance(error,KeyError) and error.args and isinstance(error.args[0],str) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,79}',error.args[0]):
+        note+=f': required native field {error.args[0]} is unavailable'
+    elif isinstance(error,subprocess.TimeoutExpired) and type(error.timeout) in (int,float):
+        note+=f': subprocess exceeded {error.timeout} seconds'
+    elif isinstance(error,subprocess.CalledProcessError) and type(error.returncode) is int:
+        result['returncode']=error.returncode
+        note+=f': subprocess exited with code {error.returncode}'
+    else:
+        note+=': no safe scalar exception message is available; inspect the original transport diagnostic without replaying the call'
+    result['diagnostic']=note
+    return result
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ['--']: argv = argv[1:]
     try:
         return run(argv, sys.stdin.read(), input_path=os.environ.get(INPUT_ENV))
     except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
-        # Only fixed stages/codes are published; exception strings may contain
-        # native request bodies, config bindings, or paths and are never printed.
+        # Keep real exception type and safe scalars. Arbitrary exception args
+        # may contain native request bodies and are never printed.
         stage=getattr(error,'_scid_transport_stage','launch_or_declaration')
         if stage not in {'initialization_submit','event_projection','initialization_response','thread_response',
                 'turn_response','rpc_response','turn_completion','turn_start_notice','assistant_or_compaction',
@@ -811,8 +845,9 @@ def main(argv=None):
             print(json.dumps(dict(type='transport.diagnostic',diagnostic=dict(
                 phase='launch_or_declaration',code=code,
                 original_call_state='not_submitted' if getattr(error,'_scid_never_submitted',False) else 'unknown',
-                thread_bound=False,turn_bound=False)),separators=(',',':')),flush=True)
-        print('Native app-server transport diagnostic: '+json.dumps(dict(error_stage=stage,error_code=code)),file=sys.stderr)
+                thread_bound=False,turn_bound=False,public_error=exception_diagnostic(error))),separators=(',',':')),flush=True)
+        print('Native app-server transport diagnostic: '+json.dumps(dict(error_stage=stage,error_code=code,
+            public_error=exception_diagnostic(error))),file=sys.stderr)
         return 1
 
 

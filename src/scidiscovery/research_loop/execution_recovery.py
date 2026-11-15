@@ -445,7 +445,10 @@ def _unfinished(root,head):
         yield (step,call), (dict(row=fact['row'],native_state=None) if value is None else value)
 
 
-def pending(root,*,unknown_only=False,ignore=None):
+def pending(root,*,live_only=False,ignore=None):
+    """Report unfinished calls; live_only keeps only a latest pending native state.
+
+    An unknown call without such a state is a retained fact, not a live owner."""
     from scidiscovery.operations.execution import PENDING_EXECUTION_STATES
     from . import accepted_budget
     for key,value in _unfinished(root,accepted_budget.read(root)):
@@ -453,7 +456,7 @@ def pending(root,*,unknown_only=False,ignore=None):
         row=value.get('row')
         if row is None or row['status']=='unknown':
             from scidiscovery.operations.execution import execution_status
-            if not unknown_only or execution_status(value.get('native_state')) not in PENDING_EXECUTION_STATES:
+            if not live_only or execution_status(value.get('native_state')) in PENDING_EXECUTION_STATES:
                 return True
     return False
 
@@ -464,7 +467,7 @@ def create(root,step):
         raise ValueError('Inherited calls require reconciliation at their exact original instance')
     job,_,seal,sha=history._source(root,step)
     if job['role']!='W' or not seal.get('observations'):raise ValueError('Recovery requires an exact sealed W observation')
-    old=c.read(root/seal['observations']['path']);created=[];unresolved=[]
+    old=c.read(root/seal['observations']['path']);created=[];unresolved=[];public_errors=[]
     for row in old.get('managed_calls',[]):
         if row['status']!='unknown':continue
         path=root/DIRECTORY/f'{step:03d}'/(row['call_id']+'.json')
@@ -485,9 +488,17 @@ def create(root,step):
         retired=e.retirement(config,row['call_id'])
         if retired is None and not (directory/'execution-observation.json').exists():
             if not config['execution_interface']['capabilities']['query']:
-                unresolved.append(row['call_id']);continue
+                unresolved.append(row['call_id'])
+                public_errors.append(dict(call_id=row['call_id'],public_error=dict(code='original_query_unavailable',
+                    diagnostic='The original interface cannot query this accepted call; terminal evidence remains unverified.')))
+                continue
+            # The observation owner reuses cached accepted facts or queries once.
+            # Do not query the provider here before that owner's acceptance.
             if e.record_observation(config,e.load(config),row['call_id']) is None:
-                unresolved.append(row['call_id']);continue
+                unresolved.append(row['call_id'])
+                public_errors.append(dict(call_id=row['call_id'],public_error=
+                    dict(code='original_terminal_unverified',diagnostic='Same-call reconciliation retained no verified terminal observation for this original call.')))
+                continue
         current=c.accept_recovery_call(root,job,row['call_id'])
         if current['status']=='unknown':raise ValueError('Original recovery terminal is unverified')
         value=dict(source_step=step,seal_ref=sha,old_row=row,row=current)
@@ -501,7 +512,7 @@ def create(root,step):
         observed=directory/'execution-observation.json'
         if observed.exists():e._cleanup_terminal_code_export(config,row['call_id'],c.read(observed))
     return dict(status='execution_recovered' if created and not unresolved else 'execution_recovery_pending',
-        recovered=len(created),unresolved=len(unresolved),qualification='Original execution or permanent non-submission facts only; old scientific conclusions and reservation counts are unchanged.')
+        recovered=len(created),unresolved=len(unresolved),unresolved_calls=public_errors,qualification='Original execution or permanent non-submission facts only; old scientific conclusions and reservation counts are unchanged.')
 
 
 def project_records(root,records,refs,*,sources=()):

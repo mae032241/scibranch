@@ -51,7 +51,9 @@ def test_worker_audit_fault_is_preserved_without_unchanged_retry(tmp_path,monkey
         return dict(cov_delivery._reply(dict(request,phase='audit'),'engineering_error',code),diagnostic='Original bounded diagnostic')
     monkeypatch.setattr(delivery,'_call',fault)
     result,returned,_=audit_recovery.run(tmp_path,{},None,request,5)
-    assert result==dict(status='engineering_error',note=code,diagnostic='Original bounded diagnostic',cleanup_confirmed=True,recovery='author_repair')
+    assert result==dict(status='engineering_error',note=code,
+        diagnostic=f"operation_id={request['operation_id']}; phase=audit\nOriginal bounded diagnostic",
+        cleanup_confirmed=True,recovery='author_repair')
     assert len(calls)==1 and returned==request
     assert not (tmp_path/'host-delivery/audit-recovery').exists()
 

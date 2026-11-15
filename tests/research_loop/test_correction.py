@@ -39,6 +39,70 @@ def test_current_ordinary_advice_cannot_create_a_progress_gate(scene):
 
 
 @pytest.fixture
+def assessment_projection(scene,monkeypatch):
+    """Supply accepted historical judgments to the control projector only."""
+    from types import SimpleNamespace
+    from scidiscovery.research_loop import configuration_updates, history, originals
+    rows={};events=[]
+    settings=dict(c.settings(scene),correction_policy=dict(review_after=1,pause_after=1))
+    monkeypatch.setattr(configuration_updates,'current',lambda root:settings)
+    monkeypatch.setattr(c,'settings',lambda *args:settings)
+    monkeypatch.setattr(c.guidance,'advisory_assessment',lambda job:False)
+    monkeypatch.setattr(c,'scientific_field',lambda job,payload,field:payload.get(field))
+    monkeypatch.setattr(originals,'source_sequence',lambda root,before:[
+        SimpleNamespace(step=step) for step in rows if step<before])
+    monkeypatch.setattr(originals,'source_record',lambda source,name:
+        scene/'native-evidence'/f'{source.step:03d}'/name)
+    monkeypatch.setattr(history,'_source',lambda root,step:rows[step])
+    monkeypatch.setattr(correction,'_view_events',lambda root:list(events))
+    def trigger(root,step,seal,reason,level):
+        return dict(step=step,seal_ref=dict(path=f'seal-{step}'),raw_ref=seal['raw_ref'],
+            reason=reason,level=level,trigger_id=f'{reason}-{level}-{step}')
+    monkeypatch.setattr(correction,'_trigger',trigger)
+    def add(step,verdict=None,request=None):
+        job=dict(step=step,role='H' if request else 'A',handoff_protocol=CURRENT,
+            correction_request=dict(trigger_id=request) if request else None)
+        payload=dict(next_action='experiment' if request else 'continue_w',
+            progress_assessment=dict(verdict=verdict))
+        seal=dict(raw_ref=dict(path=f'raw-{step}'),control_outcome={})
+        original=scene/'native-evidence'/f'{step:03d}'/'result-identity.json'
+        original.parent.mkdir(parents=True,exist_ok=True)
+        c.write(original,seal)
+        rows[step]=(job,payload,seal,dict(path=f'seal-{step}'))
+        return seal
+    return scene,events,add,trigger
+
+
+def test_unknown_assessments_retain_gaps_without_host_review_or_pause(assessment_projection):
+    root,_,add,_=assessment_projection
+    for step in range(1,7):add(step,'unknown')
+    state=correction.project(root)
+    assert state['counters']==dict(no_progress=0,unknown=6)
+    assert state['triggers']==[] and state['review_request'] is None
+    assert state['current_pause'] is None and state['permit'] is None
+
+
+@pytest.mark.parametrize('verdict,reason,active',[
+    ('unknown','assessment_gap',False),('no_progress','no_progress_unresolved',True),
+])
+def test_historical_unknown_pause_keeps_originals_without_blocking_handoff(
+        assessment_projection,verdict,reason,active):
+    root,events,add,trigger=assessment_projection
+    first=add(1,verdict)
+    review=trigger(root,1,first,reason,'review')
+    events.append(dict(kind='trigger',trigger=review))
+    add(2,request=review['trigger_id'])
+    last=add(3,verdict)
+    pause=trigger(root,3,last,reason,'pause')
+    events.append(dict(kind='trigger',trigger=pause))
+    original=copy.deepcopy(events)
+    state=correction.project(root)
+    assert events==original and state['triggers']==[review,pause]
+    assert (state['current_pause'] is not None) is active
+    assert state['review_request'] is None
+
+
+@pytest.fixture
 def supplied_pause(scene,monkeypatch):
     """Test ACK mechanics against a supplied publisher projection, not an A verdict.
 

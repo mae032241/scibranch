@@ -601,7 +601,12 @@ class _AutomaticRecoveryUnavailable(continuation.ResumeUnavailable):
 
 
 def _recovery_status(error):
-    return getattr(error, 'status', 'output_repair_unavailable')
+    """Only an attempted output repair reports output_repair_unavailable.
+
+    Any other refused recovery keeps its own status, else the generic
+    recovery_unavailable status; its exact reason travels in result.reason.
+    """
+    return getattr(error, 'status', None) or 'recovery_unavailable'
 
 
 def _recovery_state(root, step, decision):
@@ -816,8 +821,6 @@ def _launch_limit(root, settings):
     if budget_limits.reached(limits['seconds_remaining']):
         return "wall_limit"
     observed = native.usage(root)
-    if observed.get('blocking_unknown_steps',observed['unknown_steps']):
-        return "usage_unknown"
     if budget_limits.reached(budget_limits.remaining(limits['max_tokens'],
             observed.get('accounted_tokens',observed['observed_tokens']))):
         return "token_limit"
@@ -925,10 +928,7 @@ def _unavailable_consultation_route(root, settings, completed, last, *, job, rec
             or schedule.get('source_intent_ref')!=contracts.record_ref(record/'native-intent.json')
             or schedule.get('task_ref')!=contracts.record_ref(root/'jobs'/f'{job["step"]:03d}.json')):
         return False
-    if (head['closeout'] is not None or head['final_return'] is not None
-            or head['active_audit'] is not None or head['unresolved_actions']
-            or head['delivery_preparation']['unresolved_ref'] is not None
-            or budget.execution_blocked(root)):
+    if head['closeout'] is not None or head['final_return'] is not None:
         return False
     original=source_facts['intent']
     if not continuation._native_failure_scope(job,original,outcome):return False
@@ -988,7 +988,7 @@ def _check_job(root, settings, step, role, parents, instruction, evidence_return
     return job
 
 
-def _route(root, step, role, result, job, current_h, current_w):
+def _route(root, step, role, result, job, current_h, current_w, *, audit_unavailable=False):
     instruction = result.get('route_reason', '')
     if guidance.advisory_assessment(job) and result.get('next_action') != 'continue_w':
         raise ValueError('Ordinary advisory A cannot dispatch scientific work or finalize')
@@ -1003,7 +1003,8 @@ def _route(root, step, role, result, job, current_h, current_w):
         if requester['role']!='W' or requester.get('stage_intent')!={'H':'revise_h','A':'review','E':'extract'}[role]:
             raise ValueError('Consultation requester differs from its authored route')
         return Route(role='W',parents=_parents(step if role=='H' else current_h,target['step'],step),
-            instruction=guidance.consultation_return(target['step'],step),
+            instruction=(guidance.extraction_return(step,target['step']) if role=='E'
+                else guidance.consultation_return(target['step'],step)),
             current_h=step if role=='H' else current_h,current_w=target['step'])
     bound = delivery_review.binding(job)
     if bound is not None:
@@ -1026,7 +1027,7 @@ def _route(root, step, role, result, job, current_h, current_w):
             record=execution.record(root,step)
             ended=checkpoint.stage_end(root,job,record) if (record/'stage-end.json').exists() else None
             context_handoff=ended is not None and ended['reason'] in {
-                'worker_context_review_due','worker_context_observation_unknown','worker_progress_review_due'}
+                'worker_context_review_due','worker_context_observation_unknown'}
         if result['stage_intent']=='handoff' or context_handoff:
             return Route(role='W',parents=_parents(current_h,step),instruction=instruction,
                 evidence_return=delivery_review.make('delivery_correction',step,1),
@@ -1071,7 +1072,7 @@ def _route(root, step, role, result, job, current_h, current_w):
         outcome=contracts.read(_record(root,step)/'result-identity.json')['control_outcome']
         intent=result['stage_intent']
         context_handoff=ended is not None and ended['reason'] in {
-            'worker_context_review_due','worker_context_observation_unknown','worker_progress_review_due'}
+            'worker_context_review_due','worker_context_observation_unknown'}
         if intent=='handoff' or intent=='continue' and context_handoff:
             return Route(role='W',parents=_parents(current_h,step),instruction=guidance.worker_handoff(step,instruction),
                 current_h=current_h,current_w=current_w)
@@ -1098,7 +1099,7 @@ def _route(root, step, role, result, job, current_h, current_w):
         if action=='revise_h':
             return Route(role='H',parents=parents,instruction=instruction,current_h=current_h,current_w=current_w)
         if action=='audit':
-            repair=engineering.request(root,step)
+            repair=None if audit_unavailable else engineering.request(root,step)
             if repair is not None:
                 engineering.admit(root,repair,step+1)
                 return Route(role='W',parents=sorted(set([*parents,repair['source']['step']])),
@@ -1198,9 +1199,6 @@ def _continue_wait(root, step, job, result, next_role, target):
             raise ValueError('Wait continuation differs from its exact sealed source')
         return True
     if target != expected or (root / 'jobs' / f'{step + 1:03d}.json').exists():
-        return False
-    observed = native.usage(root)
-    if observed.get('blocking_unknown_steps', observed['unknown_steps']) or budget.execution_blocked(root):
         return False
     contracts.write(path, expected)
     return True
@@ -1323,7 +1321,7 @@ def _worker_led_final_required(job):
 def _terminal_route(root, settings, step, result, role, *, source_job=None):
     if result.get('next_action') in {'finish', 'deliver'} and role != 'A':
         raise ValueError('Only an independent A scientific assessment can finish or deliver research')
-    if role == 'H' and result.get('next_action') == 'wait' and not budget.execution_blocked(root):
+    if role == 'H' and result.get('next_action') == 'wait':
         return _start_budget_closeout(root, step, step + 1, 'H', 'scientific_wait')
     if (result.get('next_action') in {'finish', 'deliver'}
             and _worker_led_final_required(source_job if source_job is not None else dict(settings, role=role))):
@@ -1409,10 +1407,25 @@ class _StepAdvance:
     outcome: dict | None = None
 
 
-def _advance_step(root, settings, step, result, job, route, *, continue_wait):
+def _audit_followup_instruction(receipt):
+    """Return accepted audit limitations to an author without a new audit."""
+    error=(receipt or {}).get('public_error') or {}
+    cause=error.get('diagnostic') or (receipt or {}).get('diagnostic')
+    if not cause:
+        cause=('The exact original audit has no accepted outcome with verified terminal and cleanup facts. '
+            'Its completion and qualification remain unconfirmed.')
+    return ('Assess the retained candidate and this original audit limitation: '+cause+' '
+        'Use its exact original identity for any supported reconciliation; never rerun or resubmit that audit automatically. '
+        'Keep consumed budgets, missing evidence and qualification unchanged. Decide from the retained evidence whether to reject, reselect, request advice or wait within this task\'s existing choices.')
+
+
+def _advance_step(root, settings, step, result, job, route, *, continue_wait, audit_error=None):
     """Apply prospective admission gates to one accepted seal, in owner order."""
     scoped=delivery_review.scope(job) is not None
-    original=_route(root,step,route.role,result,job,route.current_h,route.current_w)
+    original=(_route(root,step,route.role,result,job,route.current_h,route.current_w,audit_unavailable=True)
+        if audit_error is not None else _route(root,step,route.role,result,job,route.current_h,route.current_w))
+    if audit_error is not None:
+        original=replace(original,instruction=original.instruction+' '+audit_error)
     scoped=scoped or (original.evidence_return or {}).get('kind') in delivery_review.KINDS
     correction.publish(root,step)
     following=correction.effective_route(root,step,result,job,original)
@@ -1426,12 +1439,6 @@ def _advance_step(root, settings, step, result, job, route, *, continue_wait):
     following,request=_supervision_route(step,result,following,
         facts=_supervision_facts(root,settings),source_job=job)
     following,refusal=role_share.effective_route(root,step,result,job,following,allow_repeat=wait_continued)
-    author_reason=(following.author_correction or {}).get('reason')
-    admission_refusal=refusal or (author_reason if author_reason in role_share.REFUSALS else None)
-    if admission_refusal is not None and budget.execution_blocked(root):
-        return _StepAdvance(following,None,_finish(root,settings,'waiting_execution',step,result,
-            reason='Original execution remains live or unknown; optional admission refused: '+admission_refusal,
-            next_role='H'))
     preserve_refusal=(scoped or job.get('purpose')=='worker_consultation'
         or route.role=='W' and result.get('stage_intent') in {'handoff','revise_h','review','extract'}
         or route.role=='W' and following.role=='W')
@@ -1502,10 +1509,6 @@ def _run(root, *, continue_wait=None):
                         correction_request=correction_request,author_correction=author_correction),
                     allow_repeat=True)
                 if share_stop is not None:
-                    if budget.execution_blocked(root):
-                        return _finish(root,settings,'waiting_execution',completed,last,
-                            reason='Original execution remains live or unknown; optional admission refused: '+share_stop,
-                            next_role='H')
                     route=role_share.reconsider(root,completed,job,route,share_stop)
                 role, parents = route.role, route.parents
                 instruction, evidence_return = route.instruction, route.evidence_return
@@ -1708,10 +1711,9 @@ def _run(root, *, continue_wait=None):
                         job=job,record=record,outcome=stopped)
                     if pause is not None:return pause
                     delivery = settings.get('delivery_policy')
-                    known = not native.usage(root).get('blocking_unknown_steps', native.usage(root)['unknown_steps'])
                     reason = stopped.get('stop_reason', '')
                     token_report = reason in {'closeout_protected_token_limit', 'token_limit'}
-                    known_budget_stop = (known and stopped.get('cleanup') == 'observed_group_cleaned'
+                    known_budget_stop = (stopped.get('cleanup') == 'observed_group_cleaned'
                         and reason in {'closeout_protected_time_limit', 'wall_limit', 'token_limit', 'closeout_protected_token_limit'})
                     if budget.final_a_barrier(root) is None:
                         if token_report or known_budget_stop:
@@ -1740,18 +1742,21 @@ def _run(root, *, continue_wait=None):
             final = _final_a_result(root, job, result)
             if final is not None:
                 return final
+            audit_error=None
             if role == 'A' and job.get('purpose')!='worker_consultation' and result.get('next_action') == 'audit':
                 from . import candidate_audit
                 audit_status = candidate_audit.execute(root, job, result)
-                if audit_status is not None:
-                    detail=(candidate_audit._outcome(root,step)['result'].get('diagnostic')
-                        if audit_status=='candidate_audit_originals_unavailable' else None)
-                    return _finish(root,settings,audit_status,step,result,reason=detail,next_role='A')
-                receipt=candidate_audit._outcome(root,step)['result']
-                if receipt['note'] == 'candidate_audit_reserve_unavailable':
+                outcome=candidate_audit._outcome(root,step)
+                receipt=(outcome or {}).get('result')
+                if audit_status in {'candidate_audit_unknown','candidate_audit_usage_unknown',
+                        'candidate_audit_originals_unavailable'}:
+                    audit_error=_audit_followup_instruction(receipt)
+                elif audit_status is not None:
+                    return _finish(root,settings,audit_status,step,result,next_role='A')
+                if audit_error is None and receipt['note'] == 'candidate_audit_reserve_unavailable':
                     return start_final(step, step+1, 'A', receipt['note'])
-                repair=engineering.request(root,step)
-                if repair is not None or receipt['status'] in {'engineering_error','unclassified'}:
+                repair=None if audit_error is not None else engineering.request(root,step)
+                if repair is not None or audit_error is None and receipt['status'] in {'engineering_error','unclassified'}:
                     if repair is None:
                         return _finish(root,settings,'candidate_audit_'+receipt['status'],step,result,reason=receipt['note'])
                     try:engineering.admit(root,repair,step+1)
@@ -1760,7 +1765,7 @@ def _run(root, *, continue_wait=None):
             advance=_advance_step(root,settings,step,result,job,
                 Route(role=role,parents=parents,instruction=instruction,evidence_return=evidence_return,
                     current_h=current_h,current_w=current_w,correction_request=correction_request,
-                    author_correction=author_correction),continue_wait=continue_wait)
+                    author_correction=author_correction),continue_wait=continue_wait,audit_error=audit_error)
         except semantic.ScientificAdmissionRefused as error:
             return _finish(root,settings,'role_admission_refused',step,result,
                 reason=error.reason,next_role=error.next_role)
@@ -1807,7 +1812,7 @@ def _closeout_accepted_slots(root, step):
     return dict(actual_submission=actual, a_recommended=recommendation, latest_a_step=summary['latest_a_step'])
 
 
-def _closeout_result(root, status, *, reason=None, step=None, read_only=False):
+def _closeout_result(root, status, *, reason=None, step=None, read_only=False, diagnostic=None):
     state = budget.closeout_state(root)
     query_limits = budget.status_snapshot(root) if read_only else None
     begin = state['begin']
@@ -1942,6 +1947,8 @@ def _closeout_result(root, status, *, reason=None, step=None, read_only=False):
         result['control_selection'] = screened
     if reason is not None:
         result['reason'] = reason
+    if diagnostic is not None:
+        result['diagnostic'] = diagnostic
     if step is not None:
         result['attempt_step'] = step
     return result
@@ -1966,8 +1973,7 @@ def _closeout_funds(root, *, preparation_seconds=0., step=None, author_required=
     floor = budget.closeout_floor(settings, preparation_seconds=preparation_seconds)
     additional = int(author_required and not (step is not None and (root / 'jobs' / f'{step:03d}.json').exists()))
     author = policy['closeout_a'] if author_required else dict(max_observed_tokens=0,max_seconds=0)
-    return (not meter.get('blocking_unknown_steps',meter['unknown_steps'])
-        and not budget_limits.reached(budget_limits.remaining(limits['max_tokens'],
+    return (not budget_limits.reached(budget_limits.remaining(limits['max_tokens'],
             meter.get('accounted_tokens',meter['observed_tokens'])))
         and (limits['seconds_remaining'] is None
             or limits['seconds_remaining'] >= author['max_seconds'] + floor['seconds'])
@@ -2003,7 +2009,8 @@ def _final_a_result(root, job, result):
     try:
         delivery.prepare_binding(root, job, result)
     except (delivery.PreparationUnavailable, delivery.DeliveryUnresolved) as error:
-        return _closeout_result(root, 'closeout_unresolved', reason=error.code, step=job['step'])
+        return _closeout_result(root, 'closeout_unresolved', reason=error.code, step=job['step'],
+            diagnostic=getattr(error,'diagnostic',None))
     return _run_delivery_actions(root, job, result)
 
 
@@ -2012,18 +2019,13 @@ def _resume_final(root, begin):
         return False
     events,_ = budget._events(root)
     raised = budget._threshold_raised(events,begin['seq'])
-    if not raised or budget.execution_blocked(root) or _launch_limit(root,contracts.settings(root)) is not None:
+    if not raised or _launch_limit(root,contracts.settings(root)) is not None:
         return False
     if (root/'pause.request').exists() or correction.gate(root,begin['source_cutoff']) is not None:
         return False
     record = _record(root,begin['first_step'])
     if (record/'native-intent.json').exists() and not (record/'result-identity.json').exists():
         return False  # Finish/collect this exact original A first.
-    state = budget.closeout_state(root)
-    actions = [row for row in state['actions'] if row['intent']['seq'] > begin['seq']]
-    if state['unresolved_operations'] or actions and (actions[-1]['outcome'] is None or
-            actions[-1]['intent']['action_kind'] == 'submit' and actions[-1]['outcome']['result']['status'] == 'confirmed'):
-        return False
     from . import accepted_budget
     first = max(begin['first_step'],accepted_budget.read(root)['max_local_step'])+1
     cursor = begin['resume_cursor']
@@ -2084,8 +2086,6 @@ def _run_final(root, begin, *, sources=None):
     final = budget.final_a_barrier(root)
     if final is not None:
         return _collect_final_a(root, final)
-    if budget.execution_blocked(root):
-        return _closeout_result(root, 'exported_unsubmitted', reason='original_execution_unresolved')
     if (root / 'pause.request').exists() or correction.gate(root, begin['source_cutoff']) is not None:
         return _closeout_result(root, 'exported_unsubmitted', reason='original_pause_requires_release')
     step = begin['first_step']
@@ -2150,6 +2150,8 @@ def _run_final(root, begin, *, sources=None):
                 sources = delivery.catalogue_sources(root, nodes, job=prospective_job)
             except delivery.DeliveryUnresolved as error:
                 instruction += ' Candidate originals are unavailable: ' + error.code + '.'
+                if getattr(error,'diagnostic',None) is not None:
+                    instruction += ' '+error.diagnostic
         try:
             if sources is not None:
                 if settings.get('selection_policy') is not None:
@@ -2208,8 +2210,6 @@ def _start_closeout(root, cutoff, first_step, reason, *, export_only=False, auth
         return _start_budget_closeout(root, cutoff, first_step, 'A', reason)
     if (root / 'jobs' / f'{first_step:03d}.json').exists():
         return _closeout_result(root, 'retained_job_conflict', reason='Closeout cannot replace a prepared scientific task', step=first_step)
-    if budget.execution_blocked(root):
-        return _closeout_result(root, 'closeout_blocked', reason='Original execution remains live or unknown')
     if (root / 'pause.request').exists() or correction.gate(root, cutoff) is not None:
         return _closeout_result(root, 'closeout_blocked', reason='Original pause requires its existing release or exact ack')
     # The cutoff consists of accepted seals; admission consumes their saved facts.
@@ -2230,7 +2230,8 @@ def _start_closeout(root, cutoff, first_step, reason, *, export_only=False, auth
             # Retain the failure without converting a transient preparation
             # problem into permanent operator export authorization.
             delivery.preparation_failure(root, error.code, nodes)
-            return _closeout_result(root, 'closeout_preparation_unavailable', reason=error.code)
+            return _closeout_result(root, 'closeout_preparation_unavailable', reason=error.code,
+                diagnostic=getattr(error,'diagnostic',None))
         preparation = budget.snapshot(root)['advance_seconds'] - at
         use_model = (authorization_step is not None
                      or _closeout_funds(root, preparation_seconds=preparation, author_required=authorization_step is None))
@@ -2266,7 +2267,8 @@ def _run_delivery_actions(root, job, result):
         try:
             binding = delivery.binding(root, job, result)
         except delivery.DeliveryUnresolved as error:
-            return _closeout_result(root, 'closeout_unresolved', reason=error.code)
+            return _closeout_result(root, 'closeout_unresolved', reason=error.code,
+                diagnostic=getattr(error,'diagnostic',None))
         kind = 'submit'
     direct = budget.direct_delivery_scope(state['begin'], binding['decision'], binding)
     successor = root / 'jobs' / f'{job["step"]+1:03d}.json'
@@ -2278,13 +2280,12 @@ def _run_delivery_actions(root, job, result):
         try:
             intent = budget.accept_action(root, kind, binding['operation_id'], binding['decision'], binding,
                                           policy['submit_seconds' if kind == 'submit' else 'confirm_seconds'])
+        except budget.DeliveryBlocked as error:
+            return _closeout_result(root, 'delivery_unknown', reason=str(error) + '; never resubmit')
         except budget.NodeBudgetUnavailable:
-            meter = native.usage(root)
             accepted_actions = [row for row in budget.closeout_state(root)['actions']
                                 if row['intent']['decision'] == binding['decision']]
-            if (not direct and not accepted_actions and budget.final_a_barrier(root) is None
-                    and not meter.get('blocking_unknown_steps', meter['unknown_steps'])
-                    and not budget.execution_blocked(root)):
+            if not direct and not accepted_actions and budget.final_a_barrier(root) is None:
                 return _closeout_result(root, 'closeout_budget_unavailable', reason='final_author_required')
             if (direct or budget.final_a_barrier(root) is not None) and accepted_actions:
                 return _closeout_result(root, 'delivery_unknown', reason='Original operation is unverified; '
@@ -2309,7 +2310,6 @@ def _repair_funds(root, *, limits=None):
     settings=configuration_updates.current(root)
     limits=budget.snapshot(root) if limits is None else limits
     meter=native.usage(root)
-    if budget.execution_blocked(root) or meter.get('blocking_unknown_steps',meter['unknown_steps']):return False
     worker=(settings.get('node_budget_policy') or {}).get('W')
     if worker is None:return False
     available=budget.execution_available(root,dict(role='W'),limits,meter)
@@ -2331,9 +2331,11 @@ def _run_direct_delivery(root, begin):
     try:
         delivery.prepare_binding(root,job,result)
     except delivery.PreparationUnavailable as error:
-        return _closeout_result(root,'closeout_preparation_unavailable',reason=error.code,step=step)
+        return _closeout_result(root,'closeout_preparation_unavailable',reason=error.code,step=step,
+            diagnostic=getattr(error,'diagnostic',None))
     except delivery.DeliveryUnresolved as error:
-        return _closeout_result(root,'closeout_unresolved',reason=error.code,step=step)
+        return _closeout_result(root,'closeout_unresolved',reason=error.code,step=step,
+            diagnostic=getattr(error,'diagnostic',None))
     delivered=_run_delivery_actions(root,job,result)
     if delivered['status']=='delivery_reselect':
         return _closeout_result(root,'delivery_rejected',reason=delivered.get('reason'),step=step)
@@ -2369,7 +2371,8 @@ def _run_closeout(root):
         try:
             stopped = shortlist.screen(root, begin)  # Freeze candidate facts before the first closeout A.
         except delivery.DeliveryUnresolved as error:
-            return _closeout_result(root, 'closeout_preparation_unavailable', reason=error.code)
+            return _closeout_result(root, 'closeout_preparation_unavailable', reason=error.code,
+                diagnostic=getattr(error,'diagnostic',None))
         if stopped is not None:return _closeout_result(root,stopped)
     parents = []
     source_numbers = budget.scientific_steps(root, begin['source_cutoff'] + 1)
@@ -2453,7 +2456,7 @@ def _run_closeout(root):
 
                 if not budget.task_step_available(root, step):
                     return _start_budget_closeout(root, begin['source_cutoff'], step, 'W' if repair else 'A', 'bounded_steps_exhausted')
-                if budget.execution_blocked(root) or repair is None and not _closeout_funds(root, preparation_seconds=begin['preparation_seconds'], step=step):
+                if repair is None and not _closeout_funds(root, preparation_seconds=begin['preparation_seconds'], step=step):
                     return _start_budget_closeout(root, begin['source_cutoff'], step, 'W' if repair else 'A', 'closeout_budget_unavailable')
                 budget.transition(root, 'advance', 'closeout_engineering_repair_admission' if repair else 'closeout_author_admission')
                 if path.exists():
@@ -2507,11 +2510,15 @@ def _run_closeout(root):
         if result['next_action'] == 'audit':
             from . import candidate_audit
             audit_status = candidate_audit.execute(root, job, result)
+            outcome=candidate_audit._outcome(root,step)
+            receipt=(outcome or {}).get('result')
+            if audit_status in {'candidate_audit_unknown','candidate_audit_usage_unknown',
+                    'candidate_audit_originals_unavailable'}:
+                parents,author_request=sorted({step,*engineering.steps(root,step)}),None
+                instruction=_audit_followup_instruction(receipt)+' Exploration remains closed.'
+                continue
             if audit_status is not None:
-                detail=(candidate_audit._outcome(root,step)['result'].get('diagnostic')
-                    if audit_status=='candidate_audit_originals_unavailable' else None)
-                return _closeout_result(root,audit_status,reason=detail,step=step)
-            receipt=candidate_audit._outcome(root,step)['result']
+                return _closeout_result(root,audit_status,step=step)
             if receipt['note'] == 'candidate_audit_reserve_unavailable':
                 return _start_budget_closeout(root, begin['source_cutoff'], step+1, 'A', receipt['note'])
             repair=engineering.request(root,step)
@@ -2530,7 +2537,8 @@ def _run_closeout(root):
             delivery.prepare_binding(root, job, result)
         except delivery.PreparationUnavailable as error:
             repair=engineering.request(root,step)
-            if repair is None:return _closeout_result(root,'closeout_preparation_unavailable',reason=error.code,step=step)
+            if repair is None:return _closeout_result(root,'closeout_preparation_unavailable',reason=error.code,step=step,
+                diagnostic=getattr(error,'diagnostic',None))
             try:engineering.admit(root,repair,step+1)
             except engineering.RepairUnavailable as blocked:return _closeout_result(root,str(blocked),step=step)
             parents=sorted({step,repair['source']['step'],*engineering.steps(root,step)})
@@ -2543,6 +2551,7 @@ def _run_closeout(root):
                                   reason=author_request['reason'] if author_request else error.code)
             parents = [step]
             instruction = ('Correct only this unresolved delivery choice: ' + error.code + '. '
+                +(getattr(error,'diagnostic',None)+'. ' if getattr(error,'diagnostic',None) is not None else '')+
                 'Use deliver to explicitly authorize adapter delivery of an exact candidate, audit for qualification, finish to decline or wait. '
                 'extract means scientific evidence extraction; it never authorizes copying or submission. Exploration is closed.')
             continue

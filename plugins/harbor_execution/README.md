@@ -10,7 +10,8 @@ The optional host entry `harbor_execution.harbor_agent:SciDiscoveryHarborAgent`
 requires the installed host plugin and Harbor 0.25. Its required
 `config_template` agent option names an absolute TOML template path. Optional
 options are `scid_argv` (default `["scid-research"]`), `max_seconds` (default
-1800), and `poll_seconds` (default 2). The Harbor model must equal the template's
+1800), `poll_seconds` (default 2), and `task_profile` (default
+`symbolic-regression`). The Harbor model must equal the template's
 `agent.model`; H/W/A/E keep the template's declared native execution profiles.
 The entry renders explicit host bindings privately, supplies the original task
 objective and public starter, and leaves training data in the original container.
@@ -22,6 +23,39 @@ preserves native usage, publishes no artifact and leaves the original task
 container available for Harbor's verifier to grade its retained files. This
 completion makes no scientific success claim; missing delivery alone, paused or
 waiting work, and incomplete or failed host work do not qualify.
+
+The explicit task profiles below bind public inputs and original `task.toml`
+delivery paths. Large data stays in the original work container; navigation lists
+the exact public container paths. Host public copies come only from the listed
+original container files, including XRD metadata generated into that container.
+An empty host public directory is used when no contract or helper copy is needed.
+The task objective is passed through unchanged.
+
+| `task_profile` | Public inputs in the original container | Exact host public copies | Confirmed delivery shape and targets |
+| --- | --- | --- | --- |
+| `symbolic-regression` | `/app/regressor.py`, `/app/training_data.npz` | `regressor.py` | Single file → `/app/regressor.py` |
+| `highdim-mediation-debiasing` | Public workspace and data under `/root/project` | `starter_code.R`, `helper_functions.R`, `evaluation_contract.md`, `run_public_check.R` | TAR with exactly root files `starter_code.R`, `helper_functions.R` → their `/root/project/` paths |
+| `small-area-equivalence` | `/root/task_contract.json`, `/root/draw_contract.py`, `/root/validate_submission.py`, `/root/development` | The three named contract/helper files | TAR rooted at `small_area_submission/`, including `solve.py` and authored resources → `/app/small_area_submission/` |
+| `diag-chipseq` | `/app/data/`: `sample_metadata.tsv`, `host_ip_counts.tsv`, `spikein_ip_counts.tsv`, `input_reference_counts.tsv`, `input_reference_region_counts.tsv`, `peak_metadata.tsv` | None | TAR with exactly root files `sample_qc.tsv`, `experiment_summary.tsv`, `peak_effects.tsv` → `/app/output/` |
+| `genomic-model-ranking` | `/app/data/`: `examples.csv`, `candidate_scores.csv`, `baseline_evaluation.csv` | None | TAR with exactly root files `predictions.csv`, `model_ranking.json`, `predict.py` → `/app/submission/` |
+| `eeg-erp-recovery` | `/app/data/`: `eeg.npy`, `stimulus_trigger.npy`, `events.tsv`, `channels.tsv`, `metadata.json`, `dev_reference_features.csv` | `metadata.json` | TAR with exactly root files `erp_features.csv`, `erp_waveforms.csv`, `qc_report.json` → `/app/results/` |
+| `ode-law-discovery` | `/data/`: `train_trajectories.csv`, `validation_trajectories.csv`, `test_initial_conditions.csv`, `metadata.json`, `grammar.json`, `check_submission.py` | `metadata.json`, `grammar.json`, `check_submission.py` | TAR with exactly root files `equations.json`, `predictions.csv`, `report.md` → `/results/` |
+| `xrd-multiphase-qpa` | `/workspace/data/`: `patterns/`, `cifs/`, `grain_size_um.json`, `internal_standard.json`, `instrument.json`, `xrf.json` | The four named JSON files | Single file → `/workspace/output/results.csv` |
+
+The ODE profile uses its original system Python command
+`["/usr/bin/python3", "-B", "-u"]`; the other four added science profiles use
+`["/usr/local/bin/python", "-B", "-u"]`. The template's `python_argv` must match
+the selected profile. When adapting the symbolic example for ODE, set that exact
+system Python argv, or use the existing `__SCID_CONTAINER_PYTHON_ARGV__` template
+binding. Templates may also bind `runner_mode` with `__SCID_RUNNER_MODE__`.
+ChIP-seq's original environment also has R; Python experiment entries can call
+it as a subprocess. The existing mediation profile retains its Rscript runtime.
+TAR delivery requires every declared file
+and rejects extra, duplicate, traversing, linked or nonregular entries before
+materialization. Small-area delivery retains its declared nested resources.
+Only the exact confirmed delivery operation supplies final bytes; container
+files or a later unconfirmed artifact cannot substitute for it. These bindings
+and source tests do not establish a live model-to-Harbor-verifier result.
 
 The tracked host examples are
 [symbolic-regression.research.toml](harbor_execution/examples/symbolic-regression.research.toml)

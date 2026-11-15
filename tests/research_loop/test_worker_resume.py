@@ -57,7 +57,9 @@ if not resume:
 else:
  assert thread in args and pathlib.Path(os.environ['CODEX_HOME'])==home
  assert (work/'work/completed-experiment').read_text()=='one completed execution'
- assert 'Repair only your final response' in prompt and 'do not rerun or resubmit' in prompt
+ assert 'Fix only the JSON or layout problem diagnosed below and return the complete JSON.' in prompt
+ assert 'Keep the science, plans and limitations as they were.' in prompt
+ assert 'Do no new work, rerun nothing and resubmit nothing.' in prompt
  (work/'work/repair-prompt').write_text(prompt)
 kind=(work/'work/output-kind').read_text()
 if kind!='unknown':print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'cached_input_tokens':3,'output_tokens':4}}),flush=True)
@@ -130,7 +132,9 @@ bad=kind!='valid' and (not resumed or (work/'work/repeat-bad-output').exists() a
  not ((work/'work/valid-after').exists() and repair_number>=int((work/'work/valid-after').read_text())))
 if resumed:
  assert (work/'work/completed-experiment').read_text()=='one completed execution'
- assert 'Fix diagnosed JSON/layout only' in prompt and 'full JSON' in prompt and 'No work/rerun/resubmit' in prompt
+ assert 'Fix only the JSON or layout problem diagnosed below and return the complete JSON.' in prompt
+ assert 'Keep the science, plans and limitations as they were.' in prompt
+ assert 'Do no new work, rerun nothing and resubmit nothing.' in prompt
  assert '"code":"'+('invalid_json' if kind in {'badjson','empty'} else 'invalid_fields')+'"' in prompt
  (work/'work/repair-prompt').write_text(prompt)
 else:
@@ -541,7 +545,13 @@ def test_incomplete_native_final_retains_unknown_original_without_repair(tmp_pat
     assert outcome['terminal_observed'] is False and outcome['stop_reason'] is None
     assert outcome['native_failure'] is None
     assert outcome['cleanup']=='observed_group_cleaned' and outcome['budget_notification']['status']=='available'
-    assert outcome['technical_diagnostic']==dict(phase=phase,code=code,original_call_state='unknown',thread_bound=True,turn_bound=True,next_action='reconcile_original_without_replay')
+    diagnostic=dict(phase=phase,code=code,original_call_state='unknown',thread_bound=True,
+        turn_bound=True,next_action='reconcile_original_without_replay')
+    if kind=='missing-final':
+        diagnostic['public_error']=dict(code='ValueError',
+            diagnostic='ValueError: no safe scalar exception message is available; '
+                'inspect the original transport diagnostic without replaying the call')
+    assert outcome['technical_diagnostic']==diagnostic
     assert outcome['native_identity']['session']['source']=='native_metadata_hooks'
     assert outcome['metering']['coverage']=='unknown' and outcome['metering']['reason']=='terminal_usage_unreported'
     assert not (first/'science-output.json').exists() and not (first/'result.pending.json').exists()

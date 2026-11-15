@@ -155,12 +155,11 @@ consultation returning to a new W, and `decision` requests an ordinary A assessm
 These are jobs under the existing single writer, not nested same-thread calls.
 H/A consultations retain the requesting W's selected implementation inputs and
 materials; consultant `implementation_selection` does not alter control selection.
-The [architecture](ARCHITECTURE.md#ownership-and-flow) owns the exact handoff rules.
-Window use is one initial window plus completed compactions, against the frozen
-one- or two-window allowance. Same-session resume preserves counts and deduplicates
-accepted compactions. A completed compaction beyond the allowance seals a partial
-W at the next supported observable boundary, without automatically invoking A;
-occupancy percentage and peaks do not control handoff. Required `PostCompact` and
+Context handoff follows the current v2
+[configuration contract](RESEARCH_CONFIGURATION.md#context-handoff--上下文交接),
+including its window allowance, fresh-occupancy requirements and checkpoint advice.
+Same-session resume preserves counts and deduplicates accepted compactions;
+compaction alone or unavailable occupancy does not stop W. Required `PostCompact` and
 `PostModelRequest` hooks feed small control facts to the existing native helper;
 native stdout carries these and bounded assistant text, without tool/input/output
 body observation or private-rollout scans. Unavailable required hooks are explicitly
@@ -169,6 +168,19 @@ coverage. This contract concerns the supported launch path, not arbitrary backen
 Existing owners retain time and original-call state. New W contexts preserve global
 active time, tokens, steps, consumed execution, permissions and unknown-call identities.
 Original calls must be reconciled through their existing paths.
+
+New W reads the existing compact task and `lineage` view first, using
+`lineage.research_preview` only when provided. Sufficient views support immediate
+work; decision-relevant omissions, conflicts or precise material needs lead to
+existing views and exact originals. Whole semantic entries retain their scope and
+limitations, and omitted entries have visible counts and readable expansion paths.
+The preview uses existing authored research memory, notes and original indexes;
+optional next-step advice carries the author's reason without controlling routing
+or granting permission. No adapter API or mutable scientific ledger is added.
+Fragment resume previews retain their 4096-byte bound and original task boundaries.
+Missing prior memory or new preview fields remain valid in first W tasks and
+retained sealed or fork source views; no authored understanding is invented or
+science reread to backfill fields.
 
 Scientific originals, arrays, artifacts, scripts/code and logs have no framework
 per-file or aggregate byte quota. Legacy output/file/total/instance/log/result byte

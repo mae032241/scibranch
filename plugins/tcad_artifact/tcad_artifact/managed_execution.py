@@ -474,8 +474,11 @@ class TCADManagedExecution:
                 protocol = self.adapter.validate_submission_protocol()
                 protocol_proof = self._retirement_packet(call, 'protocol', protocol)
                 response = self.adapter.retire_submission_details(prepared)
-            except (e.UnsupportedExecution, OSError, RuntimeError):
-                yield dict(call_id=call, status='unknown', note='Original retirement is unconfirmed; preserve its reservation')
+            except (e.UnsupportedExecution, OSError, RuntimeError) as error:
+                note=e._diagnostic(error,'Original TCAD submission retirement failed',config=self.config,detail=True)
+                yield dict(call_id=call,status='unknown',
+                    note=note+' Preserve the original reservation; no permanent non-submission proof was established.',
+                    public_error=dict(code=type(error).__name__,diagnostic=note))
                 return
             response_proof = self._retirement_packet(call, 'response', response)
             if response.get('found') is True:
@@ -504,7 +507,9 @@ class TCADManagedExecution:
         _, descriptor = self._bound(call,verify_inputs=False)
         external = self.records.external(call)
         if external is None:
-            return dict(state='unknown', call_id=call)
+            return dict(state='unknown', call_id=call,
+                public_error=dict(code='external_binding_missing',
+                    diagnostic='The accepted TCAD call has no verified original external run binding. Reconcile the same prepared submission without resubmission.'))
         directory = self.records.directory(call)
         if (directory / 'tcad-terminal-binding.json').exists():
             receipt = self._retained_terminal(call,self.operation_context,verify_outputs=False)
@@ -699,15 +704,25 @@ class TCADManagedExecution:
             return dict(call_id=call, status='not_submitted', note='Permanent original non-submission; no scientific result')
         if (directory / 'completed.json').exists():
             return self._completed(call)
-        unknown = dict(call_id=call, status='unknown', note='Original TCAD terminal evidence is not verified')
+        unknown = dict(call_id=call, status='unknown',
+            note='The original TCAD call has no verified terminal state and complete output receipt; reconcile this same call without resubmission.')
+        def failed(error, operation):
+            note=e._diagnostic(error,operation,config=self.config,detail=True)
+            return dict(unknown,note=note+' Preserve this call and reconcile its existing terminal/output receipts without resubmission.',
+                public_error=dict(code=type(error).__name__,diagnostic=note))
         accepted, prepared = self._bound(call,verify_inputs=False)
         try:
             details = self._query(call)
-        except (OSError, RuntimeError):
-            return unknown
+        except (OSError, RuntimeError) as error:
+            return failed(error,'Original TCAD terminal query failed')
         if execution_status(details.get('state')) not in {'known_success', 'known_failed'}:
-            return unknown
+            state=details.get('state') if details.get('state') in {'accepted','submitted','queued','running','cancelling','unknown'} else 'unrecognized'
+            return dict(unknown,native_state=state,
+                **(dict(public_error=details['public_error']) if isinstance(details.get('public_error'),dict) else {}),
+                note=f"Original TCAD state is {state}; no verified terminal state and complete output receipt is available. "
+                    'Reconcile this same call without resubmission.')
         unknown['native_state'] = details['state']
+        if type(details.get('returncode')) is int:unknown['returncode']=details['returncode']
         with self.records.lease('tcad-collect-' + call + '.lock'):
             if (directory / 'completed.json').exists():
                 return self._completed(call)
@@ -739,8 +754,8 @@ class TCADManagedExecution:
                 context.remaining_seconds()
             except SharingUnsupported:
                 raise
-            except (e.UnsupportedExecution, OSError, RuntimeError):
-                return unknown
+            except (e.UnsupportedExecution, OSError, RuntimeError) as error:
+                return failed(error,'Original TCAD output collection failed')
             native = collected['native_state']
             try:
                 proofs = [_proof(directory / name, context) for name in (
@@ -749,16 +764,17 @@ class TCADManagedExecution:
                     **({'file_stat':item['file_stat']} if 'file_stat' in item else {}))
                            for item in collected['outputs']]
                 context.remaining_seconds()
-            except OSError:
-                return unknown
+            except OSError as error:
+                return failed(error,'Original TCAD collected-output proof could not be read')
             self.records.publish(call, 'completed.json', dict(status=execution_status(native), native_state=native,
                 proofs=proofs, note='Retained native TCAD execution facts; no scientific qualification'))
             return json.loads(e.read(directory / 'completed.json'))
 
     @e.record_effect
     def collect_original(self, call):
-        if self.result(call)['status'] not in {'known_success','known_failed'}:
-            raise e.UnsupportedExecution('Original TCAD terminal collection is not verified')
+        result=self.result(call)
+        if result['status'] not in {'known_success','known_failed'}:
+            raise e.UnsupportedExecution(result.get('note','Original TCAD terminal collection is not verified'))
         return tuple(LocalFileDescriptor.model_validate({key:value for key,value in item.items() if key!='file_stat'})
                      for item in json.loads(e.read(self.records.directory(call) / 'collected.json'))['outputs'])
 
