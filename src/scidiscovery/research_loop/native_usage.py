@@ -28,7 +28,20 @@ TRANSPORT_CODES = frozenset({'terminal_status_unavailable', 'final_unavailable',
     'assistant_text_unavailable', 'turn_identity_changed', 'thread_identity_changed',
     'launch_binding_mismatch', 'rpc_response_unavailable', 'metadata_scalar_invalid',
     'native_io_error', 'native_projection_invalid', 'native_terminal_unreported',
-    'native_metadata_unavailable', 'native_metadata_unsupported', 'native_execution_stopped'})
+    'native_metadata_unavailable', 'native_metadata_unsupported', 'native_execution_stopped',
+    'assistant_item_incomplete', 'opaque_string_framing_invalid', 'opaque_string_framing_incomplete',
+    'opaque_string_control_invalid', 'opaque_container_framing_incomplete', 'assistant_string_invalid',
+    'metadata_invalid', 'assistant_string_incomplete', 'assistant_control_character_invalid',
+    'assistant_escape_invalid', 'assistant_unicode_invalid', 'assistant_surrogate_invalid',
+    'assistant_metadata_nesting_invalid', 'assistant_text_must_be_string', 'assistant_metadata_must_be_scalar',
+    'assistant_metadata_duplicated', 'assistant_metadata_separator_invalid', 'assistant_array_invalid',
+    'assistant_scalar_invalid', 'assistant_scalar_missing', 'assistant_trailing_bytes',
+    'metadata_nesting_exceeded', 'metadata_incomplete', 'metadata_object_invalid', 'metadata_key_invalid',
+    'metadata_separator_invalid', 'metadata_history_items_unexpected', 'metadata_roots_invalid',
+    'metadata_trailing_bytes', 'identity_unavailable', 'standard_launcher_required',
+    'launch_option_value_missing', 'launch_option_unsupported', 'launch_declaration_unavailable',
+    'resume_identity_unavailable', 'rpc_shape_invalid', 'thread_launch_metadata_unavailable',
+    'notification_metadata_invalid', 'public_item_invalid', 'turn_metadata_unavailable'})
 
 
 def transport_diagnostic(value):

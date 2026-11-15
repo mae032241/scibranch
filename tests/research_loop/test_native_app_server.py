@@ -1,13 +1,16 @@
 """Mechanical provider transport checks; no model, auth or native-home access."""
 import io
+import ast
 import hashlib
 import json
+from pathlib import Path
 import time
 
 import pytest
 
 from scidiscovery.research_loop import backends
 from scidiscovery.research_loop import native_app_server as rpc
+from scidiscovery.research_loop import native_usage
 from scidiscovery.research_loop.native_usage import context
 
 
@@ -381,6 +384,129 @@ def test_transport_diagnostics_keep_exact_stage_code_and_safe_exception_type(mon
     assert error['public_error']['code']=='ValueError'
     assert 'no safe scalar exception message is available' in error['public_error']['diagnostic']
     assert json.loads(captured.out)['diagnostic']['public_error']==error['public_error']
+
+
+@pytest.mark.parametrize('tail,code',[
+    (b'"'+b'x'*257+b'"}}}\n','metadata_invalid'),
+    (b'"'+b'\\u0078'*257+b'"}}}\n','metadata_invalid'),
+    (b'"msg","id":"again"}}}\n','assistant_metadata_duplicated'),
+    (b'"msg";"text":"unused"}}}\n','assistant_metadata_separator_invalid'),
+    (b'"bad\\q"}}}\n','assistant_escape_invalid'),
+    (b'"bad\\u12zz"}}}\n','assistant_unicode_invalid'),
+    (b'"bad\\udc00"}}}\n','assistant_surrogate_invalid'),
+    (b'"bad\x01"}}}\n','assistant_control_character_invalid'),
+    (b'"unfinished','assistant_string_incomplete'),
+    (b'{} }}}\n','assistant_metadata_must_be_scalar'),
+    (b'"msg","text":123}}}\n','assistant_text_must_be_string'),
+    (b'"msg",bad:1}}}\n','assistant_string_invalid'),
+    (b'1'*257+b'}}}\n','assistant_scalar_invalid'),
+    (b'}}}\n','assistant_scalar_missing'),
+    (b'"msg"}}}extra\n','assistant_trailing_bytes'),
+])
+def test_fixed_projection_failures_reach_transport_with_safe_reason(tmp_path,monkeypatch,tail,code):
+    wire=(b'{"method":"item/completed","params":{"threadId":"thread-one","turnId":"turn-one",'
+        b'"item":{"type":"agentMessage","id":'+tail)
+    _run_diagnostic_fixture(tmp_path,monkeypatch,wire,code,'event_projection')
+
+
+@pytest.mark.parametrize('wire,code,phase',[
+    (b'{"method":"error","params":null}\n','notification_metadata_invalid','native_notification'),
+    (b'{"method":"turn/completed","params":{"threadId":"thread-one","turn":{"id":"turn-one",'
+        b'"status":"completed"}}}\n','final_unavailable','turn_completion'),
+    (b'{"method":"error","params":{"threadId":{}}}\n','metadata_scalar_invalid','event_projection'),
+    (b'{"id":1,"result":{},"result":{}}\n','metadata_key_invalid','event_projection'),
+    (b'{"id":1,"result":{bad:1}}\n','metadata_object_invalid','event_projection'),
+    (b'{"id":1,"result":{};"error":{}}\n','metadata_separator_invalid','event_projection'),
+    (b'{"id":1,"result":{"thread":{"turns":[1]}}}\n','metadata_history_items_unexpected','event_projection'),
+    (b'{"id":1,"result":{"sandbox":{"writableRoots":[1]}}}\n','metadata_roots_invalid','event_projection'),
+    (b'{"id":1,"result":{}}extra\n','metadata_trailing_bytes','event_projection'),
+])
+def test_fixed_metadata_and_transport_errors_keep_actual_phase(tmp_path,monkeypatch,wire,code,phase):
+    _run_diagnostic_fixture(tmp_path,monkeypatch,wire,code,phase)
+
+
+def test_arbitrary_projection_valueerror_keeps_private_text_out_of_transport(tmp_path,monkeypatch):
+    native_lines=rpc.native_lines
+    def broken_reader(stream):
+        yield from native_lines(stream)
+        raise ValueError('SECRET_NATIVE_BODY cookie=private-cookie /private/native/binding')
+    monkeypatch.setattr(rpc,'native_lines',broken_reader)
+    _run_diagnostic_fixture(tmp_path,monkeypatch,b'','native_projection_invalid','event_projection')
+
+
+def _run_diagnostic_fixture(tmp_path,monkeypatch,wire,code,phase):
+    """In-memory child fixture exercises run/reader/transport; no live service."""
+    d=declaration(tmp_path);output=io.StringIO();submitted=[];launched=[]
+    handshake=[dict(id=1,result={}),started(d),dict(id=3,result=dict(turn=dict(id='turn-one')))]
+    payload=b''.join((json.dumps(message)+'\n').encode() for message in handshake)+wire
+    class Input(io.BytesIO):
+        def write(self,data):
+            submitted.append(json.loads(data))
+            return super().write(data)
+    class Process:
+        def __init__(self):
+            self.stdin=Input();self.stdout=io.BytesIO(payload);self.waits=[]
+        def poll(self):return 0
+        def wait(self,timeout):self.waits.append(timeout);return 0
+    process=Process()
+    def launch(*args,**kwargs):
+        launched.append(args[0]);return process
+    monkeypatch.setattr(rpc,'invocation',lambda argv:d)
+    monkeypatch.setattr(rpc.subprocess,'Popen',launch)
+    with pytest.raises(ValueError) as failure:
+        rpc.run([],'Private prompt',output=output)
+    assert failure.value._scid_transport_stage==phase
+    assert failure.value._scid_diagnostic_emitted is True
+    events=[json.loads(line) for line in output.getvalue().splitlines()]
+    diagnostic=events[-1]['diagnostic']
+    assert events[-1]['type']=='transport.diagnostic'
+    assert diagnostic==dict(phase=phase,code=code,original_call_state='unknown',
+        thread_bound=True,turn_bound=True,public_error=diagnostic['public_error'])
+    assert diagnostic['public_error']['code']=='ValueError'
+    reason=diagnostic['public_error']['diagnostic']
+    if code=='native_projection_invalid':
+        assert 'no safe scalar exception message is available' in reason
+    else:assert reason=='ValueError: '+code.replace('_',' ')
+    public=backends.Codex.event(None,events[-1])['transport_diagnostic']
+    assert public==dict(diagnostic,next_action='reconcile_original_without_replay')
+    stop=native_usage.actionable_stop(dict(technical_diagnostic=public))
+    assert stop==dict(public,category='technical',budgets_preserved=True,
+        original_records=['native-intent.json','native-outcome.json'])
+    assert all(private not in output.getvalue() for private in
+        ('Private prompt','SECRET_NATIVE_BODY','private-cookie','/private/native/binding'))
+    assert len(launched)==1
+    assert [message['method'] for message in submitted].count('turn/start')==1
+    assert not any(event['type'] in {'turn.completed','turn.failed'} for event in events)
+    assert not d['pending'].exists()
+    assert process.stdin.closed and process.stdout.closed and process.waits==[2]
+
+
+def test_all_fixed_shim_errors_survive_public_consumer_and_dynamic_code_is_rejected(tmp_path):
+    # Exact source only: this supplements real wire cases with producer/consumer
+    # vocabulary coverage, including fixed launch errors that occur before run.
+    tree=ast.parse(Path(rpc.__file__).read_text())
+    literals={node.exc.args[0].value for node in ast.walk(tree)
+        if isinstance(node,ast.Raise) and isinstance(node.exc,ast.Call)
+        and isinstance(node.exc.func,ast.Name) and node.exc.func.id=='ValueError'
+        and node.exc.args and isinstance(node.exc.args[0],ast.Constant)
+        and isinstance(node.exc.args[0].value,str)}
+    assert literals
+    transport,_,events,_=ready(tmp_path)
+    for literal in literals:
+        error=ValueError(literal)
+        code=rpc.diagnostic_code(error)
+        assert code!='native_projection_invalid'
+        transport.diagnostic('event_projection',code,error=error)
+        public=backends.Codex.event(None,events[-1])['transport_diagnostic']
+        assert public['code']==code
+        assert public['public_error']==dict(code='ValueError',diagnostic='ValueError: '+code.replace('_',' '))
+        assert public['original_call_state']=='unknown'
+        assert public['thread_bound'] and public['turn_bound']
+        assert native_usage.actionable_stop(dict(technical_diagnostic=public))['code']==code
+    private='SECRET_DYNAMIC_CODE /private/native/binding'
+    transport.diagnostic('event_projection',private,error=ValueError(private))
+    assert backends.Codex.event(None,events[-1])=={}
+    assert native_usage.actionable_stop(dict(technical_diagnostic=events[-1]['diagnostic'])) is None
 
 
 def test_new_backend_must_implement_full_explicit_contract():

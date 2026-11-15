@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from scidiscovery.research_loop import accepted_prefix, contracts as c, lineage, research_memory
-from test_research_memory import constant_prefix_memory_job
+from test_research_memory import constant_prefix_memory_job, memory_facts, selected_memory
 
 
 def clue_memory(reference='inputs/history/observation.json'):
@@ -145,7 +145,155 @@ def test_invalid_first_clue_has_no_old_snapshot_or_unsupported_claim_to_retain()
     assert memory['diagnostics']==[dict(pointer='/research_memory/clues/0',reason='evidence_original_unavailable')]
     preview=research_memory.preview({},memory=memory,source=source)
     assert preview['clues']==[] and preview['update_source'] is None
+    assert preview['memory_source']==source and preview['diagnostics']==memory['diagnostics']
+    assert preview['omitted_diagnostics']==0
+    assert 'Memory projection is partial' in preview['interpretation']
     assert 'Memory update rejected' not in preview['interpretation']
+
+
+def mixed_clue_memory():
+    value=clue_memory()
+    value['clues']=[dict(copy.deepcopy(value['clues'][0]),observed_fact=f'Bound observation {index}')
+        for index in range(4)]
+    value['clues'].append(dict(observed_fact='Claim requiring both originals',evidence=[
+        dict(ref='inputs/history/observation.json',relation='supports',note='Bound support'),
+        dict(ref='missing.json',relation='opposes',note='Unavailable counterevidence must not be removed')]))
+    return value
+
+
+@pytest.mark.parametrize('failed_value,use_facts',[
+    (dict(clue_memory('missing.json'),question=''),True),
+    (dict(clue_memory('missing.json'),question=' \t',next_step=dict(action='Incomplete proposal')),True),
+    (dict(question='',next_step=dict(action='Incomplete proposal')),True),
+    (dict(selected_memory(),question='',candidates=[
+        dict(selected_memory()['candidates'][0],candidate='missing-candidate')]),True),
+    (dict(clues=clue_memory('missing.json')['clues']),True),
+    (clue_memory(),False),
+],ids=['clue_diag','blank_question_bad_next_step','only_bad_next_step','candidate_diag','malformed_shape','missing_facts'])
+def test_failed_empty_navigation_allows_the_same_complete_partial_rows_as_no_prior(failed_value,use_facts):
+    job=dict(role='W',research_strategy_version=3);facts=memory_facts()
+    previous=research_memory.retain({},job,dict(research_memory=failed_value),
+        source=dict(original='W1.json'),facts=facts if use_facts else None)
+    assert (previous.get('diagnostics') or previous.get('source') is None)
+    assert not previous['candidates'] and not previous.get('clues')
+    update=mixed_clue_memory();before=copy.deepcopy((previous,update))
+    source=dict(original='W2.json')
+    retained=research_memory.retain(dict(candidate_memory=previous),job,dict(research_memory=update),
+        source=source,facts=facts)
+    first=research_memory.retain({},job,dict(research_memory=update),source=source,facts=facts)
+    assert (previous,update)==before and retained==first
+    assert retained['source']==source and retained['question']==update['question']
+    assert retained['diagnostics']==[dict(pointer='/research_memory/clues/4',reason='evidence_original_unavailable')]
+    assert 'update_source' not in retained and 'update_diagnostics' not in retained
+    assert len(retained['clues'])==4 and retained['candidates']==[]
+    for index,(row,authored) in enumerate(zip(retained['clues'],update['clues'])):
+        assert row==dict(authored,source=dict(source,pointer=f'/research_memory/clues/{index}'))
+    preview=research_memory.preview({},memory=retained,source=source)
+    assert preview['clues']==retained['clues'] and preview['memory_source']==source
+    assert preview['diagnostics']==retained['diagnostics'] and preview['omitted_diagnostics']==0
+    assert 'Memory projection is partial' in preview['interpretation']
+    assert 'Memory update rejected' not in preview['interpretation']
+    partial_candidates=dict(selected_memory(),clues=clue_memory('missing.json')['clues'])
+    assert (research_memory.retain(dict(candidate_memory=previous),job,dict(research_memory=partial_candidates),
+        source=source,facts=facts)
+        == research_memory.retain({},job,dict(research_memory=partial_candidates),source=source,facts=facts))
+
+
+@pytest.mark.parametrize('value',[
+    dict(clue_memory('missing.json'),question='An unresolved authored question'),
+    dict(clue_memory('missing.json'),question='',next_step=dict(action='Read the originals',reason='Resolve the missing evidence')),
+    dict(selected_memory(),question=''),
+    dict(clue_memory(),question=''),
+    dict(selected_memory(),question='',clues=clue_memory('missing.json')['clues']),
+    dict(mixed_clue_memory(),question=''),
+    dict(question='',candidates=[],clues=[]),
+],ids=['question','next_step','candidate','clue','partial_candidate','partial_clues','intentional_empty'])
+def test_authored_navigation_and_clean_empty_snapshot_still_supply_whole_snapshot_fallback(value):
+    job=dict(role='W',research_strategy_version=3);facts=memory_facts()
+    previous=research_memory.retain({},job,dict(research_memory=value),source=dict(original='W1.json'),facts=facts)
+    before=copy.deepcopy(previous);source=dict(original='W2.json')
+    for update,expected_diag in (
+            (mixed_clue_memory(),dict(pointer='/research_memory/clues/4',reason='evidence_original_unavailable')),
+            (dict(selected_memory(),clues=clue_memory('missing.json')['clues']),
+                dict(pointer='/research_memory/clues/0',reason='evidence_original_unavailable'))):
+        retained=research_memory.retain(dict(candidate_memory=previous),job,dict(research_memory=update),
+            source=source,facts=facts)
+        assert previous==before
+        assert retained==dict(previous,update_source=source,update_diagnostics=[expected_diag])
+
+
+@pytest.mark.parametrize('rejected,rejected_facts',[
+    (clue_memory(),None),
+    ('bad-shape',memory_facts()),
+    (clue_memory('missing.json'),memory_facts()),
+],ids=['missing_facts','malformed_shape','invalid_rows'])
+def test_rejected_intermediate_update_never_turns_intentional_clear_into_failed_empty_shell(rejected,rejected_facts):
+    job=dict(role='W',research_strategy_version=3);facts=memory_facts()
+    cleared=research_memory.retain({},job,dict(research_memory=dict(question='',candidates=[],clues=[])),
+        source=dict(original='W1-clear.json'),facts=facts)
+    after_reject=research_memory.retain(dict(candidate_memory=cleared),job,dict(research_memory=rejected),
+        source=dict(original='W2-rejected.json'),facts=rejected_facts)
+    assert after_reject['source']==dict(original='W1-clear.json') and after_reject['update_diagnostics']
+    retained=research_memory.retain(dict(candidate_memory=after_reject),job,dict(research_memory=mixed_clue_memory()),
+        source=dict(original='W3-partial.json'),facts=facts)
+    assert retained==dict(cleared,update_source=dict(original='W3-partial.json'),update_diagnostics=[
+        dict(pointer='/research_memory/clues/4',reason='evidence_original_unavailable')])
+    for initial_facts in (facts,None):
+        empty_shell=research_memory.retain({},job,
+            dict(research_memory=dict(clue_memory('missing.json'),question='')),
+            source=dict(original='W1-failed.json'),facts=initial_facts)
+        still_empty=research_memory.retain(dict(candidate_memory=empty_shell),job,dict(research_memory=rejected),
+            source=dict(original='W2-rejected.json'),facts=rejected_facts)
+        recovered=research_memory.retain(dict(candidate_memory=still_empty),job,
+            dict(research_memory=mixed_clue_memory()),source=dict(original='W3-partial.json'),facts=facts)
+        assert recovered==research_memory.retain({},job,dict(research_memory=mixed_clue_memory()),
+            source=dict(original='W3-partial.json'),facts=facts)
+
+
+@pytest.mark.parametrize('update,facts,diagnostic',[
+    (mixed_clue_memory(),None,dict(pointer='/research_memory',reason='accepted_memory_facts_unavailable')),
+    (dict(question='Malformed top level',clues=None),memory_facts(),
+        dict(pointer='/research_memory',reason='invalid_memory_shape')),
+    (clue_memory('missing.json'),memory_facts(),
+        dict(pointer='/research_memory/clues/0',reason='evidence_original_unavailable')),
+    (dict(question='Counterevidence stays indivisible',clues=[mixed_clue_memory()['clues'][4]]),memory_facts(),
+        dict(pointer='/research_memory/clues/0',reason='evidence_original_unavailable')),
+])
+@pytest.mark.parametrize('initial_facts',[memory_facts(),None],ids=['projected_diag','unprojected_missing_facts'])
+def test_failed_empty_navigation_still_falls_back_without_complete_new_rows(update,facts,diagnostic,initial_facts):
+    job=dict(role='W',research_strategy_version=3)
+    previous=research_memory.retain({},job,dict(research_memory=dict(clue_memory('missing.json'),question='')),
+        source=dict(original='W1.json'),facts=initial_facts)
+    source=dict(original='W2.json')
+    retained=research_memory.retain(dict(candidate_memory=previous),job,dict(research_memory=update),
+        source=source,facts=facts)
+    assert retained==dict(previous,update_source=source,update_diagnostics=[diagnostic])
+
+
+@pytest.mark.parametrize('update',[clue_memory(),dict(question='',candidates=[],clues=[])],ids=['valid_rows','clear'])
+def test_valid_snapshot_still_replaces_failed_empty_navigation(update):
+    job=dict(role='W',research_strategy_version=3);facts=memory_facts()
+    previous=research_memory.retain({},job,dict(research_memory=dict(clue_memory('missing.json'),question='')),
+        source=dict(original='W1.json'),facts=facts)
+    source=dict(original='W2.json')
+    retained=research_memory.retain(dict(candidate_memory=previous),job,dict(research_memory=update),source=source,facts=facts)
+    assert retained==research_memory.retain({},job,dict(research_memory=update),source=source,facts=facts)
+    assert retained['source']==source and retained['diagnostics']==[]
+
+
+@pytest.mark.parametrize('job,payload',[
+    (dict(role='W',research_strategy_version=3),{}),
+    (dict(role='W',research_strategy_version=3),dict(research_memory=None)),
+    (dict(role='H',research_strategy_version=3),dict(research_memory=mixed_clue_memory())),
+    (dict(role='A',research_strategy_version=3),dict(research_memory=mixed_clue_memory())),
+    (dict(role='W',research_strategy_version=2),dict(research_memory=mixed_clue_memory())),
+])
+def test_no_worker_snapshot_update_preserves_failed_empty_navigation(job,payload):
+    previous=research_memory.retain({},dict(role='W',research_strategy_version=3),
+        dict(research_memory=dict(clue_memory('missing.json'),question='')),
+        source=dict(original='W1.json'),facts=memory_facts())
+    retained=research_memory.retain(dict(candidate_memory=previous),job,payload,source=dict(original='W2.json'),facts=None)
+    assert retained==previous and retained is not previous
 
 
 def test_clue_original_binding_uses_prefix_metadata_without_candidate_or_science_reads(constant_prefix_memory_job,monkeypatch):

@@ -11,6 +11,7 @@ import sys
 import pytest
 
 from scidiscovery.research_loop import native_app_server as rpc
+from scidiscovery.research_loop import backends, native_usage
 from test_native_app_server import declaration, started
 
 
@@ -52,6 +53,11 @@ if MODE=='foreign-turn':
  time.sleep(.2)
  raise SystemExit(0)
 send(notice if FIRST=='response' else response)
+if MODE=='metadata-long':
+ send(dict(method='item/completed',params=dict(threadId='thread-one',turnId='turn-one',
+  item=dict(type='agentMessage',id='x'*257,text='SECRET_NATIVE_BODY /private/binding token=private-cookie'))))
+ time.sleep(.2)
+ raise SystemExit(0)
 send(dict(method='item/completed',params=dict(threadId='thread-one',turnId='turn-one',
  item=dict(type='agentMessage',text='{"summary":"Fixture original"}',phase='final_answer'))))
 if MODE=='no-terminal':raise SystemExit(0)
@@ -126,6 +132,7 @@ def test_same_thread_resume_context_before_binding_requires_original_terminal(tm
 @pytest.mark.parametrize('mode,phase,code,bound',[
     ('foreign-thread','context_report','thread_identity_changed',False),
     ('foreign-turn','context_report','turn_identity_changed',True),
+    ('metadata-long','event_projection','metadata_invalid',True),
     ('no-terminal','event_stream','native_terminal_unreported',True)])
 def test_resume_process_rejection_or_missing_terminal_never_replays(tmp_path,mode,phase,code,bound):
     with adapter(tmp_path,mode=mode) as (process,event,events,pending,requests,gate):
@@ -134,13 +141,19 @@ def test_resume_process_rejection_or_missing_terminal_never_replays(tmp_path,mod
             original_call_state='unknown',thread_bound=True,turn_bound=bound)
         if mode!='no-terminal':
             expected['public_error']=dict(code='ValueError',
-                diagnostic='ValueError: no safe scalar exception message is available; '
-                    'inspect the original transport diagnostic without replaying the call')
+                diagnostic='ValueError: '+code.replace('_',' '))
         assert value['diagnostic']==expected
+        public=backends.Codex.event(None,value)['transport_diagnostic']
+        assert public==dict(expected,next_action='reconcile_original_without_replay')
+        stop=native_usage.actionable_stop(dict(technical_diagnostic=public))
+        assert stop==dict(public,category='technical',budgets_preserved=True,
+            original_records=['native-intent.json','native-outcome.json'])
         assert process.wait(timeout=3)==1
         private_output=process.stderr.read().decode('utf-8',errors='replace')
         assert 'Private deterministic request' not in private_output+json.dumps(events)
-        if mode!='no-terminal':
+        assert all(secret not in private_output+json.dumps(events)+json.dumps(stop) for secret in
+            ('SECRET_NATIVE_BODY','/private/binding','private-cookie'))
+        if mode in {'foreign-thread','foreign-turn'}:
             assert not any(row['type']=='context.reported' for row in events)
         assert not pending.exists()
         assert not any(row['type']=='turn.completed' for row in events)

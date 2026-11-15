@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib.util
 import io
 import json
@@ -41,6 +42,20 @@ CONTRACTS = {
 }
 
 
+# Captured from the eight original shape/navigation outputs before consolidation.
+# repr also preserves tuple/list distinctions and exact navigation whitespace.
+TASK_CONTRACT_SHA256 = {
+    'symbolic-regression': 'c4d8e44d3aa4e8c3c2b4cc43886a4d650342283076a90659825b30af50d15fbe',
+    'highdim-mediation-debiasing': '6a84100bf5ef9e5c9e0941726f850e0c78638a60bed77c61402e03e2ae89c102',
+    'small-area-equivalence': 'efeeb984b5ab4c11b845f07eb0b8f043c5ed5836ca2f7bbce3c7d8721121bb22',
+    'diag-chipseq': '3756dda424cc3714f34bbfb4454867a2a0d82c2e5709aff1e09ca236adb06ed3',
+    'genomic-model-ranking': '63c11d494a425bdff88139b0ec2dbaf82be15455b9f6963753ec8db801e3a04c',
+    'eeg-erp-recovery': 'e2381fa511cdb2c7946fac534f26d6670256837a48e6a61725a62ef7fc5d83ae',
+    'ode-law-discovery': '20234d97cd3e3f3d45848fbcb92965f07e99dbbfc898c86873e413d3492609f5',
+    'xrd-multiphase-qpa': '3ded9b08ac471eec8483f2175df9f026c0198b67c0a69db99e2e1a643a932eb4',
+}
+
+
 @pytest.fixture
 def entry(monkeypatch):
     for name in ('harbor', 'harbor.agents', 'harbor.agents.base', 'harbor.environments',
@@ -55,6 +70,42 @@ def entry(monkeypatch):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.mark.parametrize('profile, expected', TASK_CONTRACT_SHA256.items())
+def test_all_original_task_shape_and_navigation_bytes_are_preserved(entry, profile, expected):
+    contract = (entry.task_shape(profile), entry.task_navigation(profile))
+    assert hashlib.sha256(repr(contract).encode()).hexdigest() == expected
+
+
+@pytest.mark.parametrize('profile', TASK_CONTRACT_SHA256)
+def test_task_shapes_return_independent_nested_mutable_values(entry, profile):
+    expected = entry.task_shape(profile)
+    first = entry.task_shape(profile)
+    second = entry.task_shape(profile)
+    assert type(first) is dict
+    assert first is not second
+    for name in ('argv', 'public_files'):
+        assert type(first[name]) is list
+        assert first[name] is not second[name]
+    assert all(type(pair) is tuple for pair in first['public_files'])
+    first['argv'].append('mutated argument')
+    first['public_files'].append(('/mutated/public', 'mutated'))
+    first['runtime'] = 'mutated runtime'
+    if 'bundle_files' in first:
+        assert type(first['bundle_files']) is dict
+        assert first['bundle_files'] is not second['bundle_files']
+        first['bundle_files'].clear()
+        first['bundle_files']['mutated'] = '/mutated/delivery'
+    assert second == expected
+    assert entry.task_shape(profile) == expected
+
+
+@pytest.mark.parametrize('profile', ['unsupported', '', None, []])
+@pytest.mark.parametrize('function', ['task_shape', 'task_navigation'])
+def test_unknown_task_profiles_keep_the_original_rejection(entry, function, profile):
+    with pytest.raises(ValueError, match='^unsupported explicit task_profile$'):
+        getattr(entry, function)(profile)
 
 
 def _tar_bytes(files):

@@ -798,7 +798,47 @@ def diagnostic_code(error):
         'Native notification thread changed':'thread_identity_changed',
         'Native thread launch did not match declaration':'launch_binding_mismatch',
         'Native RPC submission response unavailable':'rpc_response_unavailable',
-        'Native metadata scalar invalid':'metadata_scalar_invalid'}
+        'Native metadata scalar invalid':'metadata_scalar_invalid',
+        'Native assistant item incomplete':'assistant_item_incomplete',
+        'Native opaque string framing invalid':'opaque_string_framing_invalid',
+        'Native opaque string framing incomplete':'opaque_string_framing_incomplete',
+        'Native opaque string control invalid':'opaque_string_control_invalid',
+        'Native opaque container framing incomplete':'opaque_container_framing_incomplete',
+        'Native assistant string invalid':'assistant_string_invalid',
+        'Native assistant metadata invalid':'metadata_invalid',
+        'Native assistant string incomplete':'assistant_string_incomplete',
+        'Native assistant control character invalid':'assistant_control_character_invalid',
+        'Native assistant escape invalid':'assistant_escape_invalid',
+        'Native assistant unicode invalid':'assistant_unicode_invalid',
+        'Native assistant surrogate invalid':'assistant_surrogate_invalid',
+        'Native assistant metadata nesting invalid':'assistant_metadata_nesting_invalid',
+        'Native assistant text must be a string':'assistant_text_must_be_string',
+        'Native assistant metadata must be scalar':'assistant_metadata_must_be_scalar',
+        'Native assistant metadata duplicated':'assistant_metadata_duplicated',
+        'Native assistant metadata separator invalid':'assistant_metadata_separator_invalid',
+        'Native assistant array invalid':'assistant_array_invalid',
+        'Native assistant scalar invalid':'assistant_scalar_invalid',
+        'Native assistant scalar missing':'assistant_scalar_missing',
+        'Native assistant trailing bytes':'assistant_trailing_bytes',
+        'Native metadata nesting exceeded':'metadata_nesting_exceeded',
+        'Native metadata incomplete':'metadata_incomplete',
+        'Native metadata object invalid':'metadata_object_invalid',
+        'Native metadata key invalid':'metadata_key_invalid',
+        'Native metadata separator invalid':'metadata_separator_invalid',
+        'Native metadata unexpectedly contains history/items':'metadata_history_items_unexpected',
+        'Native metadata roots invalid':'metadata_roots_invalid',
+        'Native metadata trailing bytes':'metadata_trailing_bytes',
+        'Native identity unavailable':'identity_unavailable',
+        'App-server transport requires the standard Codex launcher':'standard_launcher_required',
+        'Native option has no value':'launch_option_value_missing',
+        'Unsupported native app-server launch option':'launch_option_unsupported',
+        'Native app-server launch declaration unavailable':'launch_declaration_unavailable',
+        'Native resume identity unavailable':'resume_identity_unavailable',
+        'Native RPC shape invalid':'rpc_shape_invalid',
+        'Native thread launch metadata unavailable':'thread_launch_metadata_unavailable',
+        'Native notification metadata invalid':'notification_metadata_invalid',
+        'Native public item invalid':'public_item_invalid',
+        'Native turn metadata unavailable':'turn_metadata_unavailable'}
     return codes.get(str(error),'native_io_error' if isinstance(error,OSError) else 'native_projection_invalid')
 
 
@@ -822,6 +862,9 @@ def exception_diagnostic(error):
     elif isinstance(error,subprocess.CalledProcessError) and type(error.returncode) is int:
         result['returncode']=error.returncode
         note+=f': subprocess exited with code {error.returncode}'
+    elif (code:=diagnostic_code(error)) not in {'native_io_error','native_projection_invalid'}:
+        # Reuse the reviewed literal mapping, never arbitrary exception text.
+        note+=': '+code.replace('_',' ')
     else:
         note+=': no safe scalar exception message is available; inspect the original transport diagnostic without replaying the call'
     result['diagnostic']=note

@@ -127,6 +127,11 @@ def preview(science, *, memory, source):
             'Retained memory: memory_source. ' if memory.get('source') is not None
             else 'No usable prior memory is available. ')+(
             'Submitted snapshot: update_source at /research_memory. See update_diagnostics. ')
+    projection={}
+    if memory.get('diagnostics'):
+        projection=dict(diagnostics=copy.deepcopy(rows(memory,'diagnostics')),omitted_diagnostics=0)
+        update_notice+=('Memory projection is partial. Invalid entries remain in memory_source at /research_memory. '
+            'See diagnostics. ')
     return dict(source=copy.deepcopy(source),memory_source=copy.deepcopy(memory.get('source')),
         update_source=copy.deepcopy(memory.get('update_source')),
         update_diagnostics=copy.deepcopy(rows(memory,'update_diagnostics')),omitted_update_diagnostics=0,
@@ -137,14 +142,15 @@ def preview(science, *, memory, source):
         candidates=copy.deepcopy(rows(memory,'candidates')),clues=copy.deepcopy(rows(memory,'clues')),
         omitted_summary=0,omitted_understanding=0,omitted_limitations=0,
         omitted_question=0,omitted_next_step=0,omitted_candidates=0,omitted_clues=0,
-        interpretation=update_notice+
+        **projection,interpretation=update_notice+
             'Authored claims and advisory next step; omissions remain unknown. Sources retain scope and limitations. No execution permission or scientific qualification.')
 
 
 def preview_rows(value):
     """Expose only complete semantic units for either public handoff caller."""
-    # One complete diagnostic locates the rejection without displacing science.
-    result=[('update_diagnostic',row) for row in value.get('update_diagnostics',[])[:1]]
+    # One complete diagnostic locates a rejection or partial projection before science.
+    result=([('update_diagnostic',row) for row in value.get('update_diagnostics',[])[:1]]
+        or [('diagnostic',row) for row in value.get('diagnostics',[])[:1]])
     for field,kind in (('question','question'),('scientific_summary','summary'),('next_step','next_step')):
         if value.get(field) is not None:result.append((kind,value[field]))
     result.extend(('clue',row) for row in value['clues'])
@@ -157,7 +163,7 @@ def with_preview_rows(value, selected):
     """Retain whole claims and count every omitted authored unit."""
     kinds={kind for kind,_ in selected}
     result=copy.deepcopy({key:item for key,item in value.items()
-        if key not in {'candidates','clues','limitations','update_diagnostics'}})
+        if key not in {'candidates','clues','limitations','update_diagnostics','diagnostics'}})
     for field,kind,omitted in (('scientific_summary','summary','omitted_summary'),
             ('current_understanding','understanding','omitted_understanding'),
             ('question','question','omitted_question'),('next_step','next_step','omitted_next_step')):
@@ -170,8 +176,10 @@ def with_preview_rows(value, selected):
     for field,kind in (('candidates','candidate'),('clues','clue')):
         result[field]=[copy.deepcopy(row) for selected_kind,row in selected if selected_kind==kind]
         result['omitted_'+field]+=len(value[field])-len(result[field])
-    result['update_diagnostics']=[copy.deepcopy(row) for kind,row in selected if kind=='update_diagnostic']
-    result['omitted_update_diagnostics']=value.get('omitted_update_diagnostics',0)+len(value.get('update_diagnostics',[]))-len(result['update_diagnostics'])
+    for field,kind in (('update_diagnostics','update_diagnostic'),('diagnostics','diagnostic')):
+        if field in value:
+            result[field]=[copy.deepcopy(row) for selected_kind,row in selected if selected_kind==kind]
+            result['omitted_'+field]=value.get('omitted_'+field,0)+len(value[field])-len(result[field])
     return result
 
 
@@ -199,7 +207,15 @@ def retain(prior, job, payload, *, source, facts):
     clues_selected='clues' in payload['research_memory'] if isinstance(payload['research_memory'],dict) else False
     if result['diagnostics'] and (not (result['candidates'] or result.get('clues'))
             or clues_selected or previous is not None and previous.get('clues')):
-        if previous is not None:
+        # A failed or unprojected empty state with no authored navigation cannot
+        # supply fallback content when this projection has complete rows. Clean
+        # empty snapshots and any prior question, next step or row retain their
+        # snapshot semantics.
+        if previous is not None and not (
+                (result['candidates'] or result.get('clues'))
+                and (previous.get('diagnostics') or previous.get('source') is None)
+                and not (previous.get('candidates') or previous.get('clues'))
+                and not _text(previous.get('question')) and not _next_step(previous.get('next_step'))):
             previous['update_diagnostics']=result['diagnostics']
             previous['update_source']=copy.deepcopy(source)
             return previous

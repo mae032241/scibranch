@@ -73,6 +73,7 @@ def _assert_complete(value, science):
     assert [row['limited_negative'] for row in value['clues']]==[row['limited_negative'] for row in memory['clues']]
     assert all(value[key]==0 for key in ('omitted_summary','omitted_understanding','omitted_limitations',
         'omitted_question','omitted_next_step','omitted_candidates','omitted_clues'))
+    assert 'diagnostics' not in value and 'omitted_diagnostics' not in value
 
 
 def _notes(count=8):
@@ -207,5 +208,185 @@ def test_rejected_memory_reaches_lineage_preview_with_bounded_diagnostics_and_bo
     assert len(shared['research_preview']['update_diagnostics'])+shared['research_preview']['omitted_update_diagnostics']==diagnostic_count
     for field in ('question','scientific_summary','next_step','clues'):
         assert shared['research_preview'][field]==preview[field]
+    for reference,raw in originals.items():
+        assert (tmp_path/'authored-originals'/reference).read_bytes()==raw
+
+
+@pytest.mark.parametrize('diagnostic_count',[1,300])
+@pytest.mark.parametrize('scenario',['first_bad_clue','first_partial_clue','legacy_candidate_partial'])
+def test_partial_memory_diagnostics_reach_handoff_without_rejecting_valid_rows(
+        constant_prefix_memory_job,tmp_path,monkeypatch,diagnostic_count,scenario):
+    _,job,_=constant_prefix_memory_job
+    legacy=scenario=='legacy_candidate_partial'
+    prior_science=_science(candidates=1,clues=0)
+    prior=dict(candidate_memory=_bound_memory(prior_science)) if legacy else {}
+    science=_science(candidates=int(legacy),clues=int(scenario=='first_partial_clue'))
+    science['summary']='The latest observation preserves its applicability and missing evidence.'
+    memory=science['research_memory']
+    memory['question']='A new authored question about the current partial projection'
+    if legacy:
+        memory.pop('clues')
+        memory['candidates'][0]['evidence'][0]['relation']='opposes'
+        invalid=(dict(_candidate(1),candidate=f'missing-candidate-{index}')
+            for index in range(diagnostic_count))
+        field='candidates';reason='candidate_original_unavailable'
+    else:
+        invalid=(dict(observed_fact='An observation needing its complete evidence',
+            evidence=[dict(ref=f'missing-{index}.json',relation='opposes',note='Do not drop counterevidence')])
+            for index in range(diagnostic_count))
+        field='clues';reason='evidence_original_unavailable'
+    expected_rows={collection:deepcopy(memory.get(collection,[])) for collection in ('candidates','clues')}
+    memory[field].extend(invalid)
+    original='inputs/history/nodes/002/scientific-original.json'
+    raw=(json.dumps(science,ensure_ascii=False,indent=2)+'\n').encode()
+    path=tmp_path/'authored-originals'/original
+    path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(raw)
+    before=deepcopy(science)
+    identity=_candidate(1)['candidate']
+    facts=dict(candidates={json.dumps(identity,ensure_ascii=False,sort_keys=True):identity},
+        references={'inputs/history/observation-1.json':'inputs/history/observation-1.json'})
+    def no_read(*args,**kwargs):raise AssertionError('Memory projections must reuse produced facts')
+    monkeypatch.setattr(lineage.c,'read',no_read)
+    navigation=lineage.research_navigation(prior,dict(role='W',step=2,research_strategy_version=3),science,
+        node_path='nodes/002',memory_facts=facts)
+    retained=navigation['candidate_memory']
+    assert science==before and retained['source']['original']==original
+    assert retained['question']==memory['question'] and retained['next_step']==memory['next_step']
+    assert 'update_diagnostics' not in retained
+    assert len(retained['diagnostics'])==diagnostic_count
+    for collection in ('candidates','clues'):
+        expected=expected_rows[collection]
+        assert len(retained[collection])==len(expected)
+        for actual,authored in zip(retained[collection],expected):
+            assert {key:actual[key] for key in authored}==authored
+    base={key:deepcopy(value) for key,value in job['history']['view'].items() if key!='research_preview'}
+    shared=lineage.bounded_brief(base,research_preview=navigation['latest_w']['handoff'])
+    preview=deepcopy(shared['research_preview'])
+    assert _size(shared)<=history.MAX_HANDOFF_PREVIEW_BYTES
+    assert _size({key:value for key,value in shared.items() if key!='research_preview'})<=history.MAX_BRIEF_BYTES
+    assert preview['memory_source']==retained['source'] and preview['update_source'] is None
+    assert preview['update_diagnostics']==[] and preview['omitted_update_diagnostics']==0
+    assert preview['diagnostics']==[dict(pointer=f'/research_memory/{field}/{int(scenario!="first_bad_clue")}',reason=reason)]
+    assert preview['omitted_diagnostics']==diagnostic_count-1
+    assert 'Memory projection is partial' in preview['interpretation']
+    assert 'Memory update rejected' not in preview['interpretation']
+    for key,expected in (('scientific_summary',science['summary']),('question',memory['question']),
+            ('next_step',memory['next_step']),('candidates',retained['candidates']),('clues',retained['clues'])):
+        assert preview[key]==expected
+    assert all(preview['omitted_'+key]==0 for key in ('summary','question','next_step','candidates','clues'))
+    lineage.bounded_brief(shared)
+    assert shared['research_preview']==preview
+    assert path.read_bytes()==raw
+
+
+def test_rejected_update_of_partial_memory_keeps_diagnostic_sources_and_one_representative(
+        constant_prefix_memory_job,tmp_path,monkeypatch):
+    _,job,_=constant_prefix_memory_job
+    first=_science(candidates=1,clues=0)
+    first['research_memory'].pop('clues')
+    first['research_memory']['candidates'].extend(dict(_candidate(1),candidate=f'missing-candidate-{index}')
+        for index in range(300))
+    second=_science(candidates=0,clues=1)
+    second['research_memory']['question']='This new snapshot must remain only in its original'
+    second['research_memory']['clues'].extend(dict(observed_fact='Missing evidence',
+        evidence=[dict(ref=f'missing-{index}.json',relation='opposes',note='Preserve the counterevidence')])
+        for index in range(300))
+    originals={f'inputs/history/nodes/{step:03d}/scientific-original.json':
+        (json.dumps(science,ensure_ascii=False,indent=2)+'\n').encode()
+        for step,science in enumerate((first,second),1)}
+    for reference,raw in originals.items():
+        path=tmp_path/'authored-originals'/reference
+        path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(raw)
+    identity=_candidate(1)['candidate']
+    facts=dict(candidates={json.dumps(identity,ensure_ascii=False,sort_keys=True):identity},
+        references={'inputs/history/observation-1.json':'inputs/history/observation-1.json'})
+    def no_read(*args,**kwargs):raise AssertionError('Memory projections must reuse produced facts')
+    monkeypatch.setattr(lineage.c,'read',no_read)
+    prior=lineage.research_navigation({},dict(role='W',step=1,research_strategy_version=3),first,
+        node_path='nodes/001',memory_facts=facts)
+    navigation=lineage.research_navigation(prior,dict(role='W',step=2,research_strategy_version=3),second,
+        node_path='nodes/002',memory_facts=facts)
+    retained=navigation['candidate_memory']
+    assert retained['question']==first['research_memory']['question']
+    assert retained['candidates']==prior['candidate_memory']['candidates'] and retained['clues']==[]
+    base={key:deepcopy(value) for key,value in job['history']['view'].items() if key!='research_preview'}
+    shared=lineage.bounded_brief(base,research_preview=navigation['latest_w']['handoff'])
+    preview=deepcopy(shared['research_preview'])
+    assert _size(shared)<=history.MAX_HANDOFF_PREVIEW_BYTES
+    assert _size({key:value for key,value in shared.items() if key!='research_preview'})<=history.MAX_BRIEF_BYTES
+    assert preview['memory_source']['original']=='inputs/history/nodes/001/scientific-original.json'
+    assert preview['update_source']['original']=='inputs/history/nodes/002/scientific-original.json'
+    assert preview['update_diagnostics']==[dict(pointer='/research_memory/clues/1',reason='evidence_original_unavailable')]
+    assert preview['omitted_update_diagnostics']==299
+    assert preview['diagnostics']==[] and preview['omitted_diagnostics']==300
+    assert 'Memory projection is partial' in preview['interpretation']
+    assert 'Memory update rejected' in preview['interpretation']
+    assert preview['scientific_summary']==second['summary']
+    assert preview['candidates']==retained['candidates'] and preview['omitted_candidates']==0
+    lineage.bounded_brief(shared)
+    assert shared['research_preview']==preview
+    for reference,raw in originals.items():
+        assert (tmp_path/'authored-originals'/reference).read_bytes()==raw
+
+
+def test_failed_empty_navigation_reaches_next_handoff_as_complete_partial_rows(
+        constant_prefix_memory_job,tmp_path,monkeypatch):
+    _,job,_=constant_prefix_memory_job
+    first=dict(summary='The only original is unavailable',limitations=[],research_memory=dict(question='',clues=[
+        dict(observed_fact='Unsupported first claim',evidence=[
+            dict(ref='missing-first.json',relation='supports',note='Unavailable original')])]))
+    second=_science(candidates=0,clues=4)
+    second['research_memory']['clues'].append(dict(observed_fact='Claim needing both originals',evidence=[
+        dict(ref='inputs/history/observation-1.json',relation='supports',note='Bound support'),
+        dict(ref='missing-counterevidence.json',relation='opposes',note='Keep the complete evidence unit')]))
+    originals={f'inputs/history/nodes/{step:03d}/scientific-original.json':
+        (json.dumps(science,ensure_ascii=False,indent=2)+'\n').encode()
+        for step,science in enumerate((first,second),1)}
+    for reference,raw in originals.items():
+        path=tmp_path/'authored-originals'/reference
+        path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(raw)
+    before=deepcopy((first,second))
+    facts=dict(candidates={},references={f'inputs/history/observation-{index}.json':f'inputs/history/observation-{index}.json'
+        for index in range(1,5)})
+    def no_read(*args,**kwargs):raise AssertionError('Memory projections must reuse produced facts')
+    monkeypatch.setattr(lineage.c,'read',no_read)
+    prior=lineage.research_navigation({},dict(role='W',step=1,research_strategy_version=3),first,
+        node_path='nodes/001',memory_facts=facts)
+    assert prior['candidate_memory']['clues']==[] and prior['candidate_memory']['diagnostics']
+    navigation=lineage.research_navigation(prior,dict(role='W',step=2,research_strategy_version=3),second,
+        node_path='nodes/002',memory_facts=facts)
+    no_prior=lineage.research_navigation({},dict(role='W',step=2,research_strategy_version=3),second,
+        node_path='nodes/002',memory_facts=facts)
+    retained=navigation['candidate_memory']
+    assert retained==no_prior['candidate_memory'] and (first,second)==before
+    assert navigation['previous']==prior['current_author']
+    new_ref='inputs/history/nodes/002/scientific-original.json'
+    assert retained['source']['original']==new_ref and len(retained['clues'])==4
+    for index,(row,authored) in enumerate(zip(retained['clues'],second['research_memory']['clues'])):
+        assert row==dict(authored,source=dict(retained['source'],pointer=f'/research_memory/clues/{index}'))
+    assert retained['diagnostics']==[dict(pointer='/research_memory/clues/4',reason='evidence_original_unavailable')]
+    handoff=navigation['latest_w']['handoff']
+    base={key:deepcopy(value) for key,value in job['history']['view'].items() if key!='research_preview'}
+    shared=lineage.bounded_brief(base,research_preview=handoff)
+    preview=deepcopy(shared['research_preview'])
+    assert _size(shared)<=history.MAX_HANDOFF_PREVIEW_BYTES
+    assert _size({key:value for key,value in shared.items() if key!='research_preview'})<=history.MAX_BRIEF_BYTES
+    assert preview['memory_source']==retained['source'] and preview['update_source'] is None
+    assert preview['diagnostics']==retained['diagnostics'] and preview['omitted_diagnostics']==0
+    assert preview['update_diagnostics']==[] and preview['omitted_update_diagnostics']==0
+    assert 'Memory projection is partial' in preview['interpretation']
+    assert 'Memory update rejected' not in preview['interpretation']
+    for field,expected in (('scientific_summary',second['summary']),('current_understanding',second['scientific_result']),
+            ('limitations',second['limitations']),('question',second['research_memory']['question']),
+            ('next_step',second['research_memory']['next_step']),('clues',retained['clues'])):
+        assert preview[field]==expected
+    assert all(preview['omitted_'+field]==0 for field in ('summary','understanding','limitations','question','next_step','clues'))
+    compact=research_memory.fit_preview(handoff,max_bytes=4096)
+    assert _size(compact)<=4096 and compact['memory_source']==retained['source']
+    assert compact['diagnostics']==retained['diagnostics'] and compact['omitted_diagnostics']==0
+    assert len(compact['clues'])+compact['omitted_clues']==4
+    assert all(row in retained['clues'] for row in compact['clues'])
+    lineage.bounded_brief(shared)
+    assert shared['research_preview']==preview
     for reference,raw in originals.items():
         assert (tmp_path/'authored-originals'/reference).read_bytes()==raw
