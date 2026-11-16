@@ -173,3 +173,79 @@ terminal facts, single collection, candidates, cancellation races, interrupted
 collection and binding privacy. Docker/process tests and a pinned Harbor host
 entry integration require separately scoped verification; source tests alone
 make no benchmark or scientific outcome claim.
+
+
+## Maintained serial batch entry
+
+`python -m harbor_execution.batch --config /absolute/new-batch.json --plan`
+loads a fresh explicit batch without starting a process, container, native model
+or verifier. Use `--check` for the existing host/image/original-state preflight;
+invocation without either flag claims and runs each original Harbor trial once,
+serially. Before launching, the caller must create the fresh `run_root` directory;
+the batch entry does not create it. An existing batch or case claim requires
+reconciliation of that exact original call; never delete a claim to restart it.
+The entry never retries an uncertain submission, replaces its identity or
+resets consumed budgets. This entry is for new calls; historical launchers,
+source pins, snapshots and claim records retain their original bytes and meaning.
+
+Both existing `mode = "native"` and `mode = "framework"` batch modes are
+supported. The native mode uses the maintained
+`harbor_execution.native_agent:NativeCodexHarborAgent`, its same-package process
+guard, task-only stdio transport and original-container command resources. Its
+single native Codex invocation preserves original HOME, CODEX_HOME and native
+permissions. The framework mode uses the existing host agent and registered
+experiment provider. Neither mode imports executable code or case tables from
+ignored `.agents/` or historical `.trial/` directories. JSON, summary and usage
+helpers, the no-pull Compose resource and the complete native transport resources
+ship in this plugin package.
+
+A version-1 batch retains the existing explicit schema: `mode`, `run_root`,
+`profile`, `budget`, `source_hashes`, `cases`, `sidecar_image`,
+`kernel_probe_image` and `kernel_probe_id`. Each case supplies `id`, `trial_name`,
+`task_path`, `public_source_hashes`, `environment_id` and `verifier_id`; framework
+cases also supply `config_template`. Paths are explicit absolute local bindings;
+image IDs use complete `sha256:` identities, and source maps bind exact SHA-256
+hashes. Sources, original task resource declarations, separate bundled verifier
+shape, original runtimes and once-claims keep the existing acceptance behavior.
+Profiles remain bounded to the existing `gpt-6.1-sol`/default-tier policy and its
+explicit reasoning, permissions and finite budget declarations. Native profiles
+also declare boolean `ephemeral`, `native_permissions = "original_defaults"`
+and their original `native_version`. Framework permissions remain the explicit
+`workspace-write`, network false, web disabled and subagents false declaration. This migration
+does not make the entry an arbitrary-backend or arbitrary-task launcher.
+
+Framework batches also declare `framework.runtime_root`, `pythonpath` and
+`scid_argv`. Launch this module from that exact accepted runtime snapshot and its
+explicit dependency environment. The entry retains origin checks for the CLI
+and Harbor agent; changing `sys.path` cannot hot-switch an already imported
+plugin to another snapshot. Use a fresh explicit interpreter invocation with the
+target snapshot's PYTHONPATH instead. A source snapshot does not install or prove
+the identity of external dependencies.
+
+The batch owner reads and accepts each pinned template original once and passes
+its immutable `config_template_text` through the Harbor agent kwargs. The agent
+renders that accepted original when a queued trial starts, even if its source
+path has since changed or disappeared. `config_template` remains its explicit
+provenance path. Ordinary independent Harbor configurations that supply only
+`config_template` retain their existing file-based behavior; callers supplying
+accepted text own its acceptance and exact source binding.
+
+Install SciDiscovery and this plugin in the original host Python environment;
+for the batch and host-agent entry install the declared optional SDK dependency,
+for example `pip install './plugins/harbor_execution[harbor]'` from this checkout.
+The provider-only install has no Harbor SDK requirement. The host entries use
+Python's `tomllib` and require Python 3.11 or later, Linux, Harbor 0.25.0 with the
+consumed separate-verifier/Docker APIs, the local Docker engine and original
+native `codex` launcher. Framework mode also needs the explicitly bound
+SciDiscovery CLI and its dependencies. Supply these prerequisites in the host
+environment; this entry does not install them, build/pull cached images or copy
+credentials. Shared work/verifier images remain separately prepared exact
+originals. The plugin wheel includes these engineering resources; the main
+`scripts/build_git_release.py` source-release selection currently excludes this
+optional plugin, so that source-release artifact alone does not supply it.
+
+`tests/harbor_execution/test_batch.py` uses new inert public fixtures and SDK
+records to check the two modes, original resources, queued-template identity,
+original-call claims, retained upload receipts and summaries without Docker or
+models. These checks establish mechanical contracts, not clean-host dependency
+qualification or a scientific/model-to-verifier end-to-end result.

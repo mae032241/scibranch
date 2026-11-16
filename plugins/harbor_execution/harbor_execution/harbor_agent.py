@@ -585,7 +585,7 @@ async def bind_main_container(environment, private_root, task_profile="symbolic-
 class SciDiscoveryHarborAgent(BaseAgent):
     """Runs the host CLI, publishing only an exact confirmed task artifact."""
 
-    def __init__(self, logs_dir, model_name=None, *, config_template,
+    def __init__(self, logs_dir, model_name=None, *, config_template, config_template_text=None,
                  scid_argv=None, max_seconds=1800, poll_seconds=2,
                  task_profile="symbolic-regression", **kwargs):
         super().__init__(logs_dir=logs_dir, model_name=model_name, **kwargs)
@@ -600,8 +600,14 @@ class SciDiscoveryHarborAgent(BaseAgent):
         if type(poll_seconds) not in (int, float) or not .05 <= poll_seconds <= 30:
             raise ValueError("poll_seconds must be between .05 and 30")
         self.config_template = Path(config_template)
-        if not self.config_template.is_absolute() or not self.config_template.is_file():
-            raise ValueError("config_template must name an explicit existing absolute TOML file")
+        if not self.config_template.is_absolute():
+            raise ValueError("config_template must name an explicit absolute TOML file")
+        if config_template_text is None:
+            if not self.config_template.is_file():
+                raise ValueError("config_template must name an explicit existing absolute TOML file")
+        elif not isinstance(config_template_text, str):
+            raise ValueError("config_template_text must be the accepted TOML original text")
+        self.config_template_text = config_template_text
         self.scid_argv = ["scid-research"] if scid_argv is None else list(scid_argv)
         if not self.scid_argv or any(not isinstance(part, str) or not part for part in self.scid_argv):
             raise ValueError("scid_argv must be an explicit command argument list")
@@ -810,7 +816,8 @@ class SciDiscoveryHarborAgent(BaseAgent):
                 CONTAINER_USER=self.binding["user"])
             if deadline is not None:
                 bindings["DEADLINE_EPOCH"] = deadline
-            template = self.config_template.read_text()
+            template = (self.config_template.read_text() if self.config_template_text is None
+                else self.config_template_text)
             for key, value in (("CONTAINER_PYTHON_ARGV", self.shape["argv"]),
                                ("RUNNER_MODE", self.shape["runtime"])):
                 if "__SCID_" + key + "__" in template:

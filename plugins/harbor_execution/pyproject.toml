@@ -20,4 +20,4 @@ where = ["."]
 include = ["harbor_execution*"]
 
 [tool.setuptools.package-data]
-harbor_execution = ["examples/*.toml", "examples/*.json"]
+harbor_execution = ["examples/*.toml", "examples/*.json", "*.yaml", "*.sh"]

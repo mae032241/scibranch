@@ -635,3 +635,12 @@ def test_cancel_before_first_hold_poll_stops_already_accepted_exact_repair(entry
     assert stops==[(root,dict(held_operation_id='1'*32,active_operation_id='1'*32))]
     assert events==['container-stopped']
     assert json.loads((agent.private_root/'held-recovery-cleanup.json').read_text())['cleanup_confirmed'] is True
+
+
+def test_path_only_template_entry_retains_existing_file_requirement(entry, tmp_path):
+    missing = tmp_path / "missing.toml"
+    with pytest.raises(ValueError, match="existing absolute TOML file"):
+        entry.SciDiscoveryHarborAgent(logs_dir=tmp_path / "logs", config_template=missing)
+    with pytest.raises(ValueError, match="accepted TOML original text"):
+        entry.SciDiscoveryHarborAgent(logs_dir=tmp_path / "accepted-logs",
+            config_template=missing, config_template_text=b"not text")
