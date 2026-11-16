@@ -87,9 +87,51 @@ def test_quota_safe_projection_joins_owner_capability_without_reopening_session(
         host.translation.close()
 
 
+@pytest.mark.parametrize('receipt', ['absent', 'unrelated', 'old', 'refused'])
+def test_quota_without_current_positive_owner_offers_only_explicit_recheck(
+        tmp_path, monkeypatch, receipt):
+    root, _, queued = refused_scene(tmp_path, monkeypatch)
+    safe, owner = quota_snapshot(root, queued)
+    reported = copy.deepcopy(owner)
+    if receipt == 'unrelated':
+        operation = dict(status='applied', kind='pause', result=dict(status='paused'))
+    else:
+        if receipt == 'old':
+            reported['pending_step'] += 1
+            reported['expected_attempt'] += 1
+        elif receipt == 'refused':
+            reported.update(recovery_available=False, supported_actions=[])
+        operation = dict(status='applied', kind='controller',
+            result=dict(technical_stop=reported)) if receipt != 'absent' else None
+    host, cookie = session(root, operator_key(tmp_path))
+    try:
+        snapshot = host._snapshot()
+        snapshot['view'].update(nodes=[safe], paused=False, correction={})
+        snapshot.update(conclusion=None, final=None, operation=operation, operations=[])
+        with monkeypatch.context() as pure:
+            pure.setattr(c, 'read', lambda *args: pytest.fail('UI reopened an original'))
+            pure.setattr(backends.Protocol, 'validate_resume_session',
+                lambda *args: pytest.fail('UI validated session metadata'))
+            selected = host._technical_stop(snapshot)
+            assert selected['recovery_available'] is False
+            assert selected['supported_actions'] == [] and selected['show_recheck_form'] is True
+            markup = str(host._primary(host._browser(cookie), True, snapshot,
+                dict(state='technical_pause', display=dict(current=safe))))
+            readonly = str(host._primary(host._browser(cookie), False, snapshot,
+                dict(state='technical_pause', display=dict(current=safe))))
+        assert '核对条件并使用新上下文接续' in markup
+        assert 'name="after_interrupt" value="1"' in markup
+        assert 'name="new_context" value="1"' in markup
+        assert 'name="new_context" value="0"' not in markup
+        assert '原会话不可用' not in markup
+        assert 'action="/control/' not in readonly
+    finally:
+        host.translation.close()
+
+
 @pytest.mark.parametrize('changed', ['pending_role', 'pending_step', 'expected_attempt',
     'task_ref', 'native_intent_ref', 'repair_scope', 'reason', 'phase'])
-def test_quota_form_rejects_stale_or_foreign_owner_binding(tmp_path, monkeypatch, changed):
+def test_quota_stale_or_foreign_owner_binding_never_grants_recovery(tmp_path, monkeypatch, changed):
     root, _, queued = refused_scene(tmp_path, monkeypatch)
     safe, owner = quota_snapshot(root, queued)
     assert owner['recovery_available'] is True
@@ -98,7 +140,36 @@ def test_quota_form_rejects_stale_or_foreign_owner_binding(tmp_path, monkeypatch
         owner[changed] + 1 if type(owner[changed]) is int else 'foreign')
     snapshot = dict(view=dict(nodes=[safe]), operation=dict(result=dict(technical_stop=foreign)))
     result = instance_ui.InstanceUI._technical_stop(snapshot)
-    assert result['recovery_available'] is False and not result.get('show_recheck_form')
+    assert result['recovery_available'] is False and result['supported_actions'] == []
+    # A conflicting original at the same step/attempt remains blocked. Other
+    # mismatched receipts cannot admit execution, but the current typed source
+    # still permits an explicit request to its owner.
+    assert result['show_recheck_form'] is (changed != 'native_intent_ref')
+
+
+@pytest.mark.parametrize('changed', ['role', 'step', 'continuations', 'task_ref', 'native_intent_ref'])
+def test_quota_recheck_rejects_mismatched_current_source(tmp_path, monkeypatch, changed):
+    root, _, queued = refused_scene(tmp_path, monkeypatch)
+    safe, owner = quota_snapshot(root, queued)
+    if changed == 'native_intent_ref':
+        safe['technical_stop']['native_intent_ref'] = dict(path='/foreign/native-intent.json')
+    else:
+        safe[changed] = ({'path': '/foreign/task.json'} if changed == 'task_ref' else
+            safe[changed]+1 if type(safe[changed]) is int else 'foreign')
+    host, cookie = session(root, operator_key(tmp_path))
+    try:
+        snapshot = host._snapshot()
+        snapshot['view'].update(nodes=[safe], paused=False, correction={})
+        snapshot.update(conclusion=None, final=None, operations=[],
+            operation=dict(result=dict(technical_stop=owner)))
+        result = host._technical_stop(snapshot)
+        assert result['recovery_available'] is False and result['show_recheck_form'] is False
+        markup = str(host._primary(host._browser(cookie), True, snapshot,
+            dict(state='technical_pause', display=dict(current=safe))))
+        assert 'action="/control/' not in markup
+        assert 'action="/control/resume"' not in host._more_actions(host._browser(cookie), snapshot, step=1)
+    finally:
+        host.translation.close()
 
 
 def test_quota_nonempty_foreign_thread_is_explicit_new_context(tmp_path, monkeypatch):
@@ -136,7 +207,7 @@ print(json.dumps(dict(type='completed',usage=dict(input_tokens=7,cached_input_to
 '''
 
 
-def web_scene(tmp_path, monkeypatch, *, same_session):
+def web_scene(tmp_path, monkeypatch, *, same_session, seed_receipt=True):
     """Freeze the explicit mechanical transport before accepting old slots."""
     prepare = controller.prepare
     with monkeypatch.context() as seed:
@@ -149,12 +220,13 @@ def web_scene(tmp_path, monkeypatch, *, same_session):
         if same_session:
             value = c.read(queued/'native-intent.json')['session']
             c.write(Path(value['path']), dict(thread_id=value['thread_id'],workspace=str(c.workspace(root, 1))))
-        owner = continuation.technical_stop(root, c.read(root/'jobs/001.json'), queued, c.native_outcome(queued))
-        assert owner['session_available'] is same_session
-        # A saved, owner-produced status is the UI's starting observation.
-        c.write(root/'host-control/operations'/('0'*32+'.json'), dict(operation_id='0'*32,
-            kind='controller', status='applied', sequence=1, action=dict(kind='run'),
-            result=dict(status='technical_pause', technical_stop=owner)))
+        if seed_receipt:
+            owner = continuation.technical_stop(root, c.read(root/'jobs/001.json'), queued, c.native_outcome(queued))
+            assert owner['session_available'] is same_session
+            # A saved, owner-produced status is the UI's starting observation.
+            c.write(root/'host-control/operations'/('0'*32+'.json'), dict(operation_id='0'*32,
+                kind='controller', status='applied', sequence=1, action=dict(kind='run'),
+                result=dict(status='technical_pause', technical_stop=owner)))
     return root, source, queued
 
 
@@ -258,15 +330,27 @@ def assert_successor(root, source, queued, operation, *, same_session, originals
 
 
 @pytest.mark.process_e2e
-@pytest.mark.parametrize('same_session', [False, True])
-def test_http_quota_form_reaches_actual_background_resume_owner(tmp_path, monkeypatch, same_session):
-    root, source, queued = web_scene(tmp_path, monkeypatch, same_session=same_session)
+@pytest.mark.parametrize('same_session,seed_receipt', [(False, True), (True, True), (False, False)])
+def test_http_quota_form_reaches_actual_background_resume_owner(
+        tmp_path, monkeypatch, same_session, seed_receipt):
+    root, source, queued = web_scene(tmp_path, monkeypatch,
+        same_session=same_session, seed_receipt=seed_receipt)
+    if not seed_receipt:
+        assert list((root/'host-control/operations').glob('*.json')) == []
     originals = {path: path.read_bytes() for path in (source/'native-intent.json',
         source/'native-outcome.json', queued/'native-intent.json', queued/'native-outcome.json')}
     with mechanical_host(root, operator_key(tmp_path), monkeypatch) as (connection, url, _):
         cookie = login(connection, url)
         status, page, _ = request(connection, 'GET', '/', cookie=cookie)
         assert status == 200
+        if not seed_receipt:
+            assert list((root/'host-control/operations').glob('*.json')) == []
+            assert '核对条件并使用新上下文接续'.encode() in page
+            assert b'name="new_context" value="0"' not in page
+            status, node, _ = request(connection, 'GET', '/nodes/1', cookie=cookie)
+            assert status == 200 and 'href="/">返回总览核对恢复条件'.encode() in node
+            assert b'action="/control/resume"' not in node
+            assert list((root/'host-control/operations').glob('*.json')) == []
         fields = controls(page, 'resume')
         # The first owner-provided choice uses the verified inherited session.
         if same_session:
@@ -284,6 +368,34 @@ def test_http_quota_form_reaches_actual_background_resume_owner(tmp_path, monkey
         assert terminal_operation(root)['operation_id'] == operation['operation_id']
         assert len(execution.records(root, 1)) == 3
         assert len((root/'mechanical-launches.jsonl').read_text().splitlines()) == 1
+
+
+@pytest.mark.process_e2e
+def test_http_cold_quota_recheck_retains_owner_missing_process_receipt_refusal(tmp_path, monkeypatch):
+    root, source, queued = web_scene(tmp_path, monkeypatch, same_session=False, seed_receipt=False)
+    (queued/'watchdog-process.json').unlink()
+    originals = {path: path.read_bytes() for path in (source/'native-intent.json',
+        source/'native-outcome.json', queued/'native-intent.json', queued/'native-outcome.json')}
+    with mechanical_host(root, operator_key(tmp_path), monkeypatch) as (connection, url, _):
+        cookie = login(connection, url)
+        status, page, _ = request(connection, 'GET', '/', cookie=cookie)
+        assert status == 200 and '核对条件并使用新上下文接续'.encode() in page
+        assert list((root/'host-control/operations').glob('*.json')) == []
+        fields = controls(page, 'resume')
+        assert fields['after_interrupt'] == '1' and fields['new_context'] == '1'
+        assert request(connection, 'POST', '/control/resume', cookie=cookie,
+            fields=fields, origin='http://'+url.netloc)[0] == 303
+        operation = terminal_operation(root)
+        assert operation['status'] == 'applied'
+        assert operation['result']['status'] == 'worker_resume_unavailable'
+        assert operation['result']['reason'] == 'operator_resume_quota_stop_process_receipt_missing'
+        assert operation['action']['native_intent_ref'] == c.record_ref(queued/'native-intent.json')
+        assert not (source/'continuations/002').exists() and len(execution.records(root, 1)) == 2
+        assert not (root/'mechanical-launches.jsonl').exists()
+        assert {path: path.read_bytes() for path in originals} == originals
+        status, page, _ = request(connection, 'GET', '/', cookie=cookie)
+        assert status == 200 and '核对条件并使用新上下文接续'.encode() in page
+        assert b'name="new_context" value="0"' not in page
 
 
 @pytest.mark.parametrize('blocked', ['stale_attempt', 'foreign_ref', 'live_writer',
@@ -386,7 +498,8 @@ def chrome_page(tmp_path):
 def test_chrome_clicks_quota_resume_form_into_actual_background_owner(tmp_path, monkeypatch):
     if os.environ.get('SCID_RUN_BROWSER_CHECK') != '1':
         pytest.skip('Real browser check is opt-in: SCID_RUN_BROWSER_CHECK=1; use the resource supervisor')
-    root, source, queued = web_scene(tmp_path, monkeypatch, same_session=False)
+    root, source, queued = web_scene(tmp_path, monkeypatch, same_session=False, seed_receipt=False)
+    assert list((root/'host-control/operations').glob('*.json')) == []
     originals = {path: path.read_bytes() for path in (source/'native-intent.json',
         source/'native-outcome.json', queued/'native-intent.json', queued/'native-outcome.json')}
     with mechanical_host(root, operator_key(tmp_path), monkeypatch) as (_, url, endpoint):
@@ -394,6 +507,8 @@ def test_chrome_clicks_quota_resume_form_into_actual_background_owner(tmp_path, 
             call('Page.navigate', dict(url=endpoint['management_url']), session_id)
             wait_for('location.pathname === "/" && document.readyState === "complete" && '
                 'document.querySelectorAll(\'form[action="/control/resume"]\').length === 1')
+            assert list((root/'host-control/operations').glob('*.json')) == []
+            assert evaluate('document.querySelector(\'form[action="/control/resume"] button[type="submit"]\').textContent') == '核对条件并使用新上下文接续'
             assert evaluate('document.querySelector(\'form[action="/control/resume"] input[name="after_interrupt"]\').value') == '1'
             assert evaluate('document.querySelector(\'form[action="/control/resume"] input[name="new_context"]\').value') == '1'
             evaluate('document.querySelector(\'form[action="/control/resume"] button[type="submit"]\').click(); true')

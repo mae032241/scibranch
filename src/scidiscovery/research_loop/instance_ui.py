@@ -530,6 +530,10 @@ class InstanceUI:
                     ('after_interrupt','1'),('new_context','1' if new_context else '0')))
             return self._form(browser_token,'resume',fields,label)
         if quota_stop is not None:
+            if request_recheck:
+                return form(True,'核对条件并使用新上下文接续') + (
+                    '<p class="note">原会话的接续能力尚未核验。先恢复服务额度，再显式请求控制层核对同一原任务的身份、进程、权限和剩余预算；通过核验后才使用新上下文接续。'
+                    '原文件、原调用和已用预算保留；未知实验只按原调用核对，不会重新提交。</p>')
             choices=(form(False,'接续原会话中的同一原任务') if quota_stop.get('session_available') else '')
             return choices + form(True,'使用新上下文接续同一原任务') + (
                 '<p class="note">先恢复服务额度，再显式请求控制层重查同一原任务的进程、权限和剩余预算。'
@@ -1608,7 +1612,7 @@ class InstanceUI:
                     and reported.get('recovery_available') is True
                     and reported.get('supported_actions')==['worker-resume']):
                 return reported
-        return dict(blocked,show_recheck_form=bool(source_known and failed))
+        return dict(blocked,show_recheck_form=bool(source_known and typed))
 
     def _activity(self, current):
         """Latest public messages of the active stage via a bounded forward cursor."""
@@ -1758,10 +1762,10 @@ class InstanceUI:
             if manager:
                 if (technical.get('phase')=='native_prelaunch'
                         and technical.get('reason')=='provider_quota_exhausted'
-                        and technical.get('recovery_available')):
+                        and (technical.get('recovery_available') or technical.get('show_recheck_form'))):
                     return ui.Safe(self._operator_resume_form(token,dict(step=technical['pending_step'],
                         attempt=technical['expected_attempt'],native_intent_ref=technical['native_intent_ref']),
-                        quota_stop=technical))
+                        quota_stop=technical,request_recheck=not technical.get('recovery_available')))
                 if technical.get('phase')=='native_failure' and (technical.get('recovery_available') or technical.get('show_recheck_form')):
                     return ui.Safe(self._operator_resume_form(token,dict(step=technical['pending_step'],
                         attempt=technical['expected_attempt'],native_intent_ref=technical['native_intent_ref']),same_session_only=True,
@@ -2076,8 +2080,15 @@ class InstanceUI:
             body += '<p class="note">当前为只读查看。使用本地管理入口可开始、暂停研究或申请调整预算。</p>'
             return body + '<p><a href="/?after=0">浏览全部阶段记录</a></p></details>'
         body += '<p class="note">以下操作仍受控制层原有条件约束；页面显示的状态不授予新的权限。</p>'
-        if step is not None and self._technical_stop(snapshot) is None:
-            body += self._form(browser_token, 'resume', '<input type="hidden" name="step" value="' + str(step) + '">', '继续此阶段原任务（须满足原有条件）')
+        if step is not None:
+            technical = self._technical_stop(snapshot)
+            if technical is None:
+                body += self._form(browser_token, 'resume', '<input type="hidden" name="step" value="' + str(step) + '">', '继续此阶段原任务（须满足原有条件）')
+            elif (technical.get('phase')=='native_prelaunch'
+                    and technical.get('reason')=='provider_quota_exhausted'
+                    and technical.get('pending_step')==step
+                    and (technical.get('recovery_available') or technical.get('show_recheck_form'))):
+                body += '<p><a href="/">返回总览核对恢复条件</a></p>'
         body += '<div id="live-budget-navigation">' + self._budget_navigation(snapshot) + '</div>'
         body += '<p><a href="/delete">删除实例</a> · <a href="/candidates">全候选历史</a> · <a href="/operations">控制请求记录</a> · <a href="/?after=0">浏览全部阶段记录</a>'
         if self.approvals:
