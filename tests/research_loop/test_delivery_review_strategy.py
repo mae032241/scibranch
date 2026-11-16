@@ -1,6 +1,10 @@
 """Current readiness/refusal contracts; fixtures never invoke a model or solver."""
 import copy
+import base64
+import json
+from pathlib import Path
 import traceback
+import zlib
 
 import pytest
 
@@ -13,6 +17,86 @@ from test_decision_contract import REQUEST
 from test_direction_supervision_routing import facts
 from test_history_handoff import finish
 from test_worker_led_strategy import instance, publish, chain
+from execution_fixtures import execution_registry, remote_registry
+
+
+@pytest.mark.process_e2e
+def test_default_review_resume_cold_frontier_admits_new_managed_run_and_new_work_is_due(tmp_path,monkeypatch,remote_registry):
+    """Synthetic adapter originals exercise real admission; no model or scientific qualification."""
+    from test_adaptive_a_budget import _publish_synthetic
+    from test_nonlocal_execution_observation import case, research
+    from scidiscovery.research_loop import execution, experiments as e, search
+    root,worker,config,_=case(tmp_path,monkeypatch)
+    selected=c.settings(root)
+    assert selected['search_policy'] is not None
+    assert selected['supervision_policy']==supervision.policy()
+    package=c.workspace(root,2)/'code/opaque-original'
+    package.write_bytes(b'Synthetic remote input; no solver or efficacy claim.\n')
+    original_calls=[]
+    for number in range(1,5):
+        result=e.dispatch(config,package,new=True,mechanism=research(root,str(number)))
+        assert result['status']=='known_success',result
+        original_calls.append(e.Records(config).directory(result['call_id'])/'accepted.json')
+    record=execution.record(root,2);intent=c.read(record/'native-intent.json')
+    _publish_synthetic(root,worker,tokens=1100,intent=intent)
+    c.seal_result(root,2)
+    facts=controller._supervision_facts(root,selected)
+    before=accepted_budget.read(root)['search']['supervision']
+    assert before['adaptive']['receipts']==4 and before['investment']['total_calls']==4
+    assert supervision.due(facts['summary'],budget_facts=facts['budget_facts'])['automatic_allowed']
+    assessor=review(root)
+    assert assessor.get('supervision_request') is None
+    publish(root,assessor,action='resume_research',request=copy.deepcopy(REQUEST))
+    covered=accepted_budget.read(root)['search']['supervision']
+    assert covered['adaptive']['covered_receipts']==4
+    assert covered['investment']['covered_calls']==4 and covered['investment']['total_calls']==4
+    assert covered['adaptive']['last_completion']['tokens']==1120
+    assert covered['automatic_reviews']==before['automatic_reviews']==0
+    assert covered['adaptive']['automatic_cost']==before['adaptive']['automatic_cost']
+    assert 'supervision_result' not in c.read(execution.raw(root,3))
+    originals={path:path.read_bytes() for path in original_calls}
+    route=controller._route(root,3,'A',handoff_state.read_sealed(root,3),assessor,1,2)
+    controller._save_route(root,3,route,resumed=None)
+    recovered=accepted_budget.read(root)
+    assert recovered['search']['supervision']==covered
+    saved=controller._saved_route(root,first_step=1,resumed=None,head=recovered)
+    assert saved['route']['role']=='W' and saved['supervision_request'] is None
+    resumed=c.build_job(root,4,'W',list(route.parents),instruction=route.instruction)
+    current=execution.record(root,4)
+    anchor=budget.accept_node(root,resumed)
+    # Match the production/initial-worker intent shape: no node target means
+    # the budget owner returns no slice, so retain only its real search anchor.
+    anchors=(dict(budget_slice=anchor) if anchor is not None else
+        dict(search_slice=search.accept(root,resumed)))
+    fresh_intent=dict(task_ref=c.record_ref(root/'jobs/004.json'),**anchors)
+    c.write(current/'native-intent.json',fresh_intent)
+    accepted_budget.accept_native(root,4,current,fresh_intent)
+    meter=dict(input_tokens=0,cached_input_tokens=0,output_tokens=0)
+    c.write(current/'usage.json',meter)
+    c.write(current/'usage-observation.json',dict(coverage='terminal',source='turn.completed',tokens=meter))
+    next_config=e.configure(root,4,'remote_execution:fixture',{},c.workspace(root,4)/'work/experiment-config.json')
+    admission=c.read(budget._review_directory(root,resumed)/'review.json')
+    assert admission['reason'] is None and not admission['pending']
+    assert not e.review_status(next_config)['requested']
+    code=c.workspace(root,4)/'code';code.mkdir(exist_ok=True)
+    payload=code/'independent';payload.write_bytes(b'An independent synthetic request.\n')
+    declaration=dict(declarations=[dict(mechanism_ref='w004.new',action='declare',
+        question='Which retained observation distinguishes the new question?',exploration=False)],
+        mechanism_ref='w004.new',experiment_question=dict(question='Observe this independent request.',
+            change_criterion='A different observation changes the next decision.'))
+    first=e.dispatch(next_config,payload,new=True,mechanism=declaration)
+    assert first['status']=='known_success',first
+    assert all(path.read_bytes()==raw for path,raw in originals.items())
+    # Further genuinely new work plus a completed consumption interval becomes
+    # eligible again; the accepted assessment did not reset any global budget.
+    _publish_synthetic(root,resumed,tokens=1100,intent=fresh_intent)
+    c.seal_result(root,4)
+    later=controller._supervision_facts(root,selected)
+    due=supervision.due(later['summary'],budget_facts=later['budget_facts'])
+    assert due['fresh_input'] and due['automatic_allowed']
+    assert later['summary']['supervision']['investment']['total_calls']==5
+    assert later['summary']['supervision']['investment']['covered_calls']==4
+    assert native.usage(root)['observed_tokens']==2220
 
 
 def current_instance(tmp_path):
@@ -22,6 +106,134 @@ def current_instance(tmp_path):
 def review(root,step=3,source=2,used=0,parents=None):
     return c.build_job(root,step,'A',parents or [1,source],
         evidence_return=delivery_review.make('delivery_review',source,used))
+
+
+def legacy_finish_original(tmp_path,monkeypatch):
+    """Relocate only fixture IO; retain every authored byte and reference.
+
+    The current fork contract retains scientific locators. This small fixture
+    supplies those exact synthetic originals from a frozen byte map so tests
+    never depend on the generator's /tmp namespace or repository Git objects.
+    """
+    from scidiscovery.research_loop import originals
+    document=json.loads((Path(__file__).parent/'fixtures/final_a_legacy_finish.json').read_bytes())
+    assert document['schema']=='b04_legacy_scientific_original.v1' and document['encoding']=='zlib+base64'
+    archive=json.loads(zlib.decompress(base64.b64decode(document['archive_b64'])))
+    manifest=archive['manifest'];identity=manifest['source']['origin_identity']
+    origin=manifest['origins'][originals.identity_key(identity)]['original_root']
+    # A fresh empty receiver owns its real control settings. The fixture's old
+    # settings remain exact source originals inside the separate frozen map.
+    root=current_instance(tmp_path/'receiver');store=root/originals.FORK_DIRECTORY
+    c.write(root/originals.MANIFEST,manifest)
+    locations={}
+    for item in archive['files']:
+        path=store/item['path'];path.parent.mkdir(parents=True,exist_ok=True)
+        path.write_bytes(base64.b64decode(item['data_b64']))
+        locations[item['path']]=path
+    science={}
+    for number,(locator,body) in enumerate(archive['scientific_originals'].items()):
+        path=root/'fixture-science'/str(number);path.parent.mkdir(parents=True,exist_ok=True)
+        path.write_bytes(base64.b64decode(body));science[locator]=path
+    entries={entry['path']:entry for entry in manifest['entries'] if entry['origin_identity']==identity}
+    bindings={key.split(':',1)[1]:science[locator] for key,locator in archive['scientific_bindings'].items()}
+    # Historical jobs retain their own exact logical input aliases. Bind each
+    # only to the same declared global/source or parent already in this map.
+    for entry in manifest['entries']:
+        if entry['origin_identity']!=identity or not entry['path'].startswith('jobs/'):continue
+        job=c.read(locations[entry['storage_path']]);step=job['step']
+        for item in job['global_materials']:
+            bindings[f'project/nodes/{step:03d}/'+item['path']]=science[item['source']]
+        for item in job['direct_refs']:
+            target=archive['scientific_bindings'][originals.identity_key(identity)+':project/nodes/004/'+item['path']]
+            bindings[f'project/nodes/{step:03d}/'+item['path']]=science[target]
+    resolve=originals.resolve_ref
+    def fixture_resolve(source,ref,*,context=None):
+        if source.origin_identity!=identity:return resolve(source,ref,context=context)
+        if ref.get('origin_identity',identity)!=identity:
+            raise ValueError('Fixture original origin changed')
+        raw=Path(ref['path'])
+        if raw.is_absolute() and not raw.is_relative_to(origin):
+            if str(raw) not in science:raise ValueError('Fixture scientific original is absent')
+            path=science[str(raw)];expected=ref
+        else:
+            logical=originals.relative(raw.relative_to(origin).as_posix() if raw.is_absolute() else str(raw))
+            entry=entries.get(logical)
+            if logical in bindings:
+                path=bindings[logical];expected=entry or ref
+            elif entry is not None and entry['visibility'] not in {'scientific_input','historical_science','private_snapshot'}:
+                path=locations[entry['storage_path']];expected=entry
+            else:raise ValueError('Fixture original binding is absent')
+        if ('size_bytes' in ref and path.stat().st_size!=ref['size_bytes']
+                or 'size_bytes' in expected and path.stat().st_size!=expected['size_bytes']):
+            raise ValueError('Fixture original size changed')
+        return path
+    monkeypatch.setattr(originals,'resolve_ref',fixture_resolve)
+    # Virtual fixture IO preserves the captured generation only while both the
+    # complete frozen bytes and the hydration's real generation remain intact.
+    # Changed files return their real proof for the production identity check.
+    from scidiscovery.research_loop import experiments
+    proof=experiments.proof;generations={}
+    for entry in manifest['entries']:
+        if not entry['path'].endswith('/result-identity.json'):continue
+        ref=c.read(locations[entry['storage_path']])['raw_ref']
+        if 'file_stat' not in ref:continue
+        path=science[ref['path']]
+        generations[path]=(proof(path)['file_stat'],path.read_bytes(),ref['file_stat'])
+    def fixture_proof(path,*args,**kwargs):
+        value=proof(path,*args,**kwargs);saved=generations.get(Path(path))
+        if saved is not None and value['file_stat']==saved[0] and Path(path).read_bytes()==saved[1]:
+            value=dict(value,file_stat=saved[2])
+        return value
+    monkeypatch.setattr(experiments,'proof',fixture_proof)
+    return root,originals.node(root,3),manifest
+
+
+def test_pre_rule_finish_original_validates_and_survives_real_sealed_and_fork_consumers(tmp_path,monkeypatch):
+    from scidiscovery.research_loop import decision, fork_sources, originals, instance_science
+    root,source,manifest=legacy_finish_original(tmp_path,monkeypatch)
+    before={name:originals.source_record(source,name).read_bytes() for name in
+        ('science-output.json','result.json','result-identity.json')}
+    original=c.validate_original(source)
+    assert original['next_action']=='finish' and original['candidate_recommendation']=='retained-invalid'
+    monkeypatch.setattr(decision,'require_request',lambda *args:pytest.fail('Existing science must not renew fresh output admission'))
+    assert handoff_state.read_sealed(root,3)==original
+    with instance_science.science(root,3) as stream:
+        assert stream.stream.read()==before['science-output.json']
+    closure=fork_sources._Closure()
+    closure.sealed(source,dict(path='native-evidence/003/result-identity.json'))
+    assert any(row['path']=='native-evidence/003/science-output.json' for row in closure.entries.values())
+    plan=dict(manifest,source_root=str(root),entries=list(closure.entries.values()),
+        source_paths=closure.paths,blocked_reasons=[])
+    copied=fork_sources.copy_source(plan,tmp_path/'copied-controls')
+    assert copied['entries']==plan['entries']
+    assert {name:originals.source_record(source,name).read_bytes() for name in before}==before
+
+
+@pytest.mark.parametrize('tamper',['bytes','reference','missing'])
+def test_pre_rule_finish_original_still_rejects_tampering(tmp_path,monkeypatch,tamper):
+    from scidiscovery.research_loop import originals
+    _,source,_=legacy_finish_original(tmp_path,monkeypatch)
+    if tamper in {'bytes','missing'}:
+        path=originals.source_record(source,'science-output.json')
+        if tamper=='missing':path.unlink()
+        else:
+            original=path.read_bytes();changed=original.replace(b'Legacy',b'Tamper',1)
+            assert changed!=original and len(changed)==len(original)
+            path.write_bytes(changed)
+    else:
+        path=originals.source_record(source,'result-identity.json');seal=c.read(path)
+        seal['job_ref']['path']=seal['job_ref']['path'].replace('/003.json','/999.json');c.write(path,seal)
+    if tamper=='missing':
+        with pytest.raises(FileNotFoundError):c.validate_original(source)
+    else:
+        with pytest.raises(ValueError,match='changed|differs'):c.validate_original(source)
+
+
+def test_legacy_fixture_never_falls_back_to_unfrozen_generator_path(tmp_path,monkeypatch):
+    from scidiscovery.research_loop import originals
+    _,source,_=legacy_finish_original(tmp_path,monkeypatch)
+    with pytest.raises(ValueError,match='binding is absent'):
+        originals.resolve_ref(source,dict(path='native-evidence/003/unfrozen.json'))
 
 
 def test_prepared_final_declines_with_candidate_inventory_and_seals(tmp_path,monkeypatch):
@@ -39,6 +251,43 @@ def test_prepared_final_declines_with_candidate_inventory_and_seals(tmp_path,mon
     result=controller._final_a_result(root,job,payload)
     assert result['reason']=='scientific_delivery_declined'
     assert result['submission_result']['status']=='unsubmitted'
+    assert not budget.closeout_state(root)['actions']
+
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize('scope',['final_only','delivery_review'])
+def test_new_final_finish_with_visible_candidate_repairs_before_publication(tmp_path,scope):
+    from scidiscovery.research_loop import execution
+    # Retain the same observer cohort as the delivery fixtures. Merely reading
+    # a candidate and rejecting it needs no harness, native process or adapter.
+    public=tmp_path/'public';public.mkdir();goal=public/'goal.md'
+    goal.write_text('Assess the retained candidate against the original requirements.')
+    root=tmp_path/'instance'
+    controller.prepare(root,goal,public,['never-launched'],max_tokens=10000,max_seconds=120,max_steps=8,
+        model='fixture',reasoning_effort='high',search_policy=None,
+        history_observer=dict(adapter=str(Path(__file__).resolve().parents[2]/
+            'plugins/cov_execution/cov_execution/observer.py'),config=dict(runs='runs',evaluation_key='fixture-public')))
+    (root/'runs').mkdir();(root/'runs/model.bin').write_bytes(b'A retained synthetic candidate, never executed.')
+    finish(root,1,'H',[],action='experiment')
+    script=c.workspace(root,2)/'artifacts/train.py'
+    (root/'runs/results.jsonl').write_text(json.dumps(dict(run_id=1,ok=True,val_score=.6,val_acc=.6,
+        model_path='/opt/exp/runs/model.bin',script=str(script)))+'\n')
+    finish(root,2,'W',[1],files={'train.py':'def train(train_df,val_df): return None\n'})
+    assert accepted_budget.read(root)['search']['candidate_count']==1
+    if scope=='final_only':
+        budget.begin_closeout(root,2,3,'Synthetic protected final assessment',final_only=True)
+        job=c.build_job(root,3,'A',[1,2],final_report=dict(source_cutoff=2,stopped_original=None))
+    else:job=review(root)
+    before=copy.deepcopy(accepted_budget.read(root)['search']['a_recommended'])
+    with pytest.raises(OutputRepairRequired) as error:
+        publish(root,job,action='finish',candidate='run-1',
+            science='The visible candidate still fails the original requirements; decline it.')
+    assert error.value.request()['code']=='a_finish_recommendation_inconsistent'
+    record=execution.record(root,3)
+    assert c.read(record/'science-output.json')['candidate_recommendation']=='run-1'
+    assert not (record/'result-identity.json').exists() and not (record/'result.json').exists()
+    assert accepted_budget.read(root)['prefix']['cutoff']==2
+    assert accepted_budget.read(root)['search']['a_recommended']==before
     assert not budget.closeout_state(root)['actions']
 
 

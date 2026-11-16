@@ -515,12 +515,24 @@ def prepare_node(root, job, payload, seal, *, inventory):
         note_references=note_references)
         if job.get('research_strategy_version')==3 and job['role']=='W' and payload.get('research_memory') is not None else None)
     retained_memory=lineage.retained_research_memory(prior_research,job,payload,node_path=base,memory_facts=memory_facts)
+    final_review_frontier=None
+    from . import delivery_review,supervision
+    if (job['role']=='A' and delivery_review.scope(job)=='delivery_review'
+            and payload.get('next_action')=='resume_research'
+            and inventory.policy.get('search_policy') is not None
+            and inventory.policy.get('supervision_policy') is not None):
+        # The accepted job owns this exact input snapshot. Reconciliation may
+        # have added receipts to the current head while A was assessing it;
+        # only the originals frozen for this A have actually been presented.
+        frozen=c.read(originals.resolve_root_ref(root,job['history']['breadth_snapshot']))
+        final_review_frontier=supervision.request(frozen,final=True)
     search_delta=accepted_search.prepare_node_from_facts(root,job,payload,seal,summary=state['search'],
         lookup=lambda name:accepted_budget.search_row(root,name,head=state),
         usage_lookup=lambda number:accepted_budget.native_usage_row(root,number,head=state),
         observation=observation,delivery_facts=inventory.delivery,policy=inventory.policy,origin=origin,
         budget_fraction=budget_fraction,completion_fraction=completion_fraction,
         budget_facts=supervision_facts,automatic_review_cost=automatic_review_cost,
+        final_review_frontier=final_review_frontier,
         question_changed=_authored_question_changed(prior_research,retained_memory),
         job_ref=slot['job_ref'])
     snapshot=root/'native-evidence'/f'{job["step"]:03d}'/'breadth-snapshot.json'

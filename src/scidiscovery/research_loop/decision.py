@@ -62,6 +62,13 @@ def validate_supervision(job,payload):
 
 def require_request(job,payload):
     """Require explicit further-work intent without judging scientific prose."""
+    if (job['role']=='A' and (job.get('final_only') or delivery_review.scope(job)=='delivery_review')
+            and payload.get('next_action')=='finish' and payload.get('candidate_recommendation')):
+        from .output_repair import OutputRepairRequired
+        raise OutputRepairRequired('a_finish_recommendation_inconsistent',
+            'finish declines all candidates: set candidate_recommendation=null and selection_explanation=null. '
+            'To recommend a candidate for delivery, choose deliver and satisfy its existing qualification gates. '
+            'Preserve the original evidence and limitations; this repair grants no new research or qualification.')
     if delivery_review.scope(job)=='delivery_review':
         science=payload.get('scientific_result')
         further=payload.get('next_action') in {'continue_w','resume_research'}

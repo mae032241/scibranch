@@ -8,6 +8,45 @@ from test_adaptive_a_trigger import JOB_REF, POLICY, charge, facts, freeze, rece
 from test_worker_first_investment import scene, publish
 
 
+@pytest.mark.parametrize('known_completion',[True,False])
+def test_resumed_final_review_covers_only_presented_originals_without_a_second_charge(known_completion):
+    from scidiscovery.research_loop import delivery_review
+    summary=accepted_search.empty();summary['node_count']=2;summary['last_w']=1
+    state=supervision.empty(POLICY)
+    for number in range(4):state=receipt(state,number)
+    frozen=freeze(state,final=True,budget_facts=facts(1100,110))
+    # A later reconciliation receipt and question were absent from A's input.
+    state=receipt(state,4)
+    state=supervision.authored_question_revision(state,True)
+    state['automatic_reviews']=1
+    state['adaptive']['automatic_cost']=dict(tokens=17,seconds=3.)
+    summary['supervision']=state
+    pending=dict(step=1,pending_calls=[dict(call_id='unresolved-original',recovery_ref=None)])
+    summary['current_facts'][accepted_search.key('node',1)]=copy.deepcopy(pending)
+    delta=accepted_search._Delta(summary,lambda name:None)
+    completion=facts(1200,120,tokens_complete=known_completion,seconds_complete=known_completion)
+    accepted_search._supervision(delta,dict(role='A',step=2,research_strategy_version=3,
+        evidence_return=delivery_review.make('delivery_review',1,0)),
+        dict(scientific_result='Return to exploration with the original limitations.',next_action='resume_research'),
+        {},None,origin={},bindings={},valid=True,policy=dict(supervision_policy=POLICY),
+        completion_fraction=.12 if known_completion else None,budget_facts=completion,
+        final_review_frontier=frozen)
+    accepted=delta.summary['supervision']
+    assert accepted['investment']['total_calls']==5 and accepted['investment']['covered_calls']==4
+    assert accepted['adaptive']['receipts']==5 and accepted['adaptive']['covered_receipts']==4
+    assert accepted['adaptive']['question_revision']==1 and accepted['adaptive']['covered_question_revision']==0
+    assert accepted['adaptive']['last_completion']==completion
+    assert accepted['adaptive']['automatic_cost']==dict(tokens=17,seconds=3.)
+    assert accepted['automatic_reviews']==1
+    assert delta.summary['current_facts'][accepted_search.key('node',1)]==pending
+    status=supervision.due(accepted,budget_facts=facts(2300,230))
+    assert status['fresh_input'] and status['automatic_allowed'] is known_completion
+    # Missing original usage suppresses only optional A, never independent W.
+    if not known_completion:
+        assert supervision.worker_review(dict(role='W'),{},summary=accepted,budget_fraction=.23,
+            selected_policy=POLICY,budget_facts=facts(2300,230)) is None
+
+
 def test_automatic_a_cost_ceiling_checks_tokens_and_time_separately():
     state=receipt(supervision.empty(POLICY),1)
     state,_=settle(state,facts(1100,110),tokens=10,seconds=251)
@@ -158,6 +197,45 @@ def _publish_synthetic(root,job,*,tokens,request=None,intent=None,record=None):
         outcome['budget_slice']=dict(budget.node_report(root,job,intent,meter),usage_observed=True)
     c.write(record/'native-outcome.json',outcome)
     return record,intent,meter,outcome
+
+
+def test_final_review_publication_uses_frozen_input_not_late_accepted_head_projection(tmp_path,monkeypatch):
+    """Synthetic receipt counters test the publisher, not a provider/recovery qualification."""
+    from scidiscovery.research_loop import accepted_budget, delivery_review, native
+    from test_decision_contract import REQUEST
+    from test_worker_led_strategy import publish as publish_assessment
+    root=_prepare_publication_instance(tmp_path,supervision_policy=supervision.policy())
+    first=c.build_job(root,1,'W',[])
+    _publish_synthetic(root,first,tokens=10);c.seal_result(root,1)
+    acquire=c.accept_current_inventory
+    def acquire_with_synthetic_accepted_projection(root,step):
+        inventory=acquire(root,step)
+        state=inventory.head['search']['supervision']
+        if step==2:
+            for number in range(4):state=receipt(state,number)
+        elif step==3:
+            state=receipt(state,4)
+            state=supervision.authored_question_revision(state,True)
+        inventory.head['search']['supervision']=state
+        return inventory
+    monkeypatch.setattr(c,'accept_current_inventory',acquire_with_synthetic_accepted_projection)
+    worker=c.build_job(root,2,'W',[1])
+    _publish_synthetic(root,worker,tokens=1100);c.seal_result(root,2)
+    assessor=c.build_job(root,3,'A',[1,2],evidence_return=delivery_review.make('delivery_review',2,0))
+    frozen_ref=assessor['history']['breadth_snapshot']
+    frozen=c.read(root/frozen_ref['path'])['supervision']
+    assert frozen['adaptive']['receipts']==4
+    before=native.usage(root)['observed_tokens']
+    publish_assessment(root,assessor,action='resume_research',request=copy.deepcopy(REQUEST))
+    accepted=accepted_budget.read(root)['search']['supervision']
+    assert accepted['adaptive']['receipts']==5 and accepted['adaptive']['covered_receipts']==4
+    assert accepted['investment']['total_calls']==5 and accepted['investment']['covered_calls']==4
+    assert accepted['adaptive']['question_revision']==frozen['adaptive']['question_revision']+1
+    assert accepted['adaptive']['covered_question_revision']==frozen['adaptive']['question_revision']
+    assert accepted['adaptive']['last_completion']['tokens']==before+10
+    assert native.usage(root)['observed_tokens']==before+10
+    assert accepted['automatic_reviews']==0
+    assert accepted['adaptive']['automatic_cost']==dict(tokens=0,seconds=0.)
 
 
 def test_public_prepare_anchor_publisher_cold_reopen_and_fork_preserve_actual_cost(tmp_path):

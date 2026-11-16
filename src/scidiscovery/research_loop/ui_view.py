@@ -29,7 +29,7 @@ STATE_LABELS = {'prepared': '等待开始', 'running': '正在运行', 'waiting'
     'native_intent_present_unknown': '原任务状态待核对', 'unknown': '原任务状态待核对'}
 SEALED = {'seal_present_unverified', 'seal_present_originals_verified'}
 A_OUTCOMES = {'continue_w': '继续实验', 'revise_h': '修订方向', 'extract': '补充证据', 'wait': '等待条件',
-    'finish': '结束探索', 'deliver': '交付', 'audit': '请求审计'}
+    'resume_research': '恢复研究', 'finish': '结束探索', 'deliver': '交付', 'audit': '请求审计'}
 H_ACTIONS = {'experiment': '安排实验', 'analyze': '分析已有证据', 'extract': '补充证据', 'wait': '等待条件'}
 DISPOSITIONS = {'screened': '已筛查', 'deferred': '暂缓', 'waived': '放弃', 'pending': '待评估',
     'excluded': '排除', 'concentrated': '集中投入'}

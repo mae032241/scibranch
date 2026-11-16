@@ -20,6 +20,46 @@ def backend(name):
         schema_transport='prompt' if name=='codex' else None)
 
 
+@pytest.mark.parametrize('scope',['final_only','delivery_review'])
+def test_final_finish_preference_requires_same_output_repair(scope):
+    job=dict(role='A',step=2,research_strategy_version=3,
+        scientific_response_fields=['decision_request'])
+    job.update(dict(final_only=True) if scope=='final_only' else
+        dict(evidence_return=delivery_review.make('delivery_review',1,0)))
+    value=dict(next_action='finish',candidate_recommendation='retained-candidate',
+        scientific_result='None of the candidates satisfies the original requirements.',decision_request=None)
+    with pytest.raises(OutputRepairRequired) as error:
+        decision.require_request(job,value)
+    assert error.value.request()['code']=='a_finish_recommendation_inconsistent'
+    assert decision.require_request(job,dict(value,candidate_recommendation=None)) is None
+
+
+@pytest.mark.parametrize('action',['continue_w','resume_research','deliver'])
+def test_final_provisional_preference_is_distinct_from_finish(action):
+    job=dict(role='A',step=2,research_strategy_version=3,
+        evidence_return=delivery_review.make('delivery_review',1,0),
+        scientific_response_fields=['decision_request'])
+    request=dict(decision='candidate',question='Which observation resolves the remaining gap?',
+        change_criterion='A discriminating observation changes the readiness assessment.')
+    result=decision.require_request(job,dict(next_action=action,candidate_recommendation='retained-candidate',
+        scientific_result='A provisional preference retains its evidence limits.',decision_request=request))
+    assert result==(None if action=='deliver' else request)
+
+
+def test_ordinary_a_finish_semantics_are_not_retroactively_expanded():
+    job=dict(role='A',step=2,research_strategy_version=3,scientific_response_fields=[])
+    assert decision.require_request(job,dict(next_action='finish',candidate_recommendation='retained-candidate',
+        scientific_result='A historical ordinary assessment.')) is None
+    # A descriptive purpose string is not the immutable delivery return binding.
+    assert decision.require_request(dict(job,purpose='delivery_review'),dict(next_action='finish',
+        candidate_recommendation='retained-candidate',scientific_result='A historical ordinary assessment.')) is None
+
+
+def test_resumed_research_has_chinese_outcome_label():
+    from scidiscovery.research_loop.ui_view import A_OUTCOMES
+    assert A_OUTCOMES['resume_research']=='恢复研究'
+
+
 def reviewed(root, step, parent, used):
     return c.build_job(root,step,'A',[parent],
         evidence_return=delivery_review.make('delivery_review',parent,used))
