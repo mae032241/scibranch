@@ -66,7 +66,7 @@ def test_frozen_long_worker_literal_and_work_unit_keep_the_actual_fragment_contr
     unit = ('In H, follow findings/global unmet goals beyond a recipe/contrast. '
         'Return to A for required independent judgment, strategic choices/tradeoffs, '
         'direction-changing counterevidence, stall/scope change/blocker or actual limits. Retain spent budgets.')
-    job = dict(role='W', handoff_protocol=c.HANDOFF_PROTOCOL, research_strategy_version=3, advisory_scope_version=1, search={},
+    job = dict(role='W', step=2, handoff_protocol=c.HANDOFF_PROTOCOL, research_strategy_version=3, advisory_scope_version=1, search={},
         native_role_instruction=literal, scientific_work_unit=unit,
         worker_fragment_policy=dict(version=2,context='same_session'))
     task = c.response_instructions(job)
@@ -92,7 +92,7 @@ def test_frozen_long_worker_literal_and_work_unit_keep_the_actual_fragment_contr
 @pytest.mark.parametrize('backend_name', ['codex', 'protocol'])
 @pytest.mark.parametrize('role', ['A', 'W'])
 def test_unlimited_shared_balances_keep_actual_ordinary_and_fragment_contracts_bounded(tmp_path, backend_name, role):
-    job = dict(role=role, handoff_protocol=c.HANDOFF_PROTOCOL, research_strategy_version=3, advisory_scope_version=1, search={},
+    job = dict(role=role, step=2, handoff_protocol=c.HANDOFF_PROTOCOL, research_strategy_version=3, advisory_scope_version=1, search={},
         scientific_response_fields=['portfolio_review', 'final_coverage'], formal_review_version=1,
         native_role_instruction=guidance.ADVISORY_WORKER_FIRST[role])
     if role == 'A':

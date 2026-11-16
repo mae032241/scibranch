@@ -170,6 +170,9 @@ def _research_memory_facts(root, prefix, job, payload, seal, observation, *, pri
     candidates={}
     def add(choice, public):candidates[research_memory._identity(choice)]=public
     references=dict(note_references or {})
+    assigned={row['path']:row for row in job.get('direct_materials',[])}
+    assigned_origins={group['list_ref']['step']:group['list_ref']['origin_identity']
+        for group in job.get('material_refs',[])}
     memory=(prior or {}).get('candidate_memory') or {}
     for row in research_memory.rows(memory,'candidates'):
         choice=row.get('candidate')
@@ -177,7 +180,9 @@ def _research_memory_facts(root, prefix, job, payload, seal, observation, *, pri
     for row in [*research_memory.rows(memory,'candidates'),*research_memory.rows(memory,'clues')]:
         for evidence in row.get('evidence',[]):
             reference=evidence.get('ref')
-            if isinstance(reference,str):references[reference]=reference
+            if (isinstance(reference,str)
+                    and re.fullmatch(r'inputs/parents/[0-9]{3,}/artifacts/.+',reference) is None):
+                references[reference]=reference
     for row in (observation or {}).get('candidates',[]):
         public=current.get(row['id'],row['id']);add(row['id'],public);add(public,public)
     for call in (observation or {}).get('managed_calls',[]):
@@ -214,9 +219,9 @@ def _research_memory_facts(root, prefix, job, payload, seal, observation, *, pri
     # Resolve only the exact source nodes W cites, through accepted membership;
     # a matching directory prefix alone never makes evidence available.
     members={};nodes={}
-    def accepted_node(number):
+    def accepted_node(number, *, origin=None):
         if number not in members:
-            try:members[number]=member(root,prefix,number)
+            try:members[number]=member(root,prefix,number,origin=origin)
             except (ValueError,FileNotFoundError):members[number]=None
         accepted=members[number]
         if accepted is not None and number not in nodes:
@@ -229,11 +234,16 @@ def _research_memory_facts(root, prefix, job, payload, seal, observation, *, pri
             artifact=re.fullmatch(r'(?:inputs/history/(nodes/[^/]+/([0-9]{3,})/)(artifacts/.+)|inputs/parents/([0-9]{3,})/(artifacts/.+)|([HWAE])([0-9]{3,})-I([0-9]{3,}))',reference)
             match=re.fullmatch(r'inputs/history/(nodes/[^/]+/([0-9]{3,})/)(science\.json|scientific-original\.json|index\.json|research\.json|research-notes/[A-Za-z0-9._-]+/(?:note\.json|original\.raw))',reference)
             if artifact is None and match is None:continue
+            parent_alias=artifact is not None and artifact[4] is not None
+            if parent_alias:
+                if reference not in assigned:continue
+                # The input owner already accepted this exact current binding.
+                # A legacy label-only inventory has no published history alias.
+                references[reference]=reference
             number=int((artifact[2] or artifact[4] or artifact[7]) if artifact else match[2])
             if not 0<number<job['step'] or number>prefix['cutoff']:continue
-            if artifact and artifact[4] is not None and artifact[4]!=f'{number:03d}':continue
             if artifact:
-                accepted,node=accepted_node(number)
+                accepted,node=accepted_node(number,origin=assigned_origins.get(number) if parent_alias else None)
             else:
                 if number not in members:
                     try:members[number]=member(root,prefix,number)
@@ -244,7 +254,8 @@ def _research_memory_facts(root, prefix, job, payload, seal, observation, *, pri
             if artifact:
                 if artifact[1] is not None and artifact[1]!=parent:continue
                 choices=[item for item in implementation_files(node)
-                    if (item['id']==reference if artifact[6] else item['path']==(artifact[3] or artifact[5]))]
+                    if (item['id']==reference if artifact[6] else item['path']==(artifact[3] or artifact[5]))
+                    and (not parent_alias or item['size_bytes']==assigned[reference]['size_bytes'])]
                 if len(choices)==1:
                     references[reference]='inputs/history/'+parent+choices[0]['path']
                 continue

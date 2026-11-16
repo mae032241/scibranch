@@ -41,9 +41,12 @@ def test_actual_seal_names_implementation_selection_and_exact_shape(tmp_path):
     with pytest.raises(OutputRepairRequired) as refused:
         finish(root,1,'H',[],action='experiment',search_choice=declaration(),selection=['W999-I001'])
     assert refused.value.code=='implementation_unresolved'
-    assert 'H output implementation_selection' in refused.value.diagnostic
-    assert 'array of exact current/history input IDs' in refused.value.diagnostic
-    assert 'null keeps only an already resolved selection' in refused.value.diagnostic
+    assert refused.value.diagnostic.startswith('Unresolved implementation_selection: W999-I001.')
+    for rule in ('null keeps resolved inputs', '[] clears', 'exact ID lists replace',
+            'any unresolved ID refuses the whole selection',
+            'Return full JSON preserving all other original science/plans/facts/limits.',
+            'No prior experiment is implied.'):
+        assert rule in refused.value.diagnostic
     assert not (execution.origin(root,1)/'result-identity.json').exists()
 
 
