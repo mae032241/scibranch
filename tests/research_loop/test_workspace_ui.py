@@ -635,6 +635,52 @@ def test_explicit_instance_host_keeps_its_selected_root_without_discovery(tmp_pa
 
 
 @pytest.mark.process_e2e
+def test_browser_refresh_retires_absent_transient_without_reusing_mount(tmp_path):
+    if os.environ.get('SCID_RUN_BROWSER_CHECK') != '1':
+        pytest.skip('Real browser check is opt-in: SCID_RUN_BROWSER_CHECK=1; use the resource supervisor')
+    from test_quota_web_recovery import chrome_page
+
+    workspace = tmp_path / 'workspace'; workspace.mkdir()
+    folder = workspace / 'transient'; folder.mkdir()
+    transient, _ = prepare(folder, enabled=False)
+    sibling_folder = tmp_path / 'sibling'; sibling_folder.mkdir()
+    sibling, _ = prepare(sibling_folder, enabled=False)
+    instance_ui.workspace_catalog.remember(workspace, 'instances',
+        dict(root=str(sibling), goal_id=c.settings(sibling)['goal_id']))
+    catalog = workspace / '.scid-ui/instances.json'
+    original_catalog = catalog.read_bytes()
+    original_sibling = (sibling / 'settings.json').read_bytes()
+    with host(workspace, operator_key(tmp_path), workspace=True) as (_, url, endpoint):
+        with chrome_page(tmp_path) as (call, session_id, evaluate, wait_for):
+            call('Page.navigate', dict(url=endpoint['management_url']), session_id)
+            wait_for("location.pathname === '/' && document.readyState === 'complete' && "
+                "document.body.textContent.includes(" + json.dumps(str(transient)) + ") && "
+                "Boolean(document.querySelector('a[href^=\"/instances/1/manage?\"]')) && "
+                "Boolean(document.querySelector('a[href^=\"/instances/2/manage?\"]'))")
+            sibling_link = evaluate("document.querySelector('a[href^=\"/instances/1/manage?\"]').getAttribute('href')")
+            transient.rename(tmp_path / 'externally-moved-instance')
+            call('Page.reload', {}, session_id)
+            wait_for("location.pathname === '/' && document.readyState === 'complete' && "
+                "!document.body.textContent.includes(" + json.dumps(str(transient)) + ") && "
+                "!document.querySelector('a[href^=\"/instances/2/manage?\"]') && "
+                "Boolean(document.querySelector('a[href^=\"/instances/1/manage?\"]'))")
+            assert evaluate("document.querySelector('a[href^=\"/instances/1/manage?\"]').getAttribute('href')") == sibling_link
+
+            later_folder = workspace / 'later'; later_folder.mkdir()
+            later, _ = prepare(later_folder, enabled=False)
+            call('Page.reload', {}, session_id)
+            wait_for("document.readyState === 'complete' && document.body.textContent.includes("
+                + json.dumps(str(later)) + ") && "
+                "Boolean(document.querySelector('a[href^=\"/instances/3/manage?\"]'))")
+            assert not evaluate("Boolean(document.querySelector('a[href^=\"/instances/2/manage?\"]'))")
+            evaluate("document.querySelector('a[href^=\"/instances/1/manage?\"]').click(); true")
+            wait_for("location.pathname === '/instances/1/' && document.readyState === 'complete' && "
+                "Boolean(document.querySelector('form[action=\"/instances/1/control/start\"]'))")
+    assert catalog.read_bytes() == original_catalog
+    assert (sibling / 'settings.json').read_bytes() == original_sibling
+
+
+@pytest.mark.process_e2e
 def test_existing_root_cli_http_entry_retains_instance_mode(tmp_path):
     root, key = prepare(tmp_path, enabled=False)
     with host(root, key, workspace=False) as (connection, url, endpoint):

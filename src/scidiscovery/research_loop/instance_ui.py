@@ -85,6 +85,7 @@ class InstanceUI:
         self.workspace = workspace
         self.secret_file = Path(secret_file).resolve()
         self.instance_roots = [self.root]
+        self.explicit_instance_roots = {self.root}
         self.instance_identities = {}
         self.catalog_errors = []
         self.multi_workspace = bool(multi_workspace and workspace)
@@ -141,6 +142,7 @@ class InstanceUI:
                     selected = workspace_catalog.record(item, 'instances')
                     if selected == self.root:
                         raise ValueError('Workspace cannot also be its registered instance')
+                    self.explicit_instance_roots.add(selected)
                     if selected not in self.instance_roots:
                         self.instance_roots.append(selected)
                         self.instance_identities[selected] = item['goal_id']
@@ -148,6 +150,7 @@ class InstanceUI:
                     self.catalog_errors.append(str(error))
         for item in instance_roots:
             selected = Path(item).expanduser().resolve()
+            self.explicit_instance_roots.add(selected)
             try:
                 settings = display.settings(selected)
                 self._register_instance(selected, settings)
@@ -189,6 +192,7 @@ class InstanceUI:
             if root in self.instance_identities and self.instance_identities[root] != goal_id:
                 raise ValueError('Registered instance identity changed; refusing to rebind its root')
             self.instance_identities[root] = goal_id
+            self.explicit_instance_roots.add(root)
             if root not in self.instance_roots:
                 self.instance_roots.append(root)
             self.deleted_roots.discard(root)
@@ -242,11 +246,11 @@ class InstanceUI:
         def load():
             accepted, failures, errors = self._discover_instances()
             with self.control_lock:
-                slots = [(index, root, self.instance_identities.get(root))
+                slots = [(index, root, self.instance_identities.get(root), root in self.explicit_instance_roots)
                     for index, root in enumerate(self.instance_roots)
                     if index and root not in self.deleted_roots]
             rows = []
-            for index, root, expected in slots:
+            for index, root, expected, explicit in slots:
                 row = dict(index=index, root=str(root))
                 try:
                     if root in failures:
@@ -261,6 +265,16 @@ class InstanceUI:
                             raise ValueError('Registered instance identity changed; refusing to rebind its root')
                     row.update(goal_id=settings['goal_id'], settings=settings)
                 except Exception as error:
+                    if not explicit:
+                        # A partial discovery or missing settings is not proof
+                        # that a known root disappeared. Keep its stable slot,
+                        # identity and child even when its navigation row hides.
+                        try:
+                            root.lstat()
+                        except FileNotFoundError:
+                            continue
+                        except OSError:
+                            pass
                     row.update(self._failure(error))
                 rows.append(row)
             return dict(rows=rows, discovery_errors=errors)
