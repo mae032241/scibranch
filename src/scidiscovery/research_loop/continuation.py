@@ -181,7 +181,8 @@ def technical_stop_from_facts(job, outcome, *, recovery_available=False,
         recovery_reason=None):
     """Public control diagnosis from the owner's already-read originals."""
     from . import native_recovery
-    prelaunch=native_recovery.never_started(outcome)
+    quota_refused=native_recovery.quota_launch_refused(outcome,intent=intent)
+    prelaunch=native_recovery.never_started(outcome) or quota_refused
     if not prelaunch and not _native_failure_scope(job,intent,outcome):return None
     value = dict(phase='native_prelaunch' if prelaunch else 'native_failure', stage='technical_pause',
         pending_step=job['step'], pending_role=job['role'],
@@ -191,6 +192,13 @@ def technical_stop_from_facts(job, outcome, *, recovery_available=False,
         supported_actions=['worker-resume'] if recovery_available else [])
     if not prelaunch:
         value.update(native_intent_ref=native_intent_ref,after_interrupt=True,new_context=False)
+        if native_recovery.provider_quota_exhausted(outcome.get('native_failure')):
+            value.update(reason='provider_quota_exhausted',native_failure=outcome['native_failure'],
+                prerequisite='Restore the provider balance or subscription, then explicitly resume this exact attempt; consumed budgets and incomplete usage remain retained.')
+    if quota_refused:
+        value.update(native_intent_ref=native_intent_ref,after_interrupt=True,new_context=True,
+            provider_quota_source=outcome['provider_quota_source'],
+            prerequisite='Restore the provider balance or subscription, then explicitly resume this exact unsubmitted attempt in a new context; consumed budgets and incomplete usage remain retained.')
     if blocked_reason is not None:value['blocked_reason'] = blocked_reason
     return value
 
@@ -315,7 +323,9 @@ def technical_stop(root, job, record, outcome):
 def technical_stop_facts(root, job, record, outcome):
     """Produce public diagnosis and private originals for this control owner."""
     from . import accepted_budget, native_recovery
+    quota_candidate=outcome.get('stop_reason')=='provider_quota_exhausted' and outcome.get('native_started') is False
     if (not native_recovery.never_started(outcome)
+            and not quota_candidate
             and not (outcome.get('native_started') is True
                 and outcome.get('terminal_observed') is False
                 and outcome.get('cleanup')=='observed_group_cleaned'
@@ -334,9 +344,11 @@ def technical_stop_facts(root, job, record, outcome):
     if not paths or paths[-1] != record:return None,None
     facts=dict(head=head,intent=intents[-1],schedule=schedule,attempt=attempt,
         source_verified=False,stopped_writer=None)
-    if not native_recovery.never_started(outcome):
+    quota_refused=native_recovery.quota_launch_refused(outcome,intent=intents[-1])
+    if quota_candidate and not quota_refused:return None,None
+    if quota_refused or not native_recovery.never_started(outcome):
         original=intents[-1]
-        if not _native_failure_scope(job,original,outcome):return None,None
+        if not quota_refused and not _native_failure_scope(job,original,outcome):return None,None
         from . import backends, correction, profiles
         available=False;reason=None
         try:
@@ -350,13 +362,15 @@ def technical_stop_facts(root, job, record, outcome):
             _native_writer_facts(record,outcome)
             facts['source_verified']=True
             facts['stopped_writer']=_owner_interruption_proof(record,
-                execution.identity(root,job['step'],attempt),outcome,budget.clock_stamp())
-            validate_launcher(root,job['step'])
+                execution.identity(root,job['step'],attempt),outcome,budget.clock_stamp(),
+                **(dict(intent=original) if quota_refused else {}))
+            if not quota_refused:validate_launcher(root,job['step'])
             profiles.validate_intent(policy,job,original)
             backend=backends.selected(policy).for_job(job)
-            if not backend.supports_resume:
+            if not quota_refused and not backend.supports_resume:
                 raise ResumeUnavailable('worker_resume_unsupported_backend')
-            _automatic_session_from_facts(root,job['step'],outcome,original=original,policy=policy)
+            if not quota_refused:
+                _automatic_session_from_facts(root,job['step'],outcome,original=original,policy=policy)
             limits=budget.snapshot(root)
             observed=accepted_budget.usage(root,head=head)
             if (budget_limits.reached(limits['seconds_remaining'])
@@ -594,6 +608,8 @@ def automatic_decision(root, step, *, inventory=None):
     job = c.read(c.regular(root / 'jobs' / f'{step:03d}.json'))
     outcome = c.native_outcome(last)
     completed = outcome.get('terminal_observed') is True
+    if not completed and native_recovery.provider_quota_exhausted(outcome.get('native_failure')):
+        return stop('provider_quota_exhausted')
     work_request = None
     if completed:
         work_request = _completed_work_request(root, step, last, len(paths)-1,
@@ -663,8 +679,11 @@ def _automatic_new_context_scope(job, original):
         or not isinstance(original.get('budget_slice'), dict))
 
 
-def validate_automatic(root, step, intent, *, prior_record=None, prior_intents=None, inventory=None):
+def validate_automatic(root, step, intent, *, prior_record=None, prior_intents=None, inventory=None,
+        accepted_intent=None):
     from . import native_recovery
+    if accepted_intent is not None and intent != accepted_intent:
+        raise ValueError('Automatic recovery changed its accepted original intent')
     request = intent.get('automatic_recovery')
     settings = configuration_updates.for_step(root, step)
     supplied = (settings.get('resume_policy') or {}).get('automatic_recovery')
@@ -715,6 +734,11 @@ def validate_automatic(root, step, intent, *, prior_record=None, prior_intents=N
         expected = native_recovery.decision(outcome, limits, used,
             session_available=bool(intent.get('session')), activity_observed=outcome.get('native_activity_observed', False),
             jitter=((intent['attempt'] * 37 % 101) / 50. - 1))
+        if (expected['reason']=='provider_quota_exhausted' and intent==accepted_intent
+                and intent.get('session')):
+            # A new admission stops above. An exact ledger original retains
+            # its former same-session grant and consumed accounting.
+            expected=dict(action='retry',reason='native_permanent',startup_retry=False)
     if (not isinstance(request, dict) or expected['action'] not in {'continue','retry'}
             or any(request.get(key) != expected.get(key) for key in ('action','reason','startup_retry'))
             or request.get('source_attempt') != intent['attempt']-1
@@ -1073,9 +1097,12 @@ def reenter(root, step, *, explicit=False, expected_attempt=None, native_intent_
             native_intent_ref=native_intent_ref,new_context=new_context)
 
 
-def _owner_interruption_proof(record, binding, outcome, stamp):
+def _owner_interruption_proof(record, binding, outcome, stamp, *, intent=None):
     """Positive original cleanup remains useful when ancillary receipts lack."""
-    if outcome.get('cleanup')!='observed_group_cleaned' or outcome.get('stop_reason')=='cleanup_unknown':
+    from . import native_recovery
+    quota_refused=native_recovery.quota_launch_refused(outcome,intent=intent)
+    if (outcome.get('cleanup')!='observed_group_cleaned' and not quota_refused
+            or outcome.get('stop_reason')=='cleanup_unknown'):
         raise ResumeUnavailable('unexpected_recovery_cleanup_unconfirmed')
     receipts={}
     for name in ('runner-process.json','native-process.json','bridge-process.json','watchdog-process.json'):
@@ -1089,6 +1116,8 @@ def _owner_interruption_proof(record, binding, outcome, stamp):
         if not runtime._bound_group_identity(receipt,binding):
             raise ResumeUnavailable('unexpected_recovery_original_process_identity_invalid')
         receipts[name]=receipt
+    if quota_refused and not {'runner-process.json','watchdog-process.json'}<=receipts.keys():
+        raise ResumeUnavailable('unexpected_recovery_quota_stop_process_receipt_missing')
     observed={}
     if receipts:
         actual=runtime.probe_owned_processes(receipts,binding,current_boot=stamp['boot_id'])
@@ -1670,14 +1699,16 @@ def operator_resume_binding(record, attempt):
 
 def operator_resume_source(record, intent, outcome, request):
     """Pure exact-source predicate, also consumed by the budget owner."""
+    from . import native_recovery
     attempt = intent.get('attempt', 0)
     return (type(attempt) is int and attempt >= 0
         and request == operator_resume_binding(record, attempt)
         and type(intent.get('operator_interrupt_version')) is int
         and intent['operator_interrupt_version'] == native.OPERATOR_INTERRUPT_VERSION
-        and outcome.get('stop_reason') == 'operator_interrupt'
-        and (outcome.get('cleanup') == 'observed_group_cleaned'
-            or outcome.get('native_started') is False and outcome.get('cleanup') is None))
+        and (native_recovery.quota_launch_refused(outcome,intent=intent)
+            or outcome.get('stop_reason') == 'operator_interrupt'
+                and (outcome.get('cleanup') == 'observed_group_cleaned'
+                    or outcome.get('native_started') is False and outcome.get('cleanup') is None)))
 
 
 def validate_operator_resume(root, step, intent, prior, *, source, outcome, interrupt, saved_checkpoint,
@@ -1702,7 +1733,7 @@ def validate_operator_resume(root, step, intent, prior, *, source, outcome, inte
 
 
 def _start_operator_resume(root, step, *, expected_attempt, native_intent_ref, new_context=False):
-    from . import accepted_budget, backends, correction, fork_runtime, profiles, worker_execution_bridge
+    from . import accepted_budget, backends, correction, fork_runtime, profiles, worker_execution_bridge, native_recovery
     if type(expected_attempt) is not int or expected_attempt < 0:
         raise ResumeUnavailable('operator_resume_exact_attempt_required')
     paths = execution.records(root, step)
@@ -1743,14 +1774,22 @@ def _start_operator_resume(root, step, *, expected_attempt, native_intent_ref, n
         raise ResumeUnavailable('operator_resume_current_job_changed')
     if correction.gate(root,step-1) is not None:
         raise ResumeUnavailable('worker_resume_correction_paused')
-    interrupt=c.read(c.regular(source/'interrupt.request'))
+    quota_refused=native_recovery.quota_launch_refused(outcome,intent=original)
+    interrupt_path=source/'interrupt.request'
+    if quota_refused and not interrupt_path.exists():
+        # This receipt records this explicit operator request. The native
+        # refusal keeps its real quota reason and remains unmodified.
+        c.write(interrupt_path,native.interrupt_binding(source,step,expected_attempt,original))
+    interrupt=c.read(c.regular(interrupt_path))
     if interrupt != native.interrupt_binding(source,step,expected_attempt,original):
         raise ValueError('Operator continuation lost its exact interrupt request')
     binding = execution.identity(root,step,expected_attempt)
     missing_process_receipts=[]
-    for name in ('runner-process.json','native-process.json'):
+    for name in ('runner-process.json','native-process.json',*(('watchdog-process.json',) if quota_refused else ())):
         path=source/name
         if not path.exists():
+            if quota_refused and name in {'runner-process.json','watchdog-process.json'}:
+                raise ResumeUnavailable('operator_resume_quota_stop_process_receipt_missing')
             if outcome.get('native_started') is not False:
                 missing_process_receipts.append(name)
             continue  # The exact owner outcome already positively confirms cleanup.
@@ -1830,7 +1869,7 @@ def start(root, step, *, inventory=None, expected_attempt=None, after_interrupt=
             if (source_outcome.get('returncode')==0 and source_outcome.get('terminal_observed') is True
                     and not source_outcome.get('stop_reason') and source_outcome.get('cleanup')=='observed_group_cleaned'):
                 return native.wait_native(root,step)
-            if source_outcome.get('stop_reason')!='operator_interrupt':
+            if source_outcome.get('stop_reason') not in {'operator_interrupt','provider_quota_exhausted'}:
                 before=paths[-1]
                 reenter(root,step,explicit=True,expected_attempt=expected_attempt,
                     native_intent_ref=native_intent_ref,new_context=new_context)

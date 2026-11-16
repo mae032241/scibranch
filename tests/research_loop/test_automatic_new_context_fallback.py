@@ -46,6 +46,194 @@ def test_session_available_keeps_same_session_without_new_context(tmp_path, monk
     assert decision['action'] == 'retry' and 'new_context' not in decision
 
 
+@pytest.mark.parametrize('role',['H','W','A','E'])
+def test_hard_quota_stops_without_probing_or_replacing_original_session(tmp_path,monkeypatch,role):
+    root,record=session_lost(tmp_path,monkeypatch,code='usage_limit_exceeded')
+    c.write(root/'jobs/001.json',dict(role=role,step=1))
+    def forbidden(*args,**kwargs):pytest.fail('Hard quota cannot acquire another native context')
+    monkeypatch.setattr(continuation,'_automatic_session',forbidden)
+    monkeypatch.setattr(continuation,'_automatic_new_context_scope',forbidden)
+    originals={path:path.read_bytes() for path in (record/'native-intent.json',record/'native-outcome.json')}
+    selected=continuation.automatic_decision(root,1)
+    assert selected['action']=='stop' and selected['reason']=='provider_quota_exhausted'
+    assert selected['counters']==dict(continues=0,retries=0,wait_seconds=0.)
+    assert 'new_context' not in selected and not (record/'continuations').exists()
+    assert all(path.read_bytes()==raw for path,raw in originals.items())
+
+
+def test_unknown_failure_and_missing_usage_retain_existing_new_context_progress(tmp_path,monkeypatch):
+    root,record=session_lost(tmp_path,monkeypatch,code='unrecognized_native_failure',
+        metering=dict(coverage='unknown'),usage=dict(unknown_steps=[1]))
+    original=(record/'native-outcome.json').read_bytes()
+    selected=continuation.automatic_decision(root,1)
+    assert selected['action']=='retry' and selected['reason']=='native_unknown'
+    assert selected['new_context']=='automatic_session_unavailable'
+    assert (record/'native-outcome.json').read_bytes()==original
+
+
+def test_explicit_exact_attempt_can_resume_after_quota_without_refunding_consumption(tmp_path,monkeypatch):
+    root,record,target=stopped_original(tmp_path,monkeypatch)
+    value=c.read(record/'native-outcome.json')
+    value.update(native_started=True,terminal_observed=False,stop_reason='native_failure_event',
+        cleanup='observed_group_cleaned',native_failure=native_recovery.classify(
+            dict(type='turn.failed',code='usage_limit_exceeded')))
+    c.write(record/'native-outcome.json',value)
+    originals={path:path.read_bytes() for path in (record/'native-intent.json',record/'native-outcome.json')}
+    launched=[]
+    monkeypatch.setattr(runtime,'start',lambda *args:launched.append(args))
+    intent=continuation._reenter_locked(root,1,explicit=True,expected_attempt=0,
+        native_intent_ref=target['native_intent_ref'],new_context=True)
+    saved=c.read(record/'interruption.json')
+    assert launched==[(root,1,1)] and intent['explicit_recovery'] is True
+    assert intent.get('automatic_recovery') is None
+    assert intent['budget_slice']['previous_tokens']==saved['budget_slice']['observed_tokens']
+    assert intent['budget_slice']['previous_seconds']==saved['budget_slice']['advance_seconds']
+    assert all(path.read_bytes()==raw for path,raw in originals.items())
+
+
+def queued_legacy_recovery(tmp_path,monkeypatch,*,code='usage_limit_exceeded',same_session=False):
+    """Author a historical accepted slot before the current launch admission."""
+    if same_session:
+        # This mechanical peer explicitly declares its historical recovery
+        # capability; ordinary Protocol does not support automatic recovery.
+        capability=backends.Protocol.recovery_capability
+        monkeypatch.setattr(backends.Protocol,'recovery_capability',lambda self,kind:
+            dict(status='supported',mechanism='synthetic_recovery_peer')
+                if kind in {'automatic_recovery','resume'} else capability(self,kind))
+        monkeypatch.setattr(backends.Protocol,'supports_resume',property(lambda self:True))
+    root,source,target=stopped_original(tmp_path,monkeypatch)
+    budget.amend(root,max_steps=6,authorization_note='Mechanical quota recovery fixture.',
+        authorization_statement='Reserve six total mechanical fixture steps.')
+    value=c.read(source/'native-outcome.json')
+    value.pop('terminal_evidence',None)  # Historical compact writer receipt.
+    value.update(native_started=True,returncode=1,terminal_observed=False,
+        stop_reason='native_failure_event',cleanup='observed_group_cleaned',
+        native_failure=native_recovery.classify(dict(type='turn.failed',code=code)))
+    if same_session:
+        from scidiscovery.research_loop.native_usage import stream_binding
+        (source/'native.jsonl').write_text(json.dumps(dict(type='turn.failed',code=code))+'\n')
+        value.update(native_stream=stream_binding(source/'native.jsonl'),native_activity_observed=True)
+    c.write(source/'native-outcome.json',value)
+    retained_session=dict(thread_id='retained-original-thread',home=str(root/'native-homes/001'),
+        path=str(root/'native-homes/001/session.jsonl'))
+    accept=accepted_budget.accept_native
+    def author_old_slot(instance,step,record,intent):
+        if same_session and intent.get('attempt')==1:
+            intent=dict(intent,continuation_kind='automatic_recovery',context_mode='same_session',
+                session=retained_session)
+            for key in ('explicit_recovery','recovery_new_context','context_reason','interruption',
+                    'native_home','native_home_mode','science_resume'):
+                intent.pop(key,None)
+        return accept(instance,step,record,intent)
+    monkeypatch.setattr(runtime,'start',lambda *args:None)
+    with monkeypatch.context() as old_writer:
+        old_writer.setattr(accepted_budget,'accept_native',author_old_slot)
+        continuation._reenter_locked(root,1,explicit=True,expected_attempt=0,
+            native_intent_ref=target['native_intent_ref'],new_context=True,
+            automatic=dict(action='retry',reason='native_permanent' if code=='usage_limit_exceeded' else 'native_unknown',
+                source_attempt=0,counters=dict(continues=0,retries=0,wait_seconds=0.),
+                startup_retry=False,wait_seconds=0.),context_reason='automatic_session_unavailable')
+    queued=source/'continuations/001'
+    assert runtime.node_state(root,1)=='unstarted'
+    assert accepted_budget.native_attempt(root,1,queued)['intent']==c.read(queued/'native-intent.json')
+    return root,source,queued
+
+
+def cold_owner(root,monkeypatch,*,fake_preparation=False):
+    """Exercise real wait/start/run owner calls with stopped synthetic receipts."""
+    calls=[]
+    def start(instance,step,attempt=0):
+        calls.append(attempt)
+        record=execution.record(instance,step,attempt)
+        binding=execution.identity(instance,step,attempt)
+        for offset,name in enumerate(('runner-process.json','watchdog-process.json')):
+            pid=2_000_000_000+attempt*10+offset
+            c.write(record/name,dict(task_ref=binding,boot_id=budget.clock_stamp()['boot_id'],
+                pid=pid,start_ticks=1,pgid=pid,sid=pid,ppid=1))
+        return native.run_native(instance,step,attempt)
+    monkeypatch.setattr(runtime,'start',start)
+    if fake_preparation:
+        def prepare(*args,**kwargs):
+            raise RuntimeError('Fake provider preparation reached after admission')
+        monkeypatch.setattr(native,'_shared_view_context',prepare)
+    return calls
+
+
+@pytest.mark.parametrize('same_session',[False,True])
+def test_queued_quota_cold_owner_stops_then_explicit_resume_uses_new_attempt(
+        tmp_path,monkeypatch,same_session):
+    root,source,queued=queued_legacy_recovery(tmp_path,monkeypatch,same_session=same_session)
+    originals={path:path.read_bytes() for path in (source/'native-intent.json',source/'native-outcome.json',
+        queued/'native-intent.json')}
+    # A quota refusal needs no mutable provider session. This guard must never
+    # inspect an unavailable old session before publishing the known refusal.
+    def unavailable(*args,**kwargs):pytest.fail('Quota launch touched an unavailable provider session')
+    monkeypatch.setattr(backends.Protocol,'validate_resume_session',unavailable)
+    calls=cold_owner(root,monkeypatch,fake_preparation=True)
+    try:
+        native.wait_native(root,1)
+    except continuation.ResumeUnavailable as error:
+        if str(error)!='provider_quota_exhausted':raise
+    else:pytest.fail('Queued hard quota did not stop the original native owner')
+    refused=c.native_outcome(queued);intent=c.read(queued/'native-intent.json')
+    assert native_recovery.quota_launch_refused(refused,intent=intent)
+    assert refused['native_started'] is False and refused['cleanup'] is None
+    assert refused['native_failure'] is None and refused['stop_reason']=='provider_quota_exhausted'
+    assert refused['thread_id']==('retained-original-thread' if same_session else None)
+    assert refused['provider_quota_source']['outcome_ref']==c.record_ref(source/'native-outcome.json')
+    assert not (queued/'native-process.json').exists() and runtime.node_state(root,1)=='terminal'
+    stopped=continuation.technical_stop(root,c.read(root/'jobs/001.json'),queued,refused)
+    assert stopped['reason']=='provider_quota_exhausted' and stopped['expected_attempt']==1
+    assert stopped['native_intent_ref']==c.record_ref(queued/'native-intent.json')
+    assert stopped['after_interrupt'] is True and stopped['new_context'] is True
+    assert stopped['supported_actions']==['worker-resume']
+    quota_bytes=(queued/'native-outcome.json').read_bytes();before=native.usage(root)
+    with pytest.raises(RuntimeError,match='Fake provider preparation reached after admission'):
+        continuation.start(root,1,after_interrupt=True,expected_attempt=1,new_context=True,
+            native_intent_ref=c.record_ref(queued/'native-intent.json'))
+    successor=source/'continuations/002';resumed=c.read(successor/'native-intent.json')
+    assert calls==[1,2] and resumed['continuation_kind']=='operator_resume'
+    assert resumed.get('automatic_recovery') is None and resumed['context_mode']=='new_context'
+    assert resumed['operator_resume']['source_attempt']==1
+    assert resumed['budget_slice']['previous_tokens']>=intent['budget_slice']['previous_tokens']
+    assert resumed['budget_slice']['previous_seconds']>=intent['budget_slice']['previous_seconds']
+    assert native.usage(root)['unknown_steps']==before['unknown_steps']==[1]
+    assert (queued/'native-outcome.json').read_bytes()==quota_bytes
+    assert all(path.read_bytes()==raw for path,raw in originals.items())
+
+
+def test_queued_unknown_cold_owner_keeps_existing_new_context_admission(tmp_path,monkeypatch):
+    root,source,queued=queued_legacy_recovery(tmp_path,monkeypatch,code='unrecognized_native_failure')
+    originals={path:path.read_bytes() for path in (source/'native-intent.json',source/'native-outcome.json',
+        queued/'native-intent.json')}
+    calls=cold_owner(root,monkeypatch,fake_preparation=True)
+    with pytest.raises(RuntimeError,match='Fake provider preparation reached after admission'):
+        native.wait_native(root,1)
+    assert calls==[1] and c.read(queued/'native-outcome.json')['stop_reason']!='provider_quota_exhausted'
+    assert all(path.read_bytes()==raw for path,raw in originals.items())
+
+
+@pytest.mark.parametrize('changed',['missing_source_ref','foreign_source_ref','missing_watchdog'])
+def test_quota_refusal_resume_requires_exact_source_and_stopped_owner_receipts(tmp_path,monkeypatch,changed):
+    root,source,queued=queued_legacy_recovery(tmp_path,monkeypatch)
+    cold_owner(root,monkeypatch)
+    with pytest.raises(continuation.ResumeUnavailable,match='provider_quota_exhausted'):
+        native.wait_native(root,1)
+    outcome=c.read(queued/'native-outcome.json')
+    if changed=='missing_watchdog':(queued/'watchdog-process.json').unlink()
+    else:
+        outcome['provider_quota_source']['outcome_ref']=({} if changed=='missing_source_ref'
+            else dict(path='/foreign/native-outcome.json'))
+        c.write(queued/'native-outcome.json',outcome)
+    frozen=(queued/'native-outcome.json').read_bytes()
+    monkeypatch.setattr(runtime,'start',lambda *args:pytest.fail('Unqualified quota refusal launched a successor'))
+    with pytest.raises(continuation.ResumeUnavailable,match='process_receipt_missing|original_not_cleanly_interrupted'):
+        continuation.start(root,1,after_interrupt=True,expected_attempt=1,new_context=True,
+            native_intent_ref=c.record_ref(queued/'native-intent.json'))
+    assert not (source/'continuations/002').exists()
+    assert (queued/'native-outcome.json').read_bytes()==frozen
+
+
 @pytest.mark.parametrize('blocked,action,reason', [
     ('cleanup', 'stop', 'automatic_recovery_cleanup_unknown'),
     ('running', 'none', 'worker_resume_original_running'),

@@ -67,6 +67,24 @@ def bind_engine(tmp_path):
     return backend
 
 
+@pytest.mark.parametrize('code,action',[('usage_limit_exceeded','stop'),
+    ('organization_spend_limit_exceeded','stop'),('rate_limit_exceeded','retry'),
+    ('unrecognized_provider_failure','retry')])
+def test_native_pi_provider_codes_stop_only_explicit_hard_quota(tmp_path,code,action):
+    from scidiscovery.research_loop import native_recovery
+    backend=bind_engine(tmp_path)
+    source=message(reason='error')
+    source['errorMessage']='429: '+json.dumps(dict(type='error',error=dict(code=code,
+        message='PRIVATE_PROVIDER_BODY',headers=dict(Authorization='PRIVATE_TOKEN'))))
+    failure=backend.event(dict(type='message_end',message=source))['failure']
+    selected=native_recovery.decision(dict(terminal_observed=False,native_failure=failure,
+        metering=dict(coverage='unknown')),native_recovery.policy({}),
+        dict(continues=0,retries=0,wait_seconds=0.),session_available=True,new_context_available=True)
+    assert selected['action']==action
+    if action=='stop':assert selected['reason']=='provider_quota_exhausted'
+    assert 'PRIVATE_PROVIDER_BODY' not in json.dumps(failure) and 'PRIVATE_TOKEN' not in json.dumps(failure)
+
+
 def test_complete_abc_registration_and_no_codex_protocol_inheritance():
     assert not pi.Pi.__abstractmethods__
     assert not backends.Codex.__abstractmethods__ and not backends.Protocol.__abstractmethods__

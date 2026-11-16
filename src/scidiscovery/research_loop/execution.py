@@ -223,8 +223,12 @@ def validate_records(root, step):
             continuation.validate_technical_restart(root,job,intent,prior_paths=result,
                 prior_intents=previous_intents,outcomes=outcomes,original_facts=facts)
         if kind == 'automatic_recovery':
+            from . import accepted_budget
+            accepted=accepted_budget.native_attempt(root,step,path)
+            if accepted is None:raise ValueError('Automatic recovery has no accepted budget original')
             continuation.validate_automatic(root, step, intent, prior_record=result[-1],
-                prior_intents=[c.read(c.regular(item / 'native-intent.json')) for item in result])
+                prior_intents=[c.read(c.regular(item / 'native-intent.json')) for item in result],
+                accepted_intent=accepted['intent'])
         if kind == 'reentry':
             prior=result[-1]
             saved=continuation.interruption(root,job,prior)

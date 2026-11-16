@@ -266,6 +266,39 @@ def test_deadline_expiry_rechecks_arbiter_and_never_grants_launch(recovery, monk
     assert contracts.read(scene.record / 'automatic-recovery.json')['limitation'] == 'managed_execution_unknown'
 
 
+def test_hard_quota_rearbitration_stops_saved_wait_without_new_attempt_or_refund(recovery,monkeypatch):
+    scene=recovery
+    path,saved=controller._recovery_state(scene.root,1,scene.decision)
+    saved.update(local_wait_seconds=1.,service_wait_seconds=8.)
+    contracts.write(path,saved)
+    scene.now[0]+=3000.  # The original wait has already expired.
+    monkeypatch.setattr(controller.continuation,'automatic_decision',
+        lambda root,step,*,inventory=None:dict(scene.decision,action='stop',reason='provider_quota_exhausted'))
+    with pytest.raises(controller._AutomaticRecoveryUnavailable,match='provider_quota_exhausted'):
+        controller._wait_automatic_recovery(scene.root,1,scene.decision,inventory=None)
+    after=contracts.read(path)
+    assert scene.launches==[] and scene.sleeps==[]
+    assert after['status']=='stopped' and after['limitation']=='provider_quota_exhausted'
+    assert after['local_wait_seconds']==1. and after['service_wait_seconds']==8.
+    assert after['retry_count']==saved['retry_count'] and after['continue_count']==saved['continue_count']
+
+
+@pytest.mark.parametrize('role',['H','W','A','E'])
+def test_provider_quota_pause_keeps_specific_cause_and_explicit_resume(role):
+    failure=dict(category='permanent',codes=['usage_limit_exceeded'],statuses=[429],
+        message_patterns=[],message='Original provider hard allowance exhausted.')
+    outcome=dict(native_started=True,terminal_observed=False,cleanup='observed_group_cleaned',
+        stop_reason='native_failure_event',native_failure=failure)
+    ref=dict(path='/instance/native-evidence/002/native-intent.json')
+    stopped=controller.continuation.technical_stop_from_facts(dict(step=2,role=role),outcome,
+        intent=dict(budget_slice={}),native_intent_ref=ref,recovery_available=True,
+        recovery_reason='automatic_recovery_attempt_limit')
+    assert stopped['reason']=='provider_quota_exhausted' and stopped['native_failure']==failure
+    assert stopped['native_intent_ref']==ref and stopped['expected_attempt']==0
+    assert stopped['supported_actions']==['worker-resume'] and stopped['recheck_required'] is True
+    assert 'explicitly resume this exact attempt' in stopped['prerequisite']
+
+
 @pytest.mark.parametrize('entry', ['launch_typed', 'explicit_resume_typed', 'collection_runtime_error'])
 def test_native_recovery_consumer_uses_one_original_entry(recovery, monkeypatch, entry):
     scene = recovery

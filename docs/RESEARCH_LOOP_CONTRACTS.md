@@ -1250,12 +1250,20 @@ through the existing continuation/controller path.
 Intermediate top-level `error` diagnostics do not override a later successful native endpoint: a unique completion, zero exit and confirmed cleanup resolve those earlier diagnostics. True failed/incomplete/interrupted turns, errors or activity after completion, duplicate completion and missing terminal evidence retain their existing failure handling. The same terminal interpretation is used by collection, repair admission, history validation and usage coverage. When retained pending bytes match the original final message and terminal counters, the ordinary collection path can seal that same call without another model turn; it preserves the original outcome, pending output, usage and attempt identity.
 
 Recovery preserves native diagnostic categories: temporary, incomplete, permanent
-or unknown. When the original session is safely available, each category may use
-bounded backoff under the same task; classification alone does not force an
-immediate stop or turn permanent failures into temporary ones. Waiting cannot
-repair authentication, quota or configuration. Structured native codes and bounded
-failure envelopes remain evidence; permanent quota facts dominate generic
-capacity signals. The retained Codex routing-discovery failure envelopes and Pi's
+or unknown. Except for explicit provider hard-quota evidence, a safely available
+original session permits bounded backoff under the same task; classification alone
+does not stop recovery or turn permanent failures into temporary ones. Explicit
+balance, subscription or API hard-limit codes stop automatic retry and new-context
+recovery with `provider_quota_exhausted`. Codex app-server retains only its typed
+`usageLimitExceeded` fact; ordinary HTTP 429, rate limits, overload and ambiguous
+quota prose do not establish a hard limit. These facts also prevent optional
+H/A/E consultation failure from automatically dispatching W through the same
+instance provider, including an older exhausted recovery schedule. The original
+instance, call, diagnostic codes, incomplete usage and consumed budgets remain;
+after service restoration, explicit `worker-resume` rechecks that exact attempt
+through the existing identity, cleanup, permission and budget gates. Historical
+accepted recovery intents remain valid originals, not grants for another retry.
+Waiting cannot repair authentication, quota or configuration. The retained Codex routing-discovery failure envelopes and Pi's
 exact native-boundary `fetch failed` remain connection diagnostics, not permission.
 Ordinary agent/tool text supplies no recovery authority. A startup retry without
 a session requires explicit native temporary failure and non-acceptance evidence;
@@ -1265,7 +1273,11 @@ an ordinary task instead takes the explicit new-context reentry
 (`context_reason=automatic_session_unavailable`) within the same automatic limits;
 other gates still stop and report their own reason. Cleanup, identity, permissions, pause and all original
 budgets remain mandatory. Unknown external effects require same-call
-reconciliation and cannot be automatically resubmitted. Known completion is never
+reconciliation and cannot be automatically resubmitted. Unknown classification,
+missing usage or incomplete output alone adds no global stop or barrier to role
+handoff or an independent new request under its existing permissions and budgets.
+This controller policy does not claim to cancel a provider SDK's in-flight call
+or its internal retry before a native endpoint is observed. Known completion is never
 reopened as native failure. Native transport and synthetic-process evidence does
 not qualify real-provider reasoning recovery, complete usage or scientific results.
 

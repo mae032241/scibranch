@@ -391,6 +391,57 @@ def test_exhausted_advice_routes_to_w_in_same_controller_run(tmp_path,monkeypatc
     assert not (record/'result-identity.json').exists()
 
 
+@pytest.mark.parametrize('role',['H','A','E'])
+@pytest.mark.parametrize('schedule_reason',['provider_quota_exhausted','automatic_recovery_attempt_limit'])
+def test_quota_advice_cannot_return_to_w_even_with_legacy_exhausted_schedule(
+        tmp_path,monkeypatch,role,schedule_reason):
+    from scidiscovery.research_loop import accepted_budget,controller,native_recovery
+    root,settings,job,record,worker=_failed_optional_advice(tmp_path,role,unknown_cost=True)
+    value=c.read(record/'native-outcome.json')
+    value['native_failure']=native_recovery.classify(dict(type='turn.failed',code='usage_limit_exceeded'))
+    c.write(record/'native-outcome.json',value)
+    before=accepted_budget.read(root)
+    originals={path:path.read_bytes() for path in (record/'native-intent.json',record/'native-outcome.json',
+        root/'native-evidence/001/result-identity.json')}
+    facts=_optional_close_facts(root,record)
+    facts['source_facts']['schedule']['limitation']=schedule_reason
+    assert not controller._unavailable_consultation_route(root,settings,1,worker,job=job,record=record,
+        **facts,reason=schedule_reason)
+    stopped=continuation.technical_stop_from_facts(job,value,intent=facts['source_facts']['intent'],
+        native_intent_ref=c.record_ref(record/'native-intent.json'),recovery_reason=schedule_reason)
+    calls=[]
+    def provider(root,step,**kwargs):
+        calls.append(step)
+        raise controller._AutomaticRecoveryUnavailable(schedule_reason)
+    monkeypatch.setattr(continuation,'technical_stop_facts',lambda *args:(stopped,facts['source_facts']))
+    monkeypatch.setattr(controller,'_native_call',provider)
+    for _ in range(2):
+        result=controller.run(root)
+        assert result['status']=='technical_pause' and result['reason']=='provider_quota_exhausted'
+    after=accepted_budget.read(root)
+    assert calls==[2,2] and after.current_job['status']=='terminal'
+    assert after['usage']==before['usage'] and after['role_usage']==before['role_usage']
+    assert after['usage']['unknown_count']>=1
+    assert not (root/'jobs/003.json').exists() and not (record/'consultation-unavailable.json').exists()
+    assert all(path.read_bytes()==raw for path,raw in originals.items())
+
+
+def test_unknown_advice_and_missing_usage_still_return_to_w_without_replay(tmp_path,monkeypatch):
+    from scidiscovery.research_loop import accepted_budget,controller,native_recovery
+    root,settings,job,record,worker=_failed_optional_advice(tmp_path,'H',unknown_cost=True)
+    value=c.read(record/'native-outcome.json')
+    value['native_failure']=native_recovery.classify(dict(type='turn.failed',
+        message='Original native stream ended without a public provider code.'))
+    c.write(record/'native-outcome.json',value)
+    before=accepted_budget.read(root);original=(record/'native-outcome.json').read_bytes()
+    assert controller._unavailable_consultation_route(root,settings,1,worker,job=job,record=record,
+        **_optional_close_facts(root,record),reason='automatic_recovery_attempt_limit')
+    after=accepted_budget.read(root)
+    assert after.current_job['status']=='unavailable' and after['usage']==before['usage']
+    assert after['usage']['unknown_count']>=1 and (record/'native-outcome.json').read_bytes()==original
+    assert c.read(root/'host-history/controller-route.json')['route']['role']=='W'
+
+
 @pytest.mark.parametrize('purpose,role,action,expected',[
     ('worker_consultation','H','wait',True),('worker_consultation','A','wait',True),
     (None,'A','continue_w',True),(None,'A','finish',False),('closeout','A','continue_w',False)])

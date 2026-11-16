@@ -11,6 +11,7 @@ import pytest
 from scidiscovery.research_loop import backends
 from scidiscovery.research_loop import native_app_server as rpc
 from scidiscovery.research_loop import native_usage
+from scidiscovery.research_loop import native_recovery
 from scidiscovery.research_loop.native_usage import context
 
 
@@ -365,6 +366,76 @@ def test_terminal_hydration_skips_opaque_items_and_preserves_exact_metadata(monk
     assert rpc.selected_line(raw) is True
     assert list(rpc.native_lines(io.BytesIO(raw)))==[dict(method='turn/completed',params=dict(threadId='thread-one',
         turn=dict(id='turn-one',status='completed',error={}))) ]
+
+
+# Official protocol leaves (no provider request or private native log):
+# https://raw.githubusercontent.com/openai/codex/main/codex-rs/app-server-protocol/schema/json/v2/ErrorNotification.json
+# https://raw.githubusercontent.com/openai/codex/main/codex-rs/app-server-protocol/schema/json/v2/TurnCompletedNotification.json
+@pytest.mark.parametrize('phase',['notification','terminal'])
+def test_typed_hard_quota_reaches_stop_without_decoding_opaque_error(tmp_path,monkeypatch,phase):
+    transport,d,events,sent=ready(tmp_path)
+    error=dict(codexErrorInfo='usageLimitExceeded',message='SECRET_NATIVE_BODY',
+        additionalDetails='SECRET_ADDITIONAL_DETAILS',headers=dict(Authorization='SECRET_TOKEN'))
+    if phase=='notification':
+        wire=dict(method='error',params=dict(threadId=transport.thread,turnId=transport.turn,
+            error=error,willRetry=False))
+    else:
+        wire=dict(method='turn/completed',params=dict(threadId=transport.thread,
+            turn=dict(id=transport.turn,status='failed',error=error,
+                items=[dict(type='mcpToolCall',arguments='SECRET_TOOL_BODY'*10000)])))
+    raw=(json.dumps(wire)+'\n').encode()
+    loads=json.loads
+    def guarded(value,*args,**kwargs):
+        assert b'SECRET' not in value if isinstance(value,(bytes,bytearray)) else 'SECRET' not in value
+        return loads(value,*args,**kwargs)
+    monkeypatch.setattr(rpc.json,'loads',guarded)
+    for selected in rpc.native_lines(io.BytesIO(raw)):
+        transport.receive(selected,'Private prompt')
+    failure=backends.Codex.event(None,events[-1])['failure']
+    assert failure['codes']==['usage_limit_exceeded'] and failure['category']=='permanent'
+    decision=native_recovery.decision(dict(terminal_observed=False,native_failure=failure),
+        native_recovery.policy({}),dict(continues=0,retries=0,wait_seconds=0.),
+        session_available=False,new_context_available=True)
+    assert decision['action']=='stop' and decision['reason']=='provider_quota_exhausted'
+    assert 'SECRET' not in json.dumps(events) and not d['pending'].exists()
+    assert [item['method'] for item in sent].count('turn/start')==1
+    assert transport.completed is False
+
+
+@pytest.mark.parametrize('phase',['notification','terminal'])
+@pytest.mark.parametrize('info',['rateLimitExceeded',None,dict(httpConnectionFailed=dict(httpStatusCode=429)),
+    dict(other=dict(body='SECRET_OPAQUE_BODY'))])
+def test_nonquota_provider_error_leaves_remain_opaque_and_recoverable(tmp_path,monkeypatch,phase,info):
+    transport,_,events,_=ready(tmp_path)
+    error=dict(codexErrorInfo=info,message='SECRET_NATIVE_BODY',additionalDetails='SECRET_DETAIL')
+    wire=(dict(method='error',params=dict(threadId=transport.thread,turnId=transport.turn,error=error))
+        if phase=='notification' else dict(method='turn/completed',params=dict(threadId=transport.thread,
+            turn=dict(id=transport.turn,status='failed',error=error))))
+    loads=json.loads
+    def guarded(value,*args,**kwargs):
+        assert b'SECRET' not in value if isinstance(value,(bytes,bytearray)) else 'SECRET' not in value
+        return loads(value,*args,**kwargs)
+    monkeypatch.setattr(rpc.json,'loads',guarded)
+    for selected in rpc.native_lines(io.BytesIO((json.dumps(wire)+'\n').encode())):
+        transport.receive(selected,'Private prompt')
+    failure=backends.Codex.event(None,events[-1])['failure']
+    assert not native_recovery.provider_quota_exhausted(failure)
+    decision=native_recovery.decision(dict(terminal_observed=False,native_failure=failure),
+        native_recovery.policy({}),dict(continues=0,retries=0,wait_seconds=0.),session_available=True)
+    assert decision['action']=='retry' and 'SECRET' not in json.dumps(events)
+
+
+@pytest.mark.parametrize('field',['threadId','turnId'])
+def test_quota_notification_cannot_borrow_a_foreign_native_call(tmp_path,field):
+    transport,_,events,_=ready(tmp_path)
+    params=dict(threadId=transport.thread,turnId=transport.turn,
+        error=dict(codexErrorInfo='usageLimitExceeded'))
+    params[field]='foreign-original'
+    for selected in rpc.native_lines(io.BytesIO((json.dumps(dict(method='error',params=params))+'\n').encode())):
+        transport.receive(selected,'Private prompt')
+    failure=backends.Codex.event(None,events[-1])['failure']
+    assert not native_recovery.provider_quota_exhausted(failure)
+    assert transport.thread=='thread-one' and transport.turn=='turn-one'
 
 
 def test_transport_diagnostics_keep_exact_stage_code_and_safe_exception_type(monkeypatch,capsys):

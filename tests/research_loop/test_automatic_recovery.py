@@ -57,7 +57,62 @@ def test_permanent_structured_error_dominates_429(code):
     projected = recovery.classify(native)
     assert projected['category'] == 'permanent'
     assert native == original
-    assert decide(dict(outcome(), native_failure=projected))['action'] == 'retry'
+    assert decide(dict(outcome(), native_failure=projected))['action'] == (
+        'stop' if code in recovery._HARD_QUOTA else 'retry')
+
+
+@pytest.mark.parametrize('code', [
+    'insufficient_quota', 'quota_exceeded', 'billing_hard_limit_reached',
+    'usage_limit_reached', 'credit_balance_exhausted',
+    'organization_usage_limit_exceeded', 'usage_limit_exceeded', 'api_spend_limit_exceeded',
+])
+@pytest.mark.parametrize('session_available', [False, True])
+def test_provider_hard_quota_stops_before_retry_or_new_context_without_refund(code, session_available):
+    value=outcome(code,status=429,accepted=False)
+    limits=recovery.policy({});used=dict(continues=2,retries=3,wait_seconds=95.)
+    original=copy.deepcopy((value,limits,used))
+    selected=recovery.decision(value,limits,used,session_available=session_available,
+        new_context_available=True)
+    assert selected==dict(action='stop',reason='provider_quota_exhausted',counters=used)
+    assert (value,limits,used)==original
+
+
+def test_hard_quota_survives_other_permanent_errors_but_verified_completion_can_supersede_error():
+    quota=failure('usage_limit_exceeded',message='Original provider allowance exhausted.')
+    authentication=failure('invalid_api_key')
+    for failures in ([authentication,quota],[quota,authentication]):
+        combined=recovery.combine(failures)
+        assert recovery.provider_quota_exhausted(combined)
+        assert decide(dict(outcome(),native_failure=combined))['reason']=='provider_quota_exhausted'
+    intermediate=recovery.classify(dict(type='error',code='usage_limit_exceeded'))
+    assert recovery.combine([intermediate],completed_before=1) is None
+
+
+@pytest.mark.parametrize('event', [dict(type='error',status=429),
+    dict(type='error',message='Quota may be exhausted; try billing.'),
+    dict(type='error',code='rate_limit_exceeded'),dict(type='error',code='server_overloaded'),
+    dict(type='error',code='invalid_api_key')])
+def test_hard_quota_requires_exact_provider_evidence(event):
+    projected=recovery.classify(event)
+    assert not recovery.provider_quota_exhausted(projected)
+    assert decide(dict(outcome(),native_failure=projected))['action']=='retry'
+
+
+def test_explicit_quota_reason_preserves_unknown_original_call_and_missing_usage():
+    value=dict(outcome('usage_limit_exceeded'),technical_diagnostic=dict(phase='context_report',
+        code='turn_identity_changed',original_call_state='unknown',thread_bound=True,turn_bound=False),
+        metering=dict(coverage='unknown'),usage=dict(unknown_steps=[1]))
+    original=copy.deepcopy(value)
+    assert decide(value)['reason']=='provider_quota_exhausted'
+    assert value==original
+
+
+def test_bounded_provider_spend_limit_envelope_is_explicit_quota_without_rejection_permission():
+    event=dict(type='turn.failed',error=dict(message=json.dumps(dict(type='error',error=dict(
+        code='organization_spend_limit_exceeded',accepted=False,request_started=False)))))
+    projected=recovery.classify(event)
+    assert projected['codes']==['organization_spend_limit_exceeded'] and projected['not_accepted'] is False
+    assert decide(dict(outcome(),native_failure=projected))['reason']=='provider_quota_exhausted'
 
 
 def test_only_native_failure_events_can_supply_classification():
@@ -150,6 +205,7 @@ def test_confirmed_exec_native_http_translations_have_narrow_message_patterns(co
 def test_confirmed_quota_message_dominates_generic_http_429():
     event = dict(type='turn.failed',error=dict(status=429,message=CODEX_HTTP_FAILURE_MESSAGES['insufficient_quota']))
     assert recovery.classify(event)['category'] == 'permanent'
+    assert decide(dict(outcome(),native_failure=recovery.classify(event)))['reason']=='provider_quota_exhausted'
 
 
 @pytest.mark.parametrize('kind', ['error', 'turn.failed'])
@@ -202,7 +258,8 @@ def test_capacity_message_cannot_override_permanent_native_facts(fact):
     projected = recovery.classify(event)
     assert projected['category'] == 'permanent'
     combined = recovery.combine([recovery.classify(dict(type='error', message=CODEX_CAPACITY_MESSAGE)), projected])
-    assert decide(dict(outcome(), native_failure=combined))['reason'] == 'native_permanent'
+    assert decide(dict(outcome(), native_failure=combined))['reason'] == (
+        'provider_quota_exhausted' if fact.get('code')=='insufficient_quota' else 'native_permanent')
 
 
 @pytest.mark.parametrize('message', CODEX_ROUTING_MESSAGES)
@@ -244,7 +301,8 @@ def test_routing_failure_cannot_override_permanent_native_facts(code):
     assert recovery.classify(event)['category'] == 'permanent'
     combined = recovery.combine([recovery.classify(dict(type='error', message=CODEX_ROUTING_MESSAGES[0])), failure(code)])
     assert combined['category'] == 'permanent'
-    assert decide(dict(outcome(), native_failure=combined))['reason'] == 'native_permanent'
+    assert decide(dict(outcome(), native_failure=combined))['reason'] == (
+        'provider_quota_exhausted' if code=='insufficient_quota' else 'native_permanent')
 
 
 @pytest.mark.parametrize('status', [400, 401, 403, 404, 422])
@@ -713,6 +771,27 @@ def test_independent_automatic_grant_does_not_reinterpret_output_only(tmp_path, 
     assert decision['action'] == 'retry'
     assert decision['source_record'] == str(record) and decision['source_attempt'] == 0
     assert decision['counters'] == dict(continues=0,retries=0,wait_seconds=0.)
+
+
+def test_exact_accepted_quota_recovery_remains_readable_but_cannot_authorize_new_admission(tmp_path,monkeypatch):
+    root,record=arbiter_instance(tmp_path,monkeypatch)
+    original=dict(budget_slice={})
+    c.write(record/'native-intent.json',original)
+    value=dict(c.read(record/'native-outcome.json'),native_failure=failure('insufficient_quota'))
+    c.write(record/'native-outcome.json',value)
+    intent=dict(attempt=1,continuation_kind='automatic_recovery',session=dict(thread_id='original'),
+        automatic_recovery=dict(action='retry',reason='native_permanent',startup_retry=False,
+            source_attempt=0,counters=dict(continues=0,retries=0,wait_seconds=0.),wait_seconds=5.))
+    frozen={path:path.read_bytes() for path in (record/'native-intent.json',record/'native-outcome.json')}
+    options=dict(prior_record=record,prior_intents=[original])
+    continuation.validate_automatic(root,1,intent,accepted_intent=copy.deepcopy(intent),**options)
+    with pytest.raises(ValueError,match='original bounded failure'):
+        continuation.validate_automatic(root,1,intent,**options)
+    changed=copy.deepcopy(intent);changed['automatic_recovery']['wait_seconds']=0.
+    with pytest.raises(ValueError,match='accepted original intent'):
+        continuation.validate_automatic(root,1,changed,accepted_intent=intent,**options)
+    assert continuation.automatic_decision(root,1)['reason']=='provider_quota_exhausted'
+    assert all(path.read_bytes()==raw for path,raw in frozen.items())
 
 
 def test_live_native_owner_blocks_replacement_but_managed_unknown_does_not_block_independent_recovery(tmp_path, monkeypatch):

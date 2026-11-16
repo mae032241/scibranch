@@ -901,6 +901,8 @@ def _automatic_pause_result(root, settings, completed, last, *, job, error):
 
 def _unavailable_consultation_route(root, settings, completed, last, *, job, record, outcome, source_facts, reason):
     """A finite optional-advice failure returns only existing W science."""
+    from . import native_recovery
+    if native_recovery.provider_quota_exhausted(outcome.get('native_failure')):return False
     exhausted={'automatic_recovery_attempt_limit','automatic_recovery_retry_limit',
         'automatic_recovery_continue_limit','automatic_recovery_wait_limit'}
     target=job.get('evidence_return') or {}

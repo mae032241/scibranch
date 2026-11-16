@@ -474,7 +474,24 @@ def run_native(root: Path, step: int, attempt=0):
         from . import continuation
         continuation.validate_launcher(root, step)
     startup_retry = bool((intent.get('automatic_recovery') or {}).get('startup_retry'))
-    if intent.get('continuation_kind') == 'automatic_recovery':
+    prior_record=None;prior_outcome=None;quota_source=None
+    if attempt:
+        prior_record=execution.record(root,step,attempt-1)
+        if (prior_record/'native-outcome.json').exists():prior_outcome=native_outcome(prior_record)
+        if (intent.get('automatic_recovery') is not None
+                and (intent.get('continuation_kind')=='automatic_recovery'
+                    or intent.get('continuation_kind')=='reentry' and intent.get('context_mode')=='new_context')
+                and prior_outcome is not None and prior_outcome.get('terminal_observed') is not True
+                and native_recovery.provider_quota_exhausted(prior_outcome.get('native_failure'))):
+            if ((intent.get('previous') or {}).get('native-outcome.json')!=record_ref(prior_record/'native-outcome.json')
+                    or (intent.get('previous') or {}).get('native-intent.json')!=record_ref(prior_record/'native-intent.json')
+                    or intent['automatic_recovery'].get('source_attempt')!=attempt-1):
+                raise ValueError('Automatic recovery quota source changed its exact original')
+            from . import continuation
+            quota_source=dict(outcome_ref=record_ref(prior_record/'native-outcome.json'),
+                native_intent_ref=record_ref(prior_record/'native-intent.json'),
+                native_failure=prior_outcome['native_failure'])
+    if intent.get('continuation_kind') == 'automatic_recovery' and quota_source is None:
         from . import continuation
         continuation.validate_automatic(root, step, intent)
     if intent.get('continuation_kind') == 'operator_resume':
@@ -503,7 +520,7 @@ def run_native(root: Path, step: int, attempt=0):
             backend.validate_resume_session(resume_session,
                 workspace(root,job['worker_continuation']['requester_step']),
                 execution.home(root,step,attempt))
-    if attempt and intent.get('context_mode') != 'new_context' and not startup_retry:
+    if attempt and intent.get('context_mode') != 'new_context' and not startup_retry and quota_source is None:
         if not backend.supports_resume:
             from .continuation import ResumeUnavailable
             raise ResumeUnavailable('worker_resume_unsupported_backend')
@@ -602,9 +619,7 @@ def run_native(root: Path, step: int, attempt=0):
     if attempt:
         # One producer carries consumed context across every continuation kind,
         # including repairs and recovery; none of those grants a fresh cadence.
-        prior_record = execution.record(root, step, attempt - 1)
-        if (prior_record / 'native-outcome.json').exists():
-            prior_outcome = native_outcome(prior_record)
+        if prior_outcome is not None:
             context_state = (prior_outcome.get('metering') or {}).get('context_windows')
             if (intent.get('continuation_kind')=='technical_restart'
                     and native_recovery.never_started(prior_outcome)
@@ -694,6 +709,9 @@ def run_native(root: Path, step: int, attempt=0):
         if observe_interrupt():
             raise _OperatorInterrupt('Operator interrupted this exact original before native submission')
         with (record / 'native.jsonl').open('wb') as log, (record / 'native.stderr').open('wb') as err, (record / 'native-public.jsonl').open('w') as public_log:
+            if quota_source is not None:
+                from .continuation import ResumeUnavailable
+                raise ResumeUnavailable('provider_quota_exhausted')
             # Submission happens here, after runner/watchdog startup. Recheck
             # all shared limits; this fresh intent alone is not missing usage.
             limits,advice_facts=advice_cut()
@@ -928,7 +946,9 @@ def run_native(root: Path, step: int, attempt=0):
         if process is None and isinstance(exc,OSError) and exc.errno==errno.E2BIG:
             error=UnsupportedExecution('Shared input readonly mount plan exceeds the operating system launch capability')
         from .native_usage import MetadataUnavailable
-        stop = ('operator_interrupt' if isinstance(error, _OperatorInterrupt) else
+        stop = ('provider_quota_exhausted' if quota_source is not None and process is None
+                and isinstance(error,continuation.ResumeUnavailable) and str(error)=='provider_quota_exhausted' else
+            'operator_interrupt' if isinstance(error, _OperatorInterrupt) else
             'native_metadata_unsupported' if isinstance(error, MetadataUnavailable) and process is None else
             'shared_input_view_unsupported' if isinstance(error,UnsupportedExecution) and process is None else 'native_error_unknown')
     finally:
@@ -1117,6 +1137,8 @@ def run_native(root: Path, step: int, attempt=0):
             thread_bound=thread_id is not None,turn_bound=outcome['metering'].get('turn_id') is not None))
     if technical_diagnostic is not None:
         outcome['technical_diagnostic']=technical_diagnostic
+    if quota_source is not None and stop=='provider_quota_exhausted':
+        outcome['provider_quota_source']=quota_source
     # Retain provider authorship before parsing the scientific final. A malformed
     # response still has its real author; repair must not mint a new identity.
     # The provider consumes this owner's intent/process/terminal facts, not IO.

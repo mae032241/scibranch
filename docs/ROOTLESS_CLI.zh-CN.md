@@ -450,7 +450,11 @@ TOML 对应 `[policies.resume.automatic_recovery]`，CLI 通过原
 `enabled=false` 关闭自动策略；完整字段约束见[配置参考](RESEARCH_CONFIGURATION.md#automatic-recovery--自动接续)。
 
 原生失败保留 temporary、incomplete、permanent 或 unknown 诊断；若原 session 可安全续接，
-均可在同一任务内有限退避后恢复，不仅凭 permanent/unknown 分类立即终止。Pi 原生错误边界的
+除明确服务商硬额度证据外，均可在同一任务内有限退避后恢复，不仅凭 permanent/unknown 分类立即终止。明确余额、订阅或 API 硬额度耗尽
+返回 `provider_quota_exhausted`，停止后续自动 retry 和新上下文恢复；可选 H/A/E 咨询也不能因此自动退回 W 调用同一实例 provider。
+普通 429、临时限流、过载及模糊额度文字继续原有有限恢复规则。原实例、调用身份、具体错误码、缺计量事实及已耗预算保留；
+恢复原服务账户额度后，用户可按状态提供的精确 attempt 和 `native_intent_ref` 显式 `worker-resume`，重新通过原身份、清理、权限与预算准入。
+旧已接受恢复调用保留原件供收集对账，不因新准入规则追溯作废，也不授新的自动调用。Pi 原生错误边界的
 精确 `fetch failed` 归为连接故障；不扫描普通 agent/tool 正文。既有 session 重试不要求
 `not_accepted` 字段；无 session 的启动重试仍须明确的原生临时故障及未接受证据，不能凭缺身份推断。
 若唯一障碍是原 session 不可续接，普通任务改用与操作员 `--new-context` 相同的显式新上下文重入，
@@ -458,6 +462,8 @@ TOML 对应 `[policies.resume.automatic_recovery]`，CLI 通过原
 暂停/修正暂停、收尾或 final、特殊范围、原调用未知及预算不足仍停止，结果状态为 `recovery_unavailable`
 或 `automatic_recovery_stopped` 并给出真实原因，`output_repair_unavailable` 只用于输出补填未能启动。
 未知外部执行必须先对账原调用，不能自动重提。原身份、清理、权限、共享预算和暂停门槛均保留；
+unknown 分类、缺计量或产物不全本身不会增加全局停止，不阻断角色交接或按原权限、预算准入的独立新请求。
+控制器停止后续自动调用不等于取消服务商 SDK 已在进行的内部重试；未观察到原生终态的调用仍按原调用对账。
 有界等待不是科学完成或资格证明，也不修复认证、配额或配置本身。
 
 网页总览遇到永久服务错误时会显示“服务错误待处理”、安全错误码含义和处理建议。

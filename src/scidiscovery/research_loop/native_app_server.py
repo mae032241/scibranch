@@ -95,7 +95,7 @@ def assistant_message(stream,prefix):
 def terminal_message(stream,prefix):
     """Select terminal controls while opaque hydrated items remain raw bytes."""
     return _stream_message(stream,prefix,dict(method=True,params=dict(threadId=True,
-        turn=dict(id=True,status=True,error={}))))
+        turn=dict(id=True,status=True,error=dict(codexErrorInfo='quota')))))
 
 
 def _stream_message(stream,prefix,shape):
@@ -179,6 +179,10 @@ def _stream_message(stream,prefix,shape):
         if depth>32:raise ValueError('Native assistant metadata nesting invalid')
         reader.whitespace();tag=reader.peek()
         if selected is None:skip_value();return None
+        if selected=='quota':
+            if tag!=34:skip_value();return None
+            info=string(metadata=True)
+            return info if info=='usageLimitExceeded' else None
         if selected=='spool' and tag!=34:raise ValueError('Native assistant text must be a string')
         if selected is True and tag in (123,91):raise ValueError('Native assistant metadata must be scalar')
         if tag==34:
@@ -227,16 +231,19 @@ def metadata_json(line):
     """Decode only declared public/control leaves; opaque leaves stay bytes.
 
     Framing advances past unselected JSON values without decoding strings or
-    constructing their objects. In particular thread previews, errors, extra
+    constructing their objects. In particular thread previews, error prose, extra
     data, and instruction paths are never interpreted or retained.
     """
-    turn = dict(id=True, status=True, items='empty')
+    # Official v2 TurnError: retain only the typed hard-limit enum. Native
+    # message/additionalDetails and object error variants remain opaque.
+    turn_error = dict(codexErrorInfo='quota')
+    turn = dict(id=True, status=True, items='empty', error=turn_error)
     thread = dict(id=True, turns='empty')
     policy = dict(type=True, networkAccess=True, writableRoots='strings',
         excludeSlashTmp=True, excludeTmpdirEnvVar=True)
     result = dict(thread=thread, turn=turn, turnId=True, cwd=True, model=True, approvalPolicy=True,
         sandbox=policy, reasoningEffort=True, serviceTier=True)
-    params = dict(threadId=True, turnId=True, turn=turn,
+    params = dict(threadId=True, turnId=True, turn=turn, error=turn_error,
         tokenUsage=dict(last=dict(totalTokens=True), modelContextWindow=True),
         item=dict(id=True, type=True, text=True, phase=True))
     shape = dict(id=True, result=result, method=True, params=params, error=dict(code=True))
@@ -302,6 +309,8 @@ def metadata_json(line):
         if match is None: raise ValueError('Native metadata scalar invalid')
         position = match.end()
         if selected == 'present': return True
+        if selected == 'quota':
+            return 'usageLimitExceeded' if line[start:position]==b'"usageLimitExceeded"' else None
         return json.loads(line[start:position]) if selected is True else None
 
     projected = value(shape)
@@ -613,7 +622,12 @@ class Transport:
         if method == 'error':
             # Error strings can contain request/tool bodies. Keep only the
             # typed fact and preserve the real terminal as the completion gate.
-            self.emit(dict(type='error', error=dict(message='Native app-server error')))
+            error=dict(message='Native app-server error')
+            if (self.thread is not None and self.turn is not None
+                    and params.get('threadId')==self.thread and params.get('turnId')==self.turn
+                    and (params.get('error') or {}).get('codexErrorInfo')=='usageLimitExceeded'):
+                error['code']='usage_limit_exceeded'
+            self.emit(dict(type='error', error=error))
             return
         if params.get('threadId') != self.thread:
             raise ValueError('Native notification thread changed')
@@ -669,7 +683,10 @@ class Transport:
                 self.finished = True
                 self.completed = True
             elif turn.get('status') in ('failed', 'interrupted'):
-                self.emit(dict(type='turn.failed', error=dict(message='Native turn '+turn['status'])))
+                error=dict(message='Native turn '+turn['status'])
+                if (turn.get('error') or {}).get('codexErrorInfo')=='usageLimitExceeded':
+                    error['code']='usage_limit_exceeded'
+                self.emit(dict(type='turn.failed', error=error))
                 self.finished = True
             else:
                 raise ValueError('Native terminal status unavailable')

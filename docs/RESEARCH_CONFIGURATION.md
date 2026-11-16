@@ -978,11 +978,18 @@ Codex launcher 及 protocol 后端不因此获得该恢复能力。原模型 pro
 不复制或重定向认证。
 
 Recovery retains the native diagnostic category: temporary, incomplete, permanent
-or unknown. When the original session is safely available, each category may use
-bounded backoff under the same task; permanent or unknown classification alone
-does not force an immediate stop. This does not repair authentication, quota or
-configuration. Native structured codes and bounded error envelopes remain diagnostic
-facts; permanent quota evidence still takes precedence over generic capacity signals.
+or unknown. Except for explicit provider hard-quota evidence, a safely available
+original session permits bounded backoff under the same task; permanent or unknown
+classification alone does not stop recovery. Explicit balance, subscription or API
+hard-limit evidence stops automatic retry and new-context recovery with
+`provider_quota_exhausted`, including optional H/A/E fallback to W through the same
+instance provider. Ordinary 429, rate limits, overload and ambiguous quota text
+retain the existing finite recovery rules. Restore the service allowance, then
+explicitly resume the exact attempt through the existing gates; original identity,
+accepted calls, incomplete usage and consumed budgets remain retained. Unknown
+classification, missing usage or incomplete output alone adds no global stop or
+barrier to role handoff or an independent new request under existing permissions
+and budgets. This does not repair authentication, quota or configuration.
 The Pi adapter recognizes exact `fetch failed` at native failure boundaries as a
 connection error. Ordinary agent/tool text never supplies failure classification.
 A startup retry without an original session still requires explicit native temporary
@@ -1008,9 +1015,12 @@ automatic continue cap or the original budget records a verified partial exit ra
 than inventing completed findings or refunding consumption.
 
 恢复保留 temporary、incomplete、permanent 或 unknown 原生诊断。若原 session 可安全续接，
-各类失败均可在同一任务内有限退避恢复，不仅凭 permanent/unknown 分类立即停止；等待本身
-不能修复认证、配额或配置。结构化错误码与有界错误信封保留诊断意义，永久 quota 证据仍优先
-于泛化容量信号。Pi 适配器仅把原生失败边界的精确 `fetch failed` 识别为连接故障，
+除明确服务商硬额度证据外，各类失败均可在同一任务内有限退避恢复，不仅凭 permanent/unknown 分类立即停止。
+明确余额、订阅或 API 硬额度耗尽以 `provider_quota_exhausted` 停止自动 retry、新上下文恢复，
+以及可选 H/A/E 咨询自动退回 W 调用同一实例 provider；普通 429、临时限流、过载或模糊额度文字保持原有限恢复。
+恢复原服务额度后可显式接续精确 attempt，重新通过原门槛；原身份、已接受调用、缺计量事实及已耗预算保留。
+unknown 分类、缺计量或产物不全本身不增加全局停止，不阻断角色交接或按原权限、预算准入的独立新请求。
+等待本身不能修复认证、配额或配置。Pi 适配器仅把原生失败边界的精确 `fetch failed` 识别为连接故障，
 不扫描普通 agent/tool 正文。既有 session 重试不要求 `not_accepted`；无 session 启动重试
 仍须原生临时故障与明确未接受证据，不能凭缺身份或解码出的 acceptance 正文授予重放。
 未知外部执行必须先对账原调用，绝不自动重提。清理、不可变身份、权限、暂停和共享预算门槛

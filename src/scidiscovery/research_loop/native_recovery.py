@@ -37,11 +37,14 @@ def policy(value):
     return result
 
 
-_PERMANENT = {
+_HARD_QUOTA = {
+    'insufficient_quota', 'quota_exceeded', 'billing_hard_limit_reached',
+    'usage_limit_reached', 'credit_balance_exhausted',
+    'organization_usage_limit_exceeded', 'usage_limit_exceeded',
+}
+_PERMANENT = _HARD_QUOTA | {
     'authentication_error', 'unauthorized', 'invalid_api_key', 'authentication_failed',
-    'permission_denied', 'permission_error', 'forbidden', 'insufficient_quota',
-    'quota_exceeded', 'billing_hard_limit_reached', 'usage_limit_reached',
-    'credit_balance_exhausted', 'organization_usage_limit_exceeded', 'usage_limit_exceeded',
+    'permission_denied', 'permission_error', 'forbidden',
     'invalid_request_error', 'invalid_json_schema', 'bad_request', 'model_not_found', 'unsupported_model',
     'invalid_model', 'invalid_configuration', 'configuration_error',
     'context_length_exceeded', 'unsupported_parameter', 'invalid_parameter',
@@ -58,6 +61,35 @@ _INCOMPLETE = {'turn_incomplete', 'turn_interrupted', 'response_incomplete'}
 _JSON_ERROR_MESSAGE_LIMIT = 16 * 1024
 _JSON_ERROR_MAX_DEPTH = 2
 _JSON_ERROR_MAX_LAYERS = 16
+
+
+def provider_quota_exhausted(failure):
+    """Positive provider hard-limit codes, never HTTP 429 or diagnostic prose."""
+    return isinstance(failure, dict) and any(
+        code in _HARD_QUOTA or code.endswith('spend_limit_exceeded')
+        for code in failure.get('codes', ()) if isinstance(code, str))
+
+
+def quota_launch_refused(outcome, *, intent):
+    """Positive native-owner refusal of this slot, not a missing receipt."""
+    if not isinstance(intent,dict):return False
+    source=outcome.get('provider_quota_source') or {}
+    previous=intent.get('previous') or {}
+    return (isinstance(intent.get('automatic_recovery'),dict)
+        and (intent.get('continuation_kind')=='automatic_recovery'
+            or intent.get('continuation_kind')=='reentry' and intent.get('context_mode')=='new_context')
+        and outcome.get('stop_reason')=='provider_quota_exhausted'
+        and outcome.get('native_started') is False and outcome.get('returncode') is None
+        and outcome.get('terminal_observed') is False and outcome.get('native_activity_observed') is False
+        and outcome.get('cleanup') is None and outcome.get('native_failure') is None
+        and outcome.get('thread_id')==(intent.get('session') or {}).get('thread_id')
+        and outcome.get('technical_diagnostic') is None
+        and (outcome.get('native_stream') or {}).get('size_bytes')==0
+        and (outcome.get('shared_inputs') or {}).get('enforcement')=='not_started'
+        and all(isinstance(source.get(key),dict) and isinstance(source[key].get('path'),str)
+            and source[key]['path'] and source[key]==previous.get(name)
+            for key,name in (('outcome_ref','native-outcome.json'),('native_intent_ref','native-intent.json')))
+        and provider_quota_exhausted(source.get('native_failure')))
 
 
 def _error_layers(event):
@@ -96,6 +128,8 @@ def _json_error_layers(layers):
             for key in ('code', 'type', 'error_type'):
                 value = child.get(key)
                 if isinstance(value, str) and value.lower() in known_codes:
+                    fields[key] = value.lower()
+                elif isinstance(value, str) and value.lower().endswith('spend_limit_exceeded'):
                     fields[key] = value.lower()
             for key in ('status', 'status_code', 'http_status_code'):
                 value = child.get(key)
@@ -242,7 +276,7 @@ def combine(failures, *, completed_before=None):
             if index >= completed_before or failure.get('event_type') != 'error']
     if not failures:return None
     rank = dict(permanent=4, unknown=0, temporary=2, incomplete=1)
-    selected = max(failures, key=lambda item:rank[item['category']])
+    selected = max(failures, key=lambda item:(rank[item['category']], provider_quota_exhausted(item)))
     retry = [item['retry_after_seconds'] for item in failures if item.get('retry_after_seconds') is not None]
     result=dict(selected, retry_after_seconds=max(retry, default=None),
                 not_accepted=all(item.get('not_accepted') is True for item in failures))
@@ -336,6 +370,8 @@ def decision(outcome, limits, used, *, session_available, activity_observed=Fals
     failure = outcome.get('native_failure')
     if outcome.get('terminal_observed') is True:
         return dict(result, action='none', reason='automatic_recovery_completed_turn')
+    if provider_quota_exhausted(failure):
+        return dict(result, reason='provider_quota_exhausted')
     from .native_usage import transport_diagnostic
     diagnostic=transport_diagnostic(outcome.get('technical_diagnostic'))
     if diagnostic is not None and diagnostic['original_call_state']=='unknown':
