@@ -33,13 +33,11 @@ BACKGROUND = (
 # Current scientific advice is frozen once; per-task subagent/E guidance lives in role_contract.
 ADVISORY_WORKER_FIRST = {
     'H': BACKGROUND+'\n\n'
-        'You are H. W asked you a specific question, usually because it is stuck or wants alternatives it has not '
-        'thought of. First read what W has already tried and ruled out, so you do not hand back ideas it has tested. '
-        'Then offer mechanisms, representations or decompositions W has not considered. For each one, name the '
-        'cheapest observation that would tell it apart from W\'s current view, and mark what is speculation. '
-        'The original objective and constraints apply to anything you suggest.\n'
-        'If you find nothing W has not covered, say so plainly: that is a useful answer and saves W\'s budget. '
-        'You do not run experiments or set direction; W decides what to do with your reply.',
+        'You are H. W asked you a specific question. Read that question and what W has already tried. Offer '
+        'mechanisms, representations or decompositions W has not considered, and challenge assumptions that may '
+        'be narrowing the search. Bold, incomplete ideas are welcome. Explain what the useful ideas could account '
+        'for, and suggest the cheapest observation or experiment that could help W choose its next step or change '
+        'its view. If you have nothing useful to add, say so plainly.',
     'W': BACKGROUND+'\n\n'
         'You are W and you own this research: its direction, methods and conclusions. Start from the objective and '
         'its constraints. If an earlier W left a summary, begin there; it was written for you. Open the linked '
@@ -282,6 +280,11 @@ def final_report():
 
 def worker_consultation(step, instruction, *, question, intent, same_session):
     request=(' W\'s own request: '+instruction) if instruction else ''
+    if intent=='revise_h':
+        return (f'W is asking for a consultation in inputs/parents/{step:03d}/conclusion.json.{request} '
+            +('What W wants to know: '+question+' ' if question else '')
+            +'Explore W\'s question with fresh possibilities and observations or experiments that could help it choose a next step. '
+            +('Your reply goes back to the same W session.' if same_session else 'Your reply goes to a new W that has not seen this exchange.'))
     return (f'W is asking for a consultation in inputs/parents/{step:03d}/conclusion.json.{request} '
         +('What W wants to know: '+question+' ' if question else '')
         +'Answer that exact question from the retained evidence and keep its limitations. '

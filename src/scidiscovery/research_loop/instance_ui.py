@@ -198,13 +198,73 @@ class InstanceUI:
                 owner._remember_instance(root, settings)
             else:
                 self._remember('instances', dict(root=str(root), goal_id=goal_id))
+                self.live_cache.invalidate()
 
-    def _forget_instance(self, root, goal_id):
-        self.deleted_roots.add(root)
+    def _forget_instance(self, root, goal_id, *, child=None):
+        with self.control_lock:
+            if child is not None:
+                for index, candidate in tuple(self.children.items()):
+                    if candidate is child:
+                        self.deleted_children[index] = self.children.pop(index)
+            self.deleted_roots.add(root)
         if self.workspace:
             self._remember('instances', dict(root=str(root), goal_id=goal_id), remove=True)
+            self.live_cache.invalidate()
         elif self.workspace_host is not None:
             self.workspace_host._forget_instance(root, goal_id)
+
+    def _discover_instances(self):
+        """Accept this list request's observed settings without persisting roots."""
+        roots, errors = workspace_catalog.discover(self.root)
+        accepted, failures = {}, {}
+        for root in roots:
+            try:
+                settings = protocol.require_settings_format(display.settings(root))
+                goal_id = settings['goal_id']
+                with self.control_lock:
+                    expected = self.instance_identities.get(root)
+                    if expected is not None and expected != goal_id:
+                        raise ValueError('Registered instance identity changed; refusing to rebind its root')
+                    if root in self.deleted_roots:
+                        continue
+                    self.instance_identities[root] = goal_id
+                    if root not in self.instance_roots:
+                        self.instance_roots.append(root)
+                accepted[root] = settings
+            except Exception as error:
+                failures[root] = error
+                if root not in self.instance_roots or root in self.deleted_roots:
+                    errors.append(f'{root}: {type(error).__name__}: {error}')
+        return accepted, failures, errors
+
+    def _workspace_instances_snapshot(self, *, force=False):
+        """Own the shared, display-only workspace observations and settings."""
+        def load():
+            accepted, failures, errors = self._discover_instances()
+            with self.control_lock:
+                slots = [(index, root, self.instance_identities.get(root))
+                    for index, root in enumerate(self.instance_roots)
+                    if index and root not in self.deleted_roots]
+            rows = []
+            for index, root, expected in slots:
+                row = dict(index=index, root=str(root))
+                try:
+                    if root in failures:
+                        raise failures[root]
+                    if root in accepted:
+                        settings = accepted[root]
+                    else:
+                        if root.resolve() != root:
+                            raise ValueError('Registered instance root changed')
+                        settings = protocol.require_settings_format(display.settings(root))
+                        if expected is not None and expected != settings['goal_id']:
+                            raise ValueError('Registered instance identity changed; refusing to rebind its root')
+                    row.update(goal_id=settings['goal_id'], settings=settings)
+                except Exception as error:
+                    row.update(self._failure(error))
+                rows.append(row)
+            return dict(rows=rows, discovery_errors=errors)
+        return self.live_cache.read(self.root, load, force=force)
 
     def _workspace_child(self, index):
         if not self.multi_workspace or not 0 < index < len(self.workspace_roots):
@@ -492,18 +552,28 @@ class InstanceUI:
             raise PermissionError('Local management access required')
 
     def _child(self, index):
+        return self._materialize_child(index, self._child_settings(index))
+
+    def _child_settings(self, index):
+        """Read and accept settings once at this navigation boundary."""
         if not 0 < index < len(self.instance_roots) or self.instance_roots[index] in self.deleted_roots:
             raise ValueError('Select an explicitly opened instance')
         root = self.instance_roots[index]
         if root.resolve() != root:
             raise ValueError('Registered instance root changed')
-        settings = protocol.require_settings_format(display.settings(root))
-        return self._materialize_child(index, settings)
+        return protocol.require_settings_format(display.settings(root))
 
-    def _materialize_child(self, index, settings):
+    def _materialize_child(self, index, settings, *, expected_root=None):
         """Produce a browser child from this operation's accepted settings."""
         with self.control_lock:
+            if not 0 < index < len(self.instance_roots):
+                raise ValueError('Select an explicitly opened instance')
             root = self.instance_roots[index]
+            if root in self.deleted_roots or expected_root is not None and root != expected_root:
+                raise ValueError('Select an explicitly opened instance')
+            expected = self.instance_identities.get(root)
+            if expected is not None and expected != settings['goal_id']:
+                raise ValueError('Registered instance identity changed; refusing to rebind its root')
             candidate = self.children.get(index)
             if candidate is None:
                 candidate = InstanceUI._from_settings(root, settings=settings,
@@ -512,10 +582,6 @@ class InstanceUI:
 
     def _child_from_settings(self, index, settings, candidate):
         """Consume accepted facts without reopening settings or probing paths."""
-        root = self.instance_roots[index]
-        expected = self.instance_identities.get(root)
-        if expected is not None and expected != settings['goal_id']:
-            raise ValueError('Registered instance identity changed; refusing to rebind its root')
         if candidate.instance != settings['goal_id']:
             raise ValueError('Opened instance identity changed; reopen requires its original identity')
         self.children[index] = candidate
@@ -804,12 +870,13 @@ class InstanceUI:
         if self.multi_workspace:
             workspaces += ('<details class="workspace-switcher"' + (' open' if len(self.workspace_roots) > 1 else '') + '><summary>其他工作区'
                 + ('（' + str(len(self.workspace_roots) - 1) + ' 个）' if len(self.workspace_roots) > 1 else '') + '</summary>'
-                '<p class="note">工作区只是分组保存研究的目录；通常使用默认工作区即可。默认工作区：' + html.escape(str(self.root)) + '</p><ul>')
+                '<p class="note">工作区只是分组保存研究的目录；通常使用默认工作区即可。计数仅为本进程已加载且未删除的实例数，不代表目录总数。默认工作区：' + html.escape(str(self.root)) + '</p><ul>')
             for index, root in enumerate(tuple(self.workspace_roots)[1:], 1):
                 try:
                     child = self._workspace_child(index)
                     link = '/workspaces/' + str(index) + '/manage?token=' + child.management_token
-                    workspaces += '<li><a href="' + html.escape(link, quote=True) + '">' + html.escape(str(root)) + '</a> · ' + str(len(child.instance_roots) - 1) + ' 个已登记实例</li>'
+                    count = sum(root not in child.deleted_roots for root in child.instance_roots[1:])
+                    workspaces += '<li><a href="' + html.escape(link, quote=True) + '">' + html.escape(str(root)) + '</a> · 已加载 ' + str(count) + ' 个实例</li>'
                 except Exception as error:
                     workspaces += '<li>' + html.escape(str(root)) + ' · ' + html.escape(str(error)) + '</li>'
             workspaces += '</ul>' + self._form(token, 'workspace-open', '<label>工作区目录<input name="root" required placeholder="已有工作区的完整目录"></label>', '添加工作区') + '</details>'
@@ -820,7 +887,7 @@ class InstanceUI:
             '<a class="primary" href="/new">创建新研究 →</a></section>'
             '<section><h2>加载已有实例</h2><p>填写已有实例的完整目录，加载后即可进入管理。</p>')
         body += self._form(token, 'open', '<label>实例目录<input name="root" required placeholder="已有实例的完整目录"></label>', '加载实例')
-        body += '</section></div><section><h2>已加载的实例</h2><p class="note">显式加载的实例目录保存在此工作区；重启后可继续访问。不会搜索其他目录。</p>'
+        body += '</section></div><section><h2>已加载的实例</h2><p class="note">自动检索此工作区的直接子目录及受支持的 instance、Harbor trials 布局；列表会随页面状态更新。显式加载的目录会保留，重启后可继续访问。</p>'
         body += '<div id="live-instances">' + self._loaded_instances() + '</div>'
         body += '</section>' + workspaces + '<details><summary>工作台信息</summary><p class="note">工作台目录：' + html.escape(str(self.root)) + '</p></details>'
         return 200, self._page('研究工作台', body), {}
@@ -1317,14 +1384,14 @@ class InstanceUI:
         receipt = snapshot['operation'] or self.control_result or {}
         return receipt
 
-    def _summary_snapshot(self, *, force=False):
+    def _summary_snapshot(self, *, settings, clean, force=False):
         """Loaded-instance cards need saved status, not every scientific trail."""
         def load():
             with self.cache_lock:
                 latest = self._latest_step()
                 wait_sources = {}
-                view = saved_status.status(self.root, after=max(0, latest - 1), limit=1, memo=self.status_memo,
-                    wait_sources=wait_sources)
+                view = saved_status.status_from_settings(self.root, settings=settings,
+                    after=max(0, latest - 1), limit=1, memo=self.status_memo, wait_sources=wait_sources)
                 conclusion = None
                 if view['nodes'] and view['nodes'][-1]['state'] == 'seal_present_unverified':
                     node = display.node(self.root, latest)
@@ -1339,21 +1406,33 @@ class InstanceUI:
                     operation=operations[-1] if operations else None, operations=operations[-20:],
                     execution_wait_live=wait_live,
                     controller=execution_wait_monitor.controller_observation(self.root, operations, wait_live),
-                    ui=dict(header=ui_view.header(self.root, view['objective']),
+                    ui=dict(header=ui_view.header_from_clean(self.root, view['objective'], clean=clean),
                         used_steps=view.get('used_steps', (view.get('closeout') or {}).get('used_steps', latest))))
         return self.summary_cache.read(self.root, load, force=force)
 
     def _loaded_instances(self, *, force=False):
+        observed = (self._workspace_instances_snapshot(force=force) if self.workspace else
+            dict(rows=[dict(index=index, root=str(root)) for index, root in enumerate(tuple(self.instance_roots))],
+                 discovery_errors=[]))
         rows = []
-        for index, root in enumerate(tuple(self.instance_roots)):
-            if root in self.deleted_roots or not index and self.workspace:
-                continue
+        for row in observed['rows']:
+            index, root = row['index'], Path(row['root'])
+            with self.control_lock:
+                if root in self.deleted_roots:
+                    continue
             heading = '实例 ' + str(index) + ' · ' + root.name
             try:
-                child = self._child(index) if index else self
-                snapshot = child._summary_snapshot(force=force)
+                if 'error' in row:
+                    rows.append(ui.instance_card(dict(heading=heading, path=str(root), retry='/instances',
+                        error=row['error'])))
+                    continue
+                settings = (row['settings'] if self.workspace else self._child_settings(index)
+                            if index else display.settings(root))
+                child = self._materialize_child(index, settings, expected_root=root) if index else self
+                clean = public_output.cleaner(root, settings=settings)
+                snapshot = child._summary_snapshot(settings=settings, clean=clean, force=force)
                 view = snapshot['view']
-                status = child._status(snapshot, child._receipt(snapshot))
+                status = child._status_from_clean(snapshot, child._receipt(snapshot), clean=clean)
                 header = (snapshot.get('ui') or {}).get('header') or {}
                 tokens = ui_view.usage_stats(view)['tokens']
                 target = '/instances/' + str(index) + '/manage?token=' + child.management_token if index else '/'
@@ -1364,12 +1443,18 @@ class InstanceUI:
                                 text=tokens['value'] + ' / ' + tokens['limit'] + ' tokens'
                                      + (' · ' + str(tokens['percent']) + '%' if tokens['percent'] is not None else '')))))
             except Exception as error:  # noqa: BLE001 - one unreadable instance never hides the others
+                with self.control_lock:
+                    if root in self.deleted_roots:
+                        continue
                 # Show the exact failure class and its path-cleaned message.
                 rows.append(ui.instance_card(dict(heading=heading, path=str(root), retry='/instances',
                     error=self._failure(error)['error'])))
+        diagnostics = ('<section role="status"><p>工作区实例检索提示；实例列表可能不完整。</p>'
+            + ''.join('<p>' + html.escape(error) + '</p>' for error in observed['discovery_errors'])
+            + '</section>' if observed['discovery_errors'] else '')
         if not rows:
-            return '<p>还没有加载实例。你可以新建一个，或填写目录加载已有研究。</p>'
-        return '<div class="instance-cards">' + ''.join(rows) + '</div>'
+            return diagnostics + '<p>还没有加载实例。你可以新建一个，或填写目录加载已有研究。</p>'
+        return diagnostics + '<div class="instance-cards">' + ''.join(rows) + '</div>'
 
     def _presentation(self, snapshot, receipt):
         view = snapshot['view']
@@ -1389,12 +1474,15 @@ class InstanceUI:
 
     def _status(self, snapshot, receipt, *, elapsed=None):
         """StatusSummary over the existing presentation; no new control semantics."""
+        return self._status_from_clean(snapshot, receipt, clean=ui_view.cleaner(self.root), elapsed=elapsed)
+
+    def _status_from_clean(self, snapshot, receipt, *, clean, elapsed=None):
+        """Project status with the operation owner's accepted cleaner."""
         view = snapshot['view']
         display = self._presentation(snapshot, receipt)
         projection = snapshot.get('ui') or {}
         trail = projection.get('trail') or {}
         rounds = trail.get('rounds') or []
-        clean = ui_view.cleaner(self.root)
         closeout = view.get('closeout')
         waiting_reason = None
         if display['waiting']:
@@ -2710,20 +2798,13 @@ class InstanceUI:
                 self.live_stop.set()
             self._clear_display_caches()
             for cache in (self.live_cache, self.summary_cache):
-                with cache.lock:
-                    cache.value = None
-                    cache.checked = 0.0
+                cache.invalidate()
             if parent is not None:
                 # Keep positional mount identities stable for other open tabs.
-                for index, child in tuple(parent.children.items()):
-                    if child is self:
-                        parent.deleted_children[index] = parent.children.pop(index)
                 if not self.root.exists():
-                    parent._forget_instance(self.root, self.instance)
+                    parent._forget_instance(self.root, self.instance, child=self)
                 for cache in (parent.summary_cache, parent.live_cache):
-                    with cache.lock:
-                        cache.value = None
-                        cache.checked = 0.0
+                    cache.invalidate()
             return 303, b'', {'Location': '/instances'}
         if action in {'fork-preview', 'fork-create'}:
             from . import fork_service

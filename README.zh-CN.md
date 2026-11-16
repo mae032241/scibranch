@@ -54,7 +54,9 @@ scid web --help
 再使用 `reinstall`。依赖、可选插件、更新与卸载见[安装指南](docs/INSTALL.zh-CN.md)。
 
 运行 `scid web` 即在后台启动工作区管理并打印实际 URL；重复执行会返回运行中服务的 URL。
-默认工作区自动准备，网页添加的已知工作区在重启后保留；每个工作区只列出显式登记的实例。
+默认工作区自动准备，已知工作区及显式登记的实例在重启后保留。
+指定工作区还会有限自动发现受支持的普通实例与 Harbor 固定布局，结果仅作瞬态导航；
+发现不递归遍历任意目录树、不跟随符号链接，不授予科学资格或执行权限，也不启动计算。
 按需使用 `scid web status`、`scid web stop` 或 `scid web --foreground`；
 路径、端口与完整命令说明见 [CLI 指南](docs/ROOTLESS_CLI.zh-CN.md#web-工作区管理)。
 停止 Web 后，独立科研 runner 继续运行。

@@ -695,6 +695,12 @@ def portfolio_metrics(root, numbers, usage_value, budget_value, *, memo=None):
 
 def status(root, *, after=0, limit=None, memo=None, wait_sources=None):
     settings = display.settings(root)
+    return status_from_settings(root, settings=settings, after=after, limit=limit,
+                                memo=memo, wait_sources=wait_sources)
+
+
+def status_from_settings(root, *, settings, after=0, limit=None, memo=None, wait_sources=None):
+    """Read saved status using settings already acquired by the operation owner."""
     numbers = steps(root)
     paths = sorted((root / 'control-ledger').glob('*.json'))
     events = [_saved_read(path, memo if index < len(paths) - 1 else None) for index, path in enumerate(paths)]

@@ -32,6 +32,11 @@ class SnapshotCache:
             self.value, self.checked, self.loaded = value, now, now
             return copy.deepcopy(self.value)
 
+    def invalidate(self):
+        with self.lock:
+            self.value = None
+            self.checked = 0.0
+
 
 def encode_snapshot(value):
     """Budget the actual UTF-8 JSON frame; degrade complete components only."""

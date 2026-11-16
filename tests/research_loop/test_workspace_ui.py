@@ -353,6 +353,79 @@ def test_multiple_workspaces_open_create_and_restart_keep_exact_registered_roots
     assert c.settings(created)['objective'] == 'Create within the selected workspace.'
 
 
+def test_workspace_switcher_counts_loaded_instances_without_discovering_other_workspaces(tmp_path, monkeypatch):
+    from scidiscovery.research_loop import workspace_catalog
+    monkeypatch.setattr(instance_ui.live.time, 'monotonic', lambda: 100.)
+    default = tmp_path / 'default'; default.mkdir()
+    chosen = tmp_path / 'chosen'; chosen.mkdir()
+    unopened = tmp_path / 'unopened'; unopened.mkdir()
+    first_folder = chosen / 'first'; first_folder.mkdir()
+    second_folder = chosen / 'second'; second_folder.mkdir()
+    first, _ = prepare(first_folder, enabled=False)
+    second, _ = prepare(second_folder, enabled=False)
+    second_before = (second / 'settings.json').read_bytes()
+    for root in (chosen, unopened):
+        workspace_catalog.remember(default, 'workspaces', dict(root=str(root)))
+    ui = instance_ui.InstanceUI(default, secret_file=operator_key(tmp_path), workspace=True,
+                                multi_workspace=True)
+    ui.host = '127.0.0.1:18753'
+    original = workspace_catalog.discover
+    discoveries = []
+    def discover(root):
+        assert root != unopened, 'Switcher must not discover an unopened workspace for its count'
+        discoveries.append(root)
+        return original(root)
+    monkeypatch.setattr(workspace_catalog, 'discover', discover)
+    try:
+        _, _, headers = ui.get('/manage?token=' + ui.management_token, host=ui.host)
+        cookie = headers['Set-Cookie']
+        _, page, _ = ui.get('/', host=ui.host, cookie=cookie)
+        # Valid supported-layout instances exist, but this process has not loaded them.
+        assert (html.escape(str(chosen)) + '</a> · 已加载 0 个实例').encode() in page
+        assert '不代表目录总数'.encode() in page
+        assert discoveries == [default]
+        child = ui.workspaces[1]
+        assert child.instance_roots == [chosen]
+
+        _, _, headers = ui.get('/workspaces/1/manage?token=' + child.management_token, host=ui.host)
+        chosen_cookie = headers['Set-Cookie']
+        status, page, _ = ui.get('/workspaces/1/', host=ui.host, cookie=chosen_cookie)
+        assert status == 200 and str(first).encode() in page and str(second).encode() in page
+        first_index = child.instance_roots.index(first)
+        second_index = child.instance_roots.index(second)
+        second_child = child.children[second_index]
+        discoveries.clear()
+        _, page, _ = ui.get('/', host=ui.host, cookie=cookie)
+        assert (html.escape(str(chosen)) + '</a> · 已加载 2 个实例').encode() in page
+        assert (html.escape(str(unopened)) + '</a> · 已加载 0 个实例').encode() in page
+        assert discoveries == []
+
+        prefix = '/workspaces/1/instances/' + str(first_index)
+        _, _, headers = ui.get(prefix + '/manage?token=' + child.children[first_index].management_token,
+                               host=ui.host)
+        first_cookie = headers['Set-Cookie']
+        _, page, _ = ui.get(prefix + '/delete', host=ui.host, cookie=first_cookie)
+        fields = controls(page, 'delete', prefix=prefix)
+        fields['confirmation'] = 'DELETE'
+        status, _, _ = ui.post(prefix + '/control/delete', host=ui.host, origin='http://' + ui.host,
+            cookie=first_cookie, content_type='application/x-www-form-urlencoded',
+            body=urlencode(fields).encode())
+        assert status == 303 and not first.exists()
+        assert child.instance_roots[first_index] == first
+        assert child.instance_roots[second_index] == second
+        assert child.children[second_index] is second_child
+        discoveries.clear()
+        _, page, _ = ui.get('/', host=ui.host, cookie=cookie)
+        assert (html.escape(str(chosen)) + '</a> · 已加载 1 个实例').encode() in page
+        assert discoveries == []
+        _, page, _ = ui.get('/workspaces/1/', host=ui.host, cookie=chosen_cookie)
+        assert (f'/workspaces/1/instances/{second_index}/manage?token=').encode() in page
+        assert (f'/workspaces/1/instances/{first_index}/manage?token=').encode() not in page
+        assert (second / 'settings.json').read_bytes() == second_before
+    finally:
+        ui.translation.close()
+
+
 def test_registered_identity_and_unsupported_instance_are_isolated_without_directory_scan(tmp_path, monkeypatch):
     from scidiscovery.research_loop import workspace_catalog
     workspace = tmp_path / 'workspace'; workspace.mkdir()
@@ -415,6 +488,150 @@ def test_open_loads_settings_once_for_registration_and_child_initialization(tmp_
     ui._child(1)
     assert reads == [root, root]
     ui.translation.close()
+
+
+def test_workspace_discovers_layouts_deduplicates_and_live_adds_without_reopening_settings(tmp_path, monkeypatch):
+    from scidiscovery.research_loop import workspace_catalog
+    workspace = tmp_path / 'workspace'; workspace.mkdir()
+    folder = workspace / 'first-case'; folder.mkdir()
+    first, _ = prepare(folder, enabled=False)
+    identity = c.settings(first)['goal_id']
+    workspace_catalog.remember(workspace, 'instances', dict(root=str(first), goal_id=identity))
+    ui = instance_ui.InstanceUI(workspace, secret_file=operator_key(tmp_path), workspace=True,
+                                instance_roots=[first])
+    ui.host = '127.0.0.1:18753'
+    catalog_path = workspace / '.scid-ui/instances.json'
+    catalog_before = catalog_path.read_bytes()
+    first_before = (first / 'settings.json').read_bytes()
+    original = instance_ui.display.settings
+    reads = []
+    def settings(root):
+        reads.append(root)
+        return original(root)
+    monkeypatch.setattr(instance_ui.display, 'settings', settings)
+    monkeypatch.setattr(instance_ui.saved_status, 'status',
+                        lambda *args, **kwargs: pytest.fail('List consumer must reuse acquired settings'))
+    try:
+        initial = ui._loaded_instances(force=True)
+        assert str(first) in initial and reads == [first]
+        assert ui.instance_roots == [workspace, first]
+        assert ui.children[1].instance == identity
+
+        later_folder = workspace / 'later-case/trials/queued/agent/scidiscovery-host'
+        later_folder.mkdir(parents=True)
+        later, _ = prepare(later_folder, enabled=False)
+        later_before = (later / 'settings.json').read_bytes()
+        _, _, headers = ui.get('/manage?token=' + ui.management_token, host=ui.host)
+        token = ui._browser(headers['Set-Cookie'])
+        reads.clear()
+        refreshed = ui._live_snapshot(token, '', force=True)['fragments']['live-instances']
+        assert str(first) in refreshed and str(later) in refreshed
+        assert ui.instance_roots == [workspace, first, later]
+        assert sorted(reads) == sorted([first, later])
+        assert '/instances/2/manage?token=' in refreshed
+        assert workspace_catalog.load(workspace, 'instances') == [dict(root=str(first), goal_id=identity)]
+        assert catalog_path.read_bytes() == catalog_before
+        assert (first / 'settings.json').read_bytes() == first_before
+        assert (later / 'settings.json').read_bytes() == later_before
+        assert not list(later.glob('jobs/*.json'))
+    finally:
+        ui.translation.close()
+
+
+def test_workspace_discovery_is_transient_and_retains_first_identity_on_replacement(tmp_path, monkeypatch):
+    workspace = tmp_path / 'workspace'; workspace.mkdir()
+    first_folder = workspace / 'first'; first_folder.mkdir()
+    second_folder = workspace / 'second'; second_folder.mkdir()
+    first, _ = prepare(first_folder, enabled=False)
+    second, _ = prepare(second_folder, enabled=False)
+    first_settings = c.settings(first)
+    ui = instance_ui.InstanceUI(workspace, secret_file=operator_key(tmp_path), workspace=True)
+    failures = []
+    original_failure = ui._failure
+    def failure(error):
+        failures.append(error)
+        return original_failure(error)
+    monkeypatch.setattr(ui, '_failure', failure)
+    try:
+        ui._loaded_instances(force=True)
+        first_index = ui.instance_roots.index(first)
+        first_child = ui.children[first_index]
+        assert not (workspace / '.scid-ui/instances.json').exists()
+        replacement = dict(first_settings, goal_id='replacement-identity')
+        (first / 'settings.json').write_text(json.dumps(replacement))
+        healthy_before = (second / 'settings.json').read_bytes()
+        refreshed = ui._loaded_instances(force=True)
+        assert str(second) in refreshed
+        assert any('identity changed' in str(error) for error in failures)
+        assert ui.instance_identities[first] == first_settings['goal_id']
+        assert ui.children[first_index] is first_child
+        with pytest.raises(ValueError, match='identity changed'):
+            ui._child(first_index)
+        assert (second / 'settings.json').read_bytes() == healthy_before
+        assert not (workspace / '.scid-ui/instances.json').exists()
+    finally:
+        ui.translation.close()
+
+
+def test_workspace_discovery_isolates_partial_invalid_and_deleted_instances(tmp_path):
+    workspace = tmp_path / 'workspace'; workspace.mkdir()
+    folder = workspace / 'healthy'; folder.mkdir()
+    healthy, _ = prepare(folder, enabled=False)
+    partial = workspace / 'partial'; partial.mkdir()
+    broken = workspace / 'broken'; broken.mkdir()
+    (broken / 'settings.json').write_text('{')
+    unsupported = workspace / 'unsupported'; unsupported.mkdir()
+    (unsupported / 'settings.json').write_text('{}')
+    ui = instance_ui.InstanceUI(workspace, secret_file=operator_key(tmp_path), workspace=True)
+    try:
+        page = ui._loaded_instances(force=True)
+        assert str(healthy) in page and str(broken) in page and str(unsupported) in page
+        assert 'JSONDecodeError' in page and 'UnsupportedProtocol' in page
+        assert '<section role="status">' in page and '实例列表可能不完整' in page
+        assert '暂不可读' not in page
+        cached = ui._loaded_instances()
+        assert 'JSONDecodeError' in cached and 'UnsupportedProtocol' in cached
+        assert partial not in ui.instance_roots and broken not in ui.instance_roots
+        assert unsupported not in ui.instance_roots
+        index = ui.instance_roots.index(healthy)
+        healthy_settings = (healthy / 'settings.json').read_bytes()
+        (healthy / 'settings.json').unlink()
+        assert str(healthy) in ui._loaded_instances(force=True)
+        assert ui.instance_roots.index(healthy) == index
+        failed = ui._workspace_instances_snapshot()
+        assert 'error' in failed['rows'][0]
+        (healthy / 'settings.json').write_bytes(healthy_settings)
+        assert ui._workspace_instances_snapshot() == failed
+        assert 'error' not in ui._workspace_instances_snapshot(force=True)['rows'][0]
+        (broken / 'settings.json').unlink()
+        assert str(broken) not in ui._loaded_instances(force=True)
+    finally:
+        ui.translation.close()
+
+
+def test_workspace_list_surfaces_discovery_truncation_on_existing_renderer(tmp_path, monkeypatch):
+    workspace = tmp_path / 'workspace'; workspace.mkdir()
+    ui = instance_ui.InstanceUI(workspace, secret_file=operator_key(tmp_path), workspace=True)
+    monkeypatch.setattr(instance_ui.workspace_catalog, 'discover',
+                        lambda root: ([], ['Discovery truncated; instance list is <incomplete>']))
+    try:
+        page = ui._loaded_instances()
+        assert 'truncated' in page and '&lt;incomplete&gt;' in page
+        assert '<section role="status">' in page and '暂不可读' not in page
+    finally:
+        ui.translation.close()
+
+
+def test_explicit_instance_host_keeps_its_selected_root_without_discovery(tmp_path, monkeypatch):
+    root, _ = prepare(tmp_path, enabled=False)
+    ui = instance_ui.InstanceUI(root, secret_file=operator_key(tmp_path), approval_host=False)
+    monkeypatch.setattr(instance_ui.workspace_catalog, 'discover',
+                        lambda *args, **kwargs: pytest.fail('Explicit instance hosts do not discover workspaces'))
+    try:
+        assert str(root) in ui._loaded_instances(force=True)
+        assert ui.instance_roots == [root] and not ui.workspace
+    finally:
+        ui.translation.close()
 
 
 @pytest.mark.process_e2e

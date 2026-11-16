@@ -943,6 +943,9 @@ def inspect_source(parent_root, selected_job_ref):
             for note in accepted_prefix.research_note_files(navigation):
                 closure.reference(owner,(Path(nav_ref['path']).parent/note['path']).as_posix(),
                     proof=note,visibility='historical_science')
+            for artifact in accepted_prefix.implementation_files(navigation):
+                closure.reference(owner,(Path(nav_ref['path']).parent/artifact['path']).as_posix(),
+                    proof=dict(size_bytes=artifact['size_bytes']),visibility='historical_science')
             event_owner=o.source_for_ref(owner,member['scientific_event'])
             event_path=Path(member['scientific_event']['path'])
             if event_path.is_absolute():event_path=event_path.relative_to(event_owner.original_root)

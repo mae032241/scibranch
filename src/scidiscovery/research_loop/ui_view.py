@@ -425,7 +425,11 @@ def resolve_candidate(root, job, value, references=None, *, strict=False, facts)
 # ---------------------------------------------------------------- header
 
 def header(root, objective):
-    clean = cleaner(root)
+    return header_from_clean(root, objective, clean=cleaner(root))
+
+
+def header_from_clean(root, objective, *, clean):
+    """Project the title using the operation owner's accepted cleaner."""
     name = root.name
     text = clean(objective, 4000) if isinstance(objective, str) else ''
     excerpt = text[:240] + ('…' if len(text) > 240 else '')

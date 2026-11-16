@@ -1,4 +1,4 @@
-"""Private, explicit UI navigation catalogs; never research authority or discovery."""
+"""Private UI navigation catalogs and bounded workspace layout observations."""
 from contextlib import contextmanager
 import fcntl
 import json
@@ -6,6 +6,99 @@ import os
 from pathlib import Path
 import stat
 import tempfile
+
+
+DISCOVERY_LIMIT = 4096
+
+
+def discover(root, *, limit=DISCOVERY_LIMIT):
+    """Observe supported layouts below one workspace, without accepting settings.
+
+    Enumerate only the workspace and exact ``trials`` directories beneath it or
+    an immediate child. All other paths are fixed layout suffixes. One shared
+    bound counts directory entries and metadata probes; partial results always
+    carry an explicit diagnostic. Symlinks and hidden children are not followed.
+    """
+    root = Path(root)
+    if type(limit) is not int or limit <= 0:
+        raise ValueError('Workspace discovery requires a positive observation limit')
+    roots, errors, modes, seen = [], [], {}, set()
+    remaining = limit
+
+    class Truncated(Exception):
+        pass
+
+    def observe():
+        nonlocal remaining
+        if not remaining:
+            raise Truncated
+        remaining -= 1
+
+    def mode(path):
+        if path not in modes:
+            observe()
+            try:
+                modes[path] = path.lstat().st_mode
+            except FileNotFoundError:
+                modes[path] = 0
+            except OSError as error:
+                errors.append(f'{path}: {type(error).__name__}: {error}')
+                modes[path] = 0
+        return modes[path]
+
+    def directory(path):
+        return stat.S_ISDIR(mode(path))
+
+    def suffix(parent, *parts):
+        for part in parts:
+            parent = parent / part
+            if not directory(parent):
+                return None
+        return parent
+
+    def candidate(path):
+        if path is not None and path not in seen:
+            seen.add(path)
+            if directory(path) and stat.S_ISREG(mode(path / 'settings.json')):
+                roots.append(path)
+
+    def children(path):
+        try:
+            with os.scandir(path) as entries:
+                for entry in entries:
+                    observe()
+                    if not entry.name.startswith('.'):
+                        selected = path / entry.name
+                        if directory(selected):
+                            yield selected
+        except OSError as error:
+            errors.append(f'{path}: {type(error).__name__}: {error}')
+
+    def trial_instance(trial):
+        candidate(suffix(trial, 'agent', 'scidiscovery-host', 'instance'))
+
+    def trials(parent):
+        selected = suffix(parent, 'trials')
+        if selected is not None:
+            for trial in children(selected):
+                trial_instance(trial)
+
+    try:
+        if not root.is_absolute() or root.resolve() != root or not directory(root):
+            raise ValueError('Workspace discovery requires an existing canonical directory without a symlink')
+        candidate(suffix(root, 'instance'))
+        trial_instance(root)
+        trials(root)
+        for child in children(root):
+            candidate(child)
+            candidate(suffix(child, 'instance'))
+            trial_instance(child)
+            if child.name != 'trials':
+                trials(child)
+    except Truncated:
+        errors.append(f'Workspace instance discovery truncated after {limit} observations; '
+                      'the instance list is incomplete. Select a narrower workspace or open an exact instance root.')
+    return roots, errors
 
 
 def _directory(root, *, create=False):

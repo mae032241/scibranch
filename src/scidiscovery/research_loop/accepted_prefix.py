@@ -48,6 +48,23 @@ def research_note_files(node):
     return rows
 
 
+def implementation_files(node):
+    """Use only exact public artifact entries in the accepted node inventory."""
+    result=[];seen=set();ids=set()
+    for row in node.get('implementations',[]):
+        # Older frozen inventories have labels only; do not reopen their seals
+        # or guess a file from that display label.
+        if 'path' not in row and 'size_bytes' not in row:continue
+        path=_relative(row['path'])
+        if (not path.startswith('artifacts/') or path=='artifacts/'
+                or re.fullmatch(r'[HWAE][0-9]{3,}-I[0-9]{3,}',row['id']) is None
+                or type(row['size_bytes']) is not int or row['size_bytes']<0
+                or path in seen or row['id'] in ids):
+            raise ValueError('Exact public implementation inventory required')
+        seen.add(path);ids.add(row['id']);result.append(row)
+    return result
+
+
 def visibility(root, prefix):
     if (prefix.get('version')!=VERSION
             or type(prefix.get('count')) is not int or prefix['count']<0
@@ -176,31 +193,61 @@ def _research_memory_facts(root, prefix, job, payload, seal, observation, *, pri
         try:fact=candidate(root,prefix,choice)
         except (ValueError,FileNotFoundError):continue
         add(choice,fact.get('public_reference',choice))
-    for row in [*job.get('global_materials',[]),*job.get('direct_refs',[]),*job.get('direct_materials',[]),
-                *job.get('history',{}).get('files',[]),*seal.get('materials',[])]:
+    from . import originals
+    current_base=f'inputs/history/nodes/{originals.identity_key(prefix["branch"])}/{job["step"]:03d}/'
+    local_prefix=f'inputs/parents/{job["step"]:03d}/artifacts/'
+    for index,row in enumerate(sorted(seal.get('materials',[]),key=lambda row:row['path']),1):
+        path=row['path']
+        if not path.startswith(local_prefix):continue
+        artifact='artifacts/'+path[len(local_prefix):]
+        public=current_base+artifact
+        local=c.material_name(c.workspace(root,job['step']),row)
+        for alias in (path,local,artifact,public,f'{job["role"]}{job["step"]:03d}-I{index:03d}'):
+            references[alias]=public
+    for row in [*job.get('global_materials',[]),*job.get('direct_refs',[]),
+                *job.get('history',{}).get('files',[])]:
         path=row.get('path')
         if not isinstance(path,str) or not path.startswith('inputs/'):continue
+        if re.fullmatch(r'inputs/parents/[0-9]{3,}/artifacts/.+',path):continue
         references[path]=path
-        prefix_path=f'inputs/parents/{job["step"]:03d}/artifacts/'
-        if path.startswith(prefix_path):references[path[len(prefix_path):]]=path
     # The constant-prefix production binding has no per-file history list.
     # Resolve only the exact source nodes W cites, through accepted membership;
     # a matching directory prefix alone never makes evidence available.
-    members={}
+    members={};nodes={}
+    def accepted_node(number):
+        if number not in members:
+            try:members[number]=member(root,prefix,number)
+            except (ValueError,FileNotFoundError):members[number]=None
+        accepted=members[number]
+        if accepted is not None and number not in nodes:
+            nodes[number]=c.read(c.regular(visibility(root,prefix)/accepted['navigation']['path']))
+        return accepted,nodes.get(number)
     for row in [*research_memory.rows(authored,'candidates'),*research_memory.rows(authored,'clues')]:
         for evidence in row.get('evidence',[]) if isinstance(row,dict) and isinstance(row.get('evidence'),list) else []:
             reference=evidence.get('ref') if isinstance(evidence,dict) else None
             if not isinstance(reference,str) or reference in references:continue
+            artifact=re.fullmatch(r'(?:inputs/history/(nodes/[^/]+/([0-9]{3,})/)(artifacts/.+)|inputs/parents/([0-9]{3,})/(artifacts/.+)|([HWAE])([0-9]{3,})-I([0-9]{3,}))',reference)
             match=re.fullmatch(r'inputs/history/(nodes/[^/]+/([0-9]{3,})/)(science\.json|scientific-original\.json|index\.json|research\.json|research-notes/[A-Za-z0-9._-]+/(?:note\.json|original\.raw))',reference)
-            if match is None:continue
-            number=int(match[2])
+            if artifact is None and match is None:continue
+            number=int((artifact[2] or artifact[4] or artifact[7]) if artifact else match[2])
             if not 0<number<job['step'] or number>prefix['cutoff']:continue
-            if number not in members:
-                try:members[number]=member(root,prefix,number)
-                except (ValueError,FileNotFoundError):members[number]=None
-            accepted=members[number]
+            if artifact and artifact[4] is not None and artifact[4]!=f'{number:03d}':continue
+            if artifact:
+                accepted,node=accepted_node(number)
+            else:
+                if number not in members:
+                    try:members[number]=member(root,prefix,number)
+                    except (ValueError,FileNotFoundError):members[number]=None
+                accepted=members[number]
             if accepted is None:continue
             parent=Path(accepted['navigation']['path']).parent.as_posix()+'/'
+            if artifact:
+                if artifact[1] is not None and artifact[1]!=parent:continue
+                choices=[item for item in implementation_files(node)
+                    if (item['id']==reference if artifact[6] else item['path']==(artifact[3] or artifact[5]))]
+                if len(choices)==1:
+                    references[reference]='inputs/history/'+parent+choices[0]['path']
+                continue
             if match[1]!=parent:continue
             if match[3].startswith('research-notes/'):
                 try:c.regular(visibility(root,prefix)/reference.removeprefix('inputs/history/'))
@@ -307,6 +354,15 @@ def fork_seed(root,settings,*,search_seed,identity_root):
             target.parent.mkdir(parents=True,exist_ok=True)
             if target.exists():
                 if not target.samefile(original):raise ValueError('Fork authored note alias changed')
+            else:os.link(original,target,follow_symlinks=False)
+        for artifact in implementation_files(nav):
+            artifact_ref=dict(path=(Path(nav_ref['path']).parent/artifact['path']).as_posix(),
+                size_bytes=artifact['size_bytes'])
+            original=c.regular(originals.resolve_ref(nav_owner,artifact_ref))
+            target=directory/artifact['path']
+            target.parent.mkdir(parents=True,exist_ok=True)
+            if target.exists():
+                if not target.samefile(original):raise ValueError('Fork implementation alias changed')
             else:os.link(original,target,follow_symlinks=False)
         _write_once(directory/'index.json',nav)
         _write_once(directory/'research.json',nav['research'])
@@ -486,7 +542,9 @@ def prepare_node(root, job, payload, seal, *, inventory):
         recent=recent,node_count=prefix['count']+1,
         previous=prefix['tip']['navigation']['path'] if prefix['tip'] is not None else None,
         implementations=[dict(id=f'{job["role"]}{job["step"]:03d}-I{index:03d}',
-            label=Path(row['path']).name) for index,row in enumerate(sorted(seal['materials'],key=lambda row:row['path']),1)],
+            label=Path(row['path']).name,path='artifacts/'+row['path'].removeprefix(
+                f'inputs/parents/{job["step"]:03d}/artifacts/'),size_bytes=row['size_bytes'])
+            for index,row in enumerate(sorted(seal['materials'],key=lambda row:row['path']),1)],
         scope='Accepted authored science and exact implementation locators; no inherited qualification.')
     if note_publications:
         node['research_note_files']=[dict(path=row['path'].removeprefix(base+'/'),
@@ -543,7 +601,10 @@ def prepare_node(root, job, payload, seal, *, inventory):
         previous=prefix,prefix=updated,node=node,member=membership,search_delta=search_delta,
         result_ref=seal['result_ref'],search_ref=snapshot_ref,
         candidate_aliases=aliases,implementation_candidates=implementation_candidates,
-        research_note_publications=note_publications)
+        research_note_publications=note_publications,
+        implementation_publications=[dict(source=row['source'],path=f'{base}/'+public['path'],
+            size_bytes=row['size_bytes']) for row,public in zip(
+                sorted(seal['materials'],key=lambda row:row['path']),node['implementations'])])
     c.write(root/PENDING,pending)
     return pending
 
@@ -601,6 +662,15 @@ def commit_node_from_facts(root, pending, *, base, head, seal):
             target.parent.mkdir(parents=True,exist_ok=True)
             if target.exists():
                 if not target.samefile(source):raise ValueError('Accepted authored note alias changed')
+            else:os.link(source,target,follow_symlinks=False)
+        for row in pending.get('implementation_publications',[]):
+            source=c.regular(root/row['source'])
+            if source.stat().st_size!=row['size_bytes']:
+                raise ValueError('Accepted implementation original changed')
+            target=visibility(root,prefix)/row['path']
+            target.parent.mkdir(parents=True,exist_ok=True)
+            if target.exists():
+                if not target.samefile(source):raise ValueError('Accepted implementation alias changed')
             else:os.link(source,target,follow_symlinks=False)
         _write_once(directory/'index.json',pending['node'])
         _write_once(directory/'research.json',pending['node']['research'])

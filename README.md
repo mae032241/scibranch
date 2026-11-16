@@ -69,8 +69,11 @@ optional plugins, update and removal.
 
 Run `scid web` to start workspace management in the background and print its actual
 URL. Repeating the command returns the running service's URL. The default workspace
-is prepared automatically; workspaces added through the webpage persist across
-restarts, and instances are listed only from each workspace's explicit records.
+is prepared automatically; known workspaces and explicitly registered instances
+persist across restarts. The selected workspace also provides transient navigation
+through bounded discovery of supported ordinary and Harbor instance layouts;
+discovery never recursively traverses arbitrary trees or follows symlinks, grants
+no scientific qualification or execution permission, and starts no computation.
 Use `scid web status`, `scid web stop` or `scid web --foreground` as needed. Paths,
 ports and the complete command reference are in the [CLI guide](docs/ROOTLESS_CLI.zh-CN.md#web-工作区管理).
 Stopping Web leaves independent research runners running.

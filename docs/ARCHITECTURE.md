@@ -11,9 +11,12 @@ permission are separate facts.
 `scid web` manages the optional workspace webpage and its separate Web process.
 `scid-research` is the research application core; `scid-experiment` is the managed
 execution entry point. The webpage uses the same public controls and read views.
-Known workspaces and their explicit instance lists persist without directory scans;
-stopping Web leaves independent research runners running. The UI adds no scheduler
-or scientific state authority. There is no LLM Root or MCP scheduler.
+Known workspaces and their explicit instance lists persist. Bounded discovery of
+supported ordinary and Harbor instance layouts in the selected workspace adds
+transient navigation only: it never recursively traverses arbitrary trees or follows
+symlinks, grants no scientific qualification or execution permission, and starts no
+computation. Stopping Web leaves independent research runners running. The UI adds
+no scheduler or scientific state authority. There is no LLM Root or MCP scheduler.
 
 <a id="ownership-and-flow"></a>
 

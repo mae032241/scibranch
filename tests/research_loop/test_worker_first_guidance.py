@@ -164,6 +164,21 @@ def test_h_consultation_advice_names_the_existing_no_plan_return_action():
     assert 'return your reply to W with next_action=wait' in contract
     assert 'No new plan is required' in contract
     assert 'This consultation cannot dispatch work' in contract
+    h_guidance=guidance.ADVISORY_WORKER_FIRST['H']
+    assert 'Read that question and what W has already tried' in h_guidance
+    assert 'challenge assumptions that may be narrowing the search' in h_guidance
+    assert 'Bold, incomplete ideas are welcome' in h_guidance
+    assert 'Explain what the useful ideas could account for' in h_guidance
+    assert 'cheapest observation or experiment that could help W choose its next step' in h_guidance
+    h_consult=guidance.worker_consultation(1,'Need rival hypotheses.',question='What flips the label?',
+        intent='revise_h',same_session=True)
+    assert 'What W wants to know: What flips the label?' in h_consult
+    assert 'inputs/parents/001/conclusion.json' in h_consult
+    assert 'fresh possibilities and observations or experiments' in h_consult
+    assert 'Your reply goes back to the same W session.' in h_consult
+    a_consult=guidance.worker_consultation(1,'Attack my reasoning.',question='Is the baseline fair?',
+        intent='review',same_session=False)
+    assert 'keep its limitations' in a_consult and 'not a formal verdict' in a_consult
 
 
 def test_v3_clue_guidance_preserves_scoped_claims_and_reflection_information_value():

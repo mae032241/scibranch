@@ -416,7 +416,13 @@ def response_instructions(job):
             'next_step?: {action, reason}}\n'
             'A missing candidates or clues list means an empty list. Each clue needs at least one nonblank observed_fact, '
             'limited_negative or open_question, and nonempty evidence; a limited_negative also needs applicability. '
-            'Every ref must be an exact original.\n'
+            'Evidence ref: use artifacts/<exact relative path> for this W output '
+            '(experiments/<exact relative path> also names its sealed experiment output), a listed exact I ID for one '
+            'implementation file, or an exact inputs/ path assigned to this task (including public historical '
+            'artifact links in the node implementation inventory). Retained artifact refs become '
+            'inputs/history/nodes/<source>/<step>/artifacts/<exact relative path>. '
+            'A basename or candidate/call ID does not identify an evidence file; never infer one from a label. '
+            'Unavailable, ambiguous or wrong-source refs reject the whole evidence row, including its counterevidence.\n'
             'Continuation of this W: '+(context if isinstance(context,str) else json.dumps(context,ensure_ascii=False,separators=(',',':'))
                 if job.get('worker_fragment_policy') else 'unavailable')
             +'. The session, usage and authorisation stay bound to this task.')

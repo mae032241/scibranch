@@ -381,6 +381,20 @@ conditional negative results and original locators. Full scientific originals an
 the complete candidate pool remain in their existing indexes; this view adds no
 independent database or execution permission.
 
+Evidence `ref` accepts this W's `artifacts/<exact relative path>` (also the
+producer's `experiments/<exact relative path>` for sealed experiment outputs), an exact
+listed implementation I ID, or an assigned exact `inputs/` locator. Artifact
+references are retained as `inputs/history/nodes/<source>/<step>/artifacts/<path>`.
+The existing accepted node implementation inventory carries each exact public
+artifact path and size; publication and fork preserve its original file. Historical
+artifact lookup uses that node's accepted membership and inventory, without
+reopening scientific text or seals. Old frozen inventories containing labels only
+remain unchanged and do not acquire guessed artifact bindings. Basenames, candidate
+or call IDs, unbound paths and wrong-source locators do not identify evidence
+files. Multiple artifacts with the same label remain distinct. A rejected reference
+rejects its complete evidence row, retaining counterevidence and the existing
+whole-snapshot fallback rules. Diagnostics reveal no private source bindings.
+
 H consultations consume W's concrete question, relevant originals and candidate
 gaps, returning useful alternatives and cheap distinctions, or no useful addition.
 E consultations supply bounded evidence and limitations to that same W owner.

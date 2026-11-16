@@ -2,6 +2,7 @@
 import copy
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -309,3 +310,216 @@ def test_revising_prior_memory_reuses_exact_bound_evidence_without_reloading_nod
     assert updated['diagnostics']==[]
     assert updated['candidates'][0]['open_question']==changed['candidates'][0]['open_question']
     assert updated['candidates'][0]['evidence']==prior['candidate_memory']['candidates'][0]['evidence']
+
+
+def finish_memory(root, step, parents, memory, *, files=None,preserve_native_intent=False):
+    """Submit synthetic W science through real inventory, seal and publication."""
+    from test_history_handoff import finish
+    write=c.write
+    def authored(path,value):
+        if path.name=='science-output.json':value=dict(value,research_memory=copy.deepcopy(memory))
+        return write(path,value)
+    with patch.object(c,'write',authored):
+        return finish(root,step,'W',parents,stage_intent='handoff',files=files,
+            preserve_native_intent=preserve_native_intent)
+
+
+def artifact_memory(*references):
+    return dict(question='Which retained residual changes the next experiment?',clues=[dict(
+        observed_fact='The two residuals disagree under the current initialization',
+        applicability='The synthetic public split only',limited_negative='No general optimizer failure is established',
+        evidence=[dict(ref=ref,relation='supports' if index==0 else 'opposes',
+            note='Keep the exact residual and its condition') for index,ref in enumerate(references)])])
+
+
+def test_artifact_memory_reaches_successor_from_current_and_historical_public_inventory(tmp_path,monkeypatch):
+    from test_scientific_guidance import prepare
+    root=prepare(tmp_path,None,research_strategy_version=3)
+    authored=artifact_memory('artifacts/a/residual.txt','W001-I002',
+        'inputs/parents/001/artifacts/a/residual.txt','experiments/fixture/artifacts/trace.txt',
+        'artifacts/experiments/fixture/artifacts/trace.txt')
+    _,work,record=finish_memory(root,1,[],authored,files={
+        'a/residual.txt':'positive residual\n','b/residual.txt':'opposing residual\n',
+        'c/unselected.txt':'another retained observation\n',
+        'experiments/fixture/artifacts/trace.txt':'declared experiment trace\n'})
+    frozen={path:path.read_bytes() for path in (record/'science-output.json',record/'result-identity.json',
+        work/'science-task.json',work/'artifacts/a/residual.txt',work/'artifacts/b/residual.txt')}
+    prefix=accepted_prefix.current(root);node=accepted_prefix.navigation(root,prefix)
+    assert [row['label'] for row in node['implementations']][:2]==['residual.txt','residual.txt']
+    base='inputs/history/'+str(Path(prefix['tip']['navigation']['path']).parent)+'/'
+    experiment=base+'artifacts/experiments/fixture/artifacts/trace.txt'
+    canonical=[base+'artifacts/a/residual.txt',base+'artifacts/b/residual.txt',base+'artifacts/a/residual.txt',
+        experiment,experiment]
+    job=c.build_job(root,2,'W',[1])
+    view=c.read(c.workspace(root,2)/'science-task.json')
+    clue=view['lineage']['research_preview']['clues'][0]
+    assert [row['ref'] for row in clue['evidence']]==canonical
+    assert [row['relation'] for row in clue['evidence']]==['supports','opposes','opposes','opposes','opposes']
+    assert clue['limited_negative']==authored['clues'][0]['limited_negative']
+    for reference,expected in zip(canonical,[b'positive residual\n',b'opposing residual\n',b'positive residual\n',
+            b'declared experiment trace\n',b'declared experiment trace\n']):
+        alias=accepted_prefix.visibility(root,prefix)/reference.removeprefix('inputs/history/')
+        assert alias.read_bytes()==expected
+    # The next W can select a historical artifact that was not in its prior
+    # memory, using only exact membership and the already-published inventory.
+    historical=artifact_memory(base+'artifacts/c/unselected.txt','W001-I001')
+    produce=accepted_prefix._research_memory_facts
+    reads=[]
+    def metadata_facts(*args,**kwargs):
+        read=c.read
+        def metadata_only(path):
+            assert Path(path).name not in {'science.json','scientific-original.json','result-identity.json'}
+            reads.append(Path(path))
+            return read(path)
+        with patch.object(c,'read',metadata_only):return produce(*args,**kwargs)
+    monkeypatch.setattr(accepted_prefix,'_research_memory_facts',metadata_facts)
+    finish_memory(root,2,[1],historical)
+    third=c.build_job(root,3,'W',[2])
+    preview=c.science_view(third,root)['lineage']['research_preview']
+    assert [row['ref'] for row in preview['clues'][0]['evidence']]==[base+'artifacts/c/unselected.txt',canonical[0]]
+    assert sum(path.name=='index.json' for path in reads)==1
+    assert preview['clues'][0]['source']['source_step']==2
+    assert all(path.read_bytes()==original for path,original in frozen.items())
+    assert c.read(record/'science-output.json')['research_memory']==authored
+    assert 'Evidence ref: use artifacts/<exact relative path>' in view['stage_response']
+
+
+@pytest.mark.parametrize('unbound',[
+    'residual.txt','artifacts/residual.txt','W001-C001',
+    'inputs/parents/999/artifacts/a/residual.txt',
+    'inputs/history/nodes/foreign/001/artifacts/a/residual.txt',
+])
+def test_unbound_or_ambiguous_artifact_rejects_whole_snapshot_with_counterevidence(tmp_path,unbound):
+    from test_scientific_guidance import prepare
+    root=prepare(tmp_path,None,research_strategy_version=3)
+    old=artifact_memory('artifacts/a/residual.txt','artifacts/b/residual.txt')
+    _,_,first=finish_memory(root,1,[],old,files={'a/residual.txt':'positive','b/residual.txt':'negative'})
+    first_bytes=(first/'science-output.json').read_bytes()
+    old_memory=accepted_prefix.navigation(root,accepted_prefix.current(root))['research']['candidate_memory']
+    update=artifact_memory('artifacts/new.txt')
+    update['question']='A new question requiring both evidence sources'
+    update['clues'].append(artifact_memory('artifacts/new.txt',unbound)['clues'][0])
+    _,_,second=finish_memory(root,2,[1],update,files={'new.txt':'new public residual'})
+    new_bytes=(second/'science-output.json').read_bytes()
+    job=c.build_job(root,3,'W',[2])
+    preview=c.science_view(job,root)['lineage']['research_preview']
+    assert preview['question']==old_memory['question'] and preview['clues']==old_memory['clues']
+    assert preview['memory_source']==old_memory['source']
+    assert preview['update_source']['source_step']==2
+    assert preview['update_diagnostics']==[dict(pointer='/research_memory/clues/1',reason='evidence_original_unavailable')]
+    assert (first/'science-output.json').read_bytes()==first_bytes
+    assert (second/'science-output.json').read_bytes()==new_bytes
+    assert c.read(second/'science-output.json')['research_memory']==update
+
+
+def test_fork_keeps_exact_public_artifact_memory_and_original_source(tmp_path):
+    from scidiscovery.research_loop import controller,fork_runtime,fork_service
+    from test_scientific_guidance import prepare
+    parent=prepare(tmp_path,None,research_strategy_version=3)
+    memory=artifact_memory('artifacts/residual.txt')
+    _,work,record=finish_memory(parent,1,[],memory,files={'residual.txt':'retained source observation\n'})
+    selected=c.build_job(parent,2,'W',[1])
+    original_task=(c.workspace(parent,2)/'science-task.json').read_bytes()
+    original_science=(record/'science-output.json').read_bytes()
+    original_artifact=(work/'artifacts/residual.txt').read_bytes()
+    preview=selected['history']['view']['research_preview']
+    reference=preview['clues'][0]['evidence'][0]['ref']
+    with controller._writer(parent):pass
+    child=tmp_path/'child';allowance=dict(max_tokens=200,max_seconds=30,max_steps=2)
+    planned=fork_service.preview(parent,2,child,budget=allowance)
+    assert planned['status']=='fork_preview_ready'
+    fork_service.create(parent,2,child,budget=allowance,expected_preview_id=planned['preview_id'],
+        operation_id='artifact-memory-cut')
+    fork_runtime.build_selected_job(child,2)
+    view=c.read(c.workspace(child,2)/'science-task.json')
+    assert view['lineage']['research_preview']==preview
+    alias=accepted_prefix.visibility(child,accepted_prefix.current(child))/reference.removeprefix('inputs/history/')
+    assert alias.read_bytes()==original_artifact
+    member=accepted_prefix.member(child,accepted_prefix.current(child),1)
+    assert member['origin_identity']==accepted_prefix.member(parent,selected['history']['prefix'],1)['origin_identity']
+    assert (c.workspace(parent,2)/'science-task.json').read_bytes()==original_task
+    assert (record/'science-output.json').read_bytes()==original_science
+    assert (work/'artifacts/residual.txt').read_bytes()==original_artifact
+
+
+@pytest.fixture
+def memory_managed_local(tmp_path,monkeypatch):
+    """Reuse the trusted host fixture only here, without module-wide autouse."""
+    from execution_fixtures import execution_registry
+    from test_local_managed import local
+    registration=execution_registry.__wrapped__(tmp_path,monkeypatch)
+    yield from local.__wrapped__(tmp_path,registration)
+
+
+@pytest.mark.process_e2e
+def test_declared_managed_candidate_and_artifact_memory_reach_successor(
+        tmp_path,monkeypatch,capsys,memory_managed_local):
+    """Real local Python/result/seal path; the host seam proves no isolation."""
+    from scidiscovery.research_loop import execution,experiments as e,local_experiments,worker_execution_bridge as bridge
+    from test_nonlocal_execution_observation import case,research_path
+    root,_,config,_=case(tmp_path,monkeypatch,executor='local_execution:command')
+    directory=c.workspace(root,2)/'experiments/memory-candidate';directory.mkdir(parents=True)
+    script=c.workspace(root,2)/'code/run.py'
+    declaration=dict(version=1,metrics=[dict(name='quality',value=1,evaluation_key='synthetic/public',direction='max')],
+        outputs=[dict(path='artifacts/model.bin',label='Synthetic model')],
+        candidates=[dict(label='Explicit synthetic candidate',metric='quality',artifact='artifacts/model.bin')])
+    script.write_text('import pathlib\n'
+        'pathlib.Path("artifacts/model.bin").write_bytes(b"synthetic candidate; no scientific qualification")\n'
+        'pathlib.Path("artifacts/result.json").write_text('+repr(json.dumps(declaration))+')\n')
+    config_path=c.workspace(root,2)/'work/experiment-config.json'
+    trusted=bridge._LOCAL_LAUNCH.get();output_alias=directory/'artifacts'
+    def stage_outputs(body,accepted,command,cwd):
+        # Preserve the existing fixture's original call/config/scope checks;
+        # only provide the code-version output mapping normally made by the
+        # native namespace. This symlink is no isolation evidence.
+        command,cwd,finish=trusted(body,accepted,command,cwd)
+        assert finish is None and 'code_version' in accepted and Path(cwd)==directory
+        holder=local_experiments.artifact_directory(dict(body,execution_interface=accepted['interface']),accepted['call_id'])
+        assert holder.is_dir()
+        output_alias.symlink_to(holder,target_is_directory=True)
+        return command,cwd,lambda *_:output_alias.unlink()
+    token=bridge._LOCAL_LAUNCH.set(stage_outputs)
+    try:
+        exitcode=e.main(['--config',str(config_path),'run','--experiment-dir',str(directory),'--script',str(script),
+            '--research',research_path(root,'1')])
+    finally:
+        bridge._LOCAL_LAUNCH.reset(token)
+        if output_alias.is_symlink():output_alias.unlink()
+    reply=json.loads(capsys.readouterr().out)
+    stderr={}
+    for fact in reply.get('execution_facts',{}).get('calls',[]):
+        for locator in fact.get('navigation',{}).get('result',[]):
+            if locator.endswith('/execution-logs/stderr.txt'):
+                original=c.workspace(root,2)/locator
+                stderr[locator]=(original.read_text(errors='replace') if original.is_file()
+                    else 'Declared public stderr original unavailable')
+    assert exitcode==0,dict(exitcode=exitcode,reply=reply,stderr=stderr)
+    call=reply['call_id']
+    assert reply['status']=='known_success' and reply['result']['candidates']==declaration['candidates']
+    original_result=local_experiments.artifact_directory(config,call)/'result.json'
+    result_bytes=original_result.read_bytes()
+    memory=selected_memory();row=memory['candidates'][0]
+    row.update(candidate=dict(call_id=call,artifact='artifacts/model.bin'),data='Synthetic public fixture',
+        evaluation='Declared synthetic quality; no independent validation',evidence=[
+            dict(ref=f'experiments/{call}/artifacts/model.bin',relation='supports',note='The exact declared candidate exists'),
+            dict(ref=f'artifacts/experiments/{call}/artifacts/result.json',relation='opposes',
+                note='The synthetic measurement does not establish scientific validity')])
+    _,_,record=finish_memory(root,2,[1],memory,preserve_native_intent=True)
+    raw_bytes=(record/'science-output.json').read_bytes()
+    prefix=accepted_prefix.current(root)
+    base='inputs/history/'+str(Path(prefix['tip']['navigation']['path']).parent)+'/'
+    expected=[base+f'artifacts/experiments/{call}/artifacts/{name}' for name in ('model.bin','result.json')]
+    job=c.build_job(root,3,'W',[2]);view=c.science_view(job,root)
+    retained=view['lineage']['research_preview']['candidates'][0]
+    assert retained['candidate']=='W002-C001/artifacts/model.bin'
+    assert [item['ref'] for item in retained['evidence']]==expected
+    assert [item['relation'] for item in retained['evidence']]==['supports','opposes']
+    assert retained['source']['source_step']==2
+    assert retained['failure_condition']==row['failure_condition'] and retained['limitations']==row['limitations']
+    observed=c.read(root/c.read(execution.record(root,2)/'result-identity.json')['observations']['path'])
+    assert observed['managed_calls'][0]['execution']['result']['candidates']==declaration['candidates']
+    public=accepted_prefix.visibility(root,job['history']['prefix'])
+    assert (public/expected[0].removeprefix('inputs/history/')).read_bytes()==b'synthetic candidate; no scientific qualification'
+    assert (public/expected[1].removeprefix('inputs/history/')).read_bytes()==result_bytes
+    assert original_result.read_bytes()==result_bytes and (record/'science-output.json').read_bytes()==raw_bytes
+    assert c.read(record/'science-output.json')['research_memory']==memory
