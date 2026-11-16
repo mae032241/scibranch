@@ -7,6 +7,7 @@ solution hints, retries, native-home remapping, or copied credentials.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from importlib.metadata import version
 import json
 import math
@@ -30,6 +31,17 @@ RESPONSE_LIMIT = 4 * 1024 * 1024
 PREFLIGHT_SECONDS = 120.0
 PREFLIGHT_COMMAND = "printf '%s\\n' 'native-task-exec-ready'"
 APPROVAL_DENIAL = "MCP tool call requires approval, but approval policy is never"
+
+
+def native_workspace(trial_logs):
+    """Derive scratch from an accepted canonical Harbor log path, without IO."""
+    trial_logs = Path(trial_logs)
+    trial_name = trial_logs.parent.name
+    if (not trial_logs.is_absolute() or trial_logs.name != "agent"
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", trial_name)):
+        raise ValueError("native scratch requires Harbor's exact named trial log directory")
+    identity = hashlib.sha256(str(trial_logs).encode("utf-8")).hexdigest()
+    return Path("/tmp") / ("native-codex-" + trial_name + "-" + identity)
 
 
 def native_argv(codex_command, workspace, binding_path, *, ephemeral=True, reasoning_effort="xhigh"):
@@ -148,15 +160,12 @@ class NativeCodexHarborAgent(BaseAgent):
         self.service_tier_config = service_tier_config
         self.command_mode = command_mode
         self.reasoning_effort = reasoning_effort
-        self.root = Path(logs_dir).absolute() / "native-codex"
+        # This entry owns canonicalizing the original log identity once. Batch
+        # preflight uses the same accepted <trials_dir>/<trial_name>/agent path.
+        trial_logs = Path(logs_dir).resolve()
+        self.workspace = native_workspace(trial_logs)
+        self.root = trial_logs / "native-codex"
         self.root.mkdir(mode=0o700, parents=True, exist_ok=False)
-        # Harbor provides logs_dir as <trials_dir>/<exact trial_name>/agent.
-        # Derive the scratch identity from that original path, without scans.
-        trial_logs = Path(logs_dir).absolute()
-        trial_name = trial_logs.parent.name
-        if trial_logs.name != "agent" or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", trial_name):
-            raise ValueError("native scratch requires Harbor's exact named trial log directory")
-        self.workspace = Path("/tmp") / ("native-codex-" + trial_name)
         self.binding = None
         self.guard = None
         self.admission_offset = 0

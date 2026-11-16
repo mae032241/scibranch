@@ -30,7 +30,7 @@ from harbor.trial.trial import Trial
 
 from .cached_image import (CACHED_COMPOSE, CACHED_COMPOSE_TEXT, cached_constructor_identity,
     confirm_kernel_probe_cleanup, effective_constructor_config, start_cached_environment)
-from .native_agent import command
+from .native_agent import command, native_workspace
 from .batch_summary import initial_row, publish_summary, read_json, summarize, write_json
 from .launch_contract import validate_launch_contract, validate_runtime_contract
 
@@ -135,6 +135,8 @@ def load_plan(path):
     run_root = Path(document['run_root'])
     if not run_root.is_absolute():
         raise ValueError('run root must be explicit and absolute')
+    run_root = run_root.resolve()
+    document['run_root'] = str(run_root)
     jobs, names = [], set()
     for case in document['cases']:
         name = case['trial_name']
@@ -154,7 +156,7 @@ def load_plan(path):
         verifier = resolve_verifier_environment_definition(task, paths)
         if verifier is None or not verifier.bundled_tests or verifier.directory != paths.tests_dir:
             raise ValueError('original separate bundled verifier definition changed')
-        case_root = run_root / case['id']
+        case_root = (run_root / case['id']).resolve()
         if mode == 'native':
             agent = dict(import_path='harbor_execution.native_agent:NativeCodexHarborAgent',
                 kwargs=dict(**budget, codex_command='codex', native_version=profile.get('native_version'),
@@ -216,9 +218,13 @@ async def project_resources(session):
 
 
 async def preflight(document, jobs, *, check_native_home=True):
+    scope = dict(ready_scope='launch_preflight' if check_native_home else 'metadata_preflight',
+        native_home_checked=check_native_home,
+        remaining_launch_prerequisites=[] if check_native_home else ['original_native_home_writable'],
+        no_model_or_container_started=True, scientific_model_qualified=False)
     blockers = native_home_blockers() if check_native_home else []
     if blockers:
-        return dict(ready=False, blockers=blockers, no_model_or_container_started=True)
+        return dict(**scope, ready=False, launch_ready=False, blockers=blockers)
     if version('harbor') != '0.25.0' or sys.platform != 'linux' or list(DockerEnvironment.runtime().engine) != ['docker']:
         raise RuntimeError('original Harbor 0.25.0 Linux Docker is required')
     if not all(shutil.which(name) for name in ('codex', 'docker')):
@@ -240,7 +246,8 @@ async def preflight(document, jobs, *, check_native_home=True):
         root = Path(job['case_root'])
         original_paths = [root / 'launch.json', root / 'trials']
         if job['group'] == 'native':
-            original_paths.append(Path('/tmp/native-codex-' + job['trial_name']))
+            config = job['config']
+            original_paths.append(native_workspace(Path(config.trials_dir) / config.trial_name / 'agent'))
         for path in original_paths:
             if path.exists():
                 blockers.append('original state requires reconciliation: ' + str(path))
@@ -250,9 +257,8 @@ async def preflight(document, jobs, *, check_native_home=True):
                 blockers.append('exact project already has resources: ' + session)
     if (Path(document['run_root']) / 'launch.json').exists():
         blockers.append('batch already claimed; reconcile original calls without replay')
-    return dict(ready=not blockers, blockers=blockers, cached_images=observed,
-                native_home_checked=check_native_home,
-                no_model_or_container_started=True, scientific_model_qualified=False)
+    return dict(**scope, ready=not blockers, launch_ready=not blockers and check_native_home,
+                blockers=blockers, cached_images=observed)
 
 
 def bind_artifact_receipt(trial, job):

@@ -179,8 +179,16 @@ make no benchmark or scientific outcome claim.
 
 `python -m harbor_execution.batch --config /absolute/new-batch.json --plan`
 loads a fresh explicit batch without starting a process, container, native model
-or verifier. Use `--check` for the existing host/image/original-state preflight;
-invocation without either flag claims and runs each original Harbor trial once,
+or verifier. Use `--check` for the existing preflight. In framework mode this
+checks metadata, cached images and original state without probing native HOME:
+`ready` describes only `ready_scope = "metadata_preflight"`,
+`native_home_checked` and `launch_ready` remain false, and
+`remaining_launch_prerequisites` includes `original_native_home_writable`.
+Actual launch checks the original native HOME before any claim; an unavailable
+or read-only HOME refuses launch. Native mode's `--check` retains that HOME
+check and reports `ready_scope = "launch_preflight"`. A passed preflight does
+not start a model or establish scientific qualification. Invocation without
+either flag claims and runs each original Harbor trial once,
 serially. Before launching, the caller must create the fresh `run_root` directory;
 the batch entry does not create it. An existing batch or case claim requires
 reconciliation of that exact original call; never delete a claim to restart it.
@@ -193,7 +201,13 @@ supported. The native mode uses the maintained
 `harbor_execution.native_agent:NativeCodexHarborAgent`, its same-package process
 guard, task-only stdio transport and original-container command resources. Its
 single native Codex invocation preserves original HOME, CODEX_HOME and native
-permissions. Its `task_exec` records each exact original before dispatch; a lost
+permissions. Its host scratch path includes a SHA-256 identity of the full
+canonical Harbor trial log directory; preflight and the agent use the same
+producer. Different run roots or trial UUIDs with the same short name have
+different scratch paths. Existing legacy short-name scratch and original claims
+are retained; they are never deleted or migrated over. The same original trial's
+claims and retained logs still require reconciliation and cannot be replayed
+through a new scratch path. Its `task_exec` records each exact original before dispatch; a lost
 response leaves that call available through read-only `task_call` with its
 registered `call_id`, while different independent requests can continue. The
 query accepts no paths, resubmits nothing, and preserves deadlines and consumed

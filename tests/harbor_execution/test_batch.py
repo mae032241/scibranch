@@ -11,7 +11,7 @@ import json
 from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -168,6 +168,24 @@ def _document(tmp_path, mode='framework'):
     return path, template
 
 
+def _cached_host(batch, monkeypatch, document):
+    """Mechanical metadata only; never inspect Docker, native HOME or a provider."""
+    monkeypatch.setattr(batch, 'version', lambda name: '0.25.0')
+    monkeypatch.setattr(batch.DockerEnvironment, 'runtime',
+        lambda: SimpleNamespace(engine=['docker']), raising=False)
+    monkeypatch.setattr(batch.shutil, 'which', lambda name: '/fixture/' + name)
+    monkeypatch.setattr(batch, 'native_home_blockers', lambda: [])
+    monkeypatch.setattr(batch.DockerEnvironment, '_EGRESS_CONTROL_KERNEL_PROBE_IMAGE',
+        document['kernel_probe_image'], raising=False)
+    async def inspect(argv, **kwargs):
+        assert argv[:3] == ['docker', 'image', 'inspect']
+        identity = document['kernel_probe_id'] if argv[-1] == document['kernel_probe_image'] else argv[-1]
+        return json.dumps([dict(Id=identity)]).encode()
+    monkeypatch.setattr(batch, 'command', AsyncMock(side_effect=inspect))
+    monkeypatch.setattr(batch, 'project_resources',
+        AsyncMock(return_value=dict(containers=[], networks=[], volumes=[])))
+
+
 @pytest.mark.parametrize('mode', ['native', 'framework'])
 def test_plan_uses_maintained_two_mode_dependencies_and_original_resources(batch, tmp_path, mode):
     path, template = _document(tmp_path, mode)
@@ -185,6 +203,97 @@ def test_plan_uses_maintained_two_mode_dependencies_and_original_resources(batch
     else:
         assert config.agent.kwargs['config_template_text'] == template.read_text()
         assert jobs[0]['framework_contract']['permissions']['effective'] == document['profile']['native_permissions']
+    batch.Trial.create.assert_not_awaited()
+
+
+def test_native_scratch_uses_full_canonical_logs_and_preserves_same_original(batch, tmp_path):
+    path, _ = _document(tmp_path, 'native')
+    document = json.loads(path.read_text())
+    native = importlib.import_module('harbor_execution.native_agent')
+    workspaces = []
+    for root, trial_uuid in (('first-root', '1' * 32), ('second-root', '1' * 32), ('first-root', '2' * 32)):
+        # Normalize the original path at loading, rather than using a newly
+        # generated preflight UUID that the actual Harbor launch would replace.
+        document['run_root'] = str(tmp_path / root / trial_uuid / '..' / trial_uuid)
+        path.write_text(json.dumps(document))
+        accepted, jobs = batch.load_plan(path)
+        config = jobs[0]['config']
+        logs = Path(config.trials_dir) / config.trial_name / 'agent'
+        agent = native.NativeCodexHarborAgent(logs_dir=logs,
+            model_name=config.agent.model_name, **config.agent.kwargs)
+        expected = batch.native_workspace(logs)
+        assert agent.workspace == expected == native.native_workspace(logs)
+        assert accepted['run_root'] == str((tmp_path / root / trial_uuid).resolve())
+        workspaces.append(expected)
+        original = agent.root / ('task-call-' + 'a' * 32 + '.json')
+        original.write_bytes(b'{"status":"unknown","original_call":"retained"}')
+        with pytest.raises(FileExistsError):
+            native.NativeCodexHarborAgent(logs_dir=logs,
+                model_name=config.agent.model_name, **config.agent.kwargs)
+        assert original.read_bytes() == b'{"status":"unknown","original_call":"retained"}'
+    assert len(set(workspaces)) == 3
+    batch.Trial.create.assert_not_awaited()
+
+
+def test_native_preflight_isolates_unknown_scratch_and_retains_legacy_state(batch, monkeypatch, tmp_path):
+    path, _ = _document(tmp_path, 'native')
+    first_document, first_jobs = batch.load_plan(path)
+    document = json.loads(path.read_text())
+    document['run_root'] = str(tmp_path / 'independent-run')
+    path.write_text(json.dumps(document))
+    next_document, next_jobs = batch.load_plan(path)
+    config = first_jobs[0]['config']
+    unknown = batch.native_workspace(Path(config.trials_dir) / config.trial_name / 'agent')
+    legacy = Path('/tmp/native-codex-' + config.trial_name)
+    retained = {unknown, legacy}
+    observed = []
+    exists = Path.exists
+    def original_exists(path):
+        observed.append(path)
+        return path in retained or exists(path)
+    monkeypatch.setattr(Path, 'exists', original_exists)
+    _cached_host(batch, monkeypatch, first_document)
+    blocked = asyncio.run(batch.preflight(first_document, first_jobs))
+    assert blocked['ready'] is False
+    assert blocked['blockers'] == ['original state requires reconciliation: ' + str(unknown)]
+    checked = asyncio.run(batch.preflight(next_document, next_jobs))
+    assert checked['ready'] is True and checked['launch_ready'] is True
+    assert checked['native_home_checked'] is True and checked['ready_scope'] == 'launch_preflight'
+    assert checked['remaining_launch_prerequisites'] == []
+    next_config = next_jobs[0]['config']
+    assert batch.native_workspace(Path(next_config.trials_dir) / next_config.trial_name / 'agent') in observed
+    assert legacy not in observed
+    batch.Trial.create.assert_not_awaited()
+
+
+def test_framework_check_reports_remaining_home_admission_and_launch_refuses_before_claim(
+        batch, monkeypatch, tmp_path, capsys):
+    path, _ = _document(tmp_path)
+    document, _ = batch.load_plan(path)
+    root = Path(document['run_root'])
+    root.mkdir()
+    _cached_host(batch, monkeypatch, document)
+    home = Mock(side_effect=AssertionError('framework --check must not probe native HOME'))
+    monkeypatch.setattr(batch, 'native_home_blockers', home)
+    assert asyncio.run(batch.main(['--config', str(path), '--check'])) == 0
+    checked = json.loads(capsys.readouterr().out)
+    assert checked['ready'] is True
+    assert checked['ready_scope'] == 'metadata_preflight'
+    assert checked['native_home_checked'] is False and checked['launch_ready'] is False
+    assert checked['remaining_launch_prerequisites'] == ['original_native_home_writable']
+    assert checked['no_model_or_container_started'] is True
+    assert checked['scientific_model_qualified'] is False
+    home.assert_not_called()
+    transports = batch.command.await_count
+    monkeypatch.setattr(batch, 'native_home_blockers', lambda: ['original native home is read-only'])
+    assert asyncio.run(batch.main(['--config', str(path)])) == 2
+    blocked = json.loads(capsys.readouterr().out)
+    assert blocked['ready'] is False and blocked['launch_ready'] is False
+    assert blocked['ready_scope'] == 'launch_preflight' and blocked['native_home_checked'] is True
+    assert blocked['blockers'] == ['original native home is read-only']
+    assert batch.command.await_count == transports
+    assert not (root / 'launch.json').exists()
+    assert not (root / document['cases'][0]['id']).exists()
     batch.Trial.create.assert_not_awaited()
 
 
@@ -339,4 +448,6 @@ def test_readonly_original_native_home_stops_before_any_transport(batch, monkeyp
     monkeypatch.setattr(batch, 'command', AsyncMock(side_effect=AssertionError('no transport before host admission')))
     checked = asyncio.run(batch.preflight(document, jobs))
     assert checked['ready'] is False
+    assert checked['launch_ready'] is False and checked['native_home_checked'] is True
+    assert checked['ready_scope'] == 'launch_preflight'
     batch.command.assert_not_awaited()
