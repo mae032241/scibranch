@@ -16,7 +16,7 @@ science_pid=
 cancelled=false
 cleanup=true
 reason=exited
-returncode=124
+returncode=null
 
 publish() {
     local native_rc=$returncode

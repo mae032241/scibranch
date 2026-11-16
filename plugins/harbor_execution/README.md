@@ -193,7 +193,23 @@ supported. The native mode uses the maintained
 `harbor_execution.native_agent:NativeCodexHarborAgent`, its same-package process
 guard, task-only stdio transport and original-container command resources. Its
 single native Codex invocation preserves original HOME, CODEX_HOME and native
-permissions. The framework mode uses the existing host agent and registered
+permissions. Its `task_exec` records each exact original before dispatch; a lost
+response leaves that call available through read-only `task_call` with its
+registered `call_id`, while different independent requests can continue. The
+query accepts no paths, resubmits nothing, and preserves deadlines and consumed
+budgets. Python command receipts retain terminal facts but do not retain raw
+logs; shell logs are returned only when actually present. Missing evidence stays
+explicit. Querying cannot satisfy the successful execution preflight.
+
+At native completion, the agent reconciles every registered original, including
+calls preceding later successes. Confirmed cleanup remains valid with missing
+logs. An independent bounded container process observation is always
+compared with its pre-agent PID/start-time baseline at the delivery boundary. Additional active processes refuse stable delivery and enter existing
+failure cleanup; missing receipts alone do not prove activity. A successful
+completion preserves Harbor's live task container and verifier lifecycle. These
+observations use the existing trusted same-user boundary, not hard isolation.
+
+The framework mode uses the existing host agent and registered
 experiment provider. Neither mode imports executable code or case tables from
 ignored `.agents/` or historical `.trial/` directories. JSON, summary and usage
 helpers, the no-pull Compose resource and the complete native transport resources

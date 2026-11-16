@@ -1,0 +1,353 @@
+"""Optional native MCP originals and final consumer; mechanical execution only."""
+from __future__ import annotations
+
+import asyncio
+import importlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import types
+
+import pytest
+
+
+PLUGIN = Path(__file__).resolve().parents[2] / 'plugins/harbor_execution'
+FIXTURE = Path(__file__).with_name('fixtures') / 'task_transport_docker.py'
+
+
+@pytest.fixture
+def transport_module(monkeypatch):
+    monkeypatch.syspath_prepend(str(PLUGIN))
+    return importlib.import_module('harbor_execution.task_mcp')
+
+
+@pytest.fixture
+def native_module(monkeypatch, transport_module):
+    for name in ('harbor', 'harbor.agents', 'harbor.agents.base', 'harbor.environments',
+            'harbor.environments.docker', 'harbor.environments.docker.docker'):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    class BaseAgent:
+        def __init__(self, logs_dir, model_name=None, **kwargs):
+            self.extra_env = dict(kwargs.get('extra_env') or {})
+    sys.modules['harbor.agents.base'].BaseAgent = BaseAgent
+    sys.modules['harbor.environments.docker.docker'].DockerEnvironment = type('DockerEnvironment', (), {})
+    name = 'harbor_execution.native_agent'
+    monkeypatch.delitem(sys.modules, name, raising=False)
+    return importlib.import_module(name)
+
+
+def _binding(tmp_path, *, mode='python', deadline=None):
+    value = dict(container_id='a' * 64, user='0', workdir='/app', command_mode=mode,
+        container_runner='/tmp/native-codex-instrumentation-r1/' +
+            ('shell_command.sh' if mode == 'shell' else 'container_command.py'),
+        deadline_epoch=deadline)
+    path = tmp_path / 'task-binding.json'
+    path.write_text(json.dumps(value))
+    return path
+
+
+def _rpc(module, transport, name, **arguments):
+    return module.handle(transport, dict(method='tools/call',
+        params=dict(name=name, arguments=arguments)))
+
+
+def _value(result):
+    return json.loads(result['content'][0]['text'])
+
+
+def _originals(module, transport):
+    return [module.call_original(transport.control_root, call_id, transport.binding)
+        for call_id in module.registered_calls(transport.control_root)]
+
+
+def test_mcp_timeout_then_independent_request_and_exact_readonly_query(transport_module, monkeypatch, tmp_path):
+    module = transport_module
+    binding = _binding(tmp_path, deadline=time.time() + 60)
+    binding_bytes = binding.read_bytes()
+    transport = module.TaskTransport(binding)
+    executions = []
+    terminal = {}
+    def executor(argv, **kwargs):
+        if 'native-read' in argv:
+            call_id = Path(argv[-2]).stem[5:]
+            return types.SimpleNamespace(returncode=0, stdout=json.dumps(terminal[call_id]).encode(), stderr=b'')
+        call_id = argv[argv.index('--call-id') + 1]
+        original = module.call_original(tmp_path, call_id, transport.binding)
+        executions.append(original['command'])
+        terminal[call_id] = dict(call_id=call_id, returncode=7, reason='exited', cleanup_confirmed=True)
+        if len(executions) == 1:
+            raise subprocess.TimeoutExpired('mechanical original response', kwargs['timeout'])
+        return types.SimpleNamespace(returncode=0, stdout=json.dumps(dict(
+            returncode=0, cleanup_confirmed=True, reason='exited')).encode(), stderr=b'')
+    monkeypatch.setattr(module.subprocess, 'run', executor)
+    first = _rpc(module, transport, 'task_exec', command='first-original')
+    assert first['isError'] and 'TimeoutExpired' in first['content'][0]['text']
+    original = _originals(module, transport)[0]
+    original_path = tmp_path / ('task-call-' + original['call_id'] + '.json')
+    original_bytes = original_path.read_bytes()
+    assert original['call_id'] in first['content'][0]['text']
+    assert not (tmp_path / 'task-first-ready.json').exists()
+    query = _value(_rpc(module, transport, 'task_call', call_id=original['call_id']))
+    assert query['terminal']['returncode'] == 7 and query['receipt_status'] == 'available'
+    assert query['logs'] == {'stdout': {'status': 'not_retained'}, 'stderr': {'status': 'not_retained'}}
+    assert not (tmp_path / 'task-first-ready.json').exists()  # Query grants no execution readiness.
+    assert len(_originals(module, transport)) == 1 and executions == ['first-original']
+    second = _rpc(module, transport, 'task_exec', command='different-independent')
+    assert not second['isError'] and executions == ['first-original', 'different-independent']
+    assert original_path.read_bytes() == original_bytes and binding.read_bytes() == binding_bytes
+    assert query['original']['deadline_epoch'] == original['deadline_epoch']
+    assert query['original']['timeout_seconds'] == original['timeout_seconds']
+    assert set(query['original']).isdisjoint({'container_id', 'user', 'workdir', 'container_runner', 'command_mode'})
+
+
+@pytest.mark.parametrize('failure', ['malformed', 'read-refusal', 'permission-refusal'])
+def test_concrete_failure_keeps_original_and_does_not_block_new_call(transport_module, monkeypatch, tmp_path, failure):
+    module = transport_module
+    transport = module.TaskTransport(_binding(tmp_path))
+    dispatched = []
+    def executor(argv, **kwargs):
+        if 'native-read' in argv:
+            return types.SimpleNamespace(returncode=13, stdout=b'', stderr=b'Permission denied')
+        dispatched.append(argv)
+        if len(dispatched) == 1:
+            return types.SimpleNamespace(returncode=126 if failure != 'malformed' else 0,
+                stdout=b'{malformed', stderr=b'Permission denied' if failure == 'permission-refusal' else b'receipt read refused')
+        return types.SimpleNamespace(returncode=0,
+            stdout=b'{"returncode":0,"reason":"exited","cleanup_confirmed":true}', stderr=b'')
+    monkeypatch.setattr(module.subprocess, 'run', executor)
+    first = _rpc(module, transport, 'task_exec', command='original')
+    assert first['isError']
+    text = first['content'][0]['text']
+    original = _originals(module, transport)[0]
+    assert original['call_id'] in text and original['receipt'] in text
+    assert ('JSONDecodeError' if failure == 'malformed' else 'exit 126') in text
+    if failure == 'permission-refusal':
+        assert 'Permission denied' in text
+    query = _value(_rpc(module, transport, 'task_call', call_id=original['call_id']))
+    assert query['receipt_status'] == 'unavailable' and 'Permission denied' in query['receipt_error']
+    assert not _rpc(module, transport, 'task_exec', command='independent')['isError']
+    assert len(dispatched) == 2
+
+
+def test_query_rejects_foreign_call_and_arbitrary_path_without_transport(transport_module, monkeypatch, tmp_path):
+    module = transport_module
+    transport = module.TaskTransport(_binding(tmp_path))
+    monkeypatch.setattr(module.subprocess, 'run', lambda *args, **kwargs: pytest.fail('query dispatched execution'))
+    for arguments in (dict(call_id='../call'), dict(call_id='f' * 32),
+            dict(call_id='a' * 32, path='/arbitrary/path')):
+        assert _rpc(module, transport, 'task_call', **arguments)['isError']
+    foreign = dict(transport.binding, call_id='b' * 32, container_id='b' * 64,
+        receipt='/tmp/native-codex-instrumentation-r1/call-' + 'b' * 32 + '.json')
+    (tmp_path / ('task-call-' + 'b' * 32 + '.json')).write_text(json.dumps(foreign))
+    assert _rpc(module, transport, 'task_call', call_id='b' * 32)['isError']
+
+
+def test_shell_known_failure_with_missing_logs_keeps_clean_terminal(transport_module, monkeypatch, tmp_path):
+    module = transport_module
+    transport = module.TaskTransport(_binding(tmp_path, mode='shell', deadline=time.time() + 60))
+    def executor(argv, **kwargs):
+        if 'native-read' in argv:
+            if argv[-2].endswith('.raw'):
+                return types.SimpleNamespace(returncode=44, stdout=b'', stderr=b'')
+            call_id = Path(argv[-2]).stem[5:]
+            raw = json.dumps(dict(call_id=call_id, reason='exited', returncode=9, cleanup_confirmed=True)).encode()
+            return types.SimpleNamespace(returncode=0, stdout=raw, stderr=b'')
+        return types.SimpleNamespace(returncode=0, stdout=b'', stderr=b'')
+    monkeypatch.setattr(module.subprocess, 'run', executor)
+    result = _rpc(module, transport, 'task_exec', command='known-nonzero')
+    value = _value(result)
+    assert result['isError'] and value['returncode'] == 9 and value['cleanup_confirmed'] is True
+    assert value['logs'] == {'stdout': {'status': 'missing'}, 'stderr': {'status': 'missing'}}
+    assert 'error' not in value
+
+
+def test_prelaunch_deadline_is_error_without_process_code_or_dispatch(transport_module, monkeypatch, tmp_path):
+    module = transport_module
+    transport = module.TaskTransport(_binding(tmp_path, deadline=time.time() - 1))
+    monkeypatch.setattr(module.subprocess, 'run', lambda *args, **kwargs: pytest.fail('expired call dispatched'))
+    result = _rpc(module, transport, 'task_exec', command='must-not-start')
+    assert result['isError'] and _value(result)['returncode'] is None
+    assert _value(result)['reason'] == 'research_deadline' and module.registered_calls(tmp_path) == []
+
+
+def test_query_schema_approval_and_events_do_not_grant_first_ready(native_module, transport_module, tmp_path):
+    module = native_module
+    argv = module.native_argv('codex', tmp_path, tmp_path / 'binding.json')
+    assert 'mcp_servers.original_task.tools.task_call.approval_mode="approve"' in argv
+    transport = transport_module.TaskTransport(_binding(tmp_path))
+    tools = transport_module.handle(transport, dict(method='tools/list'))['tools']
+    assert {tool['name'] for tool in tools} == {'task_exec', 'task_call'}
+    assert tools[1]['annotations']['readOnlyHint'] is True
+    event = dict(item=dict(type='mcp_tool_call', server='original_task', tool='task_call',
+        error=dict(message=module.APPROVAL_DENIAL)))
+    assert module.task_approval_denied(event)
+    assert module.first_task_ready(tmp_path / 'absent.json', deadline_epoch=time.time()) is None
+
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize('first_state', ['missing', 'active', 'clean', 'clean-active'])
+def test_real_stdio_two_calls_reach_native_final_consumer(native_module, monkeypatch, tmp_path, first_state):
+    """Real native guard -> mechanical CLI -> real MCP -> mechanical Docker -> final consumer."""
+    module = native_module
+    bin_path = tmp_path / 'bin'
+    bin_path.mkdir()
+    for name in ('docker', 'codex'):
+        target = bin_path / name
+        target.write_bytes(FIXTURE.read_bytes())
+        target.chmod(0o700)
+    (tmp_path / 'evidence').mkdir()
+    monkeypatch.setenv('PATH', str(bin_path) + os.pathsep + os.environ['PATH'])
+    monkeypatch.setenv('TASK_TRANSPORT_FIXTURE_ROOT', str(tmp_path))
+    monkeypatch.setenv('TASK_TRANSPORT_FIRST_STATE', first_state)
+    agent = module.NativeCodexHarborAgent(logs_dir=tmp_path / 'trial' / 'agent',
+        max_seconds=30, max_tokens=None, codex_command=str(bin_path / 'codex'))
+    (tmp_path / 'native-root').symlink_to(agent.root, target_is_directory=True)
+    agent.workspace = tmp_path / 'host-scratch'
+    agent.workspace.mkdir()
+    binding = json.loads(_binding(tmp_path).read_text())
+    binding.pop('deadline_epoch')
+    agent.binding = binding
+    async def run():
+        # The same independent observer is used by setup before scientific calls.
+        agent.task_process_baseline = await agent.task_processes()
+        context = types.SimpleNamespace()
+        if first_state in ('active', 'clean-active'):
+            with pytest.raises(RuntimeError, match='independently observed additional active processes'):
+                await agent.run('mechanical transport only', object(), context)
+        else:
+            await agent.run('mechanical transport only', object(), context)
+        return context
+    context = asyncio.run(run())
+    transcript = json.loads((tmp_path / 'transcript.json').read_text())
+    assert transcript[0]['result']['isError'] and 'TimeoutExpired' in transcript[0]['result']['content'][0]['text']
+    assert not transcript[1]['result']['isError']
+    first = json.loads((tmp_path / 'first-original.json').read_text())
+    assert (agent.root / ('task-call-' + first['call_id'] + '.json')).read_bytes() == (tmp_path / 'first-original.json').read_bytes()
+    query = _value(transcript[2]['result'])
+    assert query['call_id'] == first['call_id']
+    assert query['original'] == {key: first[key] for key in query['original']}
+    assert 'container_id' not in query['original'] and 'user' not in query['original']
+    assert query['logs']['stdout']['status'] == 'not_retained'
+    executions = [json.loads(line) for line in (tmp_path / 'executions.jsonl').read_text().splitlines()]
+    assert [call['command'] for call in executions] == ['transport-timeout', 'independent-success']
+    reconciliation = json.loads((agent.root / 'task-command-reconciliation.json').read_text())
+    assert {call['call_id'] for call in reconciliation['calls']} == {call['call_id'] for call in executions}
+    original_observed = next(call for call in reconciliation['calls'] if call['call_id'] == first['call_id'])
+    if first_state in ('active', 'clean-active'):
+        if first_state == 'clean-active':
+            assert original_observed['terminal']['cleanup_confirmed'] is True
+        assert reconciliation['additional_processes'] and not reconciliation.get('cleanup_confirmed')
+        assert (tmp_path / 'container-stopped').exists()  # Existing failure cleanup, never false success.
+    else:
+        assert reconciliation['cleanup_confirmed'] is True
+        assert not (tmp_path / 'container-stopped').exists()  # Harbor retains its live verifier container.
+        assert set(context.metadata['task_call_ids']) == {call['call_id'] for call in executions}
+        if first_state == 'clean':
+            assert original_observed['terminal']['returncode'] == 7
+            assert reconciliation['cleanup_basis'] == 'container_process_observation'
+        else:
+            assert original_observed['receipt_status'] == 'unavailable'
+            assert reconciliation['cleanup_basis'] == 'container_process_observation'
+
+
+@pytest.mark.process_e2e
+def test_local_shell_and_python_deadline_before_launch_have_no_exitcode(transport_module, tmp_path):
+    shell = PLUGIN / 'harbor_execution' / 'shell_command.sh'
+    receipt = tmp_path / 'shell-call.json'
+    marker = tmp_path / 'must-not-exist'
+    result = subprocess.run(['/bin/bash', str(shell), 'touch ' + str(marker), '.01',
+        str(int(time.time()) - 10), str(receipt), 'a' * 32], capture_output=True, timeout=5)
+    assert result.returncode == 0 and not marker.exists()
+    terminal = json.loads(receipt.read_text())
+    assert terminal['reason'] == 'deadline' and terminal['returncode'] is None
+    python = PLUGIN / 'harbor_execution' / 'container_command.py'
+    python_receipt = tmp_path / 'python-call.json'
+    result = subprocess.run([sys.executable, '-B', str(python), '--deadline-epoch', str(time.time() - 10),
+        '--timeout-seconds', '.01', '--command', 'touch ' + str(marker), '--receipt', str(python_receipt),
+        '--call-id', 'b' * 32], capture_output=True, timeout=5)
+    assert result.returncode == 0 and not marker.exists()
+    terminal = json.loads(python_receipt.read_text())
+    assert terminal['reason'] == 'deadline' and terminal['returncode'] is None
+
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize('mode', ['shell', 'python'])
+def test_local_postlaunch_timeout_retains_actual_native_exitcode(transport_module, tmp_path, mode):
+    receipt = tmp_path / (mode + '.json')
+    if mode == 'shell':
+        argv = ['/bin/bash', str(PLUGIN / 'harbor_execution' / 'shell_command.sh'),
+            'sleep 3', '.05', str(int(time.time()) + 10), str(receipt), 'a' * 32]
+    else:
+        argv = [sys.executable, '-B', str(PLUGIN / 'harbor_execution' / 'container_command.py'),
+            '--timeout-seconds', '.05', '--command', 'sleep 3', '--receipt', str(receipt), '--call-id', 'b' * 32]
+    result = subprocess.run(argv, capture_output=True, timeout=8)
+    assert result.returncode == 0
+    terminal = json.loads(receipt.read_text())
+    assert terminal['reason'] == 'timeout'
+    assert terminal['returncode'] == (124 if mode == 'shell' else -15)
+    assert terminal['cleanup_confirmed'] is True
+
+
+@pytest.mark.parametrize('command', ['\\\n' * (32 * 1024), '\x01' * (64 * 1024)], ids=['newline-backslash', 'json-six-byte-escape'])
+def test_maximum_accepted_command_original_remains_queryable(transport_module, monkeypatch, tmp_path, command):
+    module = transport_module
+    transport = module.TaskTransport(_binding(tmp_path))
+    def executor(argv, **kwargs):
+        if 'native-read' in argv:
+            return types.SimpleNamespace(returncode=44, stdout=b'', stderr=b'')
+        return types.SimpleNamespace(returncode=0,
+            stdout=b'{"returncode":0,"reason":"exited","cleanup_confirmed":true}', stderr=b'')
+    monkeypatch.setattr(module.subprocess, 'run', executor)
+    assert len(command.encode()) == module.MAX_COMMAND
+    result = _rpc(module, transport, 'task_exec', command=command)
+    assert not result['isError']
+    call_id = _value(result)['call_id']
+    original_path = tmp_path / ('task-call-' + call_id + '.json')
+    assert original_path.stat().st_size > module.MAX_COMMAND + 16 * 1024
+    query = _value(_rpc(module, transport, 'task_call', call_id=call_id))
+    assert query['original']['command'] == command and query['receipt_status'] == 'missing'
+    assert module.call_original(tmp_path, call_id, transport.binding)['command'] == command
+
+
+@pytest.mark.parametrize('native_returncode', [0, 7])
+def test_transport_failure_retains_clean_terminal_and_concrete_error(transport_module, monkeypatch, tmp_path, native_returncode):
+    module = transport_module
+    transport = module.TaskTransport(_binding(tmp_path))
+    def executor(argv, **kwargs):
+        if 'native-read' in argv:
+            call_id = Path(argv[-2]).stem[5:]
+            terminal = dict(call_id=call_id, reason='exited', returncode=native_returncode, cleanup_confirmed=True)
+            return types.SimpleNamespace(returncode=0, stdout=json.dumps(terminal).encode(), stderr=b'')
+        return types.SimpleNamespace(returncode=126, stdout=b'', stderr=b'response transfer refused')
+    monkeypatch.setattr(module.subprocess, 'run', executor)
+    result = _rpc(module, transport, 'task_exec', command='known-terminal')
+    value = _value(result)
+    assert result['isError'] and value['returncode'] == native_returncode
+    assert value['cleanup_confirmed'] is True and value['reason'] == 'exited'
+    assert value['transport_returncode'] == 126 and value['output_complete'] is False
+    assert 'response transfer refused' in value['transport_error']
+    assert value['call_id'] in {original['call_id'] for original in _originals(module, transport)}
+
+
+@pytest.mark.parametrize('operation', ['query-missing', 'query-permission', 'execute-permission'])
+def test_original_file_errors_hide_host_path_and_preserve_concrete_type(transport_module, monkeypatch, tmp_path, operation):
+    module = transport_module
+    transport = module.TaskTransport(_binding(tmp_path))
+    monkeypatch.setattr(module.subprocess, 'run', lambda *args, **kwargs: pytest.fail('file refusal dispatched execution'))
+    if operation != 'query-missing':
+        original_open = Path.open
+        def denied(path, *args, **kwargs):
+            if path.name.startswith('task-call-'):
+                raise PermissionError(13, 'Permission denied', str(path))
+            return original_open(path, *args, **kwargs)
+        monkeypatch.setattr(Path, 'open', denied)
+    result = (_rpc(module, transport, 'task_exec', command='must-not-launch')
+        if operation == 'execute-permission' else _rpc(module, transport, 'task_call', call_id='a' * 32))
+    assert result['isError']
+    error = result['content'][0]['text']
+    assert ('FileNotFoundError' if operation == 'query-missing' else 'PermissionError') in error
+    assert '[task control]' in error and str(tmp_path) not in error
+    assert transport.container not in error and transport.runner not in error

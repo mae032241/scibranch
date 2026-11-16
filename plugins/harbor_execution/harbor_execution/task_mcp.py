@@ -1,7 +1,7 @@
 """Declared task-only MCP transport for one original Harbor container.
 
 This minimal stdio server has no host execution or Docker management tool.
-The scientific agent sees one command tool operating inside its task container.
+The scientific agent can execute commands and query exact retained call evidence.
 """
 from __future__ import annotations
 
@@ -24,6 +24,8 @@ else:
 
 MAX_REQUEST = 1024 * 1024
 MAX_COMMAND = 64 * 1024
+# JSON can expand each accepted command/binding byte into a six-byte escape.
+MAX_ORIGINAL = 6 * (MAX_COMMAND + 16 * 1024) + 4096
 MAX_NATIVE_RESPONSE = 2 * 1024 * 1024
 TOOL = dict(name="task_exec", description=(
     "Run a finite shell command in the original task container and its original working directory. "
@@ -35,6 +37,44 @@ TOOL = dict(name="task_exec", description=(
             description=f"Finite maximum wall time for this command, at most {COMMAND_MAX_SECONDS:g} seconds.")),
         required=["command"], additionalProperties=False),
     annotations=dict(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False))
+
+QUERY_TOOL = dict(name="task_call", description=(
+    "Read the receipt and actually retained logs for an original task_exec call_id. "
+    "This never executes or resubmits its command and does not extend its deadline."),
+    inputSchema=dict(type="object", properties=dict(call_id=dict(type="string", pattern="^[0-9a-f]{32}$")),
+        required=["call_id"], additionalProperties=False),
+    annotations=dict(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+
+
+def call_original(root, call_id, binding):
+    """Accept only a registered original in this exact binding's call namespace."""
+    if not isinstance(call_id, str) or not re.fullmatch(r"[0-9a-f]{32}", call_id):
+        raise ValueError("a registered canonical call_id is required")
+    path = Path(root) / ("task-call-" + call_id + ".json")
+    with path.open("rb") as stream:
+        raw = stream.read(MAX_ORIGINAL + 1)
+    if len(raw) > MAX_ORIGINAL:
+        raise ValueError("original task-call exceeds its bound")
+    value = json.loads(raw)
+    if (not isinstance(value, dict) or value.get("call_id") != call_id
+            or value.get("receipt") != "/tmp/native-codex-instrumentation-r1/call-" + call_id + ".json"
+            or any(value.get(key) != binding[key] for key in
+                ("container_id", "user", "workdir", "container_runner", "command_mode", "deadline_epoch") if key in binding)):
+        raise ValueError("the original task-call binding differs")
+    return value
+
+
+def registered_calls(root):
+    # One nonrecursive enumeration of this transport's exact control namespace.
+    return sorted(path.name[10:-5] for path in Path(root).iterdir()
+        if re.fullmatch(r"task-call-[0-9a-f]{32}\.json", path.name))
+
+
+def clean_reason(error):
+    if isinstance(error, subprocess.TimeoutExpired):
+        return "TimeoutExpired: original transport response exceeded " + str(error.timeout) + " seconds"
+    return type(error).__name__ + ": " + "".join(
+        char if char.isprintable() else " " for char in str(error))
 
 
 def publish_first_ready(root, call_id, receipt, result):
@@ -57,7 +97,6 @@ def publish_first_ready(root, call_id, receipt, result):
 class TaskTransport:
     def __init__(self, binding_path):
         self.control_root = Path(binding_path).parent
-        self.unresolved = False
         raw = Path(binding_path).read_bytes()
         if len(raw) > 16 * 1024:
             raise ValueError("binding exceeds its bound")
@@ -86,33 +125,65 @@ class TaskTransport:
         if self.runner != expected:
             raise ValueError("task runner path differs")
 
-    def _read_shell_file(self, path, limit):
+    def _reason(self, error):
+        return clean_reason(error).replace(self.container, "[original container]").replace(
+            self.runner, "[original runner]").replace(str(self.control_root), "[task control]")[:512]
+
+    def _read_file(self, path, limit):
         argv = ["docker", "exec", "--user", self.user, "--workdir", self.workdir, self.container,
-            "/bin/bash", "-c", 'head -c "$2" -- "$1"', "native-read", path, str(limit)]
-        try:
-            result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, timeout=8, check=False)
-        except subprocess.TimeoutExpired as error:
-            raise RuntimeError("Original shell-call evidence remains unresolved; do not repeat the command.") from error
-        if result.returncode != 0 or len(result.stdout) > limit:
-            raise RuntimeError("Original shell-call evidence was not confirmed; do not repeat the command.")
+            "/bin/bash", "-c", 'if [[ ! -e "$1" ]]; then exit 44; fi; head -c "$2" -- "$1"',
+            "native-read", path, str(limit)]
+        result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, timeout=8, check=False)
+        if result.returncode == 44:
+            return None
+        if result.returncode != 0:
+            raise RuntimeError("original evidence read failed (exit " + str(result.returncode) + "): "
+                + result.stderr[:512].decode(errors="replace"))
+        if len(result.stdout) > limit:
+            raise ValueError("original evidence exceeds its bound")
         return result.stdout
 
-    def _shell_result(self, call_id, receipt):
-        value = json.loads(self._read_shell_file(receipt, 16 * 1024))
-        if not isinstance(value, dict) or value.get("call_id") != call_id or value.get("cleanup_confirmed") is not True:
-            raise RuntimeError("Original shell-call cleanup was not confirmed; do not repeat the command.")
-        logs = {}
-        truncated = {}
+    def query(self, arguments):
+        if not isinstance(arguments, dict) or set(arguments) != {"call_id"}:
+            raise ValueError("task_call requires only a registered call_id")
+        original = call_original(self.control_root, arguments["call_id"], self.binding)
+        call_id, receipt = original["call_id"], original["receipt"]
+        value = dict(call_id=call_id, receipt=receipt, original={key: original[key] for key in ("call_id", "receipt", "command",
+                "submitted_at", "timeout_seconds", "deadline_epoch")},
+            receipt_status="missing", logs={})
+        try:
+            raw = self._read_file(receipt, 16 * 1024)
+            if raw is not None:
+                terminal = json.loads(raw)
+                if not isinstance(terminal, dict) or terminal.get("call_id") != call_id:
+                    raise ValueError("original receipt call_id differs")
+                value.update(receipt_status="available", terminal=terminal)
+        except (ValueError, OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+            value.update(receipt_status="unavailable", receipt_error=self._reason(error))
         for name in ("stdout", "stderr"):
-            raw = self._read_shell_file(receipt[:-5] + "/" + name + ".raw", 128 * 1024 + 1)
-            logs[name] = raw[:128 * 1024].decode(errors="replace")
-            truncated[name] = len(raw) > 128 * 1024
-        return dict(**value, **logs, output_truncated=truncated)
+            if self.command_mode == "python":
+                value["logs"][name] = dict(status="not_retained")
+                continue
+            try:
+                raw = self._read_file(receipt[:-5] + "/" + name + ".raw", 128 * 1024 + 1)
+                value["logs"][name] = (dict(status="missing") if raw is None else
+                    dict(status="available", text=raw[:128 * 1024].decode(errors="replace"),
+                        truncated=len(raw) > 128 * 1024))
+            except (ValueError, OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+                value["logs"][name] = dict(status="unavailable", error=self._reason(error))
+        return value
+
+    def _shell_result(self, call_id):
+        evidence = self.query(dict(call_id=call_id))
+        if evidence["receipt_status"] != "available":
+            raise RuntimeError(evidence.get("receipt_error", "original receipt is missing"))
+        value = dict(evidence["terminal"], logs=evidence["logs"])
+        for name, log in evidence["logs"].items():
+            value[name] = log.get("text", "")
+        return value
 
     def execute(self, arguments):
-        if self.unresolved:
-            raise RuntimeError("An original task command is unresolved; no further command will be submitted.")
         if not isinstance(arguments, dict) or set(arguments) - {"command", "timeout_seconds"}:
             raise ValueError("task_exec arguments are invalid")
         command = arguments.get("command")
@@ -130,9 +201,17 @@ class TaskTransport:
             timeout = min(timeout, remaining)
         call_id = uuid4().hex
         receipt = "/tmp/native-codex-instrumentation-r1/call-" + call_id + ".json"
-        atomic_json(self.control_root / "task-latest-call.json", dict(call_id=call_id,
-            receipt=receipt, submitted_at=time.time()))
-        self.unresolved = True
+        original = dict(self.binding, call_id=call_id, receipt=receipt,
+            submitted_at=time.time(), command=command, timeout_seconds=timeout)
+        raw_original = json.dumps(original, ensure_ascii=False, allow_nan=False).encode()
+        if len(raw_original) > MAX_ORIGINAL:
+            raise ValueError("original task-call exceeds its bound before dispatch")
+        # Exclusive creation precedes Docker or any other execution side effect.
+        with (self.control_root / ("task-call-" + call_id + ".json")).open("xb") as stream:
+            stream.write(raw_original)
+            stream.flush()
+            os.fsync(stream.fileno())
+        atomic_json(self.control_root / "task-latest-call.json", original)
         argv = ["docker", "exec", "--user", self.user, "--workdir", self.workdir, self.container]
         if self.command_mode == "shell":
             argv += ["/bin/bash", self.runner, command, format(timeout, ".6f"),
@@ -146,16 +225,32 @@ class TaskTransport:
         try:
             result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, timeout=timeout + 8, check=False)
-        except subprocess.TimeoutExpired as error:
-            raise RuntimeError("Task transport response was not confirmed; do not automatically repeat this command.") from error
-        if len(result.stdout) > MAX_NATIVE_RESPONSE or result.returncode != 0:
-            raise RuntimeError("Task transport did not confirm command cleanup; do not automatically repeat this command.")
-        value = self._shell_result(call_id, receipt) if self.command_mode == "shell" else json.loads(result.stdout)
-        if not isinstance(value, dict) or value.get("cleanup_confirmed") is not True:
-            raise RuntimeError("Task command cleanup was not confirmed; do not automatically repeat this command.")
+            if len(result.stdout) > MAX_NATIVE_RESPONSE:
+                raise ValueError("task transport response exceeds its bound")
+            if result.returncode != 0:
+                # A terminal receipt can prove cleanup even when response/log transfer failed.
+                evidence = self.query(dict(call_id=call_id))
+                value = evidence.get("terminal", {})
+                if value.get("cleanup_confirmed") is not True:
+                    raise RuntimeError("task transport failed (exit " + str(result.returncode) + "): "
+                        + result.stderr[:512].decode(errors="replace"))
+                value = dict(value, evidence=evidence, output_complete=False,
+                    transport_returncode=result.returncode,
+                    transport_error=self._reason(RuntimeError("task transport failed (exit "
+                        + str(result.returncode) + "): " + result.stderr[:512].decode(errors="replace"))))
+            else:
+                value = self._shell_result(call_id) if self.command_mode == "shell" else json.loads(result.stdout)
+            if not isinstance(value, dict):
+                raise ValueError("task transport response must be an object")
+        except (ValueError, OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+            raise RuntimeError(self._reason(error) + "; original call_id=" + call_id
+                + "; receipt=" + receipt + "; query task_call; do not resubmit this original command") from error
+        value = dict(value, call_id=call_id, receipt=receipt)
+        if value.get("cleanup_confirmed") is not True:
+            value["error"] = "original command cleanup is unconfirmed; query this call_id; do not resubmit"
         publish_first_ready(self.control_root, call_id, receipt, value)
-        self.unresolved = False
         return value
+
 
 
 def handle(transport, request):
@@ -169,17 +264,21 @@ def handle(transport, request):
     if method == "ping":
         return {}
     if method == "tools/list":
-        return dict(tools=[TOOL])
+        return dict(tools=[TOOL, QUERY_TOOL])
     if method == "tools/call":
         params = request.get("params", {})
-        if params.get("name") != "task_exec":
+        if params.get("name") not in ("task_exec", "task_call"):
             raise ValueError("unknown task tool")
         try:
-            result = transport.execute(params.get("arguments", {}))
+            result = (transport.execute if params["name"] == "task_exec" else transport.query)(
+                params.get("arguments", {}))
             return dict(content=[dict(type="text", text=json.dumps(result, ensure_ascii=False))],
-                isError=result.get("returncode") not in (0, None))
+                isError=(params["name"] == "task_exec" and (result.get("reason") in
+                    ("deadline", "research_deadline", "timeout", "cancelled", "cleanup_unconfirmed")
+                    or result.get("cleanup_confirmed") is not True or result.get("returncode") != 0
+                    or bool(result.get("transport_error")))))
         except (ValueError, RuntimeError, OSError) as error:
-            return dict(content=[dict(type="text", text=str(error))], isError=True)
+            return dict(content=[dict(type="text", text=transport._reason(error))], isError=True)
     if method == "resources/list":
         return dict(resources=[])
     if method == "prompts/list":

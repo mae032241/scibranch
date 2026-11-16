@@ -21,6 +21,7 @@ from harbor.agents.base import BaseAgent
 from harbor.environments.docker.docker import DockerEnvironment
 
 from .process_guard import COMMAND_MAX_SECONDS, atomic_json
+from .task_mcp import call_original, registered_calls
 
 
 MODEL = "gpt-6.1-sol"
@@ -44,7 +45,8 @@ def native_argv(codex_command, workspace, binding_path, *, ephemeral=True, reaso
     for key, value in server_config.items():
         argv += ["-c", "mcp_servers.original_task." + key + "=" + json.dumps(value)]
     # User-authorized task-container execution only; no server/global grant.
-    argv += ["-c", 'mcp_servers.original_task.tools.task_exec.approval_mode="approve"']
+    for tool in ("task_exec", "task_call"):
+        argv += ["-c", 'mcp_servers.original_task.tools.' + tool + '.approval_mode="approve"']
     argv.append("-")
     return argv
 
@@ -53,7 +55,7 @@ def task_approval_denied(event):
     """Inspect only native transport metadata, never reasoning or tool output."""
     item = event.get("item", {}) if isinstance(event, dict) else {}
     if (not isinstance(item, dict) or item.get("type") != "mcp_tool_call"
-            or item.get("server") != "original_task" or item.get("tool") != "task_exec"):
+            or item.get("server") != "original_task" or item.get("tool") not in ("task_exec", "task_call")):
         return False
     error = item.get("error")
     if isinstance(error, dict):
@@ -159,6 +161,7 @@ class NativeCodexHarborAgent(BaseAgent):
         self.guard = None
         self.admission_offset = 0
         self.admission_pending = b""
+        self.task_process_baseline = None
 
     @staticmethod
     def name():
@@ -209,6 +212,11 @@ class NativeCodexHarborAgent(BaseAgent):
         for name in sources:
             source = Path(__file__).with_name(name)
             await command(["docker", "cp", str(source), container + ":" + CONTAINER_ROOT + "/" + name], timeout=15)
+        # Capture only process identities, before any native scientific call.
+        # This is an observation within the trusted same-user lifecycle boundary.
+        self.task_process_baseline = await self.task_processes()
+        atomic_json(self.root / "task-process-baseline.json", dict(
+            container_id=container, processes=self.task_process_baseline))
         # No task data is downloaded, replaced, or inspected by the harness.
         self.workspace.mkdir(mode=0o700, parents=False, exist_ok=False)
 
@@ -243,31 +251,59 @@ class NativeCodexHarborAgent(BaseAgent):
             if receipt.get("cleanup_confirmed") is not True:
                 raise RuntimeError("native host process cleanup was not confirmed")
 
+    async def task_processes(self):
+        """Observe exact container process identities, without command text or env."""
+        raw = await command(["docker", "top", self.binding["container_id"],
+            "-eo", "pid,lstart"], timeout=5)
+        lines = raw.decode().splitlines()
+        if not lines or lines[0].split() != ["PID", "STARTED"]:
+            raise RuntimeError("original task-container process observation has an invalid header")
+        processes = []
+        for line in lines[1:]:
+            parts = line.split()
+            if len(parts) != 6 or not parts[0].isdigit():
+                raise RuntimeError("original task-container process identity is invalid")
+            processes.append(dict(pid=int(parts[0]), started=" ".join(parts[1:])))
+        if not processes:
+            raise RuntimeError("original live task-container process observation is empty")
+        return processes
+
     async def reconcile_task_command(self):
-        """Read only the last original tool-call receipt; never resubmit it."""
-        try:
-            latest = json.loads((self.root / "task-latest-call.json").read_text())
-        except FileNotFoundError:
+        """Account for every registered original; never resubmit or infer activity."""
+        call_ids = registered_calls(self.root)
+        if not call_ids:
             raise RuntimeError("native completed without a dispatched task command; not admitted for grading")
-        call_id = latest.get("call_id", "")
-        expected = CONTAINER_ROOT + "/call-" + call_id + ".json"
-        if not re.fullmatch(r"[0-9a-f]{32}", call_id) or latest.get("receipt") != expected:
-            raise RuntimeError("the original task-call identity is invalid")
-        destination = self.root / "last-task-command-terminal.json"
-        until = time.monotonic() + 10
-        while True:
+        observations = []
+        for call_id in call_ids:
+            original = call_original(self.root, call_id, self.binding)
+            destination = self.root / ("task-call-" + call_id + "-terminal.json")
+            observed = dict(call_id=call_id, receipt=original["receipt"])
             try:
-                await command(["docker", "cp", self.binding["container_id"] + ":" + expected,
+                await command(["docker", "cp", self.binding["container_id"] + ":" + original["receipt"],
                     str(destination)], timeout=3)
-            except RuntimeError:
-                if time.monotonic() >= until:
-                    raise RuntimeError("the original task command remains unresolved; no command was resubmitted")
-                await asyncio.sleep(.1)
-                continue
-            receipt = json.loads(destination.read_text())
-            if receipt.get("call_id") != call_id or receipt.get("cleanup_confirmed") is not True:
-                raise RuntimeError("the original task command did not confirm cleanup")
-            return
+                terminal = json.loads(destination.read_text())
+                if not isinstance(terminal, dict) or terminal.get("call_id") != call_id:
+                    raise ValueError("original receipt call_id differs")
+                observed.update(receipt_status="available", terminal=terminal)
+            except (RuntimeError, OSError, ValueError, asyncio.TimeoutError) as error:
+                observed.update(receipt_status="unavailable", error=type(error).__name__ + ": " + str(error)[:512])
+            observations.append(observed)
+        # Always refresh at delivery: a command can leave a process outside its
+        # original process group even when its own receipt reported cleanup.
+        processes = await self.task_processes()
+        baseline = self.task_process_baseline
+        extra = [item for item in processes if baseline is None or item not in baseline]
+        reconciliation = dict(calls=observations, cleanup_basis="container_process_observation",
+            processes=processes, additional_processes=extra)
+        atomic_json(self.root / "task-command-reconciliation.json", reconciliation)
+        if baseline is None:
+            raise RuntimeError("original task-container process baseline is unavailable; staticity is unconfirmed")
+        if extra:
+            raise RuntimeError("original task-container has independently observed additional active processes; "
+                "stable delivery is not confirmed; see task-command-reconciliation.json")
+        reconciliation["cleanup_confirmed"] = True
+        atomic_json(self.root / "task-command-reconciliation.json", reconciliation)
+        return reconciliation
 
     def admission_denied(self):
         try:
@@ -318,6 +354,8 @@ class NativeCodexHarborAgent(BaseAgent):
             f"with command {json.dumps(PREFLIGHT_COMMAND)} and timeout_seconds 5. "
             "This harmless printf checks the authorized task transport. Proceed only after it "
             "succeeds with cleanup_confirmed true; if access is denied or it fails, stop immediately. "
+            "Use task_call with an original call_id to inspect retained evidence after a lost response; "
+            "never resubmit that original command. Different independent task_exec requests remain available. "
             "Use the declared task_exec MCP tool to run commands there with the original interpreter, "
             "dependencies, data, and permissions. The host working directory is isolated transport "
             "scratch space. Follow the original task instruction for editable artifacts, file paths, "
@@ -333,10 +371,10 @@ class NativeCodexHarborAgent(BaseAgent):
             max_research_seconds=self.seconds, token_target=self.max_tokens, token_target_enforcement=token_enforcement,
             native_permissions="original_defaults", home_preserved=True, codex_home_preserved=True,
             command_mode=self.command_mode,
-            task_tool_approval="original_task.task_exec only: approve (runtime preflight required)",
+            task_tool_approval="original_task.task_exec and read-only task_call: approve (execution preflight required)",
             task_tool_preflight_seconds=PREFLIGHT_SECONDS,
-            additional_instrumentation=("one task-scoped stdio MCP execution tool and finite watchdog"
-                if deadline is not None else "one task-scoped stdio MCP execution tool and bounded lifecycle instrumentation"),
+            additional_instrumentation=("task-scoped stdio MCP execution and evidence-query tools and finite watchdog"
+                if deadline is not None else "task-scoped stdio MCP execution and evidence-query tools and bounded lifecycle instrumentation"),
             scientific_roles="one vanilla native Codex CLI agent", started_at=started, deadline_epoch=deadline))
         guard_argv = [sys.executable, "-B", str(Path(__file__).with_name("process_guard.py")),
             "--receipt", str(self.root / "host-terminal.json"),
@@ -382,13 +420,15 @@ class NativeCodexHarborAgent(BaseAgent):
                 ready = first_task_ready(self.root / "task-first-ready.json", deadline_epoch=preflight_deadline)
             if ready is None:
                 raise RuntimeError("native completed without successful task tool admission; not admitted for grading")
-            # Reconcile the original last tool call after native descendants stop.
+            # Reconcile every original tool call after native descendants stop.
             # Keep Harbor's original live-container artifact/verifier lifecycle.
-            await self.reconcile_task_command()
+            task_reconciliation = await self.reconcile_task_command()
             context.metadata = dict(native_cli=True, native_single_agent=True,
                 native_ephemeral=self.ephemeral, native_version=self.native_version,
                 native_completion_reason=receipt["reason"], token_target_enforcement=token_enforcement,
                 task_tool_admission="confirmed", first_task_call_id=ready["call_id"],
+                task_call_ids=[item["call_id"] for item in task_reconciliation["calls"]],
+                task_cleanup_basis=task_reconciliation["cleanup_basis"],
                 declared_instrumentation=("task-scoped stdio MCP execution tool; finite host/container guards"
                     if deadline is not None else "task-scoped stdio MCP execution tool; finite command and cleanup bounds"))
             succeeded = True

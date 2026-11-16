@@ -311,11 +311,25 @@ def test_native_transport_closure_preserves_profile_paths_and_unknown_no_replay(
     assert 'service_tier="default"' in argv
     assert '--ephemeral' in argv
     assert any('harbor_execution/task_mcp.py' in arg for arg in argv)
-    unresolved = object.__new__(transport.TaskTransport)
-    unresolved.unresolved = True
-    monkeypatch.setattr(transport.subprocess, 'run', lambda *a, **k: pytest.fail('unknown call replayed'))
-    with pytest.raises(RuntimeError, match='unresolved'):
-        unresolved.execute({'command': 'must not run'})
+    binding = dict(container_id='a' * 64, user='0', workdir='/app', command_mode='python',
+        container_runner='/tmp/native-codex-instrumentation-r1/container_command.py', deadline_epoch=None)
+    binding_path = tmp_path / 'binding.json'
+    binding_path.write_text(json.dumps(binding))
+    owner = transport.TaskTransport(binding_path)
+    executions = []
+    def executor(args, **kwargs):
+        executions.append(args[args.index('--command') + 1])
+        if len(executions) == 1:
+            raise transport.subprocess.TimeoutExpired('original response', kwargs['timeout'])
+        return SimpleNamespace(returncode=0, stdout=b'{"returncode":0,"cleanup_confirmed":true}', stderr=b'')
+    monkeypatch.setattr(transport.subprocess, 'run', executor)
+    with pytest.raises(RuntimeError, match='original call_id='):
+        owner.execute({'command': 'original-unknown'})
+    first_id = transport.registered_calls(tmp_path)[0]
+    original = (tmp_path / ('task-call-' + first_id + '.json')).read_bytes()
+    assert owner.execute({'command': 'independent'})['returncode'] == 0
+    assert executions == ['original-unknown', 'independent']
+    assert (tmp_path / ('task-call-' + first_id + '.json')).read_bytes() == original
 
 
 def test_readonly_original_native_home_stops_before_any_transport(batch, monkeypatch, tmp_path):
