@@ -178,7 +178,7 @@ class AutomaticRecoveryRequired(RuntimeError):
 
 def technical_stop_from_facts(job, outcome, *, recovery_available=False,
         blocked_reason=None, attempt=0, intent=None, native_intent_ref=None,
-        recovery_reason=None):
+        recovery_reason=None, session_available=False):
     """Public control diagnosis from the owner's already-read originals."""
     from . import native_recovery
     quota_refused=native_recovery.quota_launch_refused(outcome,intent=intent)
@@ -196,9 +196,11 @@ def technical_stop_from_facts(job, outcome, *, recovery_available=False,
             value.update(reason='provider_quota_exhausted',native_failure=outcome['native_failure'],
                 prerequisite='Restore the provider balance or subscription, then explicitly resume this exact attempt; consumed budgets and incomplete usage remain retained.')
     if quota_refused:
-        value.update(native_intent_ref=native_intent_ref,after_interrupt=True,new_context=True,
+        value.update(task_ref=intent.get('task_ref'),native_intent_ref=native_intent_ref,
+            after_interrupt=True,new_context=not session_available,
+            session_available=bool(session_available),
             provider_quota_source=outcome['provider_quota_source'],
-            prerequisite='Restore the provider balance or subscription, then explicitly resume this exact unsubmitted attempt in a new context; consumed budgets and incomplete usage remain retained.')
+            prerequisite='Restore the provider balance or subscription, then explicitly resume this exact unsubmitted attempt; consumed budgets and incomplete usage remain retained.')
     if blocked_reason is not None:value['blocked_reason'] = blocked_reason
     return value
 
@@ -350,7 +352,7 @@ def technical_stop_facts(root, job, record, outcome):
         original=intents[-1]
         if not quota_refused and not _native_failure_scope(job,original,outcome):return None,None
         from . import backends, correction, profiles
-        available=False;reason=None
+        available=False;reason=None;session_available=False
         try:
             if (head.current_job is None or head.current_job['step']!=job['step']
                     or head.current_job['job_ref']!=c.record_ref(root/'jobs'/f'{job["step"]:03d}.json')):
@@ -369,7 +371,18 @@ def technical_stop_facts(root, job, record, outcome):
             backend=backends.selected(policy).for_job(job)
             if not quota_refused and not backend.supports_resume:
                 raise ResumeUnavailable('worker_resume_unsupported_backend')
-            if not quota_refused:
+            if quota_refused:
+                # Missing or invalid session facts select an explicit fresh
+                # context; they do not invalidate the accepted original task.
+                try:
+                    facts['session']=_automatic_session_from_facts(root,job['step'],outcome,
+                        original=original,policy=policy)
+                    used=sum(item.get('continuation_kind') in {'repair','operator_resume'}
+                        and item.get('session') is not None for item in intents)
+                    session_available=used < (policy.get('resume_policy') or {}).get('max_attempts',0)
+                except (ResumeUnavailable,OSError,ValueError,KeyError,TypeError):
+                    facts['session']=None
+            else:
                 _automatic_session_from_facts(root,job['step'],outcome,original=original,policy=policy)
             limits=budget.snapshot(root)
             observed=accepted_budget.usage(root,head=head)
@@ -385,6 +398,7 @@ def technical_stop_facts(root, job, record, outcome):
         return technical_stop_from_facts(job,outcome,intent=original,
             native_intent_ref=c.record_ref(record/'native-intent.json'),
             recovery_available=available,blocked_reason=reason,attempt=attempt,
+            session_available=session_available,
             recovery_reason=schedule.get('limitation') or schedule.get('reason')),facts
     outcomes=[c.read(c.regular(path/'native-outcome.json')) for path in paths[:-1]]+[outcome]
     try:

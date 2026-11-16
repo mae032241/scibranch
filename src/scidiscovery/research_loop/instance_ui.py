@@ -507,13 +507,19 @@ class InstanceUI:
         return self._form(browser_token, 'interrupt', fields, '立即中断当前工作') + (
             '<p class="note">请求原任务停止并暂停后续研究。已用预算和原调用保留；外部调用状态仍须按原调用核对。</p>')
 
-    def _operator_resume_form(self, browser_token, target, *, unexpected=False, same_session_only=False, request_recheck=False):
+    def _operator_resume_form(self, browser_token, target, *, unexpected=False, same_session_only=False,
+            request_recheck=False, quota_stop=None):
         def form(new_context, label):
             fields=''.join('<input type="hidden" name="'+key+'" value="'+html.escape(value,quote=True)+'">'
                 for key,value in (('step',str(target['step'])),('expected_attempt',str(target['attempt'])),
                     ('native_intent_ref',json.dumps(target['native_intent_ref'],ensure_ascii=False)),
                     ('after_interrupt','1'),('new_context','1' if new_context else '0')))
             return self._form(browser_token,'resume',fields,label)
+        if quota_stop is not None:
+            choices=(form(False,'接续原会话中的同一原任务') if quota_stop.get('session_available') else '')
+            return choices + form(True,'使用新上下文接续同一原任务') + (
+                '<p class="note">先恢复服务额度，再显式请求控制层重查同一原任务的进程、权限和剩余预算。'
+                '原文件、原调用和已用预算保留；未知实验只按原调用核对，不会重新提交。</p>')
         if same_session_only:
             if request_recheck:
                 return form(False,'核对并接续') + (
@@ -1549,37 +1555,46 @@ class InstanceUI:
         safe=current.get('technical_stop')
         if not isinstance(safe,dict) or safe.get('phase') not in {'native_prelaunch','native_failure'}:return None
         failed=safe.get('phase')=='native_failure'
+        quota=(safe.get('phase')=='native_prelaunch' and safe.get('reason')=='provider_quota_exhausted')
+        typed=failed or quota
         reference=safe.get('native_intent_ref')
         # This is a request to the existing owner, not cached execution admission.
         # Only the owner's typed, current original binding can supply its fields.
-        source_known=(failed and current.get('state') in {'automatic_recovery_stopped','automatic_recovery_paused','native_outcome_unsealed'}
+        source_known=(typed and current.get('state') in {'automatic_recovery_stopped','automatic_recovery_paused','native_outcome_unsealed','native_not_submitted'}
             and type(safe.get('pending_step')) is int and safe['pending_step']==current.get('step')
             and type(safe.get('expected_attempt')) is int and safe['expected_attempt']>=0
             and safe['expected_attempt']==current.get('continuations',0)
             and safe.get('pending_role')==current.get('role') and current.get('role') in {'H','W','A','E'}
             and safe.get('repair_scope')=='worker_attempt' and safe.get('after_interrupt') is True
-            and safe.get('new_context') is False and isinstance(reference,dict)
+            and (not quota or safe.get('stage')=='technical_pause')
+            and (not quota or safe.get('task_ref')==current.get('task_ref') and isinstance(safe.get('task_ref'),dict))
+            and type(safe.get('new_context')) is bool and isinstance(reference,dict)
             and isinstance(reference.get('path'),str) and bool(reference['path']))
         blocked=dict(safe,recovery_available=False,supported_actions=[],show_recheck_form=False)
-        if failed and not source_known:return blocked
+        if typed and not source_known:return blocked
         candidates=[receipt or snapshot.get('operation') or {}]
-        if failed:
+        if typed:
             candidates.append(snapshot.get('operation') or {})
             candidates.extend(reversed(snapshot.get('operations') or []))
         identity=('phase','pending_step','expected_attempt','reason')
-        if failed:identity+=('pending_role','repair_scope','native_intent_ref','after_interrupt','new_context')
+        if typed:identity+=('pending_role','repair_scope','native_intent_ref','after_interrupt')
+        if quota:identity+=('task_ref',)
         for candidate in candidates:
             reported=(candidate.get('result') or {}).get('technical_stop')
             if not isinstance(reported,dict):continue
-            if (failed and reported.get('phase')=='native_failure'
+            if (typed and reported.get('phase')==safe.get('phase')
                     and all(reported.get(key)==safe.get(key) for key in ('pending_step','expected_attempt'))
                     and reported.get('native_intent_ref')!=reference):
                 return blocked
             if (all(reported.get(key)==safe.get(key) for key in identity)
+                    and (not typed or type(reported.get('new_context')) is bool)
+                    and (not quota or reported.get('stage')=='technical_pause')
+                    and (not quota or type(reported.get('session_available')) is bool
+                        and reported['new_context'] is not reported['session_available'])
                     and reported.get('recovery_available') is True
                     and reported.get('supported_actions')==['worker-resume']):
                 return reported
-        return dict(blocked,show_recheck_form=bool(source_known))
+        return dict(blocked,show_recheck_form=bool(source_known and failed))
 
     def _activity(self, current):
         """Latest public messages of the active stage via a bounded forward cursor."""
@@ -1727,6 +1742,12 @@ class InstanceUI:
         technical=self._technical_stop(snapshot)
         if technical is not None:
             if manager:
+                if (technical.get('phase')=='native_prelaunch'
+                        and technical.get('reason')=='provider_quota_exhausted'
+                        and technical.get('recovery_available')):
+                    return ui.Safe(self._operator_resume_form(token,dict(step=technical['pending_step'],
+                        attempt=technical['expected_attempt'],native_intent_ref=technical['native_intent_ref']),
+                        quota_stop=technical))
                 if technical.get('phase')=='native_failure' and (technical.get('recovery_available') or technical.get('show_recheck_form')):
                     return ui.Safe(self._operator_resume_form(token,dict(step=technical['pending_step'],
                         attempt=technical['expected_attempt'],native_intent_ref=technical['native_intent_ref']),same_session_only=True,

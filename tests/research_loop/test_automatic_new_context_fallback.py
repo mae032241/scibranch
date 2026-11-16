@@ -182,6 +182,11 @@ def test_queued_quota_cold_owner_stops_then_explicit_resume_uses_new_attempt(
     assert refused['thread_id']==('retained-original-thread' if same_session else None)
     assert refused['provider_quota_source']['outcome_ref']==c.record_ref(source/'native-outcome.json')
     assert not (queued/'native-process.json').exists() and runtime.node_state(root,1)=='terminal'
+    # The launch-only guard above proves that known quota refuses before any
+    # provider session preparation. Status now owns a separate capability
+    # check: an unavailable inherited session selects explicit new context.
+    def invalid_session(*args,**kwargs):raise ValueError('Mechanical retained session is unavailable')
+    monkeypatch.setattr(backends.Protocol,'validate_resume_session',invalid_session)
     stopped=continuation.technical_stop(root,c.read(root/'jobs/001.json'),queued,refused)
     assert stopped['reason']=='provider_quota_exhausted' and stopped['expected_attempt']==1
     assert stopped['native_intent_ref']==c.record_ref(queued/'native-intent.json')

@@ -268,7 +268,8 @@ def _node(root, step, job, memo=None, *, wait_sources=None):
                         and (outcome.get('cleanup') == 'observed_group_cleaned'
                             or outcome.get('native_started') is False and outcome.get('cleanup') is None)):
                     operator_resume_target = interrupt_target
-    return dict(step=step, role=job['role'], kind=ui_semantics.kind(job),role_label=ui_semantics.role_label(job),
+    return dict(step=step, role=job['role'], task_ref=dict(path=str(root/'jobs'/f'{step:03d}.json')),
+        kind=ui_semantics.kind(job),role_label=ui_semantics.role_label(job),
         **(dict(reflection=reflection) if reflection is not None else {}),
         **(dict(worker_continuation=worker_continuation) if worker_continuation is not None else {}),
         state=state, continuations=len(records) - 1,
