@@ -183,8 +183,10 @@ hypothesis, and declares exact mechanisms and batch questions through
 `--research JSON_FILE`. H offers explanations, E answers bounded evidence
 questions, and ordinary A returns diagnostic advice to W. W's `decision` requires
 Final A before delivery. Final A may accept an exact candidate, reject all or,
-while original allowance remains, request one bounded W correction followed by
-at most one reassessment. Exhaustion permits final reporting from originals only.
+while original allowance remains, return to ordinary W research with
+`resume_research` or request one bounded W correction followed by at most one
+reassessment. `resume_research` remains available before or after that correction.
+Exhaustion permits final reporting from originals only.
 Formal independent qualification and execution permission remain separate gates.
 Optional research memory, material selection, routing and final-reporting rules
 are maintained in [Research-loop contracts](RESEARCH_LOOP_CONTRACTS.md).
@@ -192,7 +194,8 @@ are maintained in [Research-loop contracts](RESEARCH_LOOP_CONTRACTS.md).
 W 自主开始研究，可在尚无候选或成熟假设时探索，通过 `--research JSON_FILE` 声明准确机制
 和批次问题。H 提供解释、E 回答有界证据问题，普通 A 将诊断建议交回 W。
 W 的 `decision` 在交付前请求 Final A。Final A 可接受准确候选、全部拒绝，或在原额度
-可用时要求一次有界 W 补正，之后至多一次再评估；耗尽时只从原件作最终报告。
+可用时用 `resume_research` 返回普通 W 研究，或要求一次有界 W 补正，之后至多一次再评估。
+`resume_research` 在该补正前后均可选择；耗尽时只从原件作最终报告。
 正式独立资格与执行权限仍分别核对。可选研究记忆、材料选择、路由及最终报告的准确规则
 由[研究循环合同](RESEARCH_LOOP_CONTRACTS.zh-CN.md)维护。
 

@@ -150,6 +150,11 @@ experiment with its adaptive limitations stated; final claims need the checks
 appropriate to the declared goal. The strategy does not prescribe a search tree,
 method-family coverage or one validation recipe for every scientific question.
 
+When uncertainty could change the next decision, W may consider whether agreeing
+numerical variants share untested structural or discrete assumptions. If a
+classification label drives the conclusion, a counterfactual ablation or synthetic
+positive and negative controls may help distinguish the explanations.
+
 H offers distinct explanations, representations or decompositions with their
 evidence and uncertainty. New strategy-3 preparations additionally freeze
 `advisory_scope_version=1` in settings and jobs. Marked ordinary A diagnoses
