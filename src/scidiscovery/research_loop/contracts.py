@@ -362,7 +362,7 @@ def result_schema(role: str,protocol=CURRENT,comparison=False,*,formal_review=Fa
         if role=='H' and worker_consultation_wait:choices=['wait']
         if advisory_assessment:choices=[choice for choice in choices if choice=='continue_w']
         if final_only:choices=(['deliver','finish'] if final_delivery else ['finish']) if final_decline else ['deliver'] if final_delivery else ['finish']
-        elif delivery_review is not None:choices=['deliver','finish']+(['continue_w'] if delivery_review==0 else [])
+        elif delivery_review is not None:choices=['deliver','finish','resume_research']+(['continue_w'] if delivery_review==0 else [])
         properties.update(next_action=dict(type='string',enum=choices),route_reason=dict(type='string'))
     if role=='W':
         properties['stage_intent']=dict(type='string',enum=['continue','handoff','decision'] if delivery_correction else ['continue','handoff','revise_h','review',*(['extract'] if worker_evidence_consultation else []),'decision'])
@@ -433,10 +433,11 @@ def response_instructions(job):
     if scoped is not None and scoped['kind']=='delivery_review':
         fields['delivery_selection']=('deliver accepts one exact existing candidate: give candidate_recommendation and your rationale. '
             'finish declines every candidate: give no recommendation and state the limits truthfully. '
+            'resume_research returns to ordinary W research within the remaining original budget; W chooses directions, methods and H/A/E consultations. '
+            'Give decision_request {decision: candidate|mechanism|compliance, question, change_criterion} with a nonblank question and change_criterion. '
             +('continue_w asks W, once only, to close one bounded gap whose answer would change your decision: give '
-              'decision_request {decision: candidate|mechanism|compliance, question, change_criterion} with a nonblank '
-              'question and change_criterion. W chooses the methods.' if scoped['corrections_used']==0 else
-              'The one correction has been used, so no further work can be requested.'))
+              'the same decision_request shape. W chooses the methods.' if scoped['corrections_used']==0 else
+              'The one bounded correction has been used; resume_research remains available.'))
     elif scoped is not None:
         fields.pop('breadth_response',None)
         fields['stage_response']=(STAGE_INTENT_HEADER

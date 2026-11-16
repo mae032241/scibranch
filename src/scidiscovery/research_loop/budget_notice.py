@@ -122,10 +122,10 @@ def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, t
             text=(risk+' A: conclude from originals; exact deliver or reject all with finish. '
                 'No correction/new W/E/extra FINAL; permissions hold; unknown usage != 0.')
         elif binding.get('corrections_used')==1:
-            text=(risk+' A: accept exact deliver or reject all with finish. No second correction/new work; '
-                'permissions hold; unknown usage != 0.')
+            text=(risk+' A: deliver, reject all with finish, or resume_research in remaining budgets. '
+                'No second correction/grant; permissions hold; unknown usage != 0.')
         else:
-            text=(risk+' A: deliver, reject all with finish, or request one concrete correction in remaining budgets. '
+            text=(risk+' A: deliver, reject all with finish, resume_research, or continue_w for one concrete correction in remaining budgets. '
                 'No grant; permissions hold; unknown usage != 0.')
     elif (job['role']=='A' and job.get('advisory_scope_version')==1
             and job.get('research_strategy_version')==3 and not any(job.get(key) for key in

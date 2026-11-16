@@ -1,5 +1,6 @@
 """Current readiness/refusal contracts; fixtures never invoke a model or solver."""
 import copy
+import traceback
 
 import pytest
 
@@ -104,9 +105,10 @@ def test_due_supervision_does_not_replace_readiness_or_correction(tmp_path):
         summary={},budget_fraction=.8,selected_policy=supervision.DEFAULT_POLICY) is None
 
 
-def test_exhausted_original_budget_never_reopens_correction_w(tmp_path,monkeypatch):
+@pytest.mark.parametrize('action',['continue_w','resume_research'])
+def test_exhausted_original_budget_never_reopens_correction_w(tmp_path,monkeypatch,action):
     root=current_instance(tmp_path);chain(root)
-    first=review(root);publish(root,first,request=copy.deepcopy(REQUEST))
+    first=review(root);publish(root,first,action=action,request=copy.deepcopy(REQUEST))
     stamp=budget.clock_stamp()
     later=dict(stamp,at_unix=stamp['at_unix']+10000,at_boottime=stamp['at_boottime']+10000)
     c.write(root/'host-started.json',stamp)
@@ -123,6 +125,78 @@ def test_exhausted_original_budget_never_reopens_correction_w(tmp_path,monkeypat
     assert result['status']=='final_a_completed',result
     assert calls and c.read(root/'jobs/004.json')['role']=='A'
     assert not (root/'jobs/005.json').exists()
+
+
+@pytest.mark.parametrize('used',[0,1])
+def test_resume_research_cold_route_runs_ordinary_w_consultation_and_new_final_a(tmp_path,monkeypatch,used):
+    root=current_instance(tmp_path);chain(root)
+    goal_id=c.settings(root)['goal_id']
+    first=review(root)
+    if used:
+        publish(root,first,request=copy.deepcopy(REQUEST))
+        c.build_job(root,4,'W',[1,2,3],
+            evidence_return=delivery_review.make('delivery_correction',3,1))
+        finish(root,4,'W',[1,2,3],text='The bounded correction leaves a broader scientific question.')
+        first=review(root,step=5,source=4,used=1,parents=[1,4])
+    source=first['step'];calls=[];failures=[];save=controller._save_route
+    def crash_after_route(root,completed,route,**kwargs):
+        save(root,completed,route,**kwargs)
+        if completed==source:raise RuntimeError('Fixture crash after durable route')
+    def execute_step(root,step,**kwargs):
+        job=c.read_job(root/'jobs'/f'{step:03d}.json');calls.append((step,job['role']))
+        parents=[int(ref['path'].split('/')[2]) for ref in job['direct_refs']]
+        if step==source:
+            publish(root,job,action='resume_research',request=copy.deepcopy(REQUEST),
+                science='The available evidence warrants returning to ordinary exploration.')
+        elif step==source+1:
+            assert job['role']=='W' and delivery_review.binding(job) is None
+            assert c.settings(root,job)['goal_id']==goal_id and c.guidance.purpose(job)=='research'
+            assert {source,first['evidence_return']['step']}<=set(parents)
+            assert all(job.get(key)==first.get(key) for key in ('experiment_mode','execution_config_record'))
+            task=c.read(c.workspace(root,step)/'science-task.json')
+            assert REQUEST['question'] in task['question'] and REQUEST['change_criterion'] in task['question']
+            schema=c.result_schema('W',**c.response_options(job))
+            assert {'revise_h','review','extract'}<=set(schema['properties']['stage_intent']['enum'])
+            assert schema['properties'].get('search_plan')!=dict(type='null')
+            assert budget.closeout_state(root)['begin'] is None
+            assert not (root/'host-delivery/binding.json').exists()
+            finish(root,step,'W',parents,stage_intent='revise_h',
+                consultation_question='Which alternative representation addresses the original open research question?')
+        elif step==source+2:
+            assert job['role']=='H' and job.get('purpose')=='worker_consultation'
+            finish(root,step,'H',parents,action='wait',text='A different representation may explain the retained counterevidence.')
+        elif step==source+3:
+            assert job['role']=='W' and delivery_review.binding(job) is None
+            finish(root,step,'W',parents,stage_intent='decision',text='The ordinary research now warrants a fresh delivery assessment.')
+        else:
+            assert step==source+4 and delivery_review.binding(job)==delivery_review.make('delivery_review',source+3,0)
+            publish(root,job,action='finish',science='Fresh assessment declines the candidate under the original criteria.')
+    def execute(root,step,**kwargs):
+        try:
+            execute_step(root,step,**kwargs)
+        except Exception:
+            failures.append(traceback.format_exc())
+            raise
+    monkeypatch.setattr(controller,'_native_call',execute)
+    monkeypatch.setattr(controller,'_save_route',crash_after_route)
+    with pytest.raises(RuntimeError,match='Fixture crash'):controller.run(root)
+    assert not failures,'\n'.join(failures)
+    saved=c.read(root/'host-history/controller-route.json')
+    assert saved['route']['role']=='W' and saved['route']['evidence_return'] is None
+    original_paths=(root/'settings.json',root/'jobs'/f'{source:03d}.json',
+        c.workspace(root,source)/'science-task.json',c.host_record(c.workspace(root,source))/'native-intent.json',
+        c.host_record(c.workspace(root,source))/'result-identity.json',
+        c.host_record(c.workspace(root,source))/'science-result.schema.json')
+    originals={path:path.read_bytes() for path in original_paths}
+    consumed=native.usage(root)['observed_tokens']
+    monkeypatch.setattr(controller,'_save_route',save)
+    result=controller.run(root)
+    assert not failures,'\n'.join(failures)
+    expected=[(source,'A'),(source+1,'W'),(source+2,'H'),(source+3,'W'),(source+4,'A')]
+    assert result['reason']=='scientific_delivery_declined' and calls==expected,result
+    assert native.usage(root)['observed_tokens']>consumed
+    assert all(path.read_bytes()==data for path,data in originals.items())
+    assert controller.run(root)['status']=='finish' and calls==expected
 
 
 @pytest.mark.process_e2e

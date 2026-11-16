@@ -32,6 +32,7 @@ Operator: objective + exact inputs + configuration + finite budgets
        |-> ordinary A: diagnostic advice --------> W
        |-> context handoff ----------------------> new W
        `-> decision -> mandatory Final A
+                         |-> resume_research -> ordinary W -> later Final A
                          |-> one bounded W correction -> one reassessment
                          |-> finish: no delivery
                          `-> deliver exact candidate -> submit -> confirm
@@ -50,9 +51,16 @@ a completed call or a context change does not require an A cycle.
 Ordinary A diagnoses evidence-backed lock-in, ignored counterevidence, goal drift
 or severe reasoning flaws, and returns advice to W. W decides how to respond.
 Final A independently assesses delivery claims, reproducibility, unmet objectives
-and limitations. It may reject every candidate. When allowance remains it may
-request one concrete correction within the original scope and budget, followed
-by at most one reassessment. Exhaustion permits final reporting from originals,
+and limitations. It distinguishes a requested current estimate, deliverable
+completeness and verified scientific achievement: delivery does not certify a
+quality target, and explicit original hard requirements still apply. It may
+deliver or reject every candidate. When allowance remains it may choose
+`resume_research`, returning W to ordinary research, method choices and H/A/E
+consultations before a later fresh Final A. The instance, original calls,
+permissions and consumed budgets remain unchanged; no candidate gains qualification.
+The separate `continue_w` action permits one concrete bounded correction within
+the original scope and budget, followed by at most one reassessment. Remaining
+budget never requires more work. Exhaustion permits final reporting from originals,
 with no new exploration. Final A is required before delivery; it does not replace
 the separate explicit formal qualification and execution gates.
 

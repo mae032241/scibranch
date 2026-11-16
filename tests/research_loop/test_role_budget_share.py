@@ -159,7 +159,7 @@ def test_final_review_and_one_bounded_correction_ignore_optional_share(tmp_path,
         assert job['evidence_return'] == delivery_review.make(kind, step - 1, used)
         assert job.get('author_correction') is None
     final = c.read(root / 'jobs/004.json')
-    assert set(c.result_schema('A', **c.response_options(final))['properties']['next_action']['enum']) == {'finish', 'deliver'}
+    assert set(c.result_schema('A', **c.response_options(final))['properties']['next_action']['enum']) == {'finish', 'deliver', 'resume_research'}
     assert role_share.usage(root, 4)['thinking'] == 3_500_010
     assert controller.run(root)['status'] == 'finish' and len(launched) == 4
 

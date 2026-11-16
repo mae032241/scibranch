@@ -131,14 +131,15 @@ def role_contract(job):
             'Return next_action continue_w with decision_request null and put your advice in scientific_result. '
             'It is not a work order and does not end the research; the pre-delivery assessment happens separately.')
     if scope=='delivery_review':
-        return ('This is the decision before delivery, and delivery cannot be undone. Check W\'s claims against the '
-            'objective\'s acceptance criteria. Where your permissions allow, recompute the candidate\'s headline '
-            'number from the retained artifacts instead of relying on W\'s statement, and check that fitting, '
-            'selection and evaluation follow the data roles and independence requirements declared by the original '
-            'task. This is checking, not new research. '
+        return ('This is the decision before irreversible delivery. Separate the requested current scientific estimate, '
+            'required deliverable completeness, and verified scientific achievement or qualification. '
+            'Check claims against the original criteria, data roles and independence requirements; where permitted, '
+            'recompute headline results from retained artifacts. '
             'A candidate being available is not a reason to deliver it, and you may decline all of them. '
-            'Choosing deliver for one exact candidate authorises that delivery. A best-effort delivery is allowed only '
-            'when the original task policy permits it. The available outcomes are listed under delivery_selection.')
+            'A task requesting an estimate can receive a justified current estimate with its uncertainty; delivery '
+            'does not certify that a quality target was met. Preserve explicit hard requirements. '
+            'Choose deliver, finish or further research from the evidence; unused budget does not require more work. '
+            'Only deliver authorises the exact candidate. See delivery_selection.')
     if scope=='delivery_correction':
         return ('The final A asked for one specific gap to be closed. Resolve only that gap, within the remaining '
             'original budget and the mechanism already frozen for it (--mechanism N). Do not declare new mechanisms, '
@@ -146,8 +147,9 @@ def role_contract(job):
     if role=='A' and scope=='protected_closeout':
         return ('The research has ended and no new work is possible. Judge only the evidence that was retained. '
             'A candidate being available is not a reason to deliver it, and you may decline all of them. '
-            'Choosing deliver for one exact candidate authorises that delivery. A best-effort delivery is allowed only '
-            'when the original task policy permits it.')
+            'Separate a requested current estimate, required deliverable completeness, and verified scientific '
+            'achievement or qualification. Delivery does not certify a quality target; preserve explicit hard '
+            'requirements and uncertainty. Only deliver authorises the exact candidate.')
     if role=='H':
         return ('Work from W\'s question and the originals it links. Return alternatives, or say that you have nothing '
             'useful to add. H is consulted on request; there is no compulsory initial H stage.'
@@ -218,14 +220,25 @@ def delivery_correction(step, request, instruction):
         'Resolve only this gap. You choose the methods, within the authorisation that remains from the original task. '+instruction)
 
 
+def resume_research(step, request, instruction):
+    return (_W_COMPACT_START+f'The final A in inputs/parents/{step:03d}/conclusion.json returned to ordinary research. '
+        'Its unresolved question: '+request['question']+' Result that would change its assessment: '+request['change_criterion']+'. '
+        'Use the original W question, evidence and counterevidence to choose your direction and methods; H/A/E consultations '
+        'are available under the ordinary rules. You are not limited to one correction gap. '
+        'You may request a fresh final assessment later; no candidate gains qualification from this return. '
+        'The instance, original calls, consumed budgets and permissions remain unchanged. Reconcile unknown calls; never replay them. '
+        +instruction)
+
+
 def delivery_reassessment(instruction):
     return ('W has worked on the single gap you asked about. Reassess that gap from the exact retained originals and '
-        'decide. No further correction can be requested. '+instruction)
+        'decide. No further bounded correction can be requested; resume_research returns to ordinary research within '
+        'the remaining original budget. '+instruction)
 
 
 def pre_delivery_assessment(instruction, *, ordinary_request=False):
-    outcomes=('You have three outcomes: accept one exact existing candidate with deliver; decline with finish; '
-        'or, once only, ask W to close one bounded gap with continue_w and a concrete decision_request '
+    outcomes=('Accept one exact existing candidate with deliver; decline with finish; return to ordinary W research '
+        'with resume_research; or, once only, ask W to close one bounded gap with continue_w. Further work needs a concrete decision_request '
         'whose answer would change your decision. ')
     if ordinary_request:
         return ('This is the independent assessment before delivery, requested by an earlier assessment. '+outcomes+instruction)

@@ -64,11 +64,12 @@ def require_request(job,payload):
     """Require explicit further-work intent without judging scientific prose."""
     if delivery_review.scope(job)=='delivery_review':
         science=payload.get('scientific_result')
-        if not isinstance(science,str) or not science.strip() or (payload.get('next_action')=='continue_w' and _request(job,payload) is None):
+        further=payload.get('next_action') in {'continue_w','resume_research'}
+        if not isinstance(science,str) or not science.strip() or (further and _request(job,payload) is None):
             from .output_repair import OutputRepairRequired
             raise OutputRepairRequired('a_delivery_review_incomplete',
-                'Supply nonblank scientific_result. continue_w requires one decision_request:{decision:candidate|mechanism|compliance,question,change_criterion}; question/change_criterion nonblank. No additional authorization is granted.')
-        return _request(job,payload) if payload.get('next_action')=='continue_w' else None
+                'Supply nonblank scientific_result. continue_w/resume_research requires decision_request:{decision:candidate|mechanism|compliance,question,change_criterion}; question/change_criterion nonblank. No additional authorization is granted.')
+        return _request(job,payload) if further else None
     if c.guidance.advisory_assessment(job):
         if not advice_returned(job,payload):
             from .output_repair import OutputRepairRequired

@@ -1010,11 +1010,15 @@ def _route(root, step, role, result, job, current_h, current_w, *, audit_unavail
     if bound is not None:
         parents = _parents(current_h,current_w,step)
         if bound['kind']=='delivery_review':
-            if result['next_action']=='continue_w':
-                if bound['corrections_used']!=0:
-                    raise ValueError('Delivery correction allowance is consumed')
+            if result['next_action'] in {'continue_w','resume_research'}:
                 parents=_parents(*parents,bound['step'],
                     *[int(Path(ref['path']).parts[2]) for ref in job.get('direct_refs',[])])
+                if result['next_action']=='resume_research':
+                    return Route(role='W',parents=parents,
+                        instruction=guidance.resume_research(step,result['decision_request'],instruction),
+                        current_h=current_h,current_w=current_w)
+                if bound['corrections_used']!=0:
+                    raise ValueError('Delivery correction allowance is consumed')
                 return Route(role='W',parents=parents,
                     instruction=guidance.delivery_correction(step,result['decision_request'],instruction),
                     evidence_return=delivery_review.make('delivery_correction',step,1),

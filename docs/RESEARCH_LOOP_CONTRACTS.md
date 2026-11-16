@@ -172,7 +172,17 @@ Final A, formal independent review and engineering repair retain separate author
 With original budget remaining, W's voluntary `decision` first
 requests one pre-delivery Final A before irreversible final lock. That same A may
 accept exact `deliver`, reject every candidate with `finish` and no recommendation,
-or request one concrete decision-changing W correction. Correction uses only the
+return to ordinary W research with `resume_research`, or request one concrete
+decision-changing W correction with `continue_w`. Both further-work actions require
+a meaningful `scientific_result` and a concrete `decision_request` with a nonblank
+question and change criterion. `resume_research` remains available before or after
+the one correction; it does not bind W to one gap or a prescribed method. The
+ordinary W can choose directions and H/A/E consultations, and request a fresh
+pre-delivery assessment later. The return clears the delivery scope, retains the
+original W question and exact parents, and preserves the instance, permissions,
+original calls and all consumed budgets. It grants no candidate qualification;
+later delivery still requires an independent exact decision and the original gates.
+Correction uses only the
 original remaining allowance, permits no broader research or H/A/E consultation,
 and returns for at most one reassessment; a second correction is unavailable.
 A correction freezes only its exact W subjects' retained active
@@ -184,10 +194,14 @@ Exhausted budgets use protected final-only reporting: no new W/E, experiment or
 correction. An already accepted pre-delivery A concludes from originals under its
 own exact deliver/finish authority; exhaustion does not require another A.
 Protected Final A may also reject all candidates even when the
-inventory is nonempty. Availability is not scientific qualification. Best-effort
-submission needs explicit original task policy and does not imply scientific
-endorsement; only explicit `deliver` authorizes the exact candidate under the
-original qualification and execution gates. Normal no-delivery is a scientific
+inventory is nonempty. A separates a requested current scientific estimate,
+required deliverable completeness, and verified scientific achievement or
+qualification. A task requesting an estimate can receive a justified current
+estimate with explicit uncertainty; delivery does not certify a quality target.
+Explicit original hard requirements, qualification and execution gates still apply.
+Candidate availability never obliges delivery, and remaining budget never obliges
+further research: A chooses `deliver`, `finish` or `resume_research` from the evidence.
+Only explicit `deliver` authorizes the exact candidate. Normal no-delivery is a scientific
 outcome, not by itself a failure metric. Engineering route tests establish none of
 the strategy's scientific benefit. Missing
 hidden scores, proof of a unique generator or perfect certainty cannot become

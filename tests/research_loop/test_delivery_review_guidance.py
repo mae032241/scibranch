@@ -73,9 +73,12 @@ def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backen
         backend_name=backend_name,instruction_transport='prompt')
     assert first.get('purpose') is None and not first.get('final_only')
     assert guidance.purpose(first)=='delivery_review'
-    assert set(schema['properties']['next_action']['enum'])=={'deliver','finish','continue_w'}
+    assert set(schema['properties']['next_action']['enum'])=={'deliver','finish','continue_w','resume_research'}
     assert 'A candidate being available is not a reason to deliver it' in task['role_contract']
-    assert 'you may decline all of them' in task['role_contract'] and 'A best-effort delivery is allowed only when the original task policy permits it' in task['role_contract']
+    assert 'you may decline all of them' in task['role_contract']
+    assert 'requested current scientific estimate' in task['role_contract']
+    assert 'delivery does not certify that a quality target was met' in task['role_contract']
+    assert 'Preserve explicit hard requirements' in task['role_contract']
     assert 'one' in task['delivery_selection'] and 'decision_request' in task['delivery_selection']
     request_shape='decision_request {decision: candidate|mechanism|compliance, question, change_criterion}'
     nonblank='a nonblank question and change_criterion'
@@ -108,9 +111,9 @@ def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backen
     task=c.read(c.workspace(root,4)/'science-task.json')
     _,_,schema=native.render_scientific_request(final,task,{},backend_name=backend_name,
         instruction_transport='prompt')
-    assert set(schema['properties']['next_action']['enum'])=={'deliver','finish'}
+    assert set(schema['properties']['next_action']['enum'])=={'deliver','finish','resume_research'}
     assert 'continue_w' not in schema['properties']['next_action']['enum']
-    assert 'The one correction has been used, so no further work can be requested.' in task['delivery_selection']
+    assert 'The one bounded correction has been used; resume_research remains available.' in task['delivery_selection']
 
 
 @pytest.mark.parametrize('invalid_request,decision_kind',[
@@ -119,12 +122,13 @@ def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backen
     (dict(decision='candidate',question=' ',change_criterion='A supported gap'),'compliance'),
     (dict(decision='candidate',question='Which observation?',change_criterion='\t'),'candidate'),
 ])
-def test_delivery_review_repair_discloses_and_accepts_complete_request(tmp_path,invalid_request,decision_kind):
+@pytest.mark.parametrize('action',['continue_w','resume_research'])
+def test_delivery_review_repair_discloses_and_accepts_complete_request(tmp_path,invalid_request,decision_kind,action):
     job=dict(role='A',step=2,handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,
         advisory_scope_version=1,evidence_return=delivery_review.make('delivery_review',1,0),
         scientific_response_fields=['decision_request'])
     value=dict(summary='One readiness gap',scientific_result='The retained observation leaves a bounded readiness gap.',
-        limitations=['No new authorization'],next_action='continue_w',route_reason='Resolve this gap',
+        limitations=['No new authorization'],next_action=action,route_reason='Resolve this gap',
         candidate_recommendation=None,decision_request=invalid_request)
     with pytest.raises(OutputRepairRequired) as error:
         decision.require_request(job,value)
@@ -145,6 +149,47 @@ def test_delivery_review_repair_discloses_and_accepts_complete_request(tmp_path,
         key:item for key,item in value.items() if key!='decision_request'}
 
 
+def test_retained_review_packets_stay_frozen_while_current_route_is_disclosed(tmp_path,monkeypatch):
+    root=prepare(tmp_path,None,research_strategy_version=3)
+    finish(root,1,'W',[],stage_intent='decision')
+    schema=c.result_schema;instructions=c.response_instructions
+    def old_schema(*args,**kwargs):
+        value=schema(*args,**kwargs)
+        choices=value['properties'].get('next_action',{}).get('enum',[])
+        if 'resume_research' in choices:choices.remove('resume_research')
+        return value
+    def old_instructions(job):
+        value=instructions(job)
+        if delivery_review.scope(job)=='delivery_review':
+            value['delivery_selection']='deliver, finish, or one bounded continue_w correction.'
+        return value
+    with monkeypatch.context() as frozen:
+        frozen.setattr(c,'result_schema',old_schema)
+        frozen.setattr(c,'response_instructions',old_instructions)
+        job=reviewed(root,2,1,0)
+    work=c.workspace(root,2);record=c.host_record(work)
+    paths=(root/'jobs/002.json',work/'science-task.json',record/'science-result.schema.json')
+    originals={path:path.read_bytes() for path in paths}
+    assert 'resume_research' not in c.read(paths[-1])['properties']['next_action']['enum']
+    assert reviewed(root,2,1,0)==job
+    task=c.read(work/'science-task.json')
+    prompt,_,projected=native.render_scientific_request(job,task,{},backend_name='codex',instruction_transport='prompt')
+    assert 'resume_research' in projected['properties']['next_action']['enum']
+    assert 'resume_research returns to ordinary W research' in prompt
+    assert all(path.read_bytes()==data for path,data in originals.items())
+
+
+@pytest.mark.parametrize('scope',['ordinary','protected'])
+def test_resume_research_is_not_an_ordinary_or_protected_a_action(tmp_path,scope):
+    job=dict(role='A',step=3,research_strategy_version=3,advisory_scope_version=1)
+    if scope=='protected':job.update(purpose='closeout',final_only=True,delivery_sources=dict(items=[{}]))
+    raw=tmp_path/'science-output.json'
+    c.write(raw,dict(summary='Unfinished science',scientific_result='A broader question remains.',limitations=[],
+        next_action='resume_research',route_reason='Return to research',decision_request=dict(decision='mechanism',
+            question='Which explanation survives?',change_criterion='Discriminating evidence changes the conclusion.')))
+    with pytest.raises(OutputRepairRequired):c.science_payload(raw,'A',**c.response_options(job))
+
+
 @pytest.mark.parametrize('backend_name',['codex','protocol'])
 def test_protected_current_can_reject_nonempty_inventory_without_new_work(tmp_path,backend_name):
     job=dict(role='A',step=3,handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,advisory_scope_version=1,
@@ -157,6 +202,7 @@ def test_protected_current_can_reject_nonempty_inventory_without_new_work(tmp_pa
     assert 'you may decline all of them' in task['role_contract'] and 'A candidate being available is not a reason to deliver it' in task['role_contract']
     assert 'without starting a new role, audit or experiment' in prompt
     assert 'continue_w' not in schema['properties']['next_action']['enum']
+    assert 'resume_research' not in schema['properties']['next_action']['enum']
     raw=tmp_path/'science-output.json'
     c.write(raw,dict(summary='No delivery',scientific_result='All retained candidates miss the objective.',
         limitations=['Synthetic finding'],next_action='finish',route_reason='Reject all',candidate_recommendation=None))
@@ -223,8 +269,8 @@ def test_scoped_notice_survives_actual_staged_stdlib_hook(tmp_path,scope,used,ex
     if scope=='delivery_review':
         assert 'reject all' in alert['text']
         if exhausted:assert 'No correction/new W/E/extra FINAL' in alert['text']
-        elif used:assert 'No second correction' in alert['text']
-        else:assert 'one concrete correction' in alert['text']
+        elif used:assert 'No second correction' in alert['text'] and 'resume_research' in alert['text']
+        else:assert 'one concrete correction' in alert['text'] and 'resume_research' in alert['text']
     elif exhausted:assert 'No new work/replay' in alert['text']
     else:assert 'exact correction/gaps' in alert['text']
     c.write(tmp_path/'work/budget-status.json',dict(scope=budget_notice.SCOPE,updated_at_unix=123.,
