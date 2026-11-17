@@ -58,18 +58,26 @@ def accepted_intents_from_facts(root, step, *, job, base, policy, head, task_ref
     first = origin(root,step)
     task = task_ref
     previous = None
+    previous_intent = None
     if (first/'native-intent.json').exists():
         from . import accepted_budget
-        if accepted_budget.native_attempt(root,step,first,head=head) is None:
+        accepted_row = accepted_budget.native_attempt(root,step,first,head=head)
+        if accepted_row is None:
             raise ValueError('Original native intent has not been accepted')
         value = c.read(c.regular(first/'native-intent.json'))
         if not isinstance(value, dict):
             raise ValueError('Original accepted native intent must be an object')
+        if value != accepted_row['intent']:
+            raise ValueError('Accepted native original intent changed')
         _skill_intent_for_job(job, value, base=base, policy=policy)
         if (value.get('task_ref') != task or 'attempt' in value
                 or 'step' in value and (type(value['step']) is not int or value['step'] != step)):
             raise ValueError('Original accepted native intent identity changed')
+        from . import author_closeout
+        if author_closeout.author_intent(value):
+            raise ValueError('Original native intent cannot acquire author closeout scope')
         previous = first
+        previous_intent = value
         yield first,value
     directory = first/'continuations'
     if not directory.exists():return
@@ -83,11 +91,14 @@ def accepted_intents_from_facts(root, step, *, job, base, policy, head, task_ref
             if any(path.iterdir()):raise ValueError('Unaccepted continuation has unexpected execution facts')
             continue
         from . import accepted_budget
-        if accepted_budget.native_attempt(root,step,path,head=head) is None:
+        accepted_row = accepted_budget.native_attempt(root,step,path,head=head)
+        if accepted_row is None:
             raise ValueError('Original native intent has not been accepted')
         value = c.read(c.regular(file))
         if not isinstance(value, dict):
             raise ValueError('Accepted native continuation intent must be an object')
+        if value != accepted_row['intent']:
+            raise ValueError('Accepted native original intent changed')
         _skill_intent_for_job(job, value, base=base, policy=policy)
         if (previous is None or number != accepted+1 or type(value.get('attempt')) is not int
                 or value['attempt'] != number or value.get('task_ref') != task
@@ -95,8 +106,20 @@ def accepted_intents_from_facts(root, step, *, job, base, policy, head, task_ref
                 or value.get('root_intent_ref') != dict(path=str(first/'native-intent.json'))
                 or (value.get('previous') or {}).get('native-intent.json') != dict(path=str(previous/'native-intent.json'))):
             raise ValueError('Accepted native continuation identity changed')
+        from . import author_closeout, continuation
+        if value.get('continuation_kind') != 'author_closeout':
+            if author_closeout.author_intent(previous_intent):
+                expected_source = previous_intent.get('scope_source_ref') or dict(
+                    path=str(previous/'native-intent.json'))
+                if (any(value.get(key) != previous_intent.get(key)
+                        for key in continuation._AUTHOR_SCOPE_FIELDS)
+                        or value.get('scope_source_ref') != expected_source):
+                    raise ValueError('Accepted native continuation changed its exact author closeout scope')
+            elif author_closeout.author_intent(value):
+                raise ValueError('Accepted native continuation cannot acquire author closeout scope')
         accepted += 1
         previous = path
+        previous_intent = value
         yield path,value
 
 

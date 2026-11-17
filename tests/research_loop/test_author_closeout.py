@@ -89,6 +89,56 @@ def test_context_export_cleanup_follows_native_group_cleanup(tmp_path, monkeypat
     assert not events, 'An uncertain Popen failure retains the exact export'
 
 
+@pytest.mark.parametrize('changed', ['origin_author', 'lost_author', 'changed_author', 'lost_source'])
+def test_current_owner_binds_accepted_author_chain_before_scientific_reads(tmp_path, monkeypatch, changed):
+    """The row publisher freezes bytes; the inventory owner binds their lineage.
+
+    These deliberately incomplete rows cannot qualify science. Each negative
+    control stops before any missing native outcome or permit is acquired.
+    """
+    from scidiscovery.research_loop import accepted_budget, controller, execution
+
+    public = tmp_path/'public'; public.mkdir()
+    objective = public/'objective.md'; objective.write_text('Bind accepted native author lineage.')
+    root = tmp_path/'instance'
+    controller.prepare(root,objective,public,['fixture-never-launch'],max_tokens=1000,
+        max_seconds=200,max_steps=5,model='fixture',reasoning_effort='high',
+        node_budget_policy={role:dict(max_observed_tokens=100,max_seconds=20) for role in 'HWAE'})
+    c.write(root/'host-started.json',budget.clock_stamp())
+    budget.transition(root,'advance','fixture')
+    c.build_job(root,1,'W',[])
+    first = execution.origin(root,1)
+    task = c.record_ref(root/'jobs/001.json')
+    original = dict(task_ref=task)
+    proof = dict(path='host-recovery/author-closeout/001.json',size_bytes=1)
+    if changed == 'origin_author':
+        original.update(author_closeout=proof)
+    accepted_budget.accept_native(root,1,first,original)
+    if changed != 'origin_author':
+        accepted_budget.accept_terminal(root,1,first,meter=None,unknown=True)
+        author_path = first/'continuations/001'
+        author = dict(task_ref=task,attempt=1,continuation_kind='author_closeout',
+            context_mode='new_context',author_closeout=proof,
+            root_intent_ref=c.record_ref(first/'native-intent.json'),
+            previous={'native-intent.json':c.record_ref(first/'native-intent.json')})
+        accepted_budget.accept_native(root,1,author_path,author)
+        accepted_budget.accept_terminal(root,1,author_path,meter=None,unknown=True)
+        inherited = dict(author,attempt=2,continuation_kind='automatic_recovery',
+            context_mode='same_session',
+            previous={'native-intent.json':c.record_ref(author_path/'native-intent.json')},
+            scope_source_ref=c.record_ref(author_path/'native-intent.json'))
+        if changed == 'lost_author':inherited.pop('author_closeout')
+        elif changed == 'changed_author':inherited['author_closeout']=dict(path='changed',size_bytes=1)
+        else:inherited.pop('scope_source_ref')
+        accepted_budget.accept_native(root,1,first/'continuations/002',inherited)
+    monkeypatch.setattr(author_closeout,'verify_intent',lambda *a,**kw:
+        pytest.fail('Invalid accepted chain reached scientific authorization acquisition'))
+    expected = ('Original native intent cannot acquire author closeout scope'
+        if changed == 'origin_author' else 'changed its exact author closeout scope')
+    with pytest.raises(ValueError,match=expected):
+        c.accept_current_inventory(root,1)
+
+
 def test_author_closeout_turn1_and_turn2_recover_with_wait_fn_and_typed_incomplete_error(tmp_path, monkeypatch, remote_registry):
     import json
     from scidiscovery.research_loop import (accepted_budget, backends, configuration_updates,
@@ -280,7 +330,31 @@ def test_author_closeout_turn1_and_turn2_recover_with_wait_fn_and_typed_incomple
             limitations=['Fixture closeout limit.'], stage_intent='decision'))
     assert execution.validate_records(root, 1) == [record, p1, p2, p3, p4]
 
+    # Existing scientific publication acceptance, rather than transport
+    # recovery, owns the decision-only author response restriction.
+    decision = c.read(p4/'science-output.json')
+    completed_outcome = c.read(p4/'native-outcome.json')
+    c.write(p4/'science-output.json',dict(decision,stage_intent='continue'))
+    c.write(p4/'native-outcome.json',dict(completed_outcome,raw_ref=c.file_ref(p4/'science-output.json')))
+    with pytest.raises(ValueError,match='Author closeout cannot reopen exploration or consultation'):
+        c.accept_current_inventory(root,1)
+    c.write(p4/'science-output.json',decision)
+    c.write(p4/'native-outcome.json',completed_outcome)
     inv4 = c.accept_current_inventory(root, 1)
+    # Installed ledger recovery does not reread every control original. The
+    # acquisition owner must compare both original and continuation bytes with
+    # the accepted rows before accepting any new native result facts.
+    for path, original_intent in ((record/'native-intent.json',intent0),
+            (p4/'native-intent.json',i4)):
+        original_bytes=path.read_bytes()
+        c.write(path,dict(original_intent,author_closeout=dict(path='changed',size_bytes=1)))
+        try:
+            with pytest.raises(ValueError,match='Accepted native original intent changed'):
+                c.accept_current_inventory(root,1)
+        finally:
+            path.chmod(0o600)
+            path.write_bytes(original_bytes)
+            path.chmod(0o400)
     # Once the owner accepts the author tuple, each internal consumer must use
     # it without touching the permit or original-permit records again.
     verified = inv4.author_verified
@@ -346,5 +420,12 @@ def test_author_closeout_turn1_and_turn2_recover_with_wait_fn_and_typed_incomple
         prohibit_author_io(consumer)
         consumer.setattr(author_closeout, '_check', lambda *a, **kw:
             pytest.fail('Seal reopened accepted author originals'))
+        inv4.author_verified=None
+        with pytest.raises(ValueError,match='accepted authorization facts'):
+            c.seal_result_from_inventory(root,1,inventory=inv4)
+        inv4.author_verified=(dict(path='changed',size_bytes=1),verified[1],verified[2])
+        with pytest.raises(ValueError,match='accepted intent required'):
+            c.seal_result_from_inventory(root,1,inventory=inv4)
+        inv4.author_verified=verified
         sealed = c.seal_result_from_inventory(root, 1, inventory=inv4)
     assert sealed['stage_intent'] == 'decision' and (record / 'result-identity.json').exists()

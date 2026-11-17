@@ -2854,6 +2854,11 @@ def _seal_result(root,step,*,inventory):
                 and not budget.native_completion_known(outcome, policy)):
         raise IncompleteNativeTurnError('Terminal scientific output is unverified or changed',
             inventory=inventory, record=native_record, outcome=outcome)
+    from . import author_closeout
+    if any(author_closeout.author_intent(item) for item in inventory.intents):
+        if inventory.author_verified is None:
+            raise ValueError('Author publication requires its accepted authorization facts')
+        author_closeout._validate_verified_intent(root,job,intent,inventory.author_verified)
     raw_path = native_record / 'science-output.json'
     pending = native_record / 'result.pending.json'
     if outcome.get('output_status') == 'missing':
