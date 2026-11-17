@@ -141,7 +141,9 @@ def test_hook_does_not_read_symlink_or_missing_hint(tmp_path):
 @pytest.mark.parametrize('options,required',[
     (dict(intent=dict(output_repair=True)),'future action'),
     (dict(intent=dict(work_repair=True)),'original authorization/action'),
-    (dict(author=True),'author-only'),(dict(final_return=True),'accepted final return')])
+    (dict(author=True),'author-only'),
+    (dict(intent=dict(continuation_kind='automatic_recovery',author_closeout={})),'author-only'),
+    (dict(final_return=True),'accepted final return')])
 @pytest.mark.parametrize('role',['A','W'])
 def test_closeout_notice_preserves_repair_author_and_final_scope(options,required,role):
     value=published(role=role,shared=True,**options)
@@ -203,7 +205,10 @@ def test_context_advice_and_handoff_use_current_occupancy_after_compaction(start
         assert len(alert['text'].encode())<=notice.MAX_NOTICE_BYTES
     for job,intent,extra in [(dict(role='A'),{},{}),(dict(role='W'),dict(output_repair=True),{}),
             (dict(role='W'),dict(work_repair=True),{}),(dict(role='W'),{},dict(author=True)),
-            (dict(role='W'),{},dict(final_return=True))]:
+            (dict(role='W'),{},dict(final_return=True)),
+            (dict(role='W'),dict(continuation_kind='automatic_recovery',author_closeout={}),{}),
+            (dict(role='W'),dict(continuation_kind='reentry',author_closeout={}),{}),
+            (dict(role='W'),dict(continuation_kind='repair',author_closeout={}),{})]:
         assert notice.worker_progress_notice(job,intent,**dict(facts,**extra)) is None
 
 

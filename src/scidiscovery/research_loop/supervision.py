@@ -229,11 +229,11 @@ def worker_review(job, intent, *, summary, budget_fraction, selected_policy, bud
     scores, elapsed node targets or native context events. Only the ordinary
     post-return controller can freeze the returned W's scientific review input.
     """
-    from . import delivery_review
+    from . import author_closeout, delivery_review
     if (selected_policy is None or summary is None or job.get('role') != 'W'
             or delivery_review.scope(job) is not None
             or intent.get('output_repair') or intent.get('work_repair')
-            or intent.get('continuation_kind') == 'author_closeout'
+            or author_closeout.author_intent(intent)
             or (intent.get('budget_slice') or {}).get('final_return') is not None
             or job.get('formal_review') or job.get('engineering_repair')
             or job.get('purpose') in {'closeout', 'formal_review', 'engineering_repair', 'worker_consultation'}

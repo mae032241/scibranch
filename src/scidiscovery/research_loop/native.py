@@ -203,7 +203,7 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             'Inspect original experiment handles first. Query/reconcile uncertain originals; never replay an accepted or unknown experiment. '
             'Missing billing/authorship stays incomplete and grants no extra qualification or permission. Native context mode: '
             +intent['context_mode']+'.')
-    if intent.get('continuation_kind') in {'reentry','operator_resume'} and intent.get('context_mode')=='new_context':
+    if intent.get('continuation_kind') in {'reentry','operator_resume','automatic_recovery'} and intent.get('context_mode')=='new_context':
         prompt+=' '+NEW_CONTEXT_INSTRUCTION
     if intent.get('context_mode')=='new_context' and intent.get('repair_source_projection') is not None:
         prompt+=' Read work/repair-source-output.json: unverified original response bytes from this task to repair.'
@@ -622,9 +622,12 @@ def run_native(root: Path, step: int, attempt=0):
     author_limits=None;author=None
     author_context_facts=None
     author_start_seconds=None
+    author_start_tokens=None
     if is_author:
         permit,author_context_facts=author_closeout.load_intent_eligibility(root,job,intent)
-        author_start_seconds=author_closeout.turn_start_seconds(root,job,intent,permit=permit)
+        author_start=author_closeout.turn_start_budget(root,job,intent,permit=permit)
+        author_start_seconds=author_start['previous_seconds']
+        author_start_tokens=author_start['previous_tokens']
         author_limits=dict(max_observed_tokens=permit['max_tokens'],max_seconds=permit['max_seconds'])
         author=dict(facts='work/author-closeout-science.json' if intent.get('worker_view_version')==1 else ('author-closeout-facts.json' if intent.get('author_closeout_facts') is not None else 'work/author-closeout-facts.json'),limits=author_limits)
     mode=control_budget.node_mode(root)
@@ -708,7 +711,7 @@ def run_native(root: Path, step: int, attempt=0):
             job_rows=accepted_budget.load_usage_rows(head),current_native=live)
         cut=control_budget._snapshot(root,head.base,accepted_budget.AcceptedEvents(head),sample_stamp=stamp)
         research_investment=None
-        if job['role']=='W' and job.get('research_strategy_version')==3 and experiment_config is not None:
+        if job['role']=='W' and not is_author and job.get('research_strategy_version')==3 and experiment_config is not None:
             from . import experiment_client, worker_research
             research_investment=worker_research.load_investment(dict(
                 record_dir=str(experiment_client._record_directory_from_facts(root,step,job)),scope=hint_scope))
@@ -728,7 +731,7 @@ def run_native(root: Path, step: int, attempt=0):
         write(record / 'usage-observation.json', observation)
         current_limits, current_facts = advice_cut()
         control_budget.write_node_hint(root,job,intent,current_limits,meter,facts=current_facts,observed=observed,
-            author_limits=author_limits,author_start_seconds=author_start_seconds,
+            author_limits=author_limits,author_start_seconds=author_start_seconds,author_start_tokens=author_start_tokens,
             notice_channel=notice_channel,context_observation=observation)
         next_hint = time.monotonic() + 5
         hint_dirty = False
@@ -782,7 +785,7 @@ def run_native(root: Path, step: int, attempt=0):
             if settings.get('resume_policy') is not None:
                 continuation.validate_task(root, step)
             control_budget.write_node_hint(root,job,intent,limits,meter,facts=advice_facts,observed=observed,
-                author_limits=author_limits,author_start_seconds=author_start_seconds,
+                author_limits=author_limits,author_start_seconds=author_start_seconds,author_start_tokens=author_start_tokens,
                 notice_channel=notice_channel,context_observation=context_observation)
             next_hint=time.monotonic()+5
             hint_dirty=False
@@ -828,9 +831,9 @@ def run_native(root: Path, step: int, attempt=0):
             if notice_helper is not None:
                 limits,advice_facts=advice_cut()
                 control_budget.write_node_hint(root,job,intent,limits,meter,facts=advice_facts,observed=observed,
-                    author_limits=author_limits,author_start_seconds=author_start_seconds,
+                    author_limits=author_limits,author_start_seconds=author_start_seconds,author_start_tokens=author_start_tokens,
                     notice_channel=notice_channel,context_observation=context_observation)
-            required_context=context_policy is not None and checkpoint.ordinary_worker(job)
+            required_context=context_policy is not None and not is_author and checkpoint.ordinary_worker(job)
             if required_context and backend.observation_capability('compactions').get('status')!='supported':
                 from .native_usage import MetadataUnavailable
                 raise MetadataUnavailable('Frozen context window policy requires native compaction observation')
@@ -961,7 +964,7 @@ def run_native(root: Path, step: int, attempt=0):
                             turn=observation.get('turn_id'),event=turn_input_event)
                     observe_interrupt()
                     stop = stop or metadata_stop(observation,
-                        required=context_policy is not None and checkpoint.ordinary_worker(job))
+                        required=context_policy is not None and not is_author and checkpoint.ordinary_worker(job))
                     if observation.get('context_windows') != context_observation.get('context_windows') or observation.get('context') != context_observation.get('context'):
                         hint_dirty = True
                     context_observation = observation
@@ -987,7 +990,7 @@ def run_native(root: Path, step: int, attempt=0):
                     stop = stop or search.stop_reason(root, job, search_intent, limits, meter)
                     if stop or hint_dirty or time.monotonic()>=next_hint:
                         control_budget.write_node_hint(root,job,intent,limits,meter,facts=advice_facts,observed=observed,
-                            author_limits=author_limits,author_start_seconds=author_start_seconds,
+                            author_limits=author_limits,author_start_seconds=author_start_seconds,author_start_tokens=author_start_tokens,
                             notice_channel=notice_channel,context_observation=context_observation)
                         next_hint=time.monotonic()+5
                         hint_dirty=False
@@ -1067,7 +1070,7 @@ def run_native(root: Path, step: int, attempt=0):
     if native_failure is not None:terminal_fault = terminal_fault or 'native_failure_event'
     stop = stop or terminal_fault
     if process is not None:
-        required_context=context_policy is not None and checkpoint.ordinary_worker(job)
+        required_context=context_policy is not None and not is_author and checkpoint.ordinary_worker(job)
         # Every provider reconciles after exit AND group cleanup, even without
         # a context-window policy. Auxiliary shutdown billing is not optional.
         observation = backend.finish_observation(live_meter,required=required_context)

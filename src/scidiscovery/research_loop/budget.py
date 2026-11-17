@@ -2734,7 +2734,7 @@ def _advice_duration(intent, limits):
 
 
 def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author_limits=None,
-        author_start_seconds=None, notice_channel=None, context_observation=None):
+        author_start_seconds=None, author_start_tokens=None, notice_channel=None, context_observation=None):
     """Optional replaceable advice; never read as a grant, meter or evidence."""
     from . import author_closeout, budget_notice, checkpoint
     review=publish_review(root,job,intent,limits,meter,facts=facts,observed=observed,
@@ -2759,7 +2759,8 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
         start_seconds=(intent['budget_slice'].get('previous_seconds',0.)
             if author_start_seconds is None else author_start_seconds)
         duration=(duration-start_seconds) if duration is not None else None
-        consumed=meter['input_tokens']+meter['output_tokens']
+        start_tokens=(prior if author_start_tokens is None else author_start_tokens)
+        consumed=known-start_tokens
     closeout = job.get('purpose') == 'closeout'
     reserve = (closeout_floor(settings, preparation_seconds=facts['closeout_preparation_seconds'])
         if closeout else delivery_reserve(settings)) or dict(tokens=0,seconds=0,steps=0)
@@ -2974,7 +2975,7 @@ def review_configuration(root,job):
 
 def publish_review(root,job,intent,limits,meter,*,facts,observed,context_observation=None):
     """Derive replaceable facts from original anchors, never an additional budget."""
-    from . import budget_notice,checkpoint,experiments,supervision
+    from . import author_closeout,budget_notice,checkpoint,experiments,supervision
     root=Path(root);settings=facts['settings'];head=facts['head'];shared=facts['shared']
     if job.get('managed_admission_version')!=experiments.ADMISSION_VERSION or settings.get('managed_admission_version')!=experiments.ADMISSION_VERSION:
         raise experiments.UnsupportedExecution('Preserved review contract is read-only; prepare a new instance')
@@ -2986,6 +2987,7 @@ def publish_review(root,job,intent,limits,meter,*,facts,observed,context_observa
         fcntl.flock(fd,fcntl.LOCK_EX)
         stamp=facts['stamp'];task=facts['task']
         if intent.get('task_ref')!=task:raise ValueError('Review publication has no exact native task')
+        author=author_closeout.author_intent(intent)
         targets=node_limits(root,job,settings=settings);duration=None
         if targets is not None:duration=_advice_duration(intent,limits)
         elif job['role']=='W' and job.get('search'):
@@ -3010,7 +3012,7 @@ def publish_review(root,job,intent,limits,meter,*,facts,observed,context_observa
             current_work=dict(tokens=consumed,seconds=duration,
                 calls=(facts.get('research_investment') or {}).get('total_calls')))
         investment=None;investment_notice=False
-        if job.get('research_strategy_version')==3:
+        if job.get('research_strategy_version')==3 and not author:
             chosen=supervision.policy(settings['supervision_policy']) if settings.get('supervision_policy') else None
             if chosen is not None and chosen['version'] in (2,3,4):
                 status=supervision.due(current_search,budget_fraction=fraction,policy=chosen,budget_facts=supervision_facts)
@@ -3038,20 +3040,21 @@ def publish_review(root,job,intent,limits,meter,*,facts,observed,context_observa
         # context observations, independently of legacy accounting targets.
         remaining=available_seconds
         context_max=((settings.get('worker_fragment_policy') or {}).get('max_context_windows')
-            if checkpoint.enabled_for_policy(job,settings=settings) else None)
+            if not author and checkpoint.enabled_for_policy(job,settings=settings) else None)
         progress_due=budget_notice.worker_progress_due(job,intent,active_seconds=duration,
             target_seconds=targets['max_seconds'] if targets else None,
             fragment_enabled=checkpoint.enabled_for_policy(job,settings=settings),
+            author=author,
             max_context_windows=context_max,context_observation=context_observation,
             context_handoff_version=(settings.get('worker_fragment_policy') or {}).get('context_handoff_version'))
-        ordinary_w=budget_notice.ordinary_worker(job,intent)
+        ordinary_w=budget_notice.ordinary_worker(job,intent,author=author)
         reason=('reserve_reached' if budget_limits.reached(available_seconds) or budget_limits.reached(available_tokens) else
             'worker_direction_review_due' if direction_review is not None else
             budget_notice.worker_context_reason(context_max,context_observation,version=(settings.get('worker_fragment_policy') or {}).get('context_handoff_version')) if context_max is not None and progress_due else
             'worker_progress_review_due' if progress_due else
-            'target_time_reached' if not ordinary_w and context_max is None and targets and duration>=targets['max_seconds'] else
-            'target_tokens_reached' if not ordinary_w and context_max is None and targets and consumed>=targets['max_observed_tokens'] else None)
-        projected_targets=None if ordinary_w else targets
+            'target_time_reached' if not author and not ordinary_w and context_max is None and targets and duration>=targets['max_seconds'] else
+            'target_tokens_reached' if not author and not ordinary_w and context_max is None and targets and consumed>=targets['max_observed_tokens'] else None)
+        projected_targets=None if ordinary_w or author else targets
         value=dict(version=experiments.ADMISSION_VERSION,stage_anchor=task,
             scope=facts['scope'],native_attempt=facts['native_attempt'],
             boot_id=stamp['boot_id'],observed_at=stamp['at_unix'],

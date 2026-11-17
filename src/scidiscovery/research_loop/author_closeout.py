@@ -608,14 +608,18 @@ def validate_intent(root, job, intent):
     return verify_intent(root, job, intent)[1]
 
 
-def turn_start_seconds(root, job, intent, *, permit):
-    """Cumulative previous_seconds at the start of the active scientific author turn."""
+def turn_start_budget(root, job, intent, *, permit):
+    """Load the cumulative time/token baseline once for this scientific author turn."""
     turn_attempt = 1 if permit.get('scope') == 'author_closeout_only' else permit['attempt']
-    if intent.get('attempt') == turn_attempt:
-        return intent['budget_slice']['previous_seconds']
-    turn_intent = c.read(c.regular(
+    turn_intent = intent if intent.get('attempt') == turn_attempt else c.read(c.regular(
         Path(root) / 'native-evidence' / f'{job["step"]:03d}' / 'continuations' / f'{turn_attempt:03d}' / 'native-intent.json'))
-    return turn_intent['budget_slice']['previous_seconds']
+    anchor = turn_intent['budget_slice']
+    return {field: anchor[field] for field in ('previous_seconds', 'previous_tokens')}
+
+
+def turn_start_seconds(root, job, intent, *, permit):
+    """Compatibility view of the active scientific author's cumulative time baseline."""
+    return turn_start_budget(root, job, intent, permit=permit)['previous_seconds']
 
 
 def load_intent_eligibility(root, job, intent, *, verified=None, input_policy=None):

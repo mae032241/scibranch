@@ -60,6 +60,7 @@ def ordinary_worker(job, intent, *, author=False, final_return=False):
     """Identify ordinary W advice without changing an accepted scope or grant."""
     return (job.get('role') == 'W' and not author and not final_return
         and intent.get('continuation_kind') != 'author_closeout'
+        and intent.get('author_closeout') is None
         and (intent.get('budget_slice') or {}).get('final_return') is None
         and not intent.get('output_repair') and not intent.get('work_repair')
         and not job.get('formal_review')
@@ -74,6 +75,7 @@ def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, t
     """Render only already-loaded observations; unknown usage is never zero."""
     if dimension not in {'token', 'time'}:
         raise ValueError('Unknown budget advice dimension')
+    author = author or intent.get('continuation_kind') == 'author_closeout' or intent.get('author_closeout') is not None
     ordinary_w = ordinary_worker(job, intent, author=author, final_return=final_return)
     if ordinary_w:
         # Accepted node anchors remain accounting facts. W's cumulative token
@@ -180,6 +182,7 @@ def _worker_progress_eligible(job, intent, *, fragment_enabled=False, author=Fal
     """Preserve the accepted cadence scope independently of its observations."""
     return (fragment_enabled and job.get('role') == 'W' and not author and not final_return
         and intent.get('continuation_kind') != 'author_closeout'
+        and intent.get('author_closeout') is None
         and (intent.get('budget_slice') or {}).get('final_return') is None
         and not job.get('formal_review') and job.get('purpose') != 'closeout'
         and not job.get('final_report') and not job.get('final_only'))

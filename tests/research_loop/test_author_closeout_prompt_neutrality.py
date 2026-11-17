@@ -80,7 +80,9 @@ def test_author_closeout_prompt_defers_requirement_judgment_to_worker(tmp_path, 
                 limits=nodes[role], usage_observed=True)))
     monkeypatch.setattr(execution, 'records', lambda root, step: chain if step == 1 else [execution.origin(root, step)])
     monkeypatch.setattr(author_closeout, 'load_intent_eligibility',
-        lambda *args, **kwargs: (dict(max_tokens=1000, max_seconds=60), None))
+        lambda *args, **kwargs: (dict(max_tokens=1000, max_seconds=60,
+            scope='author_closeout_only' if attempt == 1 else 'author_closeout_successor_only',
+            attempt=attempt), None))
 
     prompts = []
 
@@ -152,3 +154,29 @@ def test_author_closeout_prompt_defers_requirement_judgment_to_worker(tmp_path, 
         assert '1000' in prompt and '60' in prompt
     if review:assert 'Do not edit the subject' in prompt
     assert (work / 'artifacts/retained-evidence.txt').read_text() == evidence
+
+
+@pytest.mark.parametrize('context_mode',['new_context','same_session'])
+@pytest.mark.parametrize('author_turn',[False,True])
+def test_automatic_recovery_render_points_new_context_to_frozen_brief(tmp_path,context_mode,author_turn):
+    public=tmp_path/'public';public.mkdir()
+    goal=public/'objective.md';goal.write_text('Continue the original scientific task from retained evidence.')
+    root=tmp_path/'instance'
+    controller.prepare(root,goal,public,['captured-native'],max_tokens=10000,max_seconds=120,
+        max_steps=4,model='fixture-no-model',reasoning_effort='high',search_policy=None)
+    job=c.build_job(root,1,'W',[])
+    task=c.read(c.workspace(root,1)/'science-task.json')
+    intent=dict(continuation_kind='automatic_recovery',context_mode=context_mode)
+    author=None
+    if author_turn:
+        intent['author_closeout']={}
+        author=dict(facts='work/author-closeout-science.json',
+            limits=dict(max_observed_tokens=1000,max_seconds=60))
+    backend=native.backends.selected(c.settings(root))
+    prompt,_,schema=native.render_scientific_request(job,task,intent,backend_name=backend.name,
+        instruction_transport=backend.instruction_transport,author=author)
+    assert (native.NEW_CONTEXT_INSTRUCTION in prompt) is (context_mode=='new_context')
+    assert 'decision' in schema['properties']['stage_intent']['enum']
+    if author_turn:
+        assert 'stage_intent=decision; no consultation, handoff or continued work' in prompt
+        assert 'no experiment/training/refinement/submission/replay/backend query/collection' in prompt

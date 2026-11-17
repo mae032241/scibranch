@@ -29,19 +29,24 @@ def review(state=None, fraction=.3, *, job=None, intent=None):
     (dict(role='W'),dict(output_repair=True)),
     (dict(role='W'),dict(work_repair=True)),
     (dict(role='W'),dict(continuation_kind='author_closeout')),
+    *[(dict(role='W'),dict(continuation_kind=kind,author_closeout={}))
+        for kind in ('automatic_recovery','reentry','repair')],
     (dict(role='W'),dict(budget_slice=dict(final_return={}))),
 ])
 def test_direction_checkpoint_preserves_special_scopes(job,intent):
     assert review(job=job,intent=intent) is None
 
 
-def test_one_current_cut_publishes_both_admission_pause_and_w_advice(tmp_path,monkeypatch):
+@pytest.mark.parametrize('author_kind',[None,'author_closeout','automatic_recovery','reentry','repair'])
+@pytest.mark.parametrize('mode',['review','notice'])
+@pytest.mark.parametrize('context_due',[False,True])
+def test_one_current_cut_publishes_both_admission_pause_and_w_advice(tmp_path,monkeypatch,author_kind,mode,context_due):
     settings=dict(managed_admission_version=experiments.ADMISSION_VERSION,
         max_tokens=1000,max_seconds=1000,search_policy={},
-        supervision_policy=supervision.DEFAULT_POLICY,
+        supervision_policy=dict(supervision.DEFAULT_POLICY,mode=mode),
         supervision_budget_basis=dict(max_tokens=1000,max_seconds=1000),
         worker_fragment_policy=dict(context='same_session',max_context_windows=2,context_handoff_version=2))
-    job=dict(step=1,role='W',managed_admission_version=experiments.ADMISSION_VERSION)
+    job=dict(step=1,role='W',research_strategy_version=3,managed_admission_version=experiments.ADMISSION_VERSION)
     contracts.write(tmp_path/'jobs/001.json',job)
     task=contracts.record_ref(tmp_path/'jobs/001.json')
     record=tmp_path/'native-record';record.mkdir()
@@ -50,7 +55,8 @@ def test_one_current_cut_publishes_both_admission_pause_and_w_advice(tmp_path,mo
     work=tmp_path/'node';(work/'work').mkdir(parents=True)
     class Head(dict):
         base=settings
-    head=Head(search=dict(supervision=supervision.authored_question_revision(supervision.empty(),True),last_w=None))
+    head=Head(search=dict(supervision=supervision.authored_question_revision(
+        supervision.empty(settings['supervision_policy']),True),last_w=None))
     def forbidden(*args,**kwargs):pytest.fail('Advice consumer reopened its producer facts')
     monkeypatch.setattr(accepted_budget,'read',forbidden)
     monkeypatch.setattr(accepted_budget,'usage',forbidden)
@@ -66,23 +72,40 @@ def test_one_current_cut_publishes_both_admission_pause_and_w_advice(tmp_path,mo
     monkeypatch.setattr(execution,'records',lambda root,step:[record])
     monkeypatch.setattr(execution,'identity',lambda root,step:'original-native')
     monkeypatch.setattr(checkpoint,'enabled_for_policy',lambda job,**kwargs:True)
-    observation=dict(context_windows=dict(coverage='live',windows_started=1))
+    observation=dict(context_windows=dict(coverage='live',windows_started=3 if context_due else 1),
+        context=dict(status='last_reported',total_tokens=80,model_context_window=100,
+            current_window=True,observed_at=123.))
     facts=dict(settings=settings,head=head,stamp=budget.clock_stamp(),task=task,
         scope=dict(stage='original'),native_attempt=dict(number=0,execution_key='original-native'),
         final_return=None,closeout_preparation_seconds=None,
         shared=dict(observed_tokens=300,accounted_tokens=300,unknown_steps=[]))
     limits=dict(max_tokens=1000,max_seconds=1000,seconds_remaining=1000,consumed_seconds=0,advance_seconds=0)
-    budget.write_node_hint(tmp_path,job,dict(task_ref=task),limits,
+    intent=dict(task_ref=task,budget_slice=dict(previous_tokens=0,previous_seconds=0.))
+    if author_kind:
+        intent.update(continuation_kind=author_kind,author_closeout={})
+    budget.write_node_hint(tmp_path,job,intent,limits,
         dict(input_tokens=300,cached_input_tokens=0,output_tokens=0),facts=facts,observed=True,
         context_observation=observation)
     published=contracts.read(tmp_path/'host-runtime/experiment-control/001/review.json')
     hint=contracts.read(work/'work/budget-status.json')
-    assert published['pending'] and published['reason']=='worker_direction_review_due'
-    assert published['direction_review']==hint['direction_review']
-    assert hint['direction_review']['cutoff']['total_rounds']==0
-    assert hint['worker_context_windows']['windows_started']==1
-    assert hint['closeout_notices']['review']['text']==budget_notice.WORKER_REFLECTION_TEXT
-    assert 'independent A' in hint['instruction'] and 'never replay' in hint['instruction']
+    if author_kind:
+        assert not published['pending'] and published['reason'] is None
+        assert 'direction_review' not in published and 'direction_review' not in hint
+        assert 'worker_context_windows' not in hint and 'research_investment' not in hint
+        assert 'closeout_notices' not in hint
+        assert 'author token target is soft' in hint['instruction']
+        assert 'fresh W' not in hint['instruction'] and 'independent A' not in hint['instruction']
+    else:
+        assert hint['worker_context_windows']['windows_started']==(3 if context_due else 1)
+        if mode=='review':
+            assert published['pending'] and published['reason']=='worker_direction_review_due'
+            assert published['direction_review']==hint['direction_review']
+            assert hint['direction_review']['cutoff']['total_rounds']==0
+            assert hint['closeout_notices']['review']['text']==budget_notice.WORKER_REFLECTION_TEXT
+            assert 'independent A' in hint['instruction'] and 'never replay' in hint['instruction']
+        else:
+            assert hint['research_investment']['mode']=='notice'
+        assert ('progress' in hint.get('closeout_notices',{})) is context_due
     assert len((work/'work/budget-status.json').read_bytes())<=4096
 
 

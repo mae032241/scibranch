@@ -191,10 +191,12 @@ def test_recovered_author_closeout_wall_limit_retains_turn_start_seconds(tmp_pat
         budget_slice=dict(base_slice, previous_seconds=18.0, previous_tokens=180))
 
     assert author.turn_start_seconds(root, job, intent1, permit=permit1) == 0.0
-    start2 = author.turn_start_seconds(root, job, intent2, permit=permit1)
-    assert start2 == 0.0
+    baseline2 = author.turn_start_budget(root, job, intent2, permit=permit1)
+    start2 = baseline2['previous_seconds']
+    assert baseline2 == dict(previous_seconds=0.0, previous_tokens=0)
     assert author.turn_start_seconds(root, job, intent3, permit=permit2) == 15.0
-    assert author.turn_start_seconds(root, job, intent4, permit=permit2) == 15.0
+    baseline4 = author.turn_start_budget(root, job, intent4, permit=permit2)
+    assert baseline4 == dict(previous_seconds=15.0, previous_tokens=150)
 
     current_duration = [8.0]
     monkeypatch.setattr(budget, '_node_duration', lambda *a, **kw: current_duration[0])
@@ -210,14 +212,18 @@ def test_recovered_author_closeout_wall_limit_retains_turn_start_seconds(tmp_pat
         native_attempt=dict(number=2,
             execution_key=c.record_ref(origin / 'continuations/002/native-intent.json')),
         research_investment=None, final_return=None, closeout_preparation_seconds=None)
+    shared_before = dict(facts['shared'])
     # The advice publisher and native deadline receive the same cumulative
     # observation, including the four seconds spent before transport recovery.
     limits['advance_seconds'] = (intent2['budget_slice']['advance_seconds']
         + current_duration[0] - intent2['budget_slice']['previous_seconds'])
 
     budget.write_node_hint(root, job, intent2, limits, meter, facts=facts, observed=True,
-        author_limits=author_limits, author_start_seconds=start2)
+        author_limits=author_limits, author_start_seconds=start2,
+        author_start_tokens=baseline2['previous_tokens'])
     hint_mid = c.read(work / 'work/budget-status.json')
+    assert hint_mid['observed_tokens_lower_bound'] == 100
+    assert facts['shared'] == shared_before
     assert hint_mid['active_seconds'] == pytest.approx(8.0)
     assert hint_mid['current_work_active_seconds_available'] == pytest.approx(2.0)
     view_mid = native._shared_view_context(root, job, intent2, limits,
@@ -228,7 +234,8 @@ def test_recovered_author_closeout_wall_limit_retains_turn_start_seconds(tmp_pat
     limits['advance_seconds'] = (intent2['budget_slice']['advance_seconds']
         + current_duration[0] - intent2['budget_slice']['previous_seconds'])
     budget.write_node_hint(root, job, intent2, limits, meter, facts=facts, observed=True,
-        author_limits=author_limits, author_start_seconds=start2)
+        author_limits=author_limits, author_start_seconds=start2,
+        author_start_tokens=baseline2['previous_tokens'])
     hint_end = c.read(work / 'work/budget-status.json')
     assert hint_end['active_seconds'] == pytest.approx(10.1)
     assert hint_end['current_work_active_seconds_available'] == 0.0
@@ -236,3 +243,16 @@ def test_recovered_author_closeout_wall_limit_retains_turn_start_seconds(tmp_pat
     with pytest.raises(TimeoutError, match='hard deadline reached'):
         native._shared_view_context(root, job, intent2, limits,
             author_permit=permit1, author_start_seconds=start2)
+
+    # An explicitly authorized successor starts an independent author target,
+    # retaining all cumulative usage in the same shared accounting cut.
+    limits['advance_seconds'] = intent4['budget_slice']['advance_seconds'] + 4.0
+    budget.write_node_hint(root, job, intent4, limits, meter, facts=facts, observed=True,
+        author_limits=dict(max_observed_tokens=400, max_seconds=20),
+        author_start_seconds=baseline4['previous_seconds'],
+        author_start_tokens=baseline4['previous_tokens'])
+    successor_hint = c.read(work / 'work/budget-status.json')
+    assert successor_hint['observed_tokens_lower_bound'] == 80
+    assert successor_hint['active_seconds'] == pytest.approx(7.0)
+    assert facts['shared'] == shared_before
+    assert successor_hint['shared_observed_tokens_remaining_upper_bound'] == hint_mid['shared_observed_tokens_remaining_upper_bound']
