@@ -451,3 +451,338 @@ def test_readonly_original_native_home_stops_before_any_transport(batch, monkeyp
     assert checked['launch_ready'] is False and checked['native_home_checked'] is True
     assert checked['ready_scope'] == 'launch_preflight'
     batch.command.assert_not_awaited()
+
+
+def _multi_document(tmp_path, case_specs, mode='native'):
+    path, _ = _document(tmp_path, mode)
+    document = json.loads(path.read_text())
+    base_case = document['cases'][0]
+    document['cases'] = [
+        dict(base_case, id=case_id, trial_name=trial_name)
+        for case_id, trial_name in case_specs
+    ]
+    path.write_text(json.dumps(document))
+    return path, document
+
+
+def _mock_trial_creator(created, *, fail_trials=(), ungraded_trials=(), on_run=None):
+    async def create(config):
+        created.append(config.trial_name)
+        result_path = Path(config.trials_dir) / config.trial_name / 'result.json'
+        verifier_session = config.trial_name + '__verifier__trial'
+
+        async def run():
+            if on_run is not None:
+                await on_run(config)
+            if config.trial_name in fail_trials:
+                raise RuntimeError('single trial boom: ' + config.trial_name)
+            result_path.parent.mkdir(parents=True, exist_ok=True)
+            if config.trial_name not in ungraded_trials:
+                ready_path = result_path.parent / 'agent/native-codex/task-first-ready.json'
+                ready_path.parent.mkdir(parents=True, exist_ok=True)
+                ready_path.write_text(json.dumps(dict(
+                    call_id='0' * 32, server='original_task', tool='task_exec',
+                    cleanup_confirmed=True, returncode=0, confirmed_at=1.0)))
+            verifier = None if config.trial_name in ungraded_trials else dict(rewards=dict(reward=1.0))
+            result_path.write_text(json.dumps(dict(
+                trial_name=config.trial_name, started_at='2026-01-01T00:00:00Z',
+                finished_at='2026-01-01T00:00:02Z', verifier_result=verifier)))
+            return SimpleNamespace(exception_info=None)
+
+        return SimpleNamespace(
+            config=config,
+            agent_environment=SimpleNamespace(session_id=config.trial_name + '__env'),
+            agent_timeout_sec=config.agent.override_timeout_sec,
+            id='call-' + config.trial_name,
+            paths=SimpleNamespace(result_path=result_path),
+            run=run,
+            _artifact_handler=SimpleNamespace(upload_artifacts=AsyncMock()),
+            _separate_verifier_session_id=lambda key, vs=verifier_session: vs)
+
+    return AsyncMock(side_effect=create)
+
+
+def test_cleaned_single_case_infra_error_does_not_abort_independent_cases(batch, monkeypatch, tmp_path):
+    import csv
+
+    path, document = _multi_document(tmp_path, [
+        ('case-exc', 'trial-exc'),
+        ('case-ungraded', 'trial-ungraded'),
+        ('case-graded', 'trial-graded'),
+    ], mode='native')
+    run_root = Path(document['run_root'])
+    run_root.mkdir()
+    _cached_host(batch, monkeypatch, document)
+    monkeypatch.setattr(batch, 'cached_constructor_identity', lambda *a, **k: nullcontext())
+    monkeypatch.setattr(batch, 'confirm_kernel_probe_cleanup', lambda *a: True)
+
+    created = []
+    monkeypatch.setattr(batch.Trial, 'create', _mock_trial_creator(
+        created, fail_trials={'trial-exc'}, ungraded_trials={'trial-ungraded'}))
+
+    assert asyncio.run(batch.main(['--config', str(path)])) == 1
+    assert created == ['trial-exc', 'trial-ungraded', 'trial-graded']
+    summary = json.loads((run_root / 'summary.json').read_text())
+    assert [row['status'] for row in summary['cases']] == ['infra_error', 'infra_error', 'graded']
+    assert summary['cases'][0]['infra_exception'] == [
+        dict(exception_type='RuntimeError', exception_message='single trial boom: trial-exc')]
+    assert summary['cases'][2]['scientific_reward'] == {'reward': 1.0}
+    with (run_root / 'summary.csv').open() as stream:
+        csv_rows = list(csv.DictReader(stream))
+    assert [row['status'] for row in csv_rows] == ['infra_error', 'infra_error', 'graded']
+    assert json.loads((run_root / 'case-exc/cleanup.json').read_text())['cleanup_confirmed'] is True
+    assert json.loads((run_root / 'case-exc/launcher-terminal.json').read_text()) == dict(
+        returncode=None, outer_interrupted=False)
+    assert json.loads((run_root / 'case-graded/launcher-terminal.json').read_text())['returncode'] == 0
+
+
+def test_all_graded_batch_returns_zero(batch, monkeypatch, tmp_path):
+    path, document = _multi_document(tmp_path, [
+        ('case-one', 'trial-one'),
+        ('case-two', 'trial-two'),
+    ], mode='native')
+    run_root = Path(document['run_root'])
+    run_root.mkdir()
+    _cached_host(batch, monkeypatch, document)
+    monkeypatch.setattr(batch, 'cached_constructor_identity', lambda *a, **k: nullcontext())
+    monkeypatch.setattr(batch, 'confirm_kernel_probe_cleanup', lambda *a: True)
+
+    created = []
+    monkeypatch.setattr(batch.Trial, 'create', _mock_trial_creator(created))
+    assert asyncio.run(batch.main(['--config', str(path)])) == 0
+    assert created == ['trial-one', 'trial-two']
+    summary = json.loads((run_root / 'summary.json').read_text())
+    assert [row['status'] for row in summary['cases']] == ['graded', 'graded']
+
+
+def test_unconfirmed_cleanup_blocks_only_conflicting_cases_and_isolates_independent_cases(batch, monkeypatch, tmp_path):
+    path, document = _multi_document(tmp_path, [
+        ('case-unclean', 'trial-unclean'),
+        ('case-dup-root', 'trial-dup-root'),
+        ('case-shared-session', 'trial-shared-session'),
+        ('case-independent', 'trial-independent'),
+    ], mode='native')
+    run_root = Path(document['run_root'])
+    run_root.mkdir()
+    loaded_doc, loaded_jobs = batch.load_plan(path)
+    loaded_jobs[1]['case_root'] = str(Path(loaded_jobs[0]['case_root']) / '.')
+    loaded_jobs[1]['config_path'] = str(Path(loaded_jobs[0]['case_root']) / 'trial.json')
+    shared_session = next(iter(loaded_jobs[0]['roles']))
+    loaded_jobs[2]['roles'][shared_session] = dict(next(iter(loaded_jobs[0]['roles'].values())))
+
+    monkeypatch.setattr(batch, 'load_plan', lambda p: (loaded_doc, loaded_jobs))
+    _cached_host(batch, monkeypatch, loaded_doc)
+    monkeypatch.setattr(batch, 'cached_constructor_identity', lambda *a, **k: nullcontext())
+    monkeypatch.setattr(batch, 'confirm_kernel_probe_cleanup', lambda *a: True)
+
+    created = []
+
+    async def resources(session):
+        if session == shared_session and created == ['trial-unclean']:
+            return dict(containers=['leftover-container'], networks=[], volumes=[])
+        return dict(containers=[], networks=[], volumes=[])
+
+    original_write_json = batch.write_json
+    terminal_writes = []
+
+    def tracking_write_json(target, value):
+        if Path(target).name == 'launcher-terminal.json':
+            terminal_writes.append(Path(target))
+        return original_write_json(target, value)
+
+    monkeypatch.setattr(batch, 'write_json', tracking_write_json)
+    monkeypatch.setattr(batch, 'project_resources', AsyncMock(side_effect=resources))
+    monkeypatch.setattr(batch.Trial, 'create', _mock_trial_creator(created, fail_trials={'trial-unclean'}))
+
+    assert asyncio.run(batch.main(['--config', str(path)])) == 1
+    assert created == ['trial-unclean', 'trial-independent']
+    summary = json.loads((run_root / 'summary.json').read_text())
+    assert [row['status'] for row in summary['cases']] == ['infra_error', 'infra_error', 'infra_error', 'graded']
+    assert summary['cases'][0]['infra_exception'][0]['exception_message'] == (
+        'exact cleanup unconfirmed; reconcile original call without retry')
+    assert summary['cases'][1]['infra_exception'][0]['exception_type'] == 'ResourceConflictError'
+    assert 'case_root:' in summary['cases'][1]['infra_exception'][0]['exception_message']
+    assert summary['cases'][2]['infra_exception'][0]['exception_type'] == 'ResourceConflictError'
+    assert ('session:' + shared_session) in summary['cases'][2]['infra_exception'][0]['exception_message']
+    assert summary['cases'][3]['scientific_reward'] == {'reward': 1.0}
+    assert terminal_writes.count(run_root / 'case-unclean/launcher-terminal.json') == 1
+    assert json.loads((run_root / 'case-unclean/launcher-terminal.json').read_text()) == dict(
+        returncode=None, outer_interrupted=False)
+    assert json.loads((run_root / 'case-shared-session/launcher-terminal.json').read_text()) == dict(
+        returncode=None, outer_interrupted=False)
+    assert not (run_root / 'case-shared-session/launch.json').exists()
+
+
+@pytest.mark.parametrize('trigger', ['cancelled_error', 'task_cancelled', 'sigterm'])
+def test_outer_cancellation_or_sigterm_aborts_batch_and_leaves_later_cases_not_started(
+        batch, monkeypatch, tmp_path, trigger):
+    import os
+    import signal
+
+    path, document = _multi_document(tmp_path, [
+        ('case-first', 'trial-first'),
+        ('case-second', 'trial-second'),
+    ], mode='native')
+    run_root = Path(document['run_root'])
+    run_root.mkdir()
+    _cached_host(batch, monkeypatch, document)
+    monkeypatch.setattr(batch, 'cached_constructor_identity', lambda *a, **k: nullcontext())
+    monkeypatch.setattr(batch, 'confirm_kernel_probe_cleanup', lambda *a: True)
+
+    created = []
+
+    async def interrupt(config):
+        if trigger == 'sigterm':
+            os.kill(os.getpid(), signal.SIGTERM)
+            await asyncio.sleep(10)
+        if trigger == 'task_cancelled':
+            asyncio.current_task().cancel()
+            await asyncio.sleep(0)
+        raise asyncio.CancelledError('outer cancel')
+
+    monkeypatch.setattr(batch.Trial, 'create', _mock_trial_creator(created, on_run=interrupt))
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(batch.main(['--config', str(path)]))
+    assert created == ['trial-first']
+    summary = json.loads((run_root / 'summary.json').read_text())
+    assert [row['status'] for row in summary['cases']] == ['infra_error', 'not_started']
+    assert summary['cases'][0]['infra_exception'][0]['exception_type'] == 'CancelledError'
+    assert json.loads((run_root / 'case-first/launcher-terminal.json').read_text()) == dict(
+        returncode=None, outer_interrupted=True)
+    assert not (run_root / 'case-second').exists()
+
+
+@pytest.mark.parametrize('cleanup_failure', ['unconfirmed', 'timeout'])
+def test_outer_cancellation_with_unconfirmed_cleanup_still_aborts_batch(
+        batch, monkeypatch, tmp_path, cleanup_failure):
+    path, document = _multi_document(tmp_path, [
+        ('case-first', 'trial-first'),
+        ('case-second', 'trial-second'),
+    ], mode='native')
+    run_root = Path(document['run_root'])
+    run_root.mkdir()
+    _cached_host(batch, monkeypatch, document)
+    monkeypatch.setattr(batch, 'cached_constructor_identity', lambda *a, **k: nullcontext())
+    monkeypatch.setattr(batch, 'confirm_kernel_probe_cleanup', lambda *a: False)
+
+    created = []
+
+    async def resources(session):
+        if created and cleanup_failure == 'timeout':
+            await asyncio.wait_for(asyncio.Event().wait(), timeout=0.001)
+        return dict(containers=[], networks=[], volumes=[])
+
+    monkeypatch.setattr(batch, 'project_resources', AsyncMock(side_effect=resources))
+
+    async def interrupt(config):
+        raise asyncio.CancelledError('outer cancel')
+
+    monkeypatch.setattr(batch.Trial, 'create', _mock_trial_creator(created, on_run=interrupt))
+    expected = RuntimeError if cleanup_failure == 'unconfirmed' else TimeoutError
+    with pytest.raises(expected):
+        asyncio.run(batch.main(['--config', str(path)]))
+    assert created == ['trial-first']
+    summary = json.loads((run_root / 'summary.json').read_text())
+    assert [row['status'] for row in summary['cases']] == ['infra_error', 'not_started']
+    assert json.loads((run_root / 'case-first/launcher-terminal.json').read_text()) == dict(
+        returncode=None, outer_interrupted=True)
+    assert not (run_root / 'case-second').exists()
+
+
+@pytest.mark.parametrize('trial_failed', [False, True])
+def test_real_cleanup_timeout_retains_cancelled_context_and_continues_independent_cases(
+        batch, monkeypatch, tmp_path, trial_failed):
+    path, document = _multi_document(tmp_path, [
+        ('case-timeout', 'trial-timeout'),
+        ('case-conflict', 'trial-conflict'),
+        ('case-independent', 'trial-independent'),
+    ])
+    run_root = Path(document['run_root'])
+    run_root.mkdir()
+    loaded_document, jobs = batch.load_plan(path)
+    shared_session = next(iter(jobs[0]['roles']))
+    jobs[1]['roles'][shared_session] = dict(jobs[0]['roles'][shared_session])
+    monkeypatch.setattr(batch, 'load_plan', lambda path: (loaded_document, jobs))
+    _cached_host(batch, monkeypatch, loaded_document)
+    monkeypatch.setattr(batch, 'cached_constructor_identity', lambda *a, **k: nullcontext())
+    monkeypatch.setattr(batch, 'confirm_kernel_probe_cleanup', lambda *a: True)
+    created, timeouts, timeout_contexts, originals = [], [], [], {}
+
+    async def resources(session):
+        if session == shared_session and created == ['trial-timeout']:
+            for name in ('launch.json', 'original-call.json', 'trial.json'):
+                original = run_root / 'case-timeout' / name
+                originals[original] = original.read_bytes()
+            try:
+                # wait_for itself creates the CancelledError context; this is
+                # the same exception shape as a timed-out native command.
+                await asyncio.wait_for(asyncio.Event().wait(), timeout=0.001)
+            except TimeoutError as error:
+                timeouts.append(error)
+                timeout_contexts.append(error.__context__)
+                raise
+        return dict(containers=[], networks=[], volumes=[])
+
+    monkeypatch.setattr(batch, 'project_resources', AsyncMock(side_effect=resources))
+    monkeypatch.setattr(batch.Trial, 'create', _mock_trial_creator(created,
+        fail_trials={'trial-timeout'} if trial_failed else ()))
+
+    assert asyncio.run(batch.main(['--config', str(path)])) == 1
+    assert len(timeouts) == 1
+    assert isinstance(timeout_contexts[0], asyncio.CancelledError)
+    assert timeouts[0].__cause__ is timeout_contexts[0]
+    if trial_failed:
+        # Propagating cleanup failure while handling the original trial error
+        # replaces context; the wait_for cancellation remains the explicit cause.
+        assert isinstance(timeouts[0].__context__, RuntimeError)
+        assert str(timeouts[0].__context__) == 'single trial boom: trial-timeout'
+    else:
+        assert timeouts[0].__context__ is timeout_contexts[0]
+    assert not getattr(timeouts[0], 'outer_interrupted', False)
+    assert created == ['trial-timeout', 'trial-independent']
+    summary = json.loads((run_root / 'summary.json').read_text())['cases']
+    assert [row['status'] for row in summary] == ['infra_error', 'infra_error', 'graded']
+    assert summary[0]['infra_exception'][0]['exception_type'] == 'TimeoutError'
+    assert summary[1]['infra_exception'][0]['exception_type'] == 'ResourceConflictError'
+    assert 'session:' + shared_session in summary[1]['infra_exception'][0]['exception_message']
+    assert json.loads((run_root / 'case-timeout/launcher-terminal.json').read_text()) == dict(
+        returncode=None, outer_interrupted=False)
+    assert not (run_root / 'case-conflict/launch.json').exists()
+    assert all(path.read_bytes() == original for path, original in originals.items())
+    assert json.loads((run_root / 'case-timeout/launch.json').read_text())['no_automatic_resubmission']
+    assert all(row['max_seconds'] == document['budget']['max_seconds'] for row in summary)
+
+
+def test_task_cancellation_during_shielded_cleanup_aborts_batch(batch, monkeypatch, tmp_path):
+    path, document = _multi_document(tmp_path, [
+        ('case-first', 'trial-first'),
+        ('case-second', 'trial-second'),
+    ])
+    run_root = Path(document['run_root'])
+    run_root.mkdir()
+    _cached_host(batch, monkeypatch, document)
+    monkeypatch.setattr(batch, 'cached_constructor_identity', lambda *a, **k: nullcontext())
+    monkeypatch.setattr(batch, 'confirm_kernel_probe_cleanup', lambda *a: True)
+    created = []
+    parent = None
+
+    async def resources(session):
+        if created == ['trial-first']:
+            parent.cancel()
+        return dict(containers=[], networks=[], volumes=[])
+
+    async def run():
+        nonlocal parent
+        parent = asyncio.current_task()
+        return await batch.main(['--config', str(path)])
+
+    monkeypatch.setattr(batch, 'project_resources', AsyncMock(side_effect=resources))
+    monkeypatch.setattr(batch.Trial, 'create', _mock_trial_creator(created))
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(run())
+    assert created == ['trial-first']
+    summary = json.loads((run_root / 'summary.json').read_text())['cases']
+    assert [row['status'] for row in summary] == ['infra_error', 'not_started']
+    assert json.loads((run_root / 'case-first/cleanup.json').read_text())['cleanup_confirmed']
+    assert json.loads((run_root / 'case-first/launcher-terminal.json').read_text())['outer_interrupted']
+    assert not (run_root / 'case-second').exists()

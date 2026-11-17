@@ -334,7 +334,7 @@ async def launch_case(job):
         stopped.add(id(environment))
         return value
     DockerEnvironment.start, DockerEnvironment.stop = start, stop
-    trial, result, original_upload = None, None, None
+    trial, result, original_upload, caught = None, None, None, None
     started = time.monotonic()
     try:
         with cached_constructor_identity(roles, probe_records=probes,
@@ -351,6 +351,9 @@ async def launch_case(job):
                 artifact_declarations=job['artifacts'], verifier_seconds=job['verifier_seconds']))
             original_upload = bind_artifact_receipt(trial, job)
             result = await trial.run()
+    except BaseException as error:
+        caught = error
+        raise
     finally:
         if original_upload is not None:
             trial._artifact_handler.upload_artifacts = original_upload
@@ -373,12 +376,29 @@ async def launch_case(job):
                 clean = await asyncio.shield(cleaning)
             except asyncio.CancelledError:
                 clean = await cleaning
+                raise
+            if not clean:
+                err = RuntimeError('exact cleanup unconfirmed; reconcile original call without retry')
+                err.cleanup_confirmed = False
+                raise err
+        except BaseException as error:
+            if isinstance(caught, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
+                error.outer_interrupted = True
+            raise
         finally:
             DockerEnvironment.start, DockerEnvironment.stop = original_start, original_stop
-        if not clean:
-            raise RuntimeError('exact cleanup unconfirmed; reconcile original call without retry')
+        if caught is not None:
+            try:
+                caught.cleanup_confirmed = True
+            except AttributeError:
+                pass
     return dict(returncode=0 if result is not None else None, runner_seconds=time.monotonic() - started,
                 outer_interrupted=False)
+
+
+def _job_conflict_keys(job):
+    return {'case_root:' + str(Path(job['case_root']).resolve()),
+        *('session:' + session for session in job['roles'])}
 
 
 async def main(argv=None):
@@ -409,8 +429,23 @@ async def main(argv=None):
     publish_summary(root, rows)
     loop, current = asyncio.get_running_loop(), asyncio.current_task()
     loop.add_signal_handler(signal.SIGTERM, current.cancel)
+    uncleaned_resources: set[str] = set()
     try:
         for index, job in enumerate(jobs):
+            case_root = Path(job['case_root'])
+            overlapping = sorted(_job_conflict_keys(job) & uncleaned_resources)
+            if overlapping:
+                row = initial_row(job)
+                row.update(status='infra_error', infra_exception=[dict(
+                    exception_type='ResourceConflictError',
+                    exception_message='uncleaned prior case shares resource: ' + ', '.join(overlapping))])
+                if not (case_root / 'launch.json').exists() and not (case_root / 'launcher-terminal.json').exists():
+                    case_root.mkdir(mode=0o700, exist_ok=True)
+                    write_json(case_root / 'launcher-terminal.json', dict(returncode=None, outer_interrupted=False))
+                rows[index] = row
+                publish_summary(root, rows)
+                print('Completed ' + job['case'] + ': ' + row['status'], flush=True)
+                continue
             rows[index]['status'] = 'running'
             publish_summary(root, rows)
             print('Starting ' + job['trial_name'], flush=True)
@@ -418,23 +453,31 @@ async def main(argv=None):
                 terminal = await launch_case(job)
                 row = summarize(job, terminal)
             except BaseException as error:
-                terminal = dict(returncode=None, outer_interrupted=True)
+                outer = (isinstance(error, (asyncio.CancelledError, KeyboardInterrupt, SystemExit))
+                    or current.cancelling() > 0 or getattr(error, 'outer_interrupted', False))
+                terminal = dict(returncode=None, outer_interrupted=outer)
                 row = initial_row(job)
                 row.update(status='infra_error', infra_exception=[dict(
                     exception_type=type(error).__name__, exception_message=str(error))])
-                write_json(Path(job['case_root']) / 'launcher-terminal.json', terminal)
+                case_root.mkdir(mode=0o700, exist_ok=True)
+                terminal_path = case_root / 'launcher-terminal.json'
+                if outer or not terminal_path.exists():
+                    write_json(terminal_path, terminal)
                 rows[index] = row
                 publish_summary(root, rows)
-                raise
-            write_json(Path(job['case_root']) / 'launcher-terminal.json', terminal)
+                if outer:
+                    raise
+                if getattr(error, 'cleanup_confirmed', False) is not True:
+                    uncleaned_resources |= _job_conflict_keys(job)
+                print('Completed ' + job['case'] + ': ' + row['status'], flush=True)
+                continue
+            write_json(case_root / 'launcher-terminal.json', terminal)
             rows[index] = row
             publish_summary(root, rows)
             print('Completed ' + job['case'] + ': ' + row['status'], flush=True)
-            if row['status'] != 'graded':
-                return 1
     finally:
         loop.remove_signal_handler(signal.SIGTERM)
-    return 0
+    return 0 if all(item['status'] == 'graded' for item in rows) else 1
 
 
 if __name__ == '__main__':
