@@ -926,6 +926,143 @@ def test_missing_output_repair_keeps_retained_session_after_operator_cap(tmp_pat
     assert {path:path.read_bytes() for path in originals}==originals
 
 
+def complete_recovered_output_repair(root, job, intent, *, invalid_output=False):
+    """Write a stopped mechanical successor, then use real acceptance/publication."""
+    record=execution.origin(root,job['step'])/'continuations'/f'{intent["attempt"]:03d}'
+    binding=c.record_ref(record/'native-intent.json')
+    for name in ('runner-process.json','native-process.json'):
+        c.write(record/name,dict(task_ref=binding,boot_id=budget.clock_stamp()['boot_id'],
+            pid=999999997,start_ticks=3,pgid=999999997,sid=999999997,ppid=1))
+    payload=dict(summary='Recovered response retains the missing-draft limitation.',
+        scientific_result='No scientific result is inferred from the missing original draft.',
+        limitations=['The original response draft is unavailable; this is a mechanical fixture.'],
+        implementation_selection=None)
+    if job['role']=='W':
+        payload.update(stage_intent='decision',mechanism_findings=None,
+            candidate_nominations=None,consultation_question=None)
+    else:
+        payload.update(search_plan=None,next_action='wait',
+            route_reason='The fixture retains the unavailable scientific evidence limitation.')
+    if invalid_output:(record/'science-output.json').write_text('{"incomplete":')
+    else:c.write(record/'science-output.json',payload)
+    meter=dict(input_tokens=11,cached_input_tokens=0,output_tokens=4)
+    c.write(record/'usage.json',meter)
+    c.write(record/'native-outcome.json',dict(returncode=0,stop_reason=None,
+        native_started=True,terminal_observed=True,cleanup='observed_group_cleaned',
+        output_status='present',raw_ref=c.file_ref(record/'science-output.json'),
+        execution_processes={name:c.record_ref(record/name)
+            for name in ('runner-process.json','native-process.json')},
+        budget_slice=dict(budget.node_report(root,job,intent,meter),usage_observed=True),
+        usage=dict(unknown_steps=[]),metering=dict(coverage='terminal')))
+    originals={record/name:(record/name).read_bytes() for name in (
+        'native-intent.json','native-outcome.json','usage.json','science-output.json')}
+    inventory=c.accept_current_inventory(root,job['step'])
+    sealed=c.seal_result_from_inventory(root,job['step'],inventory=inventory)
+    assert sealed['scientific_result']==payload['scientific_result']
+    assert (execution.origin(root,job['step'])/'result-identity.json').exists()
+    assert {path:path.read_bytes() for path in originals}==originals
+    assert inventory.native_outcome['budget_slice']['observed_tokens']==(
+        intent['budget_slice']['previous_tokens']+meter['input_tokens']+meter['output_tokens'])
+    accepted=accepted_budget.native_attempt(root,job['step'],record)
+    assert accepted['status']=='closed' and accepted['meter']==meter
+    return record,inventory
+
+
+def test_repair_chain_observes_one_source_once(tmp_path,monkeypatch):
+    from pathlib import Path
+    raw=tmp_path/'science-output.json';raw.write_text('original draft')
+    request=dict(source_attempt=0)
+    intents=[{},dict(output_repair=request),dict(output_repair=request)]
+    receipts=[(tmp_path,{},dict(output_status='present'),None,False)]
+    lstat=Path.lstat
+    probes=[]
+    def observed(path,*args,**kwargs):
+        result=lstat(path,*args,**kwargs)
+        if path==raw:
+            probes.append(path)
+            raw.unlink()
+        return result
+    monkeypatch.setattr(Path,'lstat',observed)
+    sources=c._repair_source_facts(intents,receipts)
+    assert probes==[raw]
+    assert sources[1]==sources[2]
+    assert sources[1]['raw_present'] and sources[1]['raw_ref']['size_bytes']==len('original draft')
+
+
+@pytest.mark.parametrize('new_context',[False,True])
+@pytest.mark.parametrize('draft_kind',['missing','removed','leak_path','public_draft'])
+def test_recovered_output_repair_completes_and_seals_without_original_draft(
+        tmp_path,monkeypatch,new_context,draft_kind):
+    root,job,first,source,req,_,_,_=interrupted_output_repair(
+        tmp_path,monkeypatch,draft_kind,retained_session=not new_context)
+    original=c.read(source/'native-intent.json')
+    if not new_context:
+        monkeypatch.setattr(backends.Codex,'validate_resume_session',lambda *args:None)
+    originals={path:path.read_bytes() for path in (first/'native-intent.json',
+        first/'native-outcome.json',first/'usage.json',source/'native-intent.json',
+        source/'native-outcome.json',source/'usage.json')}
+    launched=[]
+    monkeypatch.setattr(runtime,'start',lambda *args:launched.append(args))
+    intent=continuation._reenter_locked(root,1,explicit=True,expected_attempt=1,
+        native_intent_ref=c.record_ref(source/'native-intent.json'),new_context=new_context)
+    assert launched==[(root,1,2)] and intent['output_repair']==req
+    assert intent['budget_slice']['previous_tokens']>=original['budget_slice']['previous_tokens']+7
+    current,inventory=complete_recovered_output_repair(root,job,intent)
+    assert inventory.chain==[first,source,current]
+    assert inventory.intents[1]['output_repair']==inventory.intents[2]['output_repair']==req
+    assert {path:path.read_bytes() for path in originals}==originals
+    if draft_kind in {'removed','missing'}:assert not (first/'science-output.json').exists()
+
+
+@pytest.mark.parametrize('draft_kind',['removed','public_draft'])
+def test_reentry_projection_consumes_explicit_owner_fact_before_candidate_status(
+        tmp_path,monkeypatch,draft_kind):
+    root,job,first,source,_,_,_,settings=interrupted_output_repair(
+        tmp_path,monkeypatch,draft_kind)
+    monkeypatch.setattr(runtime,'start',lambda *args:None)
+    intent=continuation._reenter_locked(root,1,explicit=True,expected_attempt=1,
+        native_intent_ref=c.record_ref(source/'native-intent.json'),new_context=True)
+    original=c.read(source/'native-intent.json')
+    args=dict(saved=c.read(source/'interruption.json'),original=original,settings=settings,
+        source_session=None,accepted_anchor=intent['budget_slice'],
+        prior_paths=[first,source],prior_intents=[c.read(first/'native-intent.json'),original],
+        repair_valid=True)
+    def forbidden(*args,**kwargs):pytest.fail('Consumer reopened owner projection facts')
+    monkeypatch.setattr(continuation,'_repair_source_projection_spec',forbidden)
+    monkeypatch.setattr(c,'read',forbidden)
+    if draft_kind=='public_draft':
+        bad=dict(intent,repair_source_projection=continuation._missing_repair_source_projection(0)[0])
+        with pytest.raises(ValueError,match='exact public source projection'):
+            continuation.validate_reentry_from_facts(root,job,bad,source,**args,
+                accepted_intent=bad,repair_projection=intent['repair_source_projection'])
+        continuation.validate_reentry_from_facts(root,job,intent,source,**args,
+            repair_projection=intent['repair_source_projection'])
+    else:
+        # An exact accepted missing-evidence projection remains frozen even
+        # when draft bytes become available after its admission.
+        (first/'science-output.json').write_bytes(b'newly available draft')
+        continuation.validate_reentry_from_facts(root,job,intent,source,**args,accepted_intent=intent)
+
+
+@pytest.mark.parametrize('fault',['changed_source','invalid_current'])
+def test_repair_completion_keeps_existing_source_and_current_science_checks(
+        tmp_path,monkeypatch,fault):
+    from scidiscovery.research_loop.output_repair import OutputRepairRequired
+    root,job,first,source,_,_,_,_=interrupted_output_repair(
+        tmp_path,monkeypatch,'public_draft' if fault=='changed_source' else 'removed')
+    monkeypatch.setattr(runtime,'start',lambda *args:None)
+    intent=continuation._reenter_locked(root,1,explicit=True,expected_attempt=1,
+        native_intent_ref=c.record_ref(source/'native-intent.json'),new_context=True)
+    if fault=='changed_source':
+        (first/'science-output.json').write_text('changed original draft identity with a different byte size')
+        with pytest.raises(ValueError,match='Accepted repair raw original changed'):
+            complete_recovered_output_repair(root,job,intent)
+    else:
+        with pytest.raises(OutputRepairRequired):
+            complete_recovered_output_repair(root,job,intent,invalid_output=True)
+    assert not (first/'result-identity.json').exists()
+
+
 @pytest.mark.parametrize('draft_kind', ['missing', 'removed', 'leak_path', 'public_draft'])
 def test_reenter_locked_output_repair_new_context_projects_draft_or_missing_evidence(tmp_path, monkeypatch, draft_kind):
     root, job, first, repair_rec, req, raw_ref, draft_bytes, settings = interrupted_output_repair(
@@ -1184,6 +1321,17 @@ def test_startup_retry_output_repair_projects_public_evidence_and_binds_native_h
         assert 'native_home_mode' not in intent2
     assert execution.validate_records(root, 1) == [record, repair_rec, rec2]
 
+    if draft_kind=='public_draft':
+        owner_projection=intent2['repair_source_projection']
+        bad=dict(intent2,repair_source_projection=continuation._missing_repair_source_projection(0)[0])
+        with monkeypatch.context() as consumer:
+            consumer.setattr(continuation,'_repair_source_projection_spec',
+                lambda *args,**kw:pytest.fail('Consumer ignored explicit owner projection'))
+            with pytest.raises(ValueError,match='exact public source projection'):
+                continuation.validate_automatic(root,1,bad,prior_record=repair_rec,
+                    prior_intents=[intent0,intent1],accepted_intent=bad,
+                    repair_projection=owner_projection)
+
     with pytest.raises(ValueError):
         bad = dict(intent2)
         bad.pop('repair_source_projection')
@@ -1200,9 +1348,14 @@ def test_startup_retry_output_repair_projects_public_evidence_and_binds_native_h
         with monkeypatch.context() as frozen:
             frozen.setattr(continuation,'_acquire_repair_source_projection',
                 lambda *args,**kw:pytest.fail('Frozen missing evidence requalified restored draft'))
-            continuation.validate_automatic(root,1,intent2,prior_record=repair_rec,prior_intents=[intent0,intent1])
+            continuation.validate_automatic(root,1,intent2,prior_record=repair_rec,prior_intents=[intent0,intent1],
+                accepted_intent=intent2)
             native.write_repair_source_projection(root,1,work,intent2,settings=settings)
         assert c.read(work/'work/repair-source-output.json')['status']=='source_unavailable'
+        (record/'science-output.json').unlink()
+        complete_recovered_output_repair(root,job,intent2)
+        assert not (record/'science-output.json').exists()
+        return
     def stop_prelaunch(*args, **kwargs):
         raise RuntimeError('prelaunch_ok')
     monkeypatch.setattr(native, '_shared_view_context', stop_prelaunch)

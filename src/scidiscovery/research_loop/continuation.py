@@ -1104,12 +1104,14 @@ def validate_automatic(root, step, intent, *, prior_record=None, prior_intents=N
             saved_ckpt = None if author_closeout.author_intent(prior_intent) else stopped_checkpoint(prior_record)
             _validate_new_context_brief(intent, saved_ckpt, accepted_intent=accepted_intent)
             if intent.get('output_repair') is not None or intent.get('work_repair') is not None:
-                if (intent.get('repair_source_projection') or {}).get('status')=='source_unavailable':
+                if repair_projection is not _UNSET:
+                    expected_proj=repair_projection
+                elif (intent==accepted_intent
+                        and (intent.get('repair_source_projection') or {}).get('status')=='source_unavailable'):
                     expected_proj=_missing_repair_source_projection(
                         (prior_intent.get('work_repair') or prior_intent['output_repair'])['source_attempt'])[0]
                 else:
-                    expected_proj = (_repair_source_projection_spec(root, step, prior_paths, prior_intent, settings=settings)
-                        if repair_projection is _UNSET else repair_projection)
+                    expected_proj = _repair_source_projection_spec(root, step, prior_paths, prior_intent, settings=settings)
                 if expected_proj is None or intent.get('repair_source_projection') != expected_proj:
                     raise ValueError('New-context repair automatic recovery changed its exact public source projection')
             elif 'repair_source_projection' in intent:
@@ -1513,13 +1515,15 @@ def validate_reentry_from_facts(root, job, intent, prior, *, saved, original, se
         if intent.get('output_repair') != original.get('output_repair') or intent.get('work_repair') != original.get('work_repair'):
             raise ValueError('Reentry changed its exact repair scope')
         if mode == 'new_context':
-            if (intent.get('repair_source_projection') or {}).get('status')=='source_unavailable':
+            if repair_projection is not _UNSET:
+                expected_projection=repair_projection
+            elif (intent==accepted_intent
+                    and (intent.get('repair_source_projection') or {}).get('status')=='source_unavailable'):
                 expected_projection=_missing_repair_source_projection(
                     (original.get('work_repair') or original['output_repair'])['source_attempt'])[0]
             else:
-                expected_projection = (_repair_source_projection_spec(
-                        root, job['step'], prior_paths, original, settings=settings)
-                    if repair_projection is _UNSET else repair_projection)
+                expected_projection = _repair_source_projection_spec(
+                    root, job['step'], prior_paths, original, settings=settings)
             if expected_projection is None or intent.get('repair_source_projection') != expected_projection:
                 raise ValueError('New-context repair reentry changed its exact public source projection')
         elif 'repair_source_projection' in intent:

@@ -1253,12 +1253,16 @@ class CurrentInventory:
 def _repair_source_facts(intents,receipts):
     """Observe only originals explicitly consumed by this unsealed repair chain."""
     sources={}
+    observed={}
     for number,intent in enumerate(intents[1:],1):
         request=intent.get('work_repair') or intent.get('output_repair')
         if request is None:continue
         source_attempt=(request['source_attempt']
             if isinstance(request,dict) and type(request.get('source_attempt')) is int
             and 0<=request['source_attempt']<number else number-1)
+        if source_attempt in observed:
+            sources[number]=observed[source_attempt]
+            continue
         prior,_,outcome,_,_=receipts[source_attempt]
         raw=prior/'science-output.json'
         missing=outcome.get('output_status')=='missing'
@@ -1273,6 +1277,7 @@ def _repair_source_facts(intents,receipts):
             raw_ref=dict(path=str(raw.absolute()),size_bytes=raw_stat.st_size)
                 if not missing and raw_stat is not None and stat.S_ISREG(raw_stat.st_mode) else None,
             pending_present=pending_present)
+        observed[source_attempt]=sources[number]
     return sources
 
 

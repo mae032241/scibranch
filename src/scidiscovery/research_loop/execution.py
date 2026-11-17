@@ -479,7 +479,7 @@ def validate_repair_sources_from_facts(job,intents,*,receipts,sources,policy):
         if outcome.get('output_status')=='missing':
             if outcome.get('raw_ref') is not None or source['raw_present'] or source['pending_present']:
                 raise ValueError('Accepted missing output source changed')
-        elif source['raw_ref'] is None or source['raw_ref']!=outcome.get('raw_ref'):
+        elif source['raw_present'] and (source['raw_ref'] is None or source['raw_ref']!=outcome.get('raw_ref')):
             raise ValueError('Accepted repair raw original changed')
         if intent.get('work_repair') is not None:
             if (job['role']!='W' or job.get('formal_review') or job.get('final_only') or job.get('purpose')=='closeout'
