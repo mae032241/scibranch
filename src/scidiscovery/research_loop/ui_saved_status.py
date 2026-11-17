@@ -246,11 +246,7 @@ def _node(root, step, job, memo=None, *, wait_sources=None):
         if record == expected_record:
             from . import native
             if (state!='running' and (not outcome or outcome.get('cleanup')=='observed_group_cleaned'
-                    and not native_completed(dict(outcome,state=state)))
-                    and not any(job.get(key) for key in ('formal_review','final_only','final_report'))
-                    and job.get('purpose') not in {'closeout','delivery_review','delivery_correction'}
-                    and intent.get('continuation_kind')!='author_closeout'
-                    and not intent.get('output_repair') and not intent.get('work_repair')):
+                    and not native_completed(dict(outcome,state=state)))):
                 unexpected_recovery_target=dict(step=step,attempt=attempt,
                     native_intent_ref=dict(path=str(record/'native-intent.json')))
             if (type(intent.get('operator_interrupt_version')) is int
@@ -261,10 +257,6 @@ def _node(root, step, job, memo=None, *, wait_sources=None):
                     native_intent_ref=binding['native_intent_ref'])
                 interrupt_requested = not outcome and _read(record / 'interrupt.request') == binding
                 if (outcome.get('stop_reason') == 'operator_interrupt'
-                        and not any(job.get(key) for key in ('formal_review','final_only','final_report'))
-                        and job.get('purpose') not in {'closeout','delivery_review','delivery_correction'}
-                        and intent.get('continuation_kind') != 'author_closeout'
-                        and not intent.get('output_repair') and not intent.get('work_repair')
                         and (outcome.get('cleanup') == 'observed_group_cleaned'
                             or outcome.get('native_started') is False and outcome.get('cleanup') is None)):
                     operator_resume_target = interrupt_target

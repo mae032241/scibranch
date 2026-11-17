@@ -505,7 +505,8 @@ def test_exhausted_native_recovery_projects_owner_pause_with_exact_original(reco
 
 
 @pytest.mark.parametrize('role',['H','W','A','E'])
-def test_failed_ordinary_task_pause_names_explicit_original_resume(role):
+@pytest.mark.parametrize('session_available',[False,True])
+def test_failed_ordinary_task_pause_names_explicit_original_resume(role,session_available):
     job=dict(step=2,role=role)
     intent=dict(budget_slice={})
     outcome=dict(native_started=True,terminal_observed=False,cleanup='observed_group_cleaned',
@@ -513,17 +514,19 @@ def test_failed_ordinary_task_pause_names_explicit_original_resume(role):
     ref=dict(path='/instance/native-evidence/002/continuations/003/native-intent.json')
     stopped=controller.continuation.technical_stop_from_facts(job,outcome,intent=intent,
         native_intent_ref=ref,attempt=3,recovery_available=True,
-        recovery_reason='automatic_recovery_attempt_limit')
+        recovery_reason='automatic_recovery_attempt_limit',session_available=session_available)
     assert stopped['phase']=='native_failure' and stopped['stage']=='technical_pause'
     assert stopped['expected_attempt']==3 and stopped['native_intent_ref']==ref
-    assert stopped['after_interrupt'] is True and stopped['new_context'] is False
+    assert stopped['after_interrupt'] is True
+    assert stopped['new_context'] is not session_available
+    assert stopped['session_available'] is session_available
     assert stopped['supported_actions']==['worker-resume']
     assert stopped['reason']=='automatic_recovery_attempt_limit'
 
 
 @pytest.mark.parametrize('change',['missing_outcome','unknown_cleanup','unknown_submission',
-    'completed','final','formal_review','repair','closeout'])
-def test_failed_native_pause_cannot_grant_special_or_unknown_scope(change):
+    'completed','final','formal_review','repair','closeout','direct_author','recovered_author'])
+def test_failed_native_pause_keeps_exact_scope_and_requires_stopped_writer_facts(change):
     job=dict(step=2,role='H');intent=dict(budget_slice={})
     outcome=dict(native_started=True,terminal_observed=False,cleanup='observed_group_cleaned',
         stop_reason='native_failure_event')
@@ -535,8 +538,21 @@ def test_failed_native_pause_cannot_grant_special_or_unknown_scope(change):
     if change=='formal_review':job['formal_review']={'subject':1}
     if change=='repair':intent['output_repair']={'source_attempt':0}
     if change=='closeout':job['purpose']='closeout'
-    assert controller.continuation.technical_stop_from_facts(job,outcome,intent=intent,
-        native_intent_ref={'path':'/instance/original'},recovery_available=True) is None
+    if change=='direct_author':intent['continuation_kind']='author_closeout'
+    if change=='recovered_author':
+        intent.update(continuation_kind='reentry',author_closeout={'path':'exact-author-permit'})
+    ref={'path':'/instance/original'}
+    stopped=controller.continuation.technical_stop_from_facts(job,outcome,intent=intent,
+        native_intent_ref=ref,recovery_available=True)
+    if change in {'missing_outcome','unknown_cleanup','unknown_submission','completed'}:
+        assert stopped is None
+    else:
+        # This projection consumes owner admission; scope kind never creates
+        # another permission gate or rewrites the exact stopped source.
+        assert stopped['pending_step']==job['step'] and stopped['pending_role']==job['role']
+        assert stopped['native_intent_ref']==ref and stopped['recovery_available'] is True
+        assert stopped['after_interrupt'] is True and stopped['new_context'] is True
+        assert stopped['supported_actions']==['worker-resume']
 
 
 def test_failed_native_saved_projection_remains_recheck_only(recovery):
@@ -580,7 +596,8 @@ def test_native_failure_owner_rechecks_current_original_before_offering_resume(r
         return {'thread_id':'original'}
     monkeypatch.setattr(accepted_budget,'read',lambda root:head)
     monkeypatch.setattr(accepted_budget,'usage',lambda root,*,head:dict(accounted_tokens=2))
-    monkeypatch.setattr(contracts,'settings_for_job',lambda root,job,**kwargs:{})
+    monkeypatch.setattr(contracts,'settings_for_job',lambda root,job,**kwargs:
+        dict(resume_policy=dict(max_attempts=2)))
     monkeypatch.setattr(controller.execution,'accepted_intents_from_facts',
         lambda *args,**kwargs:[(scene.record,intent)])
     monkeypatch.setattr(controller.budget,'execution_blocked',lambda root:False)
@@ -597,10 +614,17 @@ def test_native_failure_owner_rechecks_current_original_before_offering_resume(r
     monkeypatch.setattr(controller.budget,'snapshot',lambda root:dict(max_tokens=100,
         seconds_remaining=0. if blocked=='budget' else 30.))
     stopped=controller.continuation.technical_stop(scene.root,job,scene.record,outcome)
-    available=blocked in {None,'managed_execution'}
+    available=blocked in {None,'managed_execution','session'}
     assert stopped['recovery_available'] is available
     assert stopped['supported_actions']==(['worker-resume'] if available else [])
     assert stopped['native_intent_ref']==contracts.record_ref(scene.record/'native-intent.json')
+    session_available=blocked not in {'session','process_identity'}
+    assert stopped['session_available'] is session_available
+    assert stopped['new_context'] is not session_available
+    if blocked=='process_identity':
+        assert stopped['blocked_reason']=='unexpected_recovery_original_process_identity_invalid'
+    elif blocked=='budget':
+        assert stopped['blocked_reason']=='worker_resume_budget_unavailable'
 
 
 def test_saved_node_projection_omits_private_recovery_bindings(recovery):

@@ -192,7 +192,8 @@ def technical_stop_from_facts(job, outcome, *, recovery_available=False,
         expected_attempt=attempt,
         supported_actions=['worker-resume'] if recovery_available else [])
     if not prelaunch:
-        value.update(native_intent_ref=native_intent_ref,after_interrupt=True,new_context=False)
+        value.update(native_intent_ref=native_intent_ref,after_interrupt=True,
+            new_context=not session_available,session_available=bool(session_available))
         if native_recovery.provider_quota_exhausted(outcome.get('native_failure')):
             value.update(reason='provider_quota_exhausted',native_failure=outcome['native_failure'],
                 prerequisite='Restore the provider balance or subscription, then explicitly resume this exact attempt; consumed budgets and incomplete usage remain retained.')
@@ -207,17 +208,13 @@ def technical_stop_from_facts(job, outcome, *, recovery_available=False,
 
 
 def _native_failure_scope(job, intent, outcome):
-    """A failed ordinary task is resumable science, never a missing outcome."""
+    """A failed accepted task retains its role and narrow recovery scope."""
     return (isinstance(intent,dict) and isinstance(outcome,dict)
         and job.get('role') in {'H','W','A','E'}
         and outcome.get('native_started') is True
         and outcome.get('terminal_observed') is False
         and outcome.get('cleanup')=='observed_group_cleaned'
         and outcome.get('stop_reason') in {None,'native_failure_event'}
-        and not any(job.get(key) for key in ('formal_review','final_only','final_report'))
-        and job.get('purpose') not in {'closeout','delivery_review','delivery_correction'}
-        and intent.get('continuation_kind')!='author_closeout'
-        and not intent.get('output_repair') and not intent.get('work_repair')
         and isinstance(intent.get('budget_slice'),dict))
 
 
@@ -358,8 +355,10 @@ def technical_stop_facts(root, job, record, outcome):
             if (head.current_job is None or head.current_job['step']!=job['step']
                     or head.current_job['job_ref']!=c.record_ref(root/'jobs'/f'{job["step"]:03d}.json')):
                 raise ResumeUnavailable('unexpected_recovery_current_job_changed')
-            if head['closeout'] is not None or head['final_return'] is not None:
-                raise ResumeUnavailable('operator_resume_special_scope_requires_existing_recovery')
+            boundary,same_scope=_final_boundary_same_scope(root,job['step'],job,original,
+                final_barrier=head['final_return'],closeout_begin=head['closeout'])
+            if boundary and not same_scope:
+                raise ResumeUnavailable('unexpected_recovery_final_boundary_changed')
             if correction.gate(root,job['step']-1) is not None:
                 raise ResumeUnavailable('worker_resume_correction_paused')
             _native_writer_facts(record,outcome)
@@ -367,24 +366,18 @@ def technical_stop_facts(root, job, record, outcome):
             facts['stopped_writer']=_owner_interruption_proof(record,
                 execution.identity(root,job['step'],attempt),outcome,budget.clock_stamp(),
                 **(dict(intent=original) if quota_refused else {}))
-            if not quota_refused:validate_launcher(root,job['step'])
             profiles.validate_intent(policy,job,original)
             backend=backends.selected(policy).for_job(job)
-            if not quota_refused and not backend.supports_resume:
-                raise ResumeUnavailable('worker_resume_unsupported_backend')
-            if quota_refused:
-                # Missing or invalid session facts select an explicit fresh
-                # context; they do not invalidate the accepted original task.
-                try:
-                    facts['session']=_automatic_session_from_facts(root,job['step'],outcome,
-                        original=original,policy=policy)
-                    used=sum(item.get('continuation_kind') in {'repair','operator_resume'}
-                        and item.get('session') is not None for item in intents)
-                    session_available=used < (policy.get('resume_policy') or {}).get('max_attempts',0)
-                except (ResumeUnavailable,OSError,ValueError,KeyError,TypeError):
-                    facts['session']=None
-            else:
-                _automatic_session_from_facts(root,job['step'],outcome,original=original,policy=policy)
+            # A missing resumable session selects fresh context; it is not
+            # permission to freeze this already accepted task's recovery.
+            try:
+                facts['session']=_automatic_session_from_facts(root,job['step'],outcome,
+                    original=original,policy=policy)
+                used=sum(item.get('continuation_kind') in {'repair','operator_resume'}
+                    and item.get('session') is not None for item in intents)
+                session_available=backend.supports_resume and used < (policy.get('resume_policy') or {}).get('max_attempts',0)
+            except (ResumeUnavailable,OSError,ValueError,KeyError,TypeError):
+                facts['session']=None
             limits=budget.snapshot(root)
             observed=accepted_budget.usage(root,head=head)
             if (budget_limits.reached(limits['seconds_remaining'])
@@ -711,12 +704,12 @@ def _acquire_repair_source_projection(root, step, paths, original, *, settings=N
         forbidden.add(root_str)
     if any(marker and marker in text for marker in forbidden) or native_recovery.redact(text) != text:
         return None, None
+    # The acquisition owner supplies its loaded effective policy. Without it,
+    # only this optional public projection is unavailable; original bytes stay
+    # private and other recovery paths retain their existing admission.
     if settings is None:
-        try:
-            settings = configuration_updates.for_step(root, step)
-        except (OSError, ValueError, KeyError, TypeError):
-            settings = {}
-    cleaner = public_output.cleaner(root, settings or {})
+        return None, None
+    cleaner = public_output.cleaner(root, settings)
     if cleaner(text, len(text) + 1024) != text:
         return None, None
     return dict(
@@ -1376,7 +1369,9 @@ def interruption(root, job, record):
         if proof.get('outcome_ref') != dict(path=str(record/'native-outcome.json')):
             raise ValueError('Interrupted cleanup lost its exact original outcome')
         outcome=c.read(c.regular(record/'native-outcome.json'))
-        if (outcome.get('cleanup')!='observed_group_cleaned' or outcome.get('stop_reason')=='cleanup_unknown'
+        unsubmitted=_owner_unsubmitted_outcome(outcome)
+        if (outcome.get('cleanup')!='observed_group_cleaned' and not unsubmitted
+                or outcome.get('stop_reason')=='cleanup_unknown'
                 or outcome.get('returncode')==0 and outcome.get('terminal_observed') is True and not outcome.get('stop_reason')):
             raise ValueError('Interrupted cleanup has no qualified failed original')
     retained_meter=saved.get('retained_meter')
@@ -1553,11 +1548,22 @@ def reenter(root, step, *, explicit=False, expected_attempt=None, native_intent_
             native_intent_ref=native_intent_ref,new_context=new_context)
 
 
+def _owner_unsubmitted_outcome(outcome):
+    """Consume the native owner's positive non-submission outcome facts."""
+    return (outcome.get('native_started') is False and outcome.get('cleanup') is None
+        and (outcome.get('stop_reason')=='operator_interrupt'
+            or outcome.get('stop_reason')=='provider_quota_exhausted'
+                and outcome.get('returncode') is None
+                and (outcome.get('shared_inputs') or {}).get('enforcement')=='not_started'))
+
+
 def _owner_interruption_proof(record, binding, outcome, stamp, *, intent=None):
     """Positive original cleanup remains useful when ancillary receipts lack."""
     from . import native_recovery
     quota_refused=native_recovery.quota_launch_refused(outcome,intent=intent)
-    if (outcome.get('cleanup')!='observed_group_cleaned' and not quota_refused
+    operator_unsubmitted=(_owner_unsubmitted_outcome(outcome)
+        and outcome.get('stop_reason')=='operator_interrupt')
+    if (outcome.get('cleanup')!='observed_group_cleaned' and not quota_refused and not operator_unsubmitted
             or outcome.get('stop_reason')=='cleanup_unknown'):
         raise ResumeUnavailable('unexpected_recovery_cleanup_unconfirmed')
     receipts={}
@@ -1623,7 +1629,8 @@ def _reenter_locked(root, step, *, explicit=False, expected_attempt=None, native
         raise ResumeUnavailable('unexpected_recovery_current_job_changed')
     stamp=budget.clock_stamp()
     binding=execution.identity(root,step,len(paths)-1)
-    proof=(_owner_interruption_proof(prior,binding,original_outcome,stamp) if original_outcome is not None
+    original = c.read(c.regular(prior / 'native-intent.json'))
+    proof=(_owner_interruption_proof(prior,binding,original_outcome,stamp,intent=original) if original_outcome is not None
         else runtime.probe_interruption(prior,binding,current_boot=stamp['boot_id']))
     if proof['status']!='stopped':
         raise ResumeUnavailable('unexpected_recovery_'+proof['reason'])
@@ -1631,8 +1638,7 @@ def _reenter_locked(root, step, *, explicit=False, expected_attempt=None, native
     # its group directly. A missing old bridge outcome remains missing; it is
     # not stronger than this fresh, exact positive stopped-writer observation.
     settings = configuration_updates.for_step(root, step)
-    from . import author_closeout, delivery_review, profiles
-    original = c.read(c.regular(prior / 'native-intent.json'))
+    from . import author_closeout, profiles
     accepted_source=accepted_budget.native_attempt(root,step,prior,head=head)
     if accepted_source is None:raise ValueError('Interrupted native has no accepted original')
     if not isinstance(original.get('budget_slice'), dict):
@@ -1652,34 +1658,28 @@ def _reenter_locked(root, step, *, explicit=False, expected_attempt=None, native
     if automatic is not None:
         if boundary and not same_scope:
             raise ResumeUnavailable('automatic_recovery_final_boundary')
-        try:
-            review_scope = bool(job.get('formal_review')
-                or job.get('purpose') in {'delivery_review', 'delivery_correction'}
-                or delivery_review.scope(job) in {'delivery_review', 'delivery_correction'})
-        except ValueError:
-            review_scope = True
-        if review_scope and not _review_new_context_eligible(root, job):
-            raise ResumeUnavailable('operator_resume_special_scope_requires_existing_recovery')
-    elif explicit and original.get('output_repair') is None and original.get('work_repair') is None and not author_closeout.author_intent(original) and (
-            job.get('formal_review') or job.get('final_only') or job.get('final_report')
-            or job.get('purpose') in {'closeout','delivery_review','delivery_correction'}
-            or head['closeout'] is not None or head['final_return'] is not None):
-        raise ResumeUnavailable('operator_resume_special_scope_requires_existing_recovery')
     elif boundary and not same_scope:
         raise ResumeUnavailable('worker_resume_interrupted_scope_unavailable')
     if correction.gate(root,step-1) is not None:
         raise ResumeUnavailable('worker_resume_correction_paused')
     backend=backends.selected(settings).for_job(job)
     mode='new_context' if explicit and (new_context or not backend.supports_resume) else 'same_session'
+    session_ref=None
+    if mode=='same_session':
+        try:
+            validate_launcher(root,step)
+            session_ref=session(root,step,prior)
+        except ResumeUnavailable:
+            if not explicit:raise
+            # Session metadata is optional transport context. The already
+            # accepted exact task and narrow scope continue in a fresh context.
+            mode='new_context'
+            context_reason=context_reason or 'native_resume_metadata_unavailable'
     repair_projection = _UNSET
     if mode == 'new_context' and (original.get('output_repair') is not None or original.get('work_repair') is not None):
         repair_projection, _ = _acquire_repair_source_projection(root, step, paths, original, settings=settings)
         if repair_projection is None:
             raise ResumeUnavailable('worker_resume_repair_source_unavailable')
-    session_ref=None
-    if mode=='same_session':
-        validate_launcher(root,step)
-        session_ref=session(root,step,prior)
     profile_binding = profiles.binding(settings, job)
     profiles.validate_intent(settings, job, original)
     budget.transition(root, 'advance', 'resume_interrupted_original')
@@ -2432,6 +2432,18 @@ def start(root, step, *, inventory=None, expected_attempt=None, after_interrupt=
                 before=paths[-1]
                 reenter(root,step,explicit=True,expected_attempt=expected_attempt,
                     native_intent_ref=native_intent_ref,new_context=new_context)
+                return native.wait_native(root,step,_reentry_started=execution.record(root,step)!=before)
+            from . import author_closeout
+            source_intent=c.read(c.regular(source/'native-intent.json'))
+            job=validate_task(root,step)
+            if (author_closeout.author_intent(source_intent)
+                    or any(source_intent.get(key) is not None for key in
+                        ('output_repair','work_repair','execution_wake'))
+                    or job.get('formal_review') or job.get('final_only') or job.get('final_report')
+                    or job.get('purpose') in {'closeout','delivery_review','delivery_correction'}):
+                before=paths[-1]
+                _reenter_locked(root,step,explicit=True,expected_attempt=expected_attempt,
+                    native_intent_ref=native_intent_ref,new_context=new_context,job=job)
                 return native.wait_native(root,step,_reentry_started=execution.record(root,step)!=before)
             return _start_operator_resume(root,step,expected_attempt=expected_attempt,
                 native_intent_ref=native_intent_ref,new_context=new_context)

@@ -903,7 +903,7 @@ def test_reenter_locked_output_repair_new_context_refuses_unsafe_draft_before_la
         raw_ref=raw_ref, status='unverified_author_draft')
     assert execution.validate_records(root, 1) == [first, repair_rec, first / 'continuations/002']
 
-    projected = native.write_repair_source_projection(root, 1, work, reentry)
+    projected = native.write_repair_source_projection(root, 1, work, reentry, settings=settings)
     assert projected == work / 'work/repair-source-output.json'
     assert projected.read_bytes() == draft_bytes
     assert (projected.stat().st_mode & 0o777) == 0o400
@@ -914,7 +914,7 @@ def test_reenter_locked_output_repair_new_context_refuses_unsafe_draft_before_la
     # Post-reentry tampering of the original draft refuses BEFORE launch.
     raw_path.write_bytes(b'tampered draft')
     with pytest.raises(continuation.ResumeUnavailable, match='worker_resume_repair_source_unavailable'):
-        native.write_repair_source_projection(root, 1, work, reentry)
+        native.write_repair_source_projection(root, 1, work, reentry, settings=settings)
 
 
 @pytest.mark.parametrize('scope,role', [
@@ -1251,3 +1251,33 @@ def test_repair_source_projection_blocks_private_host_dirs_and_allows_benign_dot
     assert spec is not None and spec['source_attempt'] == 0
     assert raw_bytes == benign.encode('utf-8')
     assert continuation._repair_source_projection_spec(root, 1, [first], prior_intent, settings=settings) == spec
+
+
+@pytest.mark.parametrize('supplied,private', [(False, True), (True, True), (True, False)])
+def test_repair_projection_consumes_owner_settings_without_private_fallback(
+        tmp_path, monkeypatch, supplied, private):
+    root=tmp_path/'instance'
+    source=root/'native-evidence/001'
+    source.mkdir(parents=True)
+    private_home='/custom/operator-only/native-cache'
+    raw=source/'science-output.json'
+    raw.write_text(private_home if private else '{"public_draft": 42}')
+    ref=c.file_ref(raw)
+    original=dict(output_repair=dict(source_attempt=0,raw_ref=ref))
+    monkeypatch.setattr(c,'native_outcome',lambda record:dict(output_status='present',raw_ref=ref))
+    def unavailable(*args,**kwargs):
+        raise OSError('effective settings unavailable')
+    monkeypatch.setattr(continuation.configuration_updates,'for_step',unavailable)
+    settings=dict(resume_policy=dict(native_home=private_home))
+    projection,content=continuation._acquire_repair_source_projection(root,1,[source],original,
+        settings=settings if supplied else None)
+    if supplied and not private:
+        assert projection['source_attempt']==0 and projection['raw_ref']==ref
+        assert content==raw.read_bytes()
+    else:
+        assert projection is None and content is None
+    assert raw.read_text()==(private_home if private else '{"public_draft": 42}')
+    # Missing optional projection policy cannot become a role recovery veto.
+    stopped=dict(native_started=True,terminal_observed=False,cleanup='observed_group_cleaned',
+        stop_reason='native_failure_event')
+    assert continuation._native_failure_scope(dict(role='H'),dict(budget_slice={}),stopped)

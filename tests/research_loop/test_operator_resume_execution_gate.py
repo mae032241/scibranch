@@ -163,3 +163,87 @@ def test_unknown_managed_call_after_operator_resume_preserves_original_and_allow
     assert not (records.directory(call)/'execution-observation.json').exists()
     assert {path: path.read_bytes() for path in originals} == originals
     assert len(execution.records(root, 1)) == 2
+
+
+@pytest.mark.parametrize('recovered', [False, True])
+def test_interrupted_author_ui_target_reenters_accepted_scope_without_widening(
+        tmp_path, monkeypatch, remote_registry, recovered):
+    from scidiscovery.research_loop import author_closeout, controller, profiles, ui_saved_status
+    from scidiscovery.research_loop.native_usage import stream_binding
+    public=tmp_path/'public';public.mkdir()
+    objective=public/'objective.md';objective.write_text('Recover bounded author originals.')
+    root=tmp_path/'instance'
+    controller.prepare(root,objective,public,['fixture-never-launch'],max_tokens=1000,
+        max_seconds=200,max_steps=10,model='fixture',reasoning_effort='high',search_policy=None,
+        node_budget_mode='soft',node_budget_policy={role:dict(max_observed_tokens=500,max_seconds=60)
+            for role in 'HWAE'})
+    c.write(root/'host-started.json',budget.clock_stamp());budget.transition(root,'advance','author fixture')
+    job=c.build_job(root,1,'W',[])
+    settings=c.settings(root,job)
+    record=execution.origin(root,1)
+    c.write(record/'science-result.schema.json',c.result_schema('W',settings['handoff_protocol'],
+        **c.response_options(job)))
+    first=dict(step=1,task_ref=c.record_ref(root/'jobs/001.json'),
+        operator_interrupt_version=native.OPERATOR_INTERRUPT_VERSION,
+        **profiles.binding(settings,job),budget_slice=budget.accept_node(root,job))
+    accepted_budget.accept_native(root,1,record,first)
+    config=e.configure(root,1,'remote_execution:fixture',{},c.workspace(root,1)/'work/execution.json')
+    e.dispatch(config,c.workspace(root,1)/'inputs/global/objective.md',mechanism=dict(
+        declarations=[dict(mechanism_ref='w001.m1',action='declare',question='Mechanical retained original.')],
+        mechanism_ref='w001.m1',experiment_question=dict(question='Mechanical retained original.',
+            change_criterion='Retain its exact unknown call identity.')))
+    meter=dict(input_tokens=10,cached_input_tokens=0,output_tokens=5)
+    c.write(record/'usage.json',meter)
+    (record/'native.jsonl').write_text('{"type":"turn.failed","error":{"code":"token_limit"}}\n')
+    for offset,name in enumerate(('runner-process.json','native-process.json')):
+        pid=999999990+offset
+        c.write(record/name,dict(task_ref=execution.identity(root,1),boot_id=budget.clock_stamp()['boot_id'],
+            pid=pid,start_ticks=1,pgid=pid,sid=pid,ppid=1))
+    c.write(record/'native-outcome.json',dict(returncode=-15,stop_reason='token_limit',
+        native_started=True,terminal_observed=False,cleanup='observed_group_cleaned',
+        native_stream=stream_binding(record/'native.jsonl'),
+        budget_slice=dict(budget.node_report(root,job,first,meter),usage_observed=True),
+        execution_processes={name:c.record_ref(record/name) for name in ('runner-process.json','native-process.json')},
+        usage=dict(unknown_steps=[]),metering=dict(coverage='terminal')))
+    monkeypatch.setattr(runtime,'start',lambda *args:None)
+    author_closeout.start(root,1,max_tokens=30,max_seconds=5,
+        authorization_note='Explicit bounded fixture author',wait_fn=lambda *args:None)
+    source=record/'continuations/001'
+    original=c.read(source/'native-intent.json')
+    if recovered:
+        c.write(source/'native-outcome.json',dict(returncode=1,stop_reason='native_failure_event',
+            native_started=True,terminal_observed=False,cleanup='observed_group_cleaned',
+            budget_slice=dict(budget.node_report(root,job,original,meter),usage_observed=True),
+            usage=dict(unknown_steps=[]),metering=dict(coverage='terminal')))
+        c.write(source/'usage.json',meter)
+        continuation._reenter_locked(root,1,explicit=True,expected_attempt=1,
+            native_intent_ref=c.record_ref(source/'native-intent.json'),new_context=True)
+        source=record/'continuations/002'
+        original=c.read(source/'native-intent.json')
+    attempt=original['attempt']
+    target=dict(step=1,expected_attempt=attempt,native_intent_ref=c.record_ref(source/'native-intent.json'))
+    instance_control.request_interrupt(root,**target)
+    # The real runner handles an operator interrupt before provider submission.
+    monkeypatch.setattr(native.subprocess,'Popen',lambda *args,**kw:pytest.fail('provider launch'))
+    with pytest.raises(RuntimeError,match='before native submission'):
+        native.run_native(root,1,attempt)
+    shown=ui_saved_status._node(root,1,job)
+    assert shown['operator_resume_target']==dict(step=1,attempt=attempt,native_intent_ref=target['native_intent_ref'])
+    originals={path:path.read_bytes() for path in (source/'native-intent.json',source/'native-outcome.json',source/'interrupt.request')}
+    launched=[]
+    monkeypatch.setattr(runtime,'start',lambda *args:launched.append(args))
+    monkeypatch.setattr(native,'wait_native',lambda *args,**kw:dict(status='fixture_continued'))
+    assert continuation.start(root,1,**resume_options(target,new_context=True))==dict(status='fixture_continued')
+    successor=record/f'continuations/{attempt+1:03d}'
+    resumed=c.read(successor/'native-intent.json')
+    assert resumed['continuation_kind']=='reentry'
+    assert resumed['author_closeout']==original['author_closeout']
+    for key in continuation._AUTHOR_SCOPE_FIELDS:
+        assert resumed.get(key)==original.get(key)
+    assert resumed['scope_source_ref']==(original.get('scope_source_ref') or target['native_intent_ref'])
+    assert resumed['budget_slice']['previous_tokens']>=original['budget_slice']['previous_tokens']
+    assert author_closeout.author_intent(resumed)
+    assert launched==[(root,1,attempt+1)]
+    assert {path:path.read_bytes() for path in originals}==originals
+    continuation.start(root,1,**resume_options(target,new_context=True))
+    assert launched==[(root,1,attempt+1)]

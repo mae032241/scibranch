@@ -47,6 +47,8 @@ def test_quota_safe_projection_joins_owner_capability_without_reopening_session(
     settings = c.settings_for_job
     monkeypatch.setattr(c, 'settings_for_job', lambda *args, **kwargs:
         dict(settings(*args, **kwargs), resume_policy=dict(max_attempts=2)))
+    # This mechanical fixture declares the resume transport it validates.
+    monkeypatch.setattr(backends.Protocol, 'supports_resume', property(lambda self: True))
     capability = backends.Protocol.recovery_capability
     monkeypatch.setattr(backends.Protocol, 'recovery_capability', lambda self, kind:
         dict(status='supported') if kind == 'resume' else capability(self, kind))
@@ -184,9 +186,11 @@ def test_quota_nonempty_foreign_thread_is_explicit_new_context(tmp_path, monkeyp
     # backend's mutable thread evidence, which the owner must actually validate.
     c.write(Path(original['session']['path']), dict(thread_id='foreign-thread',
         workspace=str(c.workspace(root, 1))))
-    with pytest.raises(ValueError, match='thread/workspace changed'):
+    with pytest.raises(continuation.ResumeUnavailable, match='worker_resume_metadata_unavailable') as failure:
         continuation._automatic_session_from_facts(root, 1, outcome,
             original=original, policy=c.settings(root))
+    assert isinstance(failure.value.__cause__,ValueError)
+    assert 'thread/workspace changed' in str(failure.value.__cause__)
     stopped = continuation.technical_stop(root, job, queued, outcome)
     assert stopped['session_available'] is False and stopped['new_context'] is True
     assert stopped['recovery_available'] is True
