@@ -403,7 +403,10 @@ file/total/log/result 字节字段同样不在 UI 作为有效文件大小控件
 Codex defaults are `gpt-6.1-sol`, reasoning effort `high`, service tier `default`
 and launcher `["codex"]`. A standard single-command Codex launcher defaults to
 host-configured local experiments and at most two output-only repairs in the original
-native home, plus a separate bounded automatic-recovery policy. Without explicit
+native home, plus a separate bounded automatic-recovery policy. The first repair may
+use a fresh context if the original session is unavailable, retaining output-only scope
+and the same repair cap. When `output_only` and `native_home` freeze a shared home,
+all fresh Codex contexts reuse it without copying credentials. Without explicit
 node targets each role references the original total ceilings; W retains that
 finite original-call recovery/accounting anchor without ordinary closeout advice. Protocol requires an explicit launcher and model, and does not invent
 Codex reasoning-effort or service-tier defaults. Custom launchers default to external
@@ -412,6 +415,8 @@ settings; optional policy shapes are described in the CLI guide and existing con
 
 Codex 默认模型、推理力度、档位和 launcher 如上。标准单命令 Codex 默认使用宿主管理的
 local 实验，在原生原 home 最多执行两次仅输出补填，并启用独立的有界自动接续策略；
+原 session 不可用时首次补填即可使用新上下文，保持仅输出范围与原次数上限。已声明
+`output_only` 与共享 `native_home` 时，所有新 Codex 上下文复用该冻结 home，不复制凭据。
 未指定节点目标时引用原总上限；W 仅保留有限的原调用恢复／计量锚点，不提供普通收口建议。
 protocol 必须显式提供 launcher 和 model，不套用 Codex 推理或服务档位默认值。
 自定义 launcher 默认由 external 路径拥有实验执行，除非另行配置。
@@ -1007,8 +1012,11 @@ Known completed turns with missing or invalid required output use existing finit
 output repair; legal fragments retain their existing continuation semantics.
 A completed W screen return with valid required JSON may separately continue the
 original full W task when its exact `work-evidence.json` assessment is `incomplete`.
-This uses the independent automatic permission, original session and exact response,
-outcome and evidence bindings, and shares `max_continues` with early-stop recovery.
+This uses the independent automatic permission and exact response, outcome and evidence
+bindings, and shares `max_continues` with early-stop recovery. It prefers the original
+session; if unavailable, even the first output or work repair may use a fresh context
+with the saved brief, public draft or an explicit missing-evidence diagnostic. The
+original task, cumulative budget and permissions remain in force.
 Required-format and conditional breadth omissions use output repair; that permission alone
 does not authorize scientific work. A repaired valid response can independently
 qualify for work continuation. Valid partial findings and explicit blocks keep
@@ -1031,8 +1039,10 @@ unknown 分类、缺计量或产物不全本身不增加全局停止，不阻断
 自动接续不构成科学资格或额外执行许可。
 已知完成 turn 缺少或给出无效必需输出时，走既有有限输出补填；合法 fragment 保持既有阶段接续语义。
 已完成 W screen 返回的必需 JSON 合法，但精确 `work-evidence.json` 判定仍为 `incomplete` 时，
-可依靠独立自动许可续接原 W 完整任务；沿用原 session，绑定原返回、outcome 和证据快照，
-与提前停止共用 `max_continues`。必需格式和条件广度声明缺失走输出补填，该许可本身不授权科学续工；
+可依靠独立自动许可续接原 W 完整任务，绑定原返回、outcome 和证据快照，
+与提前停止共用 `max_continues`。优先沿用原 session；不可用时，首次输出补填或科学续工也可
+使用新上下文，携带已保存的简报、可公开原稿或明确的缺证据诊断，保留原任务、累计预算和权限。
+必需格式和条件广度声明缺失走输出补填，该许可本身不授权科学续工；
 补成合法返回后可另行符合独立续工条件。有效 partial 和明确障碍保留作者的 stage_intent；
 `decision` 请求提交前 Final A，
 其他交接或咨询沿其明确路线。完整或不适用的交付判定

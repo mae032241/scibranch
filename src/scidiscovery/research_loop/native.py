@@ -70,9 +70,8 @@ def write_repair_source_projection(root, step, work, intent, *, settings=None, p
         records = (execution.records(root, step) if prior_records is None else list(prior_records))[:attempt]
         if len(records) != attempt or attempt < 1:
             raise continuation.ResumeUnavailable('worker_resume_repair_source_unavailable')
-        prior_intent = read(_contracts.regular(records[attempt - 1] / 'native-intent.json'))
         expected, raw_bytes = continuation._acquire_repair_source_projection(
-            root, step, records, prior_intent, settings=settings)
+            root, step, records, intent, settings=settings)
     if expected is None or spec != expected or raw_bytes is None:
         raise continuation.ResumeUnavailable('worker_resume_repair_source_unavailable')
     target = Path(work) / 'work' / 'repair-source-output.json'
@@ -207,7 +206,7 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             'Inspect original experiment handles first. Query/reconcile uncertain originals; never replay an accepted or unknown experiment. '
             'Missing billing/authorship stays incomplete and grants no extra qualification or permission. Native context mode: '
             +intent['context_mode']+'.')
-    if intent.get('continuation_kind') in {'reentry','operator_resume','automatic_recovery'} and intent.get('context_mode')=='new_context':
+    if intent.get('continuation_kind') in {'repair','reentry','operator_resume','automatic_recovery'} and intent.get('context_mode')=='new_context':
         prompt+=' '+NEW_CONTEXT_INSTRUCTION
     if intent.get('context_mode')=='new_context' and intent.get('repair_source_projection') is not None:
         if intent['repair_source_projection'].get('status')=='source_unavailable':
@@ -582,6 +581,9 @@ def run_native(root: Path, step: int, attempt=0):
         session = intent['session']
         backend.validate_resume_session(session,work,execution.home(root,step,attempt))
         resume_session=session
+    elif attempt and intent.get('continuation_kind') == 'repair':
+        from . import continuation
+        continuation.validate_repair(root, step, intent)
     (work / 'artifacts').mkdir(exist_ok=True)
     (work / 'work').mkdir(exist_ok=True)
     budget = usage(root)
@@ -621,7 +623,7 @@ def run_native(root: Path, step: int, attempt=0):
         if intent['fragment_checkpoint']['path']!=(prior/'checkpoint.json').relative_to(root).as_posix():
             raise ValueError('Native fragment checkpoint changed before launch')
         write_science_resume(work, intent=intent)
-    elif (intent.get('continuation_kind') in {'reentry', 'operator_resume', 'automatic_recovery'}
+    elif (intent.get('continuation_kind') in {'repair', 'reentry', 'operator_resume', 'automatic_recovery'}
             and intent.get('context_mode') == 'new_context'):
         # Replace any older fragment brief; this attempt's frozen brief is current.
         write_science_resume(work, intent=intent)

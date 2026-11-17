@@ -352,8 +352,7 @@ def work_decision(limits, used, *, session_available):
     if not limits['enabled']:return dict(result, action='none', reason='automatic_recovery_disabled')
     if _attempt_limit_reached(limits, used):return dict(result, reason='automatic_recovery_attempt_limit')
     if used['continues'] >= limits['max_continues']:return result
-    if not session_available:return dict(result, reason='automatic_recovery_session_unavailable')
-    return dict(result, action='continue', reason='worker_delivery_incomplete', startup_retry=False,
+    return dict(result, action='continue', reason='worker_delivery_incomplete', startup_retry=not session_available,
         delay_seconds=0., retry_after_seconds=None)
 
 

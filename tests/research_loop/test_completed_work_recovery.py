@@ -13,7 +13,8 @@ def test_completed_delivery_and_incomplete_native_share_original_continue_allowa
     used=native_recovery.counters([dict(automatic_recovery=dict(action='continue',wait_seconds=0.))])
     assert native_recovery.work_decision(limits,used,session_available=True)['reason']=='automatic_recovery_continue_limit'
     used=native_recovery.counters([])
-    assert native_recovery.work_decision(limits,used,session_available=False)['reason']=='automatic_recovery_session_unavailable'
+    fresh=native_recovery.work_decision(limits,used,session_available=False)
+    assert fresh['action']=='continue' and fresh['startup_retry'] is True
     assert native_recovery.work_decision(limits,used,session_available=True)['action']=='continue'
 
 

@@ -45,6 +45,8 @@ if app_server:
  assert request['method'] in {'thread/start','thread/resume'},request
  start=request['params'];wire_work=pathlib.Path(os.environ['THIN_HWA_WORKSPACE'])
  wire_thread='11111111-2222-4333-8444-'+('%012d'%int(wire_work.name))
+ if not resume and (wire_work/'work/launches').is_file():
+  wire_thread='11111111-2222-4333-8444-'+('%012d'%(int(wire_work.name)+1000))
  send(dict(id=request['id'],result=dict(thread=dict(id=wire_thread,turns=[]),model=start['model'],cwd=str(wire_work),
   approvalPolicy=start['approvalPolicy'],sandbox=dict(type='workspaceWrite',writableRoots=[],networkAccess=wire_config['sandbox_workspace_write']['network_access']),
   reasoningEffort=wire_config.get('model_reasoning_effort'),serviceTier=start.get('serviceTier'))))
@@ -78,14 +80,25 @@ if config['default_home']:
  # originals are checked by the parent test after completion.
  if not app_server:assert (home/'config.toml').read_text()==config['configuration']
  assert (home/'auth.json').is_file()
-thread='11111111-2222-4333-8444-'+('%012d'%int(work.name))
-with (work/'work/launches').open('a') as stream:stream.write('resume\n' if resume else 'exec\n')
+transport_resume=resume
+fresh_repair=(not resume and (work/'work/launches').is_file()
+ and 'Read work/repair-source-output.json' in prompt)
+if fresh_repair:
+ assert 'Read work/science-resume.json first' in prompt
+ assert (work/'work/science-resume.json').is_file()
+ assert (work/'work/repair-source-output.json').is_file()
+ assert (work/'work/completed-observation').read_text()=='one retained observation'
+ (work/'work/fresh-repair-prompt.txt').write_text(prompt)
+ resume=True
+thread=wire_thread if app_server else '11111111-2222-4333-8444-'+('%012d'%int(work.name))
+with (work/'work/launches').open('a') as stream:stream.write('resume\n' if transport_resume else 'exec\n')
 native_event(dict(type='thread.started',thread_id=thread))
-if not resume:
+if not transport_resume:
  session=home/'sessions'/('rollout-'+thread+'.jsonl');session.parent.mkdir(parents=True,exist_ok=True)
  session.write_text(json.dumps(dict(type='session_meta',payload=dict(id=thread,cwd=str(work))))+'\n')
+if not resume:
  (work/'work/completed-observation').write_text('one retained observation')
-else:
+elif transport_resume:
  assert thread in args
  assert prompt.strip()
  assert (work/'work/completed-observation').read_text()=='one retained observation'
@@ -303,12 +316,13 @@ raise SystemExit(7 if config['fault']=='failed' and role=='A' else 0)
 '''
 
 
-def cli(root,*arguments,env,trace_timeout=False,timeout=40):
+def cli(root,*arguments,env,trace_timeout=False,timeout=40,missing_repair_session=False):
     entry=[sys.executable,'-m','scidiscovery.research_loop.cli']
-    if trace_timeout:
+    if trace_timeout or missing_repair_session:
         # The same CLI under a bounded diagnostic wrapper; no timeout increase.
         entry=[sys.executable,'-c','''import runpy,sys,traceback
-from scidiscovery.research_loop import native
+from pathlib import Path
+from scidiscovery.research_loop import native, continuation, contracts as c, execution
 original_wait=native.wait_native
 def traced_wait(*args,**kwargs):
  try:return original_wait(*args,**kwargs)
@@ -316,8 +330,25 @@ def traced_wait(*args,**kwargs):
   if type(error) is RuntimeError:traceback.print_exc(limit=40)
   raise
 native.wait_native=traced_wait
+if MISSING_REPAIR_SESSION:
+ def lose_completed_session(function):
+  def invoke(root,step,record,*args,**kwargs):
+   if Path(record)==execution.origin(root,step):
+    outcome=c.native_outcome(record)
+    assert outcome['returncode']==0 and outcome['terminal_observed'] is True
+    assert outcome['cleanup']=='observed_group_cleaned' and outcome['stop_reason'] is None
+    retained=(outcome.get('native_identity') or {}).get('session')
+    assert isinstance(retained,dict)
+    path=Path(retained['path'])
+    assert path.is_relative_to(Path(root).parent) and path.parent.name=='sessions'
+    path.unlink(missing_ok=True)
+   return function(root,step,record,*args,**kwargs)
+  return invoke
+ continuation.session=lose_completed_session(continuation.session)
+ continuation._automatic_session=lose_completed_session(continuation._automatic_session)
 sys.argv=["scid-research",*sys.argv[1:]]
-runpy.run_module("scidiscovery.research_loop.cli",run_name="__main__")''']
+runpy.run_module("scidiscovery.research_loop.cli",run_name="__main__")'''.replace(
+    'MISSING_REPAIR_SESSION',repr(missing_repair_session))]
     try:
         completed=subprocess.run([*entry,*arguments,'--root',str(root)],
             env=env,capture_output=True,text=True,timeout=timeout)
@@ -480,6 +511,62 @@ def test_default_cli_automatic_work_repair_uses_existing_allowance_and_seals(tmp
         continuation.validate_repair(root,1,ordinary,prior_record=record,prior_intents=[original])
     continuation.validate_repair_chain(root,1,chain)
     assert {path:path.read_bytes() for path in originals}==originals
+    assert {path:path.read_bytes() for path in configuration}==configuration
+
+
+@pytest.mark.parametrize('repair_kind',['output','work'])
+def test_default_cli_first_repair_without_session_uses_fresh_context_and_seals(
+        tmp_path,execution_registry,repair_kind):
+    from scidiscovery.research_loop import accepted_budget, experiments, native_recovery
+    from test_worker_research_admission import batch
+    work_repair=repair_kind=='work'
+    root,home,env=prepare_cli(tmp_path,fault='caller-no-search' if work_repair else 'missing',
+        output_repair_probe=not work_repair,
+        repair_research=batch(question='Does the corrected independent request yield the assigned local observation?')
+            if work_repair else None)
+    configuration={path:path.read_bytes() for path in (home/'config.toml',home/'auth.json')}
+    # Only the optional fixture session file is lost, after the native owner
+    # has published known completion and usage. The model wire is synthetic.
+    result=cli(root,'run',env=env,missing_repair_session=True)
+    record=execution.origin(root,1);work=c.workspace(root,1)
+    assert (record/'result-identity.json').exists(),result
+    chain=execution.records(root,1)
+    assert len(chain)==2
+    original=c.read(record/'native-intent.json');repair=c.read(chain[1]/'native-intent.json')
+    source=c.native_outcome(record);final=c.native_outcome(chain[1])
+    assert source['terminal_observed'] is True and source['returncode']==0 and source['stop_reason'] is None
+    assert not Path(source['native_identity']['session']['path']).exists()
+    assert repair['continuation_kind']==('automatic_recovery' if work_repair else 'repair')
+    assert repair['context_mode']=='new_context' and 'session' not in repair
+    assert repair['native_home']==str(home) and repair['native_home_mode']=='retained'
+    assert repair['native_profile']==original['native_profile']
+    assert repair['task_ref']==original['task_ref'] and repair['root_intent_ref']==c.record_ref(record/'native-intent.json')
+    request=repair['work_repair' if work_repair else 'output_repair']
+    assert request['source_attempt']==0
+    if work_repair:
+        assert repair['automatic_recovery']['action']=='continue'
+        assert repair['automatic_recovery']['startup_retry'] is True
+        assert native_recovery.counters([original,repair])['continues']==1
+        assert c.read(work/'work/caller-refusal.json')['accepted'] is False
+        calls=experiments.Records(c.read(record/'experiment-config.json'))
+        assert {item.name for item in calls.calls()}=={c.read(work/'work/only-accepted-call.json')['call_id']}
+    else:
+        assert repair['context_reason']=='worker_resume_metadata_unavailable'
+        assert 'work_repair' not in repair
+    assert repair['repair_source_projection']['status']=='unverified_author_draft'
+    assert (work/'work/repair-source-output.json').read_bytes()==(record/'science-output.json').read_bytes()
+    assert c.read(work/'work/science-resume.json')==repair['science_resume']
+    assert 'repair-source-output.json' in (work/'work/fresh-repair-prompt.txt').read_text()
+    assert (work/'work/launches').read_text().splitlines()==['exec','exec']
+    assert source['thread_id']!=final['thread_id']
+    assert final['native_started'] is True and final['terminal_observed'] is True
+    assert final['returncode']==0 and final['stop_reason'] is None
+    assert repair['budget_slice']['previous_tokens']>=14
+    assert final['budget_slice']['observed_tokens']>=repair['budget_slice']['previous_tokens']+14
+    accepted=accepted_budget.native_attempt(root,1,chain[1])
+    assert accepted['status']=='closed' and accepted['intent']==repair
+    assert accepted['meter']==dict(input_tokens=10,cached_input_tokens=3,output_tokens=4)
+    continuation.validate_repair_chain(root,1,chain)
     assert {path:path.read_bytes() for path in configuration}==configuration
 
 

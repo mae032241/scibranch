@@ -1061,9 +1061,9 @@ def validate_automatic(root, step, intent, *, prior_record=None, prior_intents=N
                 elif (intent==accepted_intent
                         and (intent.get('repair_source_projection') or {}).get('status')=='source_unavailable'):
                     expected_proj=_missing_repair_source_projection(
-                        (prior_intent.get('work_repair') or prior_intent['output_repair'])['source_attempt'])[0]
+                        (intent.get('work_repair') or intent['output_repair'])['source_attempt'])[0]
                 else:
-                    expected_proj = _repair_source_projection_spec(root, step, prior_paths, prior_intent, settings=settings)
+                    expected_proj = _repair_source_projection_spec(root, step, prior_paths, intent, settings=settings)
                 if expected_proj is None or intent.get('repair_source_projection') != expected_proj:
                     raise ValueError('New-context repair automatic recovery changed its exact public source projection')
             elif 'repair_source_projection' in intent:
@@ -1123,8 +1123,10 @@ def _automatic_start_locked(root, step, decision, *, inventory=None, recovery_wa
     original = c.read(c.regular(last / 'native-intent.json'))
     projection_spec = None
     if request['startup_retry']:
-        if (original.get('output_repair') is not None or original.get('work_repair') is not None) and current.get('work_repair') is None:
-            projection_spec, _ = _acquire_repair_source_projection(root, step, paths, original, settings=settings)
+        repair_source = (dict(work_repair=current['work_repair'])
+            if current.get('work_repair') is not None else original)
+        if repair_source.get('output_repair') is not None or repair_source.get('work_repair') is not None:
+            projection_spec, _ = _acquire_repair_source_projection(root, step, paths, repair_source, settings=settings)
             if projection_spec is None:
                 raise ResumeUnavailable('worker_resume_repair_source_unavailable')
     budget.transition(root, 'advance', 'accepted_automatic_recovery')
@@ -2043,6 +2045,21 @@ def validate_repair(root, step, intent, *, prior_record=None, prior_intents=None
         expected = output_request(root, step, prior, inventory=inventory, source_attempt=attempt - 1, verify_task=verify_task)
     if request != expected:
         raise ValueError('Accepted output repair differs from its original response failure')
+    if intent.get('context_mode') == 'new_context':
+        if (intent.get('session') is not None or not execution.fresh_context_home_matches(
+                root, step, intent, policy=policy)):
+            raise ValueError('Fresh repair changed its exact native context')
+        _validate_new_context_brief(intent, None if author_closeout.author_intent(prior_intent)
+            else stopped_checkpoint(prior))
+        chain = [execution.origin(root, step), *(execution.origin(root, step) / 'continuations' / f'{i:03d}'
+            for i in range(1, attempt))]
+        projection = (_missing_repair_source_projection(request['source_attempt'])[0]
+            if (intent.get('repair_source_projection') or {}).get('status') == 'source_unavailable'
+            else _repair_source_projection_spec(root, step, chain, intent, settings=settings))
+        if projection is None or intent.get('repair_source_projection') != projection:
+            raise ValueError('Fresh repair changed its exact public source projection')
+    elif 'repair_source_projection' in intent:
+        raise ValueError('Same-session repair cannot bind a repair source projection')
 
 
 def validate_repair_chain(root, step, chain):
@@ -2486,7 +2503,13 @@ def start(root, step, *, inventory=None, expected_attempt=None, after_interrupt=
         raise ValueError('Original native task identity changed')
     validate_task(root, step,inventory=inventory)
     _eligible_original(root, step, paths, successful=repair is not None, wait_runner=repair is not None)
-    session_ref = session(root, step, last)
+    try:
+        session_ref = session(root, step, last)
+        context_reason = None
+    except ResumeUnavailable as error:
+        if repair is None:raise
+        session_ref = None
+        context_reason = str(error)
     from . import author_closeout, profiles
     last_intent = c.read(c.regular(last / 'native-intent.json'))
     if work_repair and author_closeout.author_intent(last_intent):
@@ -2502,10 +2525,19 @@ def start(root, step, *, inventory=None, expected_attempt=None, after_interrupt=
                   operator_interrupt_version=native.OPERATOR_INTERRUPT_VERSION,
                   **profile_binding, task_ref=c.record_ref(root / 'jobs' / f'{step:03d}.json'),
                   root_intent_ref=c.record_ref(paths[0] / 'native-intent.json'), previous=execution.proof(last),
-                  session=session_ref, budget_slice=anchor,
+                  budget_slice=anchor,
                   **({('work_repair' if work_repair else 'output_repair'):repair} if repair is not None else {}))
+    if session_ref is not None:
+        intent['session'] = session_ref
+    else:
+        intent.update(context_mode='new_context', context_reason=context_reason,
+            science_resume=new_context_brief(None if author_closeout.author_intent(last_intent)
+                else stopped_checkpoint(last)))
+        intent.update(execution.fresh_context_home(root, step, number, policy=limits))
+        intent['repair_source_projection'], _ = _acquire_repair_source_projection(
+            root, step, paths, intent, settings=settings)
     _propagate_narrow_scope(last_intent, intent, last_record=last, new_record=record,
-        set_context_mode='same_session', inherit_repairs=False)
+        set_context_mode='same_session' if session_ref is not None else 'new_context', inherit_repairs=False)
     validate_repair(root,step,intent,prior_record=last,
         prior_intents=[c.read(path/'native-intent.json') for path in paths],
         verify_task=False,inventory=inventory)

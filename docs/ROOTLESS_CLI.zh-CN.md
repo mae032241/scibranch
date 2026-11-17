@@ -494,9 +494,11 @@ unknown 分类、缺计量或产物不全本身不会增加全局停止，不阻
 未知外部执行或已有科学活动不因此重放。原失败回执、未知计量和消费保留；`--json` 仅指 Codex
 事件流，详见[输出传输](RESEARCH_CONFIGURATION.md#response-schema-transport--输出-schema-传输)。
 已完成 W 的必需 JSON 合法但精确 `work-evidence.json` 仍判定 `incomplete` 时，
-可依靠独立自动许可续接同一 W 原完整任务，保留原 session 与观察，绑定原返回、outcome
+可依靠独立自动许可续接同一 W 原完整任务，优先沿用原 session 并保留观察，绑定原返回、outcome
 及证据快照，与提前停止共用 `max_continues`。必需格式和条件广度声明缺失走窄输出补填；补成合法
-返回后，科学不足可另经独立许可续工。例外是宿主核验的末次未接受机械请求拒绝：它在原有限
+返回后，科学不足可另经独立许可续工。原 session 不可用时，首次输出补填或科学续工也可使用
+新上下文，携带已保存的简报、可公开原稿或明确的缺证据诊断，保留原任务、累计预算和权限。
+例外是宿主核验的末次未接受机械请求拒绝：它在原有限
 额度内优先于该返回的 decision/blocked，覆盖 screen、improve 及无 search 普通任务；后续已
 接受请求会抑制补正。没有这种拒绝的有效 partial、科学障碍或 decision 仍交 A；完整或不适用
 的交付判定不追加恢复动作。
@@ -1424,7 +1426,9 @@ exp note --call-id CALL_ID --note-id residual-2 --note-file artifacts/revised-no
 完整原文经既有接续和公开导航保留，详见
 [作者笔记](RESEARCH_LOOP_CONTRACTS.zh-CN.md#research-notes)。
 
-未传 `--worker-resume-policy` 时另冻结最多两次同任务、同 session 的输出补填；普通 fragment 和受管执行唤醒单独按原累计共享预算推进，不受这两次补填上限约束：
+未传 `--worker-resume-policy` 时另冻结最多两次同任务的输出补填，优先续接原 session；session
+不可用时首次补填即可使用新上下文，保持仅输出范围与原次数上限。普通 fragment 和受管执行
+唤醒单独按原累计共享预算推进，不受这两次补填上限约束：
 `output_repair: true`、`output_only: true`、`execution_wake: true`。
 补填修正已确认完成的必需返回、实际动作消费的作者引用及明确诊断的交付布局冲突；
 封存与补填共用消费校验，字段错误不另开 H/A 科学节点。原作者可删冗余副本或整理
@@ -1443,9 +1447,13 @@ W 在当前回合的末次调用遇到这类错误后仍请求 review 时，已�
 候选为空不是错误，作者可判断所有模型均不适用，或明确作出 decision/blocked；后续回合没有新文件错误时，不会因旧失败反复续接。原权限、预算和次数限制保持不变。
 FINAL 与 closeout 沿同一 native collector 接续 interrupted 或已接受未启动的 attempt；
 宿主明确的提交前预算拒绝转入 FINAL 时保留完整原 attempt 链与累计消费。
-launcher 的绝对调用路径及其指向的原文件被冻结，保留符号链接调用语义。
+launcher 保留选定的绝对调用路径与符号链接调用语义，并记录准备时的目标；常规更新导致
+符号链接重指或旧目标移除，不单凭该路径变化拒绝启动。实际 Backend 能力、session 身份、profile
+及权限仍按原启动路径核验并返回具体错误。
 原 `CODEX_HOME`（未设置时为 `~/.codex`）仅在宿主私有策略中绑定，配置、认证和权限来源不变，
-不复制凭据；全局 token/时间上限均有限且没有节点预算文件时，各角色软目标引用原全局上限，不预扣或增加共享额度。
+声明 `output_only` 与共享 `native_home` 的所有新上下文均复用该冻结 home，不继承旧 attempt
+的隔离空目录，也不复制凭据。Pi 的私有 session store 仍独立，不重定向认证 home。
+全局 token/时间上限均有限且没有节点预算文件时，各角色软目标引用原全局上限，不预扣或增加共享额度。
 自定义 launcher 没有默认补填授权；直接 controller API 仍须显式策略。
 
 W 的 `science-task.json` 会报告 `managed_execution_wait.wake_authorized`。
@@ -1493,7 +1501,8 @@ owner 报告的错误，会在回执 `diagnostic` 中给出唯一 `reference`、
 ```
 
 `max_attempts` 只能为 1 或 2，表示初次执行之外最多新增的已接受续接次数。
-必须使用支持 resume 的冻结 launcher；策略声明和文件身份校验不等于实际 native 资格。
+必须使用选定且支持 resume 的 launcher；策略声明与准备时的路径记录不等于实际 native 资格，
+也不以旧符号链接目标不变作为版本兼容性证明。
 旧未启用实例或 fresh-only wrapper 不支持，不原地改 settings，也不绕 wrapper 直接启动模型。
 
 ```bash
