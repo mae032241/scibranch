@@ -379,8 +379,12 @@ def internal_fragment_instance(tmp_path, monkeypatch, execution_registry, remote
     launcher = tmp_path / 'fake-fragments.py'
     launcher.write_text(FRAGMENT_FAKE)
 
-    def prepare(*, context='new_context', cap=200, max_tokens=2000, steps=12):
+    def prepare(*, context='new_context', cap=200, max_tokens=2000, steps=12, retained_home=False):
         root = tmp_path / ('instance-' + context)
+        home=tmp_path/'shared-native-home'
+        if retained_home:
+            home.mkdir()
+            (home/'sentinel').write_text('public home fixture; no credentials')
         controller.prepare(root, goal, public, [sys.executable, str(launcher)],
             native_backend='codex',
             max_tokens=max_tokens, max_seconds=120, max_steps=steps, model='no-model', reasoning_effort='high',
@@ -389,16 +393,17 @@ def internal_fragment_instance(tmp_path, monkeypatch, execution_registry, remote
                 configuration=dict(require_contract=True,include_result=True)),
             node_budget_policy={role:dict(max_observed_tokens=cap,max_seconds=30) for role in 'HWAE'},
             resume_policy=dict(max_attempts=2,protocol='codex_exec_resume',usage_scope='turn',output_repair=True,
-                automatic_recovery=dict(enabled=False)),
+                automatic_recovery=dict(enabled=False),
+                **(dict(output_only=True,native_home=str(home)) if retained_home else {})),
             worker_fragment_policy=dict(context=context))
         return root
     return prepare
 
 
 @pytest.mark.process_e2e
-@pytest.mark.parametrize('context', ['same_session', 'new_context'])
-def test_internal_runner_two_fragments_keep_one_w_stage_and_original_call(internal_fragment_instance, context):
-    root = internal_fragment_instance(context=context)
+@pytest.mark.parametrize('context,retained_home', [('same_session',False), ('new_context',False), ('new_context',True)])
+def test_internal_runner_two_fragments_keep_one_w_stage_and_original_call(internal_fragment_instance, context, retained_home):
+    root = internal_fragment_instance(context=context,retained_home=retained_home)
     result=fragment_run(root,context)
     if context=='same_session':
         assert result['status']=='recovery_unavailable',result
@@ -435,7 +440,12 @@ def test_internal_runner_two_fragments_keep_one_w_stage_and_original_call(intern
     threads = [c.read(path / 'native-outcome.json')['thread_id'] for path in chain]
     assert (threads[0] == threads[1]) == (context == 'same_session')
     homes = [execution.home(root, 1, number) for number in range(2)]
-    assert (homes[0] == homes[1]) == (context == 'same_session')
+    assert (homes[0] == homes[1]) == (context == 'same_session' or retained_home)
+    if retained_home:
+        intent=c.read(chain[1]/'native-intent.json')
+        assert intent['native_home_mode']=='retained' and intent['native_home']==str(homes[0])
+        assert (homes[0]/'sentinel').read_text()=='public home fixture; no credentials'
+        assert execution.validate_records(root,1)==chain
 
 
 def fragment_run(root, label):

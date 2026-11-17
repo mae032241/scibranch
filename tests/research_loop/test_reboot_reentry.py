@@ -12,7 +12,7 @@ THREAD = '11111111-2222-4333-8444-555555555555'
 
 
 def interrupted_instance(tmp_path, monkeypatch, *, formal_review=False, output_only=False, fake=FAKE,
-                         closed_clock=False, final=False):
+                         closed_clock=False, final=False, legacy_source_home=False):
     if formal_review or output_only:
         public=tmp_path/'public'; public.mkdir()
         objective=public/'objective.md'; objective.write_text('Continue the original bounded task.')
@@ -42,6 +42,8 @@ def interrupted_instance(tmp_path, monkeypatch, *, formal_review=False, output_o
         record = execution.origin(root, 1)
         accepted_budget.accept_native(root, 1, record, dict(step=1,
             task_ref=c.record_ref(root/'jobs/001.json'), budget_slice=anchor,
+            operator_interrupt_version=native.OPERATOR_INTERRUPT_VERSION,
+            **(dict(native_home=str(root/'native-homes/001/context-000')) if legacy_source_home else {}),
             **profiles.binding(c.settings(root,job), job)))
         if closed_clock:
             # A completed control interval on the old boot leaves ten seconds
@@ -95,6 +97,41 @@ def test_cross_boot_snapshot_charges_open_interval_without_reset(tmp_path,monkey
     after = budget.snapshot(root)
     assert after['consumed_seconds'] >= before['consumed_seconds']
     assert after['max_seconds'] == 120
+    assert all(path.read_bytes()==data for path,data in saved.items())
+
+
+@pytest.mark.parametrize('new_context', [False, True])
+@pytest.mark.parametrize('legacy_source_home', [False, True])
+def test_explicit_reentry_uses_frozen_home_and_retains_requested_context_selection(
+        tmp_path, monkeypatch, new_context, legacy_source_home):
+    root,saved=interrupted_instance(tmp_path,monkeypatch,output_only=True,closed_clock=True,
+        legacy_source_home=legacy_source_home)
+    first=execution.origin(root,1)
+    home=tmp_path/'original-native-home';home.mkdir(exist_ok=True)
+    sentinel=home/'sentinel';sentinel.write_text('public home fixture; no credentials')
+    source=c.read(first/'native-intent.json')
+    def unavailable(*args,**kwargs):
+        raise continuation.ResumeUnavailable('worker_resume_metadata_unavailable')
+    monkeypatch.setattr(continuation,'session',unavailable)
+    launched=[];monkeypatch.setattr(runtime,'start',lambda *args:launched.append(args))
+    original_ref=dict(path=str(first/'native-intent.json'))
+    intent=continuation.reenter(root,1,explicit=True,expected_attempt=0,
+        native_intent_ref=original_ref,new_context=new_context)
+    successor=first/'continuations/001'
+    assert intent['context_mode']=='new_context' and intent['recovery_new_context'] is new_context
+    assert intent['native_home']==str(home) and intent['native_home_mode']=='retained'
+    assert intent['native_profile']==source['native_profile']
+    assert intent['budget_slice']['previous_tokens']==14
+    assert intent['budget_slice']['previous_seconds']>0
+    assert 'session' not in intent and execution.home(root,1,1)==home
+    assert execution.validate_records(root,1)==[first,successor]
+    continuation.reenter(root,1,explicit=True,expected_attempt=0,
+        native_intent_ref=original_ref,new_context=new_context)
+    assert launched==[(root,1,1)]
+    with pytest.raises(continuation.ResumeUnavailable,match='source_changed'):
+        continuation.reenter(root,1,explicit=True,expected_attempt=0,
+            native_intent_ref=original_ref,new_context=not new_context)
+    assert sentinel.read_text()=='public home fixture; no credentials'
     assert all(path.read_bytes()==data for path,data in saved.items())
 
 

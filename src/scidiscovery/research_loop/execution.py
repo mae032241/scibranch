@@ -261,14 +261,15 @@ def validate_records(root, step):
                 interrupt=c.read(c.regular(prior/'interrupt.request')),
                 saved_checkpoint=(continuation.stopped_checkpoint(prior)
                     if intent.get('context_mode')=='new_context' else None),
-                accepted_intent=accepted_intent)
+                accepted_intent=accepted_intent,policy=settings.get('resume_policy') or {})
         if kind == 'technical_restart':
             previous_intents=list(result_intents)
             outcomes=[c.read(c.regular(item/'native-outcome.json')) for item in result]
             facts=[continuation._prelaunch_original_facts(root,step,item,attempt=index)
                 for index,item in enumerate(result)]
             continuation.validate_technical_restart(root,job,intent,prior_paths=result,
-                prior_intents=previous_intents,outcomes=outcomes,original_facts=facts)
+                prior_intents=previous_intents,outcomes=outcomes,original_facts=facts,
+                policy=settings.get('resume_policy') or {})
         if kind == 'automatic_recovery':
             from . import accepted_budget
             accepted=accepted_budget.native_attempt(root,step,path)
@@ -368,6 +369,23 @@ def raw(root, step):
 def identity(root, step, attempt=None):
     path = record(root, step, attempt)
     return c.record_ref(path / 'native-intent.json') if path != origin(root, step) else c.record_ref(root / 'jobs' / f'{step:03d}.json')
+
+
+def fresh_context_home(root, step, attempt, *, policy):
+    """Select fresh session storage without replacing frozen auth/config."""
+    if policy.get('output_only') and policy.get('native_home'):
+        return dict(native_home=policy['native_home'], native_home_mode='retained')
+    return dict(native_home=str(Path(root)/'native-homes'/f'{step:03d}'/f'context-{attempt:03d}'))
+
+
+def fresh_context_home_matches(root, step, intent, *, policy, legacy_retained_home=None):
+    """Validate new fields while retaining the historical isolated-home shape."""
+    if intent.get('native_home_mode') == 'retained':
+        return bool(policy.get('output_only') and policy.get('native_home')
+            and (intent.get('native_home') == policy['native_home']
+                or legacy_retained_home is not None and intent.get('native_home') == legacy_retained_home))
+    return (intent.get('native_home_mode') is None and intent.get('native_home') ==
+        str(Path(root)/'native-homes'/f'{step:03d}'/f'context-{intent["attempt"]:03d}'))
 
 
 def home_from_intent(root, step, *, intent, policy):
@@ -537,7 +555,7 @@ def _accept_current_terminal_from_facts(root,job,chain,intents,outcome,*,process
             continuation.validate_technical_restart(root,job,intent,
                 prior_paths=chain[:number],prior_intents=intents[:number],
                 outcomes=[item[2] for item in receipts[:number]],
-                original_facts=technical_facts[:number])
+                original_facts=technical_facts[:number],policy=policy.get('resume_policy') or {})
     if any(author_closeout.author_intent(intent) for intent in intents[1:]) and payload is not None:
         # records() already validated every author intent, permit, projection,
         # call inventory and code digest in this very invocation. Check the one

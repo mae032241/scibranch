@@ -493,7 +493,7 @@ def test_operator_resume_validator_consumes_owner_facts_without_reads(tmp_path, 
     intent=c.read(record / 'continuations/001/native-intent.json')
     facts=dict(source=c.read(record / 'native-intent.json'),
         outcome=c.read(record / 'native-outcome.json'), interrupt=c.read(record / 'interrupt.request'),
-        saved_checkpoint=c.read(record / 'checkpoint.json'))
+        saved_checkpoint=c.read(record / 'checkpoint.json'),policy={})
     monkeypatch.setattr(c, 'read', lambda *args:pytest.fail('Pure validator reopened an original'))
     monkeypatch.setattr(continuation, 'stopped_checkpoint',
         lambda *args:pytest.fail('Pure validator reloaded its checkpoint'))
@@ -679,14 +679,19 @@ send(dict(method='turn/completed',params=dict(threadId=thread,turn=dict(id=turn_
 
 
 @pytest.mark.process_e2e
-def test_controller_new_thread_retains_frozen_codex_home_and_unknown_original(tmp_path, monkeypatch, remote_registry):
+@pytest.mark.parametrize('repoint_launcher', [False, True])
+def test_controller_new_thread_retains_frozen_codex_home_and_unknown_original(
+        tmp_path, monkeypatch, remote_registry, repoint_launcher):
     public=tmp_path/'public';public.mkdir()
     objective=public/'objective.md';objective.write_text('Mechanical continuation only; no scientific qualification.')
     home=tmp_path/'original-native-home';home.mkdir()
     user_home=tmp_path/'user-home';user_home.mkdir();monkeypatch.setenv('HOME',str(user_home))
     sentinel=home/'sentinel';sentinel.write_text('original-home-no-credentials')
     monkeypatch.setenv('CODEX_HOME',str(home))
-    launcher=tmp_path/'codex';launcher.write_text('#!'+sys.executable+'\n'+NEW_THREAD_CODEX);launcher.chmod(0o700)
+    launcher=tmp_path/'codex'
+    original_launcher=tmp_path/'codex-v1' if repoint_launcher else launcher
+    original_launcher.write_text('#!'+sys.executable+'\n'+NEW_THREAD_CODEX);original_launcher.chmod(0o700)
+    if repoint_launcher:launcher.symlink_to(original_launcher)
     options=dict(workspace='workspace-write',network=False,web='disabled',subagents=False)
     defaults=backends.selected(dict(native_launcher_argv=[str(launcher)],native_options=options)).default_resume_policy()
     root=tmp_path/'instance'
@@ -721,6 +726,12 @@ def test_controller_new_thread_retains_frozen_codex_home_and_unknown_original(tm
             # Capture after the real stopped writer, through the existing
             # checkpoint publisher; this fixture adds no scientific output.
             checkpoint._capture(instance,job,record,inventory=error.inventory)
+            if repoint_launcher:
+                replacement=tmp_path/'codex-v2'
+                replacement.write_text('#!'+sys.executable+'\n'+NEW_THREAD_CODEX);replacement.chmod(0o700)
+                launcher.unlink();launcher.symlink_to(replacement)
+                original_launcher.unlink()
+                assert continuation.validate_launcher(root,1)==limits
             raise
     with controller._writer(root):
         result=controller._native_call(root,1,operation=original_accepted_turn)

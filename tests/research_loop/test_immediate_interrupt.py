@@ -130,6 +130,40 @@ def test_explicit_operator_resume_preserves_missing_billing_and_exact_original(t
         continuation.start(root,1,**resume_options(target,new_context=True))
 
 
+@pytest.mark.parametrize('legacy_source_home', [False, True])
+def test_operator_new_context_retains_frozen_home_and_original_accounting(
+        tmp_path, monkeypatch, legacy_source_home):
+    from test_reboot_reentry import interrupted_instance
+    root,saved=interrupted_instance(tmp_path,monkeypatch,output_only=True,closed_clock=True,
+        legacy_source_home=legacy_source_home)
+    record=execution.origin(root,1);source=c.read(record/'native-intent.json')
+    job=c.read(root/'jobs/001.json');meter=c.read(record/'usage.json')
+    home=tmp_path/'original-native-home';home.mkdir(exist_ok=True)
+    sentinel=home/'sentinel';sentinel.write_text('public home fixture; no credentials')
+    outcome=dict(native_started=True,returncode=-15,terminal_observed=False,
+        stop_reason='operator_interrupt',cleanup='observed_group_cleaned',
+        execution_processes={name:c.record_ref(record/name) for name in ('runner-process.json','native-process.json')},
+        metering=dict(coverage='unknown'),usage=native.usage(root),
+        budget_slice=dict(budget.node_report(root,job,source,meter),usage_observed=True))
+    c.write(record/'native-outcome.json',outcome)
+    c.write(record/'interrupt.request',native.interrupt_binding(record,1,0,source))
+    target=dict(expected_attempt=0,native_intent_ref=dict(path=str(record/'native-intent.json')))
+    launched=[];monkeypatch.setattr(runtime,'start',lambda *args:launched.append(args))
+    monkeypatch.setattr(native,'wait_native',lambda *args,**kwargs:dict(status='fixture_continued'))
+    continuation.start(root,1,**resume_options(target,new_context=True))
+    successor=record/'continuations/001';intent=c.read(successor/'native-intent.json')
+    assert intent['context_mode']=='new_context' and intent['operator_new_context'] is True
+    assert intent['native_home']==str(home) and intent['native_home_mode']=='retained'
+    assert intent['native_profile']==source['native_profile'] and 'session' not in intent
+    assert intent['budget_slice']['previous_tokens']==14
+    assert intent['budget_slice']['previous_seconds']>=outcome['budget_slice']['advance_seconds']
+    assert execution.validate_records(root,1)==[record,successor]
+    continuation.start(root,1,**resume_options(target,new_context=True))
+    assert launched==[(root,1,1)] and execution.home(root,1,1)==home
+    assert sentinel.read_text()=='public home fixture; no credentials'
+    assert all(path.read_bytes()==data for path,data in saved.items())
+
+
 @pytest.mark.parametrize('failure',['non_operator','cleanup_unknown','attempt_stale','steps_exhausted'])
 def test_explicit_operator_resume_rejects_unqualified_source_or_budget(tmp_path,monkeypatch,failure):
     root,record,target=stopped_original(tmp_path,monkeypatch)

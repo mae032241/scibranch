@@ -262,7 +262,7 @@ def _require_never_started(outcome, facts):
         raise ResumeUnavailable('technical_restart_unexpected_activity')
 
 
-def validate_technical_restart(root, job, intent, *, prior_paths, prior_intents, outcomes, original_facts):
+def validate_technical_restart(root, job, intent, *, prior_paths, prior_intents, outcomes, original_facts, policy):
     """A new attempt can replace only the same never-submitted task prefix."""
     number = intent.get('attempt')
     if (type(number) is not int or number < 1 or number != len(prior_paths)
@@ -271,7 +271,7 @@ def validate_technical_restart(root, job, intent, *, prior_paths, prior_intents,
             or intent.get('technical_restart') != dict(source_attempt=number-1,
                 outcome_ref=c.record_ref(prior_paths[-1]/'native-outcome.json'))
             or intent.get('session') is not None or intent.get('context_mode') != 'new_context'
-            or intent.get('native_home') != str(root/'native-homes'/f'{job["step"]:03d}'/f'context-{number:03d}')
+            or not execution.fresh_context_home_matches(root, job['step'], intent, policy=policy)
             or any(intent.get(key) is not None for key in
                 ('automatic_recovery','output_repair','work_repair','execution_wake','interruption'))):
         raise ValueError('Technical restart changed its exact original scope')
@@ -457,13 +457,14 @@ def _start_technical_restart(root, step, paths, *, outcome, expected_attempt):
     record=execution.origin(root,step)/'continuations'/f'{number:03d}'
     intent=dict(step=step,attempt=number,continuation_kind='technical_restart',
         operator_interrupt_version=native.OPERATOR_INTERRUPT_VERSION,
-        context_mode='new_context',native_home=str(root/'native-homes'/f'{step:03d}'/f'context-{number:03d}'),
+        context_mode='new_context',**execution.fresh_context_home(root,step,number,
+            policy=settings.get('resume_policy') or {}),
         **binding,task_ref=c.record_ref(root/'jobs'/f'{step:03d}.json'),
         root_intent_ref=c.record_ref(paths[0]/'native-intent.json'),previous=execution.proof(paths[-1]),
         budget_slice=anchor,technical_restart=dict(source_attempt=number-1,
             outcome_ref=c.record_ref(paths[-1]/'native-outcome.json')))
     validate_technical_restart(root,job,intent,prior_paths=paths,prior_intents=intents,
-        outcomes=outcomes,original_facts=original_facts)
+        outcomes=outcomes,original_facts=original_facts,policy=settings.get('resume_policy') or {})
     record.mkdir(parents=True,exist_ok=True)
     accepted_budget.accept_native(root,step,record,intent)
     # run_native repeats the backend's real capability/permission preflight in
@@ -1047,12 +1048,10 @@ def validate_automatic(root, step, intent, *, prior_record=None, prior_intents=N
             if intent.get('context_mode') != 'new_context':
                 raise ValueError('Unaccepted startup retry changed its exact context mode')
             policy = settings.get('resume_policy') or {}
-            retained = intent.get('native_home_mode') == 'retained'
-            expected_home = (str(execution.home_from_intent(root, step, intent=prior_intent, policy=policy))
-                if retained else str(root / 'native-homes' / f'{step:03d}' / f'context-{intent["attempt"]:03d}'))
-            if (intent.get('native_home_mode') not in {None, 'retained'}
-                    or retained != bool(policy.get('output_only') and policy.get('native_home'))
-                    or intent.get('native_home') != expected_home):
+            legacy_home = (str(execution.home_from_intent(root, step, intent=prior_intent, policy=policy))
+                if intent == accepted_intent else None)
+            if not execution.fresh_context_home_matches(root, step, intent, policy=policy,
+                    legacy_retained_home=legacy_home):
                 raise ValueError('Automatic startup retry changed its exact native home')
             saved_ckpt = None if author_closeout.author_intent(prior_intent) else stopped_checkpoint(prior_record)
             _validate_new_context_brief(intent, saved_ckpt, accepted_intent=accepted_intent)
@@ -1151,13 +1150,8 @@ def _automatic_start_locked(root, step, decision, *, inventory=None, recovery_wa
         intent['science_resume'] = new_context_brief(stopped)
         if projection_spec is not None:
             intent['repair_source_projection'] = projection_spec
-        policy = settings.get('resume_policy') or {}
-        if policy.get('output_only') and policy.get('native_home'):
-            intent['native_home_mode'] = 'retained'
-            intent['native_home'] = str(execution.home_from_intent(root, step, intent=original, policy=policy))
-        else:
-            intent.pop('native_home_mode', None)
-            intent['native_home'] = str(root / 'native-homes' / f'{step:03d}' / f'context-{number:03d}')
+        intent.update(execution.fresh_context_home(root, step, number,
+            policy=settings.get('resume_policy') or {}))
     if not request['startup_retry']:
         intent['session'] = _automatic_session(root, step, last, c.read(last / 'native-outcome.json'))
     validate_automatic(root, step, intent, prior_record=last,
@@ -1207,10 +1201,8 @@ def validate_launcher(root, step=None):
         raise ResumeUnavailable('worker_resume_unsupported_backend')
     limits = settings.get('resume_policy')
     if limits is None:raise ResumeUnavailable('worker_resume_unsupported')
-    for proof in limits['launcher_files']:
-        if Path(proof['invoked_path']).resolve() != Path(proof['path']):
-            raise ValueError('Frozen resume launcher changed')
-        c.regular(Path(proof['path']))
+    # Historical resolve targets identify preparation inputs, not backend
+    # compatibility. The selected invocation still performs real preflight.
     return limits
 
 
@@ -1491,14 +1483,11 @@ def validate_reentry_from_facts(root, job, intent, prior, *, saved, original, se
     elif 'scope_source_ref' in intent:
         raise ValueError('Ordinary reentry cannot bind a narrow scope source')
     if mode=='new_context':
-        retained = intent.get('native_home_mode') == 'retained'
         policy = settings.get('resume_policy') or {}
-        expected_home = home if retained else str(root/'native-homes'/
-            f'{job["step"]:03d}'/f'context-{intent["attempt"]:03d}')
-        if (intent.get('session') is not None or intent.get('native_home') != expected_home
-                or intent.get('native_home_mode') not in {None, 'retained'}
-                or retained and intent.get('automatic_recovery') is None
-                or retained and not (policy.get('output_only') and policy.get('native_home'))
+        legacy_home = home if intent == accepted_intent and intent.get('automatic_recovery') is not None else None
+        if (intent.get('session') is not None
+                or not execution.fresh_context_home_matches(root, job['step'], intent, policy=policy,
+                    legacy_retained_home=legacy_home)
                 or intent.get('explicit_recovery') is not True):
             raise ValueError('New-context reentry changed its explicit original scope')
     if intent.get('automatic_recovery') is not None and (mode!='new_context'
@@ -1726,17 +1715,12 @@ def _reenter_locked(root, step, *, explicit=False, expected_attempt=None, native
         intent['repair_source_projection'] = repair_projection
     if session_ref is not None:intent['session']=session_ref
     else:
-        intent.update(native_home=str(root/'native-homes'/f'{step:03d}'/f'context-{number:03d}'),
+        intent.update(**execution.fresh_context_home(root, step, number,
+                policy=settings.get('resume_policy') or {}),
             context_reason=context_reason or ('operator_selected_new_context' if new_context else 'native_resume_unsupported_backend'),
             science_resume=new_context_brief(stopped))
     if automatic is not None:
         intent['automatic_recovery']=automatic
-        policy=settings.get('resume_policy') or {}
-        # A frozen shared home carries native auth/config. Providers whose
-        # homes are private session stores retain fresh attempt storage.
-        if policy.get('output_only') and policy.get('native_home'):
-            intent.update(native_home_mode='retained',
-                native_home=str(execution.home_from_intent(root, step, intent=original,policy=policy)))
     validate_reentry_from_facts(root,job,intent,prior,saved=saved,original=original,settings=settings,
         source_session=session_ref,accepted_anchor=anchor,saved_checkpoint=stopped,
         final_boundary=(boundary, same_scope),author_verified=author_verified,
@@ -2063,6 +2047,7 @@ def validate_repair(root, step, intent, *, prior_record=None, prior_intents=None
 
 def validate_repair_chain(root, step, chain):
     """Terminal execution checks every repair source without replaying projections."""
+    policy=configuration_updates.for_step(root, step).get('resume_policy') or {}
     for number, record in enumerate(chain[1:], 1):
         intent = c.read(c.regular(record / 'native-intent.json'))
         if intent.get('continuation_kind') == 'operator_resume':
@@ -2079,7 +2064,7 @@ def validate_repair_chain(root, step, chain):
                 interrupt=c.read(c.regular(prior/'interrupt.request')),
                 saved_checkpoint=(stopped_checkpoint(prior)
                     if intent.get('context_mode')=='new_context' else None),
-                accepted_intent=accepted_intent)
+                accepted_intent=accepted_intent,policy=policy)
         if intent.get('output_repair') is not None or intent.get('work_repair') is not None:
             # execution.records already verified task/attempt/previous identities.
             # Avoid terminal -> scientific projection -> terminal recursion.
@@ -2111,7 +2096,8 @@ def validate_fragment_chain(root, step, chain):
         mode = intent.get('context_mode')
         if mode != checkpoint.policy(settings['worker_fragment_policy'])['context']:
             raise ValueError('Fragment context mode changed its frozen policy')
-        if mode == 'new_context' and intent.get('native_home') != str(root / 'native-homes' / f'{step:03d}' / f'context-{number:03d}'):
+        if mode == 'new_context' and not execution.fresh_context_home_matches(root, step, intent,
+                policy=settings.get('resume_policy') or {}):
             raise ValueError('Fresh native context changed its exact attempt namespace')
 
 
@@ -2230,7 +2216,8 @@ def fragment_start(root, step, *, inventory):
     if session_ref is not None:
         intent['session'] = session_ref
     else:
-        intent['native_home'] = str(root / 'native-homes' / f'{step:03d}' / f'context-{number:03d}')
+        intent.update(execution.fresh_context_home(root, step, number,
+            policy=settings.get('resume_policy') or {}))
     from . import accepted_budget
     accepted_budget.accept_native(root,step,record,intent)
     runtime.start(root, step, number)
@@ -2258,7 +2245,7 @@ def operator_resume_source(record, intent, outcome, request):
 
 
 def validate_operator_resume(root, step, intent, prior, *, source, outcome, interrupt, saved_checkpoint,
-        accepted_intent=None):
+        policy, accepted_intent=None):
     """Pure validation of facts acquired once by the operation owner."""
     from . import author_closeout
     if (intent.get('continuation_kind') != 'operator_resume'
@@ -2269,8 +2256,8 @@ def validate_operator_resume(root, step, intent, prior, *, source, outcome, inte
             or source.get('output_repair') or source.get('work_repair')
             or intent.get('context_mode') not in {'same_session','new_context'}
             or intent.get('context_mode') == 'new_context' and (
-                intent.get('session') is not None or intent.get('native_home') != str(
-                    root/'native-homes'/f'{step:03d}'/f'context-{intent["attempt"]:03d}'))
+                intent.get('session') is not None
+                or not execution.fresh_context_home_matches(root, step, intent, policy=policy))
             or intent.get('context_mode') == 'same_session' and (
                 not isinstance(intent.get('session'),dict) or intent.get('operator_new_context') is not False)
             or interrupt != native.interrupt_binding(
@@ -2378,13 +2365,14 @@ def _start_operator_resume(root, step, *, expected_attempt, native_intent_ref, n
     stopped = stopped_checkpoint(source) if mode=='new_context' else None
     if session_ref is not None:intent['session']=session_ref
     else:
-        intent['native_home']=str(root/'native-homes'/f'{step:03d}'/f'context-{number:03d}')
+        intent.update(execution.fresh_context_home(root, step, number,
+            policy=settings.get('resume_policy') or {}))
         intent['context_reason']='operator_selected_new_context' if new_context else 'native_resume_unsupported_backend'
         intent['science_resume']=new_context_brief(stopped)
     if missing_process_receipts:
         intent['source_missing_process_receipts']=missing_process_receipts
     validate_operator_resume(root,step,intent,source,source=original,outcome=outcome,
-        interrupt=interrupt,saved_checkpoint=stopped)
+        interrupt=interrupt,saved_checkpoint=stopped,policy=settings.get('resume_policy') or {})
     record.mkdir(parents=True,exist_ok=True)
     accepted_budget.accept_native(root,step,record,intent)
     (root/'pause.request').unlink(missing_ok=True)

@@ -561,7 +561,7 @@ def run_native(root: Path, step: int, attempt=0):
             interrupt=read(_contracts.regular(prior/'interrupt.request')),
             saved_checkpoint=(continuation.stopped_checkpoint(prior)
                 if intent.get('context_mode')=='new_context' else None),
-            accepted_intent=accepted_intent)
+            accepted_intent=accepted_intent,policy=settings.get('resume_policy') or {})
     if not attempt and job.get('worker_continuation') is not None:
         from . import continuation
         consultation_context=continuation.consultation_intent(job,intent,settings=settings,backend=backend)

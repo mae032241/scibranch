@@ -47,14 +47,20 @@ def test_public_technical_stop_has_no_private_native_identity_or_error_prose():
     assert continuation.technical_stop_from_facts(job,dict(outcome,native_started=True)) is None
 
 
-def prelaunch_instance(tmp_path):
+def prelaunch_instance(tmp_path, *, retained_home=False):
     public=tmp_path/'public';public.mkdir()
     objective=public/'objective.md';objective.write_text('Retain the same immutable scientific assignment.')
     root=tmp_path/'instance'
+    policy=None
+    if retained_home:
+        home=tmp_path/'shared-native-home';home.mkdir()
+        (home/'sentinel').write_text('public home fixture; no credentials')
+        policy=dict(max_attempts=2,protocol='codex_exec_resume',usage_scope='turn',
+            output_repair=True,output_only=True,native_home=str(home))
     controller.prepare(root,objective,public,[sys.executable,'-c','raise SystemExit(99)'],
-        native_backend='protocol',experiment_mode='external',
+        native_backend='codex' if retained_home else 'protocol',experiment_mode='external',
         max_tokens=1000,max_seconds=120,max_steps=5,model='no-model',reasoning_effort='high',
-        search_policy=None,exploration_order_version=None,
+        search_policy=None,exploration_order_version=None,resume_policy=policy,
         node_budget_policy={role:dict(max_observed_tokens=100,max_seconds=20)
             for role in 'HWAE'})
     job=c.build_job(root,1,'H',[])
@@ -86,8 +92,9 @@ def retain_stop(root,record,intent):
         usage=native.usage(root)))
 
 
-def test_explicit_prelaunch_replacement_is_same_job_and_cumulative_without_zero_meter(tmp_path,monkeypatch):
-    root,job,first=prelaunch_instance(tmp_path)
+@pytest.mark.parametrize('retained_home', [False, True])
+def test_explicit_prelaunch_replacement_is_same_job_and_cumulative_without_zero_meter(tmp_path,monkeypatch,retained_home):
+    root,job,first=prelaunch_instance(tmp_path,retained_home=retained_home)
     with pytest.raises(continuation.ResumeUnavailable,match='worker_resume_terminal_ineligible'):
         continuation._eligible_original(root,1,[first])
     before={name:(first/name).read_bytes() for name in
@@ -103,6 +110,9 @@ def test_explicit_prelaunch_replacement_is_same_job_and_cumulative_without_zero_
     second=execution.record(root,1)
     saved=c.read(second/'native-intent.json')
     assert saved['continuation_kind']=='technical_restart' and 'session' not in saved
+    expected_home=tmp_path/'shared-native-home' if retained_home else root/'native-homes/001/context-001'
+    assert saved['native_home']==str(expected_home)
+    assert saved.get('native_home_mode')==('retained' if retained_home else None)
     assert saved['task_ref']==c.record_ref(root/'jobs/001.json')
     assert saved['technical_restart']['source_attempt']==0
     assert saved['budget_slice']['previous_seconds']>=c.read(first/'native-outcome.json')['budget_slice']['advance_seconds']
@@ -117,6 +127,9 @@ def test_explicit_prelaunch_replacement_is_same_job_and_cumulative_without_zero_
     continuation.start(root,1,expected_attempt=1)
     assert launches==[1,2] and budget.used_steps(root)==3
     assert execution.validate_records(root,1)==execution.records(root,1)
+    if retained_home:
+        assert execution.home(root,1,2)==expected_home
+        assert (expected_home/'sentinel').read_text()=='public home fixture; no credentials'
 
 
 @pytest.mark.parametrize('block',['running','native_process','paused','steps','activity','accounting'])
