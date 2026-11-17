@@ -290,7 +290,7 @@ scid-research pause --root /absolute/project/research-instance --immediate --ste
 
 已用预算、原身份、输出和用量下界保留，不补造科学结论或封存。停止本机进程不证明外部原调用已取消，
 未知提交必须核对同一原调用，不得重提。原 attempt 的中断请求保留，继续入口不会静默删除它或自动重放被中断工作；
-恢复仍须满足既有原任务资格与预算条件。
+恢复复用已接受的原任务范围与权限，保留原预算及实际停止、清理条件。
 
 普通 H/W/A/E 任务确认中断并清理后，网页管理入口提供“接续已中断的工作”。这在同一研究、同一逻辑任务下，
 按所见的准确阶段、attempt 和 native intent 接受一个新的模型工作轮；完成后仍走原封存及后续控制路线。
@@ -302,19 +302,24 @@ scid-research worker-resume --root /absolute/project/research-instance --step 1 
 scid-research start --root /absolute/project/research-instance --resume-step 1 --expected-attempt 0 --after-interrupt
 ```
 
-后端支持且可验证时接续原 native session；后端不支持会话续接时，回执明确使用新上下文。
-原会话元数据未知时不自动退到新调用；可在网页高级入口显式选择新上下文，或为上述命令增加 `--new-context`。
-原会话有限续接次数用完时也可显式选择新上下文，但原 token／时间／步骤上限和权限不会增加。
-重复同一控制请求只收集其已接受的准确后继，不另选 attempt 或多启动一次。
+普通 `operator_interrupt` 任务走 `operator_resume`：后端支持且可验证时接续原 native session，
+不支持会话续接时明确使用新上下文。原会话元数据不足或此路线的有限续接次数用完时，
+仍可在网页高级入口显式选择新上下文，或为上述命令增加 `--new-context`；原 token／时间／步骤上限和权限不增加。
+已接受的作者收尾、输出／工作补填、formal review、FINAL 及 v3 交付审查／修正等受限 scope
+走准确原任务的 `reentry`，保留原 scope；优先续接原会话，缺少可选 session 信息时可退到新上下文。
+此路线的会话接续不扣普通 `operator_resume` 的 `resume_policy.max_attempts`，真实角色、共享预算和有限自动恢复预算仍保留。
+记录分开保存请求的 `new_context` 与实际 `context_mode`；请求未选择新上下文也可能因缺会话信息而使用新上下文。
+原样重复同一控制请求只收集其已接受的准确后继，不另选 attempt 或多启动一次。
 
 已确认停止的 native 调用缺少账单时，保留其观测下界和 unknown，不把该计量缺口当成仍在运行的实验。
 接续模型可在原权限内继续工作；真正未确认的受管实验仍须按原 call ID 查询、收集或对账，新的实验提交仍受原 gate 拒绝，
 不会因点击接续而重发。跨 attempt 继续使用同一逻辑任务的记录目录，并按原调用的原配置与权限访问旧 handle。
-FINAL、作者收尾及已接受的输出补填等受限 scope 不走此普通接续分支，仍使用其原有有限恢复条件与入口；
-普通接续不会赋予这些任务新的科学工作或实验权限。
+新上下文补填遇到缺失或无法公开投影的私密原稿时，向 agent 提供公开的 `source_unavailable` 诊断，
+不因此阻断已接受的恢复，不复制私密原稿或虚构 prior output；agent 仍只在原补填 scope 内处理可用证据及缺失事实。
+恢复不会赋予这些任务新的科学工作或实验权限。
 
 网页或控制进程断开时，仍活的原 native 只重新收集，不启动替身。对于同 boot 意外退出、主机／WSL 重启后
-已确认停止的普通原任务，网页提供“核对并恢复原任务”和直接可见的“用新上下文恢复该原任务”，CLI 复用上述
+已确认停止的原任务，网页提供“核对并恢复原任务”和直接可见的“用新上下文恢复该原任务”，CLI 复用上述
 `worker-resume --after-interrupt --expected-attempt N`，需要新上下文时加 `--new-context`。
 原 outcome、账单或完整作者信息缺失不会要求重建整个研究；原件、部分输出、已消费预算及未知状态保留。
 已有可信完整终态则只收集封存。进程或清理探测仍未知时，界面显示准确阶段／attempt 与机械原因，不假称已经停止或自动重试。
@@ -453,15 +458,17 @@ TOML 对应 `[policies.resume.automatic_recovery]`，CLI 通过原
 除明确服务商硬额度证据外，均可在同一任务内有限退避后恢复，不仅凭 permanent/unknown 分类立即终止。明确余额、订阅或 API 硬额度耗尽
 返回 `provider_quota_exhausted`，停止后续自动 retry 和新上下文恢复；可选 H/A/E 咨询也不能因此自动退回 W 调用同一实例 provider。
 普通 429、临时限流、过载及模糊额度文字继续原有有限恢复规则。原实例、调用身份、具体错误码、缺计量事实及已耗预算保留；
-恢复原服务账户额度后，用户可按状态提供的精确 attempt 和 `native_intent_ref` 显式 `worker-resume`，重新通过原身份、清理、权限与预算准入。
+恢复原服务账户额度后，用户可按状态提供的精确 attempt 和 `native_intent_ref` 显式 `worker-resume`，沿用已接受的原身份与权限，并核对实际清理和剩余预算。
 旧已接受恢复调用保留原件供收集对账，不因新准入规则追溯作废，也不授新的自动调用。Pi 原生错误边界的
 精确 `fetch failed` 归为连接故障；不扫描普通 agent/tool 正文。既有 session 重试不要求
-`not_accepted` 字段；无 session 的启动重试仍须明确的原生临时故障及未接受证据，不能凭缺身份推断。
-若唯一障碍是原 session 不可续接，普通任务改用与操作员 `--new-context` 相同的显式新上下文重入，
-记录 `context_reason=automatic_session_unavailable`，计入同一自动次数与等待上限；清理未确认、原进程仍在运行、
-暂停/修正暂停、收尾或 final、特殊范围、原调用未知及预算不足仍停止，结果状态为 `recovery_unavailable`
-或 `automatic_recovery_stopped` 并给出真实原因，`output_repair_unavailable` 只用于输出补填未能启动。
-未知外部执行必须先对账原调用，不能自动重提。原身份、清理、权限、共享预算和暂停门槛均保留；
+`not_accepted` 字段；无 session 的原生启动重试仍须明确的原生临时故障及未接受证据，不能凭缺身份推断。
+若唯一障碍是原 session 不可续接，已接受任务可使用与操作员 `--new-context` 相同的新上下文重入，
+记录 `context_reason=automatic_session_unavailable`，计入同一自动次数与等待上限；作者收尾、补填、final
+及交付审查等受限 scope 也保留原范围恢复，不因任务类别一概停止。
+清理未确认、原进程仍在运行、暂停／修正暂停、跨越不一致的 final boundary 或真实预算不足时，仍给出具体停止原因，
+结果状态为 `recovery_unavailable` 或 `automatic_recovery_stopped`；`output_repair_unavailable` 只用于输出补填未能启动。
+未知外部执行只对账原调用，不能自动重提；agent 可携带该未决事实在已接受范围内恢复。
+原身份、清理、权限、共享预算和暂停门槛均保留；
 unknown 分类、缺计量或产物不全本身不会增加全局停止，不阻断角色交接或按原权限、预算准入的独立新请求。
 控制器停止后续自动调用不等于取消服务商 SDK 已在进行的内部重试；未观察到原生终态的调用仍按原调用对账。
 有界等待不是科学完成或资格证明，也不修复认证、配额或配置本身。

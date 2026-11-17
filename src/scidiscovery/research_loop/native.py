@@ -56,19 +56,23 @@ def write_science_resume(work, *, intent):
 
 
 def write_repair_source_projection(root, step, work, intent, *, settings=None, prior_records=None):
-    """Project verified exact draft bytes to work/repair-source-output.json before launch."""
+    """Publish exact public draft bytes or the frozen missing-evidence diagnostic."""
     from . import continuation, contracts as _contracts
     spec = intent.get('repair_source_projection')
     if (spec is None or intent.get('context_mode') != 'new_context'
             or (intent.get('output_repair') is None and intent.get('work_repair') is None)):
         raise continuation.ResumeUnavailable('worker_resume_repair_source_unavailable')
-    attempt = intent['attempt']
-    records = (execution.records(root, step) if prior_records is None else list(prior_records))[:attempt]
-    if len(records) != attempt or attempt < 1:
-        raise continuation.ResumeUnavailable('worker_resume_repair_source_unavailable')
-    prior_intent = read(_contracts.regular(records[attempt - 1] / 'native-intent.json'))
-    expected, raw_bytes = continuation._acquire_repair_source_projection(
-        root, step, records, prior_intent, settings=settings)
+    if spec.get('status')=='source_unavailable':
+        expected,raw_bytes=continuation._missing_repair_source_projection(
+            (intent.get('work_repair') or intent['output_repair'])['source_attempt'])
+    else:
+        attempt = intent['attempt']
+        records = (execution.records(root, step) if prior_records is None else list(prior_records))[:attempt]
+        if len(records) != attempt or attempt < 1:
+            raise continuation.ResumeUnavailable('worker_resume_repair_source_unavailable')
+        prior_intent = read(_contracts.regular(records[attempt - 1] / 'native-intent.json'))
+        expected, raw_bytes = continuation._acquire_repair_source_projection(
+            root, step, records, prior_intent, settings=settings)
     if expected is None or spec != expected or raw_bytes is None:
         raise continuation.ResumeUnavailable('worker_resume_repair_source_unavailable')
     target = Path(work) / 'work' / 'repair-source-output.json'
@@ -206,7 +210,12 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
     if intent.get('continuation_kind') in {'reentry','operator_resume','automatic_recovery'} and intent.get('context_mode')=='new_context':
         prompt+=' '+NEW_CONTEXT_INSTRUCTION
     if intent.get('context_mode')=='new_context' and intent.get('repair_source_projection') is not None:
-        prompt+=' Read work/repair-source-output.json: unverified original response bytes from this task to repair.'
+        if intent['repair_source_projection'].get('status')=='source_unavailable':
+            prompt+=(' Read work/repair-source-output.json: the original repair draft is unavailable. '
+                'Keep this missing evidence explicit and continue only the accepted repair from available task evidence; '
+                'do not invent prior output or replay original experiment calls.')
+        else:
+            prompt+=' Read work/repair-source-output.json: unverified original response bytes from this task to repair.'
     if author:
         prompt+=(' Author-only closeout: read '+author['facts']+'. Completed originals only; '
             'no experiment/training/refinement/submission/replay/backend query/collection. '

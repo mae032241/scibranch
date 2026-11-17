@@ -247,3 +247,57 @@ def test_interrupted_author_ui_target_reenters_accepted_scope_without_widening(
     assert {path:path.read_bytes() for path in originals}==originals
     continuation.start(root,1,**resume_options(target,new_context=True))
     assert launched==[(root,1,attempt+1)]
+
+
+@pytest.mark.parametrize('scope',['delivery_review','delivery_correction'])
+def test_interrupted_v3_delivery_missing_session_reenters_exact_scope(tmp_path,monkeypatch,scope):
+    from scidiscovery.research_loop import controller, delivery_review, profiles
+    from test_delivery_review_strategy import current_instance
+    from test_history_handoff import finish
+    import quota_recovery_peer as peer
+    peer.install(monkeypatch)
+    prepare=controller.prepare
+    launcher=tmp_path/'mechanical-peer';launcher.write_text('#!/bin/sh\nexit 0\n');launcher.chmod(0o700)
+    def declared(root,objective,public,args,**options):
+        return prepare(root,objective,public,[str(launcher)],native_backend='protocol',
+            resume_policy=peer.POLICY,**options)
+    monkeypatch.setattr(controller,'prepare',declared)
+    root=current_instance(tmp_path)
+    c.write(root/'host-started.json',budget.clock_stamp())
+    budget.transition(root,'advance','delivery interruption fixture')
+    finish(root,1,'W',[],stage_intent='decision')
+    job=c.build_job(root,2,'A',[1],evidence_return=delivery_review.make('delivery_review',1,0))
+    if scope=='delivery_correction':
+        finish(root,2,'A',[1],action='continue_w')
+        job=c.build_job(root,3,'W',[2],evidence_return=delivery_review.make('delivery_correction',2,1))
+    step=job['step'];settings=c.settings(root,job);record=execution.origin(root,step)
+    c.write(record/'science-result.schema.json',c.result_schema(job['role'],settings['handoff_protocol'],
+        **c.response_options(job)))
+    intent=dict(step=step,task_ref=c.record_ref(root/'jobs'/f'{step:03d}.json'),
+        operator_interrupt_version=native.OPERATOR_INTERRUPT_VERSION,
+        **profiles.binding(settings,job),budget_slice=budget.accept_node(root,job))
+    accepted_budget.accept_native(root,step,record,intent)
+    target=dict(step=step,expected_attempt=0,native_intent_ref=c.record_ref(record/'native-intent.json'))
+    assert instance_control.request_interrupt(root,**target)['status']=='interrupt_requested'
+    monkeypatch.setattr(native.subprocess,'Popen',lambda *args,**kw:pytest.fail('provider launch'))
+    with pytest.raises(RuntimeError,match='before native submission'):
+        native.run_native(root,step)
+    stopped=c.native_outcome(record)
+    assert stopped.get('native_identity',{}).get('session') is None
+    originals={path:path.read_bytes() for path in (root/'jobs'/f'{step:03d}.json',
+        record/'native-intent.json',record/'native-outcome.json',record/'interrupt.request')}
+    launched=[]
+    monkeypatch.setattr(runtime,'start',lambda *args:launched.append(args))
+    monkeypatch.setattr(native,'wait_native',lambda *args,**kw:{})
+    continuation.start(root,step,**resume_options(target))
+    resumed=c.read(record/'continuations/001/native-intent.json')
+    assert resumed['continuation_kind']=='reentry' and resumed['context_mode']=='new_context'
+    assert resumed['recovery_new_context'] is False
+    assert resumed['task_ref']==intent['task_ref'] and resumed['native_profile']==intent['native_profile']
+    assert c.read(root/'jobs'/f'{step:03d}.json')['evidence_return']==job['evidence_return']
+    assert delivery_review.scope(job)==scope
+    assert resumed['budget_slice']['previous_tokens']==stopped['budget_slice']['observed_tokens']
+    assert resumed['budget_slice']['previous_seconds']==stopped['budget_slice']['advance_seconds']
+    continuation.start(root,step,**resume_options(target))
+    assert launched==[(root,step,1)]
+    assert {path:path.read_bytes() for path in originals}==originals

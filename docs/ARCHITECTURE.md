@@ -151,8 +151,14 @@ New nodes bind an exact operational configuration revision. Saving edits queues
 future settings; it does not change existing tasks, reset budgets or launch work.
 Pause prevents new work while accepted originals retain their own limits. Typed
 pause diagnostics preserve already admitted resume actions. Native continuation,
-output repair, execution wake and service recovery each require their own frozen
-permission and retain the original task, home/session, calls and consumption.
+output repair, execution wake and service recovery reuse the original accepted
+scope and permissions without a duplicate permission grant; declared native
+profiles, finite retry budgets and consumed task limits remain binding. Recovery
+retains exact task and call identities, using the original session when available
+or a fresh context within the same scope when it is unavailable.
+Owners acquire original facts once per operation and pass them to pure consumers;
+the recovery writer obtains current process/session facts at its own boundary,
+without caching a previous UI operation's observations as admission facts.
 Unknown external submissions require reconciliation of that same call and are
 never automatically resubmitted. Fork and deletion use explicit identities and
 quiescence checks; neither creates new qualification or restores missing science.

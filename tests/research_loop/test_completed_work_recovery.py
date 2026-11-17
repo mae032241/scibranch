@@ -67,7 +67,7 @@ def test_original_call_configuration_uses_exact_accepted_record_reference(tmp_pa
 
 @pytest.mark.process_e2e
 @pytest.mark.parametrize('stage_intent,next_role',[
-    ('handoff','W'),('revise_h','H'),('review','A'),('extract','E'),('continue','W'),
+    ('handoff','W'),('revise_h','H'),('review','A'),('extract','E'),('continue','A'),
 ])
 def test_unknown_original_can_seal_every_worker_handoff_without_replay(
         tmp_path,monkeypatch,composed_registry,stage_intent,next_role):

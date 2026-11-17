@@ -234,6 +234,66 @@ def web_scene(tmp_path, monkeypatch, *, same_session, seed_receipt=True):
     return root, source, queued
 
 
+def native_failure_scene(tmp_path,monkeypatch,*,same_session):
+    """A compact stopped-writer fixture, followed by the real recovery owner."""
+    from scidiscovery.research_loop import native_recovery
+    prepare=controller.prepare
+    def bounded(*args,**options):
+        options['resume_policy']=dict(options['resume_policy'],
+            automatic_recovery=native_recovery.policy(dict(max_attempts=1)))
+        return prepare(*args,**options)
+    with monkeypatch.context() as configured:
+        configured.setattr(controller,'prepare',bounded)
+        root,source,queued=web_scene(tmp_path,configured,same_session=same_session,seed_receipt=False)
+    stopped=c.read(queued/'native-outcome.json')
+    stopped.pop('provider_quota_source',None)
+    stopped.update(returncode=1,native_started=True,terminal_observed=False,cleanup='observed_group_cleaned',
+        stop_reason='native_failure_event',native_activity_observed=False,
+        native_failure=native_recovery.classify(dict(type='turn.failed',code='unclassified_fixture_failure')))
+    c.write(queued/'native-outcome.json',stopped)
+    with monkeypatch.context() as owner:
+        peer.install(owner)
+        decision=continuation.automatic_decision(root,1)
+        assert decision['action']=='stop'
+        schedule,saved=controller._recovery_state(root,1,decision)
+        saved.update(status='paused' if (root/'pause.request').exists() else 'stopped',
+            next_attempt_at=None,limitation=decision['reason'])
+        c.write(schedule,saved)
+        view=continuation.technical_stop(root,c.read(root/'jobs/001.json'),queued,c.native_outcome(queued))
+    assert view['phase']=='native_failure' and view['session_available'] is same_session
+    assert view['recovery_available'] and view['new_context'] is not same_session
+    safe=ui_saved_status._node(root,1,c.read(root/'jobs/001.json'))
+    assert safe['technical_stop']['reason']==view['reason']
+    c.write(root/'host-control/operations'/('0'*32+'.json'),dict(operation_id='0'*32,
+        kind='controller',status='applied',sequence=1,action=dict(kind='run'),
+        result=dict(status='technical_pause',technical_stop=view)))
+    return root,source,queued
+
+
+def assert_failure_successor(root,source,queued,operation,*,same_session,originals):
+    assert operation['status']=='applied',operation.get('error',operation)
+    assert operation['action']['native_intent_ref']==c.record_ref(queued/'native-intent.json')
+    assert operation['action']['expected_attempt']==1 and operation['action']['after_interrupt'] is True
+    assert operation['action']['new_context'] is not same_session
+    successor=source/'continuations/002'
+    intent=c.read(successor/'native-intent.json')
+    assert intent['continuation_kind']=='reentry'
+    assert intent['context_mode']==('same_session' if same_session else 'new_context')
+    assert intent['recovery_new_context'] is not same_session
+    prior=c.read(queued/'native-intent.json')
+    assert intent['task_ref']==prior['task_ref'] and intent['native_profile']==prior['native_profile']
+    assert intent['budget_slice']['previous_seconds']>=prior['budget_slice']['previous_seconds']
+    assert intent['budget_slice']['previous_tokens']>=prior['budget_slice']['previous_tokens']
+    result=c.native_outcome(successor)
+    assert result['returncode']==0 and result['terminal_observed'] is True
+    assert result['cleanup']=='observed_group_cleaned'
+    launches=[json.loads(line) for line in (root/'mechanical-launches.jsonl').read_text().splitlines()]
+    assert len(launches)==1
+    assert launches[0]['argv']==(['--mechanical-resume','retained-original-thread'] if same_session else [])
+    assert {path:path.read_bytes() for path in originals}==originals
+    assert not (queued/'usage.json').exists() and native.usage(root)['unknown_steps']==[1]
+
+
 @contextmanager
 def mechanical_host(root, key, monkeypatch):
     """Real UI socket and detached owners, with backend-only fixture bootstrap."""
@@ -402,6 +462,34 @@ def test_http_cold_quota_recheck_retains_owner_missing_process_receipt_refusal(t
         assert b'name="new_context" value="0"' not in page
 
 
+@pytest.mark.process_e2e
+@pytest.mark.parametrize('same_session',[False,True])
+def test_http_native_failure_form_reaches_matching_context_and_exact_owner(tmp_path,monkeypatch,same_session):
+    root,source,queued=native_failure_scene(tmp_path,monkeypatch,same_session=same_session)
+    originals={path:path.read_bytes() for path in (source/'native-intent.json',source/'native-outcome.json',
+        queued/'native-intent.json',queued/'native-outcome.json')}
+    with mechanical_host(root,operator_key(tmp_path),monkeypatch) as (connection,url,_):
+        cookie=login(connection,url)
+        status,page,_=request(connection,'GET','/',cookie=cookie)
+        assert status==200
+        label='优先原会话恢复同一任务' if same_session else '使用新上下文恢复同一任务'
+        assert label.encode() in page
+        if same_session:assert '启动时会话信息不可用则使用新上下文'.encode() in page
+        fields=controls(page,'resume')
+        assert fields['new_context']==('0' if same_session else '1')
+        assert fields['expected_attempt']=='1' and fields['after_interrupt']=='1'
+        assert json.loads(fields['native_intent_ref'])==c.record_ref(queued/'native-intent.json')
+        assert request(connection,'POST','/control/resume',cookie=cookie,fields=fields,
+            origin='http://'+url.netloc)[0]==303
+        operation=terminal_operation(root)
+        assert_failure_successor(root,source,queued,operation,same_session=same_session,originals=originals)
+        assert request(connection,'POST','/control/resume',cookie=cookie,fields=fields,
+            origin='http://'+url.netloc)[0]==303
+        assert terminal_operation(root)['operation_id']==operation['operation_id']
+        assert len(execution.records(root,1))==3
+        assert len((root/'mechanical-launches.jsonl').read_text().splitlines())==1
+
+
 @pytest.mark.parametrize('blocked', ['stale_attempt', 'foreign_ref', 'live_writer',
     'missing_watchdog', 'budget'])
 def test_quota_resume_rechecks_exact_source_process_and_budget(tmp_path, monkeypatch, blocked):
@@ -518,3 +606,22 @@ def test_chrome_clicks_quota_resume_form_into_actual_background_owner(tmp_path, 
             evaluate('document.querySelector(\'form[action="/control/resume"] button[type="submit"]\').click(); true')
             operation = terminal_operation(root)
             assert_successor(root, source, queued, operation, same_session=False, originals=originals)
+
+
+@pytest.mark.process_e2e
+def test_chrome_clicks_native_failure_fresh_form_into_actual_owner(tmp_path,monkeypatch):
+    if os.environ.get('SCID_RUN_BROWSER_CHECK')!='1':
+        pytest.skip('Real browser check is opt-in: SCID_RUN_BROWSER_CHECK=1; use the resource supervisor')
+    root,source,queued=native_failure_scene(tmp_path,monkeypatch,same_session=False)
+    originals={path:path.read_bytes() for path in (source/'native-intent.json',source/'native-outcome.json',
+        queued/'native-intent.json',queued/'native-outcome.json')}
+    with mechanical_host(root,operator_key(tmp_path),monkeypatch) as (_,url,endpoint):
+        with chrome_page(tmp_path) as (call,session_id,evaluate,wait_for):
+            call('Page.navigate',dict(url=endpoint['management_url']),session_id)
+            wait_for('location.pathname === "/" && document.readyState === "complete" && '
+                'document.querySelector(\'form[action="/control/resume"] button[type="submit"]\') !== null')
+            assert evaluate('document.querySelector(\'form[action="/control/resume"] button[type="submit"]\').textContent')=='使用新上下文恢复同一任务'
+            assert evaluate('document.querySelector(\'form[action="/control/resume"] input[name="new_context"]\').value')=='1'
+            assert json.loads(evaluate('document.querySelector(\'form[action="/control/resume"] input[name="native_intent_ref"]\').value'))==c.record_ref(queued/'native-intent.json')
+            evaluate('document.querySelector(\'form[action="/control/resume"] button[type="submit"]\').click(); true')
+            assert_failure_successor(root,source,queued,terminal_operation(root),same_session=False,originals=originals)

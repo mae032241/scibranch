@@ -448,7 +448,7 @@ def test_same_session_operator_resume_has_no_new_context_brief(tmp_path, monkeyp
     monkeypatch.setattr(c, 'settings_for_job', lambda *args, **kwargs:dict(select(*args, **kwargs),
         resume_policy=dict(max_attempts=2)))
     monkeypatch.setattr(backends.Protocol, 'supports_resume', property(lambda self:True))
-    monkeypatch.setattr(continuation, '_automatic_session', lambda *_:dict(thread_id='original', home='original'))
+    monkeypatch.setattr(continuation, '_automatic_session_from_facts', lambda *_,**kw:dict(thread_id='original', home='original'))
     monkeypatch.setattr(runtime, 'start', lambda *args:None)
     monkeypatch.setattr(native, 'wait_native', lambda *args, **kwargs:{})
     continuation.start(root, 1, **resume_options(target))
@@ -758,7 +758,7 @@ def test_controller_new_thread_retains_frozen_codex_home_and_unknown_original(tm
 
 @pytest.mark.parametrize('role', ['H', 'W', 'A', 'E', 'final_a'])
 @pytest.mark.parametrize('draft_kind', ['missing', 'leak_path', 'leak_secret', 'public_draft'])
-def test_output_repair_new_context_requires_public_non_missing_draft_across_scopes(tmp_path, monkeypatch, role, draft_kind):
+def test_output_repair_new_context_retains_missing_draft_across_scopes(tmp_path, monkeypatch, role, draft_kind):
     root, repair_rec = session_lost(tmp_path, monkeypatch)
     first = root / 'native-evidence/001'
     repair_rec = first / 'continuations/001'
@@ -803,20 +803,21 @@ def test_output_repair_new_context_requires_public_non_missing_draft_across_scop
     monkeypatch.setattr(execution, 'records', lambda *_: [first, repair_rec])
 
     decision = continuation.automatic_decision(root, 1)
-    if draft_kind == 'public_draft':
-        assert decision['action'] == 'retry' and decision['new_context'] == 'automatic_session_unavailable'
-    else:
-        assert decision['action'] == 'stop' and decision['reason'] == 'automatic_recovery_permanent_failure'
-        assert 'new_context' not in decision
+    assert decision['action'] == 'retry' and decision['new_context'] == 'automatic_session_unavailable'
+    projection,content=continuation._acquire_repair_source_projection(root,1,[first,repair_rec],
+        repair_intent,settings=continuation.configuration_updates.for_step(root,1))
+    assert projection['status']==('unverified_author_draft' if draft_kind=='public_draft' else 'source_unavailable')
+    if draft_kind!='public_draft':
+        assert str(root).encode() not in content and b'sk-live-secret' not in content
 
 
-@pytest.mark.parametrize('draft_kind', ['missing', 'leak_path', 'public_draft'])
-def test_reenter_locked_output_repair_new_context_refuses_unsafe_draft_before_launch_and_projects_0400(tmp_path, monkeypatch, draft_kind):
+def interrupted_output_repair(tmp_path, monkeypatch, draft_kind, *, retained_session=False):
     public = tmp_path / 'public'; public.mkdir()
     objective = public / 'objective.md'; objective.write_text('Repair original response safely.')
     launcher = tmp_path / 'codex'; launcher.write_text('#!/bin/sh\nexit 0\n'); launcher.chmod(0o700)
     options = dict(workspace='workspace-write', network=False, web='disabled', subagents=False)
     defaults = backends.selected(dict(native_launcher_argv=[str(launcher)], native_options=options)).default_resume_policy()
+    if retained_session:defaults['policy']['max_attempts']=1
     root = tmp_path / 'instance'
     controller.prepare(root, objective, public, defaults['launcher'], max_tokens=10000, max_seconds=120,
         max_steps=6, model='fixture-no-model', reasoning_effort='high', search_policy=None,
@@ -861,6 +862,9 @@ def test_reenter_locked_output_repair_new_context_refuses_unsafe_draft_before_la
         operator_interrupt_version=native.OPERATOR_INTERRUPT_VERSION, **profiles.binding(settings, job),
         task_ref=c.record_ref(root / 'jobs/001.json'), root_intent_ref=c.record_ref(first / 'native-intent.json'),
         previous=execution.proof(first), budget_slice=anchor1, output_repair=req)
+    if retained_session:
+        repair_intent['session'] = dict(thread_id='repair-original',
+            home=str(execution.home_from_intent(root,1,intent=intent0,policy=settings['resume_policy'])))
     accepted_budget.accept_native(root, 1, repair_rec, repair_intent)
     binding1 = execution.identity(root, 1, 1)
     for name in ('runner-process.json', 'native-process.json'):
@@ -874,41 +878,101 @@ def test_reenter_locked_output_repair_new_context_refuses_unsafe_draft_before_la
         native_failure=native_recovery.classify(dict(type='turn.failed', code='invalid_api_key')),
         execution_processes={name: c.record_ref(repair_rec / name) for name in ('runner-process.json', 'native-process.json')},
         budget_slice=report1, usage=dict(unknown_steps=[]))
+    if retained_session:
+        from scidiscovery.research_loop.native_usage import stream_binding
+        (repair_rec/'native.jsonl').write_text('{"type":"turn.failed","code":"invalid_api_key"}\n')
+        out1.update(thread_id='repair-original',native_activity_observed=True,
+            native_stream=stream_binding(repair_rec/'native.jsonl'))
     c.write(repair_rec / 'native-outcome.json', out1)
     if draft_kind == 'missing':
         c.write(repair_rec / 'checkpoint.json', dict(science=dict(status='present'),
             resume_brief=dict(version=1, scientific_summary='brief without draft')))
 
+    if draft_kind=='removed':raw_path.unlink()
+    return root, job, first, repair_rec, req, raw_ref, draft_bytes, settings
+
+
+def test_missing_output_repair_keeps_retained_session_after_operator_cap(tmp_path, monkeypatch):
+    root,job,first,source,req,_,_,settings=interrupted_output_repair(
+        tmp_path,monkeypatch,'missing',retained_session=True)
+    original=c.read(source/'native-intent.json')
+    assert settings['resume_policy']['max_attempts']==1
+    acquired=[]
+    def retained(self,value,workspace,home):
+        assert value==original['session'] and workspace==c.workspace(root,1)
+        assert str(home)==value['home']
+        acquired.append(value)
+    monkeypatch.setattr(backends.Codex,'validate_resume_session',retained)
+    outcome=c.native_outcome(source)
+    assert outcome.get('native_identity',{}).get('session') is None
+    stop=continuation.technical_stop(root,job,source,outcome)
+    assert stop['recovery_available'] and stop['session_available']
+    assert stop['new_context'] is False and len(acquired)==1
+    originals={path:path.read_bytes() for path in (first/'native-outcome.json',
+        source/'native-intent.json',source/'native-outcome.json')}
+    launched=[]
+    monkeypatch.setattr(runtime,'start',lambda *args:launched.append(args))
+    monkeypatch.setattr(native,'wait_native',lambda *args,**kw:{})
+    options=dict(after_interrupt=True,expected_attempt=stop['expected_attempt'],
+        native_intent_ref=stop['native_intent_ref'],new_context=stop['new_context'])
+    continuation.start(root,1,**options)
+    resumed=c.read(first/'continuations/002/native-intent.json')
+    assert resumed['context_mode']=='same_session' and resumed['continuation_kind']=='reentry'
+    assert resumed['session']==original['session'] and len(acquired)==2
+    assert resumed['output_repair']==req and resumed['scope_source_ref']==stop['native_intent_ref']
+    assert resumed['budget_slice']['previous_tokens']>=original['budget_slice']['previous_tokens']
+    continuation.start(root,1,**options)
+    assert launched==[(root,1,2)] and len(acquired)==2
+    assert {path:path.read_bytes() for path in originals}==originals
+
+
+@pytest.mark.parametrize('draft_kind', ['missing', 'removed', 'leak_path', 'public_draft'])
+def test_reenter_locked_output_repair_new_context_projects_draft_or_missing_evidence(tmp_path, monkeypatch, draft_kind):
+    root, job, first, repair_rec, req, raw_ref, draft_bytes, settings = interrupted_output_repair(
+        tmp_path, monkeypatch, draft_kind)
+    work = c.workspace(root,1)
+    raw_path = first/'science-output.json'
     launched = []
     monkeypatch.setattr(runtime, 'start', lambda *args: launched.append(args))
     target_ref = c.record_ref(repair_rec / 'native-intent.json')
-
-    if draft_kind != 'public_draft':
-        before_head = (root / accepted_budget.HEAD).read_bytes()
-        with pytest.raises(continuation.ResumeUnavailable, match='worker_resume_repair_source_unavailable'):
-            continuation._reenter_locked(root, 1, explicit=True, expected_attempt=1,
-                native_intent_ref=target_ref, new_context=True)
-        assert launched == []
-        assert not (first / 'continuations/002').exists()
-        assert (root / accepted_budget.HEAD).read_bytes() == before_head
-        return
 
     reentry = continuation._reenter_locked(root, 1, explicit=True, expected_attempt=1,
         native_intent_ref=target_ref, new_context=True)
     assert launched == [(root, 1, 2)]
     assert reentry['output_repair'] == req
     assert reentry['scope_source_ref'] == target_ref
-    assert reentry['repair_source_projection'] == dict(
-        version=1, path='work/repair-source-output.json', source_attempt=0,
-        raw_ref=raw_ref, status='unverified_author_draft')
+    expected=dict(version=1,path='work/repair-source-output.json',source_attempt=0,
+        **(dict(raw_ref=raw_ref,status='unverified_author_draft') if draft_kind=='public_draft'
+            else dict(status='source_unavailable')))
+    assert reentry['repair_source_projection']==expected
     assert execution.validate_records(root, 1) == [first, repair_rec, first / 'continuations/002']
 
     projected = native.write_repair_source_projection(root, 1, work, reentry, settings=settings)
     assert projected == work / 'work/repair-source-output.json'
-    assert projected.read_bytes() == draft_bytes
+    if draft_kind=='public_draft':assert projected.read_bytes()==draft_bytes
+    else:
+        assert c.read(projected)['status']=='source_unavailable'
+        assert str(root) not in projected.read_text()
+        if draft_kind=='leak_path':assert raw_path.read_bytes()==draft_bytes
+        else:assert not raw_path.exists()
     assert (projected.stat().st_mode & 0o777) == 0o400
     prompt, _, _ = native.render_scientific_request(job, dict(step=1, role='W'), reentry,
         backend_name='codex', instruction_transport='flag')
+    if draft_kind!='public_draft':
+        assert 'the original repair draft is unavailable' in prompt
+        assert 'do not invent prior output or replay original experiment calls' in prompt
+        if draft_kind=='removed':
+            diagnostic=projected.read_bytes()
+            raw_path.write_bytes(draft_bytes)
+            with monkeypatch.context() as frozen:
+                frozen.setattr(continuation,'_acquire_repair_source_projection',
+                    lambda *args,**kw:pytest.fail('Frozen missing evidence reopened draft projection'))
+                assert execution.validate_records(root,1)==[first,repair_rec,first/'continuations/002']
+                continuation.validate_repair(root,1,reentry,prior_record=repair_rec,
+                    prior_intents=[c.read(first/'native-intent.json'),c.read(repair_rec/'native-intent.json')])
+                native.write_repair_source_projection(root,1,work,reentry,settings=settings)
+            assert projected.read_bytes()==diagnostic
+        return
     assert 'Read work/repair-source-output.json: unverified original response bytes from this task to repair.' in prompt
 
     # Post-reentry tampering of the original draft refuses BEFORE launch.
@@ -973,9 +1037,9 @@ def test_valid_review_closeout_and_final_a_permit_automatic_new_context_fallback
 
 
 @pytest.mark.parametrize('failure_kind', ['not_accepted', 'format_fallback'])
-@pytest.mark.parametrize('draft_kind', ['missing', 'leak_path', 'public_draft'])
+@pytest.mark.parametrize('draft_kind', ['missing', 'removed', 'leak_path', 'public_draft'])
 @pytest.mark.parametrize('retained_home', [False, True])
-def test_startup_retry_output_repair_gates_unsafe_draft_projects_public_draft_and_binds_native_home(
+def test_startup_retry_output_repair_projects_public_evidence_and_binds_native_home(
         tmp_path, monkeypatch, failure_kind, draft_kind, retained_home):
     import stat
     from pathlib import Path
@@ -1094,20 +1158,9 @@ def test_startup_retry_output_repair_gates_unsafe_draft_projects_public_draft_an
         dict(input_tokens=0, cached_input_tokens=0, output_tokens=0)), usage_observed=False)
     c.write(repair_rec / 'native-outcome.json', out1)
     accepted_budget.accept_terminal(root, 1, repair_rec, meter=None, unknown=True)
+    if draft_kind=='removed':(record/'science-output.json').unlink()
 
     decision = continuation.automatic_decision(root, 1)
-    if draft_kind != 'public_draft':
-        assert decision['action'] == 'stop'
-        assert decision.get('startup_retry') is not True and 'new_context' not in decision
-        forged = dict(action='retry', reason='native_temporary', source_attempt=1, startup_retry=True,
-            format_fallback=(failure_kind == 'format_fallback'),
-            new_context='automatic_session_unavailable', delay_seconds=0., wait_seconds=0.,
-            counters=decision['counters'])
-        monkeypatch.setattr(runtime, 'start', lambda *args: pytest.fail('Unsafe startup retry launched'))
-        with pytest.raises(continuation.ResumeUnavailable):
-            continuation.automatic_start(root, 1, forged)
-        return
-
     assert decision['action'] == 'retry'
     assert decision['startup_retry'] is True
     assert decision.get('format_fallback', False) is (failure_kind == 'format_fallback')
@@ -1142,6 +1195,14 @@ def test_startup_retry_output_repair_gates_unsafe_draft_projects_public_draft_an
         continuation.validate_automatic(root, 1, dict(intent2, native_home=str(tmp_path / 'wrong-home')),
             prior_record=repair_rec, prior_intents=[intent0, intent1])
 
+    if draft_kind=='removed':
+        (record/'science-output.json').write_text(draft_text)
+        with monkeypatch.context() as frozen:
+            frozen.setattr(continuation,'_acquire_repair_source_projection',
+                lambda *args,**kw:pytest.fail('Frozen missing evidence requalified restored draft'))
+            continuation.validate_automatic(root,1,intent2,prior_record=repair_rec,prior_intents=[intent0,intent1])
+            native.write_repair_source_projection(root,1,work,intent2,settings=settings)
+        assert c.read(work/'work/repair-source-output.json')['status']=='source_unavailable'
     def stop_prelaunch(*args, **kwargs):
         raise RuntimeError('prelaunch_ok')
     monkeypatch.setattr(native, '_shared_view_context', stop_prelaunch)
@@ -1149,14 +1210,20 @@ def test_startup_retry_output_repair_gates_unsafe_draft_projects_public_draft_an
         native.run_native(root, 1, 2)
     assert c.read(rec2 / 'native-outcome.json')['limitation'] == 'prelaunch_ok'
     projected = work / 'work/repair-source-output.json'
-    assert projected.read_text(encoding='utf-8') == draft_text
+    if draft_kind=='public_draft':assert projected.read_text(encoding='utf-8')==draft_text
+    else:
+        assert c.read(projected)['status']=='source_unavailable'
+        assert str(root) not in projected.read_text()
+        prompt,_,_=native.render_scientific_request(job,dict(step=1,role='H'),intent2,
+            backend_name='codex',instruction_transport='flag')
+        assert 'the original repair draft is unavailable' in prompt
     assert stat.S_IMODE(projected.stat().st_mode) == 0o400
     assert (work / 'work/science-resume.json').exists()
 
 
 @pytest.mark.parametrize('scope_kind', ['formal_review', 'delivery_correction', 'author_closeout'])
 @pytest.mark.parametrize('draft_kind', ['missing', 'leak_path', 'public_draft'])
-def test_composite_review_or_author_plus_output_repair_still_gates_repair_draft(
+def test_composite_review_or_author_plus_output_repair_retains_missing_draft(
         tmp_path, monkeypatch, scope_kind, draft_kind):
     from scidiscovery.research_loop import author_closeout
 
@@ -1204,10 +1271,7 @@ def test_composite_review_or_author_plus_output_repair_still_gates_repair_draft(
     monkeypatch.setattr(execution, 'records', lambda *_: [first, repair_rec])
 
     selected = continuation.automatic_decision(root, 1)
-    if draft_kind == 'public_draft':
-        assert selected['action'] == 'retry' and selected['new_context'] == 'automatic_session_unavailable'
-    else:
-        assert selected['action'] == 'stop' and 'new_context' not in selected
+    assert selected['action']=='retry' and selected['new_context']=='automatic_session_unavailable'
 
 
 def test_repair_source_projection_blocks_private_host_dirs_and_allows_benign_dots(tmp_path, monkeypatch):
@@ -1237,8 +1301,10 @@ def test_repair_source_projection_blocks_private_host_dirs_and_allows_benign_dot
         c.write(first / 'native-outcome.json', dict(returncode=0, stop_reason=None, terminal_observed=True,
             cleanup='observed_group_cleaned', output_status='present', raw_ref=c.file_ref(draft_path),
             usage=dict(unknown_steps=[])))
-        assert continuation._acquire_repair_source_projection(
-            root, 1, [first], prior_intent, settings=settings) == (None, None)
+        spec,content=continuation._acquire_repair_source_projection(
+            root,1,[first],prior_intent,settings=settings)
+        assert spec['status']=='source_unavailable' and bad_text.encode() not in content
+        assert json.loads(content)['status']=='source_unavailable'
 
     benign = '{"loss": 1.5, "partial": "v2.0"'
     draft_path.write_text(benign, encoding='utf-8')
@@ -1275,7 +1341,7 @@ def test_repair_projection_consumes_owner_settings_without_private_fallback(
         assert projection['source_attempt']==0 and projection['raw_ref']==ref
         assert content==raw.read_bytes()
     else:
-        assert projection is None and content is None
+        assert projection['status']=='source_unavailable' and private_home.encode() not in content
     assert raw.read_text()==(private_home if private else '{"public_draft": 42}')
     # Missing optional projection policy cannot become a role recovery veto.
     stopped=dict(native_started=True,terminal_observed=False,cleanup='observed_group_cleaned',

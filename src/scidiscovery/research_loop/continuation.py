@@ -218,6 +218,15 @@ def _native_failure_scope(job, intent, outcome):
         and isinstance(intent.get('budget_slice'),dict))
 
 
+def _special_reentry_scope(job, intent):
+    """Accepted narrow tasks share the existing reentry route."""
+    from . import author_closeout, delivery_review
+    return bool(author_closeout.author_intent(intent)
+        or any(intent.get(key) is not None for key in ('output_repair','work_repair','execution_wake'))
+        or job.get('formal_review') or job.get('final_only') or job.get('final_report')
+        or job.get('purpose') == 'closeout' or delivery_review.scope(job))
+
+
 def _prelaunch_original_facts(root, step, record, *, attempt):
     """Produce exact filesystem/process observations for one failed attempt."""
     from .native_usage import stream_binding
@@ -373,9 +382,11 @@ def technical_stop_facts(root, job, record, outcome):
             try:
                 facts['session']=_automatic_session_from_facts(root,job['step'],outcome,
                     original=original,policy=policy)
-                used=sum(item.get('continuation_kind') in {'repair','operator_resume'}
-                    and item.get('session') is not None for item in intents)
-                session_available=backend.supports_resume and used < (policy.get('resume_policy') or {}).get('max_attempts',0)
+                session_available=backend.supports_resume
+                if quota_refused and not _special_reentry_scope(job,original):
+                    used=sum(item.get('continuation_kind') in {'repair','operator_resume'}
+                        and item.get('session') is not None for item in intents)
+                    session_available=session_available and used < (policy.get('resume_policy') or {}).get('max_attempts',0)
             except (ResumeUnavailable,OSError,ValueError,KeyError,TypeError):
                 facts['session']=None
             limits=budget.snapshot(root)
@@ -661,6 +672,16 @@ def _valid_inherited_repair(root, step, paths, original, *, prior_intents=None):
     return accepted == request
 
 
+def _missing_repair_source_projection(source_attempt):
+    """Frozen public missing evidence; never upgrade it from later draft bytes."""
+    spec=dict(version=1,path='work/repair-source-output.json',
+        source_attempt=source_attempt,status='source_unavailable')
+    content=(json.dumps(dict(status='source_unavailable',
+        diagnostic='Original repair draft is missing or unavailable for public projection.',
+        scope='Continue only the accepted repair using available task evidence; retain missing evidence and reconcile original calls without replay.'))+'\n').encode('utf-8')
+    return spec,content
+
+
 def _acquire_repair_source_projection(root, step, paths, original, *, settings=None):
     from . import native_recovery, public_output
     repair_req = original.get('work_repair') or original.get('output_repair')
@@ -670,28 +691,32 @@ def _acquire_repair_source_projection(root, step, paths, original, *, settings=N
     if type(source_attempt) is not int or not 0 <= source_attempt < len(paths):
         return None, None
     source_record = paths[source_attempt]
+    # Missing or private drafts are missing evidence for the accepted repair,
+    # not a new permission gate. Freeze only a public diagnostic, never bytes
+    # from an unprojectable original or its private host locator.
+    unavailable=_missing_repair_source_projection(source_attempt)
     try:
         source_outcome = c.native_outcome(source_record)
     except (OSError, ValueError):
-        return None, None
+        return unavailable
     raw_ref = repair_req.get('raw_ref')
     raw_path = source_record / 'science-output.json'
     if (source_outcome.get('output_status') == 'missing'
             or not isinstance(raw_ref, dict) or not raw_path.exists()):
-        return None, None
+        return unavailable
     try:
         actual_ref = c.file_ref(c.regular(raw_path, limit=1024 * 1024))
     except (OSError, ValueError):
-        return None, None
+        return unavailable
     if actual_ref != raw_ref or raw_ref != source_outcome.get('raw_ref'):
-        return None, None
+        return unavailable
     raw_bytes = raw_path.read_bytes()
     if len(raw_bytes) != raw_ref.get('size_bytes'):
-        return None, None
+        return unavailable
     try:
         text = raw_bytes.decode('utf-8')
     except UnicodeDecodeError:
-        return None, None
+        return unavailable
     root_path = Path(root)
     root_str = str(root_path)
     resolved_root = str(root_path.resolve())
@@ -703,15 +728,14 @@ def _acquire_repair_source_projection(root, step, paths, original, *, settings=N
     if root_str not in {'', '.'}:
         forbidden.add(root_str)
     if any(marker and marker in text for marker in forbidden) or native_recovery.redact(text) != text:
-        return None, None
+        return unavailable
     # The acquisition owner supplies its loaded effective policy. Without it,
-    # only this optional public projection is unavailable; original bytes stay
-    # private and other recovery paths retain their existing admission.
+    # disclose missing evidence while retaining private original bytes.
     if settings is None:
-        return None, None
+        return unavailable
     cleaner = public_output.cleaner(root, settings)
     if cleaner(text, len(text) + 1024) != text:
-        return None, None
+        return unavailable
     return dict(
         version=1,
         path='work/repair-source-output.json',
@@ -1080,8 +1104,12 @@ def validate_automatic(root, step, intent, *, prior_record=None, prior_intents=N
             saved_ckpt = None if author_closeout.author_intent(prior_intent) else stopped_checkpoint(prior_record)
             _validate_new_context_brief(intent, saved_ckpt, accepted_intent=accepted_intent)
             if intent.get('output_repair') is not None or intent.get('work_repair') is not None:
-                expected_proj = (_repair_source_projection_spec(root, step, prior_paths, prior_intent, settings=settings)
-                    if repair_projection is _UNSET else repair_projection)
+                if (intent.get('repair_source_projection') or {}).get('status')=='source_unavailable':
+                    expected_proj=_missing_repair_source_projection(
+                        (prior_intent.get('work_repair') or prior_intent['output_repair'])['source_attempt'])[0]
+                else:
+                    expected_proj = (_repair_source_projection_spec(root, step, prior_paths, prior_intent, settings=settings)
+                        if repair_projection is _UNSET else repair_projection)
                 if expected_proj is None or intent.get('repair_source_projection') != expected_proj:
                     raise ValueError('New-context repair automatic recovery changed its exact public source projection')
             elif 'repair_source_projection' in intent:
@@ -1485,9 +1513,13 @@ def validate_reentry_from_facts(root, job, intent, prior, *, saved, original, se
         if intent.get('output_repair') != original.get('output_repair') or intent.get('work_repair') != original.get('work_repair'):
             raise ValueError('Reentry changed its exact repair scope')
         if mode == 'new_context':
-            expected_projection = (_repair_source_projection_spec(
-                    root, job['step'], prior_paths, original, settings=settings)
-                if repair_projection is _UNSET else repair_projection)
+            if (intent.get('repair_source_projection') or {}).get('status')=='source_unavailable':
+                expected_projection=_missing_repair_source_projection(
+                    (original.get('work_repair') or original['output_repair'])['source_attempt'])[0]
+            else:
+                expected_projection = (_repair_source_projection_spec(
+                        root, job['step'], prior_paths, original, settings=settings)
+                    if repair_projection is _UNSET else repair_projection)
             if expected_projection is None or intent.get('repair_source_projection') != expected_projection:
                 raise ValueError('New-context repair reentry changed its exact public source projection')
         elif 'repair_source_projection' in intent:
@@ -1668,7 +1700,9 @@ def _reenter_locked(root, step, *, explicit=False, expected_attempt=None, native
     if mode=='same_session':
         try:
             validate_launcher(root,step)
-            session_ref=session(root,step,prior)
+            session_ref=(_automatic_session_from_facts(root,step,original_outcome,
+                original=original,policy=settings) if original_outcome is not None
+                else session(root,step,prior))
         except ResumeUnavailable:
             if not explicit:raise
             # Session metadata is optional transport context. The already
@@ -1986,17 +2020,20 @@ def _accepted_repair_request(root, step, intent, prior, *, accepted_record=None)
             or outcome['usage']['unknown_steps'] and not budget.native_completion_known(outcome, configuration_updates.for_step(root, step))):
         raise ValueError('Accepted repair changed its exact completed source')
     raw = prior / 'science-output.json'
+    raw_present=raw.exists() or raw.is_symlink()
     if outcome.get('output_status') == 'missing':
-        if (outcome.get('raw_ref') is not None or raw.exists() or raw.is_symlink()
+        if (outcome.get('raw_ref') is not None or raw_present
                 or (prior / 'result.pending.json').exists() or (prior / 'result.pending.json').is_symlink()):
             raise ValueError('Accepted missing output source changed')
-    elif c.file_ref(c.regular(raw, limit=None)) != outcome.get('raw_ref'):
+    elif raw_present and c.file_ref(c.regular(raw, limit=None)) != outcome.get('raw_ref'):
         raise ValueError('Accepted repair raw original changed')
+    # The accepted request retains its source identity even if draft bytes
+    # became unavailable. Recovery reports that missing evidence to the agent.
     if intent.get('work_repair') is not None:
         if (job['role'] != 'W' or job.get('formal_review') or job.get('final_only') or job.get('purpose') == 'closeout'
                 or outcome.get('output_status') == 'missing' or request.get('code') != 'worker_delivery_incomplete'
                 or request.get('work_evidence_ref') != c.record_ref(prior / 'work-evidence.json')
-                or c.read_scientific_output(raw).get('stage_intent') == 'continue'):
+                or raw_present and c.read_scientific_output(raw).get('stage_intent') == 'continue'):
             raise ValueError('Accepted work repair changed its original scope')
     elif request.get('work_evidence_ref') is not None:
         raise ValueError('Output repair cannot acquire scientific work scope')
@@ -2043,7 +2080,9 @@ def validate_repair(root, step, intent, *, prior_record=None, prior_intents=None
         if expected is not None and request != expected:
             raise ValueError('Accepted output repair differs from its original response failure')
         if intent.get('context_mode') == 'new_context' and (kind == 'reentry' or 'repair_source_projection' in intent):
-            projection = _repair_source_projection_spec(root, step, chain, prior_intent, settings=settings)
+            projection = (_missing_repair_source_projection(source_attempt)[0]
+                if (intent.get('repair_source_projection') or {}).get('status')=='source_unavailable'
+                else _repair_source_projection_spec(root, step, chain, prior_intent, settings=settings))
             if projection is None or intent.get('repair_source_projection') != projection:
                 raise ValueError('New-context repair reentry changed its exact public source projection')
         return
@@ -2319,10 +2358,8 @@ def _start_operator_resume(root, step, *, expected_attempt, native_intent_ref, n
     request = operator_resume_binding(source, expected_attempt)
     if not operator_resume_source(source, original, outcome, request):
         raise ResumeUnavailable('operator_resume_original_not_cleanly_interrupted')
-    if (job.get('formal_review') or job.get('purpose') in {'closeout', 'delivery_review', 'delivery_correction'}
-            or job.get('final_only') or job.get('final_report') or head['closeout'] is not None
-            or head['final_return'] is not None or any(author_closeout.author_intent(item)
-                or item.get('output_repair') or item.get('work_repair') for item in intents)):
+    if (any(_special_reentry_scope(job,item) for item in intents)
+            or head['closeout'] is not None or head['final_return'] is not None):
         raise ResumeUnavailable('operator_resume_special_scope_requires_existing_recovery')
     task = dict(path=str(root/'jobs'/f'{step:03d}.json'))
     if (head.current_job is None or head.current_job['step'] != step
@@ -2372,7 +2409,7 @@ def _start_operator_resume(root, step, *, expected_attempt, native_intent_ref, n
         used=sum(item.get('continuation_kind') in {'repair','operator_resume'} and item.get('session') is not None for item in intents)
         if used >= limits.get('max_attempts',0):
             raise ResumeUnavailable('operator_resume_session_limit_select_new_context')
-        session_ref=_automatic_session(root,step,source,outcome)
+        session_ref=_automatic_session_from_facts(root,step,outcome,original=original,policy=settings)
     profiles.validate_intent(settings,job,intents[0])
     meter=c.read(c.regular(source/'usage.json')) if (source/'usage.json').exists() else None
     current=head['current_native']
@@ -2433,14 +2470,9 @@ def start(root, step, *, inventory=None, expected_attempt=None, after_interrupt=
                 reenter(root,step,explicit=True,expected_attempt=expected_attempt,
                     native_intent_ref=native_intent_ref,new_context=new_context)
                 return native.wait_native(root,step,_reentry_started=execution.record(root,step)!=before)
-            from . import author_closeout
             source_intent=c.read(c.regular(source/'native-intent.json'))
             job=validate_task(root,step)
-            if (author_closeout.author_intent(source_intent)
-                    or any(source_intent.get(key) is not None for key in
-                        ('output_repair','work_repair','execution_wake'))
-                    or job.get('formal_review') or job.get('final_only') or job.get('final_report')
-                    or job.get('purpose') in {'closeout','delivery_review','delivery_correction'}):
+            if _special_reentry_scope(job,source_intent):
                 before=paths[-1]
                 _reenter_locked(root,step,explicit=True,expected_attempt=expected_attempt,
                     native_intent_ref=native_intent_ref,new_context=new_context,job=job)

@@ -184,7 +184,7 @@ def test_operator_session_unknown_is_not_automatic_new_context_and_explicit_sele
     monkeypatch.setattr(backends.Protocol,'supports_resume',property(lambda self:True))
     def unavailable(*args,**kwargs):
         raise continuation.ResumeUnavailable('worker_resume_metadata_unavailable')
-    monkeypatch.setattr(continuation,'_automatic_session',unavailable)
+    monkeypatch.setattr(continuation,'_automatic_session_from_facts',unavailable)
     launched=[]
     monkeypatch.setattr(runtime,'start',lambda *args:launched.append(args))
     monkeypatch.setattr(native,'wait_native',lambda *args,**kwargs:{})

@@ -521,7 +521,7 @@ class InstanceUI:
         return self._form(browser_token, 'interrupt', fields, '立即中断当前工作') + (
             '<p class="note">请求原任务停止并暂停后续研究。已用预算和原调用保留；外部调用状态仍须按原调用核对。</p>')
 
-    def _operator_resume_form(self, browser_token, target, *, unexpected=False, same_session_only=False,
+    def _operator_resume_form(self, browser_token, target, *, unexpected=False, native_failure=None,
             request_recheck=False, quota_stop=None):
         def form(new_context, label):
             fields=''.join('<input type="hidden" name="'+key+'" value="'+html.escape(value,quote=True)+'">'
@@ -538,12 +538,16 @@ class InstanceUI:
             return choices + form(True,'使用新上下文接续同一原任务') + (
                 '<p class="note">先恢复服务额度，再显式请求控制层重查同一原任务的进程、权限和剩余预算。'
                 '原文件、原调用和已用预算保留；未知实验只按原调用核对，不会重新提交。</p>')
-        if same_session_only:
+        if native_failure is not None:
             if request_recheck:
-                return form(False,'核对并接续') + (
-                    '<p class="note">请求控制层重查这一原任务的身份、进程、服务条件和剩余预算；通过核验后才接续同一原会话。原文件、已用预算与恢复次数保留。</p>')
-            return form(False,'重试失败的原任务') + (
-                '<p class="note">核对修复后的服务条件，接续同一原会话；保留原任务、已用预算与已消耗的恢复次数。未知实验仍须按原调用核对，不能重新提交。</p>')
+                return form(False,'核对并恢复原任务') + (
+                    '<p class="note">重查原任务的进程、服务条件和剩余预算；优先接续原会话，会话信息不可用时使用新上下文。'
+                    '原文件、已用预算与恢复次数保留；未知实验只按原调用核对，不会重新提交。</p>')
+            available=native_failure.get('session_available',False)
+            return form(not available,'优先原会话恢复同一任务' if available else '使用新上下文恢复同一任务') + (
+                '<p class="note">'+('优先接续原会话；启动时会话信息不可用则使用新上下文。' if available
+                    else '原会话信息不可用，使用新上下文接续同一原任务。')+
+                '保留原任务、已用预算与已消耗的恢复次数。未知实验只按原调用核对，不会重新提交。</p>')
         if unexpected:
             return form(False,'核对并恢复原任务') + form(True,'用新上下文恢复该原任务') + (
                 '<p class="note">仍在运行的原工作只重新连接、收集，不启动替身。原本机 writer 确认停止后才恢复同一任务；'
@@ -1768,7 +1772,7 @@ class InstanceUI:
                         quota_stop=technical,request_recheck=not technical.get('recovery_available')))
                 if technical.get('phase')=='native_failure' and (technical.get('recovery_available') or technical.get('show_recheck_form')):
                     return ui.Safe(self._operator_resume_form(token,dict(step=technical['pending_step'],
-                        attempt=technical['expected_attempt'],native_intent_ref=technical['native_intent_ref']),same_session_only=True,
+                        attempt=technical['expected_attempt'],native_intent_ref=technical['native_intent_ref']),native_failure=technical,
                         request_recheck=not technical.get('recovery_available')))
                 if technical.get('recovery_available'):
                     return ui.Safe(self._form(token,'resume','<input type="hidden" name="step" value="'
