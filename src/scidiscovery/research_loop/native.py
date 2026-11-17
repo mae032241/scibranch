@@ -540,8 +540,12 @@ def run_native(root: Path, step: int, attempt=0):
                 native_intent_ref=record_ref(prior_record/'native-intent.json'),
                 native_failure=prior_outcome['native_failure'])
     if intent.get('continuation_kind') == 'automatic_recovery' and quota_source is None:
-        from . import continuation
-        continuation.validate_automatic(root, step, intent, settings=settings, job=job)
+        from . import accepted_budget, continuation
+        accepted = accepted_budget.native_attempt(root, step, record)
+        if accepted is None:
+            raise ValueError('Automatic recovery has no accepted budget original')
+        continuation.validate_automatic(root, step, intent,
+            accepted_intent=accepted['intent'], settings=settings, job=job)
     if intent.get('continuation_kind') == 'operator_resume':
         from . import continuation
         prior=execution.record(root,step,attempt-1)
@@ -573,7 +577,7 @@ def run_native(root: Path, step: int, attempt=0):
             from .continuation import ResumeUnavailable
             raise ResumeUnavailable('worker_resume_unsupported_backend')
         from .contracts import regular
-        if intent.get('continuation_kind') != 'operator_resume':
+        if intent.get('continuation_kind') not in {'operator_resume', 'automatic_recovery'}:
             continuation.validate_repair(root, step, intent)
         session = intent['session']
         backend.validate_resume_session(session,work,execution.home(root,step,attempt))

@@ -15,17 +15,72 @@ pytestmark=pytest.mark.process_e2e
 
 
 NATIVE = r'''import json,os,pathlib,sys
-args=sys.argv[1:];prompt=sys.stdin.read();resume='resume' in args
+args=sys.argv[1:]
+app_server='app-server' in args
+if app_server:
+ import shlex,subprocess,tomllib
+ wire_config={}
+ def merge(target,source):
+  for key,value in source.items():
+   if isinstance(value,dict) and isinstance(target.get(key),dict):merge(target[key],value)
+   else:target[key]=value
+ for index,arg in enumerate(args[:-1]):
+  if arg=='-c':merge(wire_config,tomllib.loads(args[index+1]))
+ def send(value):print(json.dumps(value,separators=(',',':')),flush=True)
+ def receive():return json.loads(sys.stdin.readline())
+ request=receive();assert request['method']=='initialize';send(dict(id=request['id'],result={}))
+ assert receive()['method']=='initialized';request=receive()
+ if request['method']=='hooks/list':
+  hooks=[]
+  for name,key,event in [('PostToolUse','post_tool_use','postToolUse'),('PostModelRequest','post_model_request','postModelRequest'),('PostCompact','post_compact','postCompact')]:
+   if name not in wire_config.get('hooks',{}):continue
+   handler=wire_config['hooks'][name][0]['hooks'][0]
+   hooks.append(dict(key='/<session-flags>/config.toml:'+key+':0:0',eventName=event,
+    enabled=True,isManaged=False,trustStatus='untrusted',currentHash='sha256:'+'0'*64,
+    source='sessionFlags',sourcePath='/<session-flags>/config.toml',handlerType='command',
+    command=handler['command'],timeoutSec=handler['timeout'],additionalContextLimit=handler.get('additionalContextLimit')))
+  send(dict(id=request['id'],result=dict(data=[dict(cwd=os.environ['THIN_HWA_WORKSPACE'],hooks=hooks,warnings=[],errors=[])])))
+  raise SystemExit(0)
+ resume=request['method']=='thread/resume'
+ assert request['method'] in {'thread/start','thread/resume'},request
+ start=request['params'];wire_work=pathlib.Path(os.environ['THIN_HWA_WORKSPACE'])
+ wire_thread='11111111-2222-4333-8444-'+('%012d'%int(wire_work.name))
+ send(dict(id=request['id'],result=dict(thread=dict(id=wire_thread,turns=[]),model=start['model'],cwd=str(wire_work),
+  approvalPolicy=start['approvalPolicy'],sandbox=dict(type='workspaceWrite',writableRoots=[],networkAccess=wire_config['sandbox_workspace_write']['network_access']),
+  reasoningEffort=wire_config.get('model_reasoning_effort'),serviceTier=start.get('serviceTier'))))
+ request=receive();assert request['method']=='turn/start';turn=request['params'];wire_turn='fixture-repair' if resume else 'fixture-turn'
+ send(dict(id=request['id'],result=dict(turn=dict(id=wire_turn,items=[],status='inProgress'))))
+ prompt=turn['input'][0]['text']
+ args=(['resume',wire_thread] if resume else [])+['--output-last-message',str(wire_work/'work/fake-final.json')]
+else:
+ prompt=sys.stdin.read();resume='resume' in args
+
+def native_event(value):
+ if not app_server:
+  print(json.dumps(value),flush=True);return
+ if value['type']!='turn.completed':return
+ session=pathlib.Path(os.environ['CODEX_HOME'])/'sessions'/('rollout-'+wire_thread+'.jsonl')
+ handler=wire_config['hooks']['PostModelRequest'][0]['hooks'][0]
+ event=dict(session_id=wire_thread,cwd=str(wire_work),transcript_path=str(session),hook_event_name='PostModelRequest',
+  status='completed',token_usage=value['usage'])
+ reported=subprocess.run(shlex.split(handler['command']),input=json.dumps(event),text=True,capture_output=True,timeout=handler['timeout'])
+ assert reported.returncode==0,reported.stderr
+ message=pathlib.Path(args[args.index('--output-last-message')+1]).read_text()
+ send(dict(method='item/completed',params=dict(threadId=wire_thread,turnId=wire_turn,
+  item=dict(type='agentMessage',text=message,phase='final_answer'))))
+ send(dict(method='turn/completed',params=dict(threadId=wire_thread,turn=dict(id=wire_turn,status='completed'))))
 config=json.loads(pathlib.Path(__file__).resolve().with_name('launcher-config.json').read_text())
 work=pathlib.Path(os.environ['THIN_HWA_WORKSPACE']);role=os.environ['THIN_HWA_ROLE']
 home=pathlib.Path(os.environ['CODEX_HOME'])
 if config['default_home']:
  assert str(home)==config['home']
- assert (home/'config.toml').read_text()==config['configuration']
+ # App-server uses the existing readonly effective-config overlay; host
+ # originals are checked by the parent test after completion.
+ if not app_server:assert (home/'config.toml').read_text()==config['configuration']
  assert (home/'auth.json').is_file()
 thread='11111111-2222-4333-8444-'+('%012d'%int(work.name))
 with (work/'work/launches').open('a') as stream:stream.write('resume\n' if resume else 'exec\n')
-print(json.dumps(dict(type='thread.started',thread_id=thread)),flush=True)
+native_event(dict(type='thread.started',thread_id=thread))
 if not resume:
  session=home/'sessions'/('rollout-'+thread+'.jsonl');session.parent.mkdir(parents=True,exist_ok=True)
  session.write_text(json.dumps(dict(type='session_meta',payload=dict(id=thread,cwd=str(work))))+'\n')
@@ -73,6 +128,10 @@ elif role=='W':
    arguments=arguments[:5]+['compile','--implementation',str(script),'--scientific-files',str(aliases),'--output',str(work/'code/compiled.json')]
   elif config['fault']=='caller-command-no-search' and not resume:arguments=arguments[:5]+['rnu']
   elif not resume:arguments+=['--misspelled-option','value']
+  if resume and config.get('repair_research'):
+   research=work/'code/corrected-research.json';research.write_text(json.dumps(config['repair_research']))
+   assert config['repair_research']['mechanism_ref']=='w'+work.name+'.m1'
+   arguments+=['--research',str(research)]
   outcome=subprocess.run(arguments,capture_output=True,text=True)
   response=json.loads(outcome.stdout)
   if resume:
@@ -84,6 +143,9 @@ elif role=='W':
     (work/'work/caller-repair-prompt.txt').write_text(prompt)
    assert outcome.returncode==0 and response['status']=='known_success',(outcome.stdout,outcome.stderr)
    (work/'work/only-accepted-call.json').write_text(json.dumps(response))
+   if config.get('repair_research'):
+    payload['mechanism_findings']=[dict(mechanism=config['repair_research']['mechanism_ref'],basis='observed',
+     finding='The corrected independent request produced the declared local transport observation; no target qualification is asserted.')]
   else:
    assert outcome.returncode==2 and response['status']=='caller_error' and response['accepted'] is False,(outcome.stdout,outcome.stderr)
    (work/'work/caller-refusal.json').write_text(json.dumps(response));payload['stage_intent']='decision'
@@ -236,7 +298,7 @@ if not (config['fault']=='completed-missing-output' and role=='W' and not resume
  pathlib.Path(args[args.index('--output-last-message')+1]).write_text(json.dumps(payload))
 if (config['fault']!='unknown' and config['fault']!='nomination-unknown') or role=='H':
  tokens=config['layout_input_tokens'] if role=='W' and config['fault'].startswith('nomination-layout') and not resume else 10
- print(json.dumps(dict(type='turn.completed',usage=dict(input_tokens=tokens,cached_input_tokens=3,output_tokens=4))),flush=True)
+ native_event(dict(type='turn.completed',usage=dict(input_tokens=tokens,cached_input_tokens=3,output_tokens=4)))
 raise SystemExit(7 if config['fault']=='failed' and role=='A' else 0)
 '''
 
@@ -321,7 +383,7 @@ def nomination_diagnostic(root, result, *, fault, fragment=False):
     return rendered
 
 
-def prepare_cli(tmp_path,*,fault='missing',custom=False,explicit_false=False,final=False,fragment=False,automatic=None,max_tokens=None,a_screened=False,output_repair_probe=False,layout_input_tokens=2040301,max_seconds=60):
+def prepare_cli(tmp_path,*,fault='missing',custom=False,explicit_false=False,final=False,fragment=False,automatic=None,max_tokens=None,a_screened=False,output_repair_probe=False,layout_input_tokens=2040301,max_seconds=60,repair_research=None):
     public=tmp_path/'public';public.mkdir();objective=public/'objective.md';objective.write_text('Retain scientific uncertainty.')
     home=tmp_path/'inherited-home';home.mkdir()
     configuration='[sandbox_workspace_write]\nnetwork_access=true\nexclude_tmpdir_env_var=true\n'
@@ -341,7 +403,7 @@ def prepare_cli(tmp_path,*,fault='missing',custom=False,explicit_false=False,fin
         auxiliary.parent.mkdir(parents=True);auxiliary.symlink_to(actual)
     program.write_text('#!'+sys.executable+'\n'+NATIVE);program.chmod(0o755)
     binary=tmp_path/'bin';binary.mkdir();(binary/'codex').symlink_to(program)
-    c.write(program.with_name('launcher-config.json'),dict(fault=fault,home=str(home),configuration=configuration,default_home=not explicit_false,a_screened=a_screened,output_repair_probe=output_repair_probe,layout_input_tokens=layout_input_tokens))
+    c.write(program.with_name('launcher-config.json'),dict(fault=fault,home=str(home),configuration=configuration,default_home=not explicit_false,a_screened=a_screened,output_repair_probe=output_repair_probe,layout_input_tokens=layout_input_tokens,repair_research=repair_research))
     env=dict(os.environ,CODEX_HOME=str(home),PATH=str(binary)+os.pathsep+os.environ.get('PATH',''))
     source=str(Path(__file__).resolve().parents[2]/'src')
     env['PYTHONPATH']=source+os.pathsep+env.get('PYTHONPATH','')
@@ -368,19 +430,57 @@ def prepare_cli(tmp_path,*,fault='missing',custom=False,explicit_false=False,fin
     return root,home,env
 
 
-def test_default_cli_policy_cannot_authorize_scientific_work_repair(tmp_path):
-    root,home,_=prepare_cli(tmp_path)
-    c.build_job(root,1,'W',[])
+def test_default_cli_automatic_work_repair_uses_existing_allowance_and_seals(tmp_path,execution_registry):
+    from scidiscovery.research_loop import accepted_budget, experiments, native_recovery
+    from test_worker_research_admission import batch
+    root,home,env=prepare_cli(tmp_path,fault='caller-no-search',repair_research=batch(
+        question='Does this corrected independent local request produce the declared transport observation?'))
+    configuration={path:path.read_bytes() for path in (home/'config.toml',home/'auth.json')}
+    policy=c.read(root/'settings.json')['resume_policy']
+    assert policy['output_only'] is True and policy['automatic_recovery']['enabled'] is True
+    result=cli(root,'run',env=env)
+    job=c.read(root/'jobs/001.json')
+    assert job['role']=='W' and job['step']==1
     work=c.workspace(root,1);record=execution.origin(root,1)
-    originals={path:path.read_bytes() for path in (root/'settings.json',root/'settings-identity.json',
-        root/'jobs/001.json',work/'science-task.json',record/'science-result.schema.json',
-        home/'config.toml',home/'auth.json')}
+    assert (record/'result-identity.json').exists(),json.dumps(dict(result=result,
+        outcome=c.read(record/'native-outcome.json') if (record/'native-outcome.json').exists() else None,
+        stderr=(record/'native.stderr').read_text() if (record/'native.stderr').exists() else None,
+        repair_outcome=c.read(record/'continuations/001/native-outcome.json') if (record/'continuations/001/native-outcome.json').exists() else None,
+        repair_stderr=(record/'continuations/001/native.stderr').read_text() if (record/'continuations/001/native.stderr').exists() else None),indent=2)
+    chain=execution.records(root,1)
+    assert len(chain)==2
+    original=c.read(record/'native-intent.json')
+    repair=c.read(chain[1]/'native-intent.json')
+    assert repair['continuation_kind']=='automatic_recovery'
+    assert repair['work_repair']['code']=='worker_delivery_incomplete'
+    assert repair['work_repair']['source_attempt']==0 and 'output_repair' not in repair
+    assert repair['native_profile']==original['native_profile']
+    assert repair['automatic_recovery']['action']=='continue'
+    assert native_recovery.counters([original,repair])['continues']==1
+    refusal=c.read(work/'work/caller-refusal.json')
+    assert refusal['status']=='caller_error' and refusal['accepted'] is False
+    assert (work/'work/launches').read_text().splitlines()==['exec','resume']
+    final=c.native_outcome(chain[1])
+    assert final['native_started'] is True and final['terminal_observed'] is True
+    assert final['returncode']==0 and final['stop_reason'] is None
+    assert final['budget_slice']['observed_tokens']>=repair['budget_slice']['previous_tokens']+14
+    accepted=accepted_budget.native_attempt(root,1,chain[1])
+    assert accepted['status']=='closed' and accepted['intent']==repair
+    assert accepted['meter']==dict(input_tokens=10,cached_input_tokens=3,output_tokens=4)
+    config=c.read(record/'experiment-config.json')
+    calls=experiments.Records(config)
+    corrected=c.read(work/'work/only-accepted-call.json')['call_id']
+    assert {item.name for item in calls.calls()}=={corrected}
+    originals={path:path.read_bytes() for path in (record/'native-intent.json',
+        chain[1]/'native-intent.json',calls.directory(corrected)/'accepted.json',calls.directory(corrected)/'submission.json')}
+    # The same fully accepted attempt has no work permission when interpreted
+    # as an ordinary output repair rather than its independent automatic grant.
+    ordinary=dict(repair,continuation_kind='repair')
     with pytest.raises(ValueError,match='does not authorize scientific work repair'):
-        continuation.validate_repair(root,1,dict(work_repair=dict(code='worker_delivery_incomplete')))
-    assert all(path.read_bytes()==raw for path,raw in originals.items())
-    assert not (work/'work/launches').exists()
-    assert all(not (record/name).exists() for name in ('native-intent.json','runner-process.json',
-        'native-process.json','native-outcome.json','result-identity.json','continuations'))
+        continuation.validate_repair(root,1,ordinary,prior_record=record,prior_intents=[original])
+    continuation.validate_repair_chain(root,1,chain)
+    assert {path:path.read_bytes() for path in originals}==originals
+    assert {path:path.read_bytes() for path in configuration}==configuration
 
 
 @pytest.mark.parametrize('native_home',['relative-home','~/.codex'])

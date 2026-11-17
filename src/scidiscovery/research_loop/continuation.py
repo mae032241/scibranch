@@ -749,37 +749,6 @@ def _repair_source_projection_spec(root, step, paths, original, *, settings=None
     return _acquire_repair_source_projection(root, step, paths, original, settings=settings)[0]
 
 
-def _review_new_context_eligible(root, job):
-    from . import delivery_review, shared_input_views
-    work = c.workspace(Path(root), job['step'])
-    task_path = work / 'science-task.json'
-    if not task_path.exists():
-        return False
-    try:
-        delivery_kind = delivery_review.scope(job)
-    except ValueError:
-        return False
-    if job.get('formal_review'):
-        ev = job.get('evidence_return')
-        if (job.get('role') != 'A' or not isinstance(ev, dict)
-                or ev.get('kind') != 'formal_review' or 'request' not in ev):
-            return False
-    elif delivery_kind == 'delivery_review':
-        if job.get('role') != 'A':
-            return False
-    elif delivery_kind == 'delivery_correction':
-        if job.get('role') != 'W':
-            return False
-    else:
-        return False
-    try:
-        task = c.read(c.regular(task_path))
-        shared_input_views.validate_task_from_facts(job, task)
-    except (OSError, ValueError, KeyError, TypeError):
-        return False
-    return True
-
-
 def _propagate_narrow_scope(original, intent, *, last_record, new_record, set_context_mode=None, inherit_repairs=True):
     from . import author_closeout
     narrow = False
@@ -934,21 +903,13 @@ def automatic_decision(root, step, *, inventory=None):
 
 def _automatic_new_context_scope(job, original, *, root=None, paths=None, settings=None, final_boundary=None):
     """The explicit new-context reentry scope, verified against public inputs."""
-    from . import author_closeout, delivery_review
+    from . import author_closeout
     if not isinstance(original.get('budget_slice'), dict):
         return False
     if root is not None:
         boundary, same_scope = (final_boundary if final_boundary is not None
             else _final_boundary_same_scope(root, job['step'], job, original))
         if boundary and not same_scope:
-            return False
-    try:
-        delivery_kind = delivery_review.scope(job)
-    except ValueError:
-        delivery_kind = 'invalid'
-    if (job.get('formal_review') or job.get('purpose') in {'delivery_review', 'delivery_correction'}
-            or delivery_kind in {'delivery_review', 'delivery_correction', 'invalid'}):
-        if root is None or not _review_new_context_eligible(root, job):
             return False
     if author_closeout.author_intent(original):
         if root is None:
@@ -968,7 +929,7 @@ def _automatic_new_context_scope(job, original, *, root=None, paths=None, settin
 def validate_automatic(root, step, intent, *, prior_record=None, prior_intents=None, inventory=None,
         accepted_intent=None, settings=None, job=None, final_boundary=None, author_verified=None,
         repair_projection=_UNSET):
-    from . import author_closeout, delivery_review, native_recovery
+    from . import author_closeout, native_recovery
     if accepted_intent is not None and intent != accepted_intent:
         raise ValueError('Automatic recovery changed its accepted original intent')
     request = intent.get('automatic_recovery')
@@ -1085,14 +1046,6 @@ def validate_automatic(root, step, intent, *, prior_record=None, prior_intents=N
         if not legacy_startup:
             if intent.get('context_mode') != 'new_context':
                 raise ValueError('Unaccepted startup retry changed its exact context mode')
-            try:
-                delivery_kind = delivery_review.scope(job)
-            except ValueError:
-                delivery_kind = 'invalid'
-            if (job.get('formal_review') or job.get('purpose') in {'delivery_review', 'delivery_correction'}
-                    or delivery_kind in {'delivery_review', 'delivery_correction', 'invalid'}):
-                if not _review_new_context_eligible(root, job):
-                    raise ValueError('Automatic startup retry is not eligible for review new-context recovery')
             policy = settings.get('resume_policy') or {}
             retained = intent.get('native_home_mode') == 'retained'
             expected_home = (str(execution.home_from_intent(root, step, intent=prior_intent, policy=policy))
@@ -1130,7 +1083,7 @@ def automatic_start(root, step, decision, *, inventory=None, recovery_wait=None)
 
 def _automatic_start_locked(root, step, decision, *, inventory=None, recovery_wait=None):
     """Accept one replacement under the existing owner/controller writer."""
-    from . import author_closeout, delivery_review, native_recovery, profiles
+    from . import author_closeout, native_recovery, profiles
     root = Path(root)
     current = automatic_decision(root, step,inventory=inventory)
     if current != decision or current['action'] not in {'continue','retry'}:
@@ -1171,14 +1124,6 @@ def _automatic_start_locked(root, step, decision, *, inventory=None, recovery_wa
     original = c.read(c.regular(last / 'native-intent.json'))
     projection_spec = None
     if request['startup_retry']:
-        try:
-            delivery_kind = delivery_review.scope(job)
-        except ValueError:
-            delivery_kind = 'invalid'
-        if (job.get('formal_review') or job.get('purpose') in {'delivery_review', 'delivery_correction'}
-                or delivery_kind in {'delivery_review', 'delivery_correction', 'invalid'}):
-            if not _review_new_context_eligible(root, job):
-                raise ResumeUnavailable('automatic_recovery_session_unavailable')
         if (original.get('output_repair') is not None or original.get('work_repair') is not None) and current.get('work_repair') is None:
             projection_spec, _ = _acquire_repair_source_projection(root, step, paths, original, settings=settings)
             if projection_spec is None:
@@ -2055,8 +2000,6 @@ def validate_repair(root, step, intent, *, prior_record=None, prior_intents=None
         raise ValueError('Repair lost its original attempt')
     settings = configuration_updates.for_step(root, step)
     policy = settings.get('resume_policy') or {}
-    if policy.get('output_only') and intent.get('work_repair') is not None:
-        raise ValueError('Output-only policy does not authorize scientific work repair')
     automatic_work = (
         kind == 'automatic_recovery'
         and intent.get('work_repair') is not None
@@ -2090,6 +2033,8 @@ def validate_repair(root, step, intent, *, prior_record=None, prior_intents=None
             if projection is None or intent.get('repair_source_projection') != projection:
                 raise ValueError('New-context repair reentry changed its exact public source projection')
         return
+    if policy.get('output_only') and intent.get('work_repair') is not None:
+        raise ValueError('Output-only policy does not authorize scientific work repair')
     if intent.get('work_repair') is None and not validate_launcher(root, step).get('output_repair', False):
         raise ValueError('Output repair is not authorized by the frozen policy')
     prior = prior_record if prior_record is not None else execution.records(root, step)[attempt - 1]

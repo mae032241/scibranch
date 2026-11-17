@@ -280,10 +280,11 @@ def test_quota_refusal_resume_requires_exact_source_and_stopped_owner_receipts(t
     ('pause', 'stop', 'worker_resume_paused_or_closeout'),
     ('attempt_limit', 'stop', 'automatic_recovery_attempt_limit'),
     ('call_unknown', 'stop', 'automatic_recovery_original_call_unknown'),
-    ('formal_review', 'stop', 'automatic_recovery_permanent_failure'),
     ('work_repair', 'stop', 'automatic_recovery_special_scope_unavailable'),
 ])
 def test_other_obstacles_still_refuse_new_context(tmp_path, monkeypatch, blocked, action, reason):
+    # Review category is covered by the valid review-scope positive cases below;
+    # a hand-built malformed formal job is not a recovery permission boundary.
     root, record = session_lost(tmp_path, monkeypatch)
     if blocked == 'cleanup':
         value = c.read(record / 'native-outcome.json');value['cleanup'] = 'cleanup_unknown'
@@ -302,8 +303,6 @@ def test_other_obstacles_still_refuse_new_context(tmp_path, monkeypatch, blocked
         c.write(record / 'native-outcome.json', value)
         monkeypatch.setattr(native_usage, 'transport_diagnostic',
             lambda item:dict(original_call_state='unknown') if item == 'fixture' else None)
-    elif blocked == 'formal_review':
-        c.write(root / 'jobs/001.json', dict(role='W', step=1, formal_review=dict(subject='fixture')))
     else:
         c.write(record / 'native-intent.json', dict(budget_slice={}, work_repair=dict(code='fixture')))
     decision = continuation.automatic_decision(root, 1)
@@ -1158,23 +1157,16 @@ def test_valid_review_closeout_and_final_a_permit_automatic_new_context_fallback
     decision = continuation.automatic_decision(root, step)
     assert decision['action'] == 'retry' and decision['new_context'] == 'automatic_session_unavailable'
 
-    if scope == 'formal_review':
-        (work / 'science-task.json').unlink()
-        refused = continuation.automatic_decision(root, step)
-        assert refused['action'] == 'stop' and refused['reason'] == 'automatic_recovery_permanent_failure'
-        assert 'new_context' not in refused
-    elif scope == 'delivery_review':
-        bad_job = dict(job, purpose='delivery_review',
-            evidence_return=dict(kind='delivery_review', step=99, corrections_used=0))
-        c.write(root / f'jobs/{step:03d}.json', bad_job)
-        refused = continuation.automatic_decision(root, step)
-        assert refused['action'] == 'stop' and refused['reason'] == 'automatic_recovery_permanent_failure'
-        assert 'new_context' not in refused
+    # Task acceptance owns review qualification. Recovery does not reload the
+    # public task or introduce another permission check based on review kind.
+    monkeypatch.setattr(shared_input_views, 'validate_task_from_facts',
+        lambda *args: pytest.fail('Automatic recovery repeated task acceptance'))
+    assert continuation.automatic_decision(root, step) == decision
 
 
 
 @pytest.mark.parametrize('failure_kind', ['not_accepted', 'format_fallback'])
-@pytest.mark.parametrize('draft_kind', ['missing', 'removed', 'leak_path', 'public_draft'])
+@pytest.mark.parametrize('draft_kind', ['missing', pytest.param('removed', marks=pytest.mark.process_e2e), 'leak_path', 'public_draft'])
 @pytest.mark.parametrize('retained_home', [False, True])
 def test_startup_retry_output_repair_projects_public_evidence_and_binds_native_home(
         tmp_path, monkeypatch, failure_kind, draft_kind, retained_home):
@@ -1344,17 +1336,39 @@ def test_startup_retry_output_repair_projects_public_evidence_and_binds_native_h
             prior_record=repair_rec, prior_intents=[intent0, intent1])
 
     if draft_kind=='removed':
+        # Reuse the existing fake Codex wire with a real native subprocess.
+        # The accepted missing-source view survives a subsequently restored
+        # draft through launch, owner acceptance and final scientific seal.
+        from test_default_cli_output_repair import NATIVE
+        launcher.write_text('#!'+sys.executable+'\n'+NATIVE)
+        c.write(launcher.with_name('launcher-config.json'),dict(default_home=False,fault='missing-source-recovery'))
         (record/'science-output.json').write_text(draft_text)
+        c.write(rec2/'runner-process.json',dict(task_ref=c.record_ref(rec2/'native-intent.json'),
+            boot_id=boot_id,pid=999990020,start_ticks=20,pgid=999990020,sid=999990020,ppid=1))
+        backend_type=type(backends.selected(settings))
+        # This peer supplies transport only; scientific namespace qualification
+        # belongs to the separate standard native execution tests.
+        monkeypatch.setattr(backend_type,'initial_notice',lambda *args:dict(status='unavailable',reason='source_fixture'))
+        monkeypatch.setattr(backend_type,'load_launch_facts',lambda *args,**kw:{})
+        monkeypatch.setattr(backend_type,'wrap_launch',lambda self,args,facts:args)
         with monkeypatch.context() as frozen:
             frozen.setattr(continuation,'_acquire_repair_source_projection',
                 lambda *args,**kw:pytest.fail('Frozen missing evidence requalified restored draft'))
-            continuation.validate_automatic(root,1,intent2,prior_record=repair_rec,prior_intents=[intent0,intent1],
-                accepted_intent=intent2)
-            native.write_repair_source_projection(root,1,work,intent2,settings=settings)
-        assert c.read(work/'work/repair-source-output.json')['status']=='source_unavailable'
-        (record/'science-output.json').unlink()
-        complete_recovered_output_repair(root,job,intent2)
-        assert not (record/'science-output.json').exists()
+            native.run_native(root,1,2)
+            outcome2=c.native_outcome(rec2)
+            assert outcome2['native_started'] is True and outcome2['terminal_observed'] is True
+            assert outcome2['returncode']==0 and outcome2['stop_reason'] is None
+            assert c.read(work/'work/repair-source-output.json')['status']=='source_unavailable'
+            inventory=c.accept_current_inventory(root,1)
+            sealed=c.seal_result_from_inventory(root,1,inventory=inventory)
+        assert sealed['scientific_result']=='No scientific qualification is asserted.'
+        assert (record/'science-output.json').read_text()==draft_text
+        assert (record/'result-identity.json').exists()
+        accepted=accepted_budget.native_attempt(root,1,rec2)
+        assert accepted['status']=='closed'
+        assert accepted['meter']==dict(input_tokens=10,cached_input_tokens=3,output_tokens=4)
+        assert outcome2['budget_slice']['observed_tokens']>=intent2['budget_slice']['previous_tokens']+14
+        assert (work/'work/launches').read_text().splitlines()==['exec']
         return
     def stop_prelaunch(*args, **kwargs):
         raise RuntimeError('prelaunch_ok')
@@ -1386,10 +1400,8 @@ def test_composite_review_or_author_plus_output_repair_retains_missing_draft(
     repair_rec.mkdir(parents=True)
     if scope_kind == 'formal_review':
         job = dict(role='A', step=1, formal_review=True)
-        monkeypatch.setattr(continuation, '_review_new_context_eligible', lambda *_: True)
     elif scope_kind == 'delivery_correction':
         job = dict(role='W', step=1, purpose='delivery_correction')
-        monkeypatch.setattr(continuation, '_review_new_context_eligible', lambda *_: True)
     else:
         job = dict(role='W', step=1)
         monkeypatch.setattr(author_closeout, 'validate_intent', lambda *a, **kw: dict(scope='author_closeout_only'))
