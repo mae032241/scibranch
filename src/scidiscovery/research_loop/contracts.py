@@ -52,6 +52,15 @@ STAGE_INTENT_HEADER = 'stage_intent says what happens after this response:\n'
 ROLE_INSTRUCTIONS = guidance.ADVISORY_WORKER_FIRST
 
 
+class IncompleteNativeTurnError(ValueError):
+    """A terminal native process did not complete cleanly; distinct from integrity tampering."""
+    def __init__(self, message, *, inventory=None, record=None, outcome=None):
+        super().__init__(message)
+        self.inventory = inventory
+        self.record = record
+        self.outcome = outcome
+
+
 def implementation_guidance(job):
     """Bounded navigation over this task's already frozen public options."""
     options=job.get('history',{}).get('view',{}).get('implementation_options',[])
@@ -1238,14 +1247,19 @@ class CurrentInventory:
     research_note_records: list = field(default_factory=list)
     research_note_view: dict | None = None
     research_note_diagnostics: list = field(default_factory=list)
+    author_verified: tuple | None = None
 
 
 def _repair_source_facts(intents,receipts):
     """Observe only originals explicitly consumed by this unsealed repair chain."""
     sources={}
     for number,intent in enumerate(intents[1:],1):
-        if intent.get('output_repair') is None and intent.get('work_repair') is None:continue
-        prior,_,outcome,_,_=receipts[number-1]
+        request=intent.get('work_repair') or intent.get('output_repair')
+        if request is None:continue
+        source_attempt=(request['source_attempt']
+            if isinstance(request,dict) and type(request.get('source_attempt')) is int
+            and 0<=request['source_attempt']<number else number-1)
+        prior,_,outcome,_,_=receipts[source_attempt]
         raw=prior/'science-output.json'
         missing=outcome.get('output_status')=='missing'
         try:raw_stat=raw.lstat()
@@ -1309,6 +1323,9 @@ def accept_current_inventory(root: Path, step: int):
         process_receipts=receipts,material_sources=material_sources)
     terminal_receipts=None
     if len(chain)>1 and outcome.get('returncode')==0 and not outcome.get('stop_reason'):
+        from . import author_closeout
+        if author_closeout.author_intent(intent):
+            inventory.author_verified=author_closeout.verify_intent(root,job,intent)
         # Real terminal consumption is already accepted above. A changed repair
         # original blocks publication, including another missing-output repair,
         # without discarding the current paid turn or replaying old diagnostics.
@@ -1440,7 +1457,9 @@ def accept_current_inventory(root: Path, step: int):
         execution.accept_current_terminal_for_inventory(root,job,inventory,receipts=terminal_receipts)
     inventory.input_coverage=history._accept_managed_input_coverage(root,job,calls) if calls else None
     if worker_delivery.repair_applicable(job) and (record/'science-output.json').exists():
-        inventory.caller_correction=worker_delivery._caller_correction(root,job,record)
+        from . import author_closeout
+        is_author=any(author_closeout.author_intent(item) for item in intents[1:])
+        inventory.caller_correction=None if is_author else worker_delivery._caller_correction(root,job,record)
         inventory.file_correction=worker_delivery._file_correction(root,job,inventory=inventory)
         inventory.delivery=worker_delivery._capture(root,job,record,inventory=inventory)
     if needs_checkpoint:
@@ -2827,16 +2846,14 @@ def _seal_result(root,step,*,inventory):
     final = budget._final_a_return_from_facts(root,job,intent,policy=policy,
         events=budget._events_from_state(inventory.head)[0])
     budget._validate_final_a_receipt_from_facts(intent,outcome,
-        policy=policy,meter=inventory.native_meter,accepted=final)
+        policy=policy,meter=inventory.native_meter,accepted=final,check_completion=False)
     native_raw_ref=outcome.get('raw_ref')
     if (type(outcome.get('returncode')) is not int or outcome['returncode'] != 0
             or outcome.get('stop_reason')
-            or budget.final_a_usage_unknown(final, outcome['usage']) and not budget.native_completion_known(outcome, policy)):
-        raise ValueError('Terminal scientific output is unverified or changed')
-    if native_record!=execution.origin(root,step):
-        from . import author_closeout
-        if intent.get('continuation_kind')=='author_closeout':
-            author_closeout.validate_intent(root,job,intent)
+            or (final is not None or budget.final_a_usage_unknown(final, outcome['usage']))
+                and not budget.native_completion_known(outcome, policy)):
+        raise IncompleteNativeTurnError('Terminal scientific output is unverified or changed',
+            inventory=inventory, record=native_record, outcome=outcome)
     raw_path = native_record / 'science-output.json'
     pending = native_record / 'result.pending.json'
     if outcome.get('output_status') == 'missing':

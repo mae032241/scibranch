@@ -12,6 +12,41 @@ from test_immediate_interrupt import resume_options, stopped_original
 from test_worker_research_admission import batch
 
 
+def mechanical_recovery_backend(monkeypatch):
+    """Declare a source-only peer; this does not qualify a Codex executable."""
+    class MechanicalRecovery(backends.Codex):
+        name = 'mechanical_recovery_fixture'
+
+        def __init__(self, settings, *, schema_transport=None):
+            # This source peer models transport selection only. Native startup
+            # is intercepted before execution; no Codex launcher is qualified.
+            super().__init__(settings)
+            if schema_transport not in {None, 'scientific_task', 'native_flag', 'prompt'}:
+                raise ValueError('Unsupported mechanical fixture response transport')
+            self.supports_native_schema_flag = True
+            self.schema_transport = 'native_flag'
+            self.active_schema_transport = schema_transport or self.schema_transport
+
+        @property
+        def complete_authorship(self):
+            return False
+
+        @staticmethod
+        def authorship_scope(binding):
+            return False
+
+        def recovery_capability(self, kind):
+            supported = kind in {'automatic_recovery', 'format_fallback', 'resume', 'technical_restart'}
+            return dict(status='supported' if supported else 'unsupported', mechanism='source_fixture')
+
+        def for_job(self, job):
+            selected = super().for_job(job)
+            return type(self)(selected.settings, schema_transport=selected.active_schema_transport)
+
+    monkeypatch.setitem(backends._PROVIDERS, MechanicalRecovery.name, MechanicalRecovery)
+    return MechanicalRecovery.name
+
+
 def unavailable_session(monkeypatch):
     def unavailable(*args, **kwargs):
         raise continuation.ResumeUnavailable('worker_resume_metadata_unavailable')
@@ -719,3 +754,500 @@ def test_controller_new_thread_retains_frozen_codex_home_and_unknown_original(tm
     assert execution.validate_records(root,1)==[record,successor]
     assert native.wait_native(root,1)==result
     assert len((work/'work/native-launches.jsonl').read_text().splitlines())==2
+
+
+@pytest.mark.parametrize('role', ['H', 'W', 'A', 'E', 'final_a'])
+@pytest.mark.parametrize('draft_kind', ['missing', 'leak_path', 'leak_secret', 'public_draft'])
+def test_output_repair_new_context_requires_public_non_missing_draft_across_scopes(tmp_path, monkeypatch, role, draft_kind):
+    root, repair_rec = session_lost(tmp_path, monkeypatch)
+    first = root / 'native-evidence/001'
+    repair_rec = first / 'continuations/001'
+    repair_rec.mkdir(parents=True)
+    actual_role = 'A' if role == 'final_a' else role
+    job = dict(role=actual_role, step=1, **({'final_only': True} if role == 'final_a' else {}))
+    c.write(root / 'jobs/001.json', job)
+    if role == 'final_a':
+        monkeypatch.setattr(budget, 'final_a_barrier', lambda *_: dict(step=1, seq=1))
+        marker = dict(seq=1, record=dict(path='control-ledger/000001.json'))
+        slice_anchor = dict(role='A', final_return=marker)
+    else:
+        slice_anchor = dict(role=actual_role)
+    c.write(first / 'native-intent.json', dict(step=1, task_ref=c.record_ref(root / 'jobs/001.json'), budget_slice=slice_anchor))
+    raw_path = first / 'science-output.json'
+    if draft_kind == 'missing':
+        raw_ref = None
+        c.write(repair_rec / 'checkpoint.json', dict(science=dict(status='present'),
+            resume_brief=dict(version=1, scientific_summary='brief without draft')))
+    else:
+        text = (f'bad json referencing {root}/secret' if draft_kind == 'leak_path'
+            else 'Authorization: Bearer sk-live-secret-token-123456' if draft_kind == 'leak_secret'
+            else '{"partial_answer": 42')
+        raw_path.write_text(text, encoding='utf-8')
+        raw_ref = c.file_ref(raw_path)
+    out0 = dict(returncode=0, stop_reason=None, terminal_observed=True, cleanup='observed_group_cleaned',
+        output_status='missing' if draft_kind == 'missing' else 'present',
+        raw_ref=raw_ref, usage=dict(unknown_steps=[]))
+    c.write(first / 'native-outcome.json', out0)
+    req = dict(source_attempt=0, code='missing_output' if draft_kind == 'missing' else 'invalid_science_json',
+        diagnostic='Repair response.', outcome_ref=c.record_ref(first / 'native-outcome.json'), raw_ref=raw_ref)
+    repair_intent = dict(step=1, attempt=1, continuation_kind='repair', output_repair=req,
+        task_ref=c.record_ref(root / 'jobs/001.json'), budget_slice=slice_anchor)
+    c.write(repair_rec / 'native-intent.json', repair_intent)
+    binding = execution.identity(root, 1, 1)
+    for name in ('runner-process.json', 'native-process.json'):
+        c.write(repair_rec / name, dict(task_ref=binding, boot_id='original-boot',
+            pid=200, start_ticks=200, pgid=200, sid=200, ppid=99))
+    c.write(repair_rec / 'native-outcome.json', dict(outcome('invalid_api_key'), execution_processes={
+        name: c.record_ref(repair_rec / name) for name in ('runner-process.json', 'native-process.json')},
+        thread_id='lost'))
+    monkeypatch.setattr(execution, 'records', lambda *_: [first, repair_rec])
+
+    decision = continuation.automatic_decision(root, 1)
+    if draft_kind == 'public_draft':
+        assert decision['action'] == 'retry' and decision['new_context'] == 'automatic_session_unavailable'
+    else:
+        assert decision['action'] == 'stop' and decision['reason'] == 'automatic_recovery_permanent_failure'
+        assert 'new_context' not in decision
+
+
+@pytest.mark.parametrize('draft_kind', ['missing', 'leak_path', 'public_draft'])
+def test_reenter_locked_output_repair_new_context_refuses_unsafe_draft_before_launch_and_projects_0400(tmp_path, monkeypatch, draft_kind):
+    public = tmp_path / 'public'; public.mkdir()
+    objective = public / 'objective.md'; objective.write_text('Repair original response safely.')
+    launcher = tmp_path / 'codex'; launcher.write_text('#!/bin/sh\nexit 0\n'); launcher.chmod(0o700)
+    options = dict(workspace='workspace-write', network=False, web='disabled', subagents=False)
+    defaults = backends.selected(dict(native_launcher_argv=[str(launcher)], native_options=options)).default_resume_policy()
+    root = tmp_path / 'instance'
+    controller.prepare(root, objective, public, defaults['launcher'], max_tokens=10000, max_seconds=120,
+        max_steps=6, model='fixture-no-model', reasoning_effort='high', search_policy=None,
+        native_options=options, resume_policy=defaults['policy'],
+        node_budget_policy={r: dict(max_observed_tokens=1000, max_seconds=30) for r in 'HWAE'})
+    c.write(root / 'host-started.json', budget.clock_stamp()); budget.transition(root, 'advance', 'repair-new-context')
+    job = c.build_job(root, 1, 'W', [])
+    first = execution.origin(root, 1); work = c.workspace(root, 1)
+    settings = c.settings(root, job)
+    c.write(first / 'science-result.schema.json', c.result_schema('W', settings['handoff_protocol'], False))
+    anchor0 = budget.accept_node(root, job)
+    intent0 = dict(step=1, task_ref=c.record_ref(root / 'jobs/001.json'),
+        operator_interrupt_version=native.OPERATOR_INTERRUPT_VERSION,
+        **profiles.binding(settings, job), budget_slice=anchor0)
+    accepted_budget.accept_native(root, 1, first, intent0)
+    meter0 = dict(input_tokens=7, cached_input_tokens=0, output_tokens=3)
+    c.write(first / 'usage.json', meter0)
+    raw_path = first / 'science-output.json'
+    draft_bytes = (None if draft_kind == 'missing'
+        else json.dumps(dict(leaked=str(root))).encode('utf-8') if draft_kind == 'leak_path'
+        else b'{"partial_scientific_draft": 99')
+    if draft_bytes is not None:
+        raw_path.write_bytes(draft_bytes)
+        raw_ref = c.file_ref(raw_path)
+    else:
+        raw_ref = None
+    report0 = dict(budget.node_report(root, job, intent0, meter0), usage_observed=True)
+    out0 = dict(returncode=0, stop_reason=None, terminal_observed=True, cleanup='observed_group_cleaned',
+        output_status='missing' if draft_kind == 'missing' else 'present', raw_ref=raw_ref,
+        usage=dict(unknown_steps=[]), metering=dict(coverage='terminal'), budget_slice=report0)
+    c.write(first / 'native-outcome.json', out0)
+    accepted_budget.accept_terminal(root, 1, first, meter=meter0, unknown=False)
+
+    req = continuation.output_request(root, 1, first, inventory=None, source_attempt=0, verify_task=False)
+    for name in ('runner-process.json', 'native-process.json'):
+        c.write(first / name, dict(task_ref=execution.identity(root, 1, 0), boot_id=budget.clock_stamp()['boot_id'],
+            pid=999999998, start_ticks=1, pgid=999999998, sid=999999998, ppid=1))
+    repair_rec = first / 'continuations/001'; repair_rec.mkdir(parents=True)
+    budget.transition(root, 'advance', 'repair-attempt')
+    anchor1 = budget.accept_continuation(root, job, [first], output_repair=req)
+    repair_intent = dict(step=1, attempt=1, continuation_kind='repair',
+        operator_interrupt_version=native.OPERATOR_INTERRUPT_VERSION, **profiles.binding(settings, job),
+        task_ref=c.record_ref(root / 'jobs/001.json'), root_intent_ref=c.record_ref(first / 'native-intent.json'),
+        previous=execution.proof(first), budget_slice=anchor1, output_repair=req)
+    accepted_budget.accept_native(root, 1, repair_rec, repair_intent)
+    binding1 = execution.identity(root, 1, 1)
+    for name in ('runner-process.json', 'native-process.json'):
+        c.write(repair_rec / name, dict(task_ref=binding1, boot_id=budget.clock_stamp()['boot_id'],
+            pid=999999999, start_ticks=2, pgid=999999999, sid=999999999, ppid=1))
+    meter1 = dict(input_tokens=5, cached_input_tokens=0, output_tokens=2)
+    c.write(repair_rec / 'usage.json', meter1)
+    report1 = dict(budget.node_report(root, job, repair_intent, meter1), usage_observed=True)
+    out1 = dict(returncode=1, native_started=True, terminal_observed=False,
+        stop_reason='native_failure_event', cleanup='observed_group_cleaned',
+        native_failure=native_recovery.classify(dict(type='turn.failed', code='invalid_api_key')),
+        execution_processes={name: c.record_ref(repair_rec / name) for name in ('runner-process.json', 'native-process.json')},
+        budget_slice=report1, usage=dict(unknown_steps=[]))
+    c.write(repair_rec / 'native-outcome.json', out1)
+    if draft_kind == 'missing':
+        c.write(repair_rec / 'checkpoint.json', dict(science=dict(status='present'),
+            resume_brief=dict(version=1, scientific_summary='brief without draft')))
+
+    launched = []
+    monkeypatch.setattr(runtime, 'start', lambda *args: launched.append(args))
+    target_ref = c.record_ref(repair_rec / 'native-intent.json')
+
+    if draft_kind != 'public_draft':
+        before_head = (root / accepted_budget.HEAD).read_bytes()
+        with pytest.raises(continuation.ResumeUnavailable, match='worker_resume_repair_source_unavailable'):
+            continuation._reenter_locked(root, 1, explicit=True, expected_attempt=1,
+                native_intent_ref=target_ref, new_context=True)
+        assert launched == []
+        assert not (first / 'continuations/002').exists()
+        assert (root / accepted_budget.HEAD).read_bytes() == before_head
+        return
+
+    reentry = continuation._reenter_locked(root, 1, explicit=True, expected_attempt=1,
+        native_intent_ref=target_ref, new_context=True)
+    assert launched == [(root, 1, 2)]
+    assert reentry['output_repair'] == req
+    assert reentry['scope_source_ref'] == target_ref
+    assert reentry['repair_source_projection'] == dict(
+        version=1, path='work/repair-source-output.json', source_attempt=0,
+        raw_ref=raw_ref, status='unverified_author_draft')
+    assert execution.validate_records(root, 1) == [first, repair_rec, first / 'continuations/002']
+
+    projected = native.write_repair_source_projection(root, 1, work, reentry)
+    assert projected == work / 'work/repair-source-output.json'
+    assert projected.read_bytes() == draft_bytes
+    assert (projected.stat().st_mode & 0o777) == 0o400
+    prompt, _, _ = native.render_scientific_request(job, dict(step=1, role='W'), reentry,
+        backend_name='codex', instruction_transport='flag')
+    assert 'Read work/repair-source-output.json: unverified original response bytes from this task to repair.' in prompt
+
+    # Post-reentry tampering of the original draft refuses BEFORE launch.
+    raw_path.write_bytes(b'tampered draft')
+    with pytest.raises(continuation.ResumeUnavailable, match='worker_resume_repair_source_unavailable'):
+        native.write_repair_source_projection(root, 1, work, reentry)
+
+
+@pytest.mark.parametrize('scope,role', [
+    ('formal_review', 'A'),
+    ('delivery_review', 'A'),
+    ('delivery_correction', 'W'),
+    ('final_a', 'A'),
+])
+def test_valid_review_closeout_and_final_a_permit_automatic_new_context_fallback(tmp_path, monkeypatch, scope, role):
+    from scidiscovery.research_loop import shared_input_views
+    root, record = session_lost(tmp_path, monkeypatch)
+    step = 2 if scope in {'delivery_review', 'delivery_correction'} else 1
+    if step == 2:
+        record2 = root / 'native-evidence/002'
+        record.rename(record2)
+        c.write(record2 / 'native-outcome.json', dict(c.read(record2 / 'native-outcome.json'),
+            execution_processes={name: c.record_ref(record2 / name) for name in ('runner-process.json', 'native-process.json')}))
+        record = record2
+        monkeypatch.setattr(execution, 'records', lambda *_: [record])
+        monkeypatch.setattr(execution, 'origin', lambda *_: record)
+    job = dict(role=role, step=step)
+    if scope == 'formal_review':
+        job['formal_review'] = dict(subject='fixture')
+        job['evidence_return'] = dict(kind='formal_review', request='review')
+    elif scope in {'delivery_review', 'delivery_correction'}:
+        job['research_strategy_version'] = 3
+        job['evidence_return'] = dict(kind=scope, step=1,
+            corrections_used=0 if scope == 'delivery_review' else 1)
+    elif scope == 'final_a':
+        job['final_only'] = True
+        monkeypatch.setattr(budget, 'final_a_barrier', lambda *_: dict(step=1, seq=1))
+        c.write(record / 'native-intent.json', dict(budget_slice=dict(
+            role='A', final_return=dict(seq=1, record=dict(path='control-ledger/000001.json')))))
+    c.write(root / f'jobs/{step:03d}.json', job)
+    work = c.workspace(root, step)
+    c.write(work / 'science-task.json', dict(step=step, role=role))
+    monkeypatch.setattr(shared_input_views, 'validate_task_from_facts',
+        lambda j, t: None if t == dict(step=j['step'], role=j['role']) else (_ for _ in ()).throw(ValueError('invalid task')))
+
+    decision = continuation.automatic_decision(root, step)
+    assert decision['action'] == 'retry' and decision['new_context'] == 'automatic_session_unavailable'
+
+    if scope == 'formal_review':
+        (work / 'science-task.json').unlink()
+        refused = continuation.automatic_decision(root, step)
+        assert refused['action'] == 'stop' and refused['reason'] == 'automatic_recovery_permanent_failure'
+        assert 'new_context' not in refused
+    elif scope == 'delivery_review':
+        bad_job = dict(job, purpose='delivery_review',
+            evidence_return=dict(kind='delivery_review', step=99, corrections_used=0))
+        c.write(root / f'jobs/{step:03d}.json', bad_job)
+        refused = continuation.automatic_decision(root, step)
+        assert refused['action'] == 'stop' and refused['reason'] == 'automatic_recovery_permanent_failure'
+        assert 'new_context' not in refused
+
+
+
+@pytest.mark.parametrize('failure_kind', ['not_accepted', 'format_fallback'])
+@pytest.mark.parametrize('draft_kind', ['missing', 'leak_path', 'public_draft'])
+@pytest.mark.parametrize('retained_home', [False, True])
+def test_startup_retry_output_repair_gates_unsafe_draft_projects_public_draft_and_binds_native_home(
+        tmp_path, monkeypatch, failure_kind, draft_kind, retained_home):
+    import stat
+    from pathlib import Path
+    from scidiscovery.research_loop.native_usage import stream_binding
+
+    public = tmp_path / 'public'
+    public.mkdir()
+    objective = public / 'objective.md'
+    objective.write_text('Recover startup output repair safely.')
+    launcher = tmp_path / 'fake-codex'
+    launcher.write_text('#!/bin/sh\nexit 0\n')
+    launcher.chmod(0o700)
+    options = dict(workspace='workspace-write', network=False, web='disabled', subagents=False)
+    backend = mechanical_recovery_backend(monkeypatch)
+    raw_policy = dict(max_attempts=1, protocol='codex_exec_resume', usage_scope='turn',
+        output_repair=True, automatic_recovery=native_recovery.policy(
+            dict(max_attempts=8, initial_backoff_seconds=0)))
+    if retained_home:
+        home = tmp_path / 'codex-home'
+        home.mkdir()
+        raw_policy.update(output_only=True, native_home=str(home))
+    else:
+        home = None
+    prepared_launcher = [str(launcher)]
+
+    root = tmp_path / 'instance'
+    controller.prepare(root, objective, public, prepared_launcher, max_tokens=500, max_seconds=120,
+        max_steps=4, model='fixture-no-model', reasoning_effort='high', search_policy=None,
+        native_backend=backend, native_options=options, resume_policy=raw_policy,
+        node_budget_mode='soft', node_budget_policy={role: dict(max_observed_tokens=200, max_seconds=30)
+            for role in 'HWAE'})
+    c.write(root / 'host-started.json', budget.clock_stamp())
+    budget.transition(root, 'advance', 'startup output repair fixture')
+    job = c.build_job(root, 1, 'H', [])
+    settings = c.settings(root, job)
+    record = execution.origin(root, 1)
+    work = c.workspace(root, 1)
+    c.write(record / 'science-result.schema.json', c.result_schema('H', settings['handoff_protocol'],
+        **c.response_options(job)))
+
+    boot_id = budget.clock_stamp()['boot_id']
+    anchor0 = budget.accept_node(root, job)
+    intent0 = dict(step=1, task_ref=c.record_ref(root / 'jobs/001.json'),
+        operator_interrupt_version=native.OPERATOR_INTERRUPT_VERSION, **profiles.binding(settings, job),
+        budget_slice=anchor0)
+    accepted_budget.accept_native(root, 1, record, intent0)
+    m0 = dict(input_tokens=5, cached_input_tokens=0, output_tokens=2)
+    for offset, name in enumerate(('runner-process.json', 'native-process.json')):
+        pid = 999990000 + offset
+        c.write(record / name, dict(task_ref=execution.identity(root, 1, 0), boot_id=boot_id,
+            pid=pid, start_ticks=1 + offset, pgid=pid, sid=pid, ppid=1))
+    c.write(record / 'usage.json', m0)
+    draft_text = '{"partial_answer": 42'
+    if draft_kind == 'missing':
+        raw_ref = None
+    else:
+        text = f'leak {root}/secret' if draft_kind == 'leak_path' else draft_text
+        (record / 'science-output.json').write_text(text, encoding='utf-8')
+        raw_ref = c.file_ref(record / 'science-output.json')
+    c.write(record / 'native-outcome.json', dict(native_backend=backend,
+        returncode=0, stop_reason=None, terminal_observed=True,
+        cleanup='observed_group_cleaned', output_status='missing' if draft_kind == 'missing' else 'present',
+        raw_ref=raw_ref, execution_processes={name: c.record_ref(record / name)
+            for name in ('runner-process.json', 'native-process.json')},
+        budget_slice=dict(budget.node_report(root, job, intent0, m0), usage_observed=True),
+        usage=dict(unknown_steps=[]), metering=dict(coverage='terminal')))
+    accepted_budget.accept_terminal(root, 1, record, meter=m0, unknown=False)
+
+    req = continuation.output_request(root, 1, record, inventory=None, source_attempt=0, verify_task=False)
+    budget.transition(root, 'advance', 'output_repair')
+    anchor1 = budget.accept_continuation(root, job, [record], output_repair=req)
+    repair_rec = record / 'continuations/001'
+    repair_rec.mkdir(parents=True)
+    repair_home = str(execution.home_from_intent(root, 1, intent=intent0, policy=settings.get('resume_policy') or {}))
+    session_path = Path(repair_home) / 'sessions/original.jsonl'
+    session_path.parent.mkdir(parents=True, exist_ok=True)
+    session_path.write_bytes(b'mechanical fixture session metadata\n')
+    session_binding = stream_binding(session_path)
+    session = dict(source='native_metadata_hooks', thread_id='repair-orig',
+        home=repair_home, workspace=str(work), path=str(session_path), profile='original',
+        identity=session_binding['identity'], offset=session_binding['size_bytes'])
+    intent1 = dict(step=1, attempt=1, continuation_kind='repair',
+        operator_interrupt_version=native.OPERATOR_INTERRUPT_VERSION, **profiles.binding(settings, job),
+        task_ref=c.record_ref(root / 'jobs/001.json'), root_intent_ref=c.record_ref(record / 'native-intent.json'),
+        previous=execution.proof(record), session=session, budget_slice=anchor1, output_repair=req)
+    accepted_budget.accept_native(root, 1, repair_rec, intent1)
+    for offset, name in enumerate(('runner-process.json', 'native-process.json')):
+        pid = 999990010 + offset
+        c.write(repair_rec / name, dict(task_ref=execution.identity(root, 1, 1), boot_id=boot_id,
+            pid=pid, start_ticks=10 + offset, pgid=pid, sid=pid, ppid=1))
+    if failure_kind == 'not_accepted':
+        event = dict(type='turn.failed', error=dict(code='rate_limit_exceeded', accepted=False))
+        (repair_rec / 'native.jsonl').write_text(json.dumps(event) + '\n')
+        out1 = dict(native_backend=backend, returncode=1, native_started=True, terminal_observed=False, native_activity_observed=False,
+            thread_id=None, stop_reason='native_failure_event', cleanup='observed_group_cleaned',
+            native_failure=native_recovery.classify(event), native_stream=stream_binding(repair_rec / 'native.jsonl'),
+            execution_processes={name: c.record_ref(repair_rec / name)
+                for name in ('runner-process.json', 'native-process.json')},
+            usage=dict(unknown_steps=[]), metering=dict(coverage='unknown'))
+    else:
+        event = dict(type='turn.failed', error=dict(code='invalid_json_schema', status=400, param='text.format'))
+        assert backends.selected(settings).format_rejection(event)
+        (repair_rec / 'native.jsonl').write_text(json.dumps(event) + '\n')
+        out1 = dict(native_backend=backend, returncode=1, native_started=True, terminal_observed=False, native_activity_observed=False,
+            thread_id='repair-orig', stop_reason='native_failure_event', cleanup='observed_group_cleaned',
+            native_schema_transport='native_flag', native_format_rejected=True,
+            native_failure=native_recovery.classify(event),
+            native_identity=dict(home=repair_home, path=session['path'], session=session),
+            native_stream=stream_binding(repair_rec / 'native.jsonl'),
+            execution_processes={name: c.record_ref(repair_rec / name)
+                for name in ('runner-process.json', 'native-process.json')},
+            usage=dict(unknown_steps=[]), metering=dict(coverage='unknown'))
+    # Unknown billing retains its cumulative consumption receipt without
+    # inventing a usage.json meter for the failed repair transport.
+    out1['budget_slice'] = dict(budget.node_report(root, job, intent1,
+        dict(input_tokens=0, cached_input_tokens=0, output_tokens=0)), usage_observed=False)
+    c.write(repair_rec / 'native-outcome.json', out1)
+    accepted_budget.accept_terminal(root, 1, repair_rec, meter=None, unknown=True)
+
+    decision = continuation.automatic_decision(root, 1)
+    if draft_kind != 'public_draft':
+        assert decision['action'] == 'stop'
+        assert decision.get('startup_retry') is not True and 'new_context' not in decision
+        forged = dict(action='retry', reason='native_temporary', source_attempt=1, startup_retry=True,
+            format_fallback=(failure_kind == 'format_fallback'),
+            new_context='automatic_session_unavailable', delay_seconds=0., wait_seconds=0.,
+            counters=decision['counters'])
+        monkeypatch.setattr(runtime, 'start', lambda *args: pytest.fail('Unsafe startup retry launched'))
+        with pytest.raises(continuation.ResumeUnavailable):
+            continuation.automatic_start(root, 1, forged)
+        return
+
+    assert decision['action'] == 'retry'
+    assert decision['startup_retry'] is True
+    assert decision.get('format_fallback', False) is (failure_kind == 'format_fallback')
+    launched = []
+    monkeypatch.setattr(runtime, 'start', lambda *args: launched.append(args))
+    intent2 = continuation.automatic_start(root, 1, decision)
+    rec2 = record / 'continuations/002'
+    assert launched == [(root, 1, 2)]
+    assert intent2['continuation_kind'] == 'automatic_recovery'
+    assert intent2['context_mode'] == 'new_context'
+    assert intent2['automatic_recovery']['startup_retry'] is True
+    assert intent2['automatic_recovery'].get('format_fallback', False) is (failure_kind == 'format_fallback')
+    assert 'session' not in intent2
+    assert intent2['repair_source_projection']['source_attempt'] == 0
+    assert intent2['science_resume'] == continuation.new_context_brief(None)
+    if retained_home:
+        assert intent2['native_home'] == str(home)
+        assert intent2['native_home_mode'] == 'retained'
+    else:
+        assert intent2['native_home'] == str(root / 'native-homes/001/context-002')
+        assert 'native_home_mode' not in intent2
+    assert execution.validate_records(root, 1) == [record, repair_rec, rec2]
+
+    with pytest.raises(ValueError):
+        bad = dict(intent2)
+        bad.pop('repair_source_projection')
+        continuation.validate_automatic(root, 1, bad, prior_record=repair_rec, prior_intents=[intent0, intent1])
+    with pytest.raises(ValueError):
+        continuation.validate_automatic(root, 1, dict(intent2, context_mode='same_session'),
+            prior_record=repair_rec, prior_intents=[intent0, intent1])
+    with pytest.raises(ValueError):
+        continuation.validate_automatic(root, 1, dict(intent2, native_home=str(tmp_path / 'wrong-home')),
+            prior_record=repair_rec, prior_intents=[intent0, intent1])
+
+    def stop_prelaunch(*args, **kwargs):
+        raise RuntimeError('prelaunch_ok')
+    monkeypatch.setattr(native, '_shared_view_context', stop_prelaunch)
+    with pytest.raises(RuntimeError, match='^prelaunch_ok$'):
+        native.run_native(root, 1, 2)
+    assert c.read(rec2 / 'native-outcome.json')['limitation'] == 'prelaunch_ok'
+    projected = work / 'work/repair-source-output.json'
+    assert projected.read_text(encoding='utf-8') == draft_text
+    assert stat.S_IMODE(projected.stat().st_mode) == 0o400
+    assert (work / 'work/science-resume.json').exists()
+
+
+@pytest.mark.parametrize('scope_kind', ['formal_review', 'delivery_correction', 'author_closeout'])
+@pytest.mark.parametrize('draft_kind', ['missing', 'leak_path', 'public_draft'])
+def test_composite_review_or_author_plus_output_repair_still_gates_repair_draft(
+        tmp_path, monkeypatch, scope_kind, draft_kind):
+    from scidiscovery.research_loop import author_closeout
+
+    root, _ = session_lost(tmp_path, monkeypatch)
+    first = root / 'native-evidence/001'
+    repair_rec = first / 'continuations/001'
+    repair_rec.mkdir(parents=True)
+    if scope_kind == 'formal_review':
+        job = dict(role='A', step=1, formal_review=True)
+        monkeypatch.setattr(continuation, '_review_new_context_eligible', lambda *_: True)
+    elif scope_kind == 'delivery_correction':
+        job = dict(role='W', step=1, purpose='delivery_correction')
+        monkeypatch.setattr(continuation, '_review_new_context_eligible', lambda *_: True)
+    else:
+        job = dict(role='W', step=1)
+        monkeypatch.setattr(author_closeout, 'validate_intent', lambda *a, **kw: dict(scope='author_closeout_only'))
+    c.write(root / 'jobs/001.json', job)
+    c.write(first / 'native-intent.json', dict(step=1, task_ref=c.record_ref(root / 'jobs/001.json'),
+        budget_slice=dict(role=job['role'])))
+    raw_path = first / 'science-output.json'
+    if draft_kind == 'missing':
+        raw_ref = None
+    else:
+        text = f'leak {root}/secret' if draft_kind == 'leak_path' else '{"partial_answer": 42'
+        raw_path.write_text(text, encoding='utf-8')
+        raw_ref = c.file_ref(raw_path)
+    out0 = dict(returncode=0, stop_reason=None, terminal_observed=True, cleanup='observed_group_cleaned',
+        output_status='missing' if draft_kind == 'missing' else 'present', raw_ref=raw_ref,
+        usage=dict(unknown_steps=[]))
+    c.write(first / 'native-outcome.json', out0)
+    req = dict(source_attempt=0, code='missing_output' if draft_kind == 'missing' else 'invalid_science_json',
+        diagnostic='Repair response.', outcome_ref=c.record_ref(first / 'native-outcome.json'), raw_ref=raw_ref)
+    repair_intent = dict(step=1, attempt=1, continuation_kind='repair', output_repair=req,
+        task_ref=c.record_ref(root / 'jobs/001.json'), budget_slice=dict(role=job['role']))
+    if scope_kind == 'author_closeout':
+        repair_intent['author_closeout'] = dict(path='host-recovery/author-closeout/001.json')
+    c.write(repair_rec / 'native-intent.json', repair_intent)
+    binding = execution.identity(root, 1, 1)
+    for name in ('runner-process.json', 'native-process.json'):
+        c.write(repair_rec / name, dict(task_ref=binding, boot_id='original-boot',
+            pid=200, start_ticks=200, pgid=200, sid=200, ppid=99))
+    c.write(repair_rec / 'native-outcome.json', dict(outcome('invalid_api_key'), execution_processes={
+        name: c.record_ref(repair_rec / name) for name in ('runner-process.json', 'native-process.json')},
+        thread_id='lost'))
+    monkeypatch.setattr(execution, 'records', lambda *_: [first, repair_rec])
+
+    selected = continuation.automatic_decision(root, 1)
+    if draft_kind == 'public_draft':
+        assert selected['action'] == 'retry' and selected['new_context'] == 'automatic_session_unavailable'
+    else:
+        assert selected['action'] == 'stop' and 'new_context' not in selected
+
+
+def test_repair_source_projection_blocks_private_host_dirs_and_allows_benign_dots(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    inst = tmp_path / 'instance'
+    inst.mkdir()
+    monkeypatch.chdir(inst)
+    root = Path('.')
+    external_home = tmp_path / 'external-native-home'
+    external_home.mkdir()
+    settings = dict(resume_policy=dict(output_only=True, output_repair=True, native_home=str(external_home)))
+    first = root / 'native-evidence/001'
+    first.mkdir(parents=True)
+    prior_intent = dict(output_repair=dict(source_attempt=0, code='invalid_science_json'))
+    draft_path = first / 'science-output.json'
+
+    for bad_text in (
+        './host-recovery/author-closeout/001.json',
+        'host-runtime/socket',
+        'host-delivery/action.json',
+        'execution-authority/token.json',
+        f'session at {external_home}/rollout.jsonl',
+    ):
+        draft_path.write_text(bad_text, encoding='utf-8')
+        prior_intent['output_repair']['raw_ref'] = c.file_ref(draft_path)
+        c.write(first / 'native-outcome.json', dict(returncode=0, stop_reason=None, terminal_observed=True,
+            cleanup='observed_group_cleaned', output_status='present', raw_ref=c.file_ref(draft_path),
+            usage=dict(unknown_steps=[])))
+        assert continuation._acquire_repair_source_projection(
+            root, 1, [first], prior_intent, settings=settings) == (None, None)
+
+    benign = '{"loss": 1.5, "partial": "v2.0"'
+    draft_path.write_text(benign, encoding='utf-8')
+    prior_intent['output_repair']['raw_ref'] = c.file_ref(draft_path)
+    c.write(first / 'native-outcome.json', dict(returncode=0, stop_reason=None, terminal_observed=True,
+        cleanup='observed_group_cleaned', output_status='present', raw_ref=c.file_ref(draft_path),
+        usage=dict(unknown_steps=[])))
+    spec, raw_bytes = continuation._acquire_repair_source_projection(
+        root, 1, [first], prior_intent, settings=settings)
+    assert spec is not None and spec['source_attempt'] == 0
+    assert raw_bytes == benign.encode('utf-8')
+    assert continuation._repair_source_projection_spec(root, 1, [first], prior_intent, settings=settings) == spec

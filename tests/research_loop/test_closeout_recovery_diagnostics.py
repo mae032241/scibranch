@@ -162,3 +162,65 @@ def test_final_closeout_keeps_its_separate_protected_route(closeout, monkeypatch
         final_calls.append((root, begin)) or dict(status='protected_final'))
     assert controller._run_closeout(closeout.root) == dict(status='protected_final')
     assert final_calls == [(closeout.root, closeout.begin)] and closeout.calls == []
+
+
+@pytest.mark.parametrize('launch', [False, True])
+@pytest.mark.parametrize('returncode, expected_reason', [
+    (1, 'Original closeout native failed; explicit worker-resume required for the same original task'),
+    (0, 'Original closeout native outcome remains unsealed; reconcile the same original without replay'),
+])
+def test_incomplete_native_turn_error_returns_closeout_native_unsealed_from_error_outcome(
+        closeout, monkeypatch, launch, returncode, expected_reason):
+    contracts.write(closeout.record / 'native-outcome.json', dict(returncode=1 - returncode))
+    if launch:
+        (closeout.record / 'native-intent.json').unlink()
+    outcome = dict(returncode=returncode, stop_reason='native_failure_event' if returncode else 'wall_limit')
+    error = contracts.IncompleteNativeTurnError('Terminal scientific output is unverified or changed',
+        inventory=None, record=closeout.record, outcome=outcome)
+
+    def incomplete(*args, **kwargs):
+        closeout.calls.append((args, kwargs))
+        raise error
+
+    monkeypatch.setattr(controller, '_native_call', incomplete)
+    monkeypatch.setattr(controller, '_closeout_native_reason',
+        lambda *args: pytest.fail('Must not reopen native-outcome.json when error.outcome is supplied'))
+    result = controller._run_closeout(closeout.root)
+    assert result == dict(status='closeout_native_unsealed', step=1, reason=expected_reason)
+    assert len(closeout.calls) == 1 and closeout.calls[0][1] == (dict(launch=True) if launch else {})
+
+
+@pytest.mark.parametrize('launch', [False, True])
+def test_plain_integrity_value_error_with_same_message_still_reraises(closeout, monkeypatch, launch):
+    contracts.write(closeout.record / 'native-outcome.json', dict(returncode=1))
+    if launch:
+        (closeout.record / 'native-intent.json').unlink()
+    error = ValueError('Terminal scientific output is unverified or changed')
+
+    def tampered(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(controller, '_native_call', tampered)
+    with pytest.raises(ValueError) as caught:
+        controller._run_closeout(closeout.root)
+    assert caught.value is error
+
+
+@pytest.mark.parametrize('launch', [False, True])
+def test_final_boundary_resume_unavailable_reuses_inventory_outcome_without_disk_read(closeout, monkeypatch, launch):
+    contracts.write(closeout.record / 'native-outcome.json', dict(returncode=0))
+    if launch:
+        (closeout.record / 'native-intent.json').unlink()
+    inventory = contracts.CurrentInventory(closeout.root, dict(step=1, role='A'), closeout.record, 0,
+        [], {}, native_outcome=dict(returncode=1, stop_reason='native_failure_event'))
+    error = controller._AutomaticRecoveryUnavailable('automatic_recovery_final_boundary', inventory=inventory)
+
+    def stopped(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(controller, '_native_call', stopped)
+    monkeypatch.setattr(controller, '_closeout_native_reason',
+        lambda *args: pytest.fail('Must reuse error.inventory.native_outcome without reopening native-outcome.json'))
+    result = controller._run_closeout(closeout.root)
+    assert result == dict(status='closeout_native_unsealed', step=1,
+        reason='Original closeout native failed; explicit worker-resume required for the same original task')

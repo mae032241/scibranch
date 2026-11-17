@@ -177,6 +177,9 @@ def _require_new_execution(config):
     # cannot lend its earlier full-task grant to the latest narrow repair.
     if intent.get('output_repair') is not None or intents[-1][1].get('output_repair') is not None:
         raise UnsupportedExecution('Output repair permits original results only; no new scientific execution or compilation')
+    from . import author_closeout
+    if author_closeout.author_intent(intent) or author_closeout.author_intent(intents[-1][1]):
+        raise UnsupportedExecution('Author closeout permits completed originals only; no new scientific execution or compilation')
     if config.get('research_strategy_version')==3:
         if (number!=len(intents)-1 or (record/'native-outcome.json').exists()
                 or (record/'stage-end.json').exists()

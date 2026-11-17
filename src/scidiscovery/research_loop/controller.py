@@ -595,8 +595,9 @@ def _record(root, step):
 
 
 class _AutomaticRecoveryUnavailable(continuation.ResumeUnavailable):
-    def __init__(self, reason, *, paused=False):
+    def __init__(self, reason, *, paused=False, inventory=None):
         self.status = 'paused' if paused else 'automatic_recovery_stopped'
+        self.inventory = inventory
         super().__init__(reason)
 
 
@@ -673,7 +674,7 @@ def _wait_automatic_recovery(root, step, decision, *, inventory):
     if saved['service_wait_seconds'] + remaining > policy['max_wait_seconds']:
         saved.update(status='stopped', next_attempt_at=None, limitation='automatic_recovery_wait_limit')
         contracts.write(path, saved)
-        raise _AutomaticRecoveryUnavailable('automatic_recovery_wait_limit')
+        raise _AutomaticRecoveryUnavailable('automatic_recovery_wait_limit', inventory=inventory)
     saved['status'] = 'waiting'
     contracts.write(path, saved)
     budget.transition(root, 'waiting', 'automatic_service_backoff')
@@ -702,7 +703,7 @@ def _wait_automatic_recovery(root, step, decision, *, inventory):
                 saved.update(status='paused', limitation='User pause prevents automatic continuation')
                 contracts.write(path, saved)
                 budget.transition(root, 'paused', 'automatic_recovery_paused')
-                raise _AutomaticRecoveryUnavailable('automatic_recovery_paused', paused=True)
+                raise _AutomaticRecoveryUnavailable('automatic_recovery_paused', paused=True, inventory=inventory)
             # BOOTTIME includes same-boot suspend; service wait below deliberately
             # uses MONOTONIC and only counts this controller's actual waiting.
             shared_now = time.clock_gettime(time.CLOCK_BOOTTIME) if active else time.time()
@@ -721,7 +722,7 @@ def _wait_automatic_recovery(root, step, decision, *, inventory):
             if allowance <= 0:
                 saved.update(status='stopped', next_attempt_at=None, limitation='automatic_recovery_wait_limit')
                 contracts.write(path, saved)
-                raise _AutomaticRecoveryUnavailable('automatic_recovery_wait_limit')
+                raise _AutomaticRecoveryUnavailable('automatic_recovery_wait_limit', inventory=inventory)
             before = time.monotonic()
             try:
                 time.sleep(min(1., left, allowance, shared_left))
@@ -741,7 +742,7 @@ def _wait_automatic_recovery(root, step, decision, *, inventory):
             contracts.write(path, saved)
             if paused:
                 budget.transition(root, 'paused', 'automatic_recovery_paused')
-            raise _AutomaticRecoveryUnavailable(current['reason'], paused=paused)
+            raise _AutomaticRecoveryUnavailable(current['reason'], paused=paused, inventory=inventory)
         try:
             continuation.automatic_start(root, step, current,inventory=inventory,
                 recovery_wait=dict(waited_seconds=saved['local_wait_seconds'], record_ref=contracts.record_ref(path)))
@@ -751,7 +752,7 @@ def _wait_automatic_recovery(root, step, decision, *, inventory):
             contracts.write(path, saved)
             if paused:
                 budget.transition(root, 'paused', 'automatic_recovery_paused')
-            raise _AutomaticRecoveryUnavailable(str(error), paused=paused) from error
+            raise _AutomaticRecoveryUnavailable(str(error), paused=paused, inventory=inventory) from error
         except budget.NodeBudgetUnavailable as error:
             saved.update(status='stopped', next_attempt_at=None, limitation=error.reason)
             contracts.write(path, saved)
@@ -766,8 +767,8 @@ def _wait_automatic_recovery(root, step, decision, *, inventory):
 def _native_call(root, step, *, launch=False, operation=None):
     """One controller consumer owns all automatic recovery scheduling."""
     call = operation if operation is not None else native.execute_native if launch else native.wait_native
-    inventory=None
     while True:
+        inventory=None
         try:
             return call(root, step)
         except continuation.AutomaticRecoveryRequired as error:
@@ -788,6 +789,9 @@ def _native_call(root, step, *, launch=False, operation=None):
             # Native collection can fail before seal_or_repair raises its typed
             # recovery request. The same arbiter still owns eligibility and
             # finite scheduling; an exception must not bypass that decision.
+            if isinstance(error, contracts.IncompleteNativeTurnError) and error.inventory is not None:
+                inventory = error.inventory
+            integrity_error = isinstance(error, ValueError) and not isinstance(error, contracts.IncompleteNativeTurnError)
             stopped = None
             decision = None
             try:
@@ -797,14 +801,14 @@ def _native_call(root, step, *, launch=False, operation=None):
                     paused = (root / 'pause.request').exists()
                     saved.update(status='paused' if paused else 'stopped', next_attempt_at=None, limitation=decision['reason'])
                     contracts.write(path, saved)
-                    stopped = _AutomaticRecoveryUnavailable(decision['reason'], paused=paused)
+                    stopped = _AutomaticRecoveryUnavailable(decision['reason'], paused=paused, inventory=inventory)
             except (OSError, ValueError, KeyError, TypeError):
                 pass
             # Integrity and exact-original failures retain their original typed
             # exception even when a separate recovery decision also says stop.
-            if stopped is not None and not isinstance(error, ValueError):
+            if stopped is not None and not integrity_error:
                 raise stopped
-            if (not isinstance(error, ValueError) and decision is not None
+            if (not integrity_error and decision is not None
                     and decision.get('action') in {'retry', 'continue'}):
                 _wait_automatic_recovery(root, step, decision, inventory=inventory)
                 call = partial(native.wait_native, _reentry_started=True)
@@ -890,13 +894,18 @@ def _technical_pause_result(root, settings, completed, last, *, job, record, out
 
 
 def _automatic_pause_result(root, settings, completed, last, *, job, error):
-    record=execution.record(root,job['step'])
-    if (record/'native-outcome.json').exists():
-        pause=_technical_pause_result(root,settings,completed,last,job=job,record=record,
-            outcome=contracts.native_outcome(record))
-        if pause is not None:return pause
-    return _finish(root,settings,_recovery_status(error),completed,last,
-        reason=str(error),next_role=job['role'])
+    inventory = getattr(error, 'inventory', None)
+    if inventory is not None and inventory.native_outcome is not None:
+        record, outcome = inventory.record, inventory.native_outcome
+    else:
+        record = execution.record(root, job['step'])
+        outcome = contracts.native_outcome(record) if (record / 'native-outcome.json').exists() else None
+    if outcome is not None:
+        pause = _technical_pause_result(root, settings, completed, last, job=job, record=record, outcome=outcome)
+        if pause is not None:
+            return pause
+    return _finish(root, settings, _recovery_status(error), completed, last,
+        reason=str(error), next_role=job['role'])
 
 
 def _unavailable_consultation_route(root, settings, completed, last, *, job, record, outcome, source_facts, reason):
@@ -1592,21 +1601,26 @@ def _run(root, *, continue_wait=None):
                             return start_final(completed, step, role, error.reason)
                         return _finish(root, settings, error.reason, completed, last, next_role=role)
                     except Exception as error:
-                        if not _terminal_success(root, execution.record(root, step)):
-                            current=execution.record(root,step)
-                            if (current/'native-outcome.json').exists():
-                                outcome=contracts.native_outcome(current)
-                                pause=_technical_pause_result(root,settings,completed,last,
-                                    job=retained_job,record=current,outcome=outcome)
-                                if pause is not None:return pause
+                        if isinstance(error, contracts.IncompleteNativeTurnError) and error.record is not None and error.outcome is not None:
+                            current, outcome, completed_turn = error.record, error.outcome, False
+                        else:
+                            current = execution.record(root, step)
+                            completed_turn = _terminal_success(root, current)
+                            outcome = None if completed_turn or not (current / 'native-outcome.json').exists() else contracts.native_outcome(current)
+                        if not completed_turn:
+                            if outcome is not None:
+                                pause = _technical_pause_result(root, settings, completed, last,
+                                    job=retained_job, record=current, outcome=outcome)
+                                if pause is not None:
+                                    return pause
                             return _finish(root, settings, "native_outcome_unsealed", completed, last,
                                 reason="Original execution lost its verified completion; preserved without replay",
                                 next_role=role)
                         return _finish(root, settings, "seal_pending", completed, last,
                             reason=f"Native turn completed; host sealing requires repair: {_seal_reason(error)}",
                             next_role=role)
-                if not _terminal_success(root, execution.record(root, step)):
-                    current=execution.record(root,step)
+                current = execution.record(root, step)
+                if not _terminal_success(root, current):
                     if (current/'native-outcome.json').exists():
                         pause=_technical_pause_result(root,settings,completed,last,job=retained_job,
                             record=current,outcome=contracts.native_outcome(current))
@@ -1707,15 +1721,20 @@ def _run(root, *, continue_wait=None):
             except OutputRepairRequired as error:
                 return _finish(root, settings, 'output_repair_required', completed, last, reason=error.code, next_role=role)
             except Exception as error:
-                if _terminal_success(root, execution.record(root, step)):
-                    return _finish(root, settings, "seal_pending", completed, last,
-                        reason=f"Native turn completed; host sealing requires repair: {_seal_reason(error)}",
-                        next_role=role)
-                if (record / 'native-outcome.json').exists():
-                    stopped = contracts.read(record / 'native-outcome.json')
-                    pause=_technical_pause_result(root,settings,completed,last,
-                        job=job,record=record,outcome=stopped)
-                    if pause is not None:return pause
+                if isinstance(error, contracts.IncompleteNativeTurnError) and error.record is not None and error.outcome is not None:
+                    current, stopped = error.record, error.outcome
+                else:
+                    current = execution.record(root, step)
+                    if _terminal_success(root, current):
+                        return _finish(root, settings, "seal_pending", completed, last,
+                            reason=f"Native turn completed; host sealing requires repair: {_seal_reason(error)}",
+                            next_role=role)
+                    stopped = contracts.read(current / 'native-outcome.json') if (current / 'native-outcome.json').exists() else None
+                if stopped is not None:
+                    pause = _technical_pause_result(root, settings, completed, last,
+                        job=job, record=current, outcome=stopped)
+                    if pause is not None:
+                        return pause
                     delivery = settings.get('delivery_policy')
                     reason = stopped.get('stop_reason', '')
                     token_report = reason in {'closeout_protected_token_limit', 'token_limit'}
@@ -1732,10 +1751,12 @@ def _run(root, *, continue_wait=None):
                     reason=f"Native work did not seal ({type(error).__name__}); original intent is retained",
                     next_role=role)
             if not identity.exists():
-                if (record/'native-outcome.json').exists():
-                    outcome=contracts.native_outcome(record)
-                    pause=_technical_pause_result(root,settings,completed,last,job=job,record=record,outcome=outcome)
-                    if pause is not None:return pause
+                current = execution.record(root, step)
+                if (current / 'native-outcome.json').exists():
+                    outcome = contracts.native_outcome(current)
+                    pause = _technical_pause_result(root, settings, completed, last, job=job, record=current, outcome=outcome)
+                    if pause is not None:
+                        return pause
                 return _finish(root, settings, "native_outcome_unsealed", completed, last,
                     reason="Native work returned without a complete seal", next_role=role)
         try:
@@ -1960,13 +1981,51 @@ def _closeout_result(root, status, *, reason=None, step=None, read_only=False, d
     return result
 
 
+def _closeout_native_reason_from_outcome(outcome, fallback):
+    """Explain a retained native failure without exposing private diagnostics."""
+    if isinstance(outcome, dict) and type(outcome.get('returncode')) is int and outcome['returncode'] != 0:
+        return 'Original closeout native failed; explicit worker-resume required for the same original task'
+    return fallback
+
+
 def _closeout_native_reason(root, step, fallback):
     """Explain a retained native failure without exposing private diagnostics."""
     record = execution.record(root, step)
     outcome = contracts.read(record / 'native-outcome.json') if (record / 'native-outcome.json').exists() else {}
-    if type(outcome.get('returncode')) is int and outcome['returncode'] != 0:
-        return 'Original closeout native failed; explicit worker-resume required for the same original task'
-    return fallback
+    return _closeout_native_reason_from_outcome(outcome, fallback)
+
+
+def _closeout_native_call(root, step, *, begin, repair, launch=False):
+    fallback = 'Original closeout native outcome remains unsealed; reconcile the same original without replay'
+    try:
+        _native_call(root, step, **({'launch': True} if launch else {}))
+        return None
+    except budget.NodeBudgetUnavailable as error:
+        if _budget_denied(error.reason):
+            return _start_budget_closeout(root, begin['source_cutoff'], step, 'W' if repair else 'A', error.reason)
+        return _closeout_result(root, 'closeout_budget_unavailable', reason=error.reason, step=step)
+    except continuation.ResumeUnavailable as error:
+        status = ('output_repair_unavailable' if getattr(error, 'status', None) == 'output_repair_unavailable'
+            else 'closeout_native_unsealed')
+        if str(error) == 'automatic_recovery_final_boundary':
+            inventory = getattr(error, 'inventory', None)
+            reason = (_closeout_native_reason_from_outcome(inventory.native_outcome, str(error))
+                if inventory is not None and inventory.native_outcome is not None
+                else _closeout_native_reason(root, step, str(error)))
+        else:
+            reason = str(error)
+        return _closeout_result(root, status, step=step, reason=reason)
+    except OutputRepairRequired as error:
+        return _closeout_result(root, 'output_repair_required', step=step, reason=error.code)
+    except ValueError as error:
+        if not isinstance(error, contracts.IncompleteNativeTurnError):
+            raise
+        reason = (_closeout_native_reason_from_outcome(error.outcome, fallback)
+            if error.outcome is not None else _closeout_native_reason(root, step, fallback))
+        return _closeout_result(root, 'closeout_native_unsealed', step=step, reason=reason)
+    except Exception:
+        return _closeout_result(root, 'closeout_native_unsealed', step=step,
+            reason=_closeout_native_reason(root, step, fallback))
 
 
 def _closeout_funds(root, *, preparation_seconds=0., step=None, author_required=True, limits=None):
@@ -2431,26 +2490,9 @@ def _run_closeout(root):
             if author_request is not None and corrections > semantic.MAX_AUTHOR_CORRECTIONS:
                 return _closeout_result(root, 'closeout_unresolved', reason='semantic_correction_limit', step=step)
             if (record / 'native-intent.json').exists():
-                try:
-                    _native_call(root, step)
-                except budget.NodeBudgetUnavailable as error:
-                    if _budget_denied(error.reason):
-                        return _start_budget_closeout(root, begin['source_cutoff'], step, 'W' if repair else 'A', error.reason)
-                    return _closeout_result(root, 'closeout_budget_unavailable', reason=error.reason, step=step)
-                except continuation.ResumeUnavailable as error:
-                    status = ('output_repair_unavailable' if getattr(error, 'status', None) == 'output_repair_unavailable'
-                        else 'closeout_native_unsealed')
-                    reason = (_closeout_native_reason(root, step, str(error))
-                        if str(error) == 'automatic_recovery_final_boundary' else str(error))
-                    return _closeout_result(root, status, step=step, reason=reason)
-                except OutputRepairRequired as error:
-                    return _closeout_result(root, 'output_repair_required', step=step, reason=error.code)
-                except ValueError:
-                    raise
-                except Exception:
-                    return _closeout_result(root, 'closeout_native_unsealed', step=step,
-                        reason=_closeout_native_reason(root, step,
-                            'Original closeout native outcome remains unsealed; reconcile the same original without replay'))
+                closed_early = _closeout_native_call(root, step, begin=begin, repair=repair)
+                if closed_early is not None:
+                    return closed_early
             else:
                 if repair is not None:
                     successor = root / 'jobs' / f'{step+1:03d}.json'
@@ -2482,26 +2524,9 @@ def _run_closeout(root):
                             author_correction=author_request if repair is None else None, engineering_repair=repair)
                 except engineering.RepairUnavailable as error:
                     return _closeout_result(root,str(error),step=step)
-                try:
-                    _native_call(root, step, launch=True)
-                except budget.NodeBudgetUnavailable as error:
-                    if _budget_denied(error.reason):
-                        return _start_budget_closeout(root, begin['source_cutoff'], step, 'W' if repair else 'A', error.reason)
-                    return _closeout_result(root, 'closeout_budget_unavailable', reason=error.reason, step=step)
-                except continuation.ResumeUnavailable as error:
-                    status = ('output_repair_unavailable' if getattr(error, 'status', None) == 'output_repair_unavailable'
-                        else 'closeout_native_unsealed')
-                    reason = (_closeout_native_reason(root, step, str(error))
-                        if str(error) == 'automatic_recovery_final_boundary' else str(error))
-                    return _closeout_result(root, status, step=step, reason=reason)
-                except OutputRepairRequired as error:
-                    return _closeout_result(root, 'output_repair_required', step=step, reason=error.code)
-                except ValueError:
-                    raise
-                except Exception:
-                    return _closeout_result(root, 'closeout_native_unsealed', step=step,
-                        reason=_closeout_native_reason(root, step,
-                            'Original closeout native outcome remains unsealed; reconcile the same original without replay'))
+                closed_early = _closeout_native_call(root, step, begin=begin, repair=repair, launch=True)
+                if closed_early is not None:
+                    return closed_early
         job = contracts.read(path)
         result = handoff_state.read_sealed(root, step)
         final = _final_a_result(root, job, result)
@@ -2637,7 +2662,7 @@ def worker_closeout(root: Path, step: int, *, max_tokens, max_seconds, authoriza
             raise ValueError('Exact original W step required')
         if successor:
             author_closeout.start_successor(root,step,max_tokens=max_tokens,max_seconds=max_seconds,
-                authorization_note=authorization_note,authorization_statement=authorization_statement)
+                authorization_note=authorization_note,authorization_statement=authorization_statement,wait_fn=_native_call)
             return _start_closeout(root,step,step+1,'operator_author_closeout_successor')
         if authorization_statement is not None:
             raise ValueError('Successor authorization fields require explicit --successor')
@@ -2647,7 +2672,7 @@ def worker_closeout(root: Path, step: int, *, max_tokens, max_seconds, authoriza
             author_closeout.validate_intent(root,contracts.read(root/'jobs'/f'{step:03d}.json'),intent)
             _native_call(root,step)  # Collect this accepted turn; never submit another.
         else:
-            author_closeout.start(root,step,max_tokens=max_tokens,max_seconds=max_seconds,authorization_note=authorization_note)
+            author_closeout.start(root,step,max_tokens=max_tokens,max_seconds=max_seconds,authorization_note=authorization_note,wait_fn=_native_call)
         return _start_closeout(root,step,step+1,'operator_author_closeout')
 
 

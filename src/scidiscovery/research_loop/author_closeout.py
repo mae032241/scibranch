@@ -477,14 +477,28 @@ def _require_original_facts(root, value):
     return value
 
 
+def _require_original_science_for_job(root, value, *, job):
+    """Verify retained workspace inputs and completed call facts for a hydrated job."""
+    if job.get('step')!=value['step']:
+        raise ValueError('Author closeout accepted a different scientific task')
+    c._validate_inputs(Path(root),c.workspace(root,value['step']),job)
+    terminal_facts(root,value['step'])
+    return value
+
+
+def _require_original_eligibility_for_job(root, value, *, job):
+    """Consume already-loaded hydrated job; never reread jobs/."""
+    value=validate(root,value)
+    _require_original_facts(root,value)
+    return _require_original_science_for_job(root,value,job=job)
+
+
 def require_original_eligibility(root, value):
     """Require known retained science before creating a new author context."""
     value=validate(root,value)
     _require_original_facts(root,value)
-    job=c.read(Path(root)/value['job']['path'])
-    c._validate_inputs(Path(root),c.workspace(root,value['step']),job)
-    terminal_facts(root,value['step'])
-    return value
+    return _require_original_science_for_job(root,value,
+        job=c.read_job(Path(root)/value['job']['path']))
 
 
 def validate(root, value, *, source=None):
@@ -499,31 +513,63 @@ def validate(root, value, *, source=None):
     return value
 
 
-def _validate_verified_intent(root, job, intent, verified):
-    """Bind one intent inside a caller's freshly verified authorization chain.
+def author_intent(intent):
+    return isinstance(intent, dict) and (
+        intent.get('continuation_kind') == 'author_closeout'
+        or intent.get('author_closeout') is not None
+    )
 
-    Only records() and the full public validator construct these local tuples;
-    they are neither persisted verdicts nor a public option to skip validation.
+
+def _validate_verified_intent(root, job, intent, verified):
+    """Purely bind one intent to its owner's accepted authorization facts.
+
+    The producer already accepted the proof and original permit. Internal
+    consumers compare those facts without reopening their original records.
     """
     proof,value,original=verified
-    if (intent.get('continuation_kind')!='author_closeout' or intent.get('context_mode')!='new_context'
-            or intent.get('author_closeout')!=proof or c.read(_check(root,proof))!=value):
+    kind=intent.get('continuation_kind')
+    if kind=='author_closeout':
+        if intent.get('context_mode')!='new_context':
+            raise ValueError('Author closeout accepted intent required')
+    elif kind in {'automatic_recovery','reentry','repair'}:
+        if intent.get('context_mode') not in {'same_session','new_context'}:
+            raise ValueError('Author closeout accepted intent required')
+    else:
         raise ValueError('Author closeout accepted intent required')
+    if intent.get('author_closeout')!=proof:
+        raise ValueError('Author closeout accepted intent required')
+    scope=value.get('scope')
     attempt=intent.get('attempt')
-    if attempt==1:
+    if type(attempt) is not int or attempt<1:
+        raise ValueError('Author closeout accepts only the exact first or explicit second author turn')
+    if scope=='author_closeout_only':
         if value!=original:raise ValueError('Author closeout original permit changed')
-    elif attempt==2:
-        if (_check(root,proof)!=successor_path(root,job['step'])
-                or c.read(_check(root,value['original_permit']))!=original):
+        if kind=='author_closeout':
+            if attempt!=1:raise ValueError('Author closeout accepts only the exact first or explicit second author turn')
+        elif attempt<=1:
+            raise ValueError('Author closeout accepts only the exact first or explicit second author turn')
+        if 'author_closeout_facts' in intent:
+            raise ValueError('Author closeout compact facts belong only to an explicit successor')
+        expected_facts_attempt=None
+    elif scope=='author_closeout_successor_only':
+        if _declared_ref(root,proof)!=successor_path(root,job['step']):
             raise ValueError('Author successor changed its exact authorization')
+        expected_facts_attempt=value.get('attempt')
+        if type(expected_facts_attempt) is not int or expected_facts_attempt<2:
+            raise ValueError('Author closeout accepts only the exact first or explicit second author turn')
+        if kind=='author_closeout':
+            if attempt!=expected_facts_attempt:
+                raise ValueError('Author closeout accepts only the exact first or explicit second author turn')
+        elif attempt<=expected_facts_attempt:
+            raise ValueError('Author closeout accepts only the exact first or explicit second author turn')
         facts=intent.get('author_closeout_facts')
-        expected=root/'native-evidence'/f'{job["step"]:03d}'/'continuations/002/author-closeout-facts.json'
+        expected=root/'native-evidence'/f'{job["step"]:03d}'/'continuations'/f'{expected_facts_attempt:03d}'/'author-closeout-facts.json'
         if not isinstance(facts,dict) or _declared_ref(root,facts)!=expected:
             raise ValueError('Author successor compact facts changed')
     else:raise ValueError('Author closeout accepts only the exact first or explicit second author turn')
     if intent.get('worker_view_version') == 1:
-        expected=(c.workspace(root,job['step'])/'work/author-closeout-science.json' if attempt==1 else
-            root/'native-evidence'/f'{job["step"]:03d}'/'continuations/002/author-closeout-science.json')
+        expected=(c.workspace(root,job['step'])/'work/author-closeout-science.json' if expected_facts_attempt is None else
+            root/'native-evidence'/f'{job["step"]:03d}'/'continuations'/f'{expected_facts_attempt:03d}'/'author-closeout-science.json')
         facts=intent.get('author_closeout_science_facts')
         if not isinstance(facts,dict) or _declared_ref(root,facts)!=expected:
             raise ValueError('Author closeout scientific facts changed')
@@ -536,19 +582,40 @@ def _validate_verified_intent(root, job, intent, verified):
     return value
 
 
-def validate_intent(root, job, intent):
-    """Read the exact author permission without execution-result qualification."""
-    root=Path(root);proof=intent.get('author_closeout')
-    if proof is None or intent.get('continuation_kind')!='author_closeout' or intent.get('context_mode')!='new_context':
+def verify_intent(root, job, intent):
+    """Read and return the verified exact author permission tuple once."""
+    root=Path(root);proof=intent.get('author_closeout');kind=intent.get('continuation_kind')
+    if proof is None or kind not in {'author_closeout','automatic_recovery','reentry','repair'}:
         raise ValueError('Author closeout accepted intent required')
-    value=c.read(_check(root,proof));attempt=intent.get('attempt')
-    if attempt==1:
+    if kind=='author_closeout' and intent.get('context_mode')!='new_context':
+        raise ValueError('Author closeout accepted intent required')
+    if kind!='author_closeout' and intent.get('context_mode') not in {'same_session','new_context'}:
+        raise ValueError('Author closeout accepted intent required')
+    value=c.read(_check(root,proof));scope=value.get('scope')
+    if scope=='author_closeout_only':
         value=validate(root,value);original=value
-    elif attempt==2:
+    elif scope=='author_closeout_successor_only':
         value=validate_successor(root,value)
         original=c.read(_check(root,value['original_permit']))
     else:raise ValueError('Author closeout accepts only the exact first or explicit second author turn')
-    return _validate_verified_intent(root,job,intent,(proof,value,original))
+    verified=(proof,value,original)
+    _validate_verified_intent(root,job,intent,verified)
+    return verified
+
+
+def validate_intent(root, job, intent):
+    """Read the exact author permission without execution-result qualification."""
+    return verify_intent(root, job, intent)[1]
+
+
+def turn_start_seconds(root, job, intent, *, permit):
+    """Cumulative previous_seconds at the start of the active scientific author turn."""
+    turn_attempt = 1 if permit.get('scope') == 'author_closeout_only' else permit['attempt']
+    if intent.get('attempt') == turn_attempt:
+        return intent['budget_slice']['previous_seconds']
+    turn_intent = c.read(c.regular(
+        Path(root) / 'native-evidence' / f'{job["step"]:03d}' / 'continuations' / f'{turn_attempt:03d}' / 'native-intent.json'))
+    return turn_intent['budget_slice']['previous_seconds']
 
 
 def load_intent_eligibility(root, job, intent, *, verified=None, input_policy=None):
@@ -556,15 +623,17 @@ def load_intent_eligibility(root, job, intent, *, verified=None, input_policy=No
     root=Path(root)
     if verified is None:
         value=validate_intent(root,job,intent)
-        original=value if intent['attempt']==1 else c.read(_check(root,value['original_permit']))
+        turn_two=value.get('scope')=='author_closeout_successor_only'
+        original=c.read(_check(root,value['original_permit'])) if turn_two else value
     else:
         _,value,original=verified
+        turn_two=value.get('scope')=='author_closeout_successor_only'
         _validate_verified_intent(root,job,intent,verified)
     if verified is None:
-        if intent['attempt']==1:require_original_eligibility(root,original)
-        else:require_successor_eligibility(root,value)
+        if not turn_two:_require_original_eligibility_for_job(root,original,job=job)
+        else:_require_successor_eligibility_for_job(root,value,job=job)
     attempt=intent['attempt']
-    if attempt==2:_check(root,intent['author_closeout_facts'])
+    if turn_two:_check(root,intent['author_closeout_facts'])
     if intent.get('worker_view_version')==1:_check(root,intent['author_closeout_science_facts'])
     context_facts = (load_science_context_facts(root,job,intent['author_closeout_science_context'],
         input_policy=input_policy) if intent.get('author_context_version')==1 else None)
@@ -680,7 +749,29 @@ def science_facts(root, step, *, context_entries=None, context_directory=None):
             reason='Not provided by this view; complete original-byte reproduction may require additional retained material.')])
 
 
-def start(root, step, *, max_tokens, max_seconds, authorization_note):
+def _publish_author_intent(root, step, prior_record, record, intent, *, prior_outcome=None):
+    from . import accepted_budget
+    if not (root / accepted_budget.HEAD).exists():
+        c.write(record / 'native-intent.json', intent)
+        return
+    base = c.settings(root)
+    head = accepted_budget.load(root, base=base)
+    current = head['current_native']
+    if current is not None:
+        if current['step'] != step or current['record'] != prior_record.relative_to(root).as_posix():
+            raise ValueError('Another accepted native attempt remains open')
+        prior_meter = c.read(c.regular(prior_record / 'usage.json')) if (prior_record / 'usage.json').exists() else None
+        outcome = prior_outcome if prior_outcome is not None else c.native_outcome(prior_record)
+        accepted_budget.accept_terminal_from_base(
+            root, step, prior_record, base=base,
+            meter=prior_meter,
+            unknown=prior_meter is None or step in outcome.get('usage', {}).get('unknown_steps', []),
+            metering=outcome.get('metering'),
+        )
+    accepted_budget.accept_native(root, step, record, intent)
+
+
+def start(root, step, *, max_tokens, max_seconds, authorization_note, wait_fn=None):
     from . import budget, execution, native, profiles, runtime
     root=Path(root);settings=configuration_updates.for_step(root, step);job=c.read_job(root/'jobs'/f'{step:03d}.json')
     origin=execution.origin(root,step)
@@ -714,7 +805,7 @@ def start(root, step, *, max_tokens, max_seconds, authorization_note):
         original_intent=_ref(root,origin/'native-intent.json'),original_outcome=_ref(root,origin/'native-outcome.json'),
         original_usage=_ref(root,origin/'usage.json'),
         original_experiment_config=_ref(root,origin/'experiment-config.json'),calls=_calls(root,step))
-    require_original_eligibility(root,permit)
+    _require_original_eligibility_for_job(root,permit,job=job)
     path=root/'host-recovery/author-closeout'/f'{step:03d}.json'
     if path.exists():raise ValueError('Original author closeout authorization already exists; no automatic replay')
     c.write(path,permit);path.chmod(0o400)
@@ -743,9 +834,9 @@ def start(root, step, *, max_tokens, max_seconds, authorization_note):
         worker_view_version=1,author_closeout_science_facts=_ref(root,science_path),
         author_context_version=1,author_closeout_science_context=context,
         native_home=str(root/'native-homes'/f'{step:03d}'/'context-001'),**profiles.binding(settings,job))
-    c.write(record/'native-intent.json',intent)
+    _publish_author_intent(root,step,origin,record,intent,prior_outcome=old)
     runtime.start(root,step,1)
-    result=native.wait_native(root,step)
+    result=(native.wait_native if wait_fn is None else wait_fn)(root,step)
     validate(root,permit)
     return result
 
@@ -757,8 +848,11 @@ def successor_path(root, step):
 def validate_successor(root, value, *, original=None, source=None):
     """Pure exact-original checks, never usage/records/snapshot or a new grant."""
     root=Path(root)
+    source_attempt=value.get('source_attempt')
+    attempt=value.get('attempt')
     if (value.get('version')!=1 or value.get('scope')!='author_closeout_successor_only'
-            or value.get('source_attempt')!=1 or value.get('attempt')!=2
+            or type(source_attempt) is not int or source_attempt<1
+            or type(attempt) is not int or attempt!=source_attempt+1
             or value.get('context')!='new_context' or type(value.get('step')) is not int
             or type(value.get('max_tokens')) is not int or value['max_tokens']<=0
             or type(value.get('max_seconds')) not in (int,float) or not 0<value['max_seconds']<float('inf')
@@ -772,14 +866,18 @@ def validate_successor(root, value, *, original=None, source=None):
     if old.get('step')!=step:raise ValueError('Author successor original step changed')
     if original is not None and old!=original:raise ValueError('Author successor original permit changed')
     _validate_original(root,old,source=source)
-    prior=root/'native-evidence'/f'{step:03d}'/'continuations/001'
+    prior=root/'native-evidence'/f'{step:03d}'/'continuations'/f'{source_attempt:03d}'
     if set(value.get('source_originals',{}))!={'native-intent.json','native-outcome.json','usage.json','usage-observation.json','native.jsonl','runner-process.json','native-process.json'}:
         raise ValueError('Author successor needs the exact stopped source originals')
     for name,ref in value['source_originals'].items():
         if _declared_ref(root,ref)!=prior/name:raise ValueError('Author successor source original changed')
     intent=c.read(_check(root,value['source_originals']['native-intent.json'],source=source))
-    if (intent.get('attempt')!=1 or intent.get('continuation_kind')!='author_closeout'
-            or intent.get('context_mode')!='new_context'
+    kind=intent.get('continuation_kind')
+    valid_context=(intent.get('context_mode')=='new_context' if kind=='author_closeout'
+        else intent.get('context_mode') in {'same_session','new_context'}
+        if kind in {'automatic_recovery','reentry','repair'} else False)
+    if (intent.get('attempt')!=source_attempt or not author_intent(intent)
+            or not valid_context
             or intent.get('root_intent_ref')!=_control(root,old['original_intent'])
             or intent.get('author_closeout')!=value['original_permit']
             or intent.get('task_ref')!=_control(root,old['job'])):
@@ -787,12 +885,12 @@ def validate_successor(root, value, *, original=None, source=None):
     return value
 
 
-def require_successor_eligibility(root, value):
-    """Verify original results and the cleaned first author before a new turn."""
+def _require_successor_identity_checks(root, value):
+    """Verify successor permit, original facts, and cleaned first-author receipts."""
     root=Path(root);value=validate_successor(root,value)
     old=c.read(_check(root,value['original_permit']))
     _require_original_facts(root,old)
-    prior=root/'native-evidence'/f'{value["step"]:03d}'/'continuations/001'
+    prior=root/'native-evidence'/f'{value["step"]:03d}'/'continuations'/f'{value["source_attempt"]:03d}'
     for name,ref in value['source_originals'].items():
         if _check(root,ref)!=prior/name:raise ValueError('Author successor source original changed')
     intent=c.read(prior/'native-intent.json');outcome=c.read(prior/'native-outcome.json')
@@ -805,10 +903,20 @@ def require_successor_eligibility(root, value):
                 or process.get('task_ref')!=_control(root,value['source_originals']['native-intent.json'])
                 or process.get('boot_id') is None or process.get('boot_id')!=intent.get('budget_slice',{}).get('boot_id')):
             raise ValueError('Author successor source process identity changed')
-    job=c.read(root/old['job']['path'])
-    c._validate_inputs(root,c.workspace(root,value['step']),job)
-    terminal_facts(root,value['step'])
-    return value
+    return value, old
+
+
+def _require_successor_eligibility_for_job(root, value, *, job):
+    """Consume already-loaded hydrated job; never reread jobs/."""
+    value,_=_require_successor_identity_checks(root,value)
+    return _require_original_science_for_job(root,value,job=job)
+
+
+def require_successor_eligibility(root, value):
+    """Verify original results and the cleaned first author before a new turn."""
+    value,old=_require_successor_identity_checks(root,value)
+    job=c.read_job(Path(root)/old['job']['path'])
+    return _require_original_science_for_job(root,value,job=job)
 
 
 def _successor_facts(root, step):
@@ -832,7 +940,7 @@ def _successor_facts(root, step):
 
 
 def start_successor(root, step, *, max_tokens, max_seconds, authorization_note,
-                    authorization_statement):
+                    authorization_statement, wait_fn=None):
     """One new operator action, never an automatic retry or a resume-policy edit."""
     from . import budget,execution,native,profiles,runtime
     root=Path(root);origin=execution.origin(root,step)
@@ -848,20 +956,26 @@ def start_successor(root, step, *, max_tokens, max_seconds, authorization_note,
                 or permit['authorization_statement']!=authorization_statement.strip()):
             raise ValueError('Original author successor authorization cannot be replaced')
     else:
-        if (origin/'result-identity.json').exists() or (origin/'continuations/002').exists():
+        paths=execution.records(root,step)
+        if len(paths)<2:
+            raise ValueError('Author successor requires exactly the original and first author attempts')
+        source_attempt=len(paths)-1;attempt=len(paths)
+        if (origin/'result-identity.json').exists() or (origin/'continuations'/f'{attempt:03d}').exists():
             raise ValueError('Author successor cannot replace an accepted or sealed author')
         permit=dict(version=1,scope='author_closeout_successor_only',context='new_context',step=step,
-            source_attempt=1,attempt=2,max_tokens=max_tokens,max_seconds=max_seconds,
+            source_attempt=source_attempt,attempt=attempt,max_tokens=max_tokens,max_seconds=max_seconds,
             authorization_note=authorization_note.strip(),authorization_statement=authorization_statement.strip(),
             original_permit=_ref(root,root/'host-recovery/author-closeout'/f'{step:03d}.json'),
-            source_originals={name:_ref(root,origin/'continuations/001'/name) for name in
+            source_originals={name:_ref(root,origin/'continuations'/f'{source_attempt:03d}'/name) for name in
                 ('native-intent.json','native-outcome.json','usage.json','usage-observation.json','native.jsonl','runner-process.json','native-process.json')})
         validate_successor(root,permit)
         # Publishing an authorization is not dispatch.
         c.write(path,permit);path.chmod(0o400)
     paths=execution.records(root,step)
-    if len(paths)==3:return native.wait_native(root,step)  # Collect exact accepted 2, never create 3.
-    if len(paths)!=2:raise ValueError('Author successor requires exactly the original and first author attempts')
+    attempt=permit['attempt']
+    wait=native.wait_native if wait_fn is None else wait_fn
+    if len(paths)>=attempt+1:return wait(root,step)  # Collect exact accepted turn 2, never create a third turn.
+    if len(paths)!=attempt:raise ValueError('Author successor requires exactly the original and first author attempts')
     job=c.read_job(root/'jobs'/f'{step:03d}.json');settings=configuration_updates.for_step(root, step)
     if ((origin/'result-identity.json').exists() or (root/'pause.request').exists()
             or budget.closeout_state(root)['begin'] is not None
@@ -881,7 +995,7 @@ def start_successor(root, step, *, max_tokens, max_seconds, authorization_note,
             or limits['seconds_remaining'] is not None and limits['seconds_remaining']<max_seconds+reserve['seconds']
             or budget.effective_max_steps(root)-budget.used_steps(root)<1+reserve['steps']):
         raise ValueError('Finite author successor and delivery reserve exceed remaining authorization')
-    require_successor_eligibility(root,permit)
+    _require_successor_eligibility_for_job(root,permit,job=job)
     facts=_successor_facts(root,step)
     tokens,seconds=budget._attempt_consumption(root,job,paths)
     budget.transition(root,'advance','explicit_author_closeout_successor')
@@ -889,25 +1003,25 @@ def start_successor(root, step, *, max_tokens, max_seconds, authorization_note,
     anchor=dict(task_ref=binding,role='W',boot_id=budget.clock_stamp()['boot_id'],advance_seconds=limits['advance_seconds'],
         limits=budget.node_limits(root,job),shared_limits={key:limits[key] for key in ('max_tokens','max_seconds')},
         previous_tokens=tokens,previous_seconds=seconds)
-    context_record=root/'host-recovery/author-context'/f'{step:03d}/002'
+    context_record=root/'host-recovery/author-context'/f'{step:03d}/{attempt:03d}'
     context_record.mkdir(parents=True)
-    context=science_context(root,job,context_record,permit=_ref(root,path),attempt=2)
-    record=origin/'continuations/002';record.mkdir()
+    context=science_context(root,job,context_record,permit=_ref(root,path),attempt=attempt)
+    record=origin/'continuations'/f'{attempt:03d}';record.mkdir()
     projection=record/'experiment-config.json'
     projection.write_bytes(_check(root,c.read(root/permit['original_permit']['path'])['original_experiment_config']).read_bytes())
     projection.chmod(0o400)
     c.write(record/'author-closeout-facts.json',facts);(record/'author-closeout-facts.json').chmod(0o400)
     science_path=record/'author-closeout-science.json'
     c.write(science_path,science_facts(root,step));science_path.chmod(0o400)
-    intent=dict(step=step,attempt=2,continuation_kind='author_closeout',context_mode='new_context',
+    intent=dict(step=step,attempt=attempt,continuation_kind='author_closeout',context_mode='new_context',
         operator_interrupt_version=native.OPERATOR_INTERRUPT_VERSION,
         task_ref=binding,root_intent_ref=c.record_ref(origin/'native-intent.json'),previous=execution.proof(prior),
         budget_slice=anchor,author_closeout=_ref(root,path),author_closeout_facts=_ref(root,record/'author-closeout-facts.json'),
         worker_view_version=1,author_closeout_science_facts=_ref(root,science_path),
         author_context_version=1,author_closeout_science_context=context,
-        native_home=str(root/'native-homes'/f'{step:03d}'/'context-002'),**profiles.binding(settings,job))
-    c.write(record/'native-intent.json',intent)
-    runtime.start(root,step,2)
-    result=native.wait_native(root,step)
+        native_home=str(root/'native-homes'/f'{step:03d}'/f'context-{attempt:03d}'),**profiles.binding(settings,job))
+    _publish_author_intent(root,step,prior,record,intent)
+    runtime.start(root,step,attempt)
+    result=wait(root,step)
     validate_successor(root,permit)
     return result

@@ -2,7 +2,7 @@
 
 import pytest
 
-from execution_fixtures import execution_registry
+from execution_fixtures import execution_registry, remote_registry
 from scidiscovery.research_loop import author_closeout,budget,contracts as c,native
 from scidiscovery.research_loop.experiment_client import record_directory
 from test_operator_usage_reserve import unknown_original
@@ -87,3 +87,264 @@ def test_context_export_cleanup_follows_native_group_cleanup(tmp_path, monkeypat
     native._cleanup_code_exports(tmp_path,[(2,'a'*32)],launch_started=True,
         process=None,cleanup=None,bridge_stopped=True)
     assert not events, 'An uncertain Popen failure retains the exact export'
+
+
+def test_author_closeout_turn1_and_turn2_recover_with_wait_fn_and_typed_incomplete_error(tmp_path, monkeypatch, remote_registry):
+    import json
+    from scidiscovery.research_loop import (accepted_budget, backends, configuration_updates,
+        continuation, controller, execution, experiments, native_recovery, profiles, runtime)
+    from scidiscovery.research_loop.native_usage import stream_binding
+
+    public = tmp_path / 'public'; public.mkdir()
+    objective = public / 'objective.md'; objective.write_text('Recover author closeout turns cleanly.')
+    root = tmp_path / 'instance'
+    controller.prepare(root, objective, public, ['fixture-never-launch'],
+        max_tokens=1000, max_seconds=200, max_steps=10,
+        model='fixture', reasoning_effort='high', search_policy=None, node_budget_mode='soft',
+        node_budget_policy={role: dict(max_observed_tokens=500, max_seconds=60) for role in 'HWAE'})
+    c.write(root / 'host-started.json', budget.clock_stamp()); budget.transition(root, 'advance', 'fixture')
+    job = c.build_job(root, 1, 'W', [])
+    settings = c.settings(root, job)
+    record = execution.origin(root, 1)
+    work = c.workspace(root, 1)
+    c.write(record / 'science-result.schema.json', c.result_schema('W', settings['handoff_protocol'],
+        **c.response_options(job)))
+    anchor = budget.accept_node(root, job)
+    intent0 = dict(task_ref=c.record_ref(root / 'jobs/001.json'),
+        **profiles.binding(settings, job),
+        **({'budget_slice': anchor} if anchor is not None else {}))
+    c.write(record / 'native-intent.json', intent0)
+    accepted_budget.accept_native(root, 1, record, intent0)
+    experiments.configure(root, 1, 'remote_execution:fixture', {}, work / 'work/experiment-config.json')
+    cfg = c.read(record / 'experiment-config.json')
+    experiments.dispatch(
+        cfg,
+        work / 'inputs/global/objective.md',
+        mechanism=dict(
+            declarations=[dict(mechanism_ref='w001.m1', action='declare',
+                question='Measure synthetic author closeout fixture response.')],
+            mechanism_ref='w001.m1',
+            experiment_question=dict(
+                question='Measure synthetic author closeout fixture response.',
+                change_criterion='Confirm retained synthetic observation.'),
+        ),
+    )
+
+    boot_id = budget.clock_stamp()['boot_id']
+    receipt0 = dict(pid=999999999, start_ticks=1, pgid=999999999, sid=999999999, ppid=1,
+        boot_id=boot_id, task_ref=c.record_ref(root / 'jobs/001.json'))
+    for name in ('runner-process.json', 'native-process.json'):
+        c.write(record / name, receipt0)
+    usage0 = dict(input_tokens=10, cached_input_tokens=0, output_tokens=5)
+    obs0 = dict(coverage='terminal', tokens=usage0)
+    c.write(record / 'usage.json', usage0)
+    c.write(record / 'usage-observation.json', obs0)
+    (record / 'native.jsonl').write_text('{"type":"turn.failed","error":{"code":"token_limit"}}\n')
+    report0 = dict(budget.node_report(root, job, intent0, usage0), usage_observed=True)
+    c.write(record / 'native-outcome.json', dict(returncode=-15, stop_reason='token_limit',
+        terminal_observed=False, native_started=True, native_activity_observed=False,
+        thread_id='fixture-thread', cleanup='observed_group_cleaned', metering=obs0,
+        native_stream=stream_binding(record / 'native.jsonl'),
+        execution_processes={name: c.record_ref(record / name) for name in ('runner-process.json', 'native-process.json')},
+        budget_slice=report0, usage=dict(unknown_steps=[])))
+    monkeypatch.setattr(budget, 'execution_blocked', lambda *a, **k: False)
+    monkeypatch.setattr(configuration_updates, 'for_step', lambda r, s: dict(settings,
+        resume_policy=dict(max_attempts=1, output_repair=True, protocol='codex_exec_v1',
+            usage_scope='turn', automatic_recovery=native_recovery.policy({}), launcher_files=[])))
+    cap = backends.Codex.recovery_capability
+    monkeypatch.setattr(backends.Codex, 'recovery_capability', lambda self, kind:
+        dict(status='supported', mechanism='synthetic_recovery_peer')
+        if kind in {'automatic_recovery', 'resume'} else cap(self, kind))
+    monkeypatch.setattr(continuation, '_automatic_session', lambda *_: dict(thread_id='original'))
+
+    def write_turn_files(turn_record, intent, *, returncode, stop_reason, terminal_observed=False,
+            native_failure=None, science=None):
+        binding = c.record_ref(turn_record / 'native-intent.json')
+        for offset, name in enumerate(('runner-process.json', 'native-process.json')):
+            pid = 999999900 + intent['attempt'] * 10 + offset
+            c.write(turn_record / name, dict(pid=pid,
+                start_ticks=10 + intent['attempt'], pgid=pid, sid=pid, ppid=1,
+                boot_id=boot_id, task_ref=binding))
+        turn_meter = dict(input_tokens=4, cached_input_tokens=0, output_tokens=2)
+        c.write(turn_record / 'usage.json', turn_meter)
+        c.write(turn_record / 'usage-observation.json', dict(coverage='terminal', tokens=turn_meter))
+        stream_text = (json.dumps(dict(type='turn.failed', error=dict(code='rate_limit_exceeded'))) + '\n'
+            if native_failure is not None else '{"type":"turn.completed"}\n')
+        (turn_record / 'native.jsonl').write_text(stream_text)
+        report = dict(budget.node_report(root, job, intent, turn_meter), usage_observed=True)
+        out = dict(returncode=returncode, stop_reason=stop_reason, terminal_observed=terminal_observed,
+            native_started=True, native_activity_observed=False, thread_id='original',
+            cleanup='observed_group_cleaned', native_failure=native_failure,
+            native_stream=stream_binding(turn_record / 'native.jsonl'),
+            execution_processes={
+                name: c.record_ref(turn_record / name) for name in ('runner-process.json', 'native-process.json')},
+            budget_slice=report, usage=dict(unknown_steps=[]), metering=dict(coverage='terminal'))
+        if science is not None:
+            c.write(turn_record / 'science-output.json', science)
+            out.update(output_status='present', raw_ref=c.file_ref(turn_record / 'science-output.json'))
+        c.write(turn_record / 'native-outcome.json', out)
+        return turn_meter
+
+    # 1. Start author turn 1 with wait_fn and HEAD publication; simulate transient failure.
+    seen_starts = []
+    def fake_runtime_start(inst, step, attempt=0):
+        seen_starts.append(attempt)
+        rec = execution.record(inst, step, attempt)
+        cur_intent = c.read(rec / 'native-intent.json')
+        if attempt == 1:
+            write_turn_files(rec, cur_intent, returncode=1, stop_reason='native_failure_event',
+                native_failure=native_recovery.classify(dict(type='turn.failed', code='rate_limit_exceeded')))
+        elif attempt == 3:
+            write_turn_files(rec, cur_intent, returncode=1, stop_reason='native_failure_event',
+                native_failure=native_recovery.classify(dict(type='turn.failed', code='rate_limit_exceeded')))
+
+    monkeypatch.setattr(runtime, 'start', fake_runtime_start)
+    res1 = author_closeout.start(root, 1, max_tokens=50, max_seconds=10,
+        authorization_note='Explicit author turn 1', wait_fn=lambda inst, step: 'turn1-crashed')
+    assert res1 == 'turn1-crashed' and seen_starts == [1]
+    assert accepted_budget.read(root)['current_native']['record'] == 'native-evidence/001/continuations/001'
+
+    # 2. Recover turn 1 once (attempt=2) and hit author_closeout_wall_limit cleanly.
+    p1 = record / 'continuations/001'
+    i1 = c.read(p1 / 'native-intent.json')
+    m1 = c.read(p1 / 'usage.json')
+    accepted_budget.accept_terminal(root, 1, p1, meter=m1, unknown=False)
+    t2, s2 = budget._attempt_consumption(root, job, [record, p1])
+    p2 = record / 'continuations/002'; p2.mkdir()
+    (p2 / 'experiment-config.json').write_bytes((p1 / 'experiment-config.json').read_bytes())
+    (p2 / 'experiment-config.json').chmod(0o400)
+    i2 = dict(step=1, attempt=2, continuation_kind='automatic_recovery', context_mode='same_session',
+        operator_interrupt_version=native.OPERATOR_INTERRUPT_VERSION,
+        native_profile=i1['native_profile'], task_ref=i1['task_ref'],
+        root_intent_ref=i1['root_intent_ref'], previous=execution.proof(p1),
+        scope_source_ref=c.record_ref(p1 / 'native-intent.json'),
+        session=dict(thread_id='original'),
+        budget_slice=dict(i1['budget_slice'], boot_id=boot_id, advance_seconds=budget.snapshot(root)['advance_seconds'],
+            previous_tokens=t2, previous_seconds=s2),
+        author_closeout=i1['author_closeout'], worker_view_version=i1['worker_view_version'],
+        author_closeout_science_facts=i1['author_closeout_science_facts'],
+        author_context_version=i1['author_context_version'],
+        author_closeout_science_context=i1['author_closeout_science_context'],
+        automatic_recovery=dict(action='retry', reason='native_temporary', startup_retry=False,
+            source_attempt=1, counters=dict(continues=0, retries=0, wait_seconds=0.), wait_seconds=0.))
+    accepted_budget.accept_native(root, 1, p2, i2)
+    write_turn_files(p2, i2, returncode=-15, stop_reason='author_closeout_wall_limit')
+    assert execution.validate_records(root, 1) == [record, p1, p2]
+
+    # 3. Start author turn 2 against recovered attempt=2 -> source_attempt=2, attempt=3.
+    res2 = author_closeout.start_successor(root, 1, max_tokens=50, max_seconds=10,
+        authorization_note='Explicit author turn 2', authorization_statement='Finish same closeout after turn-1 recovery.',
+        wait_fn=lambda inst, step: 'turn2-crashed')
+    assert res2 == 'turn2-crashed' and seen_starts == [1, 3]
+    succ_permit = c.read(author_closeout.successor_path(root, 1))
+    assert succ_permit['source_attempt'] == 2 and succ_permit['attempt'] == 3
+    p3 = record / 'continuations/003'
+    assert accepted_budget.read(root)['current_native']['record'] == 'native-evidence/001/continuations/003'
+
+    # Incomplete native turn 3 raises typed IncompleteNativeTurnError rather than integrity ValueError.
+    with pytest.raises(c.IncompleteNativeTurnError) as incomplete:
+        c.seal_result_from_inventory(root, 1, inventory=c.accept_current_inventory(root, 1))
+    assert isinstance(incomplete.value, ValueError)
+    assert incomplete.value.record == p3 and incomplete.value.outcome['returncode'] == 1
+
+    # 4. Recover turn 2 (attempt=4) and seal cleanly; tampered science-output remains plain ValueError.
+    i3 = c.read(p3 / 'native-intent.json')
+    t4, s4 = budget._attempt_consumption(root, job, [record, p1, p2, p3])
+    p4 = record / 'continuations/004'; p4.mkdir()
+    (p4 / 'experiment-config.json').write_bytes((p3 / 'experiment-config.json').read_bytes())
+    (p4 / 'experiment-config.json').chmod(0o400)
+    i4 = dict(step=1, attempt=4, continuation_kind='automatic_recovery', context_mode='same_session',
+        operator_interrupt_version=native.OPERATOR_INTERRUPT_VERSION,
+        native_profile=i3['native_profile'], task_ref=i3['task_ref'],
+        root_intent_ref=i3['root_intent_ref'], previous=execution.proof(p3),
+        scope_source_ref=c.record_ref(p3 / 'native-intent.json'),
+        session=dict(thread_id='original'),
+        budget_slice=dict(i3['budget_slice'], boot_id=boot_id, advance_seconds=budget.snapshot(root)['advance_seconds'],
+            previous_tokens=t4, previous_seconds=s4),
+        author_closeout=i3['author_closeout'], author_closeout_facts=i3['author_closeout_facts'],
+        worker_view_version=i3['worker_view_version'],
+        author_closeout_science_facts=i3['author_closeout_science_facts'],
+        author_context_version=i3['author_context_version'],
+        author_closeout_science_context=i3['author_closeout_science_context'],
+        automatic_recovery=dict(action='retry', reason='native_temporary', startup_retry=False,
+            source_attempt=3, counters=dict(continues=0, retries=1, wait_seconds=0.), wait_seconds=0.))
+    accepted_budget.accept_native(root, 1, p4, i4)
+    legacy_turn2_prompt, _, _ = native.render_scientific_request(
+        {k: v for k, v in job.items() if k != 'worker_view_version'}, dict(step=1, role='W'),
+        {k: v for k, v in i4.items() if k != 'worker_view_version'},
+        backend_name='codex', instruction_transport='flag',
+        author=dict(facts='author-closeout-facts.json', limits=dict(max_observed_tokens=50, max_seconds=10)))
+    assert 'read author-closeout-facts.json.' in legacy_turn2_prompt
+    write_turn_files(p4, i4, returncode=0, stop_reason=None, terminal_observed=True,
+        science=dict(summary='Recovered author turn 2.', scientific_result='Preserved original calls cleanly.',
+            limitations=['Fixture closeout limit.'], stage_intent='decision'))
+    assert execution.validate_records(root, 1) == [record, p1, p2, p3, p4]
+
+    inv4 = c.accept_current_inventory(root, 1)
+    # Once the owner accepts the author tuple, each internal consumer must use
+    # it without touching the permit or original-permit records again.
+    verified = inv4.author_verified
+    assert verified is not None
+    permit_path = root / verified[0]['path']
+    permit_bytes = permit_path.read_bytes()
+    c.write(permit_path, dict(verified[1], step=2))
+    with pytest.raises(ValueError):
+        author_closeout.verify_intent(root, job, i4)
+    permit_path.chmod(0o600)
+    permit_path.write_bytes(permit_bytes)
+    permit_path.chmod(0o400)
+
+    from pathlib import Path
+    author_paths = {permit_path, root / verified[1]['original_permit']['path']}
+    def prohibit_author_io(consumer):
+        for name in ('read_text', 'read_bytes', 'stat', 'lstat', 'resolve', 'exists', 'is_symlink'):
+            original = getattr(Path, name)
+            def guarded(path, *args, _original=original, **kwargs):
+                if path in author_paths:
+                    pytest.fail('Internal consumer probed an accepted author original')
+                return _original(path, *args, **kwargs)
+            consumer.setattr(Path, name, guarded)
+    with monkeypatch.context() as consumer:
+        prohibit_author_io(consumer)
+        consumer.setattr(author_closeout, '_check', lambda *a, **kw:
+            pytest.fail('Internal author consumers reopened accepted originals'))
+        continuation.validate_automatic(root, 1, i4, prior_record=p3,
+            prior_intents=[intent0, i1, i2, i3], accepted_intent=i4,
+            settings=configuration_updates.for_step(root, 1), job=job,
+            final_boundary=(False, True), author_verified=verified)
+        home = root / 'accepted-native-home'
+        consumer.setattr(execution, 'home_from_intent', lambda *a, **kw: home)
+        selected = dict(thread_id='original', home=str(home))
+        reentry = dict(i4, continuation_kind='reentry', session=selected,
+            interruption=dict(path=str(p3 / 'interruption.json')))
+        reentry.pop('automatic_recovery')
+        saved = dict(advance_seconds=i4['budget_slice']['advance_seconds'],
+            budget_slice=dict(observed_tokens=i4['budget_slice']['previous_tokens'],
+                advance_seconds=i4['budget_slice']['previous_seconds']))
+        reentry_args = dict(saved=saved, original=i3, settings=settings,
+            source_session=selected, accepted_anchor=reentry['budget_slice'],
+            accepted_intent=reentry, author_verified=verified)
+        continuation.validate_reentry_from_facts(root, job, reentry, p3, **reentry_args)
+        with pytest.raises(ValueError, match='accepted intent required'):
+            continuation.validate_reentry_from_facts(root, job,
+                dict(reentry, author_closeout=dict(path='changed', size_bytes=0)), p3, **reentry_args)
+        with pytest.raises(ValueError, match='scope'):
+            continuation.validate_automatic(root, 1, dict(i4, scope_source_ref=dict(path='changed')),
+                prior_record=p3, prior_intents=[intent0, i1, i2, i3],
+                settings=configuration_updates.for_step(root, 1), job=job,
+                final_boundary=(False, True), author_verified=verified)
+    # Tampered raw output raises plain ValueError, not IncompleteNativeTurnError.
+    orig_raw = (p4 / 'science-output.json').read_bytes()
+    (p4 / 'science-output.json').chmod(0o600)
+    (p4 / 'science-output.json').write_text('{"tampered":true}')
+    with pytest.raises(ValueError) as integrity_err:
+        c.seal_result_from_inventory(root, 1, inventory=inv4)
+    assert type(integrity_err.value) is ValueError and not isinstance(integrity_err.value, c.IncompleteNativeTurnError)
+    (p4 / 'science-output.json').write_bytes(orig_raw)
+    (p4 / 'science-output.json').chmod(0o400)
+    with monkeypatch.context() as consumer:
+        prohibit_author_io(consumer)
+        consumer.setattr(author_closeout, '_check', lambda *a, **kw:
+            pytest.fail('Seal reopened accepted author originals'))
+        sealed = c.seal_result_from_inventory(root, 1, inventory=inv4)
+    assert sealed['stage_intent'] == 'decision' and (record / 'result-identity.json').exists()

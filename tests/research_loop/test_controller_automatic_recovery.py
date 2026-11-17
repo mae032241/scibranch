@@ -751,3 +751,246 @@ def test_service_recovery_headline_does_not_claim_scientific_failure():
     assert 'temporary_service' in value['headline'] and '下次仲裁' in value['headline']
     assert '失败' not in value['headline']
     assert ui_view.status_summary(presentation, dict(paused=True))['state'] == 'paused'
+
+
+@pytest.mark.parametrize('action', ['retry', 'continue', 'stop'])
+def test_incomplete_native_turn_error_arbitrates_recovery_unlike_integrity_value_error(recovery, monkeypatch, action):
+    scene = recovery
+    outcome = dict(native_started=True, terminal_observed=False, returncode=1,
+        stop_reason='native_failure_event', cleanup='observed_group_cleaned')
+    inventory = contracts.CurrentInventory(scene.root, dict(step=1, role='H'), scene.record, 0,
+        [], {}, native_outcome=outcome)
+    decisions = []
+    waits = []
+    calls = []
+
+    def fail_incomplete(root, step):
+        calls.append(('incomplete', step))
+        raise contracts.IncompleteNativeTurnError('Terminal scientific output is unverified or changed',
+            inventory=inventory, record=scene.record, outcome=outcome)
+
+    def collect(root, step, *, _reentry_started=False):
+        assert _reentry_started is True
+        calls.append(('collect', step))
+        return dict(sealed=True)
+
+    def decide(root, step, *, inventory=None):
+        decisions.append(inventory)
+        return dict(scene.decision, action=action,
+            reason='automatic_recovery_attempt_limit' if action == 'stop' else 'temporary_capacity')
+
+    monkeypatch.setattr(controller.continuation, 'automatic_decision', decide)
+    monkeypatch.setattr(controller, '_wait_automatic_recovery',
+        lambda root, step, decision, *, inventory=None: waits.append((decision['action'], inventory)))
+    monkeypatch.setattr(controller.native, 'wait_native', collect)
+    if action == 'stop':
+        with pytest.raises(controller._AutomaticRecoveryUnavailable) as caught:
+            controller._native_call(scene.root, 1, operation=fail_incomplete)
+        assert caught.value.status == 'automatic_recovery_stopped'
+        assert caught.value.inventory is inventory
+        assert str(caught.value) == 'automatic_recovery_attempt_limit'
+        assert contracts.read(scene.record / 'automatic-recovery.json')['status'] == 'stopped'
+        assert waits == []
+        assert calls == [('incomplete', 1)]
+    else:
+        assert controller._native_call(scene.root, 1, operation=fail_incomplete) == dict(sealed=True)
+        assert waits == [(action, inventory)]
+        assert calls == [('incomplete', 1), ('collect', 1)]
+    assert decisions == [inventory]
+
+    integrity = ValueError('Terminal scientific output is unverified or changed')
+
+    def fail_integrity(root, step):
+        raise integrity
+
+    waits.clear()
+    decisions.clear()
+    (scene.record / 'automatic-recovery.json').unlink(missing_ok=True)
+    with pytest.raises(ValueError) as caught_integrity:
+        controller._native_call(scene.root, 1, operation=fail_integrity)
+    assert caught_integrity.value is integrity
+    assert waits == []
+    assert decisions == [None]
+    if action == 'stop':
+        assert contracts.read(scene.record / 'automatic-recovery.json')['status'] == 'stopped'
+
+
+def test_automatic_pause_result_attributes_latest_attempt_without_reopening_outcome(tmp_path, monkeypatch):
+    root = tmp_path / 'instance'
+    attempt_0 = root / 'native-evidence/001'
+    attempt_1 = attempt_0 / 'continuations/001'
+    job = dict(step=1, role='W')
+    contracts.write(root / 'jobs/001.json', job)
+    contracts.write(attempt_0 / 'native-outcome.json', dict(
+        native_started=True, terminal_observed=True, returncode=0,
+        stop_reason=None, cleanup='observed_group_cleaned'))
+    outcome_rc1 = dict(native_started=True, terminal_observed=False, returncode=1,
+        stop_reason='native_failure_event', cleanup='observed_group_cleaned')
+    inventory = contracts.CurrentInventory(root, job, attempt_1, 1, [], {}, native_outcome=outcome_rc1)
+    error = controller._AutomaticRecoveryUnavailable('automatic_recovery_attempt_limit', inventory=inventory)
+    observed = []
+
+    monkeypatch.setattr(controller.execution, 'record',
+        lambda *args, **kwargs: pytest.fail('Must reuse error.inventory.record without calling execution.record'))
+    monkeypatch.setattr(contracts, 'native_outcome',
+        lambda *args, **kwargs: pytest.fail('Must reuse error.inventory.native_outcome without reopening disk'))
+    monkeypatch.setattr(controller, '_technical_pause_result',
+        lambda r, settings, completed, last, *, job, record, outcome:
+            observed.append((job, record, outcome)) or dict(
+                status='technical_pause', pending_step=job['step'], attempt=1, record=str(record)))
+
+    result = controller._automatic_pause_result(root, {}, 0, None, job=job, error=error)
+    assert result == dict(status='technical_pause', pending_step=1, attempt=1, record=str(attempt_1))
+    assert observed == [(job, attempt_1, outcome_rc1)]
+
+
+@pytest.mark.parametrize('branch', ['launch', 'recovery'])
+@pytest.mark.parametrize('arbitration', ['none', 'stop'])
+def test_run_attributes_incomplete_continuation_to_latest_attempt_despite_attempt0_rc0(
+        tmp_path, monkeypatch, branch, arbitration):
+    public = tmp_path / 'public'
+    public.mkdir()
+    objective = public / 'objective.md'
+    objective.write_text('Retain latest failed continuation attribution.')
+    root = tmp_path / 'instance'
+    controller.prepare(root, objective, public, ['fixture-never-launch'],
+        max_tokens=1000, max_seconds=100., max_steps=3, model='fixture',
+        reasoning_effort='high', search_policy=None)
+    attempt_0 = root / 'native-evidence/001'
+    attempt_1 = attempt_0 / 'continuations/001'
+    if branch == 'recovery':
+        contracts.build_job(root, 1, 'W', [])
+        contracts.write(attempt_0 / 'native-intent.json', dict(step=1,
+            task_ref=contracts.record_ref(root / 'jobs/001.json'), budget_slice={}))
+    outcome_rc0 = dict(native_started=True, terminal_observed=True, returncode=0,
+        stop_reason=None, cleanup='observed_group_cleaned')
+    outcome_rc1 = dict(native_started=True, terminal_observed=False, returncode=1,
+        stop_reason='native_failure_event', cleanup='observed_group_cleaned')
+
+    def fail_latest(actual_root, step):
+        contracts.write(attempt_0 / 'native-intent.json', dict(step=step,
+            task_ref=contracts.record_ref(actual_root / 'jobs/001.json'), budget_slice={}))
+        contracts.write(attempt_0 / 'native-outcome.json', outcome_rc0)
+        contracts.write(attempt_1 / 'native-intent.json', dict(step=step, attempt=1,
+            task_ref=contracts.record_ref(actual_root / 'jobs/001.json'), budget_slice={}))
+        actual_job = contracts.read(actual_root / 'jobs/001.json')
+        inventory = contracts.CurrentInventory(actual_root, actual_job, attempt_1, 1,
+            [], {}, native_outcome=outcome_rc1)
+        raise contracts.IncompleteNativeTurnError('Terminal scientific output is unverified or changed',
+            inventory=inventory, record=attempt_1, outcome=outcome_rc1)
+
+    if branch == 'launch':
+        monkeypatch.setattr(controller.native, 'execute_native', fail_latest)
+    else:
+        monkeypatch.setattr(controller.runtime, 'node_state', lambda actual_root, step: 'terminal')
+        monkeypatch.setattr(controller.native, 'wait_native', fail_latest)
+
+    monkeypatch.setattr(controller.continuation, 'automatic_decision', lambda actual_root, step, *, inventory=None:
+        dict(action='stop', reason='automatic_recovery_attempt_limit', source_record=str(attempt_1),
+            source_attempt=1, counters=dict(continues=0, retries=1, wait_seconds=0.))
+        if arbitration == 'stop' else dict(action='none'))
+    if arbitration == 'stop':
+        monkeypatch.setattr(controller.execution, 'record',
+            lambda actual_root, step, *args, **kwargs: attempt_1)
+    else:
+        monkeypatch.setattr(controller, '_terminal_success',
+            lambda *args: pytest.fail('IncompleteNativeTurnError must not probe _terminal_success or attempt 0'))
+    monkeypatch.setattr(contracts, 'native_outcome',
+        lambda *args, **kwargs: pytest.fail('Must not reopen disk native-outcome.json when outcome is supplied'))
+
+    observed = []
+
+    def fake_stop_facts(actual_root, actual_job, record, outcome):
+        observed.append((actual_job['step'], record, outcome))
+        return dict(phase='native_failure', stage='technical_pause', pending_step=actual_job['step'],
+            pending_role=actual_job['role'], reason='automatic_recovery_attempt_limit',
+            repair_scope='worker_attempt', recovery_available=True, recheck_required=True,
+            expected_attempt=1, supported_actions=['worker-resume']), {}
+
+    monkeypatch.setattr(controller.continuation, 'technical_stop_facts', fake_stop_facts)
+    with controller._writer(root):
+        result = controller._run(root)
+    assert result['status'] == 'technical_pause'
+    assert result['pending_step'] == 1
+    assert result['technical_stop']['expected_attempt'] == 1
+    assert observed == [(1, attempt_1, outcome_rc1)]
+
+
+def test_run_unsealed_launch_fallback_attributes_latest_attempt(tmp_path, monkeypatch):
+    public = tmp_path / 'public'
+    public.mkdir()
+    objective = public / 'objective.md'
+    objective.write_text('Retain latest unsealed continuation attribution.')
+    root = tmp_path / 'instance'
+    controller.prepare(root, objective, public, ['fixture-never-launch'],
+        max_tokens=1000, max_seconds=100., max_steps=3, model='fixture',
+        reasoning_effort='high', search_policy=None)
+    attempt_0 = root / 'native-evidence/001'
+    attempt_1 = attempt_0 / 'continuations/001'
+    outcome_rc0 = dict(native_started=True, terminal_observed=True, returncode=0,
+        stop_reason=None, cleanup='observed_group_cleaned')
+    outcome_rc1 = dict(native_started=True, terminal_observed=False, returncode=1,
+        stop_reason='native_failure_event', cleanup='observed_group_cleaned')
+
+    def return_unsealed(actual_root, step, *, launch=False):
+        assert launch is True
+        contracts.write(attempt_0 / 'native-intent.json', dict(step=step,
+            task_ref=contracts.record_ref(actual_root / 'jobs/001.json'), budget_slice={}))
+        contracts.write(attempt_0 / 'native-outcome.json', outcome_rc0)
+        contracts.write(attempt_1 / 'native-intent.json', dict(step=step, attempt=1,
+            task_ref=contracts.record_ref(actual_root / 'jobs/001.json'), budget_slice={}))
+        contracts.write(attempt_1 / 'native-outcome.json', outcome_rc1)
+
+    monkeypatch.setattr(controller, '_native_call', return_unsealed)
+    monkeypatch.setattr(controller.execution, 'record', lambda actual_root, step, *args, **kwargs: attempt_1)
+    observed = []
+
+    def fake_stop_facts(actual_root, actual_job, record, outcome):
+        observed.append((actual_job['step'], record, outcome))
+        return dict(phase='native_failure', stage='technical_pause', pending_step=actual_job['step'],
+            pending_role=actual_job['role'], reason='native_failure',
+            repair_scope='worker_attempt', recovery_available=True, recheck_required=True,
+            expected_attempt=1, supported_actions=['worker-resume']), {}
+
+    monkeypatch.setattr(controller.continuation, 'technical_stop_facts', fake_stop_facts)
+    with controller._writer(root):
+        result = controller._run(root)
+    assert result['status'] == 'technical_pause'
+    assert result['technical_stop']['expected_attempt'] == 1
+    assert observed == [(1, attempt_1, outcome_rc1)]
+
+
+@pytest.mark.parametrize('successor', [False, True])
+def test_worker_closeout_passes_native_call_wait_fn_to_author_closeout(tmp_path, monkeypatch, successor):
+    from contextlib import nullcontext
+    from scidiscovery.research_loop import author_closeout
+
+    root = tmp_path / 'instance'
+    root.mkdir()
+    seen = []
+    monkeypatch.setattr(controller, '_writer', lambda actual_root: nullcontext())
+    monkeypatch.setattr(controller, '_inactive_on_error', lambda actual_root, reason: nullcontext())
+    monkeypatch.setattr(controller.budget, 'closeout_state', lambda actual_root: dict(begin=None))
+    monkeypatch.setattr(controller.budget, 'historical_step_limit', lambda actual_root: 2)
+    monkeypatch.setattr(controller.execution, 'records', lambda actual_root, step: [root / 'native-evidence/001'])
+    monkeypatch.setattr(controller, '_start_closeout', lambda actual_root, cutoff, first, reason:
+        dict(status='closeout_started', cutoff=cutoff, first=first, reason=reason))
+    monkeypatch.setattr(author_closeout, 'start',
+        lambda actual_root, step, **kwargs: seen.append(('start', actual_root, step, kwargs)))
+    monkeypatch.setattr(author_closeout, 'start_successor',
+        lambda actual_root, step, **kwargs: seen.append(('start_successor', actual_root, step, kwargs)))
+
+    if successor:
+        result = controller.worker_closeout(root, 1, max_tokens=500, max_seconds=30.,
+            authorization_note='continue closeout', successor=True, authorization_statement='second turn')
+        assert result == dict(status='closeout_started', cutoff=1, first=2, reason='operator_author_closeout_successor')
+        assert seen == [('start_successor', root.resolve(), 1, dict(
+            max_tokens=500, max_seconds=30., authorization_note='continue closeout',
+            authorization_statement='second turn', wait_fn=controller._native_call))]
+    else:
+        result = controller.worker_closeout(root, 1, max_tokens=500, max_seconds=30.,
+            authorization_note='begin closeout')
+        assert result == dict(status='closeout_started', cutoff=1, first=2, reason='operator_author_closeout')
+        assert seen == [('start', root.resolve(), 1, dict(
+            max_tokens=500, max_seconds=30., authorization_note='begin closeout',
+            wait_fn=controller._native_call))]

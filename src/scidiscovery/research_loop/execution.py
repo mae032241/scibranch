@@ -132,8 +132,11 @@ def validate_records(root, step):
         and not job.get('final_report') and job.get('purpose')!='closeout'
         and continuation.wake_allowed(settings.get('resume_policy')))
     from . import budget
+    from . import author_closeout
     author_permit=root/'host-recovery/author-closeout'/f'{step:03d}.json'
-    limit = budget.historical_step_limit(root) - 1 if fragments or wakes else max(repair_limit,int(author_permit.exists()))
+    successor=author_closeout.successor_path(root,step)
+    max_author_turns=2 if successor.exists() else int(author_permit.exists())
+    limit = budget.historical_step_limit(root) - 1 if fragments or wakes else (repair_limit + max_author_turns)
     limit += automatic_limit
     # Reattaching an interrupted author does not spend a scientific retry.
     retained_continuations=[c.read(c.regular(path/'native-intent.json'))
@@ -146,29 +149,47 @@ def validate_records(root, step):
     limit += operator_count
     if sum(item.get('continuation_kind') == 'technical_restart' for item in retained_continuations) >= budget.historical_step_limit(root):
         raise ValueError('Technical restart attempts exceed their shared finite steps')
-    from . import author_closeout
-    successor=author_closeout.successor_path(root,step)
     verified_authors=None
     if successor.exists():
         successor_ref=author_closeout._ref(root,successor)
         value=c.read(author_closeout._check(root,successor_ref))
-        author_closeout.require_successor_eligibility(root,value)
+        author_closeout._require_successor_eligibility_for_job(root,value,job=job)
         original=c.read(author_closeout._check(root,value['original_permit']))
         # One full validation per invocation; each intent still checks its exact
         # accepted proof, job, compact facts and retained execution projection.
-        verified_authors={1:(value['original_permit'],original,original),2:(successor_ref,value,original)}
+        verified_authors={'author_closeout_only':(value['original_permit'],original,original),
+            'author_closeout_successor_only':(successor_ref,value,original)}
         limit=max(limit,2)  # Only the exact operator-authorized author successor.
     elif author_permit.exists():
         original=c.read(c.regular(author_permit))
-        author_closeout.require_original_eligibility(root,original)
-        verified_authors={1:(author_closeout._ref(root,author_permit),original,original)}
+        author_closeout._require_original_eligibility_for_job(root,original,job=job)
+        verified_authors={'author_closeout_only':(author_closeout._ref(root,author_permit),original,original)}
     repairs = 0
+    author_turns = 0
     task = c.record_ref(c.regular(root / 'jobs' / f'{step:03d}.json'))
     original_intent = c.read(c.regular(first / 'native-intent.json'))
     if original_intent.get('task_ref') != task:
         raise ValueError('Original native task identity changed')
     if (original_intent.get('budget_slice') or {}).get('final_return') is not None:
         budget.final_a_return(root, job, original_intent)
+    result_intents = [original_intent]
+    final_boundary_loaded = False
+    final_barrier_val = None
+    closeout_begin_val = None
+
+    def _boundary_for(source_intent):
+        nonlocal final_boundary_loaded, final_barrier_val, closeout_begin_val
+        if not final_boundary_loaded:
+            from . import accepted_budget
+            has_ledger = (root / accepted_budget.HEAD).exists() or (root / 'settings.json').exists()
+            final_barrier_val = (budget.final_a_barrier(root)
+                if has_ledger or getattr(budget.final_a_barrier, '__module__', None) != budget.__name__ else None)
+            closeout_begin_val = (budget.closeout_state(root)['begin']
+                if has_ledger or getattr(budget.closeout_state, '__module__', None) != budget.__name__ else None)
+            final_boundary_loaded = True
+        return continuation._final_boundary_same_scope(root, step, job, source_intent,
+            final_barrier=final_barrier_val, closeout_begin=closeout_begin_val)
+
     for number, path in enumerate(sorted(directory.iterdir()), 1):
         if path.name != f'{number:03d}' or path.resolve() != path or not path.is_dir() or number > limit:
             raise ValueError('Native continuation identity or sequence changed')
@@ -178,11 +199,11 @@ def validate_records(root, step):
         intent = c.read(c.regular(path / 'native-intent.json'))
         _skill_intent(root, step, intent)
         output_repair=intent.get('continuation_kind')=='repair' and isinstance(intent.get('output_repair'),dict) and 'work_repair' not in intent
-        format_retry=(intent.get('continuation_kind')=='automatic_recovery'
-            and (intent.get('automatic_recovery') or {}).get('format_fallback') is True)
-        if (original_intent.get('budget_slice') or {}).get('final_return') is not None and intent.get('continuation_kind') != 'reentry' and not (output_repair or format_retry):
+        auto_retry=intent.get('continuation_kind')=='automatic_recovery' and 'work_repair' not in intent
+        reentry_allowed=intent.get('continuation_kind')=='reentry' and 'work_repair' not in intent
+        if (original_intent.get('budget_slice') or {}).get('final_return') is not None and not (reentry_allowed or output_repair or auto_retry):
             raise ValueError('Final A return cannot acquire another native attempt')
-        if (output_repair or format_retry) and (original_intent.get('budget_slice') or {}).get('final_return') is not None and (intent.get('budget_slice') or {}).get('final_return') != original_intent['budget_slice']['final_return']:
+        if (output_repair or auto_retry or reentry_allowed) and (original_intent.get('budget_slice') or {}).get('final_return') is not None and (intent.get('budget_slice') or {}).get('final_return') != original_intent['budget_slice']['final_return']:
             raise ValueError('Final A output repair must retain its original completion authorization')
         if (intent.get('budget_slice') or {}).get('final_return') is not None:
             budget.final_a_return(root, job, intent)
@@ -200,6 +221,9 @@ def validate_records(root, step):
             raise ValueError('Output-only policy cannot authorize scientific continuation')
         if kind not in {'repair', 'fragment', 'execution_wake','author_closeout','reentry','automatic_recovery','technical_restart','operator_resume'} or kind == 'fragment' and not fragments:
             raise ValueError('Native continuation kind differs from its frozen policy')
+        selected_verified=(next((entry for entry in verified_authors.values()
+            if entry[0]==intent.get('author_closeout')),None)
+            if verified_authors is not None and author_closeout.author_intent(intent) else None)
         if kind == 'operator_resume':
             prior=result[-1]
             accepted_intent=None
@@ -209,14 +233,14 @@ def validate_records(root, step):
                 if accepted is None:raise ValueError('Operator continuation has no accepted budget original')
                 accepted_intent=accepted['intent']
             continuation.validate_operator_resume(root,step,intent,prior,
-                source=c.read(c.regular(prior/'native-intent.json')),
+                source=result_intents[-1],
                 outcome=c.read(c.regular(prior/'native-outcome.json')),
                 interrupt=c.read(c.regular(prior/'interrupt.request')),
                 saved_checkpoint=(continuation.stopped_checkpoint(prior)
                     if intent.get('context_mode')=='new_context' else None),
                 accepted_intent=accepted_intent)
         if kind == 'technical_restart':
-            previous_intents=[c.read(c.regular(item/'native-intent.json')) for item in result]
+            previous_intents=list(result_intents)
             outcomes=[c.read(c.regular(item/'native-outcome.json')) for item in result]
             facts=[continuation._prelaunch_original_facts(root,step,item,attempt=index)
                 for index,item in enumerate(result)]
@@ -227,12 +251,13 @@ def validate_records(root, step):
             accepted=accepted_budget.native_attempt(root,step,path)
             if accepted is None:raise ValueError('Automatic recovery has no accepted budget original')
             continuation.validate_automatic(root, step, intent, prior_record=result[-1],
-                prior_intents=[c.read(c.regular(item / 'native-intent.json')) for item in result],
-                accepted_intent=accepted['intent'])
+                prior_intents=list(result_intents), accepted_intent=accepted['intent'],
+                settings=settings, job=job, final_boundary=_boundary_for(result_intents[-1]),
+                author_verified=selected_verified)
         if kind == 'reentry':
             prior=result[-1]
             saved=continuation.interruption(root,job,prior)
-            source=c.read(c.regular(prior/'native-intent.json'))
+            source=result_intents[-1]
             selected=None
             if intent.get('context_mode','same_session')!='new_context':
                 selected=saved.get('source_session')
@@ -244,13 +269,23 @@ def validate_records(root, step):
             from . import accepted_budget
             accepted=accepted_budget.native_attempt(root,step,path)
             if accepted is None:raise ValueError('Reentry has no accepted budget original')
-            continuation.validate_reentry(root,job,intent,prior,saved=saved,original=source,
+            continuation.validate_reentry_from_facts(root,job,intent,prior,saved=saved,original=source,
                 settings=settings,source_session=selected,accepted_anchor=accepted['intent'].get('budget_slice'),
-                saved_checkpoint=(continuation.stopped_checkpoint(prior)
-                    if intent.get('context_mode')=='new_context' else None),accepted_intent=accepted['intent'])
+                saved_checkpoint=(None if author_closeout.author_intent(source)
+                    else continuation.stopped_checkpoint(prior)
+                    if intent.get('context_mode')=='new_context' else None),
+                accepted_intent=accepted['intent'],
+                final_boundary=(_boundary_for(source) if intent.get('automatic_recovery') is not None else None),
+                author_verified=selected_verified,
+                prior_paths=list(result),
+                prior_intents=list(result_intents))
         if kind=='author_closeout':
-            if verified_authors is not None:
-                author_closeout.require_intent_eligibility(root,job,intent,verified=verified_authors[number])
+            author_turns += 1
+            if author_turns > max_author_turns or verified_authors is None:
+                raise ValueError('Author closeout accepts only the exact first or explicit second author turn')
+        if author_closeout.author_intent(intent):
+            if selected_verified is not None:
+                author_closeout.require_intent_eligibility(root,job,intent,verified=selected_verified)
             else:
                 author_closeout.require_intent_eligibility(root,job,intent)
         if kind == 'repair':
@@ -263,6 +298,7 @@ def validate_records(root, step):
             if intent.get('fragment_checkpoint') != expected:
                 raise ValueError('Fragment continuation changed its exact checkpoint')
         result.append(path)
+        result_intents.append(intent)
     return result
 
 
@@ -351,8 +387,8 @@ def _terminal(root, step, chain, outcome):
     continuation.validate_fragment_chain(root,step,chain)
     for number,path in enumerate(chain[1:],1):
         intent=c.read(path/'native-intent.json')
-        if intent.get('continuation_kind')=='execution_wake':
-            continuation.validate_wake(root,step,intent,chain[number-1])
+        if intent.get('execution_wake') is not None:
+            continuation.validate_wake(root,step,intent,chain[number-1],chain=chain[:number])
 
 
 def accept_current_terminal(root, step, chain, outcome):
@@ -361,7 +397,7 @@ def accept_current_terminal(root, step, chain, outcome):
     job=c.read(c.regular(root/'jobs'/f'{step:03d}.json'))
     intents=[c.read(c.regular(path/'native-intent.json')) for path in chain]
     policy=configuration_updates.for_step(root,step)
-    from . import budget
+    from . import author_closeout, budget
     receipts=[budget._attempt_receipt(root,job,path,intent=intent,
         interruption_ref=intents[index+1].get('interruption') if index+1<len(intents)
             and intents[index+1].get('continuation_kind')=='reentry' else None)
@@ -373,7 +409,7 @@ def accept_current_terminal(root, step, chain, outcome):
     processes={name:c.read(c.regular(chain[-1]/name))
         for name in ('runner-process.json','native-process.json')}
     payload=(c.science_payload(chain[-1]/'science-output.json','W',policy['handoff_protocol'])
-        if any(intent.get('continuation_kind')=='author_closeout' for intent in intents[1:]) else None)
+        if any(author_closeout.author_intent(intent) for intent in intents[1:]) else None)
     return _accept_current_terminal_from_facts(root,job,chain,intents,outcome,
         processes=processes,receipts=receipts,policy=policy,payload=payload,
         task_ref=c.record_ref(root/'jobs'/f'{step:03d}.json'),technical_facts=technical_facts)
@@ -396,10 +432,19 @@ def validate_repair_sources_from_facts(job,intents,*,receipts,sources,policy):
     for number,intent in enumerate(intents[1:],1):
         request=intent.get('work_repair') or intent.get('output_repair')
         if request is None:continue
-        prior,_,outcome,_,interrupted=receipts[number-1]
-        if (intent.get('attempt')!=number or not isinstance(request,dict)
-                or type(request.get('source_attempt')) is not int or request['source_attempt']!=number-1
-                or not isinstance(request.get('code'),str) or not request['code']
+        kind=intent.get('continuation_kind','repair')
+        source_attempt=request.get('source_attempt') if isinstance(request,dict) else None
+        if kind=='repair':
+            expected_source=source_attempt==number-1
+        elif kind in {'automatic_recovery','reentry'}:
+            expected_source=(type(source_attempt) is int and 0<=source_attempt<number
+                and (intent.get('output_repair') is None or source_attempt<number-1))
+        else:
+            expected_source=False
+        if intent.get('attempt')!=number or not isinstance(request,dict) or not expected_source:
+            raise ValueError('Accepted repair changed its exact completed source')
+        prior,_,outcome,_,interrupted=receipts[source_attempt]
+        if (not isinstance(request.get('code'),str) or not request['code']
                 or not isinstance(request.get('diagnostic'),str)
                 or request.get('outcome_ref')!=dict(path=str(prior/'native-outcome.json'))
                 or request.get('raw_ref')!=outcome.get('raw_ref') or interrupted
@@ -420,6 +465,17 @@ def validate_repair_sources_from_facts(job,intents,*,receipts,sources,policy):
                 raise ValueError('Accepted work repair changed its original scope')
         elif request.get('work_evidence_ref') is not None:
             raise ValueError('Output repair cannot acquire scientific work scope')
+        if source_attempt<number-1:
+            for idx in range(source_attempt+1,number):
+                mid_intent=intents[idx]
+                _,_,mid_outcome,_,mid_interrupted=receipts[idx]
+                mid_req=mid_intent.get('work_repair') or mid_intent.get('output_repair')
+                if (mid_req!=request or ('work_repair' in mid_intent)!=('work_repair' in intent)
+                        or ('output_repair' in mid_intent)!=('output_repair' in intent)
+                        or (not mid_interrupted and (mid_outcome.get('terminal_observed') is True
+                            or (mid_outcome.get('terminal_observed') is not False
+                                and mid_outcome.get('returncode')==0 and not mid_outcome.get('stop_reason'))))):
+                    raise ValueError('Accepted inherited repair changed its exact intermediate chain')
 
 
 def accept_current_terminal_for_inventory(root,job,inventory,*,receipts):
@@ -452,14 +508,14 @@ def _accept_current_terminal_from_facts(root,job,chain,intents,outcome,*,process
     from . import budget
     budget._attempt_consumption_from_facts(root,job,receipts,policy=policy,
         limits=budget.node_limits(root,job,settings=policy),task_ref=task_ref)
-    from . import continuation
+    from . import author_closeout, continuation
     for number,intent in enumerate(intents[1:],1):
         if intent.get('continuation_kind')=='technical_restart':
             continuation.validate_technical_restart(root,job,intent,
                 prior_paths=chain[:number],prior_intents=intents[:number],
                 outcomes=[item[2] for item in receipts[:number]],
                 original_facts=technical_facts[:number])
-    if any(intent.get('continuation_kind')=='author_closeout' for intent in intents[1:]) and payload is not None:
+    if any(author_closeout.author_intent(intent) for intent in intents[1:]) and payload is not None:
         # records() already validated every author intent, permit, projection,
         # call inventory and code digest in this very invocation. Check the one
         # current final response once; no verdict survives this record() call.

@@ -112,13 +112,14 @@ def test_last_original_a_collects_delayed_json_after_local_and_shared_token_over
 
 @pytest.mark.process_e2e
 def test_final_completion_still_stops_real_process_at_original_node_time_boundary(tmp_path):
-    root = instance(tmp_path, node_seconds=.5, delay=4)
+    root = instance(tmp_path, node_seconds=2, delay=6)
     expected = 'node_slice_time_limit'
     result = controller.run(root)
     assert result['status'] == 'closeout_native_unsealed', result
     record = execution.origin(root, 2)
     outcome = c.read(record / 'native-outcome.json')
     assert budget.final_a_barrier(root)['step'] == 2
+    assert outcome['native_started'] is True
     assert outcome['stop_reason'] == expected
     assert outcome['cleanup'] == 'observed_group_cleaned'
     assert not (c.workspace(root, 2) / 'work/final-written').exists()
@@ -502,3 +503,237 @@ def test_complete_runner_receipt_with_wrong_identity_stays_unknown_after_startup
     assert not (record / 'native-outcome.json').exists()
     assert not (record / 'result-identity.json').exists()
     assert not (record / 'continuations').exists()
+
+
+def test_final_a_automatic_recovery_and_repair_retain_final_return_and_typed_incomplete_error(tmp_path, monkeypatch):
+    from scidiscovery.research_loop import accepted_budget, backends, continuation, native_recovery, profiles
+    from scidiscovery.research_loop.native_usage import stream_binding
+    from test_automatic_new_context_fallback import mechanical_recovery_backend
+
+    public = tmp_path / 'public'; public.mkdir()
+    (public / 'objective.md').write_text('Complete final A with bounded recovery.')
+    launcher = tmp_path / 'fake-native.py'
+    launcher.write_text('#!/bin/sh\nexit 0\n'); launcher.chmod(0o700)
+    options = dict(workspace='workspace-write', network=False, web='disabled', subagents=False)
+    backend = mechanical_recovery_backend(monkeypatch)
+    policy = dict(max_attempts=1, protocol='codex_exec_resume', usage_scope='turn',
+        output_repair=True, automatic_recovery=native_recovery.policy({}))
+    root = tmp_path / 'instance'
+    controller.prepare(root, public / 'objective.md', public, [str(launcher)],
+        max_tokens=500, max_seconds=120, max_steps=4,
+        model='deterministic-fixture-no-model', reasoning_effort='high',
+        search_policy=None, node_budget_mode='soft', native_backend=backend, native_options=options, resume_policy=policy,
+        node_budget_policy={role: dict(max_observed_tokens=200, max_seconds=30) for role in 'HWAE'})
+    c.write(root / 'host-started.json', budget.clock_stamp())
+    finish(root, 1, 'H', [], action='analyze')
+    budget.begin_closeout(root, 1, 2, 'Explicit final transport fixture', final_only=True)
+    accept(root)
+
+    grant = budget.final_a_barrier(root)
+    job = c.read_job(root / 'jobs/002.json')
+    settings = c.settings(root, job)
+    record = execution.origin(root, 2)
+    c.write(record / 'science-result.schema.json', c.result_schema('A', settings['handoff_protocol'],
+        **c.response_options(job)))
+    intent0 = c.read(record / 'native-intent.json')
+    boot_id = budget.clock_stamp()['boot_id']
+    session = dict(thread_id='original', home=str(root / 'native-homes/002'),
+        path=str(root / 'native-homes/002/rollout-original.jsonl'), profile='original')
+    monkeypatch.setattr(backends.provider(backend), 'validate_resume_session', lambda *_: session)
+    monkeypatch.setattr(backends.provider(backend), 'validate_session_event', lambda *_: None)
+
+    def bind_crash(rec, attempt_idx, intent, meter, *, code='rate_limit_exceeded'):
+        binding = execution.identity(root, 2, attempt_idx)
+        for offset, name in enumerate(('runner-process.json', 'native-process.json')):
+            pid = 999990000 + attempt_idx * 10 + offset
+            c.write(rec / name, dict(task_ref=binding, boot_id=boot_id,
+                pid=pid, start_ticks=1 + attempt_idx, pgid=pid, sid=pid, ppid=1))
+        c.write(rec / 'usage.json', meter)
+        shared = native.usage(root)
+        (rec / 'native.jsonl').write_text(json.dumps(dict(type='turn.failed', error=dict(code=code))) + '\n')
+        c.write(rec / 'native-outcome.json', dict(native_backend=backend, returncode=1, native_started=True,
+            terminal_observed=False, native_activity_observed=False, thread_id='original',
+            stop_reason='native_failure_event', cleanup='observed_group_cleaned',
+            native_failure=native_recovery.classify(dict(type='turn.failed', code=code)),
+            native_identity=dict(home=session['home'], path=session['path'], session=session),
+            native_thread_event=dict(type='thread.started', thread_id='original'),
+            native_stream=stream_binding(rec / 'native.jsonl'),
+            execution_processes={name: c.record_ref(rec / name) for name in ('runner-process.json', 'native-process.json')},
+            budget_slice=dict(budget.node_report(root, job, intent, meter), usage_observed=True),
+            usage=shared, metering=dict(coverage='live', source='mechanical_fixture_usage', tokens=meter),
+            final_a_completion=budget.final_a_receipt(grant, intent, meter, shared)))
+
+    # 1. Incomplete attempt 0 raises IncompleteNativeTurnError and retains exact final_return barrier.
+    m0 = dict(input_tokens=8, cached_input_tokens=0, output_tokens=2)
+    bind_crash(record, 0, intent0, m0)
+    with pytest.raises(c.IncompleteNativeTurnError) as incomplete:
+        c.seal_result_from_inventory(root, 2, inventory=c.accept_current_inventory(root, 2))
+    assert isinstance(incomplete.value, ValueError) and incomplete.value.record == record
+    assert budget.final_a_barrier(root) == grant
+
+    # 2. Automatic crash recovery (non-format_fallback) preserves final_return and does not spend repair max_attempts.
+    d1 = continuation.automatic_decision(root, 2)
+    assert d1['action'] == 'retry' and d1['source_attempt'] == 0
+    budget.transition(root, 'advance', 'final_a_auto_recovery')
+    anchor1 = budget.accept_continuation(root, job, [record], automatic_recovery=d1)
+    p1 = record / 'continuations/001'; p1.mkdir(parents=True)
+    intent1 = dict(step=2, attempt=1, continuation_kind='automatic_recovery',
+        operator_interrupt_version=native.OPERATOR_INTERRUPT_VERSION, **profiles.binding(settings, job),
+        task_ref=c.record_ref(root / 'jobs/002.json'), root_intent_ref=c.record_ref(record / 'native-intent.json'),
+        previous=execution.proof(record), session=session, budget_slice=anchor1,
+        automatic_recovery=dict(action=d1['action'], reason=d1['reason'], startup_retry=False,
+            source_attempt=0, counters=d1['counters'], wait_seconds=0.))
+    accepted_budget.accept_native(root, 2, p1, intent1)
+    m1 = dict(input_tokens=6, cached_input_tokens=0, output_tokens=2)
+    for offset, name in enumerate(('runner-process.json', 'native-process.json')):
+        pid = 999990100 + offset
+        c.write(p1 / name, dict(task_ref=execution.identity(root, 2, 1), boot_id=boot_id,
+            pid=pid, start_ticks=10, pgid=pid, sid=pid, ppid=1))
+    c.write(p1 / 'usage.json', m1)
+    shared1 = native.usage(root)
+    (p1 / 'science-output.json').write_text('{"bad_final_a": true')
+    c.write(p1 / 'native-outcome.json', dict(native_backend=backend,
+        returncode=0, native_started=True, stop_reason=None, terminal_observed=True,
+        cleanup='observed_group_cleaned', output_status='present', raw_ref=c.file_ref(p1 / 'science-output.json'),
+        native_identity=dict(home=session['home'], path=session['path'], session=session),
+        native_thread_event=dict(type='thread.started', thread_id='original'),
+        execution_processes={name: c.record_ref(p1 / name) for name in ('runner-process.json', 'native-process.json')},
+        budget_slice=dict(budget.node_report(root, job, intent1, m1), usage_observed=True),
+        usage=shared1, metering=dict(coverage='terminal', source='turn.completed', tokens=m1),
+        final_a_completion=budget.final_a_receipt(grant, intent1, m1, shared1)))
+    accepted_budget.accept_terminal(root, 2, p1, meter=m1, unknown=False)
+
+    # 3. Output repair (max_attempts=1) targets attempt 1 cleanly, then crashes -> automatic_recovery recovers it.
+    req2 = continuation.output_request(root, 2, p1, inventory=None, source_attempt=1, verify_task=False)
+    budget.transition(root, 'advance', 'final_a_repair')
+    anchor2 = budget.accept_continuation(root, job, [record, p1], output_repair=req2)
+    p2 = record / 'continuations/002'; p2.mkdir()
+    intent2 = dict(step=2, attempt=2, continuation_kind='repair',
+        operator_interrupt_version=native.OPERATOR_INTERRUPT_VERSION, **profiles.binding(settings, job),
+        task_ref=c.record_ref(root / 'jobs/002.json'), root_intent_ref=c.record_ref(record / 'native-intent.json'),
+        previous=execution.proof(p1), session=session, budget_slice=anchor2, output_repair=req2)
+    accepted_budget.accept_native(root, 2, p2, intent2)
+    m2 = dict(input_tokens=4, cached_input_tokens=0, output_tokens=1)
+    bind_crash(p2, 2, intent2, m2)
+    accepted_budget.accept_terminal(root, 2, p2, meter=m2, unknown=False)
+
+    d3 = continuation.automatic_decision(root, 2)
+    assert d3['action'] == 'retry' and d3['source_attempt'] == 2
+    budget.transition(root, 'advance', 'final_a_repair_auto')
+    anchor3 = budget.accept_continuation(root, job, [record, p1, p2], automatic_recovery=d3)
+    p3 = record / 'continuations/003'; p3.mkdir()
+    intent3 = dict(step=2, attempt=3, continuation_kind='automatic_recovery',
+        operator_interrupt_version=native.OPERATOR_INTERRUPT_VERSION, **profiles.binding(settings, job),
+        task_ref=c.record_ref(root / 'jobs/002.json'), root_intent_ref=c.record_ref(record / 'native-intent.json'),
+        previous=execution.proof(p2), session=session, budget_slice=anchor3,
+        output_repair=req2, scope_source_ref=c.record_ref(p2 / 'native-intent.json'),
+        automatic_recovery=dict(action=d3['action'], reason=d3['reason'], startup_retry=False,
+            source_attempt=2, counters=d3['counters'], wait_seconds=0.))
+    accepted_budget.accept_native(root, 2, p3, intent3)
+    m3 = dict(input_tokens=5, cached_input_tokens=0, output_tokens=2)
+    for offset, name in enumerate(('runner-process.json', 'native-process.json')):
+        pid = 999990300 + offset
+        c.write(p3 / name, dict(task_ref=execution.identity(root, 2, 3), boot_id=boot_id,
+            pid=pid, start_ticks=30, pgid=pid, sid=pid, ppid=1))
+    c.write(p3 / 'usage.json', m3)
+    shared3 = native.usage(root)
+    final_payload = dict(
+        summary='Recovered Final A output.',
+        scientific_result='Completed bounded Final A recovery.',
+        limitations=['Synthetic fixture limitation.'],
+        implementation_selection=None, candidate_recommendation=None, final_coverage=None, search_review=None,
+        progress_assessment=None, decision_request=None, portfolio_review=None,
+        next_action='finish', route_reason='Preserve recovered report and gaps.')
+    c.write(p3 / 'science-output.json', final_payload)
+    c.write(p3 / 'native-outcome.json', dict(native_backend=backend,
+        returncode=0, stop_reason=None, terminal_observed=True,
+        native_started=True, cleanup='observed_group_cleaned', output_status='present',
+        raw_ref=c.file_ref(p3 / 'science-output.json'),
+        execution_processes={name: c.record_ref(p3 / name) for name in ('runner-process.json', 'native-process.json')},
+        budget_slice=dict(budget.node_report(root, job, intent3, m3), usage_observed=True),
+        usage=shared3, metering=dict(coverage='terminal', source='turn.completed', tokens=m3),
+        final_a_completion=budget.final_a_receipt(grant, intent3, m3, shared3)))
+
+    assert execution.validate_records(root, 2) == [record, p1, p2, p3]
+    for item in (intent1, intent2, intent3):
+        assert item['budget_slice']['final_return'] == intent0['budget_slice']['final_return']
+        assert budget.final_a_return(root, job, item) == grant
+    assert budget.final_a_barrier(root) == grant
+
+    # Forbidden work_repair widening or tampered raw output fails cleanly with plain ValueError.
+    with pytest.raises(ValueError, match='Final A return'):
+        budget.final_a_return(root, job, dict(intent1, work_repair=dict(code='worker_delivery_incomplete')))
+    inv3 = c.accept_current_inventory(root, 2)
+    orig_raw = (p3 / 'science-output.json').read_bytes()
+    (p3 / 'science-output.json').write_text('{"tampered": true}')
+    with pytest.raises(ValueError) as integrity_err:
+        c.seal_result_from_inventory(root, 2, inventory=inv3)
+    assert type(integrity_err.value) is ValueError and not isinstance(integrity_err.value, c.IncompleteNativeTurnError)
+    (p3 / 'science-output.json').write_bytes(orig_raw)
+    sealed = c.seal_result_from_inventory(root, 2, inventory=inv3)
+    assert sealed['next_action'] == 'finish' and (record / 'result-identity.json').exists()
+
+
+def test_final_a_zero_exit_missing_turn_completed_raises_typed_incomplete_error(tmp_path):
+    public = tmp_path / 'public'
+    public.mkdir()
+    (public / 'objective.md').write_text('Complete final A only on native turn completion.')
+    launcher = tmp_path / 'fake-native.py'
+    launcher.write_text('#!/bin/sh\nexit 0\n')
+    launcher.chmod(0o700)
+    options = dict(workspace='workspace-write', network=False, web='disabled', subagents=False)
+    root = tmp_path / 'instance'
+    controller.prepare(root, public / 'objective.md', public, [str(launcher)],
+        max_tokens=500, max_seconds=120, max_steps=4,
+        model='deterministic-fixture-no-model', reasoning_effort='high',
+        search_policy=None, node_budget_mode='soft', native_options=options,
+        node_budget_policy={role: dict(max_observed_tokens=200, max_seconds=30) for role in 'HWAE'})
+    finish(root, 1, 'H', [], action='analyze')
+    budget.begin_closeout(root, 1, 2, 'Explicit final zero-exit missing completion fixture', final_only=True)
+    accept(root)
+
+    grant = budget.final_a_barrier(root)
+    job = c.read_job(root / 'jobs/002.json')
+    settings = c.settings(root, job)
+    record = execution.origin(root, 2)
+    c.write(record / 'science-result.schema.json', c.result_schema('A', settings['handoff_protocol'],
+        **c.response_options(job)))
+    intent0 = c.read(record / 'native-intent.json')
+    boot_id = budget.clock_stamp()['boot_id']
+    for offset, name in enumerate(('runner-process.json', 'native-process.json')):
+        pid = 999990000 + offset
+        c.write(record / name, dict(task_ref=execution.identity(root, 2, 0), boot_id=boot_id,
+            pid=pid, start_ticks=1 + offset, pgid=pid, sid=pid, ppid=1))
+    payload = dict(
+        summary='Final A output written before missing turn completion.',
+        scientific_result='Completed bounded Final A fixture.',
+        limitations=['Synthetic fixture limitation.'],
+        implementation_selection=None, candidate_recommendation=None, final_coverage=None, search_review=None,
+        progress_assessment=None, decision_request=None, portfolio_review=None,
+        next_action='finish', route_reason='Preserve bounded assessment.')
+    c.write(record / 'science-output.json', payload)
+    untampered_shared = dict(native.usage(root), unknown_steps=[2])
+    receipt = budget.final_a_receipt(grant, intent0, None, untampered_shared)
+    zero_meter = dict(input_tokens=0, cached_input_tokens=0, output_tokens=0)
+    outcome = dict(
+        returncode=0, stop_reason=None, terminal_observed=False,
+        native_started=True, cleanup='observed_group_cleaned',
+        output_status='present', raw_ref=c.file_ref(record / 'science-output.json'),
+        final_a_completion=receipt,
+        execution_processes={name: c.record_ref(record / name) for name in ('runner-process.json', 'native-process.json')},
+        budget_slice=dict(budget.node_report(root, job, intent0, zero_meter), usage_observed=False),
+        usage=untampered_shared, metering=dict(coverage='unknown', reason='missing_terminal'))
+    c.write(record / 'native-outcome.json', outcome)
+
+    with pytest.raises(c.IncompleteNativeTurnError) as err:
+        c.seal_result_from_inventory(root, 2, inventory=c.accept_current_inventory(root, 2))
+    assert err.value.record == record
+    assert not (record / 'result-identity.json').exists()
+
+    # Tampered final_a_completion must still fail with plain ValueError rather than IncompleteNativeTurnError.
+    tampered_receipt = dict(receipt, final_overrun=dict(receipt['final_overrun'], accounted_shared_tokens=999999))
+    c.write(record / 'native-outcome.json', dict(outcome, final_a_completion=tampered_receipt))
+    with pytest.raises(ValueError) as integrity_err:
+        c.seal_result_from_inventory(root, 2, inventory=c.accept_current_inventory(root, 2))
+    assert type(integrity_err.value) is ValueError and not isinstance(integrity_err.value, c.IncompleteNativeTurnError)
+    assert not (record / 'result-identity.json').exists()

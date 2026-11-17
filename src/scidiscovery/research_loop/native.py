@@ -55,6 +55,33 @@ def write_science_resume(work, *, intent):
     write(Path(work) / 'work/science-resume.json', value)
 
 
+def write_repair_source_projection(root, step, work, intent, *, settings=None, prior_records=None):
+    """Project verified exact draft bytes to work/repair-source-output.json before launch."""
+    from . import continuation, contracts as _contracts
+    spec = intent.get('repair_source_projection')
+    if (spec is None or intent.get('context_mode') != 'new_context'
+            or (intent.get('output_repair') is None and intent.get('work_repair') is None)):
+        raise continuation.ResumeUnavailable('worker_resume_repair_source_unavailable')
+    attempt = intent['attempt']
+    records = (execution.records(root, step) if prior_records is None else list(prior_records))[:attempt]
+    if len(records) != attempt or attempt < 1:
+        raise continuation.ResumeUnavailable('worker_resume_repair_source_unavailable')
+    prior_intent = read(_contracts.regular(records[attempt - 1] / 'native-intent.json'))
+    expected, raw_bytes = continuation._acquire_repair_source_projection(
+        root, step, records, prior_intent, settings=settings)
+    if expected is None or spec != expected or raw_bytes is None:
+        raise continuation.ResumeUnavailable('worker_resume_repair_source_unavailable')
+    target = Path(work) / 'work' / 'repair-source-output.json'
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.is_symlink():
+        raise ValueError('Repair source projection target cannot be a symlink')
+    tmp = target.with_name(f'.{target.name}.{os.getpid()}.tmp')
+    tmp.write_bytes(raw_bytes)
+    tmp.chmod(0o400)
+    os.replace(tmp, target)
+    return target
+
+
 def interrupt_binding(record, step, attempt, intent):
     """Pure binding to this accepted original; never select another attempt."""
     return dict(version=1, reason='operator_interrupt', step=step, attempt=attempt,
@@ -178,6 +205,8 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             +intent['context_mode']+'.')
     if intent.get('continuation_kind') in {'reentry','operator_resume'} and intent.get('context_mode')=='new_context':
         prompt+=' '+NEW_CONTEXT_INSTRUCTION
+    if intent.get('context_mode')=='new_context' and intent.get('repair_source_projection') is not None:
+        prompt+=' Read work/repair-source-output.json: unverified original response bytes from this task to repair.'
     if author:
         prompt+=(' Author-only closeout: read '+author['facts']+'. Completed originals only; '
             'no experiment/training/refinement/submission/replay/backend query/collection. '
@@ -370,7 +399,8 @@ def wait_native(root: Path, step: int, *, _reentry_started=False, inventory=None
         time.sleep(.1)
 
 
-def _shared_view_context(root, job, intent, limits, *, final_return=None, author_permit=None):
+def _shared_view_context(root, job, intent, limits, *, final_return=None, author_permit=None,
+        author_start_seconds=None):
     """Finite mechanical preparation, bounded only by existing hard clocks.
 
     Shared balance and ordinary node targets are soft for accepted work; they
@@ -382,7 +412,9 @@ def _shared_view_context(root, job, intent, limits, *, final_return=None, author
         policy=control_budget.node_limits(root,job)
         seconds=min(seconds,policy['max_seconds']-control_budget._node_duration(root,job,intent,limits))
     if author_permit is not None:
-        elapsed=control_budget._node_duration(root,job,intent,limits)-intent['budget_slice']['previous_seconds']
+        start_seconds=(intent['budget_slice']['previous_seconds']
+            if author_start_seconds is None else author_start_seconds)
+        elapsed=control_budget._node_duration(root,job,intent,limits)-start_seconds
         seconds=min(seconds,author_permit['max_seconds']-elapsed)
     if seconds<=0:raise TimeoutError('Original native hard deadline reached before readonly preparation')
     return storage_policy.Deadline(seconds)
@@ -435,6 +467,8 @@ def run_native(root: Path, step: int, attempt=0):
     record.mkdir(parents=True, exist_ok=True)
     native_facts=native_execution.load_native_facts(record,task_ref=record_ref(job_path))
     intent = native_facts['intent']
+    from . import author_closeout
+    is_author = author_closeout.author_intent(intent)
     interrupt = interrupt_binding(record, step, attempt, intent)
     final_return = control_budget.final_a_return(root, job, intent)
     profile = profiles.validate_intent(settings, job, intent)
@@ -446,15 +480,20 @@ def run_native(root: Path, step: int, attempt=0):
         raise ValueError('Frozen experiment mode changed')
     experiment_config=None
     if job['role']=='W' and job.get('experiment_mode')=='local':
-        from . import experiments
-        selected=settings.get('execution_config')
-        if selected is None:  # Exact pre-selection instances retain the original default.
-            executor='local_execution:command'
-            configuration=dict(run_argv=[sys.executable],max_seconds=budget_limits.minimum(65,settings['max_seconds']),cwd=str(work))
+        if is_author:
+            existing_cfg=record/'experiment-config.json'
+            if existing_cfg.exists():
+                experiment_config=read(_contracts.regular(existing_cfg))
         else:
-            experiments.validate_operator_configuration(selected)
-            executor=selected['executor'];configuration=selected['configuration']
-        experiment_config=experiments.configure(root,step,executor,configuration,work/'work/experiment-config.json')
+            from . import experiments
+            selected=settings.get('execution_config')
+            if selected is None:  # Exact pre-selection instances retain the original default.
+                executor='local_execution:command'
+                configuration=dict(run_argv=[sys.executable],max_seconds=budget_limits.minimum(65,settings['max_seconds']),cwd=str(work))
+            else:
+                experiments.validate_operator_configuration(selected)
+                executor=selected['executor'];configuration=selected['configuration']
+            experiment_config=experiments.configure(root,step,executor,configuration,work/'work/experiment-config.json')
     origin_intent=intent
     if attempt:
         origin_intent=read(execution.origin(root, step) / 'native-intent.json')
@@ -493,7 +532,7 @@ def run_native(root: Path, step: int, attempt=0):
                 native_failure=prior_outcome['native_failure'])
     if intent.get('continuation_kind') == 'automatic_recovery' and quota_source is None:
         from . import continuation
-        continuation.validate_automatic(root, step, intent)
+        continuation.validate_automatic(root, step, intent, settings=settings, job=job)
     if intent.get('continuation_kind') == 'operator_resume':
         from . import continuation
         prior=execution.record(root,step,attempt-1)
@@ -543,7 +582,7 @@ def run_native(root: Path, step: int, attempt=0):
     status=dict(shared_seconds_remaining=None if limits['seconds_remaining'] is None else max(0,int(limits['seconds_remaining'])),
         shared_observed_tokens_remaining=budget_limits.remaining(limits['max_tokens'],budget.get('accounted_tokens',budget['observed_tokens'])))
     from . import budget_notice
-    ordinary_w=budget_notice.ordinary_worker(job,intent,final_return=final_return is not None)
+    ordinary_w=budget_notice.ordinary_worker(job,intent,author=is_author,final_return=final_return is not None)
     if intent.get('budget_slice') and not ordinary_w:status['node_budget']=intent['budget_slice']['limits']
     remaining=None
     if attempt:
@@ -561,26 +600,36 @@ def run_native(root: Path, step: int, attempt=0):
         else:command=[sys.executable,'-m','scidiscovery.research_loop.experiments','--config','work/experiment-config.json']
     if intent.get('execution_wake'):
         from . import managed_wait,continuation
-        continuation.validate_wake(root,step,intent,execution.record(root,step,attempt-1))
+        continuation.validate_wake(root,step,intent,execution.record(root,step,attempt-1),
+            chain=execution.records(root,step)[:attempt])
         managed_wait.wake_packet(root,job,intent)
     if intent.get('continuation_kind')=='fragment':
         prior=execution.record(root,step,attempt-1)
         if intent['fragment_checkpoint']['path']!=(prior/'checkpoint.json').relative_to(root).as_posix():
             raise ValueError('Native fragment checkpoint changed before launch')
         write_science_resume(work, intent=intent)
-    elif intent.get('continuation_kind') in {'reentry','operator_resume'} and intent.get('context_mode')=='new_context':
+    elif (intent.get('continuation_kind') in {'reentry', 'operator_resume', 'automatic_recovery'}
+            and intent.get('context_mode') == 'new_context'):
         # Replace any older fragment brief; this attempt's frozen brief is current.
         write_science_resume(work, intent=intent)
+        if (intent.get('output_repair') is not None or intent.get('work_repair') is not None
+                or intent.get('repair_source_projection') is not None):
+            write_repair_source_projection(root, step, work, intent, settings=settings,
+                prior_records=execution.records(root, step)[:attempt])
+    elif intent.get('repair_source_projection') is not None:
+        from . import continuation
+        raise continuation.ResumeUnavailable('worker_resume_repair_source_unavailable')
     author_limits=None;author=None
     author_context_facts=None
-    if intent.get('continuation_kind')=='author_closeout':
-        from . import author_closeout
+    author_start_seconds=None
+    if is_author:
         permit,author_context_facts=author_closeout.load_intent_eligibility(root,job,intent)
+        author_start_seconds=author_closeout.turn_start_seconds(root,job,intent,permit=permit)
         author_limits=dict(max_observed_tokens=permit['max_tokens'],max_seconds=permit['max_seconds'])
-        author=dict(facts='work/author-closeout-science.json' if intent.get('worker_view_version')==1 else ('author-closeout-facts.json' if attempt==2 else 'work/author-closeout-facts.json'),limits=author_limits)
+        author=dict(facts='work/author-closeout-science.json' if intent.get('worker_view_version')==1 else ('author-closeout-facts.json' if intent.get('author_closeout_facts') is not None else 'work/author-closeout-facts.json'),limits=author_limits)
     mode=control_budget.node_mode(root)
     if (final_return is None and job.get('purpose') is None and not job.get('formal_review')
-            and intent.get('continuation_kind')!='author_closeout'):
+            and not is_author):
         available=control_budget.execution_available(root,job,limits,budget)
         status['exploration']=dict(observed_tokens_remaining_upper_bound=available['tokens'],
             active_seconds_available=available['seconds'],token_usage_unknown=bool(budget.get('unknown_steps')))
@@ -679,7 +728,8 @@ def run_native(root: Path, step: int, attempt=0):
         write(record / 'usage-observation.json', observation)
         current_limits, current_facts = advice_cut()
         control_budget.write_node_hint(root,job,intent,current_limits,meter,facts=current_facts,observed=observed,
-            author_limits=author_limits,notice_channel=notice_channel,context_observation=observation)
+            author_limits=author_limits,author_start_seconds=author_start_seconds,
+            notice_channel=notice_channel,context_observation=observation)
         next_hint = time.monotonic() + 5
         hint_dirty = False
     backend.bind_metadata_callback(live_meter, metadata_publication)
@@ -732,7 +782,8 @@ def run_native(root: Path, step: int, attempt=0):
             if settings.get('resume_policy') is not None:
                 continuation.validate_task(root, step)
             control_budget.write_node_hint(root,job,intent,limits,meter,facts=advice_facts,observed=observed,
-                author_limits=author_limits,notice_channel=notice_channel,context_observation=context_observation)
+                author_limits=author_limits,author_start_seconds=author_start_seconds,
+                notice_channel=notice_channel,context_observation=context_observation)
             next_hint=time.monotonic()+5
             hint_dirty=False
             from . import shared_input_views
@@ -741,7 +792,7 @@ def run_native(root: Path, step: int, attempt=0):
                 except (OSError,ValueError):notice_channel['reason']='helper_unavailable'
             limits,advice_facts=advice_cut()
             view_context=_shared_view_context(root,job,intent,limits,final_return=final_return,
-                author_permit=permit if intent.get('continuation_kind')=='author_closeout' else None)
+                author_permit=permit if is_author else None,author_start_seconds=author_start_seconds)
             turn_input_context=backend.begin_turn_input(root,job,work,attempt,
                 task_ref=intent['task_ref'],base=settings)
             view_sources=shared_input_views.load_source_facts(root,job,work,
@@ -751,7 +802,7 @@ def run_native(root: Path, step: int, attempt=0):
                 input_policy=author_context_facts['input_policy'] if author_context_facts is not None else None)
             selected_code=shared_input_views.materialize_selected_code(root,
                 shared_input_views.selected_code_from_facts(view_sources),context=view_context,exports=code_exports)
-            if experiment_config is not None and job.get('worker_view_version') == 1:
+            if experiment_config is not None and job.get('worker_view_version') == 1 and not is_author:
                 from . import worker_execution_bridge
                 args,launch=backend.prepare_execution(root,step,record,work,meter_home,args,
                     resume_position=resume_position,job=job,intent=intent,settings=settings,
@@ -777,7 +828,8 @@ def run_native(root: Path, step: int, attempt=0):
             if notice_helper is not None:
                 limits,advice_facts=advice_cut()
                 control_budget.write_node_hint(root,job,intent,limits,meter,facts=advice_facts,observed=observed,
-                    author_limits=author_limits,notice_channel=notice_channel,context_observation=context_observation)
+                    author_limits=author_limits,author_start_seconds=author_start_seconds,
+                    notice_channel=notice_channel,context_observation=context_observation)
             required_context=context_policy is not None and checkpoint.ordinary_worker(job)
             if required_context and backend.observation_capability('compactions').get('status')!='supported':
                 from .native_usage import MetadataUnavailable
@@ -928,14 +980,15 @@ def run_native(root: Path, step: int, attempt=0):
                     if final_return is None:
                         stop = stop or control_budget.exploration_stop(root, job, limits)
                     stop = stop or control_budget.stop_node(root, job, intent, limits, meter)
-                    if intent.get('continuation_kind')=='author_closeout':
-                        elapsed=control_budget._node_duration(root,job,intent,limits)-intent['budget_slice']['previous_seconds']
+                    if is_author:
+                        elapsed=control_budget._node_duration(root,job,intent,limits)-author_start_seconds
                         if elapsed>=permit['max_seconds']:
                             stop=stop or 'author_closeout_wall_limit'
                     stop = stop or search.stop_reason(root, job, search_intent, limits, meter)
                     if stop or hint_dirty or time.monotonic()>=next_hint:
                         control_budget.write_node_hint(root,job,intent,limits,meter,facts=advice_facts,observed=observed,
-                            author_limits=author_limits,notice_channel=notice_channel,context_observation=context_observation)
+                            author_limits=author_limits,author_start_seconds=author_start_seconds,
+                            notice_channel=notice_channel,context_observation=context_observation)
                         next_hint=time.monotonic()+5
                         hint_dirty=False
                     if stop:
@@ -1101,7 +1154,7 @@ def run_native(root: Path, step: int, attempt=0):
                 stop=outcome['stop_reason']='native_consultation_identity_unverified'
         outcome['worker_continuation']=continuation.consultation_outcome(planned,
             resumed=resume_session is not None,verified=verified)
-    if (attempt or settings.get('resume_policy') is not None or intent.get('continuation_kind') == 'author_closeout') and process is not None:
+    if (attempt or settings.get('resume_policy') is not None or is_author) and process is not None:
         outcome['execution_processes'] = {name: record_ref(record / name) for name in ('runner-process.json', 'native-process.json')}
     if intent.get('budget_slice') is not None:
         try:

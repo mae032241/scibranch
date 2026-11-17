@@ -1837,28 +1837,47 @@ def _final_a_return_from_facts(root, job, intent, *, policy, events):
         if accepted is not None and accepted['step'] == job['step']:
             raise ValueError('Final A return reference is missing from its original intent')
         return None
-    reentry = intent.get('continuation_kind') == 'reentry'
-    format_retry = (intent.get('continuation_kind') == 'automatic_recovery'
-        and (intent.get('automatic_recovery') or {}).get('format_fallback') is True)
+    reentry = intent.get('continuation_kind') == 'reentry' and 'work_repair' not in intent
+    auto_retry = intent.get('continuation_kind') == 'automatic_recovery' and 'work_repair' not in intent
     repair = intent.get('continuation_kind') == 'repair' and isinstance(intent.get('output_repair'),dict) and 'work_repair' not in intent
     expected_anchor = dict(accepted['anchor'], final_return=marker) if accepted is not None else None
     if reentry and accepted is not None:
+        if intent.get('output_repair') is not None:
+            limits = policy.get('resume_policy') or {}
+            number = intent.get('attempt')
+            if type(number) is not int or number < 1 or not limits.get('output_repair', False):
+                raise ValueError('Final A return has no bounded output repair authorization')
+            from . import continuation, execution
+            first = execution.origin(root, job['step'])
+            prior_paths = [first, *(first / 'continuations' / f'{previous:03d}' for previous in range(1, number))]
+            if (intent.get('root_intent_ref') != contracts.record_ref(contracts.regular(first / 'native-intent.json'))
+                    or intent.get('previous') != execution.proof(prior_paths[-1])):
+                raise ValueError('Final A reentry output repair changed its exact source')
+            continuation.validate_repair(root, job['step'], intent, prior_record=prior_paths[-1],
+                prior_intents=[contracts.read(contracts.regular(path / 'native-intent.json')) for path in prior_paths],
+                verify_task=False)
         # An administrative reattachment completes this same final return.
         # Its historical chain and cumulative consumption are checked below.
         expected_anchor.update({key:intent['budget_slice'].get(key) for key in
             ('boot_id','advance_seconds','previous_tokens','previous_seconds')})
-    if format_retry and accepted is not None:
+    if auto_retry and accepted is not None:
         from . import continuation, execution
         number=intent.get('attempt')
         if type(number) is not int or number < 1:
-            raise ValueError('Final A format fallback changed its exact attempt')
+            raise ValueError('Final A automatic recovery changed its exact attempt')
         first=execution.origin(root,job['step'])
         prior_paths=[first,*(first/'continuations'/f'{previous:03d}' for previous in range(1,number))]
         if (intent.get('root_intent_ref')!=contracts.record_ref(contracts.regular(first/'native-intent.json'))
                 or intent.get('previous')!=execution.proof(prior_paths[-1])):
-            raise ValueError('Final A format fallback changed its exact source')
+            raise ValueError('Final A automatic recovery changed its exact source')
+        cur_record = first / 'continuations' / f'{number:03d}'
+        head_state = events.state if isinstance(events, accepted_budget.AcceptedEvents) else None
+        acc_row = (accepted_budget.native_attempt(root, job['step'], cur_record, head=head_state)
+            if (head_state is not None or (Path(root) / accepted_budget.HEAD).exists()) and cur_record.exists() else None)
         continuation.validate_automatic(root,job['step'],intent,prior_record=prior_paths[-1],
-            prior_intents=[contracts.read(contracts.regular(path/'native-intent.json')) for path in prior_paths])
+            prior_intents=[contracts.read(contracts.regular(path/'native-intent.json')) for path in prior_paths],
+            accepted_intent=acc_row['intent'] if acc_row is not None else None,
+            settings=policy,job=job)
         expected_anchor.update({key:intent['budget_slice'].get(key) for key in
             ('boot_id','advance_seconds','previous_tokens','previous_seconds')})
     if repair and accepted is not None:
@@ -1872,9 +1891,7 @@ def _final_a_return_from_facts(root, job, intent, *, policy, events):
         prior=first if number==1 else first/'continuations'/f'{number-1:03d}'
         prior_intents=[contracts.read(contracts.regular(first/'continuations'/f'{previous:03d}'/'native-intent.json'))
             for previous in range(1,number)]
-        repairs = 1 + sum(item.get('continuation_kind', 'repair') not in {'fragment','reentry'}
-            and not (item.get('continuation_kind')=='automatic_recovery'
-                and (item.get('automatic_recovery') or {}).get('format_fallback') is True) for item in prior_intents)
+        repairs = 1 + sum(item.get('continuation_kind', 'repair') == 'repair' for item in prior_intents)
         if repairs > limits.get('max_attempts',0):
             raise ValueError('Final A return has no bounded output repair authorization')
         if (intent.get('root_intent_ref')!=contracts.record_ref(contracts.regular(first/'native-intent.json'))
@@ -1885,8 +1902,8 @@ def _final_a_return_from_facts(root, job, intent, *, policy, events):
         # ceilings, task and final-return marker while advancing this call's clock.
         expected_anchor.update({key:intent['budget_slice'].get(key) for key in
             ('boot_id','advance_seconds','previous_tokens','previous_seconds')})
-    if (accepted is None or ('attempt' in intent and not (repair or reentry or format_retry))
-            or intent.get('continuation_kind') is not None and not (repair or reentry or format_retry) or intent.get('step') != job['step']
+    if (accepted is None or ('attempt' in intent and not (repair or reentry or auto_retry))
+            or intent.get('continuation_kind') is not None and not (repair or reentry or auto_retry) or intent.get('step') != job['step']
             or job['role'] != 'A' or job.get('formal_review') is not None
             or intent.get('task_ref') != accepted['anchor']['task_ref']
             or accepted['step'] != job['step']
@@ -1996,7 +2013,7 @@ def validate_final_a_receipt(root, job, intent, outcome, meter=None):
         policy=policy,meter=meter,accepted=accepted)
 
 
-def _validate_final_a_receipt_from_facts(intent, outcome, *, policy, meter, accepted):
+def _validate_final_a_receipt_from_facts(intent, outcome, *, policy, meter, accepted, check_completion=True):
     """Check FINAL receipt gates using the owner's exact terminal facts."""
     if policy is None:
         raise ValueError('Final A completion requires its produced policy')
@@ -2006,7 +2023,7 @@ def _validate_final_a_receipt_from_facts(intent, outcome, *, policy, meter, acce
     if accepted is not None and outcome.get('returncode') == 0 and not outcome.get('stop_reason'):
         from .native_usage import tokens
         observation = outcome.get('metering') or {}
-        if (not native_completion_known(outcome, policy)
+        if (check_completion and not native_completion_known(outcome, policy)
                 or meter is not None and (tokens(meter) != meter or observation.get('tokens') != meter)
                 or observation.get('coverage') == 'terminal' and meter is None):
             raise ValueError('Final A completion lacks a known terminal execution or cleanup')
@@ -2365,11 +2382,12 @@ def accept_continuation(root, job, paths, *, output_repair=None, automatic_recov
     from .protocol import require_current
     require_current(root,job)
     final=final_a_barrier(root)
-    format_retry = automatic_recovery is not None and automatic_recovery.get('format_fallback') is True
+    recovery_allowed = automatic_recovery is not None and automatic_recovery.get('work_repair') is None
     if final is not None:
         from . import continuation
-        if (final['step']!=job['step'] or not format_retry and
-                (output_repair is None or output_repair!=continuation.output_request(root,job['step'],paths[-1],inventory=inventory))):
+        repair_matches = (output_repair is not None
+            and output_repair == continuation.output_request(root, job['step'], paths[-1], inventory=inventory))
+        if final['step'] != job['step'] or not (recovery_allowed or interruption_ref is not None or repair_matches):
             raise NodeBudgetUnavailable('final_a_return_consumed')
     from . import native
     if automatic_recovery is not None:
@@ -2715,10 +2733,10 @@ def _advice_duration(intent, limits):
     return duration
 
 
-def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author_limits=None, notice_channel=None,
-        context_observation=None):
+def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author_limits=None,
+        author_start_seconds=None, notice_channel=None, context_observation=None):
     """Optional replaceable advice; never read as a grant, meter or evidence."""
-    from . import budget_notice, checkpoint
+    from . import author_closeout, budget_notice, checkpoint
     review=publish_review(root,job,intent,limits,meter,facts=facts,observed=observed,
         context_observation=context_observation)
     settings=facts['settings'];shared=facts['shared'];mode=review['mode']
@@ -2730,7 +2748,7 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
     known=prior+meter['input_tokens']+meter['output_tokens']
     consumed=known  # Retain prior/current reported counters even when coverage is unknown.
     node_seconds=max(0.,targets['max_seconds']-duration) if targets else None
-    author=intent.get('continuation_kind')=='author_closeout'
+    author=author_closeout.author_intent(intent)
     final_return=facts['final_return']
     boundary='node_slice' if targets else 'shared_only'
     if author:
@@ -2738,7 +2756,9 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
         # A reused W job's original cap is not this author attempt's allowance.
         targets=author_limits
         boundary='author_permit' if targets is not None else 'unavailable'
-        duration=(duration-intent['budget_slice'].get('previous_seconds',0.)) if duration is not None else None
+        start_seconds=(intent['budget_slice'].get('previous_seconds',0.)
+            if author_start_seconds is None else author_start_seconds)
+        duration=(duration-start_seconds) if duration is not None else None
         consumed=meter['input_tokens']+meter['output_tokens']
     closeout = job.get('purpose') == 'closeout'
     reserve = (closeout_floor(settings, preparation_seconds=facts['closeout_preparation_seconds'])

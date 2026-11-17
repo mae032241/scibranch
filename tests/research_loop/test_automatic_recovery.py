@@ -691,6 +691,60 @@ def test_legacy_outcome_without_session_validates_retained_launch_session(tmp_pa
     assert validated==[(retained,c.workspace(tmp_path,1),'original')]
 
 
+@pytest.mark.parametrize('session_state', ['valid', 'metadata_unavailable', 'missing', 'invalid_binding'])
+@pytest.mark.parametrize('format_fallback', [False, True])
+def test_retained_session_availability_does_not_block_new_context_recovery(
+        tmp_path, monkeypatch, session_state, format_fallback):
+    from scidiscovery.research_loop.native_usage import stream_binding
+    root, record = arbiter_instance(tmp_path, monkeypatch, real_session=True)
+    home = tmp_path / 'private-native-home'
+    path = home / 'sessions/original.jsonl'
+    path.parent.mkdir(parents=True)
+    path.write_text('opaque retained conversation\n')
+    observed = stream_binding(path)
+    retained = dict(source='native_metadata_hooks', thread_id='original',
+        workspace=str(c.workspace(root, 1)), home=str(home), path=str(path),
+        identity=observed['identity'], offset=observed['size_bytes'])
+    if session_state == 'metadata_unavailable':
+        retained.pop('source')
+    elif session_state == 'missing':
+        path.unlink()
+    elif session_state == 'invalid_binding':
+        retained['workspace'] = 'different-workspace'
+    original = dict(session=retained, budget_slice={})
+    c.write(record / 'native-intent.json', original)
+    if format_fallback:
+        (record / 'native.jsonl').write_text('retained structured format rejection\n')
+        monkeypatch.setattr(continuation, 'format_source', lambda *_:
+            dict(c.read(record / 'native-outcome.json'), format_rejected=True))
+    before = {name: (record / name).read_bytes() for name in
+        ('native-intent.json', 'native-outcome.json')}
+    if session_state != 'valid':
+        with pytest.raises(continuation.ResumeUnavailable) as unavailable:
+            continuation._automatic_session(root, 1, record,
+                c.read(record / 'native-outcome.json'))
+        assert unavailable.value.__cause__ is not None
+        assert str(unavailable.value) == 'worker_resume_metadata_unavailable'
+        assert str(home) not in str(unavailable.value)
+    else:
+        assert continuation._automatic_session(root, 1, record,
+            c.read(record / 'native-outcome.json')) == retained
+    selected = continuation.automatic_decision(root, 1)
+    assert selected['action'] == 'retry'
+    if session_state == 'valid':
+        assert selected['startup_retry'] is False
+        assert 'new_context' not in selected
+    elif format_fallback:
+        assert selected['startup_retry'] is True
+    else:
+        assert selected['startup_retry'] is False
+        assert selected['new_context'] == 'automatic_session_unavailable'
+    assert bool(selected.get('format_fallback')) is format_fallback
+    assert selected['source_record'] == str(record) and selected['source_attempt'] == 0
+    assert selected['counters'] == dict(continues=0, retries=0, wait_seconds=0.)
+    assert all((record / name).read_bytes() == value for name, value in before.items())
+
+
 @pytest.mark.parametrize('maintenance', ['append','rewrite','truncate','replace'])
 def test_native_session_binding_allows_mutable_session_maintenance(tmp_path,monkeypatch,maintenance):
     from pathlib import Path
@@ -1266,3 +1320,165 @@ def test_recovery_reuses_exact_writer_facts_without_decoding_behavior_history(tm
     path.write_bytes(b'changed original bytes')
     with pytest.raises(ValueError,match='stream changed'):
         continuation._automatic_source_from_facts(tmp_path,policy=policy,intent={},outcome=value)
+
+
+def test_two_anchor_output_repair_automatic_chain_preserves_original_source_and_forbids_replay(tmp_path, monkeypatch):
+    from scidiscovery.research_loop import accepted_budget
+    root, first = arbiter_instance(tmp_path, monkeypatch)
+    binding = execution.identity(root, 1, 0)
+    monkeypatch.setattr(configuration_updates, 'for_step', lambda *_: dict(
+        resume_policy=dict(output_only=True, output_repair=True, automatic_recovery=recovery.policy({}))))
+    c.write(first / 'native-intent.json', dict(step=1, task_ref=c.record_ref(root / 'jobs/001.json')))
+    c.write(first / 'native-outcome.json', dict(returncode=0, stop_reason=None, terminal_observed=True,
+        cleanup='observed_group_cleaned', output_status='missing', raw_ref=None, usage=dict(unknown_steps=[])))
+    repair_req = dict(source_attempt=0, code='missing_output', diagnostic='Return missing JSON.',
+        outcome_ref=c.record_ref(first / 'native-outcome.json'), raw_ref=None)
+
+    def make_crash(record, attempt_idx, intent):
+        record.mkdir(parents=True, exist_ok=True)
+        c.write(record / 'native-intent.json', intent)
+        for name in ('runner-process.json', 'native-process.json'):
+            c.write(record / name, dict(task_ref=binding, boot_id='original-boot',
+                pid=100 + attempt_idx, start_ticks=200, pgid=100, sid=100, ppid=99))
+        c.write(record / 'native-outcome.json', dict(outcome(), execution_processes={
+            name: c.record_ref(record / name) for name in ('runner-process.json', 'native-process.json')}))
+
+    first_repair = first / 'continuations/001'
+    repair_intent = dict(step=1, attempt=1, continuation_kind='repair',
+        output_repair=repair_req, budget_slice=dict(role='W'))
+    make_crash(first_repair, 1, repair_intent)
+    paths = [first, first_repair]
+    monkeypatch.setattr(execution, 'records', lambda *_: paths)
+
+    d1 = continuation.automatic_decision(root, 1)
+    assert d1['action'] == 'retry' and d1['source_attempt'] == 1
+    assert d1['counters'] == dict(continues=0, retries=0, wait_seconds=0.)
+
+    auto1 = first / 'continuations/002'
+    scope_ref = c.record_ref(first_repair / 'native-intent.json')
+    intent2 = dict(step=1, attempt=2, continuation_kind='automatic_recovery',
+        output_repair=copy.deepcopy(repair_req), scope_source_ref=scope_ref,
+        session=dict(thread_id='original'),
+        automatic_recovery=dict(action='retry', reason=d1['reason'], startup_retry=False,
+            source_attempt=1, counters=d1['counters'], wait_seconds=d1['delay_seconds']))
+    make_crash(auto1, 2, intent2)
+    continuation.validate_automatic(root, 1, intent2, prior_record=first_repair,
+        prior_intents=[c.read(p / 'native-intent.json') for p in paths])
+    paths.append(auto1)
+
+    d2 = continuation.automatic_decision(root, 1)
+    assert d2['action'] == 'retry' and d2['source_attempt'] == 2
+    assert d2['counters']['retries'] == 1
+
+    auto2 = first / 'continuations/003'
+    intent3 = dict(step=1, attempt=3, continuation_kind='automatic_recovery',
+        output_repair=copy.deepcopy(repair_req), scope_source_ref=scope_ref,
+        session=dict(thread_id='original'),
+        automatic_recovery=dict(action='retry', reason=d2['reason'], startup_retry=False,
+            source_attempt=2, counters=d2['counters'], wait_seconds=d2['delay_seconds']))
+    make_crash(auto2, 3, intent3)
+    continuation.validate_automatic(root, 1, intent3, prior_record=auto1,
+        prior_intents=[c.read(p / 'native-intent.json') for p in paths])
+
+    # Tampered repair source or widened work_repair must fail closed.
+    bad_source = copy.deepcopy(intent2)
+    bad_source['output_repair']['source_attempt'] = 1
+    with pytest.raises(ValueError, match='exact repair scope|repair source|exact original'):
+        continuation.validate_automatic(root, 1, bad_source, prior_record=first_repair,
+            prior_intents=[c.read(p) for p in [first / 'native-intent.json', first_repair / 'native-intent.json']])
+    bad_work = copy.deepcopy(intent2)
+    bad_work['work_repair'] = copy.deepcopy(repair_req)
+    with pytest.raises(ValueError, match='exact repair scope|Output-only'):
+        continuation.validate_automatic(root, 1, bad_work, prior_record=first_repair,
+            prior_intents=[c.read(p) for p in [first / 'native-intent.json', first_repair / 'native-intent.json']])
+
+    # Terminal chain validation accepts two-anchor sources cleanly without replay.
+    complete_out = dict(returncode=0, stop_reason=None, terminal_observed=True,
+        cleanup='observed_group_cleaned', usage=dict(unknown_steps=[]))
+    c.write(auto2 / 'native-outcome.json', complete_out)
+    all_intents = [c.read(p / 'native-intent.json') for p in [*paths, auto2]]
+    receipts = [(p, i, c.read(p / 'native-outcome.json'), None, False) for p, i in zip([*paths, auto2], all_intents)]
+    sources = c._repair_source_facts(all_intents, receipts)
+    execution.validate_repair_sources_from_facts(c.read(root / 'jobs/001.json'), all_intents,
+        receipts=receipts, sources=sources, policy=configuration_updates.for_step(root, 1))
+
+
+def test_valid_narrow_scopes_and_final_same_scope_permit_automatic_recovery_while_mismatched_boundaries_stop(tmp_path, monkeypatch):
+    from scidiscovery.research_loop import experiments as e, managed_wait
+    root, first = arbiter_instance(tmp_path, monkeypatch, output_only=False)
+    binding = execution.identity(root, 1, 0)
+
+    # 1. Valid Final A (and Final A output_repair) with active same-step final barrier.
+    marker = dict(seq=1, record=dict(path='control-ledger/000001.json'))
+    c.write(root / 'jobs/001.json', dict(role='A', step=1, final_only=True))
+    monkeypatch.setattr(budget, 'final_a_barrier', lambda *_: dict(step=1, seq=1))
+    c.write(first / 'native-intent.json', dict(budget_slice=dict(role='A', final_return=marker)))
+    assert continuation.automatic_decision(root, 1)['action'] == 'retry'
+
+    # Mismatched Final barrier step must still stop.
+    monkeypatch.setattr(budget, 'final_a_barrier', lambda *_: dict(step=2, seq=1))
+    assert continuation.automatic_decision(root, 1)['reason'] == 'automatic_recovery_final_boundary'
+
+    # Final A with invalid work_repair refuses.
+    monkeypatch.setattr(budget, 'final_a_barrier', lambda *_: dict(step=1, seq=1))
+    c.write(first / 'native-intent.json', dict(budget_slice=dict(role='A', final_return=marker),
+        work_repair=dict(source_attempt=0, code='worker_delivery_incomplete')))
+    assert continuation.automatic_decision(root, 1)['action'] == 'stop'
+
+    # 2. Valid active closeout on closeout job permits automatic recovery.
+    monkeypatch.setattr(budget, 'final_a_barrier', lambda *_: None)
+    monkeypatch.setattr(budget, 'closeout_state', lambda *_: dict(begin=dict(mode='model', first_step=1)))
+    c.write(root / 'jobs/001.json', dict(role='A', step=1, purpose='closeout'))
+    c.write(first / 'native-intent.json', dict(budget_slice=dict(role='A')))
+    assert continuation.automatic_decision(root, 1)['action'] == 'retry'
+    monkeypatch.setattr(budget, 'closeout_state', lambda *_: dict(begin=None))
+    assert continuation.automatic_decision(root, 1)['reason'] == 'automatic_recovery_final_boundary'
+
+    # 3. Valid work_repair crash recovery retains its exact original source.
+    c.write(root / 'jobs/001.json', dict(role='W', step=1))
+    raw_out = first / 'science-output.json'
+    c.write(raw_out, dict(stage_intent='review', summary='partial'))
+    c.write(first / 'work-evidence.json', dict(version=1))
+    c.write(first / 'native-intent.json', dict(step=1, task_ref=c.record_ref(root / 'jobs/001.json')))
+    c.write(first / 'native-outcome.json', dict(returncode=0, stop_reason=None, terminal_observed=True,
+        cleanup='observed_group_cleaned', output_status='present', raw_ref=c.file_ref(raw_out),
+        usage=dict(unknown_steps=[])))
+    work_req = dict(source_attempt=0, code='worker_delivery_incomplete', diagnostic='Finish delivery',
+        outcome_ref=c.record_ref(first / 'native-outcome.json'), raw_ref=c.file_ref(raw_out),
+        work_evidence_ref=c.record_ref(first / 'work-evidence.json'))
+    work_rec = first / 'continuations/001'; work_rec.mkdir(parents=True)
+    c.write(work_rec / 'native-intent.json', dict(step=1, attempt=1, continuation_kind='automatic_recovery',
+        work_repair=work_req, automatic_recovery=dict(action='continue', reason='worker_delivery_incomplete',
+            source_attempt=0, counters=dict(continues=0, retries=0, wait_seconds=0.), wait_seconds=0.)))
+    for name in ('runner-process.json', 'native-process.json'):
+        c.write(work_rec / name, dict(task_ref=binding, boot_id='original-boot',
+            pid=200, start_ticks=200, pgid=200, sid=200, ppid=99))
+    c.write(work_rec / 'native-outcome.json', dict(outcome(), execution_processes={
+        name: c.record_ref(work_rec / name) for name in ('runner-process.json', 'native-process.json')}))
+    monkeypatch.setattr(execution, 'records', lambda *_: [first, work_rec])
+    d_work = continuation.automatic_decision(root, 1)
+    assert d_work['action'] == 'retry' and d_work['source_attempt'] == 1
+
+    # 4. Valid execution_wake crash recovery validates chain against waiting record 000.
+    (tmp_path / 'wake').mkdir()
+    wake_root, wake_first = arbiter_instance(tmp_path / 'wake', monkeypatch, output_only=False)
+    wake_binding = execution.identity(wake_root, 1, 0)
+    monkeypatch.setattr(configuration_updates, 'for_step', lambda *_: dict(
+        resume_policy=dict(output_only=False, execution_wake=True,
+            automatic_recovery=recovery.policy({}), launcher_files=[])))
+    c.write(wake_first / managed_wait.NAME, dict(calls=[]))
+    wake_req = dict(waiting=e.proof(wake_first / managed_wait.NAME), observations=[])
+    wake_rec = wake_first / 'continuations/001'; wake_rec.mkdir(parents=True)
+    c.write(wake_rec / 'native-intent.json', dict(step=1, attempt=1, continuation_kind='execution_wake',
+        execution_wake=wake_req))
+    for name in ('runner-process.json', 'native-process.json'):
+        c.write(wake_rec / name, dict(task_ref=wake_binding, boot_id='original-boot',
+            pid=300, start_ticks=200, pgid=300, sid=300, ppid=99))
+    c.write(wake_rec / 'native-outcome.json', dict(outcome(), execution_processes={
+        name: c.record_ref(wake_rec / name) for name in ('runner-process.json', 'native-process.json')}))
+    wake_paths = [wake_first, wake_rec]
+    monkeypatch.setattr(execution, 'records', lambda *_: wake_paths)
+    assert continuation.automatic_decision(wake_root, 1)['action'] == 'retry'
+    monkeypatch.setattr(managed_wait, 'validate', lambda *_: dict(calls=[]))
+    continuation.validate_wake(wake_root, 1, dict(attempt=2, continuation_kind='automatic_recovery',
+        execution_wake=wake_req), wake_rec, chain=wake_paths)
