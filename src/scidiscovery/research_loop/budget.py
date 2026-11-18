@@ -1622,19 +1622,7 @@ def _validate_cursor(root, cursor, before_step, events):
             if fork_runtime.source_job(root, number).get('final_only'):
                 raise ValueError('Final resume source differs from declared normal science')
         steps.append(number)
-    resumed = normal_resume(root,before_step,events=events)
-    if resumed is None:
-        expected,first = [],1
-    else:
-        prior = next(row for row in events if row['seq'] == resumed['source_final']['seq'])
-        expected = [ref['step'] for ref in prior['resume_cursor']['source_refs']]
-        first = resumed['first_step']
-    expected += [number for number in range(first,before_step)
-        if (Path(root)/'jobs'/f'{number:03d}.json').exists()
-        and not contracts.read(Path(root)/'jobs'/f'{number:03d}.json').get('final_only')]
-    if fork_runtime.is_fork(root):
-        with handoff_state.loading():
-            expected = fork_runtime.science_steps(root, before_step)
+    expected = scientific_steps(root,before_step,events=events)
     if (steps != sorted(set(steps)) or any(number not in steps for number in cursor['parents']) or steps != expected):
         raise ValueError('Final resume parents are outside its exact declared sequence')
 
@@ -1724,34 +1712,44 @@ def _normal_source_refs(root, before_step, events):
             return [dict(step=number, seal_ref=history.source_seal_ref(originals.node(root,number)))
                 for number in fork_runtime.science_steps(root, before_step)]
     resumed = normal_resume(root,before_step,events=events)
-    if resumed is None:
-        refs,first = [],1
-    else:
-        prior = next(row for row in events if row['seq'] == resumed['source_final']['seq'])
-        refs = list(prior['resume_cursor']['source_refs'])
-        first = resumed['first_step']
-    for number in range(first,before_step):
-        path = Path(root)/'jobs'/f'{number:03d}.json'
+    cursor = None if resumed is None else resume_cursor(root,resumed,events=events)
+    refs = [] if cursor is None else list(cursor['source_refs'])
+    first = 1 if resumed is None else resumed['first_step']
+    for number in _local_scientific_steps(first,before_step,events):
         seal = contracts.host_record(contracts.workspace(root,number))/'result-identity.json'
-        if path.exists() and seal.exists() and not contracts.read(path).get('final_only'):
-            refs.append(dict(step=number,seal_ref=contracts.record_ref(contracts.regular(seal))))
+        refs.append(dict(step=number,seal_ref=contracts.record_ref(contracts.regular(seal))))
     return refs
 
 
+def unavailable_consultation_steps(steps, *, events):
+    """Produce non-scientific membership only from accepted control closures."""
+    if not isinstance(events, accepted_budget.AcceptedEvents):
+        return {event['step'] for event in events if event['kind']=='consultation_unavailable'}.intersection(steps)
+    head = events.state
+    return {number for number in steps if accepted_budget.load_unavailable_consultation(
+        head, head.row(f'job/{number:03d}')) is not None}
+
+
+def _local_scientific_steps(first, before_step, events):
+    steps = range(first,before_step)
+    omitted = unavailable_consultation_steps(steps,events=events)
+    return [number for number in steps if number not in omitted]
+
+
 def scientific_steps(root, before_step, *, resume=None, events=None):
-    """Only a journal-bound resume may omit preserved non-scientific originals."""
+    """Select the normal science sequence and its accepted omissions."""
+    from . import fork_runtime
     if events is None:
         events,_ = _events(root)
     resumed = normal_resume(root,before_step,events=events)
     if resume is not None and resume != resumed:
         raise ValueError('Scientific history requires its exact original resume event')
-    if resumed is None:
-        from . import fork_runtime
-        if fork_runtime.is_fork(root):
-            return fork_runtime.science_steps(root, before_step)
-        return list(range(1,before_step))
-    resume_cursor(root,resumed,events=events)
-    return [ref['step'] for ref in _normal_source_refs(root,before_step,events)]
+    cursor = None if resumed is None else resume_cursor(root,resumed,events=events)
+    if fork_runtime.is_fork(root):
+        return fork_runtime.science_steps(root, before_step)
+    prefix = [] if cursor is None else [ref['step'] for ref in cursor['source_refs']]
+    first = 1 if resumed is None else resumed['first_step']
+    return prefix + _local_scientific_steps(first,before_step,events)
 
 
 def final_a_admission(root, job, *, final_report=None, events=None):

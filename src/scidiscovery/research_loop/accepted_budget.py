@@ -847,14 +847,21 @@ def _unavailable_successor(job,receipt):
 
 def unavailable_consultation(root, *, head):
     """Load the current accepted control receipt, including an uninstalled redo."""
-    current=head.current_job
-    if current is None or current['status']!='unavailable':return None
-    reference=current.get('unavailable_ref')
-    expected=dict(path=str(Path(head['logical_root'])/current['native_record']/'consultation-unavailable.json'))
+    return load_unavailable_consultation(head, head.current_job)
+
+
+def load_unavailable_consultation(head, job):
+    """Load an unavailable consultation receipt from its accepted job row."""
+    if job is None or job['status']!='unavailable':return None
+    if job.get('purpose')!='worker_consultation' or job.get('role') not in {'H','A','E'}:
+        raise ValueError('Unavailable consultation has no accepted advice job')
+    reference=job.get('unavailable_ref')
+    relative=Path(job['native_record'])/'consultation-unavailable.json'
+    expected=dict(path=str(Path(head['logical_root'])/relative))
     if reference!=expected:raise ValueError('Unavailable consultation changed its receipt identity')
-    receipt=head.control_file(current['native_record']+'/consultation-unavailable.json')
-    if (not isinstance(receipt,dict) or receipt.get('job_ref')!=current['job_ref']
-            or receipt.get('step')!=current['step']):
+    receipt=head.control_file(relative)
+    if (not isinstance(receipt,dict) or receipt.get('job_ref')!=job['job_ref']
+            or receipt.get('step')!=job['step']):
         raise ValueError('Unavailable consultation receipt is missing or changed')
     return receipt
 

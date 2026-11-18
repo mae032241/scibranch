@@ -466,6 +466,29 @@ def _stopped_process_failure(*, native_started, process_id, returncode, terminal
     return None
 
 
+def _resume_session_preflight(root, job, record, intent, settings, validate, *, direct=False):
+    """Seal only a vanished optional session before opening the submit window.
+
+    Continuation validation wraps session errors, but can also fail while reading
+    immutable originals. Only its specifically wrapped missing-session failure
+    supplies this proof; binding corruption and other host I/O still reject.
+    """
+    from .continuation import ResumeUnavailable
+    try:
+        return validate()
+    except (FileNotFoundError, ResumeUnavailable) as error:
+        missing_session = (isinstance(error, FileNotFoundError) if direct else
+            isinstance(error, ResumeUnavailable)
+                and str(error) == 'worker_resume_metadata_unavailable'
+                and isinstance(error.__cause__, FileNotFoundError))
+        if not missing_session:
+            raise
+        runtime._prelaunch_outcome(root,job,record,intent,
+            reason='native_resume_session_unavailable',error=error,settings=settings,
+            diagnostic_code='resume_identity_unavailable')
+        raise
+
+
 def run_native(root: Path, step: int, attempt=0):
     from .protocol import require_current
     require_current(root)
@@ -549,7 +572,8 @@ def run_native(root: Path, step: int, attempt=0):
         if accepted is None:
             raise ValueError('Automatic recovery has no accepted budget original')
         continuation.validate_automatic(root, step, intent,
-            accepted_intent=accepted['intent'], settings=settings, job=job)
+            accepted_intent=accepted['intent'], settings=settings, job=job,
+            check_current_session=False)
     if intent.get('continuation_kind') == 'operator_resume':
         from . import continuation
         prior=execution.record(root,step,attempt-1)
@@ -573,22 +597,28 @@ def run_native(root: Path, step: int, attempt=0):
         if resume_session is not None:
             # Refresh only mutable native identity at the actual launch boundary.
             # The accepted intent already owns source/advice seal qualification.
-            backend.validate_resume_session(resume_session,
-                workspace(root,job['worker_continuation']['requester_step']),
-                execution.home(root,step,attempt))
+            source_work=workspace(root,job['worker_continuation']['requester_step'])
+            resume_home=execution.home(root,step,attempt)
+            _resume_session_preflight(root,job,record,intent,settings,
+                lambda: backend.validate_resume_session(resume_session,source_work,resume_home),direct=True)
     if attempt and intent.get('context_mode') != 'new_context' and not startup_retry and quota_source is None:
         if not backend.supports_resume:
             from .continuation import ResumeUnavailable
             raise ResumeUnavailable('worker_resume_unsupported_backend')
         from .contracts import regular
         if intent.get('continuation_kind') not in {'operator_resume', 'automatic_recovery'}:
-            continuation.validate_repair(root, step, intent)
+            _resume_session_preflight(root,job,record,intent,settings,
+                lambda: continuation.validate_repair(root, step, intent))
         session = intent['session']
-        backend.validate_resume_session(session,work,execution.home(root,step,attempt))
+        resume_home=execution.home(root,step,attempt)
+        _resume_session_preflight(root,job,record,intent,settings,
+            lambda: backend.validate_resume_session(session,work,resume_home),
+            direct=True)
         resume_session=session
     elif attempt and intent.get('continuation_kind') == 'repair':
         from . import continuation
-        continuation.validate_repair(root, step, intent)
+        _resume_session_preflight(root,job,record,intent,settings,
+            lambda: continuation.validate_repair(root, step, intent))
     (work / 'artifacts').mkdir(exist_ok=True)
     (work / 'work').mkdir(exist_ok=True)
     budget = usage(root)

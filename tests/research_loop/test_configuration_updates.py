@@ -640,3 +640,122 @@ def test_cli_current_inspect_separates_base_active_pending_without_writes(tmp_pa
 def test_current_inspect_requires_instance_and_keeps_declaration_read_only(tmp_path):
     with pytest.raises(ValueError, match='existing instance root'):
         research_config.inspect(config=tmp_path / 'missing.toml', view='current')
+
+
+def delivery_declaration(tmp_path):
+    """A readable adapter original; these tests never invoke its transport."""
+    import sys
+    script = tmp_path/'adapter.py'
+    script.write_text('raise AssertionError("No external delivery in this fixture")\n')
+    return dict(closeout_a=dict(max_observed_tokens=1000, max_seconds=30),
+        inflight_tokens=100, cleanup_seconds=5, submit_seconds=20, confirm_seconds=10,
+        adapter=dict(adapter=str(script), launcher_argv=[sys.executable, str(script)],
+            config={}, target={}, inputs=[], source_roots=[str(tmp_path)], readonly_inputs_version=1))
+
+
+def delivery_observer():
+    from pathlib import Path
+    return dict(adapter=str(Path(__file__).resolve().parents[2]/'plugins/cov_execution/cov_execution/observer.py'),
+        config=dict(runs='runs', evaluation_key='fixture-public'))
+
+
+def candidate_original(root, step):
+    import json
+    runs = root/'runs'
+    runs.mkdir(exist_ok=True)
+    (runs/'exact-model.bin').write_bytes(b'Inert candidate fixture; never loaded')
+    (runs/'results.jsonl').write_text(json.dumps(dict(run_id=1, ok=True,
+        val_acc=.6, val_score=.6, model_path='/opt/exp/runs/exact-model.bin',
+        script=str(c.workspace(root, step)/'artifacts/train.py'))) + '\n')
+
+
+def authorized_delivery_instance(tmp_path, *, enabled):
+    public = tmp_path/'public'
+    public.mkdir()
+    objective = public/'objective.md'
+    objective.write_text('Keep the exact authorized delivery policy until its effects settle.')
+    root = tmp_path/'research'
+    declaration = delivery_declaration(tmp_path)
+    controller.prepare(root, objective, public, ['never-launched'], max_tokens=10000,
+        max_seconds=120, max_steps=8, model='original-model', reasoning_effort='high',
+        search_policy=None, delivery_policy=declaration if enabled else None,
+        node_budget_policy={role:dict(max_observed_tokens=1000, max_seconds=30) for role in 'HWAE'},
+        history_observer=delivery_observer())
+    candidate_original(root, 1)
+    worker, _, _ = finish(root, 1, 'W', [], files={'train.py':'def train(train_df, val_df): return None\n'})
+    c.write(root/'host-started.json', budget.clock_stamp())
+    route = controller._route(root, 1, 'W', c.read(root/'native-evidence/001/result.json'), worker, None, 1)
+    job = c.build_job(root, 2, 'A', route.parents, instruction=route.instruction,
+        evidence_return=route.evidence_return)
+    return root, job, declaration
+
+
+@pytest.mark.parametrize('restart', [False, True])
+def test_authorized_delivery_uses_bound_adapter_when_pending_configuration_disables_it(tmp_path, monkeypatch, restart):
+    from scidiscovery.research_loop import delivery
+    from test_direct_delivery_final import publish
+    root, job, _ = authorized_delivery_instance(tmp_path, enabled=True)
+    document = updates.status(root)['configuration']
+    document.pop('delivery')
+    updates.submit(root, document)
+    publish(root, job, action='deliver', recommendation='run-1')
+    seen = []
+    original_catalogue = delivery._catalogue_sources
+    def catalogue(actual_root, nodes, *, settings):
+        seen.append((settings, [row['step'] for row in nodes]))
+        with monkeypatch.context() as patch:
+            patch.setattr(delivery, '_settings', lambda *a, **k: pytest.fail('Catalogue already owns its bound policy'))
+            return original_catalogue(actual_root, nodes, settings=settings)
+    monkeypatch.setattr(delivery, '_catalogue_sources', catalogue)
+    monkeypatch.setattr(controller, '_run_closeout',
+        lambda actual_root: controller._closeout_result(actual_root, 'closeout_status'))
+    if restart:
+        from scidiscovery.research_loop.routing import Route
+        controller._save_route(root, 2, Route(role=None, current_w=1), resumed=None)
+        result = controller.run(root)
+    else:
+        result = controller._terminal_route(root, updates.current(root), 2,
+            c.read(root/'native-evidence/002/result.json'), 'A', source_job=job)
+    begin = budget.closeout_state(root)['begin']
+    assert begin['mode'] == 'model' and begin['authorization_step'] == 2
+    assert seen == [(updates.for_job(root, job), [1, 2])]
+    assert c.job_record(c.read(root/'jobs/002.json')) == c.job_record(job)
+    assert result['status'] == 'closeout_preparation_pending'
+    assert updates.current(root).get('delivery_policy') is None
+    assert updates.for_job(root, job)['delivery_policy']['adapter'] is not None
+    assert updates.status(root)['pending']
+
+
+def test_pending_adapter_does_not_authorize_delivery_from_existing_a(tmp_path, monkeypatch):
+    from scidiscovery.research_loop import delivery
+    from test_direct_delivery_final import publish
+    root, job, declaration = authorized_delivery_instance(tmp_path, enabled=False)
+    document = updates.status(root)['configuration']
+    document['delivery'] = declaration
+    updates.submit(root, document)
+    publish(root, job, action='deliver', recommendation='run-1')
+    monkeypatch.setattr(delivery, '_catalogue_sources', lambda *a, **k: pytest.fail('Original A has no adapter'))
+    result = controller._terminal_route(root, updates.current(root), 2,
+        c.read(root/'native-evidence/002/result.json'), 'A', source_job=job)
+    assert result['status'] == 'finish'
+    assert budget.closeout_state(root)['begin'] is None
+    assert updates.current(root)['delivery_policy']['adapter'] is not None
+    assert updates.for_job(root, job).get('delivery_policy') is None
+
+
+def test_pending_selection_policy_does_not_change_authorized_delivery_projection(tmp_path, monkeypatch):
+    from scidiscovery.research_loop import shortlist
+    from test_direct_delivery_final import publish
+    root, job, _ = authorized_delivery_instance(tmp_path, enabled=True)
+    document = updates.status(root)['configuration']
+    document['policies']['selection'] = dict(version=2)
+    updates.submit(root, document)
+    publish(root, job, action='deliver', recommendation='run-1')
+    monkeypatch.setattr(controller, '_run_closeout',
+        lambda actual_root: controller._closeout_result(actual_root, 'closeout_status'))
+    monkeypatch.setattr(shortlist, 'summary', lambda *a: pytest.fail('Pending comparison does not apply to this A'))
+    result = controller._terminal_route(root, updates.current(root), 2,
+        c.read(root/'native-evidence/002/result.json'), 'A', source_job=job)
+    assert result['status'] == 'closeout_preparation_pending'
+    assert updates.current(root)['selection_policy'] == dict(version=2)
+    assert updates.for_job(root, job).get('selection_policy') is None

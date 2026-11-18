@@ -1335,6 +1335,8 @@ def _worker_led_final_required(job):
 
 
 def _terminal_route(root, settings, step, result, role, *, source_job=None):
+    if source_job is not None:
+        settings = contracts.settings(root, source_job)
     if result.get('next_action') in {'finish', 'deliver'} and role != 'A':
         raise ValueError('Only an independent A scientific assessment can finish or deliver research')
     if role == 'H' and result.get('next_action') == 'wait':
@@ -1345,7 +1347,7 @@ def _terminal_route(root, settings, step, result, role, *, source_job=None):
     if delivery_review.scope(source_job or {}) == 'delivery_review' and result.get('next_action')=='finish':
         return _finish(root,settings,'finish',step,result,reason='scientific_delivery_declined')
     if settings.get('delivery_policy') is not None and result.get('next_action') == 'deliver':
-        return _start_closeout(root, step, step + 1, 'scientific_deliver', authorization_step=step)
+        return _start_closeout(root, step, step + 1, 'scientific_deliver', authorization=(source_job,settings))
     action = 'finish' if result.get('next_action') == 'deliver' else result['next_action']
     return _finish(root, settings, action, step, result,
         reason='Scientific role suggestion; overall goal success is not asserted')
@@ -1873,7 +1875,10 @@ def _closeout_result(root, status, *, reason=None, step=None, read_only=False, d
         # Consume only a slot actually updated by this selected closed node.
         if accepted['latest_a_step'] == number:
             latest_recommendation = accepted['a_recommended']
-    screened = shortlist.summary(root) if configuration_updates.current(root).get('selection_policy') else None
+    authorization_step = (begin or {}).get('authorization_step')
+    settings = (configuration_updates.current(root) if authorization_step is None
+        else configuration_updates.for_step(root, authorization_step))
+    screened = shortlist.summary(root) if settings.get('selection_policy') else None
     last = max(closed, default=cutoff) or None
     confirmed = [row['outcome']['result'] for row in all_actions if row['outcome'] is not None
                  and row['intent']['action_kind'] == 'confirm' and row['outcome']['result']['status'] == 'confirmed']
@@ -1919,7 +1924,7 @@ def _closeout_result(root, status, *, reason=None, step=None, read_only=False, d
         elif last_science is not None and (last in closed or last == begin.get('authorization_step')):
             status = {'wait':'closeout_waiting', 'finish':'exported_unsubmitted', 'audit':'candidate_audit_pending',
                 'deliver':'closeout_preparation_pending'}.get(last_science['next_action'], 'closeout_correction_pending')
-            if last == begin.get('authorization_step') and configuration_updates.current(root).get('selection_policy') is not None:
+            if last == begin.get('authorization_step') and settings.get('selection_policy') is not None:
                 status = 'selection_comparison_pending'
         else:
             status = 'closeout_pending'
@@ -2070,7 +2075,7 @@ def _final_a_result(root, job, result):
             return _closeout_result(root, 'final_a_completed', reason=reason, step=job['step'])
         return _finish(root, settings, 'final_a_completed', job['step'], result, reason=reason)
     if begin is None:
-        return _start_closeout(root, job['step'], job['step'] + 1, 'final_a_delivery', authorization_step=job['step'])
+        return _start_closeout(root, job['step'], job['step'] + 1, 'final_a_delivery', authorization=(job,settings))
     from . import delivery
     try:
         delivery.prepare_binding(root, job, result)
@@ -2268,8 +2273,10 @@ def _collect_final_a(root, accepted):
     return _final_a_result(root, job, handoff_state.read_sealed(root, step))
 
 
-def _start_closeout(root, cutoff, first_step, reason, *, export_only=False, authorization_step=None):
+def _start_closeout(root, cutoff, first_step, reason, *, export_only=False, authorization=None):
     from . import delivery
+    authorization_job, settings = (None, None) if authorization is None else authorization
+    authorization_step = None if authorization_job is None else authorization_job['step']
     if budget.closeout_state(root)['begin'] is not None:
         return _run_closeout(root)
     if not export_only and authorization_step is None:
@@ -2279,7 +2286,8 @@ def _start_closeout(root, cutoff, first_step, reason, *, export_only=False, auth
     if (root / 'pause.request').exists() or correction.gate(root, cutoff) is not None:
         return _closeout_result(root, 'closeout_blocked', reason='Original pause requires its existing release or exact ack')
     # The cutoff consists of accepted seals; admission consumes their saved facts.
-    settings = configuration_updates.current(root)
+    if authorization is None:
+        settings = configuration_updates.current(root)
     policy = settings.get('delivery_policy')
     configured = not export_only and policy is not None and policy['adapter'] is not None
     use_model = configured
@@ -2287,10 +2295,10 @@ def _start_closeout(root, cutoff, first_step, reason, *, export_only=False, auth
     if use_model:
         budget.transition(root, 'advance', 'prepare_closeout_inputs')
         at = budget.snapshot(root)['advance_seconds']
-        nodes = [dict(step=step, seal_ref=contracts.record_ref(_record(root, step) / 'result-identity.json'))
-                 for step in range(1, cutoff + 1)]
+        events, _ = budget._events(root)
+        nodes = budget._normal_source_refs(root, cutoff + 1, events)
         try:
-            sources = delivery.catalogue_sources(root, nodes)
+            sources = delivery._catalogue_sources(root, nodes, settings=settings)
         except delivery.DeliveryUnresolved as error:
             # No accepted external effect or immutable boundary exists yet.
             # Retain the failure without converting a transient preparation
@@ -2617,7 +2625,9 @@ def closeout(root, *, export_only=False):
         candidate_audit.settle_preflights(root)
         if budget.closeout_state(root)['begin'] is not None:
             return _closeout_result(root, 'exported_unsubmitted', reason='operator_export_only') if export_only else _run_closeout(root)
-        from . import fork_runtime, originals
+        from . import accepted_budget, fork_runtime, originals
+        head = accepted_budget.read(root)
+        events, _ = budget._events_from_state(head)
         fork = fork_runtime.bootstrap(root)
         if fork is None:
             cutoff = 0
@@ -2633,11 +2643,14 @@ def closeout(root, *, export_only=False):
                 handoff_state.read_sealed(root, source.step)
             cutoff = max((source.step for source in inherited
                 if not originals.source_job(source).get('final_only')), default=0)
-            resumed = budget.normal_resume(root)
-            if resumed is not None:
-                visible = set(budget.scientific_steps(root, first))
-                steps = [number for number in steps if number in visible or number >= resumed['first_step']]
+        resumed = budget.normal_resume(root, events=events)
+        if resumed is not None:
+            visible = set(budget.scientific_steps(root, first, events=events))
+            steps = [number for number in steps if number in visible or number >= resumed['first_step']]
+        unavailable = budget.unavailable_consultation_steps(steps, events=events)
         for step in steps:
+            if step in unavailable:
+                continue
             record = _record(root, step)
             if (record / 'result-identity.json').exists():
                 handoff_state.read_sealed(root, step)

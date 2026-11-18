@@ -677,6 +677,42 @@ def test_first_host_terminal_collection_has_durable_wait_owner_before_crash(tmp_
     assert len(e.Records(config).calls())==1 and len(execution.records(root,1))==2
 
 
+def test_published_terminal_restarts_accounting_before_wake_without_provider_reads(tmp_path,composed_registry,monkeypatch):
+    from scidiscovery.research_loop import execution_authority as authority, managed_wait
+    root,_=standard_instance(tmp_path,monkeypatch,adaptive_batches=1)
+    config,call=stop_at_waiting(root);adapter=e.load(config);adapter.complete(call)
+    directory=e.Records(config).directory(call);settlements=[];wakes=[]
+    class PublicationCrash(BaseException):pass
+    def crash(config_,adapter_,call_,**options):
+        assert (directory/'execution-observation.json').exists()
+        raise PublicationCrash()
+    with monkeypatch.context() as patch:
+        patch.setattr(authority,'reconcile_resources',crash)
+        with pytest.raises(PublicationCrash):managed_wait.wait_and_wake(root,1)
+    observed=(directory/'execution-observation.json').read_bytes()
+    assert not (execution.origin(root,1)/'result-identity.json').exists()
+    def reconcile(config_,adapter_,call_,**options):
+        assert config_==config and call_==call and adapter_ is None
+        assert options['observation']==json.loads(observed)
+        settlements.append(call_)
+        # An accounting diagnostic cannot revoke this verified scientific
+        # terminal. The adapter-load failure itself is tested at its owner.
+        return dict(state='unavailable_reservation_retained',call_id=call_)
+    from scidiscovery.research_loop import continuation
+    with monkeypatch.context() as patch:
+        patch.setattr(authority,'reconcile_resources',reconcile)
+        patch.setattr(e,'load',lambda *args,**options:pytest.fail('Saved terminal queried or loaded its provider'))
+        patch.setattr(continuation,'wake_start',lambda root_,step,terminals:wakes.append(terminals))
+        managed_wait.wait_and_wake(root,1)
+        managed_wait.wait_and_wake(root,1)
+    assert settlements==[call,call] and wakes==[[e.proof(directory/'execution-observation.json')]]*2
+    assert (directory/'execution-observation.json').read_bytes()==observed
+    reply=run_cli(root);result=json.loads(reply.stdout)
+    assert reply.returncode==0 and result['status']=='finish',(reply.stdout,reply.stderr)
+    assert (c.workspace(root,1)/'work/launches').read_text()=='exec\nresume\n'
+    assert len(e.Records(config).calls())==1 and len(execution.records(root,1))==2
+
+
 def test_watchdog_prelaunch_failure_reenters_accepted_wake_and_seals(tmp_path,composed_registry,monkeypatch):
     from scidiscovery.research_loop import runtime
     root,_=standard_instance(tmp_path,monkeypatch,adaptive_batches=1)

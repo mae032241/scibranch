@@ -49,17 +49,26 @@ def test_public_technical_stop_has_no_private_native_identity_or_error_prose():
     assert continuation.technical_stop_from_facts(job,dict(outcome,native_started=True)) is None
 
 
-def prelaunch_instance(tmp_path, *, retained_home=False):
+def prelaunch_instance(tmp_path, *, retained_home=False, automatic_recovery=False):
     public=tmp_path/'public';public.mkdir()
     objective=public/'objective.md';objective.write_text('Retain the same immutable scientific assignment.')
     root=tmp_path/'instance'
     policy=None
+    launcher=[sys.executable,'-c','raise SystemExit(99)']
     if retained_home:
         home=tmp_path/'shared-native-home';home.mkdir()
         (home/'sentinel').write_text('public home fixture; no credentials')
         policy=dict(max_attempts=2,protocol='codex_exec_resume',usage_scope='turn',
             output_repair=True,output_only=True,native_home=str(home))
-    controller.prepare(root,objective,public,[sys.executable,'-c','raise SystemExit(99)'],
+        if automatic_recovery:
+            policy['automatic_recovery']=dict(initial_backoff_seconds=0,max_backoff_seconds=0)
+            # Automatic recovery is qualified only for the standard Codex
+            # launcher shape. This executable is never submitted by this test.
+            fake_codex=tmp_path/'codex'
+            fake_codex.write_text('#!'+sys.executable+'\nraise SystemExit(99)\n')
+            fake_codex.chmod(0o700)
+            launcher=[str(fake_codex)]
+    controller.prepare(root,objective,public,launcher,
         native_backend='codex' if retained_home else 'protocol',experiment_mode='external',
         max_tokens=1000,max_seconds=120,max_steps=5,model='no-model',reasoning_effort='high',
         search_policy=None,exploration_order_version=None,resume_policy=policy,
@@ -254,6 +263,214 @@ def test_native_launch_error_requires_direct_popen_non_submission(tmp_path,monke
     else:
         assert calls==[] and outcome['stop_reason']=='native_error_unknown'
         assert not native_recovery.never_started(outcome)
+
+
+def warm_repair_instance(tmp_path):
+    root,job,first=prelaunch_instance(tmp_path,retained_home=True)
+    original=c.read(first/'native-intent.json')
+    home=tmp_path/'shared-native-home'
+    transcript=home/'sessions/original.jsonl';transcript.parent.mkdir()
+    transcript.write_bytes(b'opaque native original\n')
+    info=transcript.stat()
+    session=dict(source='native_metadata_hooks',thread_id='retained-source-only',
+        home=str(home),workspace=str(c.workspace(root,1)),path=str(transcript),
+        identity=[info.st_dev,info.st_ino],offset=info.st_size)
+    meter=dict(input_tokens=5,cached_input_tokens=0,output_tokens=2)
+    c.write(first/'usage.json',meter)
+    report=budget.node_report(root,job,original,meter);report['usage_observed']=True
+    value=c.native_outcome(first)
+    value.update(native_started=True,returncode=0,terminal_observed=True,
+        cleanup='observed_group_cleaned',stop_reason=None,output_status='missing',
+        thread_id=session['thread_id'],native_backend='codex',
+        native_identity=dict(home=str(home),path=str(transcript),session=session),
+        native_thread_event=dict(type='thread.started',thread_id=session['thread_id']),
+        budget_slice=report,usage=dict(unknown_steps=[]),
+        metering=dict(coverage='terminal',has_observation=True,tokens=meter,
+            reporting_delay_unmeasured=False,inflight_usage_unknown=False))
+    c.write(first/'native-outcome.json',value)
+    accepted_budget.accept_terminal(root,1,first,meter=meter,unknown=False,metering=value['metering'])
+    request=continuation.output_request(root,1,first,inventory=None,source_attempt=0)
+    repair=first/'continuations/001'
+    intent=dict(step=1,attempt=1,continuation_kind='repair',context_mode='same_session',
+        task_ref=c.record_ref(root/'jobs/001.json'),
+        root_intent_ref=c.record_ref(first/'native-intent.json'),previous=execution.proof(first),
+        budget_slice=budget.accept_continuation(root,job,[first]),output_repair=request,
+        session=session,**profiles.binding(c.settings(root,job),job))
+    accepted_budget.accept_native(root,1,repair,intent)
+    return root,job,first,repair,transcript
+
+
+@pytest.mark.parametrize('failure',['direct_session','repair_session'])
+def test_runner_missing_warm_session_publishes_recoverable_same_scope_original(
+        tmp_path,monkeypatch,failure):
+    root,job,first,record,transcript=warm_repair_instance(tmp_path)
+    originals={path:path.read_bytes() for path in (first/'native-intent.json',
+        first/'native-outcome.json',first/'usage.json',record/'native-intent.json')}
+    transcript.unlink()
+    binding=c.record_ref(record/'native-intent.json')
+    identity=dict(task_ref=binding,boot_id=budget.clock_stamp()['boot_id'],
+        pid=2_000_000_000,start_ticks=1,pgid=2_000_000_000,sid=2_000_000_000,ppid=1)
+    monkeypatch.setattr(runtime,'_subreaper',lambda:None)
+    monkeypatch.setattr(runtime,'process_identity',lambda *args:identity)
+    monkeypatch.setattr(runtime,'process_matches',lambda *args:True)
+    monkeypatch.setattr(runtime,'_complete_clock',lambda *args:None)
+    monkeypatch.setattr(runtime,'_spawn',lambda *args:c.write(record/'watchdog-process.json',identity))
+    monkeypatch.setattr(native.subprocess,'Popen',lambda *args,**kwargs:pytest.fail('submitted missing session'))
+    original_validate_repair=continuation.validate_repair
+    if failure=='repair_session':
+        def validate_repair(*args,**kwargs):
+            # The real session consumer wraps this exact optional-file failure.
+            continuation.session(root,1,first,home=transcript.parents[1])
+        monkeypatch.setattr(continuation,'validate_repair',validate_repair)
+    with pytest.raises((FileNotFoundError,continuation.ResumeUnavailable)):
+        runtime._run(root,1,1)
+    outcome=c.native_outcome(record)
+    assert outcome['stop_reason']=='native_resume_session_unavailable'
+    assert native_recovery.never_started(outcome)
+    assert outcome['technical_diagnostic']['original_call_state']=='not_submitted'
+    assert outcome['technical_diagnostic']['code']=='resume_identity_unavailable'
+    assert outcome['thread_id'] is None and outcome['native_identity']==dict(path=None,session=None)
+    assert outcome['native_stream']==stream_binding(record/'native.jsonl')
+    assert (record/'native.jsonl').read_bytes()==b''
+    assert not (record/'usage.json').exists() and not (record/'native-process.json').exists()
+    # Let recovery validate the actual accepted repair, not the injected race.
+    monkeypatch.setattr(continuation,'validate_repair',original_validate_repair)
+    monkeypatch.setattr(runtime,'process_matches',lambda *args:False)
+    monkeypatch.setattr(runtime,'process_identity',lambda *args:(_ for _ in ()).throw(
+        ProcessLookupError(errno.ESRCH,'absent')))
+    stop=instance_control.status(root,live_feedback=False)['technical_stop']
+    assert stop['supported_actions']==['worker-resume'] and stop['after_interrupt'] is True
+    assert stop['new_context'] is True and stop['expected_attempt']==1
+    launches=[]
+    monkeypatch.setattr(runtime,'start',lambda *args:launches.append(args))
+    monkeypatch.setattr(native,'wait_native',lambda *args,**kwargs:dict(collected=True))
+    steps_before=budget.used_steps(root)
+    assert continuation.start(root,1,after_interrupt=True,new_context=True,expected_attempt=1,
+        native_intent_ref=stop['native_intent_ref'])==dict(collected=True)
+    successor=c.read(execution.record(root,1)/'native-intent.json')
+    assert successor['continuation_kind']=='reentry' and successor['context_mode']=='new_context'
+    assert successor['output_repair']==c.read(record/'native-intent.json')['output_repair']
+    assert successor.get('session') is None and successor['budget_slice']['previous_tokens']==7
+    assert successor['budget_slice']['previous_seconds']>=outcome['budget_slice']['advance_seconds']
+    assert launches==[(root,1,2)] and budget.used_steps(root)==steps_before
+    assert all(path.read_bytes()==raw for path,raw in originals.items())
+    assert execution.validate_records(root,1)==[first,record,execution.record(root,1)]
+
+
+@pytest.mark.parametrize('failure',['binding','metadata','immutable_source'])
+def test_resume_preflight_keeps_immutable_validation_failures_unsealed(tmp_path,monkeypatch,failure):
+    from scidiscovery.research_loop import backends
+    from scidiscovery.research_loop.native_usage import MetadataUnavailable
+    root,job,first,record,transcript=warm_repair_instance(tmp_path)
+    if failure=='immutable_source':
+        (first/'usage.json').unlink()
+        def invalid(*args,**kwargs):raise FileNotFoundError('immutable repair original')
+        monkeypatch.setattr(continuation,'validate_repair',invalid)
+    else:
+        def invalid(*args,**kwargs):
+            if failure=='binding':raise ValueError('Original native session binding changed')
+            raise MetadataUnavailable('worker_resume_metadata_unavailable')
+        monkeypatch.setattr(backends.Codex,'validate_resume_session',invalid)
+    with pytest.raises((ValueError,FileNotFoundError)):
+        native.run_native(root,1,1)
+    assert not (record/'native-outcome.json').exists()
+    assert not (record/'native.jsonl').exists()
+
+
+@pytest.mark.parametrize('format_fallback',[False,True])
+def test_accepted_automatic_missing_session_stops_before_submission_and_reenters_cold(
+        tmp_path,monkeypatch,format_fallback):
+    from scidiscovery.research_loop import backends
+    root,job,first=prelaunch_instance(tmp_path,retained_home=True,automatic_recovery=True)
+    home=tmp_path/'shared-native-home'
+    transcript=home/'sessions/original.jsonl';transcript.parent.mkdir()
+    transcript.write_bytes(b'opaque native original\n')
+    binding=stream_binding(transcript)
+    session=dict(source='native_metadata_hooks',thread_id='retained-source-only',
+        home=str(home),workspace=str(c.workspace(root,1)),path=str(transcript),
+        identity=binding['identity'],offset=binding['size_bytes'])
+    meter=dict(input_tokens=5,cached_input_tokens=0,output_tokens=2)
+    c.write(first/'usage.json',meter)
+    original=c.read(first/'native-intent.json')
+    report=budget.node_report(root,job,original,meter);report['usage_observed']=True
+    failure=native_recovery.classify(dict(type='turn.failed',error=dict(
+        code='invalid_json_schema',status=400,param='response_format')) if format_fallback else
+        dict(type='turn.failed',code='connection_error'))
+    c.write(first/'native-process.json',c.read(first/'runner-process.json'))
+    value=c.native_outcome(first)
+    value.update(native_started=True,returncode=1,terminal_observed=False,
+        cleanup='observed_group_cleaned',stop_reason='native_failure_event',native_failure=failure,
+        native_format_rejected=format_fallback,thread_id=session['thread_id'],native_backend='codex',
+        native_identity=dict(home=str(home),path=None if format_fallback else str(transcript),session=session),
+        native_thread_event=dict(type='thread.started',thread_id=session['thread_id']),
+        budget_slice=report,metering=dict(coverage='unknown',has_observation=True,tokens=meter),
+        execution_processes={name:c.record_ref(first/name)
+            for name in ('runner-process.json','native-process.json')})
+    c.write(first/'native-outcome.json',value)
+    accepted_budget.accept_terminal(root,1,first,meter=meter,unknown=True,metering=value['metering'])
+    monkeypatch.setattr(runtime,'process_matches',lambda *args:False)
+    monkeypatch.setattr(runtime,'start',lambda *args:None)
+    decision=continuation.automatic_decision(root,1)
+    assert decision['action']=='retry' and decision['startup_retry'] is False,decision
+    assert bool(decision.get('format_fallback')) is format_fallback
+    accepted=continuation.automatic_start(root,1,decision)
+    record=execution.record(root,1)
+    assert accepted['session']==session and accepted['continuation_kind']=='automatic_recovery'
+    originals={path:path.read_bytes() for path in (first/'native-intent.json',
+        first/'native-outcome.json',first/'usage.json',record/'native-intent.json')}
+    transcript.unlink()
+    identity=dict(task_ref=c.record_ref(record/'native-intent.json'),
+        boot_id=budget.clock_stamp()['boot_id'],pid=2_000_000_000,start_ticks=1,
+        pgid=2_000_000_000,sid=2_000_000_000,ppid=1)
+    monkeypatch.setattr(runtime,'_subreaper',lambda:None)
+    monkeypatch.setattr(runtime,'process_identity',lambda *args:identity)
+    monkeypatch.setattr(runtime,'process_matches',lambda *args:True)
+    monkeypatch.setattr(runtime,'_complete_clock',lambda *args:None)
+    monkeypatch.setattr(runtime,'_spawn',lambda *args:c.write(record/'watchdog-process.json',identity))
+    monkeypatch.setattr(native.subprocess,'Popen',lambda *args,**kwargs:pytest.fail('submitted missing session'))
+    with pytest.raises(FileNotFoundError):
+        runtime._run(root,1,1)
+    stopped=c.native_outcome(record)
+    assert stopped['stop_reason']=='native_resume_session_unavailable'
+    assert native_recovery.never_started(stopped)
+    assert stopped['technical_diagnostic']['original_call_state']=='not_submitted'
+    assert stopped['native_stream']==stream_binding(record/'native.jsonl')
+    assert (record/'native.jsonl').read_bytes()==b''
+    assert stopped['native_identity']==dict(path=None,session=None) and stopped['thread_id'] is None
+    monkeypatch.setattr(runtime,'process_matches',lambda *args:False)
+    monkeypatch.setattr(runtime,'process_identity',lambda *args:(_ for _ in ()).throw(
+        ProcessLookupError(errno.ESRCH,'absent')))
+    stop=instance_control.status(root,live_feedback=False)['technical_stop']
+    assert stop['supported_actions']==['worker-resume'] and stop['new_context'] is True
+    launches=[]
+    monkeypatch.setattr(runtime,'start',lambda *args:launches.append(args))
+    monkeypatch.setattr(native,'wait_native',lambda *args,**kwargs:dict(collected=True))
+    steps_before=budget.used_steps(root)
+    assert continuation.start(root,1,after_interrupt=True,new_context=True,expected_attempt=1,
+        native_intent_ref=stop['native_intent_ref'])==dict(collected=True)
+    successor=execution.record(root,1)
+    resumed=c.read(successor/'native-intent.json')
+    assert resumed['continuation_kind']=='reentry' and resumed['context_mode']=='new_context'
+    assert resumed.get('session') is None and resumed['budget_slice']['previous_tokens']==7
+    assert resumed['budget_slice']['previous_seconds']>=stopped['budget_slice']['advance_seconds']
+    assert launches==[(root,1,2)] and budget.used_steps(root)==steps_before
+    assert all(path.read_bytes()==raw for path,raw in originals.items())
+    monkeypatch.setattr(backends.Codex,'validate_resume_session',lambda *args:
+        pytest.fail('historical validation reopened mutable session'))
+    assert execution.validate_records(root,1)==[first,record,successor]
+    with pytest.raises(ValueError,match='requires its exact accepted original intent'):
+        continuation.validate_automatic(root,1,accepted,check_current_session=False)
+    changed=dict(accepted,session=dict(session,workspace='different-workspace'))
+    with pytest.raises(ValueError,match='changed its accepted original intent'):
+        continuation.validate_automatic(root,1,changed,accepted_intent=accepted,check_current_session=False)
+    changed_source=c.read(first/'native-outcome.json')
+    malformed=dict(session);malformed.pop('source')
+    changed_source['native_identity']=dict(changed_source['native_identity'],session=malformed)
+    c.write(first/'native-outcome.json',changed_source)
+    with pytest.raises(ValueError,match='changed its original session'):
+        execution.validate_records(root,1)
+    (first/'native-outcome.json').write_bytes(originals[first/'native-outcome.json'])
+    assert execution.validate_records(root,1)==[first,record,successor]
 
 
 def test_prelaunch_output_repair_reenters_exact_accepted_scope(tmp_path,monkeypatch):

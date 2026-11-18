@@ -383,8 +383,9 @@ def _complete_clock(root):
         pass  # A live controller owns accepted work and the clock transition.
 
 
-def _watchdog_prelaunch_outcome(root, job, record, intent, *, reason, error, settings):
-    """The runner stopped before calling the native owner, not an absent meter."""
+def _prelaunch_outcome(root, job, record, intent, *, reason, error, settings,
+        diagnostic_code):
+    """The owner positively stopped before submission, not an absent meter."""
     from .native_usage import stream_binding, transport_diagnostic
     from . import native
     from . import public_output
@@ -402,7 +403,7 @@ def _watchdog_prelaunch_outcome(root, job, record, intent, *, reason, error, set
         metering=dict(coverage='unknown',has_observation=False,tokens=meter),
         usage=native.usage(root),
         technical_diagnostic=transport_diagnostic(dict(phase='launch_or_declaration',
-            code='native_io_error' if reason=='watchdog_launch_failed' else 'launch_binding_mismatch',
+            code=diagnostic_code,
             original_call_state='not_submitted',thread_bound=False,turn_bound=False,
             public_error=dict(code=type(error).__name__,diagnostic=redact(
                 public_output.cleaner(root,settings)(str(error),2048))))))
@@ -448,8 +449,10 @@ def _run(root, step, attempt=0):
                 if not _bound_group_identity(watchdog,binding) or not process_matches(watchdog,binding):
                     raise RuntimeError('Local cleanup watchdog identity is unavailable; no native launch')
             except (OSError,ValueError,RuntimeError,KeyError,TypeError) as error:
-                _watchdog_prelaunch_outcome(root,job,record,intent,
-                    reason=reason,error=error,settings=settings)
+                _prelaunch_outcome(root,job,record,intent,
+                    reason=reason,error=error,settings=settings,
+                    diagnostic_code=('native_io_error' if reason=='watchdog_launch_failed'
+                        else 'launch_binding_mismatch'))
                 return
             with handoff_state.scope(root):
                 run_native(root, step, attempt)

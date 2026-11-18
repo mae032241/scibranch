@@ -315,7 +315,8 @@ def recoverable_source(outcome):
 
 
 PRELAUNCH_REASONS = frozenset({'native_metadata_unsupported', 'shared_input_view_unsupported',
-    'native_launch_failed','watchdog_launch_failed','watchdog_attach_failed'})
+    'native_launch_failed','watchdog_launch_failed','watchdog_attach_failed',
+    'native_resume_session_unavailable'})
 
 
 def never_started(outcome):

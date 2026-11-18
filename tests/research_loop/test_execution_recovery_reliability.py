@@ -444,19 +444,83 @@ def test_recorded_resume_only_cleans_saved_original_terminal_export(terminal_cod
 
 @pytest.mark.parametrize('existing',[False,True])
 def test_original_terminal_recovery_retries_exact_export_cleanup(terminal_code,fixed_code,monkeypatch,terminal_create_publication,existing):
+    from scidiscovery.research_loop import execution_authority as authority
     row=terminal_code();observed,tree,path=_terminal_recovery_subject(row,monkeypatch,existing=existing)
     originals={name:(row['directory']/name).read_bytes() for name in
         ('accepted.json','completed.json','submission.json','terminal.json','execution-observation.json')}
     fixed_code['cleaned'].clear()
+    reconciled=[];reconcile=authority.reconcile_resources
+    def accounting(config,adapter,call_id,**options):
+        assert config==row['config'] and adapter is None and call_id==row['accepted']['call_id']
+        assert options['observation']==observed
+        reconciled.append(call_id)
+        return reconcile(config,adapter,call_id,**options)
+    monkeypatch.setattr(authority,'reconcile_resources',accounting)
     monkeypatch.setattr(e,'record_observation',lambda *args,**options:pytest.fail('Saved terminal recovery queried its provider again'))
     assert execution_recovery.create(row['root'],row['job']['step'])['status']=='execution_recovered'
     assert not tree.exists() and fixed_code['cleaned']==[row['key']]
     saved=path.read_bytes()
     assert execution_recovery.create(row['root'],row['job']['step'])['status']=='execution_recovered'
     assert path.read_bytes()==saved
+    assert reconciled==[row['accepted']['call_id']]*2
     assert all((row['directory']/name).read_bytes()==raw for name,raw in originals.items())
     assert terminal_create_publication
     assert all(value['row']['call_id']==row['accepted']['call_id'] for _,value in terminal_create_publication)
+
+
+@pytest.fixture
+def saved_resource_accounting(tmp_path,monkeypatch):
+    """Accounting component over canonical files; no scientific grant or ledger is asserted."""
+    from scidiscovery.research_loop import budget,execution_authority as authority,qualification as q
+    root=tmp_path.resolve();call='0001-'+'d'*32;directory=root/'records/calls'/call
+    config=dict(host_execution_authority={'fixture':'already accepted host'},record_dir=str(root/'records'),
+        execution_interface=dict(public_capabilities=[dict(key='execution_resource_usage',
+            schema_id='scidiscovery.execution-resource-usage.v1')]))
+    reservation=dict(path='reserved-original.json')
+    q._save(root,directory/'accepted.json',dict(execution_reservation=reservation,
+        execution_authority={'fixture':'separate permission boundary'},execution_target={},prepared={}))
+    observed=dict(call_id=call,status='known_success')
+    observation_ref=q._save(root,directory/'execution-observation.json',observed)
+    state=dict(settled_observation=None,actual={});settled=[]
+    monkeypatch.setattr(authority.experiment_client,'root_for_configuration',lambda *args,**options:root)
+    monkeypatch.setattr(authority,'_host_context',lambda config_:(root,None,None))
+    monkeypatch.setattr(authority,'host_secret',lambda root_:b'component-only')
+    monkeypatch.setattr(authority,'_permit',lambda *args:None)
+    monkeypatch.setattr(budget,'bind_execution',lambda *args,**options:reservation)
+    monkeypatch.setattr(budget,'execution_reservation',lambda *args:dict(state))
+    def settle(root_,**options):
+        assert root_==root and options['reservation']==reservation
+        assert options['observation']==observation_ref
+        settled.append(options);state.update(settled_observation=options['observation'],actual=options['consumed'])
+    monkeypatch.setattr(budget,'settle_execution',settle)
+    return config,call,observed,state,settled
+
+
+def test_cached_resource_settlement_measures_once_and_reuses_exact_original(saved_resource_accounting,monkeypatch):
+    from scidiscovery.research_loop import execution_authority as authority
+    config,call,observed,state,settled=saved_resource_accounting;loaded=[];measured=[]
+    class Adapter:
+        def resource_consumption(self,call_id):
+            measured.append(call_id);return dict(wall_time_seconds=2,max_storage_bytes=17)
+    def load(config_):
+        assert config_==config;loaded.append(config_);return Adapter()
+    monkeypatch.setattr(e,'load',load)
+    first=authority.reconcile_resources(config,None,call,observation=observed)
+    assert first['state']=='actual' and first['actual']==dict(wall_time_seconds=2,max_storage_bytes=17)
+    second=authority.reconcile_resources(config,None,call,observation=observed)
+    assert second==first and len(loaded)==1 and measured==[call] and len(settled)==1
+
+
+def test_cached_resource_adapter_failure_retains_reservation_and_diagnostic(saved_resource_accounting,monkeypatch):
+    from scidiscovery.research_loop import execution_authority as authority
+    config,call,observed,state,settled=saved_resource_accounting
+    def unavailable(config_):raise OSError('fixture original adapter unavailable')
+    monkeypatch.setattr(e,'load',unavailable)
+    result=authority.reconcile_resources(config,None,call,observation=observed)
+    assert result['state']=='unavailable_reservation_retained' and not settled
+    assert state==dict(settled_observation=None,actual={})
+    diagnostic=c.read(Path(config['record_dir']).parent/result['diagnostic']['path'])
+    assert diagnostic['call_id']==call and 'fixture original adapter unavailable' in diagnostic['reason']
 
 
 def test_original_terminal_recovery_cleanup_failure_keeps_fact_and_retries(terminal_code,fixed_code,monkeypatch,terminal_create_publication):

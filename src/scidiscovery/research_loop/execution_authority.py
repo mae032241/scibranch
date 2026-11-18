@@ -1020,7 +1020,14 @@ def reconcile_resources(config, adapter, call_id, *, observation=None, operation
         declarations = [item for item in config['execution_interface'].get('public_capabilities', [])
                         if item.get('key') == 'execution_resource_usage'
                         and item.get('schema_id') == 'scidiscovery.execution-resource-usage.v1']
-        if len(declarations) != 1 or not callable(getattr(adapter, 'resource_consumption', None)):
+        if len(declarations) != 1:
+            raise ValueError('Trusted native resource projection is unavailable; reservation retained')
+        # Saved terminal evidence survives an unavailable provider. Load only
+        # when this exact observation still needs a resource measurement, and
+        # retain the reservation/diagnostic if loading fails.
+        if adapter is None:
+            adapter = e.load(config)
+        if not callable(getattr(adapter, 'resource_consumption', None)):
             raise ValueError('Trusted native resource projection is unavailable; reservation retained')
         consumed = adapter.resource_consumption(call_id)
         budget.settle_execution(root, reservation=reservation,

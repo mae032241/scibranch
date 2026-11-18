@@ -277,7 +277,7 @@ def validate_records(root, step):
             continuation.validate_automatic(root, step, intent, prior_record=result[-1],
                 prior_intents=list(result_intents), accepted_intent=accepted['intent'],
                 settings=settings, job=job, final_boundary=_boundary_for(result_intents[-1]),
-                author_verified=selected_verified)
+                author_verified=selected_verified,check_current_session=False)
         if kind == 'reentry':
             prior=result[-1]
             saved=continuation.interruption(root,job,prior)

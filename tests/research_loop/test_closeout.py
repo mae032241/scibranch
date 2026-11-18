@@ -223,3 +223,140 @@ def test_dead_promote_leader_with_live_child_blocks_confirm_admission(tmp_path):
                 time.sleep(.01)
             try:os.waitpid(child_id['pid'],os.WNOHANG)
             except ChildProcessError:pass
+
+
+def closed_advice_chain(tmp_path, *, configure=None):
+    """Accepted missing advice between two real, deterministically sealed W nodes."""
+    from scidiscovery.research_loop import accepted_budget
+    from test_consultation_continuity import _failed_optional_advice, _optional_close_facts
+    from test_history_handoff import finish
+    root, settings, job, record, worker = _failed_optional_advice(tmp_path, 'A')
+    assert controller._unavailable_consultation_route(root, settings, 1, worker,
+        job=job, record=record, **_optional_close_facts(root, record),
+        reason='automatic_recovery_attempt_limit')
+    receipt = accepted_budget.unavailable_consultation(root, head=accepted_budget.read(root))
+    route = receipt['route']['route']
+    if configure is not None:
+        configure(root)
+    c.build_job(root, 3, 'W', route['parents'], instruction=route['instruction'])
+    finish(root, 3, 'W', route['parents'], files=({'train.py':'def train(train_df, val_df): return None\n'}
+        if configure is not None else None))
+    c.write(root/'host-started.json', budget.clock_stamp())
+    return root
+
+
+def test_unavailable_advice_keeps_initial_final_history_and_resume_cursor(tmp_path, monkeypatch):
+    from scidiscovery.research_loop import backends, history
+    from test_final_a_completion_contract import complete
+    root = closed_advice_chain(tmp_path)
+    sources = history.source_sequence(root, 4)
+    assert [job['step'] for job, _, _, _ in sources] == [1, 3]
+    refs = [dict(step=job['step'], seal_ref=seal) for job, _, _, seal in sources]
+    route = controller._route(root, 3, 'W', c.read(root/'native-evidence/003/result.json'),
+        c.read(root/'jobs/003.json'), None, 3)
+    cursor = dict(controller._route_payload(route), source_refs=refs)
+    begin = budget.begin_closeout(root, 3, 4, 'fixture shared budget exhausted',
+        final_only=True, resume_cursor=cursor)
+    calls = []
+    def final_return(actual_root, step, attempt=0):
+        assert actual_root == root and attempt == 0
+        calls.append(step)
+        job = c.read(root/'jobs'/f'{step:03d}.json')
+        record = c.host_record(c.workspace(root, step))
+        _, outcome = complete(root, job, c.read(record/'native-intent.json'))
+        backend = backends.selected(c.settings(root, job))
+        outcome['native_backend'] = backend.name
+        outcome['metering']['source'] = backend.terminal_source
+        c.write(record/'usage-observation.json', outcome['metering'])
+        c.write(record/'native-outcome.json', outcome)
+    monkeypatch.setattr(runtime, 'start', final_return)
+    result = controller.run(root)
+    assert result['status'] == 'final_a_completed', result
+    assert calls == [4]
+    final_job = c.read(root/'jobs/004.json')
+    assert final_job['final_only'] and final_job['final_report']['source_cutoff'] == 3
+    assert final_job['direct_refs'][0]['path'] == 'inputs/parents/003/conclusion.json'
+    budget.amend(root, max_tokens=20000, authorization_note='Explicitly restore the retained route')
+    budget.resume_final(root, begin, 5)
+    assert budget.scientific_steps(root, 5) == [1, 3]
+    assert [job['step'] for job, _, _, _ in history.source_sequence(root, 5)] == [1, 3]
+
+
+def test_cli_export_keeps_science_after_unavailable_advice(tmp_path, capsys):
+    from scidiscovery.research_loop import cli
+    root = closed_advice_chain(tmp_path)
+    assert cli.main(['closeout', '--root', str(root), '--export-only']) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result['status'] == 'exported_unsubmitted'
+    assert result['source_cutoff'] == 3
+    assert result['last_step'] == 3
+    assert not (root/'native-evidence/002/result-identity.json').exists()
+
+
+def test_direct_delivery_catalogue_keeps_members_after_unavailable_advice(tmp_path, monkeypatch):
+    from scidiscovery.research_loop import configuration_updates as updates
+    from test_configuration_updates import candidate_original, delivery_declaration, delivery_observer
+    from test_direct_delivery_final import publish
+    declaration = delivery_declaration(tmp_path)
+    def configure(root):
+        document = updates.status(root)['configuration']
+        document['delivery'] = declaration
+        document['policies']['history_observer'] = delivery_observer()
+        updates.submit(root, document)
+        candidate_original(root, 3)
+    root = closed_advice_chain(tmp_path, configure=configure)
+    route = controller._route(root, 3, 'W', c.read(root/'native-evidence/003/result.json'),
+        c.read(root/'jobs/003.json'), None, 3)
+    job = c.build_job(root, 4, 'A', route.parents, instruction=route.instruction,
+        evidence_return=route.evidence_return)
+    publish(root, job, action='deliver', recommendation='run-1')
+    monkeypatch.setattr(controller, '_run_closeout', lambda actual_root: budget.closeout_state(actual_root)['begin'])
+    begin = controller._terminal_route(root, updates.current(root), 4,
+        c.read(root/'native-evidence/004/result.json'), 'A', source_job=job)
+    assert begin['mode'] == 'model' and begin['authorization_step'] == 4
+    assert [row['step'] for row in begin['delivery_sources']['source_nodes']] == [1, 3, 4]
+
+
+def test_manual_export_crosses_only_final_gap_bound_to_accepted_resume(tmp_path):
+    from scidiscovery.research_loop import history
+    from test_direct_delivery_final import publish
+    root = closed_advice_chain(tmp_path)
+    sources = history.source_sequence(root, 4)
+    route = controller._route(root, 3, 'W', c.read(root/'native-evidence/003/result.json'),
+        c.read(root/'jobs/003.json'), None, 3)
+    refs = [dict(step=job['step'], seal_ref=seal) for job, _, _, seal in sources]
+    cursor = dict(controller._route_payload(route), source_refs=refs)
+    begin = budget.begin_closeout(root, 3, 4, 'fixture final boundary',
+        final_only=True, resume_cursor=cursor)
+    c.build_job(root, 4, 'A', [3], final_report=dict(source_cutoff=3, stopped_original=None))
+    budget.amend(root, max_tokens=20000, authorization_note='Restore the exact retained route')
+    budget.resume_final(root, begin, 5)
+    job = c.build_job(root, 5, 'A', route.parents, instruction=route.instruction,
+        evidence_return=route.evidence_return)
+    publish(root, job)
+    assert not (root/'native-evidence/004/result-identity.json').exists()
+    assert budget.scientific_steps(root, 6) == [1, 3, 5]
+    result = controller.closeout(root, export_only=True)
+    assert result['status'] == 'exported_unsubmitted'
+    assert result['source_cutoff'] == 5
+
+
+def test_unsealed_ordinary_gap_still_blocks_closeout_and_cursor(tmp_path):
+    from scidiscovery.research_loop import history
+    from test_configuration_updates import instance
+    from test_history_handoff import finish
+    root = instance(tmp_path)
+    finish(root, 1, 'W', [])
+    c.build_job(root, 2, 'A', [1])
+    # Missing ordinary science is included, never treated as optional advice.
+    assert budget.scientific_steps(root, 3) == [1, 2]
+    with pytest.raises((FileNotFoundError, ValueError)):
+        history.source_sequence(root, 3)
+    events, _ = budget._events(root)
+    cursor = dict(role='A', parents=[1], instruction='Retain original gap', evidence_return=None,
+        correction_request=None, author_correction=None,
+        source_refs=[dict(step=1, seal_ref=c.record_ref(root/'native-evidence/001/result-identity.json'))])
+    with pytest.raises(ValueError, match='exact declared sequence'):
+        budget.require_cursor_eligibility(root, cursor, 3, events)
+    result = controller.closeout(root, export_only=True)
+    assert result['source_cutoff'] == 1

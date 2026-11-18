@@ -313,6 +313,7 @@ def wait_and_wake(root,step):
     value=validate(root,job,record)
     from . import continuation
     from . import execution_wait_monitor
+    accounting_checked=set()
     while True:
         terminals=[];has_pending=False;states={}
         for item in value['calls']:
@@ -321,6 +322,8 @@ def wait_and_wake(root,step):
             if path.exists():
                 observed=c.read(path)
                 e.verify_observation(observed,lambda proof:Path(proof['path']),interface=config['execution_interface'])
+                if path not in accounting_checked:
+                    e.reconcile_verified_observation(config,None,accepted['call_id'],observed)
             else:
                 if not config['execution_interface']['capabilities']['query']:
                     states[accepted['call_id']]='unknown'
@@ -368,6 +371,9 @@ def wait_and_wake(root,step):
                         public_error=dict(call_id=accepted['call_id'],code='terminal_observation_unverified',
                             diagnostic='The reported terminal state has no verified original terminal result and retained output receipts. Preserve the same call and its unconfirmed result; never resubmit it.'))
                     return
+            # A restart retries accounting. Waiting for another original in
+            # this invocation need not remeasure or repeat diagnostics.
+            accounting_checked.add(path)
             if handoff_action(observed['status'],original_bound=True,query=config['execution_interface']['capabilities']['query'],
                     wake_authorized=True,terminal_verified=True)!='consume_terminal':
                 _end_unresolved_wait(root,job,record,'managed_execution_terminal_unverified',states=states,

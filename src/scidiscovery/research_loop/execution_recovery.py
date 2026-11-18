@@ -482,11 +482,11 @@ def create(root,step):
             indexed=state.row(f'execution-recovery/{step:03d}/{row["call_id"]}')
             if indexed is None or indexed['ref']!=ref:
                 _publish_fact(root,state,step,row['call_id'],ref,c.read(path))
-            observed=directory/'execution-observation.json'
-            if observed.exists():e._cleanup_terminal_code_export(config,row['call_id'],c.read(observed))
+            e.reconcile_saved_observation(config,None,row['call_id'])
             continue
         retired=e.retirement(config,row['call_id'])
-        if retired is None and not (directory/'execution-observation.json').exists():
+        saved_observation=(directory/'execution-observation.json').exists()
+        if retired is None and not saved_observation:
             if not config['execution_interface']['capabilities']['query']:
                 unresolved.append(row['call_id'])
                 public_errors.append(dict(call_id=row['call_id'],public_error=dict(code='original_query_unavailable',
@@ -509,8 +509,7 @@ def create(root,step):
         from . import accepted_budget
         _publish_fact(root,accepted_budget.read(root),step,row['call_id'],ref,value)
         created.append(ref)
-        observed=directory/'execution-observation.json'
-        if observed.exists():e._cleanup_terminal_code_export(config,row['call_id'],c.read(observed))
+        if saved_observation:e.reconcile_saved_observation(config,None,row['call_id'])
     return dict(status='execution_recovered' if created and not unresolved else 'execution_recovery_pending',
         recovered=len(created),unresolved=len(unresolved),unresolved_calls=public_errors,qualification='Original execution or permanent non-submission facts only; old scientific conclusions and reservation counts are unchanged.')
 

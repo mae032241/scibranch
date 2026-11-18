@@ -1981,10 +1981,15 @@ def _saved_observation(config, adapter, call_id, path, *, operation_context, ver
     if not path.exists():return None
     value=json.loads(read(path));verify_observation(value,lambda item:Path(item['path']),
         interface=config['execution_interface'],context=operation_context,verify_files=verify_files)
-    from . import execution_authority
-    execution_authority.reconcile_resources(config,adapter,call_id,observation=value,operation_context=operation_context)
-    _cleanup_terminal_code_export(config,call_id,value)
+    reconcile_verified_observation(config,adapter,call_id,value,operation_context=operation_context)
     return value
+
+
+def reconcile_verified_observation(config, adapter, call_id, observation, *, operation_context=None):
+    """Finish accounting and cleanup for the owner's already accepted terminal."""
+    from . import execution_authority
+    execution_authority.reconcile_resources(config,adapter,call_id,observation=observation,operation_context=operation_context)
+    _cleanup_terminal_code_export(config,call_id,observation)
 
 
 @_configuration_effect
@@ -2109,9 +2114,7 @@ def record_observation(config, adapter, call_id, *, collected=None, operation_co
             if json.loads(read(path))!=value:raise IntegrityError('Frozen execution observation changed')
         else:write(path,value,root=storage_root,policy=config.get('storage_policy'),context=operation_context)
     records.live_status(call_id,status,accepted=accepted,public_result=value['public_result'])
-    from . import execution_authority
-    execution_authority.reconcile_resources(config,adapter,call_id,observation=value,operation_context=operation_context)
-    _cleanup_terminal_code_export(config,call_id,value)
+    reconcile_verified_observation(config,adapter,call_id,value,operation_context=operation_context)
     return value
 
 

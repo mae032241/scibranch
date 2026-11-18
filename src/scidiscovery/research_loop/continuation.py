@@ -592,6 +592,30 @@ def _automatic_session_from_facts(root, step, outcome, *, original, policy):
         home=identity.get('home'),session_path=identity.get('path'),identity_proof=False)
 
 
+def _accepted_automatic_session(outcome, *, original, backend):
+    """Project retained identity only; exact ledger acceptance owns qualification.
+
+    The caller must already match the complete accepted automatic intent.
+    Session files are mutable transport context, not historical chain evidence.
+    """
+    identity=outcome.get('native_identity') or {}
+    retained=original.get('session') or {}
+    if (identity.get('session') is None and retained
+            and outcome.get('thread_id')==retained.get('thread_id')):
+        return retained
+    value=identity.get('session')
+    if not isinstance(value,dict):
+        raise ResumeUnavailable('worker_resume_metadata_unavailable')
+    locator=identity.get('path')
+    if (not isinstance(outcome.get('thread_id'),str) or not outcome['thread_id']
+            or value.get('thread_id')!=outcome['thread_id']
+            or identity.get('home')!=value.get('home') or not isinstance(identity.get('home'),str)
+            or locator is not None and locator!=value.get('path')):
+        raise ValueError('Accepted automatic recovery source session identity changed')
+    backend.validate_session_event(outcome.get('native_thread_event'),outcome['thread_id'])
+    return value
+
+
 _AUTHOR_SCOPE_FIELDS = (
     'author_closeout',
     'author_closeout_facts',
@@ -943,10 +967,12 @@ def _automatic_new_context_scope(job, original, *, root=None, paths=None, settin
 
 def validate_automatic(root, step, intent, *, prior_record=None, prior_intents=None, inventory=None,
         accepted_intent=None, settings=None, job=None, final_boundary=None, author_verified=None,
-        repair_projection=_UNSET):
+        repair_projection=_UNSET, check_current_session=True):
     from . import author_closeout, native_recovery
     if accepted_intent is not None and intent != accepted_intent:
         raise ValueError('Automatic recovery changed its accepted original intent')
+    if not check_current_session and accepted_intent is None:
+        raise ValueError('Historical automatic recovery requires its exact accepted original intent')
     request = intent.get('automatic_recovery')
     if settings is None:
         settings = configuration_updates.for_step(root, step)
@@ -1034,8 +1060,14 @@ def validate_automatic(root, step, intent, *, prior_record=None, prior_intents=N
     if work_request is not None:
         expected = native_recovery.work_decision(limits, used, session_available=bool(intent.get('session')))
     elif format_fallback:
-        try:_automatic_session(root,step,prior_record,outcome);available=True
-        except ResumeUnavailable:available=False
+        if intent == accepted_intent:
+            # This exact admission already bound its session availability.
+            # Re-arbitrating after mutable session cleanup would replace its
+            # accepted request before the launch-boundary check can stop it.
+            available=bool(intent.get('session'))
+        else:
+            try:_automatic_session(root,step,prior_record,outcome);available=True
+            except ResumeUnavailable:available=False
         expected = native_recovery.format_decision(limits, used, session_available=available,
             already_fallback=any((item.get('automatic_recovery') or {}).get('format_fallback') for item in prior_intents))
     else:
@@ -1085,7 +1117,13 @@ def validate_automatic(root, step, intent, *, prior_record=None, prior_intents=N
     else:
         if 'repair_source_projection' in intent:
             raise ValueError('Same-session automatic recovery cannot bind a repair source projection')
-        if intent.get('session') != _automatic_session(root, step, prior_record, outcome):
+        if check_current_session:
+            expected_session=_automatic_session(root, step, prior_record, outcome)
+        else:
+            from . import backends
+            expected_session=_accepted_automatic_session(outcome,original=prior_intent,
+                backend=backends.selected(settings))
+        if intent.get('session') != expected_session:
             raise ValueError('Automatic recovery changed its original session')
 
 
@@ -2000,7 +2038,8 @@ def _accepted_repair_request(root, step, intent, prior, *, accepted_record=None)
     return request
 
 
-def validate_repair(root, step, intent, *, prior_record=None, prior_intents=None, verify_task=True, inventory=None):
+def validate_repair(root, step, intent, *, prior_record=None, prior_intents=None, verify_task=True, inventory=None,
+        accepted_intent=None, check_current_session=True):
     from . import author_closeout
     request = intent.get('work_repair') or intent.get('output_repair')
     if request is None:
@@ -2018,7 +2057,8 @@ def validate_repair(root, step, intent, *, prior_record=None, prior_intents=None
         and request.get('source_attempt') == attempt - 1
     )
     if automatic_work:
-        validate_automatic(root, step, intent, prior_record=prior_record, prior_intents=prior_intents, inventory=inventory)
+        validate_automatic(root, step, intent, prior_record=prior_record, prior_intents=prior_intents,
+            inventory=inventory,accepted_intent=accepted_intent,check_current_session=check_current_session)
         return
     if kind in {'automatic_recovery', 'reentry'}:
         if intent.get('work_repair') is None and not policy.get('output_repair', False):
@@ -2110,9 +2150,16 @@ def validate_repair_chain(root, step, chain):
         if intent.get('output_repair') is not None or intent.get('work_repair') is not None:
             # execution.records already verified task/attempt/previous identities.
             # Avoid terminal -> scientific projection -> terminal recursion.
+            historical={}
+            if (intent.get('continuation_kind')=='automatic_recovery'
+                    and intent.get('work_repair') is not None):
+                from . import accepted_budget
+                accepted=accepted_budget.native_attempt(root,step,record)
+                if accepted is None:raise ValueError('Automatic recovery has no accepted budget original')
+                historical=dict(accepted_intent=accepted['intent'],check_current_session=False)
             validate_repair(root, step, intent, prior_record=chain[number - 1],
                 prior_intents=[c.read(c.regular(path / 'native-intent.json')) for path in chain[:number]],
-                verify_task=False)
+                verify_task=False,**historical)
 
 
 def validate_fragment_chain(root, step, chain):

@@ -1453,6 +1453,9 @@ def load_source_sequence_from_facts(root, before_step, *, source_facts, base, he
                 sources=[source for source in sources if source.step<=source_cutoff or source.step in extra_steps]
             elif extra_steps:
                 raise ValueError('Ordinary history cannot skip scientific originals')
+        omitted = budget.unavailable_consultation_steps(
+            [source.step for source in sources if not source.inherited], events=events)
+        sources = [source for source in sources if source.step not in omitted]
         resume = budget.normal_resume(root, before_step, events=events)
         if resume is not None:
             steps = budget.scientific_steps(root, before_step, resume=resume, events=events)
@@ -1464,7 +1467,7 @@ def load_source_sequence_from_facts(root, before_step, *, source_facts, base, he
         return [selected(source.step) for source in sources]
     sources = []
     resume = budget.normal_resume(root,before_step,events=events)
-    normal_steps = budget.scientific_steps(root,before_step,resume=resume,events=events) if resume is not None else list(range(1,before_step))
+    normal_steps = budget.scientific_steps(root,before_step,resume=resume,events=events)
     if source_cutoff is None:
         steps = normal_steps
         if extra_steps:

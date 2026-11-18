@@ -167,7 +167,11 @@ def _local_directory(spec, *, root=None):
 
 
 def _adapter(root, job=None, *, context=None):
-    spec = (_settings(root, job).get('delivery_policy') or {}).get('adapter')
+    return _adapter_from_settings(root, _settings(root, job), context=context)
+
+
+def _adapter_from_settings(root, settings, *, context=None):
+    spec = (settings.get('delivery_policy') or {}).get('adapter')
     if spec is None:
         raise DeliveryUnresolved('delivery_adapter_unavailable')
     if spec.get('readonly_inputs_version') != 1:
@@ -178,7 +182,7 @@ def _adapter(root, job=None, *, context=None):
         _file(proof['path'])
     _file(spec['adapter'])
     from . import storage_policy as storage
-    inventory = storage.Inventory(_settings(root, job).get('storage_policy'), context=context)
+    inventory = storage.Inventory(settings.get('storage_policy'), context=context)
     for proof in spec['inputs']:
         if 'invoked_path' in proof and Path(proof['invoked_path']).resolve() != Path(proof['path']):
             raise ValueError('Frozen executable or input path now names another original')
@@ -211,13 +215,13 @@ def catalogue_sources(root, source_nodes, *, job=None):
     The complete bounded directory is readable in the A workspace. A resolver is
     called only for a selected ID, so historical objects cannot crowd it out.
     """
-    return _catalogue_sources(root,source_nodes,job=job)
+    return _catalogue_sources(root,source_nodes,settings=_settings(root, job))
 
 
-def _catalogue_sources(root, source_nodes, *, job=None):
+def _catalogue_sources(root, source_nodes, *, settings):
     from .protocol import require_current
     require_current(root)
-    _adapter(root, job)
+    _adapter_from_settings(root, settings)
     items, known = [], set()
     for receipt in source_nodes:
         source_job, _, seal, seal_sha = history._source(root, receipt['step'])
@@ -240,7 +244,7 @@ def _catalogue_sources(root, source_nodes, *, job=None):
 
 def rebind_sources(root, refs, *, job=None):
     """Rebuild a branch catalogue from exact source seals, without old effects."""
-    return _catalogue_sources(root, refs['source_nodes'], job=job) if refs is not None else None
+    return _catalogue_sources(root, refs['source_nodes'], settings=_settings(root, job)) if refs is not None else None
 
 
 def candidate_source_nodes(root, job, candidate_id):
