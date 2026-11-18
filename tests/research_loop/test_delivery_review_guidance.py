@@ -92,6 +92,7 @@ def test_prepared_current_preserves_worker_led_roles(tmp_path,role,backend_name)
     assert job['research_strategy_version']==c.settings(root)['research_strategy_version']==3
     assert job['native_role_instruction']==guidance.ADVISORY_WORKER_FIRST[role]
     assert prompt.count(guidance.ADVISORY_WORKER_FIRST[role])==1
+    assert 'If evaluation samples influenced feature selection' not in task.get('role_contract','')
     if role=='A':
         assert 'Return next_action continue_w with decision_request null' in task['role_contract']
         assert 'productive deepening' in task['role_contract']
@@ -119,6 +120,12 @@ def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backen
     assert 'requested current scientific estimate' in task['role_contract']
     assert 'delivery does not certify that a quality target was met' in task['role_contract']
     assert 'Preserve explicit hard requirements' in task['role_contract']
+    evaluation_guidance=('If evaluation samples influenced feature selection, model selection or tuning, treat the '
+        'score as a conditional diagnostic. Use continue_w for one discriminating independent check only if it could '
+        'change candidate or delivery choice and the original budget and existing bounded correction allow it.')
+    assert evaluation_guidance in task['role_contract']
+    assert task['role_contract']==first['role_purpose_instruction']
+    assert 'Read science-task.json and the inputs it names' in prompt
     assert 'one' in task['delivery_selection'] and 'decision_request' in task['delivery_selection']
     request_shape='decision_request {decision: candidate|mechanism|compliance, question, change_criterion}'
     nonblank='a nonblank question and change_criterion'
@@ -145,12 +152,15 @@ def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backen
     assert schema['properties']['search_plan']==dict(type='null')
     assert 'within the remaining original budget' in task['role_contract']
     assert 'widen the research or consult other roles' in task['role_contract']
+    assert evaluation_guidance not in task['role_contract']
     assert 'The research goals are unchanged.' not in prompt+instruction and 'revise_h: ask H' not in task['stage_response']
     correction_return(root,correction)
     final=reviewed(root,4,3,1)
     task=c.read(c.workspace(root,4)/'science-task.json')
-    _,_,schema=native.render_scientific_request(final,task,{},backend_name=backend_name,
+    prompt,_,schema=native.render_scientific_request(final,task,{},backend_name=backend_name,
         instruction_transport='prompt')
+    assert evaluation_guidance in task['role_contract']
+    assert 'Read science-task.json and the inputs it names' in prompt
     assert set(schema['properties']['next_action']['enum'])=={'deliver','finish','resume_research'}
     assert 'continue_w' not in schema['properties']['next_action']['enum']
     assert 'The one bounded correction has been used; resume_research remains available.' in task['delivery_selection']
@@ -241,6 +251,7 @@ def test_protected_current_can_reject_nonempty_inventory_without_new_work(tmp_pa
     assert set(schema['properties']['next_action']['enum'])=={'deliver','finish'}
     assert 'you may decline all of them' in task['role_contract'] and 'A candidate being available is not a reason to deliver it' in task['role_contract']
     assert 'without starting a new role, audit or experiment' in prompt
+    assert 'If evaluation samples influenced feature selection' not in task['role_contract']
     assert 'continue_w' not in schema['properties']['next_action']['enum']
     assert 'resume_research' not in schema['properties']['next_action']['enum']
     raw=tmp_path/'science-output.json'
