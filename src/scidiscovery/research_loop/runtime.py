@@ -383,34 +383,74 @@ def _complete_clock(root):
         pass  # A live controller owns accepted work and the clock transition.
 
 
+def _watchdog_prelaunch_outcome(root, job, record, intent, *, reason, error, settings):
+    """The runner stopped before calling the native owner, not an absent meter."""
+    from .native_usage import stream_binding, transport_diagnostic
+    from . import native
+    from . import public_output
+    from scidiscovery.plugin_runtime.diagnostics import redact
+    # Exclusive creation preserves any unexpected original instead of erasing
+    # evidence to manufacture an empty stream.
+    (record/'native.jsonl').open('xb').close()
+    meter=dict(input_tokens=0,cached_input_tokens=0,output_tokens=0)
+    outcome=dict(native_started=False,
+        returncode=None,terminal_observed=False,native_activity_observed=False,
+        thread_id=None,native_thread_event=None,native_failure=None,cleanup=None,
+        stop_reason=reason,native_stream=stream_binding(record/'native.jsonl'),
+        native_identity=dict(path=None,session=None),
+        shared_inputs=dict(enforcement='not_started'),
+        metering=dict(coverage='unknown',has_observation=False,tokens=meter),
+        usage=native.usage(root),
+        technical_diagnostic=transport_diagnostic(dict(phase='launch_or_declaration',
+            code='native_io_error' if reason=='watchdog_launch_failed' else 'launch_binding_mismatch',
+            original_call_state='not_submitted',thread_bound=False,turn_bound=False,
+            public_error=dict(code=type(error).__name__,diagnostic=redact(
+                public_output.cleaner(root,settings)(str(error),2048))))))
+    if intent.get('budget_slice') is not None:
+        report=budget.node_report(root,job,intent,meter)
+        report['usage_observed']=False
+        outcome['budget_slice']=report
+    contracts.write(record/'native-outcome.json',outcome)
+
+
 @owner_effect
 def _run(root, step, attempt=0):
     from .protocol import require_current
     require_current(root)
     from . import contracts as _contracts
-    require_current(root,_contracts.read(_contracts.regular(Path(root)/'jobs'/f'{step:03d}.json')))
+    job=_contracts.read(_contracts.regular(Path(root)/'jobs'/f'{step:03d}.json'))
+    require_current(root,job)
     record = execution.record(root, step, attempt)
     with _runner_lease(record):
-        contracts.settings(root)
+        settings=contracts.settings(root)
         binding = execution.identity(root, step, attempt)
-        if contracts.read(record / 'native-intent.json').get('task_ref') != contracts.record_ref(root / 'jobs' / f'{step:03d}.json'):
+        intent=contracts.read(record / 'native-intent.json')
+        if intent.get('task_ref') != contracts.record_ref(root / 'jobs' / f'{step:03d}.json'):
             raise ValueError('Runner task binding changed')
         if any((record / name).exists() for name in
                ('runner-process.json', 'native-process.json', 'native-outcome.json')):
             raise RuntimeError('Original runner identity is retained; refusing duplicate execution')
         _subreaper()
         contracts.write(record / 'runner-process.json', process_identity(os.getpid(), binding))
-        _spawn(root, step, 'watchdog', attempt)
-        ready_until = time.monotonic() + 5
-        while not (record / 'watchdog-process.json').exists():
-            if time.monotonic() >= ready_until:
-                raise RuntimeError('Local cleanup watchdog did not attach; no native launch')
-            time.sleep(.02)
-        if not process_matches(contracts.read(record / 'watchdog-process.json'), binding):
-            raise RuntimeError('Local cleanup watchdog identity is unavailable; no native launch')
         from .native import run_native
         from . import handoff_state
         try:
+            reason='watchdog_launch_failed'
+            try:
+                _spawn(root, step, 'watchdog', attempt)
+                reason='watchdog_attach_failed'
+                ready_until = time.monotonic() + 5
+                while not (record / 'watchdog-process.json').exists():
+                    if time.monotonic() >= ready_until:
+                        raise RuntimeError('Local cleanup watchdog did not attach; no native launch')
+                    time.sleep(.02)
+                watchdog=contracts.read(contracts.regular(record / 'watchdog-process.json'))
+                if not _bound_group_identity(watchdog,binding) or not process_matches(watchdog,binding):
+                    raise RuntimeError('Local cleanup watchdog identity is unavailable; no native launch')
+            except (OSError,ValueError,RuntimeError,KeyError,TypeError) as error:
+                _watchdog_prelaunch_outcome(root,job,record,intent,
+                    reason=reason,error=error,settings=settings)
+                return
             with handoff_state.scope(root):
                 run_native(root, step, attempt)
         finally:

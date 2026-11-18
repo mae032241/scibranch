@@ -686,7 +686,7 @@ class Transport:
                 error=dict(message='Native turn '+turn['status'])
                 if (turn.get('error') or {}).get('codexErrorInfo')=='usageLimitExceeded':
                     error['code']='usage_limit_exceeded'
-                self.emit(dict(type='turn.failed', error=error))
+                self.emit(dict(type='turn.'+turn['status'], error=error))
                 self.finished = True
             else:
                 raise ValueError('Native terminal status unavailable')

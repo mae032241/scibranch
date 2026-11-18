@@ -880,7 +880,8 @@ def _technical_pause_result(root, settings, completed, last, *, job, record, out
                 if diagnostic['original_call_state']=='unknown' else
                 'Inspect the exact retained native outcome before selecting an existing supported recovery action.'))
     if stopped is None:return None
-    if (diagnostic is None and stopped.get('phase')=='native_failure'
+    if ((diagnostic is None or diagnostic['original_call_state']=='terminal')
+            and stopped.get('phase')=='native_failure'
             and _unavailable_consultation_route(root,settings,completed,last,
                 job=job,record=record,outcome=outcome,source_facts=source_facts,reason=stopped['reason'])):
         return _run(root)

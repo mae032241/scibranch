@@ -154,3 +154,52 @@ def test_nonwake_pending_hint_spaces_same_call_queries_without_extending_deadlin
     assert 'original finite external-call deadline' in result['instruction']
     assert 'never rerun or resubmit this call' in result['instruction']
     assert managed_wait.POLL_SECONDS==1
+
+
+@pytest.mark.parametrize('reason,cause,allowed',[
+    ('worker_resume_metadata_unavailable',None,True),
+    ('worker_resume_thread_unavailable',None,True),
+    ('worker_resume_metadata_unavailable',FileNotFoundError('Missing optional session'),True),
+    ('worker_resume_metadata_unavailable',ValueError('Original native session binding changed'),False),
+    ('worker_resume_metadata_unavailable',PermissionError('Session access denied'),False),
+    ('worker_resume_unsupported_backend',None,False),
+])
+def test_wake_session_fallback_preserves_hard_original_failure(tmp_path,monkeypatch,reason,cause,allowed):
+    outcome=dict(thread_id='original',native_identity=dict(session=dict(thread_id='original')))
+    backend=SimpleNamespace(recovery_capability=lambda kind:dict(status='supported'))
+    monkeypatch.setattr(c,'native_outcome',lambda *args:pytest.fail('The outcome is already owned'))
+    def unavailable(root,step,facts,**kwargs):
+        assert facts==continuation._outcome_session_facts(outcome)
+        assert kwargs['backend'] is backend
+        error=continuation.ResumeUnavailable(reason)
+        if cause is not None:raise error from cause
+        raise error
+    monkeypatch.setattr(continuation,'_session_from_facts',unavailable)
+    if allowed:assert continuation._wake_session(tmp_path,1,outcome=outcome,backend=backend)==(None,reason)
+    else:
+        with pytest.raises(continuation.ResumeUnavailable,match=reason):
+            continuation._wake_session(tmp_path,1,outcome=outcome,backend=backend)
+
+
+def test_wake_session_thread_mismatch_cannot_select_new_context(tmp_path,monkeypatch):
+    outcome=dict(thread_id='original',native_identity=dict(session=dict(thread_id='different')))
+    monkeypatch.setattr(c,'native_outcome',lambda *args:pytest.fail('The outcome is already owned'))
+    monkeypatch.setattr(continuation,'_session_from_facts',lambda *args,**kwargs:pytest.fail('Changed identity is a hard failure'))
+    with pytest.raises(ValueError,match='original native thread'):
+        continuation._wake_session(tmp_path,1,outcome=outcome,backend=None)
+
+
+def test_wake_session_uses_owned_outcome_for_warm_session(tmp_path,monkeypatch):
+    retained=dict(thread_id='original',home='frozen-home')
+    outcome=dict(thread_id='original',native_identity=dict(session=retained,home='frozen-home'),
+        native_thread_event=dict(thread_id='original'))
+    backend=SimpleNamespace(recovery_capability=lambda kind:dict(status='supported'))
+    monkeypatch.setattr(c,'native_outcome',lambda *args:pytest.fail('The outcome is already owned'))
+    monkeypatch.setattr(continuation,'session',lambda *args:pytest.fail('Do not reopen the outcome'))
+    def accepted(root,step,facts,**kwargs):
+        assert facts==dict(session=retained,thread='original',home='frozen-home',
+            thread_event=outcome['native_thread_event'])
+        assert kwargs==dict(backend=backend,home=None,session_path=None,identity_proof=False)
+        return retained
+    monkeypatch.setattr(continuation,'_session_from_facts',accepted)
+    assert continuation._wake_session(tmp_path,1,outcome=outcome,backend=backend)==(retained,None)

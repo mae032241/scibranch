@@ -581,7 +581,8 @@ native home，保留配置、认证及权限来源；冻结绝对 launcher 调�
 显式策略优先且可关闭默认补填；自定义 launcher 和直接 controller API 调用仍须显式策略。
 普通受管执行唤醒通过独立的 `execution_wake: true` 完整 W 任务许可推进：
 W 在原受管调用 pending/running 时正常交回科学 JSON，宿主保留未封存等待 checkpoint，
-不启动新的 native turn 来轮询。只有这些精确原调用的已核验终态可唤醒同一 W session，
+不启动新的 native turn 来轮询。只有这些精确原调用的已核验终态可唤醒同一 W 任务。
+优先沿用原 session。原 session 确实不可用时，新上下文使用冻结的 home 策略、原 checkpoint 简报和已验证的实验结果。
 W 消费原结果后可在原任务范围、权限和预算内按正常准入提交新的有用调用；达到其冻结上下文边界则先封存并交新 W，不开新批次。
 普通执行唤醒和 fragment 各沿其冻结的完整任务许可，不消耗输出补填次数；累计共享预算、既有步数限制、权限及原 home/session/context 绑定仍逐项检查。
 当前 turn 若为输出补填，仍禁止新实验；author closeout、FINAL 及其他受限任务保持原范围，普通唤醒不授权失败任务重试或科学工作修复。同用户原生 shell 仍是软边界。

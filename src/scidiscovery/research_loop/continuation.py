@@ -184,6 +184,7 @@ def technical_stop_from_facts(job, outcome, *, recovery_available=False,
     from . import native_recovery
     quota_refused=native_recovery.quota_launch_refused(outcome,intent=intent)
     prelaunch=native_recovery.never_started(outcome) or quota_refused
+    same_scope_reentry=prelaunch and _prelaunch_reentry_scope(job,intent)
     if not prelaunch and not _native_failure_scope(job,intent,outcome):return None
     value = dict(phase='native_prelaunch' if prelaunch else 'native_failure', stage='technical_pause',
         pending_step=job['step'], pending_role=job['role'],
@@ -191,7 +192,7 @@ def technical_stop_from_facts(job, outcome, *, recovery_available=False,
         recovery_available=bool(recovery_available), recheck_required=True,
         expected_attempt=attempt,
         supported_actions=['worker-resume'] if recovery_available else [])
-    if not prelaunch:
+    if not prelaunch or same_scope_reentry:
         value.update(native_intent_ref=native_intent_ref,after_interrupt=True,
             new_context=not session_available,session_available=bool(session_available))
         if native_recovery.provider_quota_exhausted(outcome.get('native_failure')):
@@ -227,11 +228,22 @@ def _special_reentry_scope(job, intent):
         or job.get('purpose') == 'closeout' or delivery_review.scope(job))
 
 
+def _prelaunch_reentry_scope(job, intent):
+    """An accepted continuation keeps its scope instead of replaying its prefix."""
+    return (isinstance(intent,dict) and (_special_reentry_scope(job,intent)
+        or type(intent.get('attempt')) is int and intent['attempt']>0
+            and intent.get('continuation_kind')!='technical_restart'))
+
+
 def _prelaunch_original_facts(root, step, record, *, attempt):
     """Produce exact filesystem/process observations for one failed attempt."""
-    from .native_usage import stream_binding
     binding = (c.record_ref(root/'jobs'/f'{step:03d}.json') if attempt == 0 else
         c.record_ref(record/'native-intent.json'))
+    return _prelaunch_record_facts(record,binding)
+
+
+def _prelaunch_record_facts(record, binding):
+    from .native_usage import stream_binding
     receipt = c.read(c.regular(record/'runner-process.json'))
     return dict(binding=binding,receipt=receipt,
         stream=stream_binding(record/'native.jsonl'),
@@ -354,10 +366,12 @@ def technical_stop_facts(root, job, record, outcome):
     facts=dict(head=head,intent=intents[-1],schedule=schedule,attempt=attempt,
         source_verified=False,stopped_writer=None)
     quota_refused=native_recovery.quota_launch_refused(outcome,intent=intents[-1])
+    prelaunch_reentry=(native_recovery.never_started(outcome)
+        and _prelaunch_reentry_scope(job,intents[-1]))
     if quota_candidate and not quota_refused:return None,None
-    if quota_refused or not native_recovery.never_started(outcome):
+    if quota_refused or prelaunch_reentry or not native_recovery.never_started(outcome):
         original=intents[-1]
-        if not quota_refused and not _native_failure_scope(job,original,outcome):return None,None
+        if not quota_refused and not prelaunch_reentry and not _native_failure_scope(job,original,outcome):return None,None
         from . import backends, correction, profiles
         available=False;reason=None;session_available=False
         try:
@@ -370,11 +384,11 @@ def technical_stop_facts(root, job, record, outcome):
                 raise ResumeUnavailable('unexpected_recovery_final_boundary_changed')
             if correction.gate(root,job['step']-1) is not None:
                 raise ResumeUnavailable('worker_resume_correction_paused')
-            _native_writer_facts(record,outcome)
+            if not prelaunch_reentry:_native_writer_facts(record,outcome)
             facts['source_verified']=True
             facts['stopped_writer']=_owner_interruption_proof(record,
                 execution.identity(root,job['step'],attempt),outcome,budget.clock_stamp(),
-                **(dict(intent=original) if quota_refused else {}))
+                **(dict(intent=original) if quota_refused or prelaunch_reentry else {}))
             profiles.validate_intent(policy,job,original)
             backend=backends.selected(policy).for_job(job)
             # A missing resumable session selects fresh context; it is not
@@ -1268,6 +1282,13 @@ def _interrupted_session_facts(root, step, record):
         thread_event=value.get('thread_event'),events=events)
 
 
+def _outcome_session_facts(outcome):
+    """Project the owner's accepted outcome without reopening its original."""
+    identity=outcome.get('native_identity') or {}
+    return dict(session=identity.get('session'),thread=outcome.get('thread_id'),
+        home=identity.get('home'),thread_event=outcome.get('native_thread_event'))
+
+
 def session(root, step, record, *, home=None, session_path=None, identity_proof=False):
     """Retain exact hook/session metadata; the transcript is an opaque original."""
     from . import backends
@@ -1276,10 +1297,7 @@ def session(root, step, record, *, home=None, session_path=None, identity_proof=
     if backend.recovery_capability('resume').get('status') != 'supported':
         raise ResumeUnavailable('worker_resume_unsupported_backend')
     if (record/'native-outcome.json').exists():
-        outcome = c.native_outcome(record)
-        identity = outcome.get('native_identity') or {}
-        facts=dict(session=identity.get('session'),thread=outcome.get('thread_id'),
-            home=identity.get('home'),thread_event=outcome.get('native_thread_event'))
+        facts=_outcome_session_facts(c.native_outcome(record))
     else:
         facts=_interrupted_session_facts(root,step,record)
     return _session_from_facts(root,step,facts,backend=backend,home=home,
@@ -1522,6 +1540,8 @@ def reenter(root, step, *, explicit=False, expected_attempt=None, native_intent_
 
 def _owner_unsubmitted_outcome(outcome):
     """Consume the native owner's positive non-submission outcome facts."""
+    from . import native_recovery
+    if native_recovery.never_started(outcome):return True
     return (outcome.get('native_started') is False and outcome.get('cleanup') is None
         and (outcome.get('stop_reason')=='operator_interrupt'
             or outcome.get('stop_reason')=='provider_quota_exhausted'
@@ -1533,9 +1553,14 @@ def _owner_interruption_proof(record, binding, outcome, stamp, *, intent=None):
     """Positive original cleanup remains useful when ancillary receipts lack."""
     from . import native_recovery
     quota_refused=native_recovery.quota_launch_refused(outcome,intent=intent)
+    prelaunch=native_recovery.never_started(outcome)
+    if prelaunch:
+        if not isinstance(intent,dict):
+            raise ResumeUnavailable('unexpected_recovery_original_intent_unavailable')
+        _require_never_started(outcome,_prelaunch_record_facts(record,binding))
     operator_unsubmitted=(_owner_unsubmitted_outcome(outcome)
         and outcome.get('stop_reason')=='operator_interrupt')
-    if (outcome.get('cleanup')!='observed_group_cleaned' and not quota_refused and not operator_unsubmitted
+    if (outcome.get('cleanup')!='observed_group_cleaned' and not quota_refused and not prelaunch and not operator_unsubmitted
             or outcome.get('stop_reason')=='cleanup_unknown'):
         raise ResumeUnavailable('unexpected_recovery_cleanup_unconfirmed')
     receipts={}
@@ -2158,6 +2183,7 @@ def _eligible_original(root, step, paths, *, successful=False, wait_runner=False
             raise ResumeUnavailable('worker_resume_original_running')
     if budgeted and not isinstance(outcome.get('budget_slice'), dict):
         raise ResumeUnavailable('worker_resume_usage_unknown')
+    return outcome
 
 
 def fragment_start(root, step, *, inventory):
@@ -2550,7 +2576,7 @@ def start(root, step, *, inventory=None, expected_attempt=None, after_interrupt=
 def validate_wake(root,step,intent,prior,*,chain=None):
     from . import author_closeout, managed_wait, experiments
     job=c.read(root/'jobs'/f'{step:03d}.json')
-    validate_wake_policy(root,step)
+    limits=validate_wake_policy(root,step)
     if (job['role']!='W' or job.get('formal_review') or job.get('final_only')
             or job.get('final_report') or job.get('purpose')=='closeout'):
         raise ValueError('Execution wake requires the original ordinary W task')
@@ -2579,6 +2605,12 @@ def validate_wake(root,step,intent,prior,*,chain=None):
                 raise ValueError('Execution wake changed its original waiting checkpoint')
     elif waiting_path!=prior/managed_wait.NAME:
         raise ValueError('Execution wake changed its original waiting checkpoint')
+    if intent.get('continuation_kind')=='execution_wake' and intent.get('context_mode')=='new_context':
+        if (intent.get('session') is not None
+                or intent.get('context_reason') not in {'worker_resume_metadata_unavailable','worker_resume_thread_unavailable'}
+                or not execution.fresh_context_home_matches(root,step,intent,policy=limits)):
+            raise ValueError('Execution wake changed its new-context scope')
+        _validate_new_context_brief(intent,stopped_checkpoint(waiting_record))
     source=c.read(c.regular(waiting_record/'native-intent.json'))
     repair=source.get('output_repair') is not None
     if (author_closeout.author_intent(source)
@@ -2606,10 +2638,32 @@ def validate_wake(root,step,intent,prior,*,chain=None):
     if request['observations']!=expected:raise ValueError('Execution wake differs from the same original terminal observations')
 
 
+def _wake_session(root,step,*,outcome,backend):
+    """Select an optional session without disguising hard original failures."""
+    facts=_outcome_session_facts(outcome)
+    retained=facts['session']
+    if isinstance(retained,dict) and retained.get('thread_id')!=facts['thread']:
+        raise ValueError('Execution wake changed its original native thread')
+    if backend.recovery_capability('resume').get('status')!='supported':
+        raise ResumeUnavailable('worker_resume_unsupported_backend')
+    try:
+        return _session_from_facts(root,step,facts,backend=backend,home=None,
+            session_path=None,identity_proof=False),None
+    except ResumeUnavailable as error:
+        from .native_usage import MetadataUnavailable
+        # The session helper also wraps identity/path failures. Only expected
+        # absent optional metadata may choose a new context; preserve a real
+        # binding failure or host I/O error instead of widening its meaning.
+        if (str(error) not in {'worker_resume_metadata_unavailable','worker_resume_thread_unavailable'}
+                or error.__cause__ is not None and not isinstance(error.__cause__,(MetadataUnavailable,FileNotFoundError))):
+            raise
+        return None,str(error)
+
+
 def wake_start(root,step,observations,*,inventory=None):
     """Resume one successful suspended native turn, sharing original finite authorization."""
     from . import managed_wait, experiments
-    validate_wake_policy(root, step);job=validate_task(root,step,inventory=inventory);paths=execution.records(root,step);last=paths[-1]
+    limits=validate_wake_policy(root, step);job=validate_task(root,step,inventory=inventory);paths=execution.records(root,step);last=paths[-1]
     if inventory is None:
         from . import handoff_state
         job = handoff_state.material_inputs(root,job,sources={})
@@ -2626,11 +2680,12 @@ def wake_start(root,step,observations,*,inventory=None):
     # Check ordinary-W scope and each exact terminal original before accepting
     # another dispatch or advancing any cumulative budget anchor.
     validate_wake(root,step,dict(execution_wake=request),last)
-    _eligible_original(root,step,paths,successful=True,wait_runner=True)
-    session_ref=session(root,step,last)
-    from . import profiles
-    profile_binding=profiles.binding(configuration_updates.for_step(root, step),job)
-    profiles.validate_intent(configuration_updates.for_step(root, step),job,c.read(paths[0]/'native-intent.json'))
+    outcome=_eligible_original(root,step,paths,successful=True,wait_runner=True)
+    from . import backends, profiles
+    settings=configuration_updates.for_step(root,step)
+    session_ref,context_reason=_wake_session(root,step,outcome=outcome,backend=backends.selected(settings))
+    profile_binding=profiles.binding(settings,job)
+    profiles.validate_intent(settings,job,c.read(paths[0]/'native-intent.json'))
     number=len(paths)
     budget.transition(root,'advance','accepted_execution_wake')
     anchor=budget.accept_continuation(root,job,paths)
@@ -2639,7 +2694,12 @@ def wake_start(root,step,observations,*,inventory=None):
     intent=dict(step=step,attempt=number,continuation_kind='execution_wake',
         operator_interrupt_version=native.OPERATOR_INTERRUPT_VERSION,**profile_binding,
         task_ref=c.record_ref(root/'jobs'/f'{step:03d}.json'),root_intent_ref=c.record_ref(paths[0]/'native-intent.json'),
-        previous=execution.proof(last),session=session_ref,budget_slice=anchor,execution_wake=request)
+        previous=execution.proof(last),budget_slice=anchor,execution_wake=request)
+    if session_ref is not None:intent['session']=session_ref
+    else:
+        intent.update(context_mode='new_context',context_reason=context_reason,
+            science_resume=new_context_brief(stopped_checkpoint(last)))
+        intent.update(execution.fresh_context_home(root,step,number,policy=limits))
     from . import accepted_budget
     accepted_budget.accept_native(root,step,record,intent)
     runtime.start(root,step,number)

@@ -457,6 +457,7 @@ TOML 对应 `[policies.resume.automatic_recovery]`，CLI 通过原
 原生失败保留 temporary、incomplete、permanent 或 unknown 诊断；若原 session 可安全续接，
 除明确服务商硬额度证据外，均可在同一任务内有限退避后恢复，不仅凭 permanent/unknown 分类立即终止。明确余额、订阅或 API 硬额度耗尽
 返回 `provider_quota_exhausted`，停止后续自动 retry 和新上下文恢复；可选 H/A/E 咨询也不能因此自动退回 W 调用同一实例 provider。
+其他可选 H/A/E 咨询用尽原接续额度后，若原调用已结束且清理可核验，宿主可以保留失败事实并把控制权交回原 W。
 普通 429、临时限流、过载及模糊额度文字继续原有有限恢复规则。原实例、调用身份、具体错误码、缺计量事实及已耗预算保留；
 恢复原服务账户额度后，用户可按状态提供的精确 attempt 和 `native_intent_ref` 显式 `worker-resume`，沿用已接受的原身份与权限，并核对实际清理和剩余预算。
 旧已接受恢复调用保留原件供收集对账，不因新准入规则追溯作废，也不授新的自动调用。Pi 原生错误边界的
@@ -1460,8 +1461,9 @@ W 的 `science-task.json` 会报告 `managed_execution_wait.wake_authorized`。
 原受管调用仍 pending/running/queued/cancelling 且回执指示 `return_control` 时，W 应正常返回科学 JSON 并保留原调用及限制，
 由宿主保存未封存 checkpoint 后监控同一调用；不要仅为轮询而占住 native turn，也不要虚构终态。
 这依赖 W 正常交回，框架不会强行终止活 W 并伪造成成功 checkpoint。
-有冻结唤醒权限且原终态已验证时，宿主在原 home/session 追加有限 W turn；实际 session、权限、
-累计预算、pause 及原调用绑定仍逐项核验。普通唤醒可按原任务授权提交新的合法受管调用；
+有冻结唤醒权限且原终态已验证时，宿主优先沿用原 session 追加有限 W turn。原 session 确实不可用时，
+同一 W 可在新上下文中读取原 checkpoint 简报和已验证的实验结果，沿用冻结的 home 策略、权限和累计预算。
+宿主仍核验暂停状态与原调用绑定。普通唤醒可按原任务授权提交新的合法受管调用；
 输出修复、作者收尾与 FINAL 等受限任务仍保留禁止新工作的门槛，不能借唤醒扩权。原调用 query/collect/reconcile 不因此被禁，同用户 shell 仍是软边界。
 旧 output-only 策略缺 `execution_wake` 或显式为 false 不会获得新权限；
 缺能力在进入宿主监控时即明确停止，保留等待 checkpoint，不等终态后才发现无法续接。
@@ -1510,6 +1512,7 @@ scid-research worker-resume --root /绝对路径/实例 --step 2
 ```
 
 若状态明确为 `technical_pause`，并且正面证据证明失败发生在原生提交之前，可用 `worker-resume --step N --expected-attempt K` 或 `start --resume-step N --expected-attempt K` 显式重查启动条件；K 使用状态或网页给出的准确值。它追加同一 job 的关联新 attempt，不要求不存在的 session，也不把缺失计费补成零。相同 K 重复命令只收集该替代 attempt；后续再次启动前失败，须核对新的 K 后显式处理。未知提交、未核清进程或未知实验不能走此路径。Harbor 在原容器和原有限时内等待显式修复，取消时清理准确 owner，证据不足保留 `cleanup_unknown`。
+本地 runner 明确未能启动模型或附加 watchdog 时，会保留未提交回执。已接受的补填或唤醒在启动前失败时，可以用 `--expected-attempt K --after-interrupt` 显式接续。CLI 绑定该 attempt 的 `native-intent.json`，继续原任务范围。
 
 普通 session 续接的命令继续同一科学节点、真实 thread、home 和 workspace，追加 attempt 原件，保留 checkpoint；
 原 job、初次 intent/outcome/usage/raw 不覆盖。已接受续接先收集原工作，重复命令不重派；

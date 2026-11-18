@@ -314,7 +314,8 @@ def recoverable_source(outcome):
         and outcome.get('cleanup') == 'observed_group_cleaned')
 
 
-PRELAUNCH_REASONS = frozenset({'native_metadata_unsupported', 'shared_input_view_unsupported'})
+PRELAUNCH_REASONS = frozenset({'native_metadata_unsupported', 'shared_input_view_unsupported',
+    'native_launch_failed','watchdog_launch_failed','watchdog_attach_failed'})
 
 
 def never_started(outcome):

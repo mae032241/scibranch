@@ -1578,7 +1578,7 @@ class InstanceUI:
         if not isinstance(safe,dict) or safe.get('phase') not in {'native_prelaunch','native_failure'}:return None
         failed=safe.get('phase')=='native_failure'
         quota=(safe.get('phase')=='native_prelaunch' and safe.get('reason')=='provider_quota_exhausted')
-        typed=failed or quota
+        typed=failed or quota or safe.get('after_interrupt') is True
         reference=safe.get('native_intent_ref')
         # This is a request to the existing owner, not cached execution admission.
         # Only the owner's typed, current original binding can supply its fields.
@@ -1770,7 +1770,7 @@ class InstanceUI:
                     return ui.Safe(self._operator_resume_form(token,dict(step=technical['pending_step'],
                         attempt=technical['expected_attempt'],native_intent_ref=technical['native_intent_ref']),
                         quota_stop=technical,request_recheck=not technical.get('recovery_available')))
-                if technical.get('phase')=='native_failure' and (technical.get('recovery_available') or technical.get('show_recheck_form')):
+                if technical.get('after_interrupt') is True and (technical.get('recovery_available') or technical.get('show_recheck_form')):
                     return ui.Safe(self._operator_resume_form(token,dict(step=technical['pending_step'],
                         attempt=technical['expected_attempt'],native_intent_ref=technical['native_intent_ref']),native_failure=technical,
                         request_recheck=not technical.get('recovery_available')))

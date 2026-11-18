@@ -313,6 +313,29 @@ def test_technical_pause_offers_only_exact_owner_reported_recovery(tmp_path):
     assert 'action="/control/' not in str(ui._primary(token,True,snapshot,status))
 
 
+def test_prelaunch_stop_for_accepted_continuation_uses_exact_reentry_form(tmp_path):
+    root,key=prepare(tmp_path,enabled=False)
+    ui,cookie=session(root,key)
+    token=ui._browser(cookie)
+    snapshot=ui._snapshot()
+    reference=dict(path=str(root/'native-evidence/002/continuations/001/native-intent.json'))
+    technical=dict(phase='native_prelaunch',stage='technical_pause',pending_step=2,pending_role='W',
+        reason='native_launch_failed',repair_scope='worker_attempt',expected_attempt=1,
+        native_intent_ref=reference,after_interrupt=True,new_context=True,session_available=False,
+        recovery_available=False,supported_actions=[])
+    current=dict(step=2,role='W',state='native_not_submitted',continuations=1,technical_stop=technical)
+    snapshot['view'].update(nodes=[current],paused=False,correction={})
+    owner=dict(technical,recovery_available=True,supported_actions=['worker-resume'])
+    snapshot.update(conclusion=None,final=None,operation=dict(result=dict(technical_stop=owner)))
+    status=ui._status(snapshot,{})
+    primary=str(ui._primary(token,True,snapshot,status))
+    assert 'action="/control/resume"' in primary and 'name="expected_attempt" value="1"' in primary
+    assert 'name="after_interrupt" value="1"' in primary and 'name="new_context" value="1"' in primary
+    assert html.escape(reference['path']) in primary
+    owner['native_intent_ref']=dict(path='/another/native-intent.json')
+    assert 'action="/control/resume"' not in str(ui._primary(token,True,snapshot,status))
+
+
 def test_failed_native_recovery_form_rechecks_exact_source_and_keeps_prior_proof(tmp_path):
     import json
     root,key=prepare(tmp_path,enabled=False)

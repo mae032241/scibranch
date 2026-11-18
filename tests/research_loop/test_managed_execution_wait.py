@@ -24,6 +24,8 @@ args=sys.argv[1:];app_server='app-server' in args
 work=pathlib.Path(os.environ['THIN_HWA_WORKSPACE'])
 home=pathlib.Path(os.environ['CODEX_HOME'] if app_server else os.environ['THIN_HWA_NATIVE_HOME']);role=os.environ['THIN_HWA_ROLE']
 root=work.parents[2];thread='11111111-2222-4333-8444-'+('555555555555' if role=='W' else work.name.zfill(12))
+fresh_wake=role=='W' and (work/'work/execution-results.json').exists() and (work/'work/science-resume.json').exists()
+if fresh_wake:thread='11111111-2222-4333-8444-666666666666'
 def send(value):print(json.dumps(value,separators=(',',':')),flush=True)
 def receive():
  line=sys.stdin.readline();assert line,'Missing app-server request'
@@ -87,7 +89,7 @@ from scidiscovery.research_loop import worker_execution_bridge as bridge
 def request(arguments):
  reply=bridge.client(work/'work/experiment',arguments)
  return reply['code'],reply['result']
-with (work/'work/launches').open('a') as f:f.write('resume\n' if resume else 'exec\n')
+with (work/'work/launches').open('a') as f:f.write('resume\n' if resume else 'context\n' if fresh_wake else 'exec\n')
 if not app_server:send(dict(type='thread.started',thread_id=thread))
 p=home/'sessions'/f'rollout-{thread}.jsonl';p.parent.mkdir(parents=True,exist_ok=True)
 if not p.exists():p.write_text(json.dumps(dict(type='session_meta',payload=dict(id=thread,cwd=str(work))))+'\n')
@@ -109,7 +111,7 @@ if role=='W':
  nominations=task.get('candidate_nomination_mechanisms',[])
  if nominations:
   payload['candidate_nominations']=dict(representatives=[],extras=[],gaps=[dict(mechanism_ref=row['mechanism_ref'],reason='This transport fixture declares no scientifically suitable candidate; retain the missing scientific assessment.') for row in nominations if row['status']!='waived'])
- if not resume:
+ if not resume and not fresh_wake:
   (work/'work/initial-prompt').write_text(prompt)
   options=json.loads((root/'fixture-options.json').read_text())
   package=work/'code/package';package.parent.mkdir(exist_ok=True);package.write_bytes(b'opaque original job package')
@@ -162,7 +164,7 @@ if role=='W':
      (work/'work/consumed-result').write_text(terminal['status'])
    (work/'work/final-handoff.json').write_text(json.dumps(handoff))
  else:
-  assert (app_server or thread in args) and (work/'work/original-call').exists()
+  assert (app_server or fresh_wake or thread in args) and (work/'work/original-call').exists()
   repair='Fix only the JSON or layout problem diagnosed below and return the complete JSON.' in prompt
   if not repair:
    assert 'This continues the same task, with the same scope, permissions and budget.' in prompt
@@ -591,6 +593,135 @@ def test_wait_restart_pause_and_same_call_terminal_notification_wakes_once(tmp_p
     c.validate(c.workspace(root,1))
 
 
+def test_initial_wake_with_missing_optional_session_uses_checkpoint_context_and_seals(tmp_path,composed_registry,monkeypatch):
+    from scidiscovery.research_loop import continuation
+    root,home=standard_instance(tmp_path,monkeypatch,adaptive_batches=1)
+    config,call=stop_at_waiting(root)
+    first=execution.origin(root,1);work=c.workspace(root,1)
+    outcome=c.read(first/'native-outcome.json')
+    saved={path:path.read_bytes() for path in (root/'settings.json',root/'jobs/001.json',
+        first/'native-intent.json',first/'native-outcome.json',first/'checkpoint.json',
+        first/'execution-wait.json',home/'config.toml')}
+    # Native session storage is optional mutable transport metadata, separate
+    # from the immutable paid-turn and accepted solver originals above.
+    Path(outcome['native_identity']['session']['path']).unlink()
+    e.load(config).complete(call)
+    reply=run_cli(root);result=json.loads(reply.stdout)
+    assert reply.returncode==0 and result['status']=='finish',(reply.stdout,reply.stderr)
+    chain=execution.records(root,1);assert len(chain)==2
+    intent=c.read(chain[1]/'native-intent.json')
+    assert intent['continuation_kind']=='execution_wake' and intent['context_mode']=='new_context'
+    assert intent['context_reason']=='worker_resume_metadata_unavailable' and 'session' not in intent
+    assert intent['task_ref']==c.record_ref(root/'jobs/001.json')
+    assert intent['native_home']==str(home) and intent['native_home_mode']=='retained'
+    assert execution.home(root,1,1)==home
+    assert intent['budget_slice']['previous_tokens']==12
+    assert intent['science_resume']==continuation.new_context_brief(c.read(first/'checkpoint.json'))
+    assert c.read(work/'work/science-resume.json')==intent['science_resume']
+    assert intent['native_profile']==c.read(first/'native-intent.json')['native_profile']
+    assert c.read(chain[1]/'native-outcome.json')['native_thread_event']['effective_profile']==outcome['native_thread_event']['effective_profile']
+    observation=e.Records(config).directory(call)/'execution-observation.json'
+    assert intent['execution_wake']['observations']==[e.proof(observation)]
+    assert (work/'work/consumed-result').read_text()=='known_success'
+    assert (work/'work/launches').read_text()=='exec\ncontext\n'
+    assert (first/'result-identity.json').exists() and len(e.Records(config).calls())==1
+    assert result['usage']['unknown_steps']==[] and result['usage']['observed_tokens']==36
+    assert all(path.read_bytes()==original for path,original in saved.items())
+    assert json.loads(run_cli(root).stdout)['status']=='finish'
+    assert (work/'work/launches').read_text()=='exec\ncontext\n'
+
+
+def test_first_host_terminal_collection_has_durable_wait_owner_before_crash(tmp_path,composed_registry,monkeypatch):
+    from scidiscovery.research_loop import managed_wait
+    root,_=standard_instance(tmp_path,monkeypatch,adaptive_batches=1)
+    first=execution.origin(root,1);queries=[];collected=[]
+    original_load=e.load;original_observation=e.record_observation
+    class CrashAfterCollection(BaseException):pass
+    class TerminalAfterNative:
+        def __init__(self,adapter):self.adapter=adapter
+        def __getattr__(self,name):return getattr(self.adapter,name)
+        def status_details(self,call):
+            if (first/'native-outcome.json').exists() and not (first/'execution-wait.json').exists():
+                self.adapter.complete(call)
+            queries.append(call)
+            return self.adapter.status_details(call)
+    def collect_then_crash(config,adapter,call,**kwargs):
+        assert (first/'execution-wait.json').exists()
+        assert kwargs.get('status_details') is not None
+        observed=original_observation(config,adapter,call,**kwargs)
+        assert observed is not None
+        collected.append((config,call))
+        raise CrashAfterCollection()
+    with monkeypatch.context() as patch:
+        patch.setattr(e,'load',lambda *args,**kwargs:TerminalAfterNative(original_load(*args,**kwargs)))
+        patch.setattr(e,'record_observation',collect_then_crash)
+        with pytest.raises(CrashAfterCollection):controller.run(root)
+    assert len(collected)==1
+    config,call=collected[0]
+    assert queries==[call]  # The exact first terminal status reaches collection.
+    waiting=(first/managed_wait.NAME).read_bytes()
+    observation=e.Records(config).directory(call)/'execution-observation.json'
+    retained=observation.read_bytes()
+    assert not (first/'result-identity.json').exists()
+    assert (c.workspace(root,1)/'work/launches').read_text()=='exec\n'
+    reply=run_cli(root);result=json.loads(reply.stdout)
+    assert reply.returncode==0 and result['status']=='finish',(reply.stdout,reply.stderr)
+    assert (first/managed_wait.NAME).read_bytes()==waiting and observation.read_bytes()==retained
+    assert (first/'result-identity.json').exists()
+    assert (c.workspace(root,1)/'work/consumed-result').read_text()=='known_success'
+    assert (c.workspace(root,1)/'work/launches').read_text()=='exec\nresume\n'
+    assert len(e.Records(config).calls())==1 and len(execution.records(root,1))==2
+
+
+def test_watchdog_prelaunch_failure_reenters_accepted_wake_and_seals(tmp_path,composed_registry,monkeypatch):
+    from scidiscovery.research_loop import runtime
+    root,_=standard_instance(tmp_path,monkeypatch,adaptive_batches=1)
+    config,call=stop_at_waiting(root)
+    e.load(config).complete(call)
+    failed_watchdog="""
+import errno
+from pathlib import Path
+import sys
+from scidiscovery.research_loop import runtime
+
+def fail_watchdog(root, step, mode, attempt):
+    assert mode == 'watchdog'
+    raise OSError(errno.EAGAIN, 'fixture watchdog start failed')
+
+runtime._spawn = fail_watchdog
+root, step, attempt = sys.argv[1:]
+runtime._run(Path(root), int(step), int(attempt))
+"""
+    def start_with_failed_watchdog(root,step,attempt):
+        assert (step,attempt)==(1,1)
+        result=subprocess.run([sys.executable,'-c',failed_watchdog,str(root),str(step),str(attempt)],
+            start_new_session=True,capture_output=True,text=True,timeout=10)
+        assert result.returncode==0,(result.stdout,result.stderr)
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime,'start',start_with_failed_watchdog)
+        stopped=controller.run(root)
+    assert stopped['status']=='technical_pause' and stopped['reason']=='watchdog_launch_failed',stopped
+    assert stopped['technical_stop']['after_interrupt'] is True
+    first,failed=execution.records(root,1)
+    wake=c.read(failed/'native-intent.json')
+    failed_bytes=(failed/'native-outcome.json').read_bytes()
+    assert stopped['technical_stop']['native_intent_ref']==c.record_ref(failed/'native-intent.json')
+    assert not (failed/'native-process.json').exists() and not (failed/'usage.json').exists()
+    assert (c.workspace(root,1)/'work/launches').read_text()=='exec\n'
+    reply=subprocess.run([sys.executable,'-m','scidiscovery.research_loop.cli','worker-resume',
+        '--root',str(root),'--step','1','--expected-attempt','1','--after-interrupt','--new-context'],
+        capture_output=True,text=True,timeout=25)
+    assert reply.returncode==0 and json.loads(reply.stdout)['status']=='finish',(reply.stdout,reply.stderr)
+    chain=execution.records(root,1);assert len(chain)==3
+    reentry=c.read(chain[2]/'native-intent.json')
+    assert reentry['continuation_kind']=='reentry' and reentry['execution_wake']==wake['execution_wake']
+    assert reentry['budget_slice']['previous_tokens']==12
+    assert reentry['budget_slice']['previous_seconds']>=wake['budget_slice']['previous_seconds']
+    assert (failed/'native-outcome.json').read_bytes()==failed_bytes
+    assert (first/'result-identity.json').exists() and len(e.Records(config).calls())==1
+    assert (c.workspace(root,1)/'work/launches').read_text()=='exec\ncontext\n'
+
+
 def test_waiting_longer_than_time_budget_consumes_nothing_and_pause_stops_without_replay(tmp_path,monkeypatch,composed_registry):
     root,_=standard_instance(tmp_path,monkeypatch,adaptive_batches=1,seconds=8,node_seconds=6)
     settings_bytes=(root/'settings.json').read_bytes()
@@ -717,6 +848,7 @@ def test_wait_or_terminal_binding_tamper_cannot_authorize_wake(tmp_path,composed
 
 @pytest.mark.parametrize('fault',['noninteger-native-code','unknown-native-usage'])
 def test_wait_gate_never_converts_uncertain_native_facts_to_free_waiting(tmp_path,composed_registry,monkeypatch,fault):
+    from types import SimpleNamespace
     from test_composed_execution_results import case
     from scidiscovery.research_loop import managed_wait
     root,job,config,cli,call=case(tmp_path,dict(collect=False))
@@ -724,7 +856,7 @@ def test_wait_gate_never_converts_uncertain_native_facts_to_free_waiting(tmp_pat
     c.write(record/'native-outcome.json',dict(returncode=False if fault=='noninteger-native-code' else 0,
         stop_reason=None,usage=dict(unknown_steps=[2] if fault=='unknown-native-usage' else []),raw_ref=c.file_ref(raw)))
     monkeypatch.setattr(e,'load',lambda *args,**kwargs:pytest.fail('Uncertain native facts must not enter managed waiting'))
-    # Invalid native facts return before the inventory or adapter is consumed.
-    managed_wait.before_seal(root,job,record,inventory=None)
+    inventory=SimpleNamespace(native_outcome=c.read(record/'native-outcome.json'))
+    managed_wait.before_seal(root,job,record,inventory=inventory)
     assert not (record/'execution-wait.json').exists() and not (record/'checkpoint.json').exists()
     assert len(e.Records(config).calls())==1

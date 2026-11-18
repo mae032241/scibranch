@@ -24,7 +24,8 @@ def capability(root,job):
     return dict(wake_authorized=allowed,
         unavailable_reason=None if allowed else ('worker_resume_unsupported' if limits is None else 'worker_execution_wake_unauthorized'),
         instruction=('Follow each executor response handoff.action and instruction; pending is not terminal. '
-            'Wake requires frozen permission, the original W task and session, and cumulative shared budget, checked at runtime. '
+            'Wake requires frozen permission, the original W task and cumulative shared budget, checked at runtime. '
+            'An unavailable optional session uses a new context with the saved checkpoint and verified original results. '
             'After consuming verified terminal results, continue that task; distinct follow-up experiments require normal admission. '
             'Output repair remains a separate JSON-only turn and cannot start scientific execution. '
             'If wake is unavailable, report that limitation before choosing asynchronous work. '
@@ -140,7 +141,7 @@ def handoff(config,result,command,call_id=None):
                 'Read this verified original terminal result and retained outputs; interpret their scientific meaning and limitations. Do not resubmit.')
         if action=='return_control':
             return hint(action,'host_wait_authorized',
-                'Return normal scientific JSON now with this pending original call and limitations. The host monitors this same call; wake still requires the original session and budget.')
+                'Return normal scientific JSON now with this pending original call and limitations. The host monitors this same call; wake retains the original task, permissions and budget.')
         if action=='reconcile_or_stop':return stop('original_terminal_unverified' if state in {'known_success','known_failed'} else 'original_state_or_query_unavailable')
         return hint(action,'host_wake_unavailable',
             'Query only this same original call in this native turn while pending and queryable. Use poll_interval_seconds as an initial interval; if the state is unchanged, space queries farther apart to match expected completion, within the original finite external-call deadline. Query sooner when a status-change notification arrives. Do not repeat unchanged status text. Stop when handoff changes, an original resource boundary or host stop is reached. Shared soft targets do not terminate this accepted node; reported usage is a lower bound and unknown coverage is not zero usage. Shared ceilings are checked before the next node or wake. At an actual stop, return normal scientific JSON with the pending limitation; never rerun or resubmit this call.',
@@ -184,7 +185,7 @@ def validate(root,job,record):
 def before_seal(root,job,record,*,inventory):
     """Only original bound execution facts may suspend a successful W turn."""
     if job['role']!='W':return
-    outcome=c.native_outcome(record)
+    outcome=inventory.native_outcome
     raw=record/'science-output.json'
     if outcome.get('output_status')=='missing' or not raw.is_file() or raw.is_symlink():return
     if (type(outcome.get('returncode')) is not int or outcome.get('returncode')!=0 or outcome.get('stop_reason')
@@ -198,21 +199,22 @@ def before_seal(root,job,record,*,inventory):
         validate(root,job,record)
         raise ExecutionWaiting()
     root=Path(root)
-    records=e.Records(dict(record_dir=str(experiment_client.record_directory(root,job['step']))))
     calls=[]
-    for directory in records.calls():
-        accepted=c.read(c.regular(directory/'accepted.json'))
+    for row in inventory.managed_calls:
+        metadata=inventory.managed_call_metadata[row['call_id']]
+        accepted=metadata['accepted']
+        # The inventory owns the stopped W's accepted observation cutoff. A
+        # terminal published afterward must still be delivered to another W
+        # turn, even if the file now exists; the wait owner accepts it below.
+        if metadata['observed'] is not None:continue
         path,config=_config(root,job,accepted)
-        external=e.Records(config).external(directory.name)
+        directory=e.Records(config).directory(row['call_id'])
+        external=e.Records(config).external(row['call_id'])
         if external is None:continue
-        observed=directory/'execution-observation.json'
-        if observed.exists():
-            e.verify_observation(c.read(observed),lambda item:Path(item['path']),interface=config['execution_interface'])
-            continue
         if not config['execution_interface']['capabilities']['query']:continue
         try:
             adapter=e.load(config)
-            details=adapter.status_details(directory.name)
+            details=adapter.status_details(row['call_id'])
             state=execution_status(details.get('state'))
         except e.IntegrityError:raise
         except Exception as error:
@@ -226,16 +228,9 @@ def before_seal(root,job,record,*,inventory):
                     public_error=_unknown_error(directory.name,details))
                 return
             continue
-        # A terminal first seen after this native turn also needs W consumption.
-        if state not in PENDING_EXECUTION_STATES:
-            try:observed_original=e.record_observation(config,adapter,directory.name)
-            except e.IntegrityError:raise
-            except Exception as error:
-                note=e._diagnostic(error,'Original execution terminal observation failed',config=config,detail=True)
-                _retain_unresolved_execution(root,job,record,'managed_execution_operation_failed',inventory=inventory,
-                    public_error=dict(call_id=directory.name,code=type(error).__name__,diagnostic=note))
-                return
-            if observed_original is None:continue
+        # Publish the waiting owner before the first terminal collection. A
+        # crash after collection can then reuse that exact observation instead
+        # of mistaking it for a result consumed by the already-stopped W.
         calls.append(dict(accepted=e.proof(directory/'accepted.json'),submission=e.proof(directory/'submission.json'),
             config=e.proof(path),external_run_id=external,observed_state=details['state']))
     if not calls:return
@@ -324,7 +319,8 @@ def wait_and_wake(root,step):
             accepted=c.read(Path(item['accepted']['path']));_,config=_config(root,job,accepted)
             path=Path(item['accepted']['path']).parent/'execution-observation.json'
             if path.exists():
-                e.verify_observation(c.read(path),lambda proof:Path(proof['path']),interface=config['execution_interface'])
+                observed=c.read(path)
+                e.verify_observation(observed,lambda proof:Path(proof['path']),interface=config['execution_interface'])
             else:
                 if not config['execution_interface']['capabilities']['query']:
                     states[accepted['call_id']]='unknown'
@@ -334,7 +330,12 @@ def wait_and_wake(root,step):
                     return
                 try:
                     adapter=e.load(config)
-                    details=adapter.status_details(accepted['call_id'])
+                    # A terminal already seen by the wait producer need not be
+                    # queried again; collection independently binds its exact
+                    # result and receipts to this original call.
+                    saved_state=item.get('observed_state')
+                    details=(dict(state=saved_state) if execution_status(saved_state) in {'known_success','known_failed'}
+                        else adapter.status_details(accepted['call_id']))
                     state=execution_status(details.get('state'))
                 except e.IntegrityError:raise
                 except Exception as error:
@@ -355,19 +356,18 @@ def wait_and_wake(root,step):
                     _end_unresolved_wait(root,job,record,'managed_execution_status_unknown',states=states,
                         public_error=_unknown_error(accepted['call_id'],details))
                     return
-                try:observed_original=e.record_observation(config,adapter,accepted['call_id'])
+                try:observed=e.record_observation(config,adapter,accepted['call_id'],status_details=details)
                 except e.IntegrityError:raise
                 except Exception as error:
                     note=e._diagnostic(error,'Original execution terminal observation failed',config=config,detail=True)
                     _end_unresolved_wait(root,job,record,'managed_execution_operation_failed',states=states,
                         public_error=dict(call_id=accepted['call_id'],code=type(error).__name__,diagnostic=note))
                     return
-                if observed_original is None:
+                if observed is None:
                     _end_unresolved_wait(root,job,record,'managed_execution_terminal_unverified',states=states,
                         public_error=dict(call_id=accepted['call_id'],code='terminal_observation_unverified',
                             diagnostic='The reported terminal state has no verified original terminal result and retained output receipts. Preserve the same call and its unconfirmed result; never resubmit it.'))
                     return
-            observed=c.read(path)
             if handoff_action(observed['status'],original_bound=True,query=config['execution_interface']['capabilities']['query'],
                     wake_authorized=True,terminal_verified=True)!='consume_terminal':
                 _end_unresolved_wait(root,job,record,'managed_execution_terminal_unverified',states=states,

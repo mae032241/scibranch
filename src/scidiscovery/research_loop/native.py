@@ -623,7 +623,7 @@ def run_native(root: Path, step: int, attempt=0):
         if intent['fragment_checkpoint']['path']!=(prior/'checkpoint.json').relative_to(root).as_posix():
             raise ValueError('Native fragment checkpoint changed before launch')
         write_science_resume(work, intent=intent)
-    elif (intent.get('continuation_kind') in {'repair', 'reentry', 'operator_resume', 'automatic_recovery'}
+    elif (intent.get('continuation_kind') in {'repair', 'reentry', 'operator_resume', 'automatic_recovery', 'execution_wake'}
             and intent.get('context_mode') == 'new_context'):
         # Replace any older fragment brief; this attempt's frozen brief is current.
         write_science_resume(work, intent=intent)
@@ -765,6 +765,7 @@ def run_native(root: Path, step: int, attempt=0):
     code_exports = []
     turn_input_context = None
     launch_started = False
+    launch_failed = False
     bridge_stopped = False
     def observe_interrupt():
         nonlocal stop
@@ -858,8 +859,16 @@ def run_native(root: Path, step: int, attempt=0):
                 raise _OperatorInterrupt('Operator interrupted this exact original before native submission')
             launch_started = True
             with shared_input_views.popen_arguments(args) as (launch_args, pass_fds):
-                process = subprocess.Popen(launch_args, cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                           stderr=err, env=env, start_new_session=True, pass_fds=pass_fds)
+                try:
+                    process = subprocess.Popen(launch_args, cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                               stderr=err, env=env, start_new_session=True, pass_fds=pass_fds)
+                except OSError:
+                    # Only Popen itself supplies positive failed-launch proof.
+                    # Context-manager entry/exit and later failures retain
+                    # their existing unknown-submission meaning.
+                    launch_failed = True
+                    launch_started = False
+                    raise
             process_id = runtime.process_identity(process.pid, execution.identity(root, step, attempt))
             write(record / "native-process.json", process_id)
             request = memoryview(backend.request(prompt, profile=profile, work=work, schema=schema_path,formal_review=bool(job.get('formal_review')),response_schema=response_schema))
@@ -1014,14 +1023,22 @@ def run_native(root: Path, step: int, attempt=0):
     except BaseException as exc:
         error = exc
         from .experiments import UnsupportedExecution
-        if process is None and isinstance(exc,OSError) and exc.errno==errno.E2BIG:
+        if launch_failed and isinstance(exc,OSError) and exc.errno==errno.E2BIG:
             error=UnsupportedExecution('Shared input readonly mount plan exceeds the operating system launch capability')
         from .native_usage import MetadataUnavailable
         stop = ('provider_quota_exhausted' if quota_source is not None and process is None
                 and isinstance(error,continuation.ResumeUnavailable) and str(error)=='provider_quota_exhausted' else
             'operator_interrupt' if isinstance(error, _OperatorInterrupt) else
             'native_metadata_unsupported' if isinstance(error, MetadataUnavailable) and process is None else
-            'shared_input_view_unsupported' if isinstance(error,UnsupportedExecution) and process is None else 'native_error_unknown')
+            'shared_input_view_unsupported' if isinstance(error,UnsupportedExecution) and process is None else
+            'native_launch_failed' if launch_failed else 'native_error_unknown')
+        if launch_failed:
+            from scidiscovery.plugin_runtime.diagnostics import redact
+            technical_diagnostic=transport_diagnostic(dict(phase='launch_or_declaration',
+                code='native_io_error',original_call_state='not_submitted',
+                thread_bound=False,turn_bound=False,
+                public_error=dict(code=type(error).__name__,
+                    diagnostic=redact(public_clean(str(error),2048)))))
     finally:
         try:
             backend.end_turn_input(turn_input_context)
@@ -1124,13 +1141,19 @@ def run_native(root: Path, step: int, attempt=0):
         if observed:
             write(record / 'usage.json', meter)
         write(record / 'usage-observation.json', observation)
+    invocation_identity=backend.identity(live_meter, thread_id)
+    if launch_failed:
+        # No invocation attached to the source session. Its exact identity
+        # remains in the accepted intent; this outcome describes this attempt.
+        thread_id=None
+        invocation_identity=dict(invocation_identity,path=None,session=None)
     outcome = dict(returncode=process.returncode if process else None, native_started=process is not None,
           stop_reason=stop, usage=usage(root), thread_id=thread_id, cleanup=cleanup,
           terminal_observed=terminal_observed, native_failure=native_failure,
           native_activity_observed=native_activity_observed,
           native_thread_event=native_thread_event,
           native_format_rejected=bool(format_candidate and format_rejected),
-          native_identity=backend.identity(live_meter, thread_id),
+          native_identity=invocation_identity,
           native_backend=backend.name,
           native_schema_transport=backend.active_schema_transport,
           native_permissions=backend.permissions(settings),
@@ -1153,7 +1176,7 @@ def run_native(root: Path, step: int, attempt=0):
         outcome['limitation']=str(error)
     if final_return is not None:
         outcome['final_a_completion'] = control_budget.final_a_receipt(final_return, intent, meter if observed else None, outcome['usage'])
-    if resume_session is not None and (attempt or process is not None) and thread_id != resume_session['thread_id']:
+    if resume_session is not None and (attempt or process is not None) and not launch_failed and thread_id != resume_session['thread_id']:
         stop = outcome['stop_reason'] = 'native_thread_changed'
     if origin_intent.get('worker_continuation') is not None:
         from . import continuation

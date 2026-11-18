@@ -1,5 +1,7 @@
 """Explicit prelaunch repair preserves one task and every consumed budget."""
 import sys
+import errno
+from contextlib import contextmanager
 
 import pytest
 
@@ -163,6 +165,185 @@ def test_status_projects_exact_prelaunch_action_without_accepting_inventory(tmp_
     assert status['technical_stop']['expected_attempt']==0
     assert status['pending_step']==1 and status['pending_role']=='H'
     assert (first/'native-outcome.json').read_bytes()==before
+
+
+@pytest.mark.parametrize('failure',['popen','attach_timeout','wrong_identity','dead_identity'])
+def test_watchdog_prelaunch_failure_publishes_actionable_original(tmp_path,monkeypatch,failure):
+    root,job,record=prelaunch_instance(tmp_path)
+    for name in ('native-outcome.json','native.jsonl','runner-process.json'):
+        (record/name).unlink()
+    binding=c.record_ref(root/'jobs/001.json')
+    identity=dict(task_ref=binding,boot_id=budget.clock_stamp()['boot_id'],
+        pid=2_000_000_000,start_ticks=1,pgid=2_000_000_000,sid=2_000_000_000,ppid=1)
+    monkeypatch.setattr(runtime,'_subreaper',lambda:None)
+    monkeypatch.setattr(runtime,'process_identity',lambda *args:identity)
+    monkeypatch.setattr(runtime,'process_matches',lambda *args:False)
+    monkeypatch.setattr(runtime,'_complete_clock',lambda *args:None)
+    monkeypatch.setattr(native,'run_native',lambda *args:pytest.fail('native owner called before watchdog attached'))
+    if failure=='attach_timeout':
+        clock=iter([0,6]);monkeypatch.setattr(runtime.time,'monotonic',lambda:next(clock,6))
+    def spawn(*args):
+        if failure=='popen':raise OSError(errno.EAGAIN,'fixture process capacity')
+        if failure!='attach_timeout':
+            c.write(record/'watchdog-process.json',dict(identity,
+                task_ref={'path':'/wrong/task'} if failure=='wrong_identity' else binding))
+    monkeypatch.setattr(runtime,'_spawn',spawn)
+    runtime._run(root,1)
+    outcome=c.native_outcome(record)
+    assert outcome['stop_reason']==('watchdog_launch_failed' if failure=='popen' else 'watchdog_attach_failed')
+    assert native_recovery.never_started(outcome)
+    assert outcome['technical_diagnostic']['original_call_state']=='not_submitted'
+    assert outcome['budget_slice']['usage_observed'] is False
+    assert not (record/'usage.json').exists() and not (record/'native-process.json').exists()
+    # An invalid watchdog original stays present for diagnosis; ordinary
+    # restart still qualifies the runner and no-submission facts directly.
+    stop=continuation.technical_stop(root,job,record,outcome)
+    assert stop['supported_actions']==['worker-resume'] and stop['expected_attempt']==0
+
+
+def test_prelaunch_owner_proof_qualifies_exact_original_for_same_scope_reentry(tmp_path,monkeypatch):
+    root,job,record=prelaunch_instance(tmp_path)
+    intent=c.read(record/'native-intent.json')
+    outcome=c.native_outcome(record)
+    binding=c.record_ref(root/'jobs/001.json')
+    monkeypatch.setattr(runtime,'process_identity',lambda *args:(_ for _ in ()).throw(ProcessLookupError(errno.ESRCH,'absent')))
+    proof=continuation._owner_interruption_proof(record,binding,outcome,budget.clock_stamp(),intent=intent)
+    assert proof['kind']=='owner_cleanup' and proof['groups_absent'] is True
+    assert proof['outcome_ref']==c.record_ref(record/'native-outcome.json')
+    (record/'native.jsonl').write_bytes(b'unexpected original activity')
+    with pytest.raises(ValueError,match='Original native stream changed'):
+        continuation._owner_interruption_proof(record,binding,outcome,budget.clock_stamp(),intent=intent)
+
+
+@pytest.mark.parametrize('failure',['popen','argument_context'])
+def test_native_launch_error_requires_direct_popen_non_submission(tmp_path,monkeypatch,failure):
+    from scidiscovery.research_loop import backends, shared_input_views
+    root,job,record=prelaunch_instance(tmp_path)
+    (record/'native-outcome.json').unlink();(record/'native.jsonl').unlink()
+    # Only replace the readonly namespace wrapper in this source fixture. All
+    # original launch admission, outcome publication and recovery gates run.
+    monkeypatch.setattr(backends.Protocol,'load_launch_facts',lambda *args,**kwargs:{})
+    monkeypatch.setattr(backends.Protocol,'wrap_launch',lambda self,args,facts:args)
+    @contextmanager
+    def arguments(args):
+        if failure=='argument_context':raise OSError(errno.EAGAIN,'fixture argument preparation')
+        yield args,()
+    monkeypatch.setattr(shared_input_views,'popen_arguments',arguments)
+    calls=[]
+    def popen(*args,**kwargs):
+        calls.append(args)
+        raise OSError(errno.EAGAIN,'fixture process capacity')
+    monkeypatch.setattr(native.subprocess,'Popen',popen)
+    with pytest.raises(OSError,match='fixture'):
+        native.run_native(root,1)
+    outcome=c.native_outcome(record)
+    if failure=='popen':
+        assert len(calls)==1 and outcome['stop_reason']=='native_launch_failed'
+        assert native_recovery.never_started(outcome)
+        assert outcome['technical_diagnostic']['original_call_state']=='not_submitted'
+        monkeypatch.setattr(runtime,'process_matches',lambda *args:False)
+        assert continuation.technical_stop(root,job,record,outcome)['supported_actions']==['worker-resume']
+        launches=[]
+        monkeypatch.setattr(runtime,'start',lambda *args:launches.append(args))
+        monkeypatch.setattr(native,'wait_native',lambda *args,**kwargs:dict(collected=True))
+        assert continuation.start(root,1,expected_attempt=0)==dict(collected=True)
+        replacement=c.read(execution.record(root,1)/'native-intent.json')
+        assert replacement['continuation_kind']=='technical_restart'
+        assert replacement['budget_slice']['previous_seconds']>=outcome['budget_slice']['advance_seconds']
+        assert budget.used_steps(root)==2 and not (record/'usage.json').exists()
+    else:
+        assert calls==[] and outcome['stop_reason']=='native_error_unknown'
+        assert not native_recovery.never_started(outcome)
+
+
+def test_prelaunch_output_repair_reenters_exact_accepted_scope(tmp_path,monkeypatch):
+    root,job,first=prelaunch_instance(tmp_path,retained_home=True)
+    original=c.read(first/'native-intent.json')
+    meter=dict(input_tokens=5,cached_input_tokens=0,output_tokens=2)
+    c.write(first/'usage.json',meter)
+    report=budget.node_report(root,job,original,meter);report['usage_observed']=True
+    value=c.native_outcome(first)
+    value.update(native_started=True,returncode=0,terminal_observed=True,
+        cleanup='observed_group_cleaned',stop_reason=None,output_status='missing',
+        budget_slice=report,usage=dict(unknown_steps=[]),
+        metering=dict(coverage='terminal',has_observation=True,tokens=meter,
+            reporting_delay_unmeasured=False,inflight_usage_unknown=False))
+    c.write(first/'native-outcome.json',value)
+    accepted_budget.accept_terminal(root,1,first,meter=meter,unknown=False,metering=value['metering'])
+    request=continuation.output_request(root,1,first,inventory=None,source_attempt=0)
+    anchor=budget.accept_continuation(root,job,[first])
+    repair=first/'continuations/001'
+    intent=dict(step=1,attempt=1,continuation_kind='repair',context_mode='same_session',
+        task_ref=c.record_ref(root/'jobs/001.json'),
+        root_intent_ref=c.record_ref(first/'native-intent.json'),previous=execution.proof(first),
+        budget_slice=anchor,output_repair=request,
+        session=dict(thread_id='retained-source-only',home=str(root/'native-homes/001')),
+        **profiles.binding(c.settings(root,job),job))
+    accepted_budget.accept_native(root,1,repair,intent)
+    retain_stop(root,repair,intent)
+    outcome=c.native_outcome(repair)
+    originals={path:path.read_bytes() for path in (first/'native-intent.json',first/'native-outcome.json',
+        first/'usage.json',repair/'native-intent.json',repair/'native-outcome.json',repair/'native.jsonl')}
+    stop=continuation.technical_stop(root,job,repair,outcome)
+    assert stop['supported_actions']==['worker-resume'] and stop['after_interrupt'] is True
+    assert stop['expected_attempt']==1 and stop['new_context'] is True
+    assert stop['native_intent_ref']==c.record_ref(repair/'native-intent.json')
+    launches=[]
+    monkeypatch.setattr(runtime,'start',lambda *args:launches.append(args))
+    monkeypatch.setattr(native,'wait_native',lambda *args,**kwargs:dict(collected=True))
+    steps_before=budget.used_steps(root)
+    dispatches_before=accepted_budget.read(root)['dispatch_count']
+    assert continuation.start(root,1,after_interrupt=True,expected_attempt=1,new_context=True,
+        native_intent_ref=stop['native_intent_ref'])==dict(collected=True)
+    successor=execution.record(root,1)
+    resumed=c.read(successor/'native-intent.json')
+    assert resumed['continuation_kind']=='reentry' and resumed['output_repair']==request
+    assert resumed.get('work_repair') is None and resumed.get('technical_restart') is None
+    assert resumed['scope_source_ref']==c.record_ref(repair/'native-intent.json')
+    assert resumed['budget_slice']['previous_tokens']==7
+    assert resumed['budget_slice']['previous_seconds']>=outcome['budget_slice']['advance_seconds']
+    assert launches==[(root,1,2)] and budget.used_steps(root)==steps_before
+    assert accepted_budget.read(root)['dispatch_count']==dispatches_before+1
+    assert all(path.read_bytes()==raw for path,raw in originals.items())
+    assert not (repair/'usage.json').exists()
+    assert execution.validate_records(root,1)==[first,repair,successor]
+
+
+def test_prelaunch_accepted_reentry_keeps_submitted_prefix_and_consumed_budgets(tmp_path,monkeypatch):
+    root,job,first=prelaunch_instance(tmp_path)
+    outcome=c.native_outcome(first)
+    outcome.update(native_started=True,returncode=1,cleanup='observed_group_cleaned',
+        stop_reason='native_failure_event',native_failure=native_recovery.classify(
+            dict(type='turn.failed',code='connection_error')))
+    c.write(first/'native-outcome.json',outcome)
+    originals={path:path.read_bytes() for path in (first/'native-intent.json',first/'native-outcome.json')}
+    launches=[]
+    monkeypatch.setattr(runtime,'start',lambda *args:launches.append(args))
+    continuation.reenter(root,1,explicit=True,expected_attempt=0,
+        native_intent_ref=c.record_ref(first/'native-intent.json'),new_context=True)
+    failed=execution.record(root,1)
+    accepted=c.read(failed/'native-intent.json')
+    retain_stop(root,failed,accepted)
+    stopped=c.native_outcome(failed)
+    stop=continuation.technical_stop(root,job,failed,stopped)
+    assert stop['supported_actions']==['worker-resume'] and stop['after_interrupt'] is True
+    assert stop['expected_attempt']==1 and stop['new_context'] is True
+    monkeypatch.setattr(native,'wait_native',lambda *args,**kwargs:dict(collected=True))
+    steps_before=budget.used_steps(root)
+    dispatches_before=accepted_budget.read(root)['dispatch_count']
+    assert continuation.start(root,1,after_interrupt=True,expected_attempt=1,new_context=True,
+        native_intent_ref=stop['native_intent_ref'])==dict(collected=True)
+    successor=execution.record(root,1)
+    resumed=c.read(successor/'native-intent.json')
+    assert resumed['continuation_kind']=='reentry' and resumed.get('technical_restart') is None
+    assert resumed['budget_slice']['previous_tokens']==accepted['budget_slice']['previous_tokens']
+    assert resumed['budget_slice']['previous_seconds']>=stopped['budget_slice']['advance_seconds']
+    assert launches==[(root,1,1),(root,1,2)] and budget.used_steps(root)==steps_before
+    assert accepted_budget.read(root)['dispatch_count']==dispatches_before+1
+    assert all(path.read_bytes()==raw for path,raw in originals.items())
+    assert native.usage(root)['unknown_steps']==[1]
+    assert not (first/'usage.json').exists() and not (failed/'usage.json').exists()
+    assert execution.validate_records(root,1)==[first,failed,successor]
 
 
 @pytest.mark.parametrize('wrong',['task_ref','reused_pid'])

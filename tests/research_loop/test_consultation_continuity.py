@@ -195,7 +195,7 @@ def test_resume_request_is_not_reported_as_observed_continuity(resumed,verified,
     assert planned['mode']=='resume_requested'
 
 
-def _failed_optional_advice(tmp_path,role,*,unknown_cost=False):
+def _failed_optional_advice(tmp_path,role,*,unknown_cost=False,diagnostic_state=None):
     from unittest.mock import patch
     from scidiscovery.research_loop import accepted_budget,budget,controller
     from test_history_handoff import finish
@@ -221,6 +221,9 @@ def _failed_optional_advice(tmp_path,role,*,unknown_cost=False):
     accepted_budget.accept_native(root,2,record,intent)
     outcome=dict(native_started=True,terminal_observed=False,returncode=1,
         cleanup='observed_group_cleaned',stop_reason='native_failure_event')
+    if diagnostic_state is not None:
+        outcome['technical_diagnostic']=dict(phase='turn_completion',code='native_execution_stopped',
+            original_call_state=diagnostic_state,thread_bound=True,turn_bound=True)
     c.write(record/'native-outcome.json',outcome)
     accepted_budget.accept_terminal(root,2,record,
         meter=None if unknown_cost else dict(input_tokens=11,cached_input_tokens=0,output_tokens=3),unknown=unknown_cost)
@@ -368,12 +371,17 @@ def test_exhausted_advice_with_live_bridge_group_cannot_close_or_dispatch_w(tmp_
     assert not (root/'jobs/003.json').exists()
 
 
-def test_exhausted_advice_routes_to_w_in_same_controller_run(tmp_path,monkeypatch):
+@pytest.mark.parametrize('role',['H','A','E'])
+@pytest.mark.parametrize('diagnostic_state',[None,'terminal'])
+def test_exhausted_advice_routes_to_w_in_same_controller_run(tmp_path,monkeypatch,role,diagnostic_state):
     """Real accepted routing uses provider stubs and explicit owner facts."""
-    from scidiscovery.research_loop import controller
-    root,settings,job,record,worker=_failed_optional_advice(tmp_path,'H')
+    from scidiscovery.research_loop import accepted_budget,controller
+    root,settings,job,record,worker=_failed_optional_advice(tmp_path,role,diagnostic_state=diagnostic_state)
+    before=accepted_budget.read(root)
+    originals={path:path.read_bytes() for path in (record/'native-intent.json',record/'native-outcome.json',
+        root/'native-evidence/001/result-identity.json',root/'native-evidence/001/result.json')}
     stopped=dict(phase='native_failure',stage='technical_pause',reason='automatic_recovery_attempt_limit',
-        pending_step=2,pending_role='H',repair_scope='worker_attempt',supported_actions=[])
+        pending_step=2,pending_role=role,repair_scope='worker_attempt',supported_actions=[])
     def owner(root,job,record,outcome):
         return stopped,_optional_close_facts(root,record)['source_facts']
     calls=[]
@@ -389,6 +397,41 @@ def test_exhausted_advice_routes_to_w_in_same_controller_run(tmp_path,monkeypatc
     assert c.read(root/'jobs/003.json')['role']=='W'
     assert (record/'consultation-unavailable.json').exists()
     assert not (record/'result-identity.json').exists()
+    after=accepted_budget.read(root)
+    for field in ('usage','role_usage','dispatch_count','continuation_count','prefix','search'):
+        assert after[field]==before[field]
+    assert all(path.read_bytes()==value for path,value in originals.items())
+
+
+@pytest.mark.parametrize('role',['H','A','E'])
+@pytest.mark.parametrize('diagnostic_state',['unknown','not_submitted'])
+def test_exhausted_advice_without_terminal_call_proof_keeps_technical_pause(
+        tmp_path,monkeypatch,role,diagnostic_state):
+    from scidiscovery.research_loop import accepted_budget,controller
+    root,settings,job,record,worker=_failed_optional_advice(tmp_path,role,
+        unknown_cost=True,diagnostic_state=diagnostic_state)
+    before=accepted_budget.read(root)
+    originals={path:path.read_bytes() for path in (record/'native-intent.json',record/'native-outcome.json',
+        root/'native-evidence/001/result-identity.json')}
+    stopped=dict(phase='native_failure',stage='technical_pause',reason='automatic_recovery_attempt_limit',
+        pending_step=2,pending_role=role,repair_scope='worker_attempt',supported_actions=[])
+    def owner(root,job,record,outcome):
+        return stopped,_optional_close_facts(root,record)['source_facts']
+    calls=[]
+    def provider(root,step,**kwargs):
+        calls.append(step)
+        raise controller._AutomaticRecoveryUnavailable(stopped['reason'])
+    monkeypatch.setattr(continuation,'technical_stop_facts',owner)
+    monkeypatch.setattr(controller,'_native_call',provider)
+    for _ in range(2):
+        result=controller.run(root)
+        assert result['status']=='technical_pause' and result['pending_role']==role
+        assert result['technical_diagnostic']['original_call_state']==diagnostic_state
+    after=accepted_budget.read(root)
+    assert calls==[2,2] and after['usage']==before['usage'] and after['role_usage']==before['role_usage']
+    assert after.current_job['status']=='terminal'
+    assert not (root/'jobs/003.json').exists() and not (record/'consultation-unavailable.json').exists()
+    assert all(path.read_bytes()==value for path,value in originals.items())
 
 
 @pytest.mark.parametrize('role',['H','A','E'])
@@ -396,7 +439,8 @@ def test_exhausted_advice_routes_to_w_in_same_controller_run(tmp_path,monkeypatc
 def test_quota_advice_cannot_return_to_w_even_with_legacy_exhausted_schedule(
         tmp_path,monkeypatch,role,schedule_reason):
     from scidiscovery.research_loop import accepted_budget,controller,native_recovery
-    root,settings,job,record,worker=_failed_optional_advice(tmp_path,role,unknown_cost=True)
+    root,settings,job,record,worker=_failed_optional_advice(tmp_path,role,
+        unknown_cost=True,diagnostic_state='terminal')
     value=c.read(record/'native-outcome.json')
     value['native_failure']=native_recovery.classify(dict(type='turn.failed',code='usage_limit_exceeded'))
     c.write(record/'native-outcome.json',value)

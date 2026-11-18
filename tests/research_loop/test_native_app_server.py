@@ -355,6 +355,55 @@ def test_terminal_requires_genuine_completed_turn_and_public_final(tmp_path):
     assert events[-1]==dict(type='turn.completed',native_terminal=True)
 
 
+@pytest.mark.parametrize('status,category,action',[
+    ('failed','unknown','retry'),('interrupted','incomplete','continue')])
+@pytest.mark.parametrize('quota',[False,True])
+def test_native_terminal_status_uses_its_finite_recovery_allowance(
+        tmp_path,monkeypatch,status,category,action,quota):
+    """The real shim projects a typed terminal before the ordinary arbiter."""
+    d=declaration(tmp_path);output=io.StringIO()
+    terminal=dict(id='turn-one',status=status,
+        error=dict(codexErrorInfo='usageLimitExceeded' if quota else None,
+            message='SECRET_NATIVE_BODY',additionalDetails='SECRET_DETAIL'))
+    rows=[dict(id=1,result={}),started(d),dict(id=3,result=dict(turn=dict(id='turn-one'))),
+        dict(method='turn/completed',params=dict(threadId='thread-one',turn=terminal))]
+    class Process:
+        def __init__(self):
+            self.stdin=io.BytesIO()
+            self.stdout=io.BytesIO(b''.join((json.dumps(row)+'\n').encode() for row in rows))
+        def poll(self):return 0
+        def wait(self,timeout):return 0
+    process=Process();launches=[]
+    def launch(*args,**kwargs):
+        launches.append(args[0]);return process
+    monkeypatch.setattr(rpc,'invocation',lambda argv:d)
+    monkeypatch.setattr(rpc.subprocess,'Popen',launch)
+    assert rpc.run([],'Private prompt',output=output)==1
+    events=[json.loads(line) for line in output.getvalue().splitlines()]
+    assert events[-2]['type']=='turn.'+status
+    failure=backends.Codex.event(None,events[-2])['failure']
+    diagnostic=backends.Codex.event(None,events[-1])['transport_diagnostic']
+    assert diagnostic['original_call_state']=='terminal'
+    assert diagnostic['code']=='native_execution_stopped'
+    assert diagnostic['next_action']=='inspect_terminal_original'
+    outcome=dict(terminal_observed=False,native_failure=failure,technical_diagnostic=diagnostic)
+    limits=native_recovery.policy(dict(max_continues=1,max_retries=1,initial_backoff_seconds=0))
+    used=native_recovery.counters([])
+    decision=native_recovery.decision(outcome,limits,used,session_available=True)
+    if quota:
+        assert failure['category']=='permanent'
+        assert decision['action']=='stop' and decision['reason']=='provider_quota_exhausted'
+    else:
+        assert failure['category']==category and decision['action']==action
+        used=native_recovery.counters([dict(automatic_recovery=dict(
+            action=decision['action'],wait_seconds=decision['delay_seconds']))])
+        assert used==dict(continues=int(action=='continue'),retries=int(action=='retry'),wait_seconds=0.)
+        exhausted=native_recovery.decision(outcome,limits,used,session_available=True)
+        assert exhausted['action']=='stop' and exhausted['reason']=='automatic_recovery_'+action+'_limit'
+    assert len(launches)==1 and not d['pending'].exists()
+    assert 'SECRET' not in output.getvalue() and 'Private prompt' not in output.getvalue()
+
+
 def test_terminal_hydration_skips_opaque_items_and_preserves_exact_metadata(monkeypatch):
     original=json.loads
     def guarded(value,*args,**kwargs):
