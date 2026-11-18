@@ -204,8 +204,12 @@ def retain(prior, job, payload, *, source, facts):
     result=project(payload['research_memory'],candidates=facts['candidates'],references=facts['references'],source=source)
     # Preserve legacy partial candidate updates. Once clues participate, an
     # invalid optional update must not silently discard usable clue context.
+    # An unavailable candidate stays row-local when complete new clues were
+    # independently projected; any other diagnostic keeps the fallback below.
+    candidate_lookup_only=bool(result.get('clues')) and all(
+        row['reason']=='candidate_original_unavailable' for row in result['diagnostics'])
     clues_selected='clues' in payload['research_memory'] if isinstance(payload['research_memory'],dict) else False
-    if result['diagnostics'] and (not (result['candidates'] or result.get('clues'))
+    if result['diagnostics'] and not candidate_lookup_only and (not (result['candidates'] or result.get('clues'))
             or clues_selected or previous is not None and previous.get('clues')):
         # A failed or unprojected empty state with no authored navigation cannot
         # supply fallback content when this projection has complete rows. Clean

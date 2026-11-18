@@ -84,6 +84,66 @@ def test_partial_malformed_update_cannot_erase_prior_usable_clues():
     assert result['update_diagnostics'][0]['pointer']=='/research_memory/clues/1'
 
 
+def test_unavailable_candidate_does_not_suppress_new_bound_clue_snapshot():
+    prior=dict(candidate_memory=project(clue_memory()))
+    prior['candidate_memory']['next_step']=dict(action='Read the old observation',reason='Old reasoning')
+    update=dict(selected_memory(),clues=clue_memory()['clues'])
+    update['question']='Which new observation changes the next experiment?'
+    update['clues'][0]['observed_fact']='A newly authored observation with its original wording'
+    update['next_step']=dict(action='Read the new observation',reason='New authored reasoning')
+    update['candidates'][0]['open_question']='A newly authored candidate question'
+    update['candidates'].append(dict(update['candidates'][0],candidate='unavailable-candidate'))
+    before=copy.deepcopy((prior,update));source=dict(original='new-memory.json')
+    result=research_memory.retain(prior,dict(role='W',research_strategy_version=3),
+        dict(research_memory=update),source=source,facts=memory_facts())
+    assert (prior,update)==before
+    assert result['source']==source and result['question']==update['question']
+    assert result['next_step']==update['next_step']
+    assert result['clues']==[dict(update['clues'][0],source=dict(source,pointer='/research_memory/clues/0'))]
+    assert result['candidates']==[dict(update['candidates'][0],source=dict(source,pointer='/research_memory/candidates/0'))]
+    assert result['diagnostics']==[dict(pointer='/research_memory/candidates/1',reason='candidate_original_unavailable')]
+    assert 'update_diagnostics' not in result and 'update_source' not in result
+    preview=research_memory.preview({},memory=result,source=source)
+    assert preview['clues']==result['clues'] and preview['memory_source']==source
+    assert preview['diagnostics']==result['diagnostics']
+    assert 'Memory projection is partial' in preview['interpretation']
+    assert 'Memory update rejected' not in preview['interpretation']
+
+
+@pytest.mark.parametrize('changed,extra_diagnostics',[
+    ('candidate_shape',[dict(pointer='/research_memory/candidates/1',reason='invalid_candidate_memory_shape')]),
+    ('candidate_evidence',[dict(pointer='/research_memory/candidates/1',reason='evidence_original_unavailable')]),
+    ('clue_shape',[dict(pointer='/research_memory/clues/1',reason='invalid_clue_memory_shape')]),
+    ('clue_evidence',[dict(pointer='/research_memory/clues/0',reason='evidence_original_unavailable')]),
+    ('next_step',[dict(pointer='/research_memory/next_step',reason='invalid_next_step_shape')]),
+    ('duplicate_candidate',[dict(pointer='/research_memory/candidates/2',reason='duplicate_exact_candidate')]),
+    ('empty_clues',[]),
+    ('absent_clues',[]),
+])
+def test_unavailable_candidate_keeps_fallback_for_other_errors_or_no_new_clues(changed,extra_diagnostics):
+    prior=dict(candidate_memory=project(clue_memory()))
+    update=dict(clue_memory(),candidates=[dict(selected_memory()['candidates'][0],candidate='unavailable-candidate')])
+    update['clues'][0]['observed_fact']='New observation must not replace the prior snapshot'
+    if changed=='candidate_shape':update['candidates'].append(dict(candidate='unavailable-candidate'))
+    elif changed=='candidate_evidence':
+        update['candidates'].append(dict(selected_memory()['candidates'][0],evidence=[
+            dict(ref='missing.json',relation='opposes',note='Unavailable counterevidence')]))
+    elif changed=='clue_shape':update['clues'].append(dict(applicability='Missing scientific statement'))
+    elif changed=='clue_evidence':update['clues'][0]['evidence'][0]['ref']='missing.json'
+    elif changed=='next_step':update['next_step']=dict(action='Incomplete proposal')
+    elif changed=='duplicate_candidate':update['candidates'].extend(selected_memory()['candidates']*2)
+    elif changed=='empty_clues':update['clues']=[]
+    elif changed=='absent_clues':update.pop('clues')
+    before=copy.deepcopy((prior,update));source=dict(original='rejected-memory.json')
+    result=research_memory.retain(prior,dict(role='W',research_strategy_version=3),
+        dict(research_memory=update),source=source,facts=memory_facts())
+    diagnostics=[dict(pointer='/research_memory/candidates/0',reason='candidate_original_unavailable')]
+    if changed=='next_step':diagnostics=extra_diagnostics+diagnostics
+    else:diagnostics+=extra_diagnostics
+    assert (prior,update)==before
+    assert result==dict(prior['candidate_memory'],update_source=source,update_diagnostics=diagnostics)
+
+
 @pytest.mark.parametrize('evidence',[
     [dict(ref='missing.json',relation='supports',note='The only claimed original is unavailable')],
     [dict(ref='missing.json',relation='opposes',note='The only counterevidence is unavailable')],
@@ -315,6 +375,34 @@ def test_clue_original_binding_uses_prefix_metadata_without_candidate_or_science
     reused=accepted_prefix._research_memory_facts(root,job['history']['prefix'],job,
         dict(research_memory=value),dict(materials=[]),None,prior=dict(candidate_memory=memory))
     assert reused==facts
+
+
+def test_prefix_bound_new_clues_publish_after_unavailable_candidate_with_prior_clues(constant_prefix_memory_job):
+    root,job,original=constant_prefix_memory_job
+    value=clue_memory(original)
+    facts=accepted_prefix._research_memory_facts(root,job['history']['prefix'],job,
+        dict(research_memory=value),dict(materials=[]),None)
+    prior=lineage.research_navigation({},dict(job,step=2),
+        dict(summary='Prior observation',limitations=[],research_memory=value),
+        node_path='nodes/002',memory_facts=facts)
+    update=dict(selected_memory(),clues=clue_memory(original)['clues'])
+    update['question']='Does the new observation change the next experiment?'
+    update['clues'][0]['observed_fact']='New claim from an exact prefix-bound original'
+    before=copy.deepcopy((prior,update))
+    facts=accepted_prefix._research_memory_facts(root,job['history']['prefix'],job,
+        dict(research_memory=update),dict(materials=[]),None,prior=prior)
+    assert facts['candidates']=={} and facts['references'][original]==original
+    navigation=lineage.research_navigation(prior,job,
+        dict(summary='New observation',limitations=[],research_memory=update),
+        node_path='nodes/003',memory_facts=facts)
+    memory=navigation['candidate_memory']
+    assert (prior,update)==before
+    assert memory['source']['source_step']==3 and memory['question']==update['question']
+    assert memory['clues']==[dict(update['clues'][0],
+        source=dict(memory['source'],pointer='/research_memory/clues/0'))]
+    assert memory['candidates']==[]
+    assert memory['diagnostics']==[dict(pointer='/research_memory/candidates/0',reason='candidate_original_unavailable')]
+    assert 'update_source' not in memory and 'update_diagnostics' not in memory
 
 
 def test_clues_and_existing_candidate_shapes_can_be_explicitly_cleared():
