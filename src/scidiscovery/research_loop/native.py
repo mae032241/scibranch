@@ -41,6 +41,11 @@ NEW_CONTEXT_INSTRUCTION = 'Read work/science-resume.json first: the stopped atte
 OPERATOR_INTERRUPT_VERSION = 1
 
 
+def _needs_new_context_brief(intent):
+    return (intent.get('context_mode') == 'new_context'
+        and intent.get('continuation_kind') in {'repair', 'reentry', 'operator_resume', 'automatic_recovery', 'execution_wake'})
+
+
 def write_science_resume(work, *, intent):
     """Publish the public brief frozen by fragment admission, without reads."""
     value = intent.get('science_resume')
@@ -206,7 +211,7 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             'Inspect original experiment handles first. Query/reconcile uncertain originals; never replay an accepted or unknown experiment. '
             'Missing billing/authorship stays incomplete and grants no extra qualification or permission. Native context mode: '
             +intent['context_mode']+'.')
-    if intent.get('continuation_kind') in {'repair','reentry','operator_resume','automatic_recovery'} and intent.get('context_mode')=='new_context':
+    if _needs_new_context_brief(intent):
         prompt+=' '+NEW_CONTEXT_INSTRUCTION
     if intent.get('context_mode')=='new_context' and intent.get('repair_source_projection') is not None:
         if intent['repair_source_projection'].get('status')=='source_unavailable':
@@ -623,8 +628,7 @@ def run_native(root: Path, step: int, attempt=0):
         if intent['fragment_checkpoint']['path']!=(prior/'checkpoint.json').relative_to(root).as_posix():
             raise ValueError('Native fragment checkpoint changed before launch')
         write_science_resume(work, intent=intent)
-    elif (intent.get('continuation_kind') in {'repair', 'reentry', 'operator_resume', 'automatic_recovery', 'execution_wake'}
-            and intent.get('context_mode') == 'new_context'):
+    elif _needs_new_context_brief(intent):
         # Replace any older fragment brief; this attempt's frozen brief is current.
         write_science_resume(work, intent=intent)
         if (intent.get('output_repair') is not None or intent.get('work_repair') is not None

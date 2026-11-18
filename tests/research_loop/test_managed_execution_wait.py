@@ -407,6 +407,7 @@ def test_default_cli_completion_wake_keeps_distinct_followup_execution_under_ori
     assert (work/'work/new-call-accepted').read_text()!=call
     prompt=(work/'work/wake-prompt').read_text()
     assert 'continue your original work' in prompt and 'Read work/execution-results.json' in prompt
+    assert 'Read work/science-resume.json first:' not in prompt
     assert 'Output-only:' not in prompt
     assert 'handoff.action' in prompt
     assert result['reason']=='scientific_delivery_declined'
@@ -618,6 +619,9 @@ def test_initial_wake_with_missing_optional_session_uses_checkpoint_context_and_
     assert intent['budget_slice']['previous_tokens']==12
     assert intent['science_resume']==continuation.new_context_brief(c.read(first/'checkpoint.json'))
     assert c.read(work/'work/science-resume.json')==intent['science_resume']
+    prompt=(work/'work/wake-prompt').read_text()
+    assert "Read work/science-resume.json first: the stopped attempt's frozen brief." in prompt
+    assert 'Read work/execution-results.json and continue your original work; never rerun an accepted call.' in prompt
     assert intent['native_profile']==c.read(first/'native-intent.json')['native_profile']
     assert c.read(chain[1]/'native-outcome.json')['native_thread_event']['effective_profile']==outcome['native_thread_event']['effective_profile']
     observation=e.Records(config).directory(call)/'execution-observation.json'
