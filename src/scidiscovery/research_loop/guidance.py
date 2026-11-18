@@ -141,9 +141,13 @@ def role_contract(job):
             'If evaluation samples influenced feature selection, model selection or tuning, treat the score as a '
             'conditional diagnostic. Use continue_w for one discriminating independent check only if it could change '
             'candidate or delivery choice and the original budget and existing bounded correction allow it. '
-            'A candidate being available is not a reason to deliver it, and you may decline all of them. '
-            'A task requesting an estimate can receive a justified current estimate with its uncertainty; delivery '
-            'does not certify that a quality target was met. Preserve explicit hard requirements. '
+            'When the original task requests an estimate, prefer delivering the best-supported current estimate if '
+            'it meets verifiable requirements and the evidence supports presenting it as an estimate. Report transfer '
+            'uncertainty and unverified targets as limitations. Remember that delivery does not certify that a quality '
+            'target was met. Preserve explicit hard requirements. If choosing finish, identify the concrete defect or '
+            'counterevidence that makes the best candidate unsuitable, including insufficient evidentiary support where material. '
+            'On reassessment, compare new and still-competitive retained candidates against the same task standards '
+            'and explain what the new evidence changes, weighting proxies by target relevance and independence. '
             'Choose deliver, finish or further research from the evidence; unused budget does not require more work. '
             'Only deliver authorises the exact candidate. See delivery_selection.')
     if scope=='delivery_correction':

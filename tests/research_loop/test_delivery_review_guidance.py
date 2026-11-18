@@ -115,8 +115,9 @@ def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backen
     assert first.get('purpose') is None and not first.get('final_only')
     assert guidance.purpose(first)=='delivery_review'
     assert set(schema['properties']['next_action']['enum'])=={'deliver','finish','continue_w','resume_research'}
-    assert 'A candidate being available is not a reason to deliver it' in task['role_contract']
-    assert 'you may decline all of them' in task['role_contract']
+    assert 'prefer delivering the best-supported current estimate if it meets verifiable requirements' in task['role_contract']
+    assert 'Report transfer uncertainty and unverified targets as limitations' in task['role_contract']
+    assert 'If choosing finish, identify the concrete defect or counterevidence' in task['role_contract']
     assert 'requested current scientific estimate' in task['role_contract']
     assert 'delivery does not certify that a quality target was met' in task['role_contract']
     assert 'Preserve explicit hard requirements' in task['role_contract']
@@ -160,6 +161,8 @@ def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backen
     prompt,_,schema=native.render_scientific_request(final,task,{},backend_name=backend_name,
         instruction_transport='prompt')
     assert evaluation_guidance in task['role_contract']
+    assert 'compare new and still-competitive retained candidates against the same task standards' in task['role_contract']
+    assert 'weighting proxies by target relevance and independence' in task['role_contract']
     assert 'Read science-task.json and the inputs it names' in prompt
     assert set(schema['properties']['next_action']['enum'])=={'deliver','finish','resume_research'}
     assert 'continue_w' not in schema['properties']['next_action']['enum']
