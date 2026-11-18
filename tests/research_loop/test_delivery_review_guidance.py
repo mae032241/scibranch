@@ -115,9 +115,11 @@ def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backen
     assert first.get('purpose') is None and not first.get('final_only')
     assert guidance.purpose(first)=='delivery_review'
     assert set(schema['properties']['next_action']['enum'])=={'deliver','finish','continue_w','resume_research'}
-    assert 'prefer delivering the best-supported current estimate if it meets verifiable requirements' in task['role_contract']
-    assert 'Report transfer uncertainty and unverified targets as limitations' in task['role_contract']
-    assert 'If choosing finish, identify the concrete defect or counterevidence' in task['role_contract']
+    assert 'requests an estimate or permits a partial result, prefer delivering' in task['role_contract']
+    assert 'the best-supported current candidate if it meets verifiable requirements' in task['role_contract']
+    assert 'Report incomplete work, transfer uncertainty and unverified targets as limitations' in task['role_contract']
+    assert 'If choosing finish, explain what prevented a usable result' in task['role_contract']
+    assert 'risk of misleading use that makes the best candidate unsuitable' in task['role_contract']
     assert 'requested current scientific estimate' in task['role_contract']
     assert 'delivery does not certify that a quality target was met' in task['role_contract']
     assert 'Preserve explicit hard requirements' in task['role_contract']
