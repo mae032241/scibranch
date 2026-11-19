@@ -152,12 +152,14 @@ def role_contract(job):
             'recompute headline results from retained artifacts. '
             'If evaluation samples influenced feature selection, model selection or tuning, treat the score as a '
             'conditional diagnostic. '
-            'Before choosing deliver or finish, if material counterevidence points to a feasible untried '
-            'discriminating independent check that could change candidate or delivery choice and the original '
-            'budget and the existing single bounded correction remain available, choose continue_w and state '
-            'what result would change the decision. '
+            'When material counterevidence still matters to candidate or delivery choice and a plausible alternative '
+            'has not been compared on that question, use the available single bounded continue_w comparison within '
+            'the original budget. Name the unresolved choice and the observation that would change it. W chooses '
+            'how to compare. Distinguishing alternatives can improve candidate selection while the scientific '
+            'target remains unverified. '
             'On reassessment, compare new and still-competitive retained candidates against the same task standards '
             'and explain what the new evidence changes, weighting proxies by target relevance and independence. '
+            'If evidence remains inconclusive, prefer delivering the best usable candidate with its limitations stated. '
             'Choose deliver, finish or further research from the evidence; unused budget does not require more work. '
             'Only deliver authorises the exact candidate. See delivery_selection.')
     if scope=='delivery_correction':

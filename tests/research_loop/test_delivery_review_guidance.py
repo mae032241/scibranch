@@ -130,10 +130,11 @@ def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backen
     assert 'Poor proxy performance alone does not establish a delivery failure' in task['role_contract']
     evaluation_guidance=('If evaluation samples influenced feature selection, model selection or tuning, treat the '
         'score as a conditional diagnostic.')
-    correction_guidance=('Before choosing deliver or finish, if material counterevidence points to a feasible untried '
-        'discriminating independent check that could change candidate or delivery choice and the original '
-        'budget and the existing single bounded correction remain available, choose continue_w and state '
-        'what result would change the decision.')
+    correction_guidance=('When material counterevidence still matters to candidate or delivery choice and a plausible '
+        'alternative has not been compared on that question, use the available single bounded continue_w comparison '
+        'within the original budget. Name the unresolved choice and the observation that would change it. W chooses '
+        'how to compare. Distinguishing alternatives can improve candidate selection while the scientific target '
+        'remains unverified.')
     assert evaluation_guidance in task['role_contract']
     assert correction_guidance in task['role_contract']
     assert 'unused budget does not require more work' in task['role_contract']
@@ -177,6 +178,7 @@ def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backen
     assert correction_guidance in task['role_contract']
     assert 'compare new and still-competitive retained candidates against the same task standards' in task['role_contract']
     assert 'weighting proxies by target relevance and independence' in task['role_contract']
+    assert 'If evidence remains inconclusive, prefer delivering the best usable candidate with its limitations stated' in task['role_contract']
     assert 'Read science-task.json and the inputs it names' in prompt
     assert set(schema['properties']['next_action']['enum'])=={'deliver','finish','resume_research'}
     assert 'continue_w' not in schema['properties']['next_action']['enum']
@@ -276,7 +278,7 @@ def test_protected_current_uses_shared_delivery_judgment_without_new_work(tmp_pa
     assert 'without starting a new role, audit or experiment' in prompt
     assert 'If evaluation samples influenced feature selection' not in task['role_contract']
     assert 'recompute headline results' not in task['role_contract']
-    assert 'Before choosing deliver or finish' not in task['role_contract']
+    assert 'When material counterevidence still matters' not in task['role_contract']
     assert 'On reassessment' not in task['role_contract']
     final_report=guidance.final_report()
     assert 'No new role, experiment, audit, wait or correction is possible' in final_report
