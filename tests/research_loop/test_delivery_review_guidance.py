@@ -115,18 +115,25 @@ def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backen
     assert first.get('purpose') is None and not first.get('final_only')
     assert guidance.purpose(first)=='delivery_review'
     assert set(schema['properties']['next_action']['enum'])=={'deliver','finish','continue_w','resume_research'}
-    assert 'requests an estimate or permits a partial result, prefer delivering' in task['role_contract']
-    assert 'the best-supported current candidate if it meets verifiable requirements' in task['role_contract']
-    assert 'Report incomplete work, transfer uncertainty and unverified targets as limitations' in task['role_contract']
-    assert 'If choosing finish, explain what prevented a usable result' in task['role_contract']
-    assert 'risk of misleading use that makes the best candidate unsuitable' in task['role_contract']
-    assert 'requested current scientific estimate' in task['role_contract']
-    assert 'delivery does not certify that a quality target was met' in task['role_contract']
-    assert 'Preserve explicit hard requirements' in task['role_contract']
+    assert 'By default, prefer delivering the best usable retained candidate' in task['role_contract']
+    assert 'even when a scientific target is missed or unverified' in task['role_contract']
+    assert ('Distinguish criteria for scientific success or qualification from explicit conditions governing '
+        'delivery permission or completeness') in task['role_contract']
+    assert 'Follow those conditions as declared' in task['role_contract']
+    assert 'Delivery does not certify that a quality target was met' in task['role_contract']
+    assert 'identify supported achievements, shortcomings and material uncertainty' in task['role_contract']
+    assert 'including incomplete work, transfer uncertainty and unverified targets' in task['role_contract']
+    assert 'Choose finish only if no retained candidate can be responsibly delivered' in task['role_contract']
+    assert 'substantial factual conflict or material uncertainty makes even the best candidate unsuitable' in task['role_contract']
+    assert 'Poor proxy performance alone does not establish a delivery failure' in task['role_contract']
     evaluation_guidance=('If evaluation samples influenced feature selection, model selection or tuning, treat the '
-        'score as a conditional diagnostic. Use continue_w for one discriminating independent check only if it could '
-        'change candidate or delivery choice and the original budget and existing bounded correction allow it.')
+        'score as a conditional diagnostic.')
+    correction_guidance=('Use continue_w for one discriminating independent check only if it could change candidate '
+        'or delivery choice and the original budget and existing bounded correction allow it.')
     assert evaluation_guidance in task['role_contract']
+    assert correction_guidance in task['role_contract']
+    assert 'unused budget does not require more work' in task['role_contract']
+    assert 'Only deliver authorises the exact candidate' in task['role_contract']
     assert task['role_contract']==first['role_purpose_instruction']
     assert 'Read science-task.json and the inputs it names' in prompt
     assert 'one' in task['delivery_selection'] and 'decision_request' in task['delivery_selection']
@@ -163,6 +170,7 @@ def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backen
     prompt,_,schema=native.render_scientific_request(final,task,{},backend_name=backend_name,
         instruction_transport='prompt')
     assert evaluation_guidance in task['role_contract']
+    assert correction_guidance in task['role_contract']
     assert 'compare new and still-competitive retained candidates against the same task standards' in task['role_contract']
     assert 'weighting proxies by target relevance and independence' in task['role_contract']
     assert 'Read science-task.json and the inputs it names' in prompt
