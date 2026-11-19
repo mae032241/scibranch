@@ -87,7 +87,7 @@ def test_prepared_current_preserves_worker_led_roles(tmp_path,role,backend_name)
     root=prepare(tmp_path,None,research_strategy_version=3)
     job=c.build_job(root,1,role,[])
     task=c.read(c.workspace(root,1)/'science-task.json')
-    prompt,instruction,_=native.render_scientific_request(job,task,{},backend_name=backend_name,
+    prompt,instruction,schema=native.render_scientific_request(job,task,{},backend_name=backend_name,
         instruction_transport='prompt')
     assert job['research_strategy_version']==c.settings(root)['research_strategy_version']==3
     assert job['native_role_instruction']==guidance.ADVISORY_WORKER_FIRST[role]
@@ -101,6 +101,17 @@ def test_prepared_current_preserves_worker_led_roles(tmp_path,role,backend_name)
         assert 'hand over to the final A before delivery' in task['stage_response']
         assert 'consultation_question' in task['stage_response']
         assert 'engineering_check in a result is a sampled engineering check; it is not a training run or an audit.' in prompt
+        handoff_guidance=('\nFor stage_intent=decision, briefly state in scientific_result which candidate you would '
+            'choose and its intended use, what the most relevant comparisons tested, including conditions and '
+            'metric, and any mismatch that could change the choice.')
+        assert task['stage_response'].endswith(handoff_guidance)
+        assert 'scientific_result' in schema['required']
+        assert 'decision_request' not in schema['properties']
+        _,updated_instruction,_=native.render_scientific_request(job,
+            dict(task,stage_response=task['stage_response'][:-len(handoff_guidance)]),{},
+            backend_name=backend_name,instruction_transport='prompt')
+        assert handoff_guidance.strip() in updated_instruction
+        assert c.STAGE_INTENT_HEADER not in updated_instruction
     assert guidance.policy(guidance.ADVISORY_WORKER_FIRST)==guidance.ADVISORY_WORKER_FIRST
 
 
@@ -130,9 +141,11 @@ def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backen
     assert 'Poor proxy performance alone does not establish a delivery failure' in task['role_contract']
     evaluation_guidance=('If evaluation samples influenced feature selection, model selection or tuning, treat the '
         'score as a conditional diagnostic.')
-    correction_guidance=('When material counterevidence still matters to candidate or delivery choice and a plausible '
-        'alternative has not been compared on that question, use the available single bounded continue_w comparison '
-        'within the original budget. Name the unresolved choice and the observation that would change it. W chooses '
+    correction_guidance=('Assess whether the decisive comparisons cover the candidate\'s intended use and the task '
+        'metric. When material counterevidence or a mismatch in that coverage could change the candidate or delivery '
+        'choice, and a plausible alternative still lacks a relevant comparison that is feasible within the '
+        'original budget, use the available single bounded continue_w comparison. Comparisons on a different '
+        'question do not settle this choice. Name the unresolved choice and the observation that would change it. W chooses '
         'how to compare. Distinguishing alternatives can improve candidate selection while the scientific target '
         'remains unverified.')
     assert evaluation_guidance in task['role_contract']
@@ -168,6 +181,7 @@ def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backen
     assert 'within the remaining original budget' in task['role_contract']
     assert 'widen the research or consult other roles' in task['role_contract']
     assert evaluation_guidance not in task['role_contract']
+    assert 'For stage_intent=decision, briefly state in scientific_result' not in task['stage_response']
     assert 'The research goals are unchanged.' not in prompt+instruction and 'revise_h: ask H' not in task['stage_response']
     correction_return(root,correction)
     final=reviewed(root,4,3,1)
@@ -278,7 +292,8 @@ def test_protected_current_uses_shared_delivery_judgment_without_new_work(tmp_pa
     assert 'without starting a new role, audit or experiment' in prompt
     assert 'If evaluation samples influenced feature selection' not in task['role_contract']
     assert 'recompute headline results' not in task['role_contract']
-    assert 'When material counterevidence still matters' not in task['role_contract']
+    assert 'Assess whether the decisive comparisons cover' not in task['role_contract']
+    assert 'When material counterevidence or a mismatch' not in task['role_contract']
     assert 'On reassessment' not in task['role_contract']
     final_report=guidance.final_report()
     assert 'No new role, experiment, audit, wait or correction is possible' in final_report

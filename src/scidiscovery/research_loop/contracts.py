@@ -407,15 +407,15 @@ def response_instructions(job):
     elif job['role']=='W':
         fields.pop('implementation_reuse')
         context=(job.get('worker_fragment_policy') or {}).get('context')
-        extract=response_options(job)['worker_evidence_consultation']
+        ordinary_research=response_options(job)['worker_evidence_consultation']
         fields['stage_response']=(STAGE_INTENT_HEADER
             +'  continue: you keep working as W.\n'
             '  handoff: a new W continues from your research_memory.\n'
             '  revise_h: ask H for alternatives.\n'
             '  review: ask A to critique your reasoning.\n'
-            +('  extract: ask E for bounded evidence.\n' if extract else '')
+            +('  extract: ask E for bounded evidence.\n' if ordinary_research else '')
             +'  decision: hand over to the final A before delivery.\n'
-            +('revise_h, review and extract' if extract else 'revise_h and review')
+            +('revise_h, review and extract' if ordinary_research else 'revise_h and review')
             +' need a nonblank consultation_question. The reply comes back to you as advice and grants nothing.\n'
             +implementation_guidance(job)+'\n'
             'research_memory is optional and is a complete snapshot; omit it or return null to keep the previous one. Shape:\n'
@@ -434,7 +434,10 @@ def response_instructions(job):
             'Unavailable, ambiguous or wrong-source refs reject the whole evidence row, including its counterevidence.\n'
             'Continuation of this W: '+(context if isinstance(context,str) else json.dumps(context,ensure_ascii=False,separators=(',',':'))
                 if job.get('worker_fragment_policy') else 'unavailable')
-            +'. The session, usage and authorisation stay bound to this task.')
+            +'. The session, usage and authorisation stay bound to this task.'
+            +('\nFor stage_intent=decision, briefly state in scientific_result which candidate you would choose and '
+                'its intended use, what the most relevant comparisons tested, including conditions and metric, '
+                'and any mismatch that could change the choice.' if ordinary_research else ''))
         from . import worker_research
         if worker_research.applicable(job):
             fields['mechanism_identity']=worker_research.identity_instructions(job)
