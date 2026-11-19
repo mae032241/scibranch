@@ -231,7 +231,16 @@ def test_exact_final_delivery_preserves_two_reserved_actions_despite_shared_over
     event,step,record=accepted(root)
     outcome=c.read(record/'native-outcome.json')
     assert outcome['returncode']==0 and outcome['stop_reason'] is None
-    assert c.validate(c.workspace(root,step))['scientific_result'].startswith('Exact public evidence')
+    work=c.workspace(root,step)
+    contract=c.read(work/'science-task.json')['role_contract']
+    assert 'The research has ended and no new work is possible.' in contract
+    assert 'prefer delivering the best usable retained candidate' in contract
+    assert ('Distinguish criteria for scientific success or qualification from explicit conditions '
+        'governing delivery permission or completeness.') in contract
+    scientific=c.validate(work)
+    assert scientific['scientific_result'].startswith('Exact public evidence')
+    assert 'target performance remains unknown.' in scientific['scientific_result']
+    assert result['scientific_limitations']==scientific['limitations']==['Transport fixture; target performance unasserted']
     assert event['basis']=='final_state' and step==3
     assert c.read(record/'native-outcome.json')['final_a_completion']['final_overrun']['shared_tokens_over_ceiling']>0
     actions=budget.closeout_state(root)['actions']

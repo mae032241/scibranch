@@ -115,6 +115,8 @@ def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backen
     assert first.get('purpose') is None and not first.get('final_only')
     assert guidance.purpose(first)=='delivery_review'
     assert set(schema['properties']['next_action']['enum'])=={'deliver','finish','continue_w','resume_research'}
+    assert task['role_contract'].count(guidance.DELIVERY_JUDGMENT)==1
+    assert guidance.DELIVERY_JUDGMENT not in prompt+instruction
     assert 'By default, prefer delivering the best usable retained candidate' in task['role_contract']
     assert 'even when a scientific target is missed or unverified' in task['role_contract']
     assert ('Distinguish criteria for scientific success or qualification from explicit conditions governing '
@@ -128,8 +130,10 @@ def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backen
     assert 'Poor proxy performance alone does not establish a delivery failure' in task['role_contract']
     evaluation_guidance=('If evaluation samples influenced feature selection, model selection or tuning, treat the '
         'score as a conditional diagnostic.')
-    correction_guidance=('Use continue_w for one discriminating independent check only if it could change candidate '
-        'or delivery choice and the original budget and existing bounded correction allow it.')
+    correction_guidance=('Before choosing deliver or finish, if material counterevidence points to a feasible untried '
+        'discriminating independent check that could change candidate or delivery choice and the original '
+        'budget and the existing single bounded correction remain available, choose continue_w and state '
+        'what result would change the decision.')
     assert evaluation_guidance in task['role_contract']
     assert correction_guidance in task['role_contract']
     assert 'unused budget does not require more work' in task['role_contract']
@@ -254,7 +258,7 @@ def test_resume_research_is_not_an_ordinary_or_protected_a_action(tmp_path,scope
 
 
 @pytest.mark.parametrize('backend_name',['codex','protocol'])
-def test_protected_current_can_reject_nonempty_inventory_without_new_work(tmp_path,backend_name):
+def test_protected_current_uses_shared_delivery_judgment_without_new_work(tmp_path,backend_name):
     job=dict(role='A',step=3,handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,advisory_scope_version=1,
         purpose='closeout',final_only=True,delivery_sources=dict(items=[dict(candidate='retained')]),
         native_role_instruction=guidance.ADVISORY_WORKER_FIRST['A'])
@@ -262,14 +266,32 @@ def test_protected_current_can_reject_nonempty_inventory_without_new_work(tmp_pa
     prompt,instruction,schema=native.render_scientific_request(job,task,{},backend_name=backend_name,
         instruction_transport='prompt',final_return=True)
     assert set(schema['properties']['next_action']['enum'])=={'deliver','finish'}
-    assert 'you may decline all of them' in task['role_contract'] and 'A candidate being available is not a reason to deliver it' in task['role_contract']
+    assert task['role_contract'].count(guidance.DELIVERY_JUDGMENT)==1
+    assert guidance.DELIVERY_JUDGMENT not in prompt+instruction
+    assert 'Judge only the evidence that was retained' in task['role_contract']
+    assert 'If delivery is available, choose deliver or finish; otherwise finish' in task['role_contract']
+    assert 'Only deliver authorises the exact candidate' in task['role_contract']
+    assert 'A candidate being available' not in prompt+instruction
+    assert 'you may decline all of them' not in prompt+instruction
     assert 'without starting a new role, audit or experiment' in prompt
     assert 'If evaluation samples influenced feature selection' not in task['role_contract']
+    assert 'recompute headline results' not in task['role_contract']
+    assert 'Before choosing deliver or finish' not in task['role_contract']
+    assert 'On reassessment' not in task['role_contract']
+    final_report=guidance.final_report()
+    assert 'No new role, experiment, audit, wait or correction is possible' in final_report
+    assert 'Use finish to decline every candidate: give no recommendation' in final_report
+    assert 'Use deliver only to select one exact existing candidate' in final_report
+    assert 'Never report a submission as successful unless it was' in final_report
+    assert guidance.DELIVERY_JUDGMENT not in final_report
     assert 'continue_w' not in schema['properties']['next_action']['enum']
     assert 'resume_research' not in schema['properties']['next_action']['enum']
     raw=tmp_path/'science-output.json'
-    c.write(raw,dict(summary='No delivery',scientific_result='All retained candidates miss the objective.',
-        limitations=['Synthetic finding'],next_action='finish',route_reason='Reject all',candidate_recommendation=None))
+    c.write(raw,dict(summary='No usable delivery',scientific_result=(
+        'Every retained candidate lacks the required output fields, so none can be used under the declared '
+        'delivery completeness condition.'),limitations=['Synthetic finding; required fields cannot be recovered'],
+        next_action='finish',route_reason='No candidate satisfies required delivery completeness',
+        candidate_recommendation=None))
     assert c.science_payload(raw,'A',**c.response_options(job))['candidate_recommendation'] is None
     c.write(raw,dict(c.read(raw),next_action='deliver'))
     with pytest.raises(OutputRepairRequired,match='explicit existing candidate'):

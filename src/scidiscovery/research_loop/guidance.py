@@ -100,6 +100,19 @@ ASSESSMENT_SCOPE = (
     'certainty are not reasons to block indefinitely.')
 
 
+DELIVERY_JUDGMENT = (
+    'By default, prefer delivering the best usable retained candidate, even when a scientific target is missed '
+    'or unverified. Distinguish criteria for scientific success or qualification from explicit conditions '
+    'governing delivery permission or completeness. Follow those conditions as declared. '
+    'Delivery does not certify that a quality target was met. Poor proxy performance alone does not establish '
+    'a delivery failure. Assess the proxy\'s relevance to the target and report its limitations. '
+    'In your assessment, identify supported achievements, shortcomings and material uncertainty, including '
+    'incomplete work, transfer uncertainty and unverified targets. Choose finish only if no retained '
+    'candidate can be responsibly delivered. Explain why no usable result exists or why an unmet delivery '
+    'condition, substantial factual conflict or material uncertainty makes even the best candidate '
+    'unsuitable with its limitations stated.')
+
+
 def purpose(job):
     """Interpret existing task flags only; no scheduling or new control state."""
     if job.get('formal_review') or job.get('purpose')=='formal_review':return 'formal_review'
@@ -134,23 +147,15 @@ def role_contract(job):
             'Return next_action continue_w with decision_request null and put your advice in scientific_result. '
             'It is not a work order and does not end the research; the pre-delivery assessment happens separately.')
     if scope=='delivery_review':
-        return ('This is the decision before irreversible delivery. By default, prefer delivering the best usable '
-            'retained candidate, even when a scientific target is missed or unverified. Distinguish criteria for '
-            'scientific success or qualification from explicit conditions governing delivery permission or '
-            'completeness. Follow those conditions as declared. '
-            'Delivery does not certify that a quality target was met. '
+        return ('This is the decision before irreversible delivery. '+DELIVERY_JUDGMENT+' '
             'Check claims against the original criteria, data roles and independence requirements; where permitted, '
             'recompute headline results from retained artifacts. '
             'If evaluation samples influenced feature selection, model selection or tuning, treat the score as a '
-            'conditional diagnostic. Poor proxy performance alone does not establish a delivery failure. '
-            'Assess the proxy\'s relevance to the target and report its limitations. '
-            'Use continue_w for one discriminating independent check only if it could change '
-            'candidate or delivery choice and the original budget and existing bounded correction allow it. '
-            'In your assessment, identify supported achievements, shortcomings and material uncertainty, including '
-            'incomplete work, transfer uncertainty and unverified targets. Choose finish only if no retained '
-            'candidate can be responsibly delivered. Explain why no usable result exists or why an unmet delivery '
-            'condition, substantial factual conflict or material uncertainty makes even the best candidate '
-            'unsuitable with its limitations stated. '
+            'conditional diagnostic. '
+            'Before choosing deliver or finish, if material counterevidence points to a feasible untried '
+            'discriminating independent check that could change candidate or delivery choice and the original '
+            'budget and the existing single bounded correction remain available, choose continue_w and state '
+            'what result would change the decision. '
             'On reassessment, compare new and still-competitive retained candidates against the same task standards '
             'and explain what the new evidence changes, weighting proxies by target relevance and independence. '
             'Choose deliver, finish or further research from the evidence; unused budget does not require more work. '
@@ -161,10 +166,8 @@ def role_contract(job):
             'widen the research or consult other roles. Your result goes back for one reassessment.')
     if role=='A' and scope=='protected_closeout':
         return ('The research has ended and no new work is possible. Judge only the evidence that was retained. '
-            'A candidate being available is not a reason to deliver it, and you may decline all of them. '
-            'Separate a requested current estimate, required deliverable completeness, and verified scientific '
-            'achievement or qualification. Delivery does not certify a quality target; preserve explicit hard '
-            'requirements and uncertainty. Only deliver authorises the exact candidate.')
+            +DELIVERY_JUDGMENT+' If delivery is available, choose deliver or finish; otherwise finish. '
+            'Only deliver authorises the exact candidate.')
     if role=='H':
         return ('Work from W\'s question and the originals it links. Return alternatives, or say that you have nothing '
             'useful to add. H is consulted on request; there is no compulsory initial H stage.'
@@ -299,7 +302,7 @@ def worker_handoff(step, instruction):
 
 def final_report():
     return ('This is the final report. No new role, experiment, audit, wait or correction is possible, so judge only '
-        'the evidence that has already been accepted. A candidate being available never obliges you to accept it. '
+        'the evidence that has already been accepted. '
         'Use finish to decline every candidate: give no recommendation, and state truthfully in scientific_result and '
         'limitations why nothing was submitted. Use deliver only to select one exact existing candidate that the '
         'evidence justifies, under the delivery policy the task originally declared. Never report a submission as '
