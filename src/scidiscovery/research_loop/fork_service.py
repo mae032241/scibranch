@@ -214,7 +214,8 @@ def _operation(child, operation_id, request_binding):
             raise ForkError('fork_busy', 'Another creator owns this operation; reconcile its receipt') from error
         if path.exists() or path.is_symlink():
             record = c.read(c.regular(files.check_path(path)))
-            if (not isinstance(record, dict) or any(record.get(key) != value for key, value in expected.items())
+            if (not isinstance(record, dict) or any(record.get(key) != value for key, value in expected.items()
+                    if key != 'parent_identity')
                     or set(record) - {'retained_settings'} != set(expected) | {'phase', 'transaction_identity', 'stage_identity', 'settings_ref', 'receipt'}
                     or record.get('phase') not in {'reserved', 'staging', 'prepared', 'published'}):
                 raise ForkError('fork_operation_conflict', 'Operation ID already names another request or unsupported record')
@@ -222,9 +223,16 @@ def _operation(child, operation_id, request_binding):
                 from . import instance_delete as deletion
                 deletion._validate_retained_settings(record['retained_settings'])
             identities = [record['transaction_identity'], record['stage_identity']]
-            if any(value is not None and (not isinstance(value, dict) or set(value) != {'dev', 'ino'}
-                    or any(type(number) is not int or number < 0 for number in value.values())) for value in identities):
+            if (record['parent_identity'] is None
+                    or any(value is not None and (not isinstance(value, dict) or set(value) != {'dev', 'ino'}
+                    or any(type(number) is not int or number < 0 for number in value.values()))
+                    for value in [record['parent_identity'], *identities])):
                 raise ForkError('fork_operation_conflict', 'Fork operation lost its exact directory identities')
+            # A completed publication can outlive a mount's device numbering.
+            # Pending publication and destructive cleanup still require dev+ino.
+            if (record['parent_identity']['ino'] != expected['parent_identity']['ino']
+                    or record['phase'] != 'published' and record['parent_identity'] != expected['parent_identity']):
+                raise ForkError('fork_operation_conflict', 'Operation ID already names another request or unsupported record')
             prepared = record['phase'] in {'prepared', 'published'}
             if (prepared != (record['receipt'] is not None and record['stage_identity'] is not None)
                     or (record['phase'] != 'reserved' and record['transaction_identity'] is None)
@@ -485,7 +493,7 @@ def create(parent_root, step, child_root, *, budget, guidance_text=None, expecte
         if record['phase'] == 'published':
             existing = _existing(child, operation_id, request_binding)
             if existing is not None and (existing != record['receipt']
-                    or _directory_identity(child) != record['stage_identity']
+                    or _directory_identity(child)['ino'] != record['stage_identity']['ino']
                     or c.record_ref(child / 'settings.json') != record['settings_ref']):
                 raise ForkError('fork_transaction_changed', 'Current target differs from the original published child')
             return _published_receipt(path, record)

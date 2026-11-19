@@ -68,6 +68,52 @@ def test_publish_is_paused_durable_and_idempotent_after_parent_disappears(transa
         service.create(parent, 200, child, budget=dict(BUDGET, max_tokens=201), expected_preview_id=expected, operation_id='one')
 
 
+@pytest.mark.parametrize('drift', ['device-only', 'parent-inode', 'child-inode'])
+def test_published_receipt_replay_tolerates_only_device_renumbering(transaction, monkeypatch, drift):
+    parent, child, _ = transaction
+    expected = service.preview(parent, 200, child, budget=BUDGET)['preview_id']
+    request = dict(budget=BUDGET, expected_preview_id=expected, operation_id='remounted')
+    receipt = service.create(parent, 200, child, **request)
+    record = operation_record(child, 'remounted')
+    receipt_path = child / 'host-runtime/fork/receipt.json'
+    receipt_bytes, receipt_inode = receipt_path.read_bytes(), receipt_path.stat().st_ino
+    child_inode = child.stat().st_ino
+    directory_identity = service._directory_identity
+    def remounted(path):
+        value = directory_identity(path)
+        value['dev'] += 1
+        if (drift == 'parent-inode' and path == child.parent
+                or drift == 'child-inode' and path == child):
+            value['ino'] += 1
+        return value
+    monkeypatch.setattr(service, '_directory_identity', remounted)
+    monkeypatch.setattr(service, '_prepare', lambda *_, **__: pytest.fail('Published retry recreated child'))
+    monkeypatch.setattr(service.fork_sources, 'inspect_source', lambda *_: pytest.fail('Published retry reread parent'))
+    if drift == 'device-only':
+        assert service.create(parent, 200, child, **request) == receipt
+    else:
+        with pytest.raises(service.ForkError) as error:
+            service.create(parent, 200, child, **request)
+        assert error.value.code == ('fork_operation_conflict' if drift == 'parent-inode' else 'fork_transaction_changed')
+    assert operation_record(child, 'remounted') == record
+    assert child.stat().st_ino == child_inode
+    assert receipt_path.stat().st_ino == receipt_inode and receipt_path.read_bytes() == receipt_bytes
+
+
+@pytest.mark.parametrize('field', ['parent_identity', 'stage_identity'])
+def test_published_receipt_replay_keeps_strict_directory_identity_shape(transaction, monkeypatch, field):
+    parent, child, _ = transaction
+    receipt = create(parent, child)
+    record = operation_record(child, 'create-once')
+    record[field]['dev'] = True
+    c.write(child.parent / '.scid-fork-operations/create-once.json', record)
+    monkeypatch.setattr(service, '_prepare', lambda *_, **__: pytest.fail('Malformed replay recreated child'))
+    with pytest.raises(service.ForkError, match='exact directory identities'):
+        create(parent, child)
+    assert operation_record(child, 'create-once') == record
+    assert c.read(child / 'host-runtime/fork/receipt.json') == receipt
+
+
 def test_operation_id_conflicts_across_sibling_targets(transaction):
     parent, child, _ = transaction
     create(parent, child, 'one')

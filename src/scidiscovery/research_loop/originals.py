@@ -289,8 +289,10 @@ def _check_identity(path, ref, *, context=None):
     if 'size_bytes' in ref and actual['size_bytes'] != ref['size_bytes']:
         raise ValueError('Original size changed: ' + str(path))
     if saved is not None:
-        device, inode, modified, _ = actual['source_stat']
-        if saved != [device, inode, actual['size_bytes'], modified]:
+        _, inode, modified, _ = actual['source_stat']
+        # A remount can renumber st_dev for the same exact original path.
+        # Retain the saved schema while checking its inode, size and mtime.
+        if saved[1:] != [inode, actual['size_bytes'], modified]:
             raise ValueError('Original file identity changed: ' + str(path))
     return path
 

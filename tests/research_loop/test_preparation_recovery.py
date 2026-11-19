@@ -563,6 +563,109 @@ def test_published_same_generation_replacement_inode_is_not_original_publication
         _maintain(root, row, 'publish-accepted')
 
 
+def _remounted_device(monkeypatch):
+    """Change only observed mount devices, retaining every original record byte."""
+    proof = e.proof
+    identity = recovery._identity
+
+    def current_proof(*args, **kwargs):
+        value = proof(*args, **kwargs)
+        if 'file_stat' in value:
+            value = dict(value, file_stat=[value['file_stat'][0] + 1, *value['file_stat'][1:]])
+        return value
+
+    def current_identity(path):
+        value = identity(path)
+        return dict(value, dev=value['dev'] + 1)
+
+    monkeypatch.setattr(e, 'proof', current_proof)
+    monkeypatch.setattr(recovery, '_identity', current_identity)
+    return current_proof, current_identity
+
+
+@pytest.mark.process_e2e
+def test_published_history_survives_device_remount_without_granting_live_maintenance(tmp_path, monkeypatch, remote_registry):
+    root, _, config, _ = case(tmp_path, monkeypatch)
+    row, counter = _killed(root, config, 'accepted')
+    _maintain(root, row, 'publish-accepted')
+    records = Path(config['record_dir'])
+    canonical = e.Records(config).directory(row['call_id'])
+    binding = Path(row['binding']['path'])
+    accepted = c.read(canonical / 'accepted.json')
+    native = execution.origin(root, 2)
+    originals = {path: path.read_bytes() for path in (
+        binding, binding.with_name(row['snapshot_token'] + '.published.json'),
+        canonical / 'accepted.json', Path(accepted['script']['path']),
+        root / 'settings.json', root / 'jobs/002.json', native / 'native-intent.json',
+        native / 'experiment-config.json', records.parent / 'interfaces/000.json')}
+    _no_replay(monkeypatch)
+    proof, identity = _remounted_device(monkeypatch)
+
+    retained, = recovery.retained_preparations(root, records)
+    assert retained['resolved'] is True and retained['status'] == 'published'
+    # Publication history does not settle an unknown external submission.
+    blockers = fork_sources._parent_state(root)
+    assert any(item['code'] == 'unknown_managed_effect' for item in blockers)
+    assert not any(item['code'] == 'unknown_managed_preparation' for item in blockers)
+    for action in ('inspect', 'publish-accepted', 'discard-partial'):
+        with pytest.raises(recovery.PreparationError):
+            _maintain(root, row, action)
+
+    configuration = native / 'experiment-config.json'
+    for field in ('path', 'size_bytes', 'inode', 'mtime'):
+        def changed_proof(path, *, _field=field, **kwargs):
+            value = proof(path, **kwargs)
+            if Path(path) == configuration:
+                value = dict(value)
+                if _field == 'path':
+                    value['path'] += '-different-original'
+                elif _field == 'size_bytes':
+                    value['size_bytes'] += 1
+                else:
+                    value['file_stat'] = list(value['file_stat'])
+                    value['file_stat'][1 if _field == 'inode' else 3] += 1
+            return value
+        with monkeypatch.context() as patch:
+            patch.setattr(e, 'proof', changed_proof)
+            with pytest.raises(recovery.PreparationError):
+                recovery.retained_preparations(root, records)
+
+    for changed in (root, canonical):
+        def changed_identity(path, *, _changed=changed):
+            value = identity(path)
+            return dict(value, ino=value['ino'] + 1) if Path(path) == _changed else value
+        with monkeypatch.context() as patch:
+            patch.setattr(recovery, '_identity', changed_identity)
+            with pytest.raises(recovery.PreparationError):
+                recovery.retained_preparations(root, records)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(recovery.owner, '_host', lambda: 'another-host')
+        with pytest.raises(recovery.PreparationError):
+            recovery.retained_preparations(root, records)
+    assert all(path.read_bytes() == raw for path, raw in originals.items())
+    assert counter.read_text().splitlines() == ['prepare']
+
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize('boundary', ['binding', 'accepted', 'discarded'])
+def test_device_remount_does_not_resolve_unpublished_or_discarded_unknown(tmp_path, monkeypatch, remote_registry, boundary):
+    root, _, config, _ = case(tmp_path, monkeypatch)
+    row, counter = _killed(root, config, 'accepted' if boundary == 'accepted' else 'binding')
+    if boundary == 'discarded':
+        _maintain(root, row, 'discard-partial')
+    original = Path(row['binding']['path']).read_bytes()
+    _no_replay(monkeypatch)
+    _remounted_device(monkeypatch)
+    with pytest.raises(recovery.PreparationError):
+        recovery.retained_preparations(root, Path(config['record_dir']))
+    for action in ('inspect', 'publish-accepted', 'discard-partial'):
+        with pytest.raises(recovery.PreparationError):
+            _maintain(root, row, action)
+    assert Path(row['binding']['path']).read_bytes() == original
+    assert counter.read_text().splitlines() == ['prepare']
+
+
 def _killed_authorized_resume(root, backend, call, config, boundary, operation=None):
     """Fork retains the reused fixture's declared local transport/native DI only."""
     from scidiscovery.research_loop import breadth

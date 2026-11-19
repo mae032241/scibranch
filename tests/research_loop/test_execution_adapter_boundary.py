@@ -127,8 +127,17 @@ def retirement_packet(tmp_path):
         native_attempt=None,mechanism_binding=None,assertion=e.proof(tmp_path/'assertion.json'),dispatch_intent=None)
 
 
-def test_non_domain_retirement_is_offline_and_identity_bound(tmp_path,monkeypatch):
+@pytest.mark.parametrize('device_offset', [0, 1])
+def test_non_domain_retirement_is_offline_and_identity_bound(tmp_path,monkeypatch,device_offset):
     packet=retirement_packet(tmp_path)
+    proof=e.proof
+
+    def observed_proof(*args, **kwargs):
+        reference=proof(*args, **kwargs)
+        reference['file_stat'][0]+=device_offset
+        return reference
+
+    monkeypatch.setattr(e,'proof',observed_proof)
     monkeypatch.setattr(e,'registration',lambda *args:pytest.fail('v2 retirement must not load any provider'))
     assert e.verify_retirement(packet,lambda proof:Path(proof['path']))['call_id']=='call-alpha'
     for field,replacement in [('call_id','other'),('scope',dict(step=999)),('authority',packet['accepted']),

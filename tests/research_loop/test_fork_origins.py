@@ -74,6 +74,34 @@ def test_origin_identity_is_not_content_identity():
         dict(goal_id='second', settings_ref=reference))
 
 
+@pytest.mark.parametrize('inherited', [False, True], ids=['local', 'inherited'])
+@pytest.mark.parametrize('drift', [None, 'inode', 'size', 'mtime'],
+    ids=['device-only', 'changed-inode', 'changed-size', 'changed-mtime'])
+def test_historical_original_device_drift_keeps_other_identity_guards(tmp_path, inherited, drift):
+    root = tmp_path / 'original'; root.mkdir()
+    path = root / 'science.bin'; path.write_bytes(b'exact historical scientific original')
+    info = path.stat()
+    identity = dict(goal_id='historical-original', settings_ref=dict(path=str(root / 'settings.json')))
+    ref = dict(path=path.name, size_bytes=info.st_size,
+        file_stat=[info.st_dev + 1, info.st_ino, info.st_size, info.st_mtime_ns])
+    entry = dict(origin_identity=identity, path=path.name, size_bytes=info.st_size,
+        storage_path=f'inherited/{originals.identity_key(identity)}/{path.name}',
+        visibility='historical_science')
+    source = originals.NodeSource(identity, 1, str(root),
+        tmp_path / 'child' / originals.FORK_DIRECTORY if inherited else root,
+        entries=(entry,) if inherited else None)
+    if drift is not None:
+        ref['file_stat'][{'inode': 1, 'size': 2, 'mtime': 3}[drift]] += 1
+        if drift == 'size':
+            ref['size_bytes'] += 1
+        with pytest.raises(ValueError, match='Original .*changed|Original reference differs'):
+            originals.resolve_ref(source, ref)
+    else:
+        saved = list(ref['file_stat'])
+        assert originals.resolve_ref(source, ref) == path
+        assert ref['file_stat'] == saved
+
+
 def test_changed_copied_member_does_not_validate_from_manifest_only(tmp_path):
     root = completed_source(tmp_path)
     plan = fork_sources.inspect_source(root, 2)

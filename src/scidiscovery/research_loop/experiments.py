@@ -259,6 +259,18 @@ def proof(path, limit=None, *, context=None):
     return value
 
 
+def _matches_retained_file(current, reference):
+    if current['size_bytes'] != reference['size_bytes']:
+        return False
+    if 'file_stat' not in reference:
+        return True
+    saved = reference['file_stat']
+    # The kernel can renumber a mount between publishing and reading a receipt.
+    return (type(saved) is list and len(saved) == 4
+        and all(type(value) is int for value in saved)
+        and saved[1:] == current['file_stat'][1:])
+
+
 def write(path, value, *, root=None, policy=None, context=None):
     from . import atomic_files
     from . import storage_policy as storage
@@ -1712,8 +1724,7 @@ def verify_observation(value, original, *, interface=None, context=None, verify_
         reference(item)
         data=original(item)
         if isinstance(data,Path):
-            valid=proof(data,context=context)
-            changed=any(valid[key]!=item[key] for key in ('size_bytes','file_stat') if key in item)
+            changed=not _matches_retained_file(proof(data,context=context),item)
         else:changed=len(data)!=item['size_bytes']
         if changed:raise IntegrityError('Execution observation original changed')
         return data
@@ -1851,9 +1862,7 @@ def verify_retirement(value, original, *, interface=None, context=None, verify_f
         data=original(item)
         if isinstance(data,Path):
             if data.resolve()!=data:raise IntegrityError('Retirement original path changed')
-            actual=proof(data,context=context)
-            fields=tuple(key for key in ('size_bytes','file_stat') if key in item)
-            if any(actual[key]!=item.get(key) for key in fields):
+            if not _matches_retained_file(proof(data,context=context),item):
                 raise IntegrityError('Retirement original changed')
             data=data.read_bytes()
         if len(data)!=item['size_bytes']:
@@ -1925,7 +1934,7 @@ def retirement(config,call_id, *, verify_files=True):
     path=directory/'submission-retirement.json'
     if not path.exists() and not path.is_symlink():return None
     value=json.loads(read(path));accepted=records.accepted(call_id)
-    if (any(proof(directory/'accepted.json').get(key)!=item for key,item in value.get('accepted',{}).items()) or value.get('prepared')!=accepted['prepared']
+    if (value.get('accepted',{}).get('path')!=str(directory/'accepted.json') or value.get('prepared')!=accepted['prepared']
             or records.external(call_id) is not None
             or any((directory/name).exists() or (directory/name).is_symlink()
                    for name in ('completed.json','terminal.json','execution-observation.json'))):
@@ -1933,7 +1942,7 @@ def retirement(config,call_id, *, verify_files=True):
     dispatch=Path(accepted['submission_intent_path'])
     if (dispatch.parent!=directory or dispatch.resolve()!=dispatch
             or (value.get('dispatch_intent') is None if dispatch.exists() else value.get('dispatch_intent') is not None)
-            or dispatch.exists() and any(proof(dispatch).get(key)!=item for key,item in value['dispatch_intent'].items())):
+            or dispatch.exists() and value['dispatch_intent'].get('path')!=str(dispatch)):
         raise IntegrityError('Retired call dispatch identity changed')
     verify_retirement(value,lambda item:Path(item['path']),interface=config['execution_interface'],verify_files=verify_files)
     return value

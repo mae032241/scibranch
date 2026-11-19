@@ -149,6 +149,26 @@ def test_saved_controls_survive_unconsumed_science_and_keep_original_bytes(origi
     assert_effects(effects, original, observed)
 
 
+@pytest.mark.parametrize('verify_files', [False, True])
+def test_saved_observation_survives_device_renumbering(original, effects, monkeypatch, verify_files):
+    path = save(original)
+    before = path.read_bytes()
+    current_proof = e.proof
+
+    def remounted_proof(*args, **kwargs):
+        reference = current_proof(*args, **kwargs)
+        reference['file_stat'][0] += 1
+        return reference
+
+    monkeypatch.setattr(e, 'proof', remounted_proof)
+    observe = e.record_observation if verify_files else e.reconcile_saved_observation
+    observed = observe(original['config'], original['adapter'], original['call_id'])
+    assert observed == original['observed']
+    assert path.read_bytes() == before
+    assert original['adapter'].calls == []
+    assert_effects(effects, original, observed)
+
+
 @pytest.mark.parametrize('name', ['accepted.json', 'completed.json', 'submission.json', 'native-terminal.json'])
 def test_saved_reconciliation_rejects_changed_controls_before_effects(original, effects, name):
     path = save(original)

@@ -63,7 +63,22 @@ def _json(path, context=None):
     return value
 
 
-def _verify_ref(root, ref, context=None):
+def _same_ref(actual, reference, *, historical=False):
+    """Historical device numbers may change on remount; other proof fields may not."""
+    for key, value in reference.items():
+        observed = actual.get(key)
+        if historical and key == 'file_stat':
+            if (not isinstance(value, list) or not isinstance(observed, list)
+                    or len(value) != 4 or len(observed) != 4
+                    or any(type(part) is not int for part in value + observed)
+                    or value[1:] != observed[1:]):
+                return False
+        elif observed != value:
+            return False
+    return True
+
+
+def _verify_ref(root, ref, context=None, *, historical=False):
     if (not isinstance(ref, dict) or set(ref) not in (
             {'path', 'size_bytes'}, {'path', 'size_bytes', 'file_stat'})
             or not isinstance(ref.get('path'), str) or not ref['path']
@@ -76,7 +91,8 @@ def _verify_ref(root, ref, context=None):
     path = Path(ref['path'])
     path = path if path.is_absolute() else root / path
     actual = e.proof(path, context=context)
-    if any(actual[key] != ref[key] for key in ('size_bytes', 'file_stat') if key in ref):
+    if not _same_ref(actual, {key: ref[key] for key in ('size_bytes', 'file_stat') if key in ref},
+            historical=historical):
         _fail('Host preparation original bytes changed')
     return path
 
@@ -174,7 +190,7 @@ def bind_snapshot(config, directory, descriptor, accepted_base, *, context, publ
     return e.proof(path, context=context)
 
 
-def _binding(root, records, path, context=None):
+def _binding(root, records, path, context=None, *, historical=False):
     value = _json(path, context)
     token = value.get('snapshot_token'); call = value.get('call_id')
     if (value.get('version') != 1 or value.get('kind') != 'host_preparation_snapshot'
@@ -184,17 +200,17 @@ def _binding(root, records, path, context=None):
             or value.get('records') != str(records) or value.get('snapshot') != '.prepared-' + token
             or value.get('instance', {}).get('root') != str(root)):
         _fail('Host preparation binding escaped its exact namespace')
-    config = _json(_verify_ref(root, value['configuration'], context), context)
+    config = _json(_verify_ref(root, value['configuration'], context, historical=historical), context)
     saved={key:value[key] for key in ('job','configuration','projection','native_intent')}
-    for reference in saved.values():_verify_ref(root,reference,context)
+    for reference in saved.values():_verify_ref(root,reference,context,historical=historical)
     actual=_configuration(root,config,context)
     if (experiment_client.root_for_configuration(config) != root or config['record_dir'] != str(records)
             or config['scope'] != value.get('scope') or config.get('native_attempt') != value.get('native_attempt')
             or config['execution_interface'] != value.get('interface')
-            or any(actual[key].get(field)!=item for key,reference in saved.items()
-                for field,item in reference.items())):
+            or any(not _same_ref(actual[key],reference,historical=historical)
+                for key,reference in saved.items())):
         _fail('Host preparation binding lost its exact original configuration')
-    _verify_ref(root, value['instance']['settings'], context)
+    _verify_ref(root, value['instance']['settings'], context, historical=historical)
     _inventory(value['input_inventory'])
     return value, config, e.proof(path, context=context)
 
@@ -293,7 +309,7 @@ def _local_unbound_acceptance(accepted, value, config):
         and accepted.get('execution_reservation') is None and value.get('authority_originals') == {})
 
 
-def _accepted(directory, value, config, ref, context=None, *, historical=False):
+def _accepted(directory, value, config, ref, context=None, *, historical=False, historical_refs=False):
     accepted = _json(directory / 'accepted.json', context)
     destination = Path(value['records']) / 'calls' / value['call_id']
     prepared = value['prepared']
@@ -301,7 +317,7 @@ def _accepted(directory, value, config, ref, context=None, *, historical=False):
     reference = accepted.get('host_preparation')
     if ((not local_unbound and (not isinstance(reference,dict)
             or set(reference) not in ({'path','size_bytes'},{'path','size_bytes','file_stat'})
-            or any(ref.get(key)!=item for key,item in reference.items())))
+            or not _same_ref(ref,reference,historical=historical_refs)))
             or _acceptance_base(accepted) != value['acceptance_base']
             or accepted.get('scope') != value['scope'] or accepted.get('call_id') != value['call_id']
             or accepted.get('native_attempt') != value['native_attempt'] or accepted.get('interface') != value['interface']
@@ -325,7 +341,7 @@ def _accepted(directory, value, config, ref, context=None, *, historical=False):
             # A legitimate transformed packet remains an actual control. Only
             # the exact temporary Git entry is metadata-only at this boundary.
             if not fixed_code or e._code_export_entry(root,accepted) is None:
-                _verify_ref(root,script,context)
+                _verify_ref(root,script,context,historical=historical_refs)
         except (OSError,ValueError,KeyError,TypeError,AttributeError) as error:
             _fail('Durable accepted code lost its host preparation binding' if fixed_code
                 else 'Durable accepted input lost its host preparation binding')
@@ -357,7 +373,11 @@ def _historical_owner(root, value, originals, context=None):
     instance = value['instance']; current = owner._binding(root)
     if instance['host'] != owner._host():
         _fail('Host snapshot history belongs to another host')
-    if instance['root_identity'] == _identity(root):
+    identity = _identity(root)
+    # A remount changes history's device number, not its inode or owner.
+    # Live maintenance and external owner anchors retain their exact fences.
+    if (instance['root_identity'] == identity
+            or instance['root_identity']['ino'] == identity['ino'] and instance['owner'] == current):
         if instance['owner'] != current:
             if instance['owner'] is not None or current is None or current['generation'] != 1:
                 _fail('Host snapshot history has no original owner transition')
@@ -433,22 +453,22 @@ def retained_preparations(root, records, *, context=None):
             token = path.name.removesuffix('.json')
             if path.name != token + '.json' or not TOKEN.fullmatch(token):
                 _fail('Unknown host preparation original')
-            value, config, ref = _binding(root, records, path, context)
-            bindings[token] = ref
-            destination = files.check_path(records / 'calls' / value['call_id'])
-            snapshot = files.check_path(records / value['snapshot'])
+            destination = files.check_path(records / 'calls' / calls.name)
+            snapshot = files.check_path(records / ('.prepared-' + token))
+            accepted = _json(destination / 'accepted.json', context) if destination.exists() else None
+            reference = accepted.get('host_preparation') if accepted is not None else None
+            # Only this canonical acceptance can resolve this preparation.
+            historical = (accepted is not None and not snapshot.exists()
+                and (reference is None or isinstance(reference,dict) and reference.get('path') == str(path)))
+            value, config, ref = _binding(root, records, path, context, historical=historical)
             resolved = False
-            if destination.exists():
-                accepted = _json(destination / 'accepted.json', context)
-                reference=accepted.get('host_preparation')
+            if accepted is not None:
                 if (_local_unbound_acceptance(accepted, value, config)
                         or isinstance(reference,dict)
                         and set(reference) in ({'path','size_bytes'},{'path','size_bytes','file_stat'})
-                        and all(ref.get(key)==item for key,item in reference.items())):
-                    # Historical verification uses snapshot bytes but the original inode
-                    # fence applies only when no legitimate restore changed them.
-                    historical = dict(value, directory_identity=_identity(destination))
-                    _accepted(destination, historical, config, ref, context, historical=True)
+                        and _same_ref(ref,reference,historical=historical)):
+                    _accepted(destination, value, config, ref, context,
+                        historical=True, historical_refs=historical)
                     originals = {path.relative_to(root).as_posix(): ref,
                         (destination / 'accepted.json').relative_to(root).as_posix(): e.proof(destination / 'accepted.json', context=context)}
                     if _direct_input(value,config):
@@ -460,11 +480,15 @@ def retained_preparations(root, records, *, context=None):
                         originals.update({(destination / name).relative_to(root).as_posix(): e.proof(destination / name, context=context)
                             for name in ['source.py', *('inputs/' + item['name'] for item in value['input_inventory'])]})
                     restored = _historical_owner(root, value, originals, context)
-                    if not restored and _identity(destination) != value['directory_identity']:
-                        _fail('Original published snapshot directory identity changed')
+                    if not restored:
+                        observed = _identity(destination)
+                        original = value['directory_identity']
+                        if observed != original and (not historical or observed['ino'] != original['ino']):
+                            _fail('Original published snapshot directory identity changed')
                     if snapshot.exists():
                         _fail('Host snapshot exists beside its canonical publication')
                     resolved = True
+            bindings[token] = (ref, resolved)
             rows.append(dict(call_id=value['call_id'], snapshot_token=value['snapshot_token'], binding=ref,
                 resolved=resolved, status='published' if resolved else 'unknown', snapshot=str(snapshot)))
         for path, token, suffix in receipts:
@@ -472,17 +496,18 @@ def retained_preparations(root, records, *, context=None):
             kinds = {'.discard.intent.json':'discard_partial_snapshot',
                 '.discard.outcome.json':'partial_snapshot_discarded', '.published.json':'accepted_snapshot_published'}
             reference=receipt.get('binding')
-            if (token not in bindings or not isinstance(reference,dict)
+            binding, historical = bindings.get(token, (None, False))
+            if (binding is None or not isinstance(reference,dict)
                     or set(reference) not in ({'path','size_bytes'},{'path','size_bytes','file_stat'})
-                    or any(bindings[token].get(key)!=item for key,item in reference.items())
+                    or not _same_ref(binding,reference,historical=historical)
                     or receipt.get('version') != 1 or receipt.get('kind') != kinds[suffix]):
                 _fail('Host preparation operation receipt lost its exact binding')
             if suffix == '.discard.outcome.json':
                 intent_path = calls / (token + '.discard.intent.json')
                 reference=receipt.get('intent')
-                _verify_ref(root,reference,context)
+                _verify_ref(root,reference,context,historical=historical)
                 actual=e.proof(intent_path,context=context)
-                if any(actual.get(key)!=item for key,item in reference.items()):
+                if not _same_ref(actual,reference,historical=historical):
                     _fail('Host preparation discard outcome lost its original intent')
     return rows
 
