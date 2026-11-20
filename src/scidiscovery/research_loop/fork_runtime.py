@@ -415,4 +415,14 @@ def _load_selected_job_facts(root, work, job, *, base, policy, head, selected):
             raise ValueError('Fork direct original changed its exact producer')
         originals.resolve_ref(producer,seal['raw_ref'])
     execution_authority.validate_job(root,job,facts=facts['authority'])
+    request=selected['job'].get('supervision_request')
+    inherited_prefix=selected['job']['history']['prefix']
+    if (job['role']=='A' and isinstance(request,dict)
+            and head['prefix']==job['history']['prefix']
+            and all(head['prefix'][field]==inherited_prefix[field]
+                for field in ('tip','cutoff','count'))):
+        # Exact selected job, immutable input cut and frozen policy were verified
+        # above. This fact carries inherited admission, never caller permission.
+        # Completion observations and automatic A costs remain child-local.
+        facts['inherited_supervision_admission']=True
     return facts

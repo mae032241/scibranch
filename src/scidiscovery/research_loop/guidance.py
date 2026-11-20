@@ -141,9 +141,14 @@ def role_contract(job):
             'was scheduled because W has worked for a while without outside review. That trigger is not evidence of a '
             'problem, and neither are call counts, low scores, elapsed time or engineering failures. '
             'Tell productive deepening apart from repeated investment that produces no new distinguishing evidence. '
+            'Limit direction diagnosis to cases where W is considering a change of direction or a material '
+            'unresolved observation could change it. In that diagnosis, if a negative result supports the change, '
+            'recheck the exact supporting evidence and what the test and its controls ruled out within their scope. '
+            'Consider a shared mechanism only when multiple relevant observations might share one. Suggest at most '
+            'one bounded discriminating observation or test, only if its result could change the decision. '
             'If you find a material problem, describe it and the observation that would settle it. W then chooses '
             'whether to fix it, ask H for alternatives, ask E for missing evidence, or disagree with reasons. '
-            'If you find none, say so and add no constraints. '
+            'If you find none, say so briefly and stop without adding constraints. '
             'Return next_action continue_w with decision_request null and put your advice in scientific_result. '
             'It is not a work order and does not end the research; the pre-delivery assessment happens separately.')
     if scope=='delivery_review':

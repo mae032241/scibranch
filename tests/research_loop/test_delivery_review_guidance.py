@@ -96,7 +96,18 @@ def test_prepared_current_preserves_worker_led_roles(tmp_path,role,backend_name)
     if role=='A':
         assert 'Return next_action continue_w with decision_request null' in task['role_contract']
         assert 'productive deepening' in task['role_contract']
+        assert ('Limit direction diagnosis to cases where W is considering a change of direction or a material '
+            'unresolved observation could change it. In that diagnosis, if a negative result supports the change') in task['role_contract']
+        assert 'recheck the exact supporting evidence' in task['role_contract']
+        assert 'the test and its controls ruled out within their scope' in task['role_contract']
+        assert ('Consider a shared mechanism only when multiple relevant observations might share one. '
+            'Suggest at most one bounded discriminating observation or test, only if its result could change '
+            'the decision') in task['role_contract']
+        assert 'If you find none, say so briefly and stop without adding constraints' in task['role_contract']
         assert 'deliver eligible candidate or finish' not in prompt
+        assert schema['properties']['next_action']['enum']==['continue_w']
+    else:
+        assert 'recheck the exact supporting evidence' not in task.get('role_contract','')
     if role=='W':
         assert 'hand over to the final A before delivery' in task['stage_response']
         assert 'consultation_question' in task['stage_response']
@@ -104,15 +115,53 @@ def test_prepared_current_preserves_worker_led_roles(tmp_path,role,backend_name)
         handoff_guidance=('\nFor stage_intent=decision, briefly state in scientific_result which candidate you would '
             'choose and its intended use, what the most relevant comparisons tested, including conditions and '
             'metric, and any mismatch that could change the choice.')
-        assert task['stage_response'].endswith(handoff_guidance)
+        direction_guidance=('\nWhen proposing a change of direction, carry forward the strongest unresolved observation '
+            'or pattern relevant to that choice in research_memory.clues with exact evidence refs. State what any '
+            'negative test driving the change actually tested and ruled out under its conditions. When asking for '
+            'advice on direction, put that concrete observation or gap in consultation_question.')
+        assert task['stage_response'].endswith(handoff_guidance+direction_guidance)
         assert 'scientific_result' in schema['required']
         assert 'decision_request' not in schema['properties']
-        _,updated_instruction,_=native.render_scientific_request(job,
-            dict(task,stage_response=task['stage_response'][:-len(handoff_guidance)]),{},
-            backend_name=backend_name,instruction_transport='prompt')
-        assert handoff_guidance.strip() in updated_instruction
-        assert c.STAGE_INTENT_HEADER not in updated_instruction
+        assert 'research_memory' not in schema['required']
+        assert 'consultation_question' not in schema['required']
+        assert 'research_memory is optional and is a complete snapshot' in task['stage_response']
+        assert direction_guidance.strip() not in prompt+instruction
+        for suffix in (direction_guidance,handoff_guidance+direction_guidance):
+            historical=dict(task,stage_response=task['stage_response'][:-len(suffix)])
+            assert task['stage_response'].startswith(historical['stage_response'])
+            _,updated_instruction,updated_schema=native.render_scientific_request(job,historical,{},
+                backend_name=backend_name,instruction_transport='prompt')
+            assert suffix.strip() in updated_instruction
+            assert updated_instruction.count(direction_guidance.strip())==1
+            assert c.STAGE_INTENT_HEADER not in updated_instruction
+            assert updated_schema==schema
     assert guidance.policy(guidance.ADVISORY_WORKER_FIRST)==guidance.ADVISORY_WORKER_FIRST
+
+
+@pytest.mark.parametrize('backend_name',['codex','protocol'])
+@pytest.mark.parametrize('scope',['consultation','check_in'])
+def test_mid_research_direction_advice_returns_to_worker(backend_name,scope):
+    job=dict(role='A',step=2,handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,
+        advisory_scope_version=1,native_role_instruction=guidance.ADVISORY_WORKER_FIRST['A'])
+    if scope=='consultation':job['purpose']='worker_consultation'
+    else:job['supervision_request']=dict(review_kind='ordinary_reflection')
+    task=c.response_instructions(job)
+    prompt,instruction,schema=native.render_scientific_request(job,task,{},backend_name=backend_name,
+        instruction_transport='prompt')
+    assert guidance.advisory_assessment(job)
+    assert ('Limit direction diagnosis to cases where W is considering a change of direction or a material '
+        'unresolved observation could change it. In that diagnosis, if a negative result supports the change') in task['role_contract']
+    assert 'recheck the exact supporting evidence' in task['role_contract']
+    assert 'the test and its controls ruled out within their scope' in task['role_contract']
+    assert ('Consider a shared mechanism only when multiple relevant observations might share one. '
+        'Suggest at most one bounded discriminating observation or test, only if its result could change '
+        'the decision') in task['role_contract']
+    assert 'W then chooses whether to fix it' in task['role_contract']
+    assert 'If you find none, say so briefly and stop without adding constraints' in task['role_contract']
+    assert 'decision_request null' in task['role_contract']
+    assert schema['properties']['next_action']['enum']==['continue_w']
+    assert 'recheck the exact supporting evidence' not in prompt+instruction
+    assert 'delivery_selection' not in task
 
 
 @pytest.mark.parametrize('backend_name',['codex','protocol'])
@@ -127,6 +176,8 @@ def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backen
     assert guidance.purpose(first)=='delivery_review'
     assert set(schema['properties']['next_action']['enum'])=={'deliver','finish','continue_w','resume_research'}
     assert task['role_contract'].count(guidance.DELIVERY_JUDGMENT)==1
+    assert 'direction diagnosis' not in task['role_contract']
+    assert 'recheck the exact supporting evidence' not in task['role_contract']
     assert guidance.DELIVERY_JUDGMENT not in prompt+instruction
     assert 'By default, prefer delivering the best usable retained candidate' in task['role_contract']
     assert 'even when a scientific target is missed or unverified' in task['role_contract']
@@ -182,6 +233,7 @@ def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backen
     assert 'widen the research or consult other roles' in task['role_contract']
     assert evaluation_guidance not in task['role_contract']
     assert 'For stage_intent=decision, briefly state in scientific_result' not in task['stage_response']
+    assert 'When proposing a change of direction' not in task['stage_response']
     assert 'The research goals are unchanged.' not in prompt+instruction and 'revise_h: ask H' not in task['stage_response']
     correction_return(root,correction)
     final=reviewed(root,4,3,1)
@@ -190,6 +242,8 @@ def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backen
         instruction_transport='prompt')
     assert evaluation_guidance in task['role_contract']
     assert correction_guidance in task['role_contract']
+    assert 'direction diagnosis' not in task['role_contract']
+    assert 'recheck the exact supporting evidence' not in task['role_contract']
     assert 'compare new and still-competitive retained candidates against the same task standards' in task['role_contract']
     assert 'weighting proxies by target relevance and independence' in task['role_contract']
     assert 'If evidence remains inconclusive, prefer delivering the best usable candidate with its limitations stated' in task['role_contract']
@@ -295,6 +349,8 @@ def test_protected_current_uses_shared_delivery_judgment_without_new_work(tmp_pa
     assert 'Assess whether the decisive comparisons cover' not in task['role_contract']
     assert 'When material counterevidence or a mismatch' not in task['role_contract']
     assert 'On reassessment' not in task['role_contract']
+    assert 'direction diagnosis' not in task['role_contract']
+    assert 'recheck the exact supporting evidence' not in task['role_contract']
     final_report=guidance.final_report()
     assert 'No new role, experiment, audit, wait or correction is possible' in final_report
     assert 'Use finish to decline every candidate: give no recommendation' in final_report
@@ -316,10 +372,10 @@ def test_protected_current_uses_shared_delivery_judgment_without_new_work(tmp_pa
 
 
 @pytest.mark.parametrize('backend_name',['codex','protocol'])
-@pytest.mark.parametrize('scope',['ordinary','review','reassessment','correction','protected'])
+@pytest.mark.parametrize('scope',['ordinary','research','review','reassessment','correction','protected'])
 @pytest.mark.parametrize('repair',[False,True])
 def test_current_fixed_contract_with_enabled_fields_keeps_existing_bound(tmp_path,backend_name,scope,repair):
-    role='W' if scope=='correction' else 'A'
+    role='W' if scope in {'research','correction'} else 'A'
     job=dict(role=role,step=3,handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,advisory_scope_version=1,
         native_role_instruction=guidance.ADVISORY_WORKER_FIRST[role],formal_review_version=1)
     if scope in {'review','reassessment','correction'}:

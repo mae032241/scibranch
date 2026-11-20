@@ -269,7 +269,7 @@ def prepare_node(root, job, payload, seal, *, summary, lookup, observation, deli
 
 
 def prepare_node_from_facts(root, job, payload, seal, *, summary, lookup, observation,
-        policy, origin, delivery_facts=None, usage_lookup=None, budget_fraction=None, completion_fraction=None, budget_facts=None, automatic_review_cost=None, question_changed=None, job_ref=None, final_review_frontier=None):
+        policy, origin, delivery_facts=None, usage_lookup=None, budget_fraction=None, completion_fraction=None, budget_facts=None, automatic_review_cost=None, question_changed=None, job_ref=None, final_review_frontier=None, inherited_supervision_admission=False):
     """Copy the small breadth table and apply this accepted original's facts.
 
     ``lookup`` must read at the same canonical accepted head as ``summary``. The
@@ -448,7 +448,7 @@ def prepare_node_from_facts(root, job, payload, seal, *, summary, lookup, observ
         bindings=round_bindings,valid=valid and ordinary and (not consultation or
             c.guidance.advisory_assessment(job) and job.get('supervision_request') is not None),policy=policy,
         budget_fraction=budget_fraction,completion_fraction=completion_fraction,budget_facts=budget_facts,automatic_review_cost=automatic_review_cost,question_changed=question_changed,job_ref=job_ref,
-        final_review_frontier=final_review_frontier)
+        final_review_frontier=final_review_frontier,inherited_supervision_admission=inherited_supervision_admission)
     if role=='W' and job.get('research_strategy_version')==3:
         from . import supervision
         for row in ((observation or {}).get('research_state') or {}).get('mechanisms',{}).values():
@@ -634,7 +634,7 @@ def _work(delta, job, payload, valid):
 
 
 def _supervision(delta, job, payload, seal, observation, *, origin, bindings, valid, policy,
-        budget_fraction=None, completion_fraction=None, budget_facts=None, automatic_review_cost=None, question_changed=None, job_ref=None, final_review_frontier=None):
+        budget_fraction=None, completion_fraction=None, budget_facts=None, automatic_review_cost=None, question_changed=None, job_ref=None, final_review_frontier=None, inherited_supervision_admission=False):
     """Accept explicit experiment batches against this W's produced originals.
 
     Only host-produced observation facts and the pre-update stable mechanism
@@ -650,7 +650,7 @@ def _supervision(delta, job, payload, seal, observation, *, origin, bindings, va
         raise ValueError('Accepted scientific supervision policy cannot change')
     request=job.get('supervision_request')
     supervision.validate_adaptive_request(state,request,job=job,budget_facts=budget_facts,
-        source_w=delta.summary.get('last_w'))
+        source_w=delta.summary.get('last_w'),inherited_admission=inherited_supervision_admission)
     fraction=request.get('budget_fraction') if isinstance(request,dict) else None
     state=supervision.observe(supervision.observe(state,fraction),budget_fraction)
     diagnostics=[]

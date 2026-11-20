@@ -275,10 +275,12 @@ def append(root,base,phase,*,row=None,query=None,native_state=None,submission=No
 def _publish_fact(root,state,step,call_id,ref,value):
     """Accept the same-call original, exact point row and unfinished facts together."""
     from . import accepted_budget,accepted_search,accepted_prefix,originals
+    settled=accepted_prefix.settle_pending(root,head=state)
+    if settled:state=accepted_budget.read(root)
     path=Path(root)/ref['path']
     snapshot=path.parent/'snapshots'/path.name
     if snapshot.exists():
-        state=accepted_budget.read(root)
+        if not settled:state=accepted_budget.read(root)
         indexed=state.row(f'execution-recovery/{step:03d}/{call_id}')
         if indexed is not None and indexed['ref']==ref:
             if state.control_file(ref['path'])!=value:

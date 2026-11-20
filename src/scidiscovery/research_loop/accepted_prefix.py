@@ -442,6 +442,43 @@ def _validate_publication_prefix(job, admitted, prefix, *, review_binding):
         raise ValueError('Scientific output lost its admitted accepted prefix')
 
 
+
+def _validate_prepared_owner(pending, *, head, seal):
+    """Keep a prepared publication on its exact accepted input and output cut."""
+    slot=head.get('current_job')
+    if (not isinstance(slot,dict) or pending.get('version')!=VERSION
+            or pending.get('step')!=slot.get('step')
+            or pending.get('job_ref')!=slot.get('job_ref')
+            or seal.get('job_ref')!=slot.get('job_ref')
+            or pending.get('result_ref')!=seal.get('result_ref')
+            or pending.get('node',{}).get('role')!=slot.get('role')
+            or pending.get('member',{}).get('origin_identity')!=head['prefix']['branch']
+            or pending.get('member',{}).get('step')!=slot.get('step')):
+        raise ValueError('Prepared scientific publication changed its exact terminal owner')
+    search_ref=pending['search_ref']
+    if (search_ref.get('origin_identity')!=head['prefix']['branch']
+            or search_ref.get('path')!=f'native-evidence/{slot["step"]:03d}/breadth-snapshot.json'
+            or seal.get('breadth_snapshot')!=search_ref):
+        raise ValueError('Prepared scientific publication changed its snapshot owner')
+    if 'prepared_seal' in pending and pending['prepared_seal']!=seal:
+        raise ValueError('Prepared scientific publication changed its original inputs')
+    if slot.get('status')=='sealed':
+        if (head['prefix']!=pending['prefix'] or slot.get('result_ref')!=pending['result_ref']
+                or slot.get('output_search_ref')!=search_ref):
+            raise ValueError('Prepared scientific publication changed its accepted output')
+        return
+    if (slot.get('status')!='terminal' or head.get('current_native') is not None
+            or pending.get('previous')!=head['prefix']):
+        raise ValueError('Prepared scientific publication changed its exact terminal owner')
+    if 'prepared_seal' in pending:
+        if (pending.get('terminal_job')!=slot
+                or pending.get('previous_search_ref')!=head['search_ref']):
+            raise ValueError('Prepared scientific publication changed its original inputs')
+    elif (any(field in pending for field in ('terminal_job','previous_search_ref'))
+            or head['search_ref']!=slot['input_search_ref']):
+        raise ValueError('Legacy prepared publication lost its exact accepted input cut')
+
+
 def prepare_node(root, job, payload, seal, *, inventory):
     """Prepare this node's mechanical publication before its acceptance marker."""
     from . import accepted_budget, accepted_search, contracts as c, originals,history,candidate_refs,lineage,budget
@@ -461,6 +498,28 @@ def prepare_node(root, job, payload, seal, *, inventory):
         raise ValueError('Scientific publication lost its local original identity')
     key=originals.identity_key(origin)
     base=f'nodes/{key}/{job["step"]:03d}'
+    snapshot=root/'native-evidence'/f'{job["step"]:03d}'/'breadth-snapshot.json'
+    prepared=root/PENDING
+    if prepared.exists() or prepared.is_symlink():
+        pending=c.read(c.regular(prepared))
+        search_ref=pending['search_ref']
+        _validate_prepared_owner(pending,head=state,seal=dict(seal,breadth_snapshot=search_ref))
+        # Older PENDING values already bind the exact job, accepted prefix and
+        # result above. Reuse their staged summary too; never resample completion
+        # time or recompute an already prepared automatic-review charge.
+        _write_once(snapshot,pending['search_delta']['summary'])
+        if c.regular(snapshot).stat().st_size!=search_ref['size_bytes']:
+            raise ValueError('Prepared scientific snapshot changed its declared size')
+        seal['breadth_snapshot']=search_ref
+        return pending
+    if snapshot.exists() or snapshot.is_symlink():
+        marker=snapshot.with_name('result-identity.json')
+        if (marker.exists() or marker.is_symlink() or prefix['cutoff']>=job['step']
+                or state['search_ref'].get('path')==snapshot.relative_to(root).as_posix()):
+            raise ValueError('Cannot replace an accepted scientific snapshot')
+        # Compatibility with interruption before older writers created PENDING:
+        # only this exact terminal owner's unaccepted local snapshot is orphaned.
+        c.regular(snapshot).unlink()
     prior=navigation(root,prefix)
     recent=([*prior.get('recent',[])] if prior else [])[-1:]
     item=dict(step=job['step'],role=job['role'],**lineage.authored_excerpt(payload),
@@ -532,13 +591,10 @@ def prepare_node(root, job, payload, seal, *, inventory):
         observation=observation,delivery_facts=inventory.delivery,policy=inventory.policy,origin=origin,
         budget_fraction=budget_fraction,completion_fraction=completion_fraction,
         budget_facts=supervision_facts,automatic_review_cost=automatic_review_cost,
+        inherited_supervision_admission=inventory.inherited_supervision_admission,
         final_review_frontier=final_review_frontier,
         question_changed=_authored_question_changed(prior_research,retained_memory),
         job_ref=slot['job_ref'])
-    snapshot=root/'native-evidence'/f'{job["step"]:03d}'/'breadth-snapshot.json'
-    _write_once(snapshot,search_delta['summary'])
-    snapshot_ref=dict(origin_identity=origin,path=snapshot.relative_to(root).as_posix(),size_bytes=snapshot.stat().st_size)
-    seal['breadth_snapshot']=snapshot_ref
     aliases={};implementation_candidates={}
     if observation is not None:
         references=candidate_refs.references([dict(step=job['step'],role=job['role'],observation=observation)])
@@ -620,15 +676,22 @@ def prepare_node(root, job, payload, seal, *, inventory):
     membership=dict(branch=prefix['branch'],origin_identity=origin,step=job['step'],
         ordinal=updated['count'],original_root=str(root),storage_root=str(root),
         seal_ref=tip['seal_ref'],navigation=nav_ref)
+    snapshot_size=len((json.dumps(search_delta['summary'],ensure_ascii=False,indent=2,allow_nan=False)+'\n').encode())
+    snapshot_ref=dict(origin_identity=origin,path=snapshot.relative_to(root).as_posix(),size_bytes=snapshot_size)
+    seal['breadth_snapshot']=snapshot_ref
     pending=dict(version=VERSION,step=job['step'],job_ref=c.record_ref(root/'jobs'/f'{job["step"]:03d}.json'),
         previous=prefix,prefix=updated,node=node,member=membership,search_delta=search_delta,
         result_ref=seal['result_ref'],search_ref=snapshot_ref,
+        terminal_job=slot,previous_search_ref=state['search_ref'],prepared_seal=dict(seal),
         candidate_aliases=aliases,implementation_candidates=implementation_candidates,
         research_note_publications=note_publications,
         implementation_publications=[dict(source=row['source'],path=f'{base}/'+public['path'],
             size_bytes=row['size_bytes']) for row,public in zip(
                 sorted(seal['materials'],key=lambda row:row['path']),node['implementations'])])
+    # PENDING freezes completion facts before the first snapshot publication.
+    # A retry materializes this same delta rather than sampling live time again.
     c.write(root/PENDING,pending)
+    _write_once(snapshot,search_delta['summary'])
     return pending
 
 
@@ -659,9 +722,8 @@ def commit_node_from_facts(root, pending, *, base, head, seal):
             previous_prefix=pending['previous'],prefix=prefix,job_ref=pending['job_ref'])
         job=accepted_budget._scientific_publication_job(state,step,job=state.current_job,job_ref=pending['job_ref'],
             role=pending['node']['role'],result_ref=pending['result_ref'],search_ref=pending['search_ref'])
+        _validate_prepared_owner(pending,head=state,seal=seal)
         c.regular(root/'native-evidence'/f'{step:03d}'/'result-identity.json')
-        if seal['result_ref']!=pending['result_ref']:
-            raise ValueError('Pending public node differs from its accepted scientific marker')
         directory=visibility(root,prefix)/Path(prefix['tip']['navigation']['path']).parent
         directory.mkdir(parents=True,exist_ok=True)
         result=c.regular(Path(seal['result_ref']['path']))
@@ -723,6 +785,21 @@ def commit_node_from_facts(root, pending, *, base, head, seal):
         history.refresh_from_state(root,step+1,state=committed)
         (root/PENDING).unlink(missing_ok=True)
         return prefix
+
+
+def settle_pending(root, *, head):
+    """Complete retained science before a same-call recovery changes its cut."""
+    from . import contracts as c
+    path=Path(root)/PENDING
+    if not path.exists() and not path.is_symlink():return False
+    c.regular(path)
+    slot=head.get('current_job')
+    if not isinstance(slot,dict) or slot.get('status') not in {'terminal','sealed'}:
+        raise ValueError('Prepared scientific publication lost its current terminal owner')
+    # This never launches a native task. The existing seal owner accepts the
+    # exact retained terminal original, or reconciles its already written marker.
+    c.seal_result(Path(root),slot['step'])
+    return True
 
 
 def reconcile(root):

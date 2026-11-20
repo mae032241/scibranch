@@ -437,7 +437,11 @@ def response_instructions(job):
             +'. The session, usage and authorisation stay bound to this task.'
             +('\nFor stage_intent=decision, briefly state in scientific_result which candidate you would choose and '
                 'its intended use, what the most relevant comparisons tested, including conditions and metric, '
-                'and any mismatch that could change the choice.' if ordinary_research else ''))
+                'and any mismatch that could change the choice.\n'
+                'When proposing a change of direction, carry forward the strongest unresolved observation or pattern '
+                'relevant to that choice in research_memory.clues with exact evidence refs. State what any negative '
+                'test driving the change actually tested and ruled out under its conditions. When asking for advice '
+                'on direction, put that concrete observation or gap in consultation_question.' if ordinary_research else ''))
         from . import worker_research
         if worker_research.applicable(job):
             fields['mechanism_identity']=worker_research.identity_instructions(job)
@@ -1245,6 +1249,7 @@ class CurrentInventory:
     redundant_materials: list = field(default_factory=list)
     research_state: dict | None = None
     review_binding: dict | None = None
+    inherited_supervision_admission: bool = False
     managed_call_metadata: dict = field(default_factory=dict)
     execution_fact_view: dict | None = None
     research_note_records: list = field(default_factory=list)
@@ -1440,6 +1445,7 @@ def accept_current_inventory(root: Path, step: int):
     input_facts=load_validated_input_facts(root,workspace(root,step),job,base=base,policy=policy,head=head,
         sources=material_sources)
     inventory.review_binding=input_facts.get('review_binding')
+    inventory.inherited_supervision_admission=input_facts.get('inherited_supervision_admission',False)
     authored=None
     try:
         from . import candidate_refs
@@ -2643,7 +2649,8 @@ def load_validated_input_facts(root,work,job,*,base,policy,head,sources=None):
         task_view=fork_runtime._selected_science_view(job,selected=selected,policy=policy,
             qualified=facts['authority']['qualified_materials'])
         return dict(document=document, sources=facts['sources'], inputs=facts['inputs'],task_view=task_view,
-            review_binding=review_binding)
+            review_binding=review_binding,
+            inherited_supervision_admission=facts.get('inherited_supervision_admission',False))
     from . import budget,accepted_budget,accepted_prefix
     events=budget._events_from_state(head)[0]
     report = budget._validate_final_report_inputs_from_facts(root,job,policy=policy,

@@ -6,7 +6,7 @@ import pytest
 
 from scidiscovery.research_loop import (
     accepted_budget as accepted, accepted_prefix, accepted_search, atomic_files,
-    contracts as c, originals,
+    contracts as c, controller, execution_recovery, originals,
 )
 from test_history_handoff import scene, finish
 
@@ -108,7 +108,7 @@ def test_search_publication_uses_supplied_policy_and_original_identity(tmp_path,
     assert delta['rows'][accepted_search.key('node', 1)]['origin_identity'] is not origin
 
 
-@pytest.mark.parametrize('changed', ['prefix', 'step', 'job_ref'])
+@pytest.mark.parametrize('changed', ['prefix', 'step', 'job_ref', 'search_ref'])
 def test_stale_inventory_cannot_bypass_fresh_publication_owner(scene, monkeypatch, changed):
     facts = _publication(scene, monkeypatch)
     pending = _prepare(scene, facts)
@@ -118,18 +118,46 @@ def test_stale_inventory_cannot_bypass_fresh_publication_owner(scene, monkeypatc
         current['prefix']['cutoff'] += 10
     elif changed == 'step':
         current['current_job']['step'] += 1
-    else:
+    elif changed == 'job_ref':
         current['current_job']['job_ref'] = dict(path=str(scene/'jobs/replaced.json'))
+    else:
+        current['search_ref'] = dict(current['search_ref'], path='host-history/recovered-breadth.json')
     # Alter only the mutable control observation after preparation. The passed
     # inventory still contains its old accepted owner and cannot admit writing.
     accepted._replace(scene/accepted.HEAD, current)
     frozen = (scene/accepted.HEAD).read_bytes()
 
-    with pytest.raises(ValueError, match='lost its active view owner'):
-        _commit(scene, pending, inventory, facts['seal'])
+    if changed == 'search_ref':
+        with pytest.raises(ValueError, match='original inputs'):
+            accepted_prefix.reconcile(scene)
+    else:
+        with pytest.raises(ValueError, match='lost its active view owner'):
+            _commit(scene, pending, inventory, facts['seal'])
 
     assert (scene/accepted.HEAD).read_bytes() == frozen
     assert not (scene/'control-ledger'/f'{inventory.head["seq"]+1:06d}.json').exists()
+
+
+@pytest.mark.parametrize('marker_written', [False, True])
+def test_same_call_recovery_publishes_after_interrupted_scientific_seal(scene, monkeypatch, marker_written):
+    finish(scene, 1, 'W', [], stage_intent='handoff')
+    facts = _publication(scene, monkeypatch, step=2, role='E', parents=(1,))
+    if marker_written:
+        _prepare(scene, facts)
+    else:
+        accepted_prefix.prepare_node(scene, facts['job'], facts['payload'], facts['seal'],
+            inventory=facts['inventory'])
+    ref = dict(path=f'{execution_recovery.DIRECTORY}/001/fixture-original/000001.json')
+    with controller._writer(scene):
+        execution_recovery._publish_fact(scene, facts['inventory'].head, 1,
+            'fixture-original', ref, dict(row=None))
+
+    head = accepted.read(scene)
+    assert head.current_job['step'] == 2 and head.current_job['status'] == 'sealed'
+    assert head['search']['node_count'] == 2
+    assert head.row('execution-recovery/001/fixture-original') == dict(ref=ref)
+    assert head['search_ref']['path'].endswith('/snapshots/000001.json')
+    assert not (scene/accepted_prefix.PENDING).exists()
 
 
 def test_old_publication_cannot_overwrite_shared_files_after_a_new_node(scene, monkeypatch):

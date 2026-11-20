@@ -371,7 +371,8 @@ def charge_automatic(value, request, *, cost, budget_facts=None, job=None, job_r
             or cost.get('role')!='A' or cost.get('step')!=job.get('step')
             or job_ref is None or cost.get('job_ref')!=job_ref or cost.get('task_ref')!=job_ref):
         raise ValueError('Automatic reflection cost lost its exact accepted A job')
-    validate_adaptive_request(state,request,job=job,budget_facts=budget_facts,source_w=request.get('source_w'))
+    # The publication owner verified the request before applying this node.
+    # Accounting retains the exact local A cost independently of its verdict.
     adaptive=state['adaptive']
     state['automatic_reviews']+=1
     # Admission coverage records inputs already presented, not an A verdict.
@@ -430,7 +431,7 @@ def _adaptive_due(state, facts, fraction):
         fresh_input=fresh,operational_due=operational)
 
 
-def validate_adaptive_request(value, request, *, job, budget_facts, source_w, admission=False):
+def validate_adaptive_request(value, request, *, job, budget_facts, source_w, admission=False, inherited_admission=False):
     """Validate frozen policy, exact accepted input frontier and raw budget scope."""
     from . import contracts
     state=_state(value)
@@ -444,8 +445,11 @@ def validate_adaptive_request(value, request, *, job, budget_facts, source_w, ad
     if any(not adaptive['covered_'+field]<=cut[field]<=adaptive[field] for field in ('question_revision','receipts')):
         raise ValueError('Adaptive request changed its accepted input frontier')
     frozen=request['budget_scope']
+    # A verified selected historical task retains its admission consumption.
+    # Child usage starts locally; its preserved supervision limits still match.
     if (not isinstance(budget_facts,dict) or frozen['limits']!=budget_facts.get('limits')
-            or any(frozen[name] is not None and budget_facts.get(name) is not None
+            or not inherited_admission and any(
+                frozen[name] is not None and budget_facts.get(name) is not None
                 and frozen[name]>budget_facts[name] for name in ('tokens','seconds'))):
         raise ValueError('Adaptive request changed its original shared budget scope')
     if admission and any(frozen['complete'][name] is True
