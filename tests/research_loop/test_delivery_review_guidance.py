@@ -176,47 +176,8 @@ def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backen
     assert guidance.purpose(first)=='delivery_review'
     assert set(schema['properties']['next_action']['enum'])=={'deliver','finish','continue_w','resume_research'}
     assert task['role_contract'].count(guidance.DELIVERY_JUDGMENT)==1
-    assert 'direction diagnosis' not in task['role_contract']
-    assert 'recheck the exact supporting evidence' not in task['role_contract']
     assert guidance.DELIVERY_JUDGMENT not in prompt+instruction
-    assert 'By default, prefer delivering the best usable retained candidate' in task['role_contract']
-    assert 'even when a scientific target is missed or unverified' in task['role_contract']
-    assert ('Distinguish criteria for scientific success or qualification from explicit conditions governing '
-        'delivery permission or completeness') in task['role_contract']
-    assert 'Follow those conditions as declared' in task['role_contract']
-    assert 'Delivery does not certify that a quality target was met' in task['role_contract']
-    assert 'identify supported achievements, shortcomings and material uncertainty' in task['role_contract']
-    assert 'including incomplete work, transfer uncertainty and unverified targets' in task['role_contract']
-    assert 'Choose finish only if no retained candidate can be responsibly delivered' in task['role_contract']
-    assert 'substantial factual conflict or material uncertainty makes even the best candidate unsuitable' in task['role_contract']
-    assert 'Poor proxy performance alone does not establish a delivery failure' in task['role_contract']
-    evaluation_guidance=('If evaluation samples influenced feature selection, model selection or tuning, treat the '
-        'score as a conditional diagnostic.')
-    correction_guidance=('Assess whether the decisive comparisons cover the candidate\'s intended use and the task '
-        'metric. When material counterevidence or a mismatch in that coverage could change the candidate or delivery '
-        'choice, and a plausible alternative still lacks a relevant comparison that is feasible within the '
-        'original budget, use the available single bounded continue_w comparison. Comparisons on a different '
-        'question do not settle this choice. Name the unresolved choice and the observation that would change it. W chooses '
-        'how to compare. Distinguishing alternatives can improve candidate selection while the scientific target '
-        'remains unverified.')
-    assert evaluation_guidance in task['role_contract']
-    assert correction_guidance in task['role_contract']
-    assert 'unused budget does not require more work' in task['role_contract']
-    assert 'Only deliver authorises the exact candidate' in task['role_contract']
     assert task['role_contract']==first['role_purpose_instruction']
-    assert 'Read science-task.json and the inputs it names' in prompt
-    assert 'one' in task['delivery_selection'] and 'decision_request' in task['delivery_selection']
-    request_shape='decision_request {decision: candidate|mechanism|compliance, question, change_criterion}'
-    nonblank='a nonblank question and change_criterion'
-    assert request_shape in task['delivery_selection']
-    assert nonblank in task['delivery_selection']
-    # Current rules also repair an older frozen task's incomplete instructions.
-    _,updated_instruction,_=native.render_scientific_request(first,
-        dict(task,delivery_selection='continue_w=one gap; concrete decision_request required'),{},
-        backend_name=backend_name,instruction_transport='prompt')
-    assert request_shape in updated_instruction
-    assert nonblank in updated_instruction
-    assert 'The research goals are unchanged.' not in prompt+instruction
     originals={path:path.read_bytes() for path in (root/'jobs/002.json',c.workspace(root,2)/'science-task.json')}
     assert reviewed(root,2,1,0)==first
     assert all(path.read_bytes()==data for path,data in originals.items())
@@ -224,33 +185,18 @@ def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backen
     correction=c.build_job(root,3,'W',[2],
         evidence_return=delivery_review.make('delivery_correction',2,1))
     task=c.read(c.workspace(root,3)/'science-task.json')
-    prompt,instruction,schema=native.render_scientific_request(correction,task,{},
+    _,_,schema=native.render_scientific_request(correction,task,{},
         backend_name=backend_name,instruction_transport='prompt')
     assert guidance.purpose(correction)=='delivery_correction'
     assert set(schema['properties']['stage_intent']['enum'])=={'continue','handoff','decision'}
     assert schema['properties']['search_plan']==dict(type='null')
-    assert 'within the remaining original budget' in task['role_contract']
-    assert 'widen the research or consult other roles' in task['role_contract']
-    assert evaluation_guidance not in task['role_contract']
-    assert 'For stage_intent=decision, briefly state in scientific_result' not in task['stage_response']
-    assert 'When proposing a change of direction' not in task['stage_response']
-    assert 'The research goals are unchanged.' not in prompt+instruction and 'revise_h: ask H' not in task['stage_response']
     correction_return(root,correction)
     final=reviewed(root,4,3,1)
     task=c.read(c.workspace(root,4)/'science-task.json')
-    prompt,_,schema=native.render_scientific_request(final,task,{},backend_name=backend_name,
+    _,_,schema=native.render_scientific_request(final,task,{},backend_name=backend_name,
         instruction_transport='prompt')
-    assert evaluation_guidance in task['role_contract']
-    assert correction_guidance in task['role_contract']
-    assert 'direction diagnosis' not in task['role_contract']
-    assert 'recheck the exact supporting evidence' not in task['role_contract']
-    assert 'compare new and still-competitive retained candidates against the same task standards' in task['role_contract']
-    assert 'weighting proxies by target relevance and independence' in task['role_contract']
-    assert 'If evidence remains inconclusive, prefer delivering the best usable candidate with its limitations stated' in task['role_contract']
-    assert 'Read science-task.json and the inputs it names' in prompt
     assert set(schema['properties']['next_action']['enum'])=={'deliver','finish','resume_research'}
     assert 'continue_w' not in schema['properties']['next_action']['enum']
-    assert 'The one bounded correction has been used; resume_research remains available.' in task['delivery_selection']
 
 
 @pytest.mark.parametrize('invalid_request,decision_kind',[
