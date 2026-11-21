@@ -319,33 +319,67 @@ PRELAUNCH_REASONS = frozenset({'native_metadata_unsupported', 'shared_input_view
     'native_resume_session_unavailable'})
 
 
-def never_started(outcome):
-    """Positive compact writer evidence of failure before native submission.
-
-    Missing telemetry is not this evidence. In particular, a missing thread or
-    an unknown process exit alone never permits another submission.
-    """
+def attempt_not_submitted(outcome, *, intent=None):
+    """Positive native-owner proof for this slot, including an inherited session."""
     if not isinstance(outcome, dict):return False
     from .native_usage import transport_diagnostic
     diagnostic=transport_diagnostic(outcome.get('technical_diagnostic'))
-    if diagnostic is not None and diagnostic['original_call_state']!='not_submitted':return False
+    if outcome.get('technical_diagnostic') is not None and (diagnostic is None
+            or diagnostic['original_call_state']!='not_submitted' or diagnostic['turn_bound']):
+        return False
     identity = outcome.get('native_identity')
     stream = outcome.get('native_stream')
-    metering = outcome.get('metering') or {}
+    shared=outcome.get('shared_inputs')
+    metering=outcome.get('metering') or {}
     if not isinstance(metering,dict) or not isinstance(metering.get('tokens',{}),dict):return False
-    return (outcome.get('stop_reason') in PRELAUNCH_REASONS
+    tokens=metering.get('tokens',{})
+    thread=outcome.get('thread_id')
+    if not (outcome.get('stop_reason') in PRELAUNCH_REASONS
         and outcome.get('native_started') is False
         and outcome.get('returncode') is None
         and outcome.get('terminal_observed') is False
         and outcome.get('native_activity_observed') is False
-        and outcome.get('thread_id') is None and outcome.get('native_thread_event') is None
-        and outcome.get('native_failure') is None
+        and outcome.get('native_thread_event') is None and outcome.get('native_failure') is None
         and outcome.get('cleanup') is None and not outcome.get('execution_processes')
-        and isinstance(identity, dict) and identity.get('path') is None and identity.get('session') is None
-        and isinstance(stream, dict) and type(stream.get('size_bytes')) is int and stream['size_bytes'] == 0
-        and (outcome.get('shared_inputs') or {}).get('enforcement') == 'not_started'
-        and metering.get('has_observation') is not True
-        and not any(metering.get('tokens', {}).values()))
+        and outcome.get('output_status') in (None,'missing') and outcome.get('raw_ref') is None
+        and isinstance(identity,dict) and isinstance(stream,dict)
+        and type(stream.get('size_bytes')) is int and stream['size_bytes']==0
+        and isinstance(shared,dict) and shared.get('enforcement')=='not_started'
+        and metering.get('has_observation') is not True and metering.get('turn_id') is None
+        and not any(tokens.values())):
+        return False
+    if diagnostic is not None and diagnostic['thread_bound']!=(thread is not None):return False
+    report=outcome.get('budget_slice')
+    if report is not None and (not isinstance(report,dict) or report.get('usage_observed',False) is not False
+            or any(report.get(key,0)!=0 for key in ('input_tokens','cached_input_tokens','output_tokens'))):
+        return False
+    terminal=outcome.get('terminal_evidence') or {}
+    calls=metering.get('calls') or {}
+    if (not isinstance(calls,dict) or any(calls.values()) or not isinstance(terminal,dict)
+            or any(terminal.get(key) is not None for key in ('terminal','final','completed_before'))
+            or terminal.get('failures') or terminal.get('ambiguous') or terminal.get('activity')
+            or terminal.get('thread',thread)!=thread):
+        return False
+    if thread is None:
+        return identity.get('path') is None and identity.get('session') is None
+    # Only the accepted invocation's unchanged session can explain a retained
+    # thread and rollout locator in an otherwise empty preflight outcome.
+    retained=intent.get('session') if isinstance(intent,dict) else None
+    return (diagnostic is not None and isinstance(retained,dict)
+        and isinstance(thread,str) and bool(thread) and thread==retained.get('thread_id')
+        and isinstance(retained.get('path'),str) and bool(retained['path'])
+        and identity.get('path')==retained['path']
+        and isinstance(retained.get('home'),str) and bool(retained['home'])
+        and identity.get('home')==retained['home'] and identity.get('session') in (None,retained)
+        and metering.get('thread_id',thread)==thread and metering.get('session_binding') in (None,retained)
+        and metering.get('has_observation') is False
+        and all(type(tokens.get(key)) is int and tokens[key]==0
+            for key in ('input_tokens','cached_input_tokens','output_tokens')))
+
+
+def never_started(outcome):
+    """A restartable prefix has no thread or session from earlier science."""
+    return attempt_not_submitted(outcome)
 
 
 def work_decision(limits, used, *, session_available):

@@ -1722,10 +1722,15 @@ def _codex_notice_launch(backend, args, work, attempt, env, view_facts, context,
         view_facts['mounts']['mappings'][str(helper)]=helper
         check=shared_input_views.wrap_from_facts(dict(view_facts,worker_policy=None),[sys.executable,str(helper),
             '--work',str(work),'--attempt',str(attempt),'--check'])
-        with shared_input_views.popen_arguments(check) as (argv,pass_fds):
-            visible=subprocess.run(argv,cwd=work,env=env,stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,pass_fds=pass_fds,
-                timeout=min(3,context.remaining_seconds()))
+        for probe_index in range(2):
+            with shared_input_views.popen_arguments(check) as (argv,pass_fds):
+                timeout=min(3,context.remaining_seconds())
+                try:
+                    visible=subprocess.run(argv,cwd=work,env=env,stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,pass_fds=pass_fds,timeout=timeout)
+                    break
+                except subprocess.TimeoutExpired:
+                    if probe_index:raise
         if visible.returncode or visible.stdout!=budget_notice.VISIBLE.encode()+b'\n':
             channel['reason']='helper_unavailable'
             report(ValueError('Helper visibility check failed; returncode='+str(visible.returncode)))

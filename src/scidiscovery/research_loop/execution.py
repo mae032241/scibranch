@@ -53,7 +53,12 @@ def accepted_intents(root, step):
 
 
 def accepted_intents_from_facts(root, step, *, job, base, policy, head, task_ref):
-    """Read this operation's accepted chain using its exact job and policy."""
+    for path,row in accepted_attempts_from_facts(root,step,job=job,base=base,policy=policy,head=head,task_ref=task_ref):
+        yield path,row['intent']
+
+
+def accepted_attempts_from_facts(root, step, *, job, base, policy, head, task_ref):
+    """Read each accepted attempt row and verify its original intent once."""
     root = Path(root)
     first = origin(root,step)
     task = task_ref
@@ -78,7 +83,7 @@ def accepted_intents_from_facts(root, step, *, job, base, policy, head, task_ref
             raise ValueError('Original native intent cannot acquire author closeout scope')
         previous = first
         previous_intent = value
-        yield first,value
+        yield first,accepted_row
     directory = first/'continuations'
     if not directory.exists():return
     if directory.resolve() != directory:raise ValueError('Native continuation directory changed')
@@ -120,7 +125,7 @@ def accepted_intents_from_facts(root, step, *, job, base, policy, head, task_ref
         accepted += 1
         previous = path
         previous_intent = value
-        yield path,value
+        yield path,accepted_row
 
 
 def records(root, step):

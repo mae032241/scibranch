@@ -713,34 +713,40 @@ def test_published_terminal_restarts_accounting_before_wake_without_provider_rea
     assert len(e.Records(config).calls())==1 and len(execution.records(root,1))==2
 
 
-def test_watchdog_prelaunch_failure_reenters_accepted_wake_and_seals(tmp_path,composed_registry,monkeypatch):
-    from scidiscovery.research_loop import runtime
+@pytest.mark.parametrize('reason',['watchdog_launch_failed','native_metadata_unsupported'])
+def test_watchdog_prelaunch_failure_reenters_accepted_wake_and_seals(tmp_path,composed_registry,monkeypatch,reason):
+    from scidiscovery.research_loop import instance_control, native_recovery, runtime
     root,_=standard_instance(tmp_path,monkeypatch,adaptive_batches=1)
     config,call=stop_at_waiting(root)
     e.load(config).complete(call)
-    failed_watchdog="""
+    failed_preflight="""
 import errno
 from pathlib import Path
+import subprocess
 import sys
-from scidiscovery.research_loop import runtime
+from scidiscovery.research_loop import budget_notice, runtime
 
 def fail_watchdog(root, step, mode, attempt):
     assert mode == 'watchdog'
     raise OSError(errno.EAGAIN, 'fixture watchdog start failed')
 
-runtime._spawn = fail_watchdog
-root, step, attempt = sys.argv[1:]
+def fail_inventory(*args, **kwargs):
+    raise subprocess.TimeoutExpired('hooks/list', 5)
+
+root, step, attempt, reason = sys.argv[1:]
+if reason=='watchdog_launch_failed':runtime._spawn = fail_watchdog
+else:budget_notice.list_hooks = fail_inventory
 runtime._run(Path(root), int(step), int(attempt))
 """
-    def start_with_failed_watchdog(root,step,attempt):
+    def start_with_failed_preflight(root,step,attempt):
         assert (step,attempt)==(1,1)
-        result=subprocess.run([sys.executable,'-c',failed_watchdog,str(root),str(step),str(attempt)],
-            start_new_session=True,capture_output=True,text=True,timeout=10)
-        assert result.returncode==0,(result.stdout,result.stderr)
+        result=subprocess.run([sys.executable,'-c',failed_preflight,str(root),str(step),str(attempt),reason],
+            start_new_session=True,capture_output=True,text=True,timeout=15)
+        assert (execution.record(root,step)/'native-outcome.json').is_file(),(result.stdout,result.stderr)
     with monkeypatch.context() as patch:
-        patch.setattr(runtime,'start',start_with_failed_watchdog)
+        patch.setattr(runtime,'start',start_with_failed_preflight)
         stopped=controller.run(root)
-    assert stopped['status']=='technical_pause' and stopped['reason']=='watchdog_launch_failed',stopped
+    assert stopped['status']=='technical_pause' and stopped['reason']==reason,stopped
     assert stopped['technical_stop']['after_interrupt'] is True
     first,failed=execution.records(root,1)
     wake=c.read(failed/'native-intent.json')
@@ -748,9 +754,50 @@ runtime._run(Path(root), int(step), int(attempt))
     assert stopped['technical_stop']['native_intent_ref']==c.record_ref(failed/'native-intent.json')
     assert not (failed/'native-process.json').exists() and not (failed/'usage.json').exists()
     assert (c.workspace(root,1)/'work/launches').read_text()=='exec\n'
-    reply=subprocess.run([sys.executable,'-m','scidiscovery.research_loop.cli','worker-resume',
-        '--root',str(root),'--step','1','--expected-attempt','1','--after-interrupt','--new-context'],
-        capture_output=True,text=True,timeout=25)
+    outcome=json.loads(failed_bytes)
+    diagnostic=outcome['technical_diagnostic']
+    assert outcome['native_started'] is False and outcome['native_activity_observed'] is False
+    assert diagnostic['original_call_state']=='not_submitted' and diagnostic['turn_bound'] is False
+    assert outcome['native_stream']['size_bytes']==0 and not any(outcome['metering']['tokens'].values())
+    inherited=reason=='native_metadata_unsupported'
+    assert diagnostic['thread_bound'] is inherited
+    assert stopped['technical_stop']['recovery_available'] is True
+    assert stopped['technical_stop']['session_available'] is inherited
+    assert stopped['technical_stop']['new_context'] is not inherited
+    assert native_recovery.never_started(outcome) is not inherited
+    state=instance_control.status(root,live_feedback=False)
+    assert state['supported_actions']==stopped['supported_actions']==['worker-resume']
+    for key in ('expected_attempt','after_interrupt','new_context','native_intent_ref','recovery_available'):
+        assert state['technical_stop'][key]==stopped['technical_stop'][key]
+    if inherited:
+        original_attempt=accepted_budget.native_attempt
+        for input_tokens in (0,1):
+            def metered_attempt(root,step,record,**options):
+                row=original_attempt(root,step,record,**options)
+                if record==failed:return dict(row,meter=dict(input_tokens=input_tokens,cached_input_tokens=0,output_tokens=0))
+                return row
+            with monkeypatch.context() as patch:
+                patch.setattr(accepted_budget,'native_attempt',metered_attempt)
+                denied=instance_control.status(root,live_feedback=False)
+                assert denied['supported_actions']==[]
+                assert denied['technical_stop']['blocked_reason']=='unexpected_recovery_original_usage_observed'
+        assert outcome['thread_id']==wake['session']['thread_id']
+        assert outcome['native_identity']['path']==wake['session']['path']
+        for change in (dict(native_started=True),dict(technical_diagnostic=dict(diagnostic,turn_bound=True)),
+                dict(technical_diagnostic=dict(diagnostic,original_call_state='unknown')),
+                dict(technical_diagnostic=dict(diagnostic,original_call_state='terminal')),
+                dict(native_stream=dict(outcome['native_stream'],size_bytes=1)),
+                dict(metering=dict(outcome['metering'],has_observation=True)),
+                dict(budget_slice=dict(outcome['budget_slice'],usage_observed=True)),
+                dict(budget_slice=dict(outcome['budget_slice'],output_tokens=1)),
+                dict(native_identity=dict(outcome['native_identity'],path='another-session'))):
+            assert not native_recovery.attempt_not_submitted(dict(outcome,**change),intent=wake)
+    original_observation=e.Records(config).directory(call)/'execution-observation.json'
+    originals={path:path.read_bytes() for path in (first/'native-outcome.json',first/'execution-wait.json',original_observation)}
+    command=[sys.executable,'-m','scidiscovery.research_loop.cli','worker-resume',
+        '--root',str(root),'--step','1','--expected-attempt','1','--after-interrupt']
+    if stopped['technical_stop']['new_context']:command.append('--new-context')
+    reply=subprocess.run(command,capture_output=True,text=True,timeout=25)
     assert reply.returncode==0 and json.loads(reply.stdout)['status']=='finish',(reply.stdout,reply.stderr)
     chain=execution.records(root,1);assert len(chain)==3
     reentry=c.read(chain[2]/'native-intent.json')
@@ -759,7 +806,16 @@ runtime._run(Path(root), int(step), int(attempt))
     assert reentry['budget_slice']['previous_seconds']>=wake['budget_slice']['previous_seconds']
     assert (failed/'native-outcome.json').read_bytes()==failed_bytes
     assert (first/'result-identity.json').exists() and len(e.Records(config).calls())==1
-    assert (c.workspace(root,1)/'work/launches').read_text()=='exec\ncontext\n'
+    assert reentry['context_mode']==('same_session' if inherited else 'new_context')
+    if inherited:assert reentry['session']==wake['session']
+    launches=c.workspace(root,1)/'work/launches'
+    expected_launches='exec\nresume\n' if inherited else 'exec\ncontext\n'
+    assert launches.read_text()==expected_launches
+    assert {path:path.read_bytes() for path in originals}==originals
+    repeated=subprocess.run(command,capture_output=True,text=True,timeout=25)
+    assert repeated.returncode==0 and json.loads(repeated.stdout)['status']=='finish',(repeated.stdout,repeated.stderr)
+    assert execution.records(root,1)==chain and len(e.Records(config).calls())==1
+    assert launches.read_text()==expected_launches
 
 
 def test_waiting_longer_than_time_budget_consumes_nothing_and_pause_stops_without_replay(tmp_path,monkeypatch,composed_registry):

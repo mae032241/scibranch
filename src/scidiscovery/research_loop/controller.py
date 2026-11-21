@@ -2728,8 +2728,11 @@ def _worker_resume_locked(root, step, *, expected_attempt=None, after_interrupt=
         current=execution.record(root,step)
         if (current/'native-outcome.json').exists():
             from . import native_recovery
-            if native_recovery.never_started(contracts.native_outcome(current)):
-                return _run(root)
+            outcome=contracts.native_outcome(current)
+            if outcome.get('stop_reason') in native_recovery.PRELAUNCH_REASONS:
+                intent=contracts.read(contracts.regular(current/'native-intent.json'))
+                if native_recovery.attempt_not_submitted(outcome,intent=intent):
+                    return _run(root)
         raise
 
 

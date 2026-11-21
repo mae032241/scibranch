@@ -183,8 +183,9 @@ def technical_stop_from_facts(job, outcome, *, recovery_available=False,
     """Public control diagnosis from the owner's already-read originals."""
     from . import native_recovery
     quota_refused=native_recovery.quota_launch_refused(outcome,intent=intent)
-    prelaunch=native_recovery.never_started(outcome) or quota_refused
-    same_scope_reentry=prelaunch and _prelaunch_reentry_scope(job,intent)
+    same_scope_reentry=(_prelaunch_reentry_scope(job,intent)
+        and (native_recovery.attempt_not_submitted(outcome,intent=intent) or quota_refused))
+    prelaunch=same_scope_reentry or native_recovery.never_started(outcome) or quota_refused
     if not prelaunch and not _native_failure_scope(job,intent,outcome):return None
     value = dict(phase='native_prelaunch' if prelaunch else 'native_failure', stage='technical_pause',
         pending_step=job['step'], pending_role=job['role'],
@@ -231,6 +232,9 @@ def _special_reentry_scope(job, intent):
 def _prelaunch_reentry_scope(job, intent):
     """An accepted continuation keeps its scope instead of replaying its prefix."""
     return (isinstance(intent,dict) and (_special_reentry_scope(job,intent)
+        or job.get('worker_continuation') is not None and intent.get('context_mode')=='same_context'
+            and isinstance(intent.get('session'),dict)
+            and (intent.get('worker_continuation') or {}).get('mode')=='resume_requested'
         or type(intent.get('attempt')) is int and intent['attempt']>0
             and intent.get('continuation_kind')!='technical_restart'))
 
@@ -239,29 +243,34 @@ def _prelaunch_original_facts(root, step, record, *, attempt):
     """Produce exact filesystem/process observations for one failed attempt."""
     binding = (c.record_ref(root/'jobs'/f'{step:03d}.json') if attempt == 0 else
         c.record_ref(record/'native-intent.json'))
-    return _prelaunch_record_facts(record,binding)
+    receipt=c.read(c.regular(record/'runner-process.json'))
+    return dict(_prelaunch_record_facts(record),binding=binding,receipt=receipt,
+        running=runtime.process_matches(receipt,binding))
 
 
-def _prelaunch_record_facts(record, binding):
+def _prelaunch_record_facts(record):
     from .native_usage import stream_binding
-    receipt = c.read(c.regular(record/'runner-process.json'))
-    return dict(binding=binding,receipt=receipt,
-        stream=stream_binding(record/'native.jsonl'),
+    return dict(stream=stream_binding(record/'native.jsonl'),
         native_process_present=(record/'native-process.json').exists() or (record/'native-process.json').is_symlink(),
-        running=runtime.process_matches(receipt,binding),
         unexpected_activity=any((record/name).exists() or (record/name).is_symlink()
-            for name in ('usage.json','science-output.json','result.pending.json')))
+            for name in ('usage.json','usage-observation.json','science-output.json','result.pending.json')))
 
 
-def _require_never_started(outcome, facts):
-    """Pure qualification of the exact stopped runner's produced facts."""
-    from . import native_recovery
-    if not native_recovery.never_started(outcome):
-        raise ResumeUnavailable('technical_restart_original_ineligible')
+def _require_empty_prelaunch(outcome, facts):
+    if facts['unexpected_activity']:
+        raise ResumeUnavailable('technical_restart_unexpected_activity')
     if facts['native_process_present']:
         raise ResumeUnavailable('technical_restart_native_process_present')
     if facts['stream'] != outcome['native_stream']:
         raise ValueError('Original native stream changed')
+
+
+def _require_never_started(outcome, facts):
+    """Pure qualification of a stopped runner in a restartable node prefix."""
+    from . import native_recovery
+    if not native_recovery.never_started(outcome):
+        raise ResumeUnavailable('technical_restart_original_ineligible')
+    _require_empty_prelaunch(outcome,facts)
     receipt,binding=facts['receipt'],facts['binding']
     if (receipt.get('task_ref') != binding
             or not isinstance(receipt.get('boot_id'), str) or not receipt['boot_id']
@@ -270,8 +279,6 @@ def _require_never_started(outcome, facts):
         raise ValueError('Original prelaunch runner identity changed')
     if facts['running']:
         raise ResumeUnavailable('worker_resume_original_running')
-    if facts['unexpected_activity']:
-        raise ResumeUnavailable('technical_restart_unexpected_activity')
 
 
 def validate_technical_restart(root, job, intent, *, prior_paths, prior_intents, outcomes, original_facts, policy):
@@ -296,6 +303,9 @@ def validate_technical_restart(root, job, intent, *, prior_paths, prior_intents,
 def _technical_restart_gate(root, job, paths, intents, outcomes, *, head, settings):
     """Read current admission once, without accepting scientific output."""
     from . import backends, correction, fork_runtime
+    current=intents[-1]
+    if current.get('continuation_kind')!='technical_restart' and _prelaunch_reentry_scope(job,current):
+        raise ResumeUnavailable('technical_restart_original_ineligible')
     if (execution.origin(root,job['step'])/'result-identity.json').exists():
         raise ResumeUnavailable('technical_restart_stage_already_sealed')
     if (root/'pause.request').exists() or head['closeout'] is not None or head['final_return'] is not None:
@@ -345,7 +355,7 @@ def technical_stop_facts(root, job, record, outcome):
     """Produce public diagnosis and private originals for this control owner."""
     from . import accepted_budget, native_recovery
     quota_candidate=outcome.get('stop_reason')=='provider_quota_exhausted' and outcome.get('native_started') is False
-    if (not native_recovery.never_started(outcome)
+    if (outcome.get('stop_reason') not in native_recovery.PRELAUNCH_REASONS
             and not quota_candidate
             and not (outcome.get('native_started') is True
                 and outcome.get('terminal_observed') is False
@@ -358,16 +368,16 @@ def technical_stop_facts(root, job, record, outcome):
     if schedule.get('status') in {'waiting','ready'}:return None,None
     head=accepted_budget.read(root)
     policy=c.settings_for_job(root,job,base=head.base,head=head)
-    accepted=list(execution.accepted_intents_from_facts(root,job['step'],job=job,
+    accepted=list(execution.accepted_attempts_from_facts(root,job['step'],job=job,
         base=head.base,policy=policy,head=head,task_ref=c.record_ref(root/'jobs'/f'{job["step"]:03d}.json')))
-    paths=[path for path,_ in accepted];intents=[intent for _,intent in accepted]
+    paths=[path for path,_ in accepted];intents=[row['intent'] for _,row in accepted]
     attempt=len(paths)-1
     if not paths or paths[-1] != record:return None,None
     facts=dict(head=head,intent=intents[-1],schedule=schedule,attempt=attempt,
         source_verified=False,stopped_writer=None)
     quota_refused=native_recovery.quota_launch_refused(outcome,intent=intents[-1])
-    prelaunch_reentry=(native_recovery.never_started(outcome)
-        and _prelaunch_reentry_scope(job,intents[-1]))
+    prelaunch=native_recovery.attempt_not_submitted(outcome,intent=intents[-1])
+    prelaunch_reentry=prelaunch and _prelaunch_reentry_scope(job,intents[-1])
     if quota_candidate and not quota_refused:return None,None
     if quota_refused or prelaunch_reentry or not native_recovery.never_started(outcome):
         original=intents[-1]
@@ -388,7 +398,7 @@ def technical_stop_facts(root, job, record, outcome):
             facts['source_verified']=True
             facts['stopped_writer']=_owner_interruption_proof(record,
                 execution.identity(root,job['step'],attempt),outcome,budget.clock_stamp(),
-                **(dict(intent=original) if quota_refused or prelaunch_reentry else {}))
+                intent=original,accepted_meter=accepted[-1][1].get('meter'))
             profiles.validate_intent(policy,job,original)
             backend=backends.selected(policy).for_job(job)
             # A missing resumable session selects fresh context; it is not
@@ -1394,7 +1404,11 @@ def interruption(root, job, record):
         if proof.get('outcome_ref') != dict(path=str(record/'native-outcome.json')):
             raise ValueError('Interrupted cleanup lost its exact original outcome')
         outcome=c.read(c.regular(record/'native-outcome.json'))
-        unsubmitted=_owner_unsubmitted_outcome(outcome)
+        from . import native_recovery
+        source=(c.read(c.regular(record/'native-intent.json'))
+            if outcome.get('thread_id') is not None and outcome.get('stop_reason') in native_recovery.PRELAUNCH_REASONS
+            else None)
+        unsubmitted=_owner_unsubmitted_outcome(outcome,intent=source)
         if (outcome.get('cleanup')!='observed_group_cleaned' and not unsubmitted
                 or outcome.get('stop_reason')=='cleanup_unknown'
                 or outcome.get('returncode')==0 and outcome.get('terminal_observed') is True and not outcome.get('stop_reason')):
@@ -1576,10 +1590,10 @@ def reenter(root, step, *, explicit=False, expected_attempt=None, native_intent_
             native_intent_ref=native_intent_ref,new_context=new_context)
 
 
-def _owner_unsubmitted_outcome(outcome):
+def _owner_unsubmitted_outcome(outcome, *, intent=None):
     """Consume the native owner's positive non-submission outcome facts."""
     from . import native_recovery
-    if native_recovery.never_started(outcome):return True
+    if native_recovery.attempt_not_submitted(outcome,intent=intent):return True
     return (outcome.get('native_started') is False and outcome.get('cleanup') is None
         and (outcome.get('stop_reason')=='operator_interrupt'
             or outcome.get('stop_reason')=='provider_quota_exhausted'
@@ -1587,15 +1601,23 @@ def _owner_unsubmitted_outcome(outcome):
                 and (outcome.get('shared_inputs') or {}).get('enforcement')=='not_started'))
 
 
-def _owner_interruption_proof(record, binding, outcome, stamp, *, intent=None):
+def _owner_interruption_proof(record, binding, outcome, stamp, *, intent=None, accepted_meter=None):
     """Positive original cleanup remains useful when ancillary receipts lack."""
     from . import native_recovery
     quota_refused=native_recovery.quota_launch_refused(outcome,intent=intent)
-    prelaunch=native_recovery.never_started(outcome)
+    from .native_usage import transport_diagnostic
+    diagnostic=transport_diagnostic(outcome.get('technical_diagnostic'))
+    if diagnostic is not None and diagnostic['original_call_state']=='unknown':
+        raise ResumeUnavailable('unexpected_recovery_original_call_unknown')
+    prelaunch=native_recovery.attempt_not_submitted(outcome,intent=intent)
+    if outcome.get('stop_reason') in native_recovery.PRELAUNCH_REASONS and not prelaunch:
+        raise ResumeUnavailable('unexpected_recovery_original_unverified')
     if prelaunch:
+        if accepted_meter is not None:
+            raise ResumeUnavailable('unexpected_recovery_original_usage_observed')
         if not isinstance(intent,dict):
             raise ResumeUnavailable('unexpected_recovery_original_intent_unavailable')
-        _require_never_started(outcome,_prelaunch_record_facts(record,binding))
+        _require_empty_prelaunch(outcome,_prelaunch_record_facts(record))
     operator_unsubmitted=(_owner_unsubmitted_outcome(outcome)
         and outcome.get('stop_reason')=='operator_interrupt')
     if (outcome.get('cleanup')!='observed_group_cleaned' and not quota_refused and not prelaunch and not operator_unsubmitted
@@ -1613,6 +1635,8 @@ def _owner_interruption_proof(record, binding, outcome, stamp, *, intent=None):
         if not runtime._bound_group_identity(receipt,binding):
             raise ResumeUnavailable('unexpected_recovery_original_process_identity_invalid')
         receipts[name]=receipt
+    if prelaunch and 'runner-process.json' not in receipts:
+        raise ResumeUnavailable('unexpected_recovery_original_process_receipt_unavailable')
     if quota_refused and not {'runner-process.json','watchdog-process.json'}<=receipts.keys():
         raise ResumeUnavailable('unexpected_recovery_quota_stop_process_receipt_missing')
     observed={}
@@ -1665,7 +1689,15 @@ def _reenter_locked(root, step, *, explicit=False, expected_attempt=None, native
     stamp=budget.clock_stamp()
     binding=execution.identity(root,step,len(paths)-1)
     original = c.read(c.regular(prior / 'native-intent.json'))
-    proof=(_owner_interruption_proof(prior,binding,original_outcome,stamp,intent=original) if original_outcome is not None
+    accepted_source=accepted_budget.native_attempt(root,step,prior,head=head)
+    if accepted_source is None or accepted_source['intent']!=original:
+        raise ValueError('Interrupted native intent differs from its accepted original')
+    from . import native_recovery
+    if (original_outcome is not None and original_outcome.get('stop_reason') in native_recovery.PRELAUNCH_REASONS
+            and not _prelaunch_reentry_scope(job,original)):
+        raise ResumeUnavailable('technical_restart_original_ineligible')
+    proof=(_owner_interruption_proof(prior,binding,original_outcome,stamp,
+        intent=original,accepted_meter=accepted_source.get('meter')) if original_outcome is not None
         else runtime.probe_interruption(prior,binding,current_boot=stamp['boot_id']))
     if proof['status']!='stopped':
         raise ResumeUnavailable('unexpected_recovery_'+proof['reason'])
@@ -1674,8 +1706,6 @@ def _reenter_locked(root, step, *, explicit=False, expected_attempt=None, native
     # not stronger than this fresh, exact positive stopped-writer observation.
     settings = configuration_updates.for_step(root, step)
     from . import author_closeout, profiles
-    accepted_source=accepted_budget.native_attempt(root,step,prior,head=head)
-    if accepted_source is None:raise ValueError('Interrupted native has no accepted original')
     if not isinstance(original.get('budget_slice'), dict):
         raise ResumeUnavailable('worker_resume_interrupted_scope_unavailable')
     author_verified = None

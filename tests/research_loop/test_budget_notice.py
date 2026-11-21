@@ -419,6 +419,61 @@ def test_hook_flags_preserve_resume_model_in_ordinary_and_resumed_exec(tmp_path,
     assert result[2]=='-c' and result[8]=='--dangerously-bypass-hook-trust'
 
 
+@pytest.mark.parametrize('remaining,probe_results,reason',[
+    (4.25,('timeout','visible'),None),
+    (4.25,('timeout','timeout'),'hook_preflight_unavailable'),
+    (3,('timeout',),'hook_preflight_unavailable'),
+    (4.25,('nonzero',),'helper_unavailable'),
+])
+def test_visibility_probe_retries_only_timeout_with_remaining_budget(tmp_path,monkeypatch,remaining,probe_results,reason):
+    from types import SimpleNamespace
+    from scidiscovery.research_loop import shared_input_views
+    backend=backends.selected(backends.configuration('codex',['codex'],{}))
+    args=backend.launch(dict(model='fixture'),tmp_path,tmp_path/'out',tmp_path/'schema','Original rules')
+    expected_probe=[sys.executable,str(tmp_path/'work'/notice.HELPER),'--work',str(tmp_path),'--attempt','4','--check']
+    control_args=['--chdir',str(tmp_path)]
+    def wrap(facts,argv):
+        if argv==expected_probe:
+            return shared_input_views._BwrapCommand(['bwrap',*control_args,*argv],command_index=3)
+        return list(argv)
+    monkeypatch.setattr(shared_input_views,'wrap_from_facts',wrap)
+    def remaining_seconds():
+        if remaining<=0:raise TimeoutError()
+        return remaining
+    timeouts=[]
+    def probe(argv,*,timeout,pass_fds,**kwargs):
+        nonlocal remaining
+        descriptor,=pass_fds
+        assert argv==['bwrap','--args',str(descriptor),*expected_probe]
+        assert os.read(descriptor,4096)==b'\0'.join(map(os.fsencode,control_args))+b'\0'
+        result=probe_results[len(timeouts)]
+        timeouts.append(timeout)
+        if result=='timeout':
+            remaining-=timeout
+            raise backends.subprocess.TimeoutExpired(argv,timeout)
+        return SimpleNamespace(returncode=int(result=='nonzero'),stdout=notice.VISIBLE.encode()+b'\n')
+    monkeypatch.setattr(backends.subprocess,'run',probe)
+    inventories=[]
+    def list_hooks(*args,**kwargs):
+        declared=notice.definition(tmp_path,4) if inventories else None
+        inventories.append(declared)
+        return hook_metadata(tmp_path,declared=declared)
+    monkeypatch.setattr(notice,'list_hooks',list_hooks)
+    diagnostics=[]
+    result,channel=native._budget_notice_launch(backend,args,tmp_path,4,dict(CODEX_HOME=str(tmp_path/'home')),
+        dict(mounts=dict(mappings={}),worker_policy=None),SimpleNamespace(remaining_seconds=remaining_seconds),
+        diagnostic=diagnostics.append)
+    assert timeouts==[3,1.25][:len(probe_results)]
+    if reason is None:
+        assert channel==dict(status='available',mechanism='codex_post_tool_use')
+        assert len(inventories)==2 and '--dangerously-bypass-hook-trust' in result
+    else:
+        assert channel==dict(status='unavailable',reason=reason)
+        assert not inventories and result==args
+        if probe_results==('timeout','timeout'):
+            assert len(diagnostics)==1
+
+
 def test_untrusted_admin_hook_preflight_keeps_original_invocation_runnable_without_bypass(tmp_path,monkeypatch):
     from types import SimpleNamespace
     from scidiscovery.research_loop import shared_input_views

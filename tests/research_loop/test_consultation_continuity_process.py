@@ -181,3 +181,42 @@ def test_consultation_successor_resumes_only_requester_with_current_workspace(tm
         assert backend.poll_observation(result['meter'])['context_windows']['windows_started']==4
         assert json.loads(result['pending'].read_text())==dict(summary='Synthetic consultation fixture')
     assert {path:path.read_bytes() for path in originals}==retained
+
+
+@pytest.mark.parametrize('thread_retained',[True,False])
+def test_prelaunch_consultation_reentry_keeps_requester_scope(tmp_path,thread_retained):
+    from scidiscovery.research_loop import native_recovery
+    from scidiscovery.research_loop.native_usage import stream_binding
+    root,job,settings,session,state=original(tmp_path)
+    backend=backends.selected(settings)
+    intent=continuation.consultation_launch(root,job,settings=settings,backend=backend,profile=PROFILE)
+    assert intent['context_mode']=='same_context' and intent['session']==session
+    record=root/'native-evidence/003';record.mkdir()
+    c.write(record/'native-intent.json',intent)
+    stream=record/'native.jsonl';stream.touch()
+    work=c.workspace(root,job['step'])
+    meter=backend.meter(Path(session['home']),work,session=session,context_state=state)
+    thread=session['thread_id'] if thread_retained else None
+    identity=backend.identity(meter,thread)
+    if not thread_retained:identity=dict(identity,path=None,session=None)
+    reason='native_metadata_unsupported' if thread_retained else 'native_launch_failed'
+    outcome=dict(native_started=False,returncode=None,stop_reason=reason,
+        terminal_observed=False,native_activity_observed=False,thread_id=thread,native_identity=identity,
+        native_stream=stream_binding(stream),metering=backend.snapshot_observation(meter),
+        shared_inputs=dict(enforcement='not_started'),technical_diagnostic=dict(
+            phase='metadata_delivery' if thread_retained else 'launch_or_declaration',
+            code='native_metadata_unsupported' if thread_retained else 'native_io_error',
+            original_call_state='not_submitted',thread_bound=thread_retained,turn_bound=False))
+    assert native_recovery.attempt_not_submitted(outcome,intent=intent)
+    # The original W session belongs to the requester workspace. Reentry uses
+    # the existing fresh-context fallback after this successor failed preflight.
+    with pytest.raises(continuation.ResumeUnavailable):
+        continuation._automatic_session_from_facts(root,job['step'],outcome,original=intent,policy=settings)
+    ref=c.record_ref(record/'native-intent.json')
+    stop=continuation.technical_stop_from_facts(job,outcome,intent=intent,native_intent_ref=ref,
+        recovery_available=True,session_available=False)
+    assert stop['expected_attempt']==0 and stop['native_intent_ref']==ref
+    assert stop['after_interrupt'] is True and stop['new_context'] is True
+    assert stop['supported_actions']==['worker-resume']
+    with pytest.raises(continuation.ResumeUnavailable,match='^technical_restart_original_ineligible$'):
+        continuation._technical_restart_gate(root,job,[record],[intent],[outcome],head=None,settings=settings)
