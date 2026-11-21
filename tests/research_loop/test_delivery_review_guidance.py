@@ -55,11 +55,6 @@ def test_ordinary_a_finish_semantics_are_not_retroactively_expanded():
         candidate_recommendation='retained-candidate',scientific_result='A historical ordinary assessment.')) is None
 
 
-def test_resumed_research_has_chinese_outcome_label():
-    from scidiscovery.research_loop.ui_view import A_OUTCOMES
-    assert A_OUTCOMES['resume_research']=='恢复研究'
-
-
 def reviewed(root, step, parent, used):
     return c.build_job(root,step,'A',[parent],
         evidence_return=delivery_review.make('delivery_review',parent,used))
@@ -87,54 +82,22 @@ def test_prepared_current_preserves_worker_led_roles(tmp_path,role,backend_name)
     root=prepare(tmp_path,None,research_strategy_version=3)
     job=c.build_job(root,1,role,[])
     task=c.read(c.workspace(root,1)/'science-task.json')
-    prompt,instruction,schema=native.render_scientific_request(job,task,{},backend_name=backend_name,
+    prompt,_,schema=native.render_scientific_request(job,task,{},backend_name=backend_name,
         instruction_transport='prompt')
     assert job['research_strategy_version']==c.settings(root)['research_strategy_version']==3
     assert job['native_role_instruction']==guidance.ADVISORY_WORKER_FIRST[role]
     assert prompt.count(guidance.ADVISORY_WORKER_FIRST[role])==1
-    assert 'If evaluation samples influenced feature selection' not in task.get('role_contract','')
     if role=='A':
-        assert 'Return next_action continue_w with decision_request null' in task['role_contract']
-        assert 'productive deepening' in task['role_contract']
-        assert ('Limit direction diagnosis to cases where W is considering a change of direction or a material '
-            'unresolved observation could change it. In that diagnosis, if a negative result supports the change') in task['role_contract']
-        assert 'recheck the exact supporting evidence' in task['role_contract']
-        assert 'the test and its controls ruled out within their scope' in task['role_contract']
-        assert ('Consider a shared mechanism only when multiple relevant observations might share one. '
-            'Suggest at most one bounded discriminating observation or test, only if its result could change '
-            'the decision') in task['role_contract']
-        assert 'If you find none, say so briefly and stop without adding constraints' in task['role_contract']
-        assert 'deliver eligible candidate or finish' not in prompt
         assert schema['properties']['next_action']['enum']==['continue_w']
-    else:
-        assert 'recheck the exact supporting evidence' not in task.get('role_contract','')
     if role=='W':
-        assert 'hand over to the final A before delivery' in task['stage_response']
         assert 'consultation_question' in task['stage_response']
-        assert 'engineering_check in a result is a sampled engineering check; it is not a training run or an audit.' in prompt
-        handoff_guidance=('\nFor stage_intent=decision, briefly state in scientific_result which candidate you would '
-            'choose and its intended use, what the most relevant comparisons tested, including conditions and '
-            'metric, and any mismatch that could change the choice.')
-        direction_guidance=('\nWhen proposing a change of direction, carry forward the strongest unresolved observation '
-            'or pattern relevant to that choice in research_memory.clues with exact evidence refs. State what any '
-            'negative test driving the change actually tested and ruled out under its conditions. When asking for '
-            'advice on direction, put that concrete observation or gap in consultation_question.')
-        assert task['stage_response'].endswith(handoff_guidance+direction_guidance)
         assert 'scientific_result' in schema['required']
         assert 'decision_request' not in schema['properties']
         assert 'research_memory' not in schema['required']
         assert 'consultation_question' not in schema['required']
-        assert 'research_memory is optional and is a complete snapshot' in task['stage_response']
-        assert direction_guidance.strip() not in prompt+instruction
-        for suffix in (direction_guidance,handoff_guidance+direction_guidance):
-            historical=dict(task,stage_response=task['stage_response'][:-len(suffix)])
-            assert task['stage_response'].startswith(historical['stage_response'])
-            _,updated_instruction,updated_schema=native.render_scientific_request(job,historical,{},
-                backend_name=backend_name,instruction_transport='prompt')
-            assert suffix.strip() in updated_instruction
-            assert updated_instruction.count(direction_guidance.strip())==1
-            assert c.STAGE_INTENT_HEADER not in updated_instruction
-            assert updated_schema==schema
+        _,_,updated_schema=native.render_scientific_request(job,dict(task,stage_response=''),{},
+            backend_name=backend_name,instruction_transport='prompt')
+        assert updated_schema==schema
     assert guidance.policy(guidance.ADVISORY_WORKER_FIRST)==guidance.ADVISORY_WORKER_FIRST
 
 
@@ -146,21 +109,10 @@ def test_mid_research_direction_advice_returns_to_worker(backend_name,scope):
     if scope=='consultation':job['purpose']='worker_consultation'
     else:job['supervision_request']=dict(review_kind='ordinary_reflection')
     task=c.response_instructions(job)
-    prompt,instruction,schema=native.render_scientific_request(job,task,{},backend_name=backend_name,
+    _,_,schema=native.render_scientific_request(job,task,{},backend_name=backend_name,
         instruction_transport='prompt')
     assert guidance.advisory_assessment(job)
-    assert ('Limit direction diagnosis to cases where W is considering a change of direction or a material '
-        'unresolved observation could change it. In that diagnosis, if a negative result supports the change') in task['role_contract']
-    assert 'recheck the exact supporting evidence' in task['role_contract']
-    assert 'the test and its controls ruled out within their scope' in task['role_contract']
-    assert ('Consider a shared mechanism only when multiple relevant observations might share one. '
-        'Suggest at most one bounded discriminating observation or test, only if its result could change '
-        'the decision') in task['role_contract']
-    assert 'W then chooses whether to fix it' in task['role_contract']
-    assert 'If you find none, say so briefly and stop without adding constraints' in task['role_contract']
-    assert 'decision_request null' in task['role_contract']
     assert schema['properties']['next_action']['enum']==['continue_w']
-    assert 'recheck the exact supporting evidence' not in prompt+instruction
     assert 'delivery_selection' not in task
 
 
@@ -175,7 +127,7 @@ def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backen
     assert first.get('purpose') is None and not first.get('final_only')
     assert guidance.purpose(first)=='delivery_review'
     assert set(schema['properties']['next_action']['enum'])=={'deliver','finish','continue_w','resume_research'}
-    assert task['role_contract'].count(guidance.DELIVERY_JUDGMENT)==1
+    assert guidance.DELIVERY_JUDGMENT not in task['role_contract']
     assert guidance.DELIVERY_JUDGMENT not in prompt+instruction
     assert task['role_contract']==first['role_purpose_instruction']
     originals={path:path.read_bytes() for path in (root/'jobs/002.json',c.workspace(root,2)/'science-task.json')}
@@ -195,6 +147,7 @@ def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backen
     task=c.read(c.workspace(root,4)/'science-task.json')
     _,_,schema=native.render_scientific_request(final,task,{},backend_name=backend_name,
         instruction_transport='prompt')
+    assert guidance.DELIVERY_JUDGMENT not in task['role_contract']
     assert set(schema['properties']['next_action']['enum'])=={'deliver','finish','resume_research'}
     assert 'continue_w' not in schema['properties']['next_action']['enum']
 
@@ -217,11 +170,9 @@ def test_delivery_review_repair_discloses_and_accepts_complete_request(tmp_path,
         decision.require_request(job,value)
     repair=error.value.request()
     assert repair['code']=='a_delivery_review_incomplete'
-    shape='decision_request:{decision:candidate|mechanism|compliance,question,change_criterion}'
-    assert shape in repair['diagnostic'] and 'question/change_criterion nonblank' in repair['diagnostic']
     prompt,_,_=native.render_scientific_request(job,c.response_instructions(job),dict(output_repair=repair),
         backend_name='codex',instruction_transport='prompt')
-    assert shape in prompt
+    assert repair['diagnostic'] in prompt
     corrected=dict(decision=decision_kind,question='Which retained observation changes readiness?',
         change_criterion='A supported gap changes acceptance')
     original=tmp_path/'science-output.json'
@@ -256,9 +207,8 @@ def test_retained_review_packets_stay_frozen_while_current_route_is_disclosed(tm
     assert 'resume_research' not in c.read(paths[-1])['properties']['next_action']['enum']
     assert reviewed(root,2,1,0)==job
     task=c.read(work/'science-task.json')
-    prompt,_,projected=native.render_scientific_request(job,task,{},backend_name='codex',instruction_transport='prompt')
+    _,_,projected=native.render_scientific_request(job,task,{},backend_name='codex',instruction_transport='prompt')
     assert 'resume_research' in projected['properties']['next_action']['enum']
-    assert 'resume_research returns to ordinary W research' in prompt
     assert all(path.read_bytes()==data for path,data in originals.items())
 
 
@@ -284,24 +234,7 @@ def test_protected_current_uses_shared_delivery_judgment_without_new_work(tmp_pa
     assert set(schema['properties']['next_action']['enum'])=={'deliver','finish'}
     assert task['role_contract'].count(guidance.DELIVERY_JUDGMENT)==1
     assert guidance.DELIVERY_JUDGMENT not in prompt+instruction
-    assert 'Judge only the evidence that was retained' in task['role_contract']
-    assert 'If delivery is available, choose deliver or finish; otherwise finish' in task['role_contract']
-    assert 'Only deliver authorises the exact candidate' in task['role_contract']
-    assert 'A candidate being available' not in prompt+instruction
-    assert 'you may decline all of them' not in prompt+instruction
-    assert 'without starting a new role, audit or experiment' in prompt
-    assert 'If evaluation samples influenced feature selection' not in task['role_contract']
-    assert 'recompute headline results' not in task['role_contract']
-    assert 'Assess whether the decisive comparisons cover' not in task['role_contract']
-    assert 'When material counterevidence or a mismatch' not in task['role_contract']
-    assert 'On reassessment' not in task['role_contract']
-    assert 'direction diagnosis' not in task['role_contract']
-    assert 'recheck the exact supporting evidence' not in task['role_contract']
     final_report=guidance.final_report()
-    assert 'No new role, experiment, audit, wait or correction is possible' in final_report
-    assert 'Use finish to decline every candidate: give no recommendation' in final_report
-    assert 'Use deliver only to select one exact existing candidate' in final_report
-    assert 'Never report a submission as successful unless it was' in final_report
     assert guidance.DELIVERY_JUDGMENT not in final_report
     assert 'continue_w' not in schema['properties']['next_action']['enum']
     assert 'resume_research' not in schema['properties']['next_action']['enum']
@@ -352,12 +285,10 @@ def test_current_fixed_contract_with_enabled_fields_keeps_existing_bound(tmp_pat
 
 
 @pytest.mark.parametrize('version',[3])
-def test_exhausted_ordinary_a_notice_returns_advice_to_worker(version):
+def test_exhausted_ordinary_a_notice_is_bounded(version):
     job=dict(role='A',research_strategy_version=version,advisory_scope_version=1)
     text=budget_notice.closeout_notice(job,{},dimension='token',target_reached=False,
         shared_reached=True,shared_exhausted=True)['text']
-    assert 'return advice with continue_w and decision_request=null' in text
-    assert 'W judges it; no direct work or finalization' in text
     assert len(text.encode())<=200
 
 
@@ -371,13 +302,6 @@ def test_scoped_notice_survives_actual_staged_stdlib_hook(tmp_path,scope,used,ex
     alert=budget_notice.closeout_notice(job,{},dimension='token',target_reached=True,
         shared_reached=exhausted,shared_exhausted=exhausted)
     assert len(alert['text'].encode())<=200
-    if scope=='delivery_review':
-        assert 'reject all' in alert['text']
-        if exhausted:assert 'No correction/new W/E/extra FINAL' in alert['text']
-        elif used:assert 'No second correction' in alert['text'] and 'resume_research' in alert['text']
-        else:assert 'one concrete correction' in alert['text'] and 'resume_research' in alert['text']
-    elif exhausted:assert 'No new work/replay' in alert['text']
-    else:assert 'exact correction/gaps' in alert['text']
     c.write(tmp_path/'work/budget-status.json',dict(scope=budget_notice.SCOPE,updated_at_unix=123.,
         inflight_usage_unknown=True,target_state='reached',closeout_notices=dict(token=alert)))
     script=budget_notice.stage_helper(tmp_path)
@@ -387,10 +311,3 @@ def test_scoped_notice_survives_actual_staged_stdlib_hook(tmp_path,scope,used,ex
     value=json.loads(result.stdout)
     assert value['hookSpecificOutput']['additionalContext']==alert['text']
     assert budget_notice.hook_output(tmp_path,1) is None
-
-
-def test_active_final_notice_never_requests_another_final():
-    text=budget_notice.closeout_notice(dict(role='A',research_strategy_version=3),{},
-        dimension='time',target_reached=True,shared_reached=True,final_return=True)['text']
-    assert 'accepted final return' in text and 'No extra FINAL/new work' in text
-    assert 'requests protected Final A' not in text

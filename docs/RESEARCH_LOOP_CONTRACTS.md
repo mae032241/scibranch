@@ -147,8 +147,14 @@ useful alternatives, ordinary A reflects on search, and Final A judges delivery.
 W keeps a runnable incumbent, checks that experiments answer the actual objective,
 and adapts from observations and residuals. Exploratory evidence may guide the next
 experiment with its adaptive limitations stated; final claims need the checks
-appropriate to the declared goal. The strategy does not prescribe a search tree,
-method-family coverage or one validation recipe for every scientific question.
+appropriate to the declared goal. During ordinary research, W continues while a
+material performance, accuracy, transfer or edge-case requirement is unmet or
+unverified and a feasible bounded check or improvement could change the delivery
+judgment within the original remaining research budget and permissions. W hands
+over to Final A when evidence supports meeting the goals, or further worthwhile
+work is concretely blocked or no longer supported by that budget. The strategy
+does not prescribe a search tree, method-family coverage or one validation recipe
+for every scientific question.
 
 When uncertainty could change the next decision, W may consider whether agreeing
 numerical variants share untested structural or discrete assumptions. If a
@@ -175,13 +181,23 @@ independent of supervision trigger settings.
 Final A, formal independent review and engineering repair retain separate authority.
 
 With original budget remaining, W's voluntary `decision` first
-requests one pre-delivery Final A before irreversible final lock. That same A may
-accept exact `deliver`, reject every candidate with `finish` and no recommendation,
-return to ordinary W research with `resume_research`, or request one concrete
-decision-changing W correction with `continue_w`. Both further-work actions require
+requests one pre-delivery Final A (`delivery_review`) before irreversible final
+lock. A assesses each material requirement honestly. Only in this ordinary
+pre-delivery assessment where further work is available, A continues by default
+when at least one material objective is unmet or unverified and a feasible bounded
+check or improvement could change the delivery decision within the original
+remaining budget and permissions. Optional improvements do not hold delivery.
+When an official reference or hidden grader is unavailable, A may consider
+accessible baselines, scaling/convergence checks, counterfactual tests, or
+profiling/optimization that meet those conditions. That same A
+may accept exact `deliver`, reject every candidate with `finish` and no
+recommendation, return to ordinary W research with `resume_research` (when
+search/iterative improvement meeting those conditions is warranted), or
+request one concrete decision-changing W correction with `continue_w`. Both further-work actions require
 a meaningful `scientific_result` and a concrete `decision_request` with a nonblank
 question and change criterion. `resume_research` remains available before or after
-the one correction; it does not bind W to one gap or a prescribed method. The
+the one correction; it does not bind W to one gap or a prescribed method.
+Multiple blocked gaps alone do not warrant reopening research. The
 ordinary W can choose directions and H/A/E consultations, and request a fresh
 pre-delivery assessment later. The return clears the delivery scope, retains the
 original W question and exact parents, and preserves the instance, permissions,
@@ -198,14 +214,20 @@ Accepted delivery does not require another ordinary A followed by another Final 
 Exhausted budgets use protected final-only reporting: no new W/E, experiment or
 correction. An already accepted pre-delivery A concludes from originals under its
 own exact deliver/finish authority; exhaustion does not require another A.
-Protected Final A may also reject all candidates even when the
-inventory is nonempty. A separates a requested current scientific estimate,
-required deliverable completeness, and verified scientific achievement or
-qualification. A task requesting an estimate can receive a justified current
-estimate with explicit uncertainty; delivery does not certify a quality target.
-Explicit original hard requirements, qualification and execution gates still apply.
-Candidate availability never obliges delivery, and remaining budget never obliges
-further research: A chooses `deliver`, `finish` or `resume_research` from the evidence.
+Once pre-delivery Final A decides to end research, it delivers the best usable
+candidate within original delivery conditions with limitations stated (or chooses
+`finish` if none can responsibly be delivered). When stopping, it reports in the
+current assessment and limitations what relevant checks found or what concrete
+blocker remained for each material gap. `protected_closeout`
+retains the full closeout delivery judgment when no further work is possible and
+may also reject all candidates even when the inventory is nonempty. A separates a
+requested current scientific estimate, required deliverable completeness, and
+verified scientific achievement or qualification. A task requesting an estimate
+can receive a justified current estimate with explicit uncertainty; delivery does
+not certify a quality target. Explicit original hard requirements, qualification
+and execution gates still apply. Candidate availability never obliges delivery,
+and remaining budget never obliges further research: A chooses `deliver`,
+`finish`, `resume_research` or `continue_w` (when available) from the evidence.
 Only explicit `deliver` authorizes the exact candidate. Normal no-delivery is a scientific
 outcome, not by itself a failure metric. Engineering route tests establish none of
 the strategy's scientific benefit. Missing
