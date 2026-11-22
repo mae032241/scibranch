@@ -126,6 +126,8 @@ def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backen
         backend_name=backend_name,instruction_transport='prompt')
     assert first.get('purpose') is None and not first.get('final_only')
     assert guidance.purpose(first)=='delivery_review'
+    assert 'evidence_return' not in task
+    assert {'scientific_result','limitations'}<=set(schema['required'])
     assert set(schema['properties']['next_action']['enum'])=={'deliver','finish','continue_w','resume_research'}
     assert guidance.DELIVERY_JUDGMENT not in task['role_contract']
     assert guidance.DELIVERY_JUDGMENT not in prompt+instruction
@@ -147,6 +149,8 @@ def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backen
     task=c.read(c.workspace(root,4)/'science-task.json')
     _,_,schema=native.render_scientific_request(final,task,{},backend_name=backend_name,
         instruction_transport='prompt')
+    assert 'evidence_return' not in task
+    assert {'scientific_result','limitations'}<=set(schema['required'])
     assert guidance.DELIVERY_JUDGMENT not in task['role_contract']
     assert set(schema['properties']['next_action']['enum'])=={'deliver','finish','resume_research'}
     assert 'continue_w' not in schema['properties']['next_action']['enum']
