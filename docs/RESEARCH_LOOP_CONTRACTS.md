@@ -166,6 +166,14 @@ worthwhile feasible work remains in `scientific_result`. The strategy
 does not prescribe a search tree, method-family coverage or one validation recipe
 for every scientific question.
 
+Before abandoning a direction or requesting final assessment, W explains what any
+negative evidence tested and ruled out under its conditions, the remaining material
+gap, and the most useful feasible next work within the original remaining budget
+and permissions, or why none remains. A rough implementation's failure stays
+conditional on that test. An unavailable hidden score limits claims. Accessible
+data, source inspection, profiling or counterfactual controls may still support
+material improvement.
+
 When uncertainty could change the next decision, W may consider whether agreeing
 numerical variants share untested structural or discrete assumptions. If a
 classification label drives the conclusion, a counterfactual ablation or synthetic
@@ -187,6 +195,11 @@ does not endorse or confirm the scientific direction.
 The successor W task does not promote A's `route_reason` into its main question
 or require preservation of the preceding local focus. The diagnostic scope is
 independent of supervision trigger settings.
+
+Ordinary A's direction diagnosis also covers proposed final assessment when limited
+negative evidence may be driving the decision to stop research. A checks what the
+evidence and its controls ruled out within their scope and suggests at most one
+bounded discriminating observation when it could change the decision.
 
 Final A, formal independent review and engineering repair retain separate authority.
 

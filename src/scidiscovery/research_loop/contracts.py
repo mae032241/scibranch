@@ -438,12 +438,13 @@ def response_instructions(job):
             +('\nFor stage_intent=decision, briefly state in scientific_result which candidate you would choose and '
                 'its intended use, what the most relevant comparisons tested, including conditions and metric, '
                 'and any mismatch that could change the choice.\n'
-                'When proposing a change of direction, carry forward the strongest unresolved observation or pattern '
-                'relevant to that choice in research_memory.clues with exact evidence refs. State what any negative '
-                'test driving the change actually tested and ruled out under its conditions. When asking for advice '
-                'on direction, put that concrete observation or gap in consultation_question. '
-                'For stage_intent=decision, also state in scientific_result the remaining material objectives and '
-                'why no worthwhile feasible work remains.' if ordinary_research else ''))
+                'Before abandoning a direction or requesting final assessment, state in scientific_result what '
+                'any negative evidence tested and ruled out under its conditions, the remaining material objectives, '
+                'and which feasible next work within the original remaining budget and permissions could most '
+                'change the next decision, or why none remains. '
+                'Carry forward the strongest unresolved observation or pattern '
+                'relevant to that choice in research_memory.clues with exact evidence refs. When asking for advice '
+                'on direction, put that concrete observation or gap in consultation_question.' if ordinary_research else ''))
         from . import worker_research
         if worker_research.applicable(job):
             fields['mechanism_identity']=worker_research.identity_instructions(job)
