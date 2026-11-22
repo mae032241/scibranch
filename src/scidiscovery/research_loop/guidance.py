@@ -11,8 +11,8 @@ WORK_UNITS = {
         'Running calls is not the same as having screened a mechanism.'),
     'improve': ('Keep exploring the focused mechanism toward the goals that are still unmet. '
         'Adapt to what the observations and residuals show; one batch or one weak result is not the end of the direction.'),
-    'validate': ('Close the assigned gap, the one whose answer would change the decision, using fair controls. '
-        'Stop when it is resolved or blocked. This is not a new search and does not need unlimited proof.'),
+    'validate': ('Address the assigned material objective or evidence gap with one bounded focused check, using fair controls. '
+        'Report against the requested criterion and stop when resolved or blocked. This is not a new search.'),
     'repair': ('Repair the exact observation under its declared mechanism and within its original allowance. '
         'Keep the existing checks and accepted evidence. If a call\'s outcome is unknown, reconcile it; never run it again.'),
 }
@@ -173,11 +173,10 @@ def role_contract(job):
             'Without an official reference or hidden grader, consider accessible baselines, scaling or convergence '
             'checks, counterfactual tests, or profiling and optimization that meet those conditions. '
             'You can continue from a single retained candidate. '
-            'Use continue_w, when available, for one bounded discriminating check within the existing correction '
-            'scope. One check may address several related doubts. Use resume_research for feasible material work '
-            'involving separately actionable gaps that need broader research, a new mechanism, iterative method, '
-            'evidence or implementation search, or when the bounded correction is used and worthwhile work remains. '
-            'Multiple blocked gaps alone do not warrant reopening. In decision_request, state the next work\'s '
+            'Choose work routes using delivery_selection. One bounded focused check may address related doubts, '
+            'read retained evidence and use only already-frozen active mechanisms; no declarations or H/A/E. '
+            'An empty eligible set prevents only new managed execution. Multiple blocked gaps alone do not warrant '
+            'reopening. In decision_request, state the next work\'s '
             'question and change_criterion for resolving the gap, showing material progress, or changing the next '
             'research step or supported candidate. W chooses methods within its permissions. '
             'On reassessment, compare new and still-competitive candidates against the same task standards. Explain '
@@ -190,8 +189,9 @@ def role_contract(job):
             'remains. Evidence, budget or permission constraints are examples. '
             'Only deliver authorises the exact candidate. See delivery_selection.')
     if scope=='delivery_correction':
-        return ('The final A asked for one specific gap to be closed. Resolve only that gap, within the remaining '
-            'original budget and the mechanism already frozen for it (--mechanism N). Do not declare new mechanisms, '
+        return ('The final A asked for one bounded focused check of a material objective or evidence gap. Report '
+            'against its exact decision_request criterion, within the remaining original budget and the mechanisms '
+            'already frozen for it (--mechanism N). Do not declare new mechanisms, '
             'widen the research or consult other roles. Your result goes back for one reassessment.')
     if role=='A' and scope=='protected_closeout':
         return ('The research has ended and no new work is possible. Judge only the evidence that was retained. '
@@ -262,14 +262,14 @@ def consultation_return(requester_step, advice_step):
 
 
 def delivery_correction(step, request, instruction):
-    return (f'The final A in inputs/parents/{step:03d}/conclusion.json asked for one gap to be closed before it decides. '
-        'Question: '+request['question']+' Result that would change the decision: '+request['change_criterion']+'. '
-        'Resolve only this gap. You choose the methods, within the authorisation that remains from the original task. '+instruction)
+    return (f'The final A in inputs/parents/{step:03d}/conclusion.json asked for one bounded focused check before reassessment. '
+        'Question: '+request['question']+' Requested criterion for this work: '+request['change_criterion']+'. '
+        'Address only this question. You choose the methods, within the authorisation that remains from the original task. '+instruction)
 
 
 def resume_research(step, request, instruction):
     return (_W_COMPACT_START+f'The final A in inputs/parents/{step:03d}/conclusion.json returned to ordinary research. '
-        'Its unresolved question: '+request['question']+' Result that would change its assessment: '+request['change_criterion']+'. '
+        'Its unresolved question: '+request['question']+' Requested criterion for the next work: '+request['change_criterion']+'. '
         'Use the original W question, evidence and counterevidence to choose your direction and methods; H/A/E consultations '
         'are available under the ordinary rules. You are not limited to one correction gap. '
         'You may request a fresh final assessment later; no candidate gains qualification from this return. '
@@ -278,19 +278,18 @@ def resume_research(step, request, instruction):
 
 
 def delivery_reassessment(instruction):
-    return ('W has worked on the single gap you asked about. Reassess that gap from the exact retained originals and '
-        'decide. No further bounded correction can be requested; resume_research returns to ordinary research within '
+    return ('W has reported on the bounded check you requested. Assess the exact retained originals against your '
+        'requested criterion for resolving the gap, showing material progress, or changing the next research step '
+        'or supported candidate. '
+        'No further bounded correction can be requested; resume_research returns to ordinary research within '
         'the remaining original budget. '+instruction)
 
 
 def pre_delivery_assessment(instruction, *, ordinary_request=False):
-    outcomes=('Accept one exact existing candidate with deliver; decline with finish; return to ordinary W research '
-        'with resume_research; or, once only, ask W to close one bounded gap with continue_w. Further work needs a concrete decision_request '
-        'whose answer would change your decision. ')
-    if ordinary_request:
-        return ('This is the independent assessment before delivery, requested by an earlier assessment. '+outcomes+instruction)
-    return ('This is the independent assessment before delivery. '+outcomes
-        +'It grants no new authorisation or budget. '+instruction)
+    context=('This is the independent assessment before delivery, requested by an earlier assessment. '
+        if ordinary_request else 'This is the independent assessment before delivery. ')
+    return (context+'Use delivery_selection for action choices and decision_request. '
+        'It grants no new authorisation or budget. '+instruction)
 
 
 def worker_assessment(step, instruction, *, ending, control_outcome):

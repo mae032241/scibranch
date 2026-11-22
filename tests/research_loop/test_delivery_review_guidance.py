@@ -1,5 +1,6 @@
 """Frozen current readiness authority reaches real task packets and compact notices."""
 import json
+import re
 import subprocess
 import sys
 
@@ -187,7 +188,8 @@ def test_delivery_review_repair_discloses_and_accepts_complete_request(tmp_path,
         key:item for key,item in value.items() if key!='decision_request'}
 
 
-def test_retained_review_packets_stay_frozen_while_current_route_is_disclosed(tmp_path,monkeypatch):
+@pytest.mark.parametrize('backend_name',['codex','protocol'])
+def test_retained_review_packets_stay_frozen_while_current_route_is_disclosed(tmp_path,monkeypatch,backend_name):
     root=prepare(tmp_path,None,research_strategy_version=3)
     finish(root,1,'W',[],stage_intent='decision')
     schema=c.result_schema;instructions=c.response_instructions
@@ -199,7 +201,7 @@ def test_retained_review_packets_stay_frozen_while_current_route_is_disclosed(tm
     def old_instructions(job):
         value=instructions(job)
         if delivery_review.scope(job)=='delivery_review':
-            value['delivery_selection']='deliver, finish, or one bounded continue_w correction.'
+            value['delivery_selection']='Frozen review fixture: one bounded correction only.'
         return value
     with monkeypatch.context() as frozen:
         frozen.setattr(c,'result_schema',old_schema)
@@ -211,9 +213,37 @@ def test_retained_review_packets_stay_frozen_while_current_route_is_disclosed(tm
     assert 'resume_research' not in c.read(paths[-1])['properties']['next_action']['enum']
     assert reviewed(root,2,1,0)==job
     task=c.read(work/'science-task.json')
-    _,_,projected=native.render_scientific_request(job,task,{},backend_name='codex',instruction_transport='prompt')
+    current_rule=c.response_instructions(job)['delivery_selection']
+    prompt,_,projected=native.render_scientific_request(job,task,{},backend_name=backend_name,instruction_transport='prompt')
+    assert prompt.count(json.dumps(current_rule,ensure_ascii=False))==1
+    assert task['delivery_selection'] not in prompt
     assert 'resume_research' in projected['properties']['next_action']['enum']
+    assert projected==schema(job['role'],job['handoff_protocol'],'selection' in job,**c.response_options(job))
+    assert task==c.read(work/'science-task.json')
     assert all(path.read_bytes()==data for path,data in originals.items())
+
+
+@pytest.mark.parametrize('backend_name',['codex','protocol'])
+def test_retained_worker_packet_transports_only_current_stage_rule_delta(tmp_path,backend_name):
+    job=dict(role='W',step=1,handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,
+        advisory_scope_version=1,native_role_instruction=guidance.ADVISORY_WORKER_FIRST['W'])
+    task=c.response_instructions(job)
+    current_rule=task['stage_response']
+    prefix=c.STAGE_INTENT_HEADER
+    assert current_rule.startswith(prefix)
+    delta=current_rule[len(prefix):].strip()
+    assert delta
+    task['stage_response']=prefix
+    path=tmp_path/'science-task.json'
+    c.write(path,task)
+    original=path.read_bytes()
+    prompt,_,schema=native.render_scientific_request(job,task,{},backend_name=backend_name,
+        instruction_transport='prompt')
+    assert prompt.count('stage_response: '+delta)==1
+    assert prefix not in prompt
+    assert schema==c.result_schema(job['role'],job['handoff_protocol'],False,**c.response_options(job))
+    assert task==c.read(path)
+    assert path.read_bytes()==original
 
 
 @pytest.mark.parametrize('scope',['ordinary','protected'])
@@ -297,15 +327,24 @@ def test_exhausted_ordinary_a_notice_is_bounded(version):
 
 
 @pytest.mark.process_e2e
-@pytest.mark.parametrize('scope,used,exhausted',[
-    ('delivery_review',0,False),('delivery_review',1,False),
-    ('delivery_review',0,True),('delivery_correction',1,False),('delivery_correction',1,True)])
-def test_scoped_notice_survives_actual_staged_stdlib_hook(tmp_path,scope,used,exhausted):
+@pytest.mark.parametrize('scope,used,exhausted,final_return,expected_actions',[
+    ('delivery_review',0,False,False,{'deliver','finish','resume_research','continue_w'}),
+    ('delivery_review',1,False,False,{'deliver','finish','resume_research'}),
+    ('delivery_review',0,True,False,{'deliver','finish'}),
+    ('delivery_review',1,True,False,{'deliver','finish'}),
+    ('delivery_correction',1,False,False,set()),
+    ('delivery_correction',1,True,False,set()),
+    ('delivery_review',0,False,True,set())])
+def test_scoped_notice_survives_actual_staged_stdlib_hook(tmp_path,scope,used,exhausted,final_return,expected_actions):
     job=dict(role='A' if scope=='delivery_review' else 'W',step=3,research_strategy_version=3,advisory_scope_version=1,
         evidence_return=delivery_review.make(scope,2,used))
     alert=budget_notice.closeout_notice(job,{},dimension='token',target_reached=True,
-        shared_reached=exhausted,shared_exhausted=exhausted)
+        shared_reached=exhausted,shared_exhausted=exhausted,final_return=final_return)
     assert len(alert['text'].encode())<=200
+    action_tokens=set().union(*c.ACTIONS.values())|{'resume_research','audit'}
+    assert set(re.findall(r'\b[a-z][a-z_]*\b',alert['text']))&action_tokens==expected_actions
+    assert not budget_notice.ordinary_worker(job,{},final_return=final_return)
+    assert alert['cause']==('shared' if exhausted else 'node')
     c.write(tmp_path/'work/budget-status.json',dict(scope=budget_notice.SCOPE,updated_at_unix=123.,
         inflight_usage_unknown=True,target_state='reached',closeout_notices=dict(token=alert)))
     script=budget_notice.stage_helper(tmp_path)

@@ -153,7 +153,9 @@ original remaining budget and permissions could materially improve a stated
 objective, resolve a material evidence gap, or change which candidate the evidence
 supports. W hands over to Final A when evidence supports meeting the goals, or
 further worthwhile
-work is concretely blocked or no longer supported by that budget. The strategy
+work is concretely blocked or no longer supported by that budget. For
+`stage_intent=decision`, W states the remaining material objectives and why no
+worthwhile feasible work remains in `scientific_result`. The strategy
 does not prescribe a search tree, method-family coverage or one validation recipe
 for every scientific question.
 
@@ -195,14 +197,21 @@ profiling/optimization that meet those conditions. That same A
 may accept exact `deliver`, reject every candidate with `finish` and no
 recommendation, request one bounded discriminating check within the existing
 correction scope with `continue_w`, or return to ordinary W research with
-`resume_research`. One check may address several related doubts. Use
-`resume_research` for feasible material work involving separately actionable gaps
-that need broader research, a new mechanism, iterative method, evidence or implementation
-search, or when the bounded correction is used and worthwhile work remains. Both
+`resume_research`. One bounded focused check may address related doubts, read
+retained evidence and use only already-frozen active mechanisms, without new
+declarations or H/A/E consultations. An empty eligible set only prevents new
+managed execution. Use `resume_research` for any feasible worthwhile work beyond
+that single permitted check, even a single material gap needing broader research,
+a new mechanism, iterative methods, evidence or implementation, or H/A/E. Multiple
+separately actionable gaps needing separate work are an example. Used correction
+with worthwhile work remaining also requires `resume_research`. Both
 further-work actions require a meaningful `scientific_result` and a concrete
 `decision_request` with a nonblank question for the next work. Its
 `change_criterion` states what result would resolve the gap, show material progress,
-or change the next research step or supported candidate. `resume_research` remains available before or after
+or change the next research step or supported candidate; it need not reverse a
+deliver-versus-finish decision. The generated pre-delivery question defers action
+descriptions to `delivery_selection`; W receives the exact requested criterion,
+and reassessment applies it to the retained originals. `resume_research` remains available before or after
 the one correction; it does not bind W to one gap or a prescribed method.
 Multiple blocked gaps alone do not warrant reopening research. The
 ordinary W can choose directions and H/A/E consultations, and request a fresh

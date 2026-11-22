@@ -441,7 +441,9 @@ def response_instructions(job):
                 'When proposing a change of direction, carry forward the strongest unresolved observation or pattern '
                 'relevant to that choice in research_memory.clues with exact evidence refs. State what any negative '
                 'test driving the change actually tested and ruled out under its conditions. When asking for advice '
-                'on direction, put that concrete observation or gap in consultation_question.' if ordinary_research else ''))
+                'on direction, put that concrete observation or gap in consultation_question. '
+                'For stage_intent=decision, also state in scientific_result the remaining material objectives and '
+                'why no worthwhile feasible work remains.' if ordinary_research else ''))
         from . import worker_research
         if worker_research.applicable(job):
             fields['mechanism_identity']=worker_research.identity_instructions(job)
@@ -449,19 +451,23 @@ def response_instructions(job):
     if scoped is not None and scoped['kind']=='delivery_review':
         fields['delivery_selection']=('deliver accepts one exact existing candidate: give candidate_recommendation and your rationale. '
             'finish declines every candidate: give no recommendation and state the limits truthfully. '
-            'resume_research returns to ordinary W research within the remaining original budget; W chooses directions, methods and H/A/E consultations. '
+            'resume_research returns to ordinary W research within the remaining original budget for any feasible worthwhile work '
+            'beyond one permitted check, even a single material gap needing broader research, a new mechanism, iterative methods, '
+            'evidence or implementation, or H/A/E. Multiple separately actionable gaps needing separate work are an example. '
+            'W chooses directions and methods. '
             'Give decision_request {decision: candidate|mechanism|compliance, question, change_criterion} with a nonblank question and change_criterion. '
-            +('continue_w asks W, once only, to close one bounded gap whose answer would change your decision: give '
+            +('continue_w asks W, once only, for one bounded focused check addressing a material objective or evidence gap: give '
               'the same decision_request shape. W chooses the methods.' if scoped['corrections_used']==0 else
-              'The one bounded correction has been used; resume_research remains available.'))
+              'The one bounded correction has been used; worthwhile work remaining requires resume_research.'))
     elif scoped is not None:
         fields.pop('breadth_response',None)
         fields['stage_response']=(STAGE_INTENT_HEADER
             +'  continue: you keep working on this same correction.\n'
             '  handoff: a new W context takes over this exact gap.\n'
             '  decision: return to the final A for its one reassessment.\n'
-            'Resolve only the gap in the requesting A\'s decision_request, within the existing authorisation; you choose the methods. '
-            'No H or A consultation and no new search: leave search_plan null or omitted.\n'
+            'Address only the requesting A\'s decision_request with one bounded focused check and report against its exact criterion; '
+            'you choose methods within the existing authorisation. '
+            'No H/A/E consultation or new search: leave search_plan null or omitted.\n'
             'implementation_selection: null keeps the current inputs, [] clears them, and a list of IDs selects those. '
             'The original budgets still apply, and a call whose outcome is unknown must be reconciled, not rerun.')
     if guidance.advisory_assessment(job):
