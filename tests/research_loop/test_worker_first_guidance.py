@@ -7,6 +7,66 @@ from test_result_schema import rendered_contract
 from test_scientific_guidance import prepare
 
 
+@pytest.mark.parametrize('backend_name',['codex','pi'])
+@pytest.mark.parametrize('goal_bytes',[24*1024,24*1024+1])
+def test_first_request_contains_exact_bounded_assigned_objective(backend_name,goal_bytes,monkeypatch):
+    from scidiscovery.research_loop import native
+    objective='題'*(24*1024//3)+('x' if goal_bytes>24*1024 else '')
+    job=dict(role='W',step=1,goal_text=objective,
+        global_materials=[dict(path='inputs/global/objective.md')],research_strategy_version=3,
+        advisory_scope_version=1,native_role_instruction='Scientific worker instruction.')
+    task=dict(c.response_instructions(job),question='Resolve the exact assigned comparison.',
+        outputs='artifacts/',scratch='work/')
+    task['global']=dict(objective='inputs/global/objective.md',updates=[])
+    original=dict(task)
+    monkeypatch.setattr(native,'read',lambda *args,**kwargs:pytest.fail('Renderer must not read originals'))
+    prompt,instruction,_=native.render_scientific_request(job,task,{},backend_name=backend_name,
+        instruction_transport='prompt',budget_status=dict(shared_seconds_remaining=90,
+            shared_observed_tokens_remaining=None))
+    assert 'Resolve the exact assigned comparison.' in prompt
+    assert 'Read science-task.json' not in prompt
+    assert 'wait 10-30 seconds' not in prompt
+    assert 'inputs/global/objective.md' in prompt
+    if goal_bytes<=24*1024:
+        assert prompt.count(objective)==1
+        assert 'Read this complete assigned objective' not in prompt
+    else:
+        assert objective not in prompt
+        assert 'Read this complete assigned objective' in prompt
+    assert prompt.count('stage_intent says what happens after this response:')==1
+    assert task==original
+
+
+def test_first_request_refuses_unassigned_goal_and_keeps_frozen_task_fallback():
+    from scidiscovery.research_loop import native
+    job=dict(role='W',step=1,goal_text='Unassigned hidden objective',
+        global_materials=[dict(path='inputs/global/other.md')])
+    task=dict(c.response_instructions(job))
+    task['global']=dict(objective='inputs/global/objective.md')
+    prompt,_,_=native.render_scientific_request(job,task,{},backend_name='codex',instruction_transport='prompt')
+    assert 'Unassigned hidden objective' not in prompt
+    assert 'Read science-task.json' in prompt
+
+
+def test_model_handoff_preview_keeps_short_claim_and_exact_original_without_full_memory():
+    from scidiscovery.research_loop import research_memory
+    source=dict(source_step=1,source_role='W',original='inputs/parents/001/scientific-original.json')
+    memory=dict(source=source,question='Which retained control changes the decision?',
+        next_step=dict(action='Check the retained counterexample',reason='It distinguishes the mechanisms'),
+        candidates=[],clues=[dict(observed_fact='Detailed retained conditional observation',
+            evidence=[dict(ref='inputs/parents/001/artifacts/result.json',relation='supports',note='Original values')])])
+    preview=research_memory.preview(dict(summary='One bounded conclusion',scientific_result='Long understanding',
+        limitations=['Conditional on the retained sample']),memory=memory,source=source)
+    projected=c._compact_model_view(c._short_research_preview(preview))
+    assert projected['scientific_summary']=='One bounded conclusion'
+    assert projected['next_step']==memory['next_step']
+    assert projected['memory_source']==source
+    assert projected['omitted_clues']==1
+    assert 'clues' not in projected and 'candidates' not in projected
+    assert projected['limitations']==['Conditional on the retained sample']
+    assert preview['clues']==memory['clues']
+
+
 def test_worker_first_literals_and_final_contract_are_versioned():
     current=guidance.ADVISORY_WORKER_FIRST
     assert guidance.DEFAULT is current

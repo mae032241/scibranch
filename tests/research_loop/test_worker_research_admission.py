@@ -108,6 +108,154 @@ def test_explicit_revision_preserves_old_call_binding(tmp_path):
     assert revised['mechanisms']['w001.m1']['question']!=first['mechanisms']['w001.m1']['question']
 
 
+def test_registered_question_is_reused_without_new_declarations_or_revision(tmp_path):
+    selected=config(tmp_path);initial=research.initial(selected)
+    state=research.declare(selected,initial,batch())
+    research.publish(selected,initial,state)
+    original=Path(state['mechanisms']['w001.m1']['source_ref']['path']).read_bytes()
+    for _ in range(3):
+        unchanged,binding=research.prepare(selected,state,'w001.m1')
+        assert unchanged==state and unchanged['revision']==1
+        assert binding['research_binding']['experiment_question']==batch()['experiment_question']
+        assert research.check_original(binding,selected['scope'],research.load_original(binding,selected['scope']))
+    assert Path(binding['source_ref']['path']).read_bytes()==original
+
+
+def test_reuse_without_independent_criterion_freezes_explicit_missing_value(tmp_path):
+    selected=config(tmp_path);initial=research.initial(selected)
+    authored=dict(declarations=batch()['declarations'])
+    state=research.declare(selected,initial,authored)
+    research.publish(selected,initial,state)
+    unchanged,binding=research.prepare(selected,state,'w001.m1')
+    assert unchanged==state
+    assert binding['research_binding']['experiment_question']==dict(
+        question=authored['declarations'][0]['question'],change_criterion=None)
+    assert research.load_original(binding,selected['scope'])['value']==state
+    # Null is a retained absence, never an authored substitute for a criterion.
+    with pytest.raises(ValueError):research.request(dict(mechanism_ref='w001.m1',
+        experiment_question=binding['research_binding']['experiment_question']))
+
+
+def test_criterion_update_changes_only_new_bindings_and_inherited_rows_retain_it(tmp_path):
+    selected=config(tmp_path);initial=research.initial(selected)
+    state,first=research.prepare(selected,initial,batch())
+    research.publish(selected,initial,state)
+    changed=dict(question='Which controlled result distinguishes the alternatives?',change_criterion='Retain both when input is missing.')
+    updated=research.declare(selected,state,dict(mechanism_ref='w001.m1',experiment_question=changed))
+    research.publish(selected,state,updated)
+    _,second=research.prepare(selected,updated,'w001.m1')
+    assert second['research_binding']['revision']==2
+    assert second['research_binding']['experiment_question']==changed
+    assert research.load_original(first,selected['scope'])['value']==state
+    inherited=config(tmp_path,step=3)
+    inherited['worker_research_seed']=[second['research_binding']]
+    carried=research.initial(inherited)
+    assert research.prepare(inherited,carried,'w001.m1')[1]['research_binding']['experiment_question']==changed
+
+
+def test_original_declare_file_can_update_only_top_level_experiment_question(tmp_path):
+    selected=config(tmp_path);initial=research.initial(selected);authored=batch(exploration=True)
+    first,binding=research.prepare(selected,initial,authored)
+    # Frozen older declarations can carry a short label distinct from question.
+    first['mechanisms']['w001.m1']['label']='Retained mechanism label'
+    binding['research_binding']['label']='Retained mechanism label'
+    research.publish(selected,initial,first)
+    original=research.load_original(binding,selected['scope'])
+    repeated=copy.deepcopy(authored)
+    repeated['experiment_question']=dict(question='Which retained control should be checked next?',
+        change_criterion='Change direction when the control contradicts the current explanation.')
+    before=copy.deepcopy((first,binding,repeated))
+    updated,new_binding=research.prepare(selected,first,repeated)
+    assert updated['revision']==2 and new_binding['research_binding']['revision']==2
+    assert new_binding['research_binding']['experiment_question']==repeated['experiment_question']
+    for key in ('mechanism_ref','question','label','exploration','predecessors','origin_ref'):
+        assert new_binding['research_binding'][key]==binding['research_binding'][key]
+    assert repeated['declarations']==authored['declarations']
+    assert research.check_original(binding,selected['scope'],original)==original
+    assert (first,binding,repeated)==before
+
+
+@pytest.mark.parametrize('include_predecessors',[False,True])
+def test_unchanged_declare_updates_top_level_question_and_preserves_frozen_originals(tmp_path,monkeypatch,include_predecessors):
+    """Admission only; saved calls stay original facts and are never replayed."""
+    selected=config(tmp_path);initial=research.initial(selected)
+    parent,_=research.prepare(selected,initial,batch())
+    authored=batch('w001.joined',action='merge',exploration=True,predecessors=['w001.m1'])
+    first,binding=research.prepare(selected,parent,authored)
+    research.publish(selected,parent,first)
+    original=research.load_original(binding,selected['scope'])
+    path=Path(binding['source_ref']['path']);original_bytes=path.read_bytes()
+    repeated=copy.deepcopy(authored);declaration=repeated['declarations'][0]
+    declaration['action']='declare'
+    if not include_predecessors:declaration.pop('predecessors')
+    repeated['experiment_question']=dict(question='Can retained residuals distinguish the alternatives?',
+        change_criterion='Choose another representation only when the control residual differs.')
+    before=copy.deepcopy((first,binding,repeated))
+    monkeypatch.setattr(research,'load',lambda *args:pytest.fail('Admission consumes the supplied state'))
+    monkeypatch.setattr(research,'load_original',lambda *args:pytest.fail('Updating a question must not reload or replay saved calls'))
+    updated,new_binding=research.prepare(selected,first,repeated)
+    research.publish(selected,first,updated)
+    old_row=binding['research_binding'];new_row=new_binding['research_binding']
+    assert updated['revision']==first['revision']+1==3
+    assert new_row['revision']==3 and new_row['experiment_question']==repeated['experiment_question']
+    for key in ('mechanism_ref','question','exploration','predecessors','origin_ref'):
+        assert new_row[key]==old_row[key]
+    assert new_row['predecessors']==['w001.m1'] and updated['mechanisms']['w001.m1']==first['mechanisms']['w001.m1']
+    assert research.check_original(binding,selected['scope'],original)==original
+    assert path.read_bytes()==original_bytes and (first,binding,repeated)==before
+    unchanged,again=research.prepare(selected,updated,repeated)
+    assert unchanged==updated and again==new_binding
+
+
+@pytest.mark.parametrize('changed',['question','exploration','predecessors','retired'])
+def test_repeated_declare_cannot_change_mechanism_identity_or_resume_it(tmp_path,changed):
+    selected=config(tmp_path);initial=research.initial(selected)
+    state,_=research.prepare(selected,initial,batch())
+    state,_=research.prepare(selected,state,batch('w001.other'))
+    authored=batch();authored['experiment_question']=dict(question='Another observation?',change_criterion='Retain missing data.')
+    if changed=='question':authored['declarations'][0]['question']='Changed mechanism question'
+    elif changed=='exploration':authored['declarations'][0]['exploration']=True
+    elif changed=='predecessors':authored['declarations'][0]['predecessors']=['w001.other']
+    else:
+        state=research.evolve(state,[dict(action='retire',mechanism_ref='w001.m1')],
+            scope=selected['scope'],original_ref=dict(path=str(tmp_path/'retired.json')))
+    before=copy.deepcopy((state,authored))
+    with pytest.raises(breadth.OpportunityRequired):research.prepare(selected,state,authored)
+    assert (state,authored)==before
+
+
+def test_legacy_frozen_original_keeps_per_call_question_on_recovery(tmp_path):
+    selected=config(tmp_path);initial=research.initial(selected)
+    state=research.evolve(initial,batch()['declarations'],scope=selected['scope'],
+        original_ref=dict(path=str(Path(selected['record_dir'])/'research'/'000001.json')))
+    research.publish(selected,initial,state)
+    _,binding=research.prepare(selected,state,'w001.m1')
+    # Already accepted legacy calls had a full question only in the call binding.
+    binding['research_binding']['experiment_question']=batch()['experiment_question']
+    assert research.check_binding(binding,selected['scope'])==binding
+    assert research.load_original(binding,selected['scope'])['value']==state
+
+
+def test_reuse_requires_explicit_choice_and_retains_frozen_numeric_choice(tmp_path):
+    selected=config(tmp_path);state,_=research.prepare(selected,research.initial(selected),batch())
+    state,_=research.prepare(selected,state,batch('w001.m2'))
+    for choice in (None,'w001.absent','99'):
+        with pytest.raises(breadth.OpportunityRequired):research.prepare(selected,state,choice)
+    selected['breadth']=dict(mechanisms=[dict(ordinal=7,mechanism_ref='w001.m2')])
+    for choice in ('7','w001.m2'):
+        assert research.prepare(selected,state,choice)[1]['mechanism_ref']=='w001.m2'
+
+
+def test_bridge_and_cli_accept_exact_reference_and_keep_research_mutually_exclusive(tmp_path):
+    from scidiscovery.research_loop import experiments, worker_execution_bridge as bridge
+    selected=config(tmp_path)
+    assert bridge._arguments(['run','--mechanism','w001.m1'],tmp_path,selected)==['run','--mechanism','w001.m1']
+    parser,_=experiments._cli_parser(configuration=False)
+    assert parser.parse_args(['run','--script','code/main.py','--mechanism','w001.m1']).mechanism=='w001.m1'
+    with pytest.raises(experiments.CallerError):parser.parse_args([
+        'run','--script','code/main.py','--mechanism','w001.m1','--research','work/research.json'])
+
+
 def test_rename_requires_explicit_revision_and_retired_requires_resume(tmp_path):
     selected=config(tmp_path);state,_=research.prepare(selected,research.initial(selected),batch())
     with pytest.raises(breadth.OpportunityRequired):research.prepare(selected,state,batch(question='Changed display'))

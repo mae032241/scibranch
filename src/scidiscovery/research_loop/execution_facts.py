@@ -277,9 +277,7 @@ def render(*, facts, scope, public_refs, coverage, omitted_calls=0, max_bytes=MA
                  counts_are='exact_within_accepted_scope' if coverage=='accepted_scope' and omitted_calls==0 else 'lower_bound',
                  observed_calls=len(rows), status_counts=counts,
                  unresolved_calls=sum(counts[key] for key in _UNRESOLVED),
-                 additional_calls=omitted_calls, omitted_rows=0, calls=rows,
-                 interpretation='Execution status is not scientific validity. Unknown requires same-call reconciliation; it grants no resubmission or execution permission.',
-                 result_interpretation='Result availability and public navigation are separate; neither establishes scientific qualification. Unmounted originals are unavailable to direct reading.')
+                 additional_calls=omitted_calls, omitted_rows=0, calls=rows)
     return fit_view(value,max_bytes=max_bytes)
 
 
@@ -289,8 +287,7 @@ def unavailable(*, scope):
                 observed_calls=None, status_counts=None, unresolved_calls=None,
                 additional_calls=None, omitted_rows=None, calls=[],
                 diagnostic='execution_fact_view_unavailable',
-                original_access='science-task.json',
-                interpretation='Original permissions and same-call reconciliation remain binding; scientific validity is not assessed.')
+                original_access='science-task.json')
 
 
 def combine(previous, current, *, scope, source_cutoff, node_count, navigation,
@@ -354,6 +351,5 @@ def combine(previous, current, *, scope, source_cutoff, node_count, navigation,
         observed_calls=observed,status_counts=counts,
         unresolved_calls=sum(counts[key] for key in _UNRESOLVED),
         additional_calls=None if missing else additional,omitted_rows=omitted,calls=rows,
-        navigation=list(dict.fromkeys(alias for item in navigation if (alias:=_locator(item)) is not None)),
-        interpretation='Accepted managed calls only. Execution status is not scientific validity; preserve original permissions and same-call reconciliation.')
+        navigation=list(dict.fromkeys(alias for item in navigation if (alias:=_locator(item)) is not None)))
     return fit_view(value,max_bytes=max_bytes)

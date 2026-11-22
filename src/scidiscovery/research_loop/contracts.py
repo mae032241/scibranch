@@ -35,7 +35,7 @@ ACTIONS = {
 MAX_FIXED_RESPONSE_BYTES = 12288
 AUTHOR_EVIDENCE_GUIDANCE = guidance.ASSESSMENT_SCOPE
 NATIVE_TASK_INSTRUCTION = (
-    'Read science-task.json and the exact inputs it names. Respect the goal, checks, scope, permissions and budget it states. '
+    'Work from the current request and open exact linked originals when needed. Respect its goal, checks, scope, permissions and budget. '
     'Return JSON; you do not need to produce hashes, manifests or validators.')
 PORTFOLIO_RESPONSE = (
     'After W except wait: portfolio_review={main_line:ref|null,reason,discriminating_work:null|{mechanism_refs,question,next_action:continue_w|revise_h|extract}}. '
@@ -409,42 +409,30 @@ def response_instructions(job):
         context=(job.get('worker_fragment_policy') or {}).get('context')
         ordinary_research=response_options(job)['worker_evidence_consultation']
         fields['stage_response']=(STAGE_INTENT_HEADER
-            +'  continue: you keep working as W.\n'
-            '  handoff: a new W continues from your research_memory.\n'
-            '  revise_h: ask H for alternatives.\n'
-            '  review: ask A to critique your reasoning.\n'
-            +('  extract: ask E for bounded evidence.\n' if ordinary_research else '')
-            +'  decision: hand over to the final A before delivery.\n'
-            +('revise_h, review and extract' if ordinary_research else 'revise_h and review')
-            +' need a nonblank consultation_question. The reply comes back to you as advice and grants nothing.\n'
+            +'continue=keep working; handoff=new W from research_memory; revise_h=ask H; review=ask A; '
+            +('extract=ask E; ' if ordinary_research else '')
+            +'decision=final A before delivery. '
+            +('revise_h/review/extract' if ordinary_research else 'revise_h/review')
+            +' require a nonblank consultation_question. Replies return as advice.\n'
             +implementation_guidance(job)+'\n'
-            'research_memory is optional and is a complete snapshot; omit it or return null to keep the previous one. Shape:\n'
-            '  {question, candidates?: [{candidate, data, evaluation, evidence: [{ref, relation: supports|opposes|unknown, note}], '
-            'failure_condition, open_question, limitations: []}], '
-            'clues?: [{observed_fact?, applicability?, limited_negative?, open_question?, evidence: [{ref, relation, note}]}], '
-            'next_step?: {action, reason}}\n'
-            'A missing candidates or clues list means an empty list. Each clue needs at least one nonblank observed_fact, '
-            'limited_negative or open_question, and nonempty evidence; a limited_negative also needs applicability. '
-            'Evidence ref: use artifacts/<exact relative path> for this W output '
-            '(experiments/<exact relative path> also names its sealed experiment output), a listed exact I ID for one '
-            'implementation file, or an exact inputs/ path assigned to this task (including public historical '
-            'artifact links in the node implementation inventory). Retained artifact refs become '
-            'inputs/history/nodes/<source>/<step>/artifacts/<exact relative path>. '
-            'A basename or candidate/call ID does not identify an evidence file; never infer one from a label. '
-            'Unavailable, ambiguous or wrong-source refs reject the whole evidence row, including its counterevidence.\n'
-            'Continuation of this W: '+(context if isinstance(context,str) else json.dumps(context,ensure_ascii=False,separators=(',',':'))
+            'At handoff, consultation or conclusion, save key findings and conditional negatives in optional '
+            'research_memory. It replaces the prior snapshot; omitted/null keeps it. Shape: '
+            '{question,candidates?:[{candidate,data,evaluation,evidence:[{ref,relation:supports|opposes|unknown,note}],'
+            'failure_condition,open_question,limitations:[]}],'
+            'clues?:[{observed_fact?,applicability?,limited_negative?,open_question?,evidence:[{ref,relation,note}]}],'
+            'next_step?:{action,reason}}. Omitted candidates/clues=[]; each clue needs a fact, negative or question '
+            'and nonempty evidence; a negative also needs applicability. '
+            'Evidence ref accepts the returned retained path for a managed output (output_dir plus the name when shown), '
+            'an exact artifacts/ or experiments/ output, a listed I ID, or an assigned inputs/ file; '
+            'unavailable, ambiguous or wrong-source refs reject the complete evidence row. '
+            'When assigned, read accepted full memory at /candidate_memory in lineage.indexes.research.\n'
+            'Continuation context: '+(context if isinstance(context,str) else json.dumps(context,ensure_ascii=False,separators=(',',':'))
                 if job.get('worker_fragment_policy') else 'unavailable')
-            +'. The session, usage and authorisation stay bound to this task.'
-            +('\nFor stage_intent=decision, briefly state in scientific_result which candidate you would choose and '
-                'its intended use, what the most relevant comparisons tested, including conditions and metric, '
-                'and any mismatch that could change the choice.\n'
-                'Before abandoning a direction or requesting final assessment, state in scientific_result what '
-                'any negative evidence tested and ruled out under its conditions, the remaining material objectives, '
-                'and which feasible next work within the original remaining budget and permissions could most '
-                'change the next decision, or why none remains. '
-                'Carry forward the strongest unresolved observation or pattern '
-                'relevant to that choice in research_memory.clues with exact evidence refs. When asking for advice '
-                'on direction, put that concrete observation or gap in consultation_question.' if ordinary_research else ''))
+            +'. Original usage and permissions remain bound to this task.'
+            +(' For decision or abandoning a direction, state the preferred candidate and intended use, decisive comparisons '
+                'with conditions and metrics, remaining objectives, what negative evidence rules out, and feasible work '
+                'that could change the decision (or why none remains). Preserve the strongest unresolved clue with exact '
+                'evidence; use its concrete gap as the consultation_question when asking direction advice.' if ordinary_research else ''))
         from . import worker_research
         if worker_research.applicable(job):
             fields['mechanism_identity']=worker_research.identity_instructions(job)
@@ -599,6 +587,14 @@ def _parent_view(job, ref, *, source=None, limitation_bytes=1024):
         if ref not in job.get('direct_refs',[]):raise ValueError('Parent view has no exact task binding')
         payload=source['public']
         view['role']=source['facts']['job']['role']
+        if view['role']=='W' and job['role']=='A':
+            # The producer already accepted this scientific view. A receives the
+            # author's core claim alongside evidence links, without rereading it.
+            for key,capacity in (('summary',384),('scientific_result',1536)):
+                text=payload.get(key)
+                if isinstance(text,str):
+                    view[key]=text.encode()[:capacity].decode('utf-8',errors='ignore')
+                    if view[key]!=text:view[key+'_truncated']=True
         view['limitations'],view['limitations_omitted_count']=_whole_limitations(payload['limitations'],byte_limit=limitation_bytes)
         member=source['member']
         view['history_alias']='inputs/history/'+str(Path(member['navigation']['path']).parent/'science.json')
@@ -641,13 +637,25 @@ def _accept_parent_public(root, job, ref, *, source):
     return public
 
 
+def managed_material_path(job, call_id, name):
+    prefix=f'inputs/parents/{job["step"]:03d}/'
+    if job.get('managed_output_view')==1:
+        return f'{prefix}experiments/{call_id}/outputs/{name}'
+    return f'{prefix}artifacts/experiments/{call_id}/artifacts/{name}'
+
+
 def material_name(work, row):
     """Use the producer's declared scientific name, independent of storage."""
     step = int(work.name)
     prefix = f'inputs/parents/{step:03d}/artifacts/'
-    if not row['path'].startswith(prefix):
+    parts=PurePosixPath(row['path']).parts
+    if (len(parts)>=7 and parts[:4]==('inputs','parents',f'{step:03d}','experiments')
+            and parts[5]=='outputs'):
+        local=f'experiments/{parts[4]}/artifacts/'+'/'.join(parts[6:])
+    elif row['path'].startswith(prefix):
+        local=row['path'][len(prefix):]
+    else:
         raise ValueError('Scientific entry point has no exact producer output binding')
-    local = row['path'][len(prefix):]
     normalized = PurePosixPath(local)
     if (not normalized.parts or normalized.is_absolute() or '..' in normalized.parts
             or '\\' in local or normalized.as_posix() != local):
@@ -983,7 +991,40 @@ def _role_lineage(job, parents=()):
         for row in rows:
             if row.get('original') in aliases:
                 row['original']=aliases[row['original']]
-    return view
+    preview=view.get('research_preview')
+    if isinstance(preview,dict):
+        # Full candidate/clue memory belongs to its sealed scientific original.
+        # Carry only the question, summary and next step, with exact navigation
+        # and explicit omissions for every excluded semantic unit.
+        view['research_preview']=_short_research_preview(preview)
+    return _compact_model_view(view)
+
+
+def _short_research_preview(preview):
+    """Short successor entry from an existing complete or compact public view."""
+    from . import research_memory
+    value=copy.deepcopy(preview)
+    for key in ('candidates','clues','limitations'):
+        value.setdefault(key,[])
+    for key in ('summary','understanding','limitations','question','next_step','candidates','clues'):
+        value.setdefault('omitted_'+key,0)
+    selected=[row for row in research_memory.preview_rows(value)
+        if row[0] in {'question','summary','next_step','diagnostic','update_diagnostic'}]
+    return research_memory.fit_preview(research_memory.with_preview_rows(value,selected),max_bytes=2048)
+
+
+def _compact_model_view(value):
+    """Omit confirmed empty navigation while preserving unknowns and failures."""
+    if isinstance(value,list):return [_compact_model_view(item) for item in value]
+    if not isinstance(value,dict):return value
+    result={}
+    for key,item in value.items():
+        item=_compact_model_view(item)
+        if item==[] or item=={}:continue
+        if type(item) is int and item==0 and (key=='count' or key.endswith('_count') or key.startswith('omitted_')):
+            continue
+        result[key]=item
+    return result
 
 
 def science_view(job, root=None):
@@ -1103,26 +1144,10 @@ def _science_view(job, root, *, parent_sources, policy, qualified_materials, exe
         'H':('W','A','E','H'), 'W':('W','H','A','E'),
         'A':('W','E','H','A'), 'E':('A','H','W','E')}
     reading={
-        'H':'Read W\'s question first, then what W has already tried: its observations, counterevidence, candidate memory and clues, and any A advice. Check earlier suggestions against what W did afterwards before proposing something new.',
-        'W':'Read the original objective and constraints, then the retained W candidate memory and open questions, then the observations and H/A advice that bear on your task.',
-        'A':'Read the concrete assessment question and W\'s latest changes, then the earlier A/H material and the alternatives that are still open. Judge what could change this decision and keep the material limitations.',
-        'E':'Read the requester\'s exact question and constraints, then the original evidence it asks for.'}
-    notes=job.get('history',{}).get('research_notes') or {}
-    if ordinary and job['role']=='W':
-        reading['W']=('Start with the compact task and lineage view. It gives the current question, the original constraints (under global) and, when a previous W left one, lineage.research_preview: that W\'s understanding and where it applies, the key counterevidence and open questions, and a suggested next step. '
-            'If research_preview is absent, no summary was written; do not reconstruct one by rereading old science. '
-            'What a previous author judged or suggested is a claim to weigh, not a verified fact or an instruction. '
-            'If the compact view is enough for the decision in front of you, act. Otherwise open only what the decision needs: the relevant lineage views, execution_facts, research_notes and the exact linked originals. Stop reading when you have enough. '
-            'You do not need to reread what you have already read unchanged in this session, including after a consultation that returned to the same session; a new context starts again from the compact view. '
-            'research_memory is optional and is a complete snapshot: what you return replaces the previous one, so carry forward the counterevidence and applicability that still matter and drop what is stale. Leaving research_memory out keeps the existing snapshot. Its next_step (action and reason) is your suggestion to a successor, not an instruction. '
-            'The original objective and hard constraints still apply, and information that is missing or omitted stays missing. '
-            'When notes exist for this task they are indexed at work/execution-results/research-notes/index.json.')
-    elif job['role']=='W':
-        reading['W']+=' After the relevant observations, read the available research_notes and their linked originals; notes for this task are indexed at work/execution-results/research-notes/index.json when present.'
-    elif job['role']=='A' and (notes.get('notes') or notes.get('navigation')):
-        reading['A']+=' Where they bear on the evidence and limitations, read the author\'s research_notes and their linked originals, following navigation when preview rows are omitted. Notes are the author\'s claims.'
-    if job['role']=='W':
-        reading['W']+=' State the conditions under which each negative result holds. Keep candidates, their lineage and their results distinct, and keep evidence used to adapt the method separate from evidence used for the final claim.'
+        'H':"Answer W's question; open the linked observations and prior suggestions that bear on it.",
+        'W':'Use the objective, current question and lineage.research_preview; follow its exact originals only for missing decision details.',
+        'A':"Inspect the decisive evidence originals, then assess W's claims and limitations independently. Recheck observations only where this decision depends on them.",
+        'E':"Answer the requester's exact question from the named evidence originals; report missing evidence."}
     parents=[_parent_view(job,ref,source=parent_sources[int(Path(ref['path']).parts[2])] if root is not None else None,
         limitation_bytes=1024//max(1,len(job['direct_refs']))) for ref in job['direct_refs']]
     order=priorities[job['role']]
@@ -1176,22 +1201,13 @@ def _science_view(job, root, *, parent_sources, policy, qualified_materials, exe
            if job.get('project') is not None else {}),
         **(dict(configured_delivery=job['configured_delivery']) if 'configured_delivery' in job else {}),
         'parents': parents,
-        **(dict(execution_facts=execution_fact_view) if execution_fact_view is not None else {}),
+        **(dict(execution_facts=_compact_model_view(execution_fact_view)) if execution_fact_view is not None else {}),
         **(dict(research_notes=job['history']['research_notes'])
            if job.get('history',{}).get('research_notes') is not None else {}),
-        **(dict(research_note_recording=dict(
-            command='exp note --call-id ID --note-id ID --note-file FILE [--supersedes ID]',
-            index='work/execution-results/research-notes/index.json',
-            scope='Optional after reading results; index exists after notes. Author claims and exact originals persist across same-task attempts; optionally curate into research_memory.'))
-           if job['role']=='W' else {}),
         'reading_order':reading[job['role']]
-            +(' A parent conclusion, its history_alias and the matching history-index pages are the same source, not independent evidence.'
-              if ordinary and job['role']=='W' else ' Read each parent conclusion first. A parent conclusion, its history_alias and the matching history-index pages are the same source, not independent evidence. lineage.indexes.research points to the latest H/W/A understanding, limitations and direction supervision; follow its links where a decision depends on a gap. A new role turn does not require rereading the whole history.')
-            +' reports/artifact_index gives exact entries for local observations, counterevidence, untested combinations and open questions; use what is there and do not invent clues. Use your own file and shell tools: look at JSON keys and shapes first, then read the fields or line ranges you need, and keep each batch of output within your tool limits. Analyse large numeric arrays with your own code and report the results with exact source locations; the originals stay available. You do not need to reread unchanged originals you have fully read in this session; where something was truncated or conflicts, read the later pages and the limitations.'
-            +(' Judge independently. Do not redo W\'s observations as routine; recheck the ones a decision rests on. What a parent states is a claim.'
-              if job['role']=='A' else ' A will assess independently. What a parent states is a claim.')
-            +' You can query execution facts only for calls the current experiment client can address. For older history, use the originals assigned to you, or select exact frozen-history I IDs as inputs for the next node when you return. A retained identity does not by itself mean the material is readable or the call is queryable. Free text such as requested_evidence or evidence_requests does not bind inputs. Do not search private control records.'
-            +' Where something is omitted, follow conclusion, index or next_page.',
+            +' Use lineage.indexes and next_page for omitted history; aliases of one conclusion are the same source. '
+            'Open only assigned inputs and reuse unchanged evidence already read in this session. '
+            'Historical call originals can be read even when the current client cannot query them.',
         'reused_implementations':[dict(label=row['label'],path=row['material']['path']) for row in job.get('selected_inputs',[])],
         'lineage': _role_lineage(job,parents),
         'input_selection_status': job['input_selection_status'], 'control_diagnostics': job['control_diagnostics'],
@@ -1603,8 +1619,12 @@ def _material_inventory(root: Path, step: int, *, inventory):
             return
         sources.append((path, source_kind))
         if source_kind=='mutable':mutable.append(path)
-        rows.append(dict(source=str(path),
-                         path=f'inputs/parents/{step:03d}/artifacts/{relative}', size_bytes=size))
+        if source_kind=='managed_frozen':
+            _,call_id,_,name=relative.split('/',3)
+            logical=managed_material_path(job,call_id,name)
+        else:
+            logical=f'inputs/parents/{step:03d}/artifacts/{relative}'
+        rows.append(dict(source=str(path),path=logical,size_bytes=size))
 
     def artifacts(base, prefix=''):
         if not base.exists() and not base.is_symlink():
@@ -1775,11 +1795,9 @@ def _selected_project_code(root, job):
                 version=value['code_version'];kind='compiler'
                 call_id=execution_inputs._compiler_call_id(Path(owner.original_root),step,item['compiler'])
         else:
-            parts=Path(material['path']).parts
-            prefix=('inputs','parents',f'{step:03d}','artifacts','experiments')
-            if (len(parts)<8 or parts[:5]!=prefix or parts[6]!='artifacts'
-                    or seal.get('observations') is None):continue
-            call_id=parts[5];name=Path(*parts[7:]).as_posix()
+            parts=originals.managed_material_parts(material['path'])
+            if parts is None or parts[0]!=step or seal.get('observations') is None:continue
+            _,call_id,name=parts
             observed=history.validate_observation_original(owner,parent,seal,controls_only=True)
             matches=[row for row in observed.get('managed_calls',[]) if row['call_id']==call_id
                 and len([item for item in row.get('outputs',[]) if item['name']==name
@@ -2092,6 +2110,8 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
                instruction=instruction, direct_refs=refs, direct_materials=materials, direct_entry_points=entry_points, global_materials=globals_,
                evidence_return=evidence_return, **(dict(selected_inputs=selected) if selected else {}),
                handoff_protocol=protocol, worker_view_version=1, lineage_projection_version=1)
+    if retained is None or retained.get('managed_output_view')==1:
+        job['managed_output_view']=1
     if consultation:
         job['purpose']='worker_consultation'
         if role=='H':

@@ -308,7 +308,8 @@ def _repair_subject(root,job,ref,*,selected_inputs):
             # Only the selected producer's original artifact path can prove this
             # input identity; an archive-path alias cannot disambiguate a call.
             prefix=f'inputs/parents/{step:03d}/artifacts/'
-            explicit=any(material['source']==str(originals.node(root,step).logical_workspace/'artifacts'/material['path'][len(prefix):])
+            explicit=any(material['path'].startswith(prefix)
+                and material['source']==str(originals.node(root,step).logical_workspace/'artifacts'/material['path'][len(prefix):])
                 and material['source']==original['path']
                 and all(material[key]==original[key] for key in ('size_bytes',))
                 for material in inputs.get(step,[]) for original in input_originals)

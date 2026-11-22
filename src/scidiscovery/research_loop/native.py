@@ -39,6 +39,42 @@ WORK_REPAIR_INSTRUCTION = ('Fill the assigned gaps listed below, within the orig
 FRAGMENT_INSTRUCTION = 'Read work/science-resume.json, then follow stage_response.'
 NEW_CONTEXT_INSTRUCTION = 'Read work/science-resume.json first: the stopped attempt\'s frozen brief.'
 OPERATOR_INTERRUPT_VERSION = 1
+MAX_INLINE_GOAL_BYTES = 24 * 1024
+
+
+def _direct_task_brief(job, task):
+    """Use only the loaded task's assigned objective and public facts."""
+    from . import contracts as c
+    if job.get('formal_review'):return None
+    objective=task.get('global',{}).get('objective')
+    materials=job.get('global_materials') or []
+    goal=job.get('goal_text')
+    if (not isinstance(goal,str) or not materials or not isinstance(materials[0],dict)
+            or objective!=materials[0].get('path')):
+        return None  # Sparse or historical frozen tasks keep their original entry.
+    rules=c.response_instructions(job)
+    brief={key:value for key,value in task.items()
+        if key not in {*rules,'lineage','execution_facts','research_notes','research_note_recording',
+            'experiment_execution','managed_execution_wait'}}
+    lineage=task.get('lineage')
+    if isinstance(lineage,dict):
+        lineage=dict(lineage)
+        preview=lineage.get('research_preview')
+        if isinstance(preview,dict):
+            lineage['research_preview']=c._short_research_preview(preview)
+        brief['lineage']=c._compact_model_view(lineage)
+    if task.get('execution_facts'):
+        brief['execution_facts']=c._compact_model_view(task['execution_facts'])
+    if task.get('research_notes'):
+        brief['research_notes']=task['research_notes']
+    # The objective text was frozen by the task producer, never read here from
+    # a guessed path. Oversized originals remain whole at the assigned locator.
+    if len(goal.encode('utf-8'))<=MAX_INLINE_GOAL_BYTES:
+        brief['objective_text']=goal
+    else:
+        brief['objective_original']=dict(path=objective,size_bytes=len(goal.encode('utf-8')),
+            instruction='Read this complete assigned objective before work; all requirements apply.')
+    return brief
 
 
 class _NativeProgress:
@@ -190,14 +226,22 @@ class _OperatorInterrupt(RuntimeError):
 
 def render_scientific_request(job, task, intent, *, backend_name, instruction_transport,
         budget_status=None, remaining=None, execution_interface=None, managed_command=None,
-        author=None, final_return=False):
+        author=None, final_return=False, wake_results=None):
     """Pure rendering of the complete request; no later response-format appends."""
     from . import budget_notice, contracts as c
     ordinary_w=budget_notice.ordinary_worker(job,intent,author=bool(author),final_return=final_return)
     formal=bool(job.get('formal_review'))
+    same_context=intent.get('context_mode')=='same_context'
+    brief=None if author or same_context else _direct_task_brief(job,task)
     schema=c.result_schema(job['role'],job.get('handoff_protocol',c.HANDOFF_PROTOCOL),
         'selection' in job,**c.response_options(job))
     instruction=job.get('native_role_instruction',ROLE_INSTRUCTIONS[job['role']])
+    if author:
+        if 'stage_intent' in schema['properties']:
+            schema['properties']['stage_intent']['enum']=['decision']
+        instruction=('Close out the retained scientific work from completed original evidence. '
+            'Report findings, missing evidence and limitations truthfully. Preserve the original native '
+            'permissions and declared write scope; the closeout restrictions below remain binding.')
     if formal:
         instruction=task['review_instruction']
         contract=job.get('role_purpose_instruction',role_contract(job))
@@ -206,13 +250,18 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             'Do not edit the subject. Return one JSON object with the four final_response verdict/findings fields. '
             'A pass grants no execution permission; reading is not blinded or isolated.')
     else:
-        rules=c.response_instructions(job)
+        rules={} if author else c.response_instructions(job)
         additions={};replacements={}
         for key,value in rules.items():
             if task.get(key)==value:continue
             if isinstance(value,str) and isinstance(task.get(key),str) and value.startswith(task[key]):
                 additions[key]=value[len(task[key]):].strip()
             else:replacements[key]=value
+        if brief is not None:
+            # The brief excludes response rules; deliver their current version
+            # once in the instruction layer, including frozen-task append rules.
+            replacements=rules
+            additions={}
         format_rule=('Current response rules; scope binds: '+json.dumps(replacements,ensure_ascii=False,separators=(',',':'))
             if replacements else '')
         if additions:
@@ -220,7 +269,12 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
         format_rule+=backends.renderer(backend_name).response_guidance(schema)
         # The same developer layer follows the complete frozen scientific literal.
         instruction+='\n'+format_rule
-        prompt=('Read science-task.json and the inputs it names. Your final response must be a single JSON object, '
+        entry=('Use the author-closeout facts below. ' if author else
+            'Continue from the existing task and the updates below. ' if same_context else
+            'Work from the task below; open linked originals when a decision needs them. '
+            'science-task.json and work/budget-status.json remain diagnostic and recovery entries. '
+            if brief is not None else 'Read science-task.json and the inputs it names. ')
+        prompt=(entry+'Your final response must be a single JSON object, '
             'and you may write only to the declared directories. work/budget-status.json shows budget use: it can be '
             'stale or partial, an unknown value does not mean zero, input tokens already include cached tokens, '
             'and it grants nothing.')
@@ -241,7 +295,15 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
                     prompt+=(' Complete the judgment you were asked for and follow role_contract. Advisory targets do not end the research. '
                         'If the shared token or time balance is zero or below, keep the originals and gaps as they are; '
                         'the final-return admission and permissions still hold.')
-                if job['role']=='W':prompt+=' While original calls are pending, wait 10-30 seconds between checks, within their deadlines.'
+                if job['role']=='W' and execution_interface is not None:
+                    from . import experiment_client
+                    if not experiment_client.supports_same_turn_wait(execution_interface):
+                        prompt+=' While original calls require manual polling, wait 10-30 seconds between checks, within their deadlines.'
+    if brief is not None:
+        objective_text=brief.pop('objective_text',None)
+        prompt+='\nTask: '+json.dumps(brief,ensure_ascii=False,separators=(',',':'))
+        if objective_text is not None:
+            prompt+='\nOriginal objective ('+brief['global']['objective']+'):\n'+objective_text
     if budget_status:
         if any(key in budget_status and budget_status[key] is None for key in (
                 'shared_seconds_remaining', 'shared_observed_tokens_remaining')):
@@ -251,13 +313,35 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
         prompt+='\nExecution: '+json.dumps(dict(command=managed_command,
             lifecycle=execution_interface['capabilities'],result_protocol=execution_interface['result_protocol']),
             ensure_ascii=False,separators=(',',':'))
-        prompt+=(' Use the capabilities and describe commands to learn this interface, and refer to calls by their exact IDs. '
-            'Capture freezes the contents of code/; outputs and logs are kept separately.')
-    if job['role']=='W' and ('managed_execution_wait' in job or execution_interface is not None or intent.get('execution_wake')):
+        prompt+=' Refer to calls by their exact IDs. Capture freezes code/ and retains outputs and logs.'
+        if job['role']=='W':
+            from . import delivery_review, experiment_client, worker_research
+            if delivery_review.scope(job)=='delivery_correction':
+                prompt+=' Run with `exp run --script code/<entry> --mechanism N` using the frozen number.'
+            elif worker_research.applicable(job):
+                ref=f'w{job["step"]:03d}.baseline'
+                example=dict(declarations=[dict(action='declare',mechanism_ref=ref,question='<mechanism question>')],
+                    mechanism_ref=ref,experiment_question=dict(question='<what to learn>',change_criterion='<what changes your next step>'))
+                prompt+=(' For a new mechanism, write work/research.json and run '
+                    '`exp run --script code/<entry> --research work/research.json`. Example JSON: '
+                    +json.dumps(example,separators=(',',':'))
+                    +' For subsequent runs use `exp run --script code/<entry> --mechanism <mechanism_ref>`. '
+                    'To update only the experiment question or criterion, use --research with '
+                    +json.dumps(dict(mechanism_ref=ref,experiment_question=example['experiment_question']),separators=(',',':'))
+                    +'; declarations need not be repeated.')
+            if experiment_client.supports_same_turn_wait(execution_interface):
+                from .worker_execution_bridge import CLIENT_WAIT_SECONDS
+                prompt+=(' If the edits and validation are already clear, use one shell tool call to save the code/ '
+                    'edits and validation script, then invoke exp run through the configured workflow. '
+                    'Combine related quick checks under the same entry point. '
+                    f'The helper waits up to {int(CLIENT_WAIT_SECONDS)} seconds by default. With '
+                    '`--wait-seconds 0` it returns the receipt immediately. For poll_original use '
+                    '`exp query --call-id <original-call-id>`. Use output_preview from the same tool response '
+                    'when present before reading originals from output_dir.')
+        prompt+=' Use capabilities or describe when you need an option or error explained.'
+    if job['role']=='W' and not author and ('managed_execution_wait' in job or execution_interface is not None or intent.get('execution_wake')):
         prompt+=(' In an execution result, handoff.action finalize_response means return your final JSON now, and '
             'return_control means end this turn so the host can wait for the pending call and wake you.')
-    if job['role']=='W' and not author:
-        prompt+=' engineering_check in a result is a sampled engineering check; it is not a training run or an audit.'
     if remaining is not None:
         prompt+='\n'+json.dumps(remaining,separators=(',',':'))
         if not intent.get('output_repair') and not intent.get('work_repair'):
@@ -267,17 +351,30 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
         prompt+='\n'+(WORK_REPAIR_INSTRUCTION if intent.get('work_repair') else OUTPUT_REPAIR_INSTRUCTION)
         prompt+=json.dumps({key:request[key] for key in ('code','diagnostic')},ensure_ascii=False,separators=(',',':'))
     if intent.get('execution_wake'):
-        prompt+=' Read work/execution-results.json and continue your original work; never rerun an accepted call.'
+        if wake_results is None:
+            prompt+=' Read work/execution-results.json and continue your original work; never rerun an accepted call.'
+        else:
+            prompt+=(' Continue your original work from the execution data below. Use work/execution-results.json '
+                'when you need full results or more calls. Never rerun an accepted call.\n'
+                +json.dumps(wake_results,ensure_ascii=False,separators=(',',':'))+'\n')
     if intent.get('worker_continuation'):
         continuity=intent['worker_continuation']
         prompt+=(' This continues the same W session; use the current task, advice and permissions.'
             if continuity['mode']=='resume_requested' else
             ' This is a new context; W\'s question and evidence are retained in the task.')
+        advice_step=continuity.get('advice_step')
+        if same_context and type(advice_step) is int and 0<advice_step<job['step']:
+            prompt+=f' Read the new advice in inputs/parents/{advice_step:03d}/conclusion.json.'
         # Repair instructions already prohibit rerun/resubmit or unknown-call
         # replay; ordinary continuation still needs its explicit prohibition.
         if not intent.get('output_repair') and not intent.get('work_repair'):
             prompt+=' Do not rerun a call whose outcome is unknown.'
-    if intent.get('continuation_kind')=='fragment':prompt+='\n'+FRAGMENT_INSTRUCTION
+    resumed_brief=intent.get('science_resume')
+    has_resumed_brief=(isinstance(resumed_brief,dict) and resumed_brief.get('version')==1
+        and len(checkpoint._bytes(resumed_brief))<=checkpoint.MAX_BRIEF_BYTES)
+    if has_resumed_brief and (intent.get('continuation_kind')=='fragment' or _needs_new_context_brief(intent)):
+        prompt+='\nFrozen resume brief: '+json.dumps(resumed_brief,ensure_ascii=False,separators=(',',':'))
+    elif intent.get('continuation_kind')=='fragment':prompt+='\n'+FRAGMENT_INSTRUCTION
     if intent.get('continuation_kind')=='operator_resume':
         prompt+=(' Operator explicitly continued this same interrupted task. Preserve prior work, consumed budgets and context history. '
             'First inspect retained original experiment calls and query/reconcile unknown calls through their original handles; '
@@ -288,7 +385,7 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             'Inspect original experiment handles first. Query/reconcile uncertain originals; never replay an accepted or unknown experiment. '
             'Missing billing/authorship stays incomplete and grants no extra qualification or permission. Native context mode: '
             +intent['context_mode']+'.')
-    if _needs_new_context_brief(intent):
+    if _needs_new_context_brief(intent) and not has_resumed_brief:
         prompt+=' '+NEW_CONTEXT_INSTRUCTION
     if intent.get('context_mode')=='new_context' and intent.get('repair_source_projection') is not None:
         if intent['repair_source_projection'].get('status')=='source_unavailable':
@@ -731,11 +828,12 @@ def run_native(root: Path, step: int, attempt=0):
             from .experiment_client import supports_same_turn_wait
             if supports_same_turn_wait(interface):command.append('--same-turn-wait')
         else:command=[sys.executable,'-m','scidiscovery.research_loop.experiments','--config','work/experiment-config.json']
+    wake_results=None
     if intent.get('execution_wake'):
         from . import managed_wait,continuation
         continuation.validate_wake(root,step,intent,execution.record(root,step,attempt-1),
             chain=execution.records(root,step)[:attempt])
-        managed_wait.wake_packet(root,job,intent)
+        wake_results=managed_wait.wake_packet(root,job,intent)
     if intent.get('continuation_kind')=='fragment':
         prior=execution.record(root,step,attempt-1)
         if intent['fragment_checkpoint']['path']!=(prior/'checkpoint.json').relative_to(root).as_posix():
@@ -771,7 +869,7 @@ def run_native(root: Path, step: int, attempt=0):
     prompt,role_instruction,response_schema=render_scientific_request(job,task,intent,backend_name=backend.name,
         instruction_transport=backend.instruction_transport,budget_status=status,remaining=remaining,
         execution_interface=interface,managed_command=command,
-        author=author,final_return=final_return is not None)
+        author=author,final_return=final_return is not None,wake_results=wake_results)
     home = execution.home(root, step, attempt)
     home.mkdir(parents=True, exist_ok=True)
     backend.bind_attempt(home,work,resume_session)

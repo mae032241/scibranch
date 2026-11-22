@@ -1,9 +1,82 @@
 """Host wait classification from retained originals; no native or backend runs."""
+import json
 from types import SimpleNamespace
 
 import pytest
 
 from scidiscovery.research_loop import budget, continuation, contracts as c, execution, managed_wait
+
+
+def test_wake_inlines_verified_public_result_without_changing_original_packet(tmp_path, monkeypatch):
+    call_id='0001-exact-call'
+    record=tmp_path/'original'
+    accepted,completed,observed=(record/name for name in ('accepted.json','completed.json','observation.json'))
+    c.write(accepted,dict(call_id=call_id));c.write(completed,dict(status='known_success'))
+    c.write(observed,dict(status='known_success',accepted=dict(path=str(accepted)),completed=dict(path=str(completed))))
+    artifact=tmp_path/'retained/result.json'
+    c.write(artifact,dict(residual=0.002))
+    outside=tmp_path/'private'
+    outside.write_bytes(b'private diagnostics')
+    symlink=artifact.with_name('stderr.txt')
+    symlink.symlink_to(outside)
+    descriptors=[SimpleNamespace(name=name,local_path=str(path),size_bytes=path.stat().st_size,media_type=media)
+        for name,path,media in [('result.json',artifact,'application/json'),('stderr.txt',symlink,'text/plain')]]
+    work=tmp_path/'worker'
+    monkeypatch.setattr(c,'workspace',lambda *args:work)
+    monkeypatch.setattr(c,'settings',lambda *args:dict(max_seconds=60))
+    monkeypatch.setattr('scidiscovery.research_loop.shared_input_views.dynamic_root',lambda *args:None)
+    monkeypatch.setattr(managed_wait,'_config',lambda *args:(None,dict(execution_interface={})))
+    monkeypatch.setattr(managed_wait.e,'verify_observation',lambda *args,**kwargs:None)
+    monkeypatch.setattr(managed_wait.e,'scientific_result',lambda *args:dict(status='known_success',call_id=call_id))
+    monkeypatch.setattr(managed_wait.e,'scientific_outputs',lambda *args:descriptors)
+    proof=managed_wait.e.proof(observed)
+    summary=managed_wait.wake_packet(tmp_path,dict(step=1,worker_view_version=1),
+        dict(execution_wake=dict(observations=[proof])))
+    assert summary['omitted_count']==0
+    row,=summary['executions']
+    assert row['call_id']==call_id and row['status']=='known_success'
+    assert json.loads(row['preview']['result.json']['text'])==dict(residual=0.002)
+    assert row['preview'].keys()=={'result.json'}
+    packet=c.read(work/'work/execution-results.json')
+    assert packet['executions'][0]['result']==row['result_path']
+    assert 'preview' not in packet['executions'][0]
+    assert c.read(work/row['result_path'])==row['result']
+    assert managed_wait.e.proof(observed)==proof
+
+
+@pytest.mark.parametrize('status',['known_success','known_failed'])
+def test_wake_generic_media_result_and_log_tails_follow_shared_preview_rule(tmp_path,status):
+    result=tmp_path/'result.json';result.write_text('{"residual":0.002}')
+    stderr=tmp_path/'stderr.txt';stderr.write_text('old stderr\n'+'x'*10_000+'\nFINAL ERROR\n')
+    stdout=tmp_path/'stdout.txt';stdout.write_text('old stdout\n'+'y'*10_000+'\nFINAL STDOUT\n')
+    binary=tmp_path/'binary';binary.write_bytes(b'text prefix\xff')
+    ordinary=tmp_path/'ordinary.txt';ordinary.write_text('ordinary output')
+    descriptors=[SimpleNamespace(name=name,local_path=str(path),size_bytes=path.stat().st_size,
+        media_type='text/plain' if name=='ordinary.txt' else 'application/octet-stream')
+        for name,path in [('ordinary.txt',ordinary),('stdout.txt',stdout),
+            ('result.json',result),('stderr.txt',stderr)]]
+    summary=managed_wait._wake_preview(tmp_path,'work/execution-results/exact-call',status,{},descriptors)
+    previews=summary['preview']
+    assert next(iter(previews))==('stderr.txt' if status=='known_failed' else 'result.json')
+    assert previews['result.json']['text']==result.read_text()
+    assert previews['stderr.txt']['text'].endswith('FINAL ERROR\n')
+    assert previews['stdout.txt']['text'].endswith('FINAL STDOUT\n')
+    assert 'ordinary.txt' not in previews
+    assert len(json.dumps(previews,ensure_ascii=False).encode())<=1500
+    bad=[SimpleNamespace(name='result.json',local_path=str(binary),size_bytes=binary.stat().st_size,
+        media_type='application/octet-stream')]
+    assert 'preview' not in managed_wait._wake_preview(tmp_path,'work/execution-results/exact-call',status,{},bad)
+
+
+def test_wake_preview_keeps_error_tail_when_serialized_budget_is_small(tmp_path):
+    stderr=tmp_path/'stderr.txt';stderr.write_text('\\\"'*10_000+'\nFINAL ERROR\n')
+    item=SimpleNamespace(name='stderr.txt',local_path=str(stderr),size_bytes=stderr.stat().st_size,
+        media_type='application/octet-stream')
+    summary=managed_wait._wake_preview(tmp_path,'work/execution-results/exact-call','known_failed',
+        dict(detail='r'*500),[item],max_bytes=700)
+    assert summary['preview']['stderr.txt']['text'].endswith('FINAL ERROR\n')
+    assert 'result' not in summary
+    assert len(json.dumps(summary,ensure_ascii=False,separators=(',',':')).encode())<=700
 
 
 def waiting(tmp_path, monkeypatch, *, state, seconds):

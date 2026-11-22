@@ -170,7 +170,7 @@ def material_inputs(root, job, *, sources, base=None, source=None):
     return loaded
 
 
-def material_paths(root, job, *, sources):
+def material_paths(root, job, *, sources, observed=None):
     """Accept the owner's selected original paths using its loaded producer lists."""
     from . import originals
     result = {}
@@ -182,7 +182,7 @@ def material_paths(root, job, *, sources):
         step = int(Path(material['path']).parts[2])
         producer = sources[step]
         result[material['path']] = originals.bound_material_path(root, material,
-            source=producer['owner'], seal=producer['seal'])
+            source=producer['owner'], seal=producer['seal'], observed=observed)
     return result
 
 

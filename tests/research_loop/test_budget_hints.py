@@ -224,13 +224,13 @@ def test_instruction_follows_actual_published_risk_without_treating_unknown_as_e
         assert hint['target_state']==state and hint['reserve_state']=='within'
         assert hint['instruction']!=within['instruction']
         assert hint['closeout_notices']['token']['cause']=='node'
-        assert hint['closeout_notices']['token']['text'] in hint['instruction']
+        assert hint['closeout_notices']['token']['text'] not in hint['instruction']
     shared.update(observed_tokens=1000,accounted_tokens=1000,unknown_steps=[1])
     exhausted=publish(observed=False)
     assert exhausted['target_state']=='within' and exhausted['reserve_state']=='reached'
     assert exhausted['unknown_usage'] is True
     assert exhausted['closeout_notices']['token']['cause']=='shared'
-    assert exhausted['closeout_notices']['token']['text'] in exhausted['instruction']
+    assert exhausted['closeout_notices']['token']['text'] not in exhausted['instruction']
 
 
 @pytest.mark.parametrize('tokens,state,alert',[(79,'within',False),(80,'near',True),(99,'near',True),(100,'reached',True)])

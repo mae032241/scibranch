@@ -401,7 +401,10 @@ def test_logical_inputs_mount_the_same_original_without_host_aliases(chain):
     assert temporary == [str(work / 'inputs')]
     assert arguments[-2:] == ['--remount-ro', str(work / 'inputs')]
     mounted = [tuple(arguments[index:index + 3]) for index, flag in enumerate(arguments) if flag == '--ro-bind']
-    assert all(row in mounted for row in expected)
+    for _,source,destination in expected:
+        assert any(Path(destination).is_relative_to(view)
+            and Path(original)/Path(destination).relative_to(view)==Path(source)
+            for _,original,view in mounted)
     assert all(not (work / row['path']).exists() for row in selected)
     marker=work/'work/execution-results/001/outputs/mesh.tdr'
     shared_input_views._dynamic_mountpoints(work,work,{str(marker):Path(expected[-1][1])})

@@ -138,6 +138,23 @@ def test_budget_hint_symlink_is_not_an_arbitrary_host_read(tmp_path):
     assert external.read_text() == 'must not be read or changed'
 
 
+def test_budget_hint_preserves_unlimited_tokens_with_finite_time(tmp_path):
+    work = tmp_path / 'node'
+    path = hint(work, target='near')
+    current = 'current_work_observed_tokens_remaining_upper_bound'
+    shared = 'shared_observed_tokens_remaining_upper_bound'
+    value = dict(c.read(path), **{shared: None, current: None})
+    c.write(path, value)
+    result = feedback.budget_hint(work)
+    assert result['status'] == 'observed_advice'
+    assert result[shared] is result[current] is None
+    assert result['shared_active_seconds_remaining'] == 100.
+    assert result['review_request']['requested'] is True
+    del value[current]
+    c.write(path, value)
+    assert feedback.budget_hint(work)['status'] == 'unavailable'
+
+
 @pytest.mark.parametrize('key,value', [('target_state', []), ('reserve_state', {}),
     ('shared_observed_tokens_remaining_upper_bound', 2**1024), ('updated_at_unix', 2**1024)])
 def test_malformed_budget_advice_is_unavailable_without_raising(tmp_path, key, value):

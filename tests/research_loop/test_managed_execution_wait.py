@@ -643,6 +643,12 @@ def test_initial_wake_with_missing_optional_session_uses_checkpoint_context_and_
     assert c.read(chain[1]/'native-outcome.json')['native_thread_event']['effective_profile']==outcome['native_thread_event']['effective_profile']
     observation=e.Records(config).directory(call)/'execution-observation.json'
     assert intent['execution_wake']['observations']==[e.proof(observation)]
+    prompt=(work/'work/wake-prompt').read_text()
+    sections=[json.loads(line) for line in prompt.splitlines() if line.startswith('{')]
+    inline,=[value for value in sections if 'executions' in value]
+    assert inline['omitted_count']==0
+    assert [(row['call_id'],row['status']) for row in inline['executions']]==[(call,'known_success')]
+    assert inline['executions'][0]['result_path']==c.read(work/'work/execution-results.json')['executions'][0]['result']
     assert (work/'work/consumed-result').read_text()=='known_success'
     assert (work/'work/launches').read_text()=='exec\ncontext\n'
     assert (first/'result-identity.json').exists() and len(e.Records(config).calls())==1

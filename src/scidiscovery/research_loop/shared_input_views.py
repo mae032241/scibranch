@@ -4,6 +4,7 @@ Same-user host processes and pre-existing writable descriptors remain trusted.
 Only the assigned workspace and explicit framework mappings are inventoried.
 """
 import json
+from collections import Counter
 from contextlib import contextmanager
 import os
 from pathlib import Path
@@ -553,7 +554,8 @@ def load_source_facts(root, job, work, *, target_work=None, native=None, input_p
         raise _unsupported('the input owner must supply its resolved current material facts')
     producers = {} if material_sources is None else material_sources
     handoff_state.load_material_sources(root, job.get('material_refs', []), sources=producers)
-    material_paths = handoff_state.material_paths(root, job, sources=producers)
+    material_identities={}
+    material_paths = handoff_state.material_paths(root, job, sources=producers, observed=material_identities)
     # Bind exact current input originals at the source owner, not once per Local
     # mount. Navigation pages keep their existing non-original path semantics.
     from . import accepted_prefix, experiment_client, originals
@@ -588,7 +590,8 @@ def load_source_facts(root, job, work, *, target_work=None, native=None, input_p
         raise _unsupported('author facts have no selected context')
     facts = dict(root=root, job=job, work=work, target=target, native=native,
         author=author, wake=_load_wake_facts(root, job, native) if include_wake else [], review_code=[],
-        material_paths=material_paths,
+        material_paths=material_paths, material_identities=material_identities,
+        material_seals={step:row['seal']['materials'] for step,row in producers.items() if 'seal' in row},
         policy=policy if policy is not None else
             (native['input_policy']['policy'] if native['input_policy'] is not None else None))
     if include_review and job.get('formal_review'):
@@ -709,6 +712,90 @@ def logical_original(root, job, path):
         if not item[4] and Path(path).is_relative_to(item[3]))
     code_mounts = materialize_selected_code(root, selected)
     return logical_original_from_facts(facts, path, code_mounts=code_mounts)
+
+
+def _published_input_mappings(input_mappings, *, root, target, sources, inventory):
+    """Project prior sealed publications to ordinary directory mounts."""
+    from . import originals
+    selected=dict(input_mappings)
+    parents=target/'inputs/parents'
+    descendant_counts=Counter()
+    for path in selected:
+        if not path.is_relative_to(parents):continue
+        parts=path.relative_to(parents).parts
+        if len(parts)>=2:descendant_counts[parents.joinpath(*parts[:2])]+=1
+        if len(parts)>=4:descendant_counts[parents.joinpath(*parts[:4])]+=1
+    replacements={}
+    for step, rows in sources.get('material_seals',{}).items():
+        workspace=root/'project/nodes'/f'{step:03d}'
+        parent=parents/f'{step:03d}'
+        artifacts=workspace/'artifacts'
+        retained=workspace/'work/retained-experiments'
+        authored={};calls={}
+        for row in rows:
+            physical=root/row['source']
+            logical=target/row['path']
+            if physical.is_relative_to(artifacts) and logical==parent/'artifacts'/physical.relative_to(artifacts):
+                authored[logical]=physical
+            else:
+                call=originals.managed_material_parts(row['path'])
+                if call is None or call[0]!=step:continue
+                _,call_id,name=call
+                if (physical==retained/call_id/'outputs'/name
+                        and logical==parent/'experiments'/call_id/'outputs'/name):
+                    calls.setdefault(call_id,{})[logical]=physical
+
+        def selected_root(destination, members):
+            return (bool(members) and descendant_counts[destination]==len(members)
+                and all(selected.get(path)==src for path,src in members.items()))
+
+        if selected_root(parent/'artifacts',authored) and _published_directory(artifacts,inventory):
+            replacements[parent/'artifacts']=(artifacts,authored)
+        verified={call:members for call,members in calls.items()
+            if selected_root(parent/'experiments'/call/'outputs',members)}
+        if not verified:continue
+        members={path:src for group in verified.values() for path,src in group.items()}
+        if selected_root(parent/'experiments',members) and _published_call_root(retained,verified,inventory):
+            replacements[parent/'experiments']=(retained,members)
+        else:
+            for call,group in verified.items():
+                outputs=retained/call/'outputs'
+                if _published_directory(outputs,inventory):
+                    replacements[parent/'experiments'/call/'outputs']=(outputs,group)
+    consumed={path for _, members in replacements.values() for path in members}
+    return [(path,src) for path,src in input_mappings if path not in consumed]+[
+        (path,src) for path,(src,_) in replacements.items()]
+
+
+def _published_directory(path, inventory):
+    inventory.check()
+    try:
+        return _exact(path).is_dir()
+    except (OSError, ValueError):
+        return False
+
+
+def _published_call_root(root, verified, inventory):
+    """Check call and output roots without scanning the published file trees."""
+    if not _published_directory(root,inventory):return False
+    try:
+        names=set()
+        with os.scandir(root) as entries:
+            for entry in entries:
+                inventory.check()
+                if entry.name not in verified or not entry.is_dir(follow_symlinks=False):return False
+                names.add(entry.name)
+        if names!=verified.keys():return False
+        for call in sorted(names):
+            inventory.check()
+            with os.scandir(root/call) as entries:
+                output=next(entries,None)
+                if (output is None or output.name!='outputs'
+                        or not output.is_dir(follow_symlinks=False) or next(entries,None) is not None):
+                    return False
+        return True
+    except OSError:
+        return False
 
 
 def _load_mount_facts(root, job, work, *, target_work=None, mounts=(), private=False,
@@ -846,7 +933,12 @@ def _load_mount_facts(root, job, work, *, target_work=None, mounts=(), private=F
     skill_binding=job.get('skill_binding') or {}
     skill_roots=({Path(skill_binding['root'])/item for item in skill_binding.get('items',[])}
         if protect_external_hardlinks else set())
+    accepted_identities=sources.get('material_identities',{})
     for source in dict.fromkeys([*inherited_sources,*protected_sources]):
+        if source in accepted_identities:
+            identity=accepted_identities[source]
+            protected.add(identity);strict.add(identity)
+            continue
         source=_exact(source)
         # Opt-in source validation at the actual effect boundary. Never follow
         # selected resources into unrelated/auth/writable trees, including when
@@ -927,6 +1019,8 @@ def _load_mount_facts(root, job, work, *, target_work=None, mounts=(), private=F
     input_mappings = [(Path(destination), source) for destination, source in mappings.items()
         if Path(destination).is_relative_to(target / 'inputs')]
     if input_mappings:_exact(work / 'inputs').mkdir(exist_ok=True)
+    input_mappings = _published_input_mappings(input_mappings,root=root,target=target,
+        sources=sources,inventory=inventory)
     project_aliases = (_project_readonly_aliases(job.get('project'), work, target, mappings, context=context,
         output_artifacts=output_artifacts,readonly_paths=readonly_paths)
         if job.get('role') == 'W' else [])
@@ -967,7 +1061,7 @@ def load_pi_mount_facts(root, job, work, *, protected_paths, source_facts,
         output_artifacts=output_artifacts,writable_output_mounts=writable_output_mounts)
 
 
-def mount_arguments_from_facts(facts):
+def mount_arguments_from_facts(facts, *, include_inputs=True):
     """Pure final readonly argv projection; no original or metadata is read."""
     mappings, target = facts['mappings'], facts['target']
     arguments = []
@@ -980,11 +1074,12 @@ def mount_arguments_from_facts(facts):
     # inputs tree leaves the already-bound dynamic publication roots intact.
     if input_mappings:
         arguments.extend(['--tmpfs', str(inputs)])
-        directories = {parent for destination, _ in input_mappings for parent in destination.parents
+        selected = input_mappings if include_inputs else ()
+        directories = {parent for destination, _ in selected for parent in destination.parents
             if parent != inputs and parent.is_relative_to(inputs)}
         for directory in sorted(directories, key=lambda path: (len(path.parts), str(path))):
             arguments.extend(['--dir', str(directory)])
-        for destination, source in sorted(input_mappings, key=lambda item: len(item[0].parts)):
+        for destination, source in sorted(selected, key=lambda item: len(item[0].parts)):
             arguments.extend(['--ro-bind', str(source), str(destination)])
         arguments.extend(['--remount-ro', str(inputs)])
     for source, destination in facts['project_aliases']:
@@ -1071,7 +1166,7 @@ def load_wrap_facts(root, job, work, *, context=None, selected_code=None,
         project_mounts=project_mounts, worker_policy=worker_policy, mounts=mounts)
 
 
-def wrap_from_facts(facts, argv):
+def wrap_from_facts(facts, argv, *, include_inputs=True):
     """Pure native argv assembly from this launch's freshly produced plan."""
     if facts['worker_policy'] is not None:
         from . import native_execution
@@ -1085,7 +1180,7 @@ def wrap_from_facts(facts, argv):
     controls = [program, '--unshare-user', '--unshare-pid', '--die-with-parent', '--bind', '/', '/', '--proc', '/proc',
         '--dev', '/dev',
         *facts['ancestors'], *facts['workspace'], *facts['project_mounts'],
-        *mount_arguments_from_facts(facts['mounts']),
+        *mount_arguments_from_facts(facts['mounts'], include_inputs=include_inputs),
         '--ro-bind', str(holder), str(holder)]
     return _BwrapCommand([*controls, '--', *argv], command_index=len(controls))
 

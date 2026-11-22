@@ -135,7 +135,7 @@ def _capture(root, job, record, *, inventory):
             for output in outputs:
                 history._validate_proof(root,output)
                 row=dict(source=str(root/output['snapshot']),
-                    path=f'inputs/parents/{job["step"]:03d}/artifacts/experiments/{call["call_id"]}/artifacts/{output["name"]}',
+                    path=c.managed_material_path(job,call['call_id'],output['name']),
                     size_bytes=output['size_bytes'])
                 materials.append(dict(name=c.material_name(work,row),
                     original={key:value for key,value in output.items() if key!='name'}))

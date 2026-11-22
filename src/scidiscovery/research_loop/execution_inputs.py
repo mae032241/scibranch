@@ -204,7 +204,7 @@ def _producer(root, material, *, source=None, controls_only=False):
                     material_path=material['path'], size_bytes=material['size_bytes'])
     parts = Path(material['path']).parts
     if (len(parts)<5 or parts[:2]!=('inputs','parents') or not parts[2].isdecimal()
-            or parts[3]!='artifacts'):
+            or (parts[3]!='artifacts' and originals.managed_material_parts(material['path']) is None)):
         raise ValueError('Scientific input needs an exact sealed instance original')
     step=int(parts[2])
     if step<=0 or parts[2]!=f'{step:03d}':

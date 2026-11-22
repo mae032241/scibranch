@@ -299,6 +299,113 @@ def test_full_renderer_special_suffixes_fit_same_contract(tmp_path,backend_name,
     assert size<=c.MAX_FIXED_RESPONSE_BYTES,(backend_name,scope,size)
 
 
+@pytest.mark.parametrize('scope',[
+    'first','same_wake','same_output_repair','same_work_repair','same_consultation',
+    'new_fragment','new_reentry','author',
+])
+@pytest.mark.parametrize('backend_name',['codex','protocol'])
+def test_assigned_objective_renderer_keeps_context_at_its_admitted_boundary(scope,backend_name):
+    """Exercise the real renderer with markers for task, deltas and work rules."""
+    import json
+    from scidiscovery.research_loop import backends,native
+    objective='fixture-original-objective'
+    job=dict(role='W',step=1,handoff_protocol=c.HANDOFF_PROTOCOL,advisory_scope_version=1,
+        native_role_instruction='fixture-ordinary-worker-guidance',
+        goal_text=objective,global_materials=[dict(path='inputs/global/objective.md')],
+        managed_execution_wait={})
+    task=c.response_instructions(job)
+    task.update({'global':dict(objective=job['global_materials'][0]['path']),
+        'fixture_task_marker':'fixture-complete-task'})
+    intent={};context=dict(budget_status=dict(fixture_notice='fixture-accepted-budget-notice'))
+    if scope.startswith('same_'):
+        intent['context_mode']='same_context'
+        context['remaining']={}
+    if scope=='same_wake':
+        intent['execution_wake']=dict(original='fixture-original-call')
+        context['wake_results']=dict(fixture_wake='fixture-wake-result')
+    elif scope in {'same_output_repair','same_work_repair'}:
+        field='output_repair' if scope=='same_output_repair' else 'work_repair'
+        intent[field]=dict(code='fixture-repair-code',diagnostic='fixture-repair-diagnostic')
+    elif scope=='same_consultation':
+        job['step']=3
+        intent['worker_continuation']=dict(mode='resume_requested',requester_step=1,advice_step=2)
+    elif scope.startswith('new_'):
+        intent.update(context_mode='new_context',continuation_kind=scope.removeprefix('new_'),
+            science_resume=dict(version=1,fixture_resume='fixture-frozen-resume'))
+    elif scope=='author':
+        intent.update(context_mode='new_context',continuation_kind='author_closeout')
+        context['author']=dict(facts='work/fixture-author-facts.json',limits=dict(fixture_author_limit=3))
+    backend=backends.selected(dict(native_backend=backend_name,
+        native_launcher_argv=['codex'] if backend_name=='codex' else ['independent'],
+        native_options={} if backend_name=='codex' else None),
+        schema_transport='prompt' if backend_name=='codex' else None)
+    prompt,instruction,schema=native.render_scientific_request(job,task,intent,
+        backend_name=backend_name,instruction_transport=backend.instruction_transport,**context)
+    delivered=instruction+'\n'+prompt if backend.instruction_transport=='developer' else prompt
+    has_task=scope=='first' or scope.startswith('new_')
+    assert ('\nTask: ' in prompt)==has_task
+    assert ('fixture-complete-task' in prompt)==has_task
+    assert (objective in prompt)==has_task
+    assert ('\nOriginal objective (' in prompt)==has_task
+    if not has_task:
+        assert 'science-task.json' not in prompt
+    assert 'fixture-accepted-budget-notice' in prompt
+    expected_schema=c.result_schema('W',c.HANDOFF_PROTOCOL,**c.response_options(job))
+    if scope=='author':
+        expected_schema['properties']['stage_intent']['enum']=['decision']
+    assert schema==expected_schema
+    if scope=='same_wake':
+        assert 'fixture-wake-result' in prompt
+    elif scope=='same_consultation':
+        assert f'inputs/parents/{intent["worker_continuation"]["advice_step"]:03d}/conclusion.json' in prompt
+    elif scope in {'same_output_repair','same_work_repair'}:
+        assert 'fixture-repair-code' in prompt and 'fixture-repair-diagnostic' in prompt
+        expected=native.OUTPUT_REPAIR_INSTRUCTION if scope=='same_output_repair' else native.WORK_REPAIR_INSTRUCTION
+        assert expected in prompt
+    elif scope.startswith('new_'):
+        assert json.dumps(intent['science_resume'],separators=(',',':')) in prompt
+    if scope=='author':
+        assert 'fixture-ordinary-worker-guidance' not in delivered
+        assert 'stage_response' not in delivered
+        assert c.response_instructions(job)['stage_response'] not in delivered
+        assert 'work/fixture-author-facts.json' in prompt
+        assert json.dumps(context['author']['limits'],separators=(',',':')) in prompt
+        assert 'stage_intent=decision' in prompt
+        assert 'return_control' not in prompt
+
+
+@pytest.mark.parametrize('scope',['formal_review','final_return','closeout','output_repair','work_repair'])
+def test_renderer_special_gates_keep_their_actual_schema_and_route_delta(scope):
+    from scidiscovery.research_loop import native
+    job=dict(role='A',step=1,handoff_protocol=c.HANDOFF_PROTOCOL,
+        native_role_instruction='fixture-role-guidance')
+    intent={};context={}
+    task=c.response_instructions(job)
+    if scope=='formal_review':
+        job['formal_review']=dict(subject='fixture-subject')
+        task=c.response_instructions(job)
+        task['review_instruction']='fixture-independent-review'
+    elif scope in {'closeout','final_return'}:
+        job['purpose']='closeout'
+        job['final_only']=scope=='final_return'
+        context['final_return']=scope=='final_return'
+        task=c.response_instructions(job)
+    else:
+        intent[scope]=dict(code='fixture-gated-repair',diagnostic='fixture-gated-diagnostic')
+    prompt,instruction,schema=native.render_scientific_request(job,task,intent,
+        backend_name='protocol',instruction_transport='prompt',**context)
+    assert schema==c.result_schema('A',c.HANDOFF_PROTOCOL,**c.response_options(job))
+    if scope=='formal_review':
+        assert instruction.startswith(task['review_instruction'])
+        assert 'fixture-role-guidance' not in prompt
+        assert set(schema['properties'])==set(task['final_response'])
+    elif scope in {'closeout','final_return'}:
+        assert job['final_only']==(schema['properties']['next_action']['enum']==['finish'])
+    else:
+        assert 'fixture-gated-repair' in prompt and 'fixture-gated-diagnostic' in prompt
+        assert (native.OUTPUT_REPAIR_INSTRUCTION if scope=='output_repair' else native.WORK_REPAIR_INSTRUCTION) in prompt
+
+
 @pytest.mark.parametrize('choice',[None,'', '   ',[],42])
 def test_protected_final_delivery_repairs_missing_explicit_candidate(tmp_path,choice):
     raw=tmp_path/'science-output.json'
@@ -340,6 +447,7 @@ def test_accepted_output_repair_keeps_original_diagnostic_but_checks_raw_identit
     from scidiscovery.research_loop import continuation
     root=tmp_path/'instance';prior=c.host_record(c.workspace(root,1))
     c.write(root/'jobs/001.json',dict(role='A'))
+    c.write(prior/'native-intent.json',dict(attempt=0,task_ref=c.record_ref(root/'jobs/001.json')))
     raw=prior/'science-output.json';c.write(raw,dict(scientific_result='Retained original'))
     outcome=dict(returncode=0,stop_reason=None,usage=dict(unknown_steps=[]),raw_ref=c.file_ref(raw))
     c.write(prior/'native-outcome.json',outcome)

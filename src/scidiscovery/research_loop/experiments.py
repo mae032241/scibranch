@@ -501,13 +501,13 @@ def _execution_feedback(result, *, accepted, observed, command, operation_starte
     scope=dict(kind='single_call',node='current')
     attempt=(accepted.get('native_attempt') or {}).get('number')
     if type(attempt) is int and attempt>=0:scope['attempt']=attempt
-    return dict(result,execution_facts=execution_facts.render(facts=[fact],scope=scope,
-        public_refs={call_id:dict(result=aliases)},coverage='accepted_scope'),
-        **(dict(research_note_hint='Optionally preserve a useful interpretation with exp note; consider putting the main point on the first line. No note is required for every result.')
-            if command in {'run','collect'} and operation_started and frozen is not None
-            and status in {'known_success','known_failed'}
-            and result.get('status') in {'known_success','known_failed','collected'} else {}),
-        adapter_report_interpretation='Adapter-reported scientific values are not independently verified. Execution success does not establish scientific validity.')
+    result=dict(result,execution_facts=execution_facts.render(facts=[fact],scope=scope,
+        public_refs={call_id:dict(result=aliases)},coverage='accepted_scope'))
+    if result.get('status')=='collected' and frozen is not None:
+        result['state']=frozen['status']
+    binding=accepted.get('mechanism_binding') or {}
+    if isinstance(binding.get('mechanism_ref'),str):result['mechanism_ref']=binding['mechanism_ref']
+    return result
 
 
 def _source_projection(config, accepted):
@@ -1376,8 +1376,7 @@ class Records:
                     raise ValueError('Worker declaration requires its original dispatch preflight')
                 binding=worker_research.check_binding(preflight_binding,self.config['scope'])
                 state=worker_research.validate_state(self._research_state,self.config['scope'])
-                row={key:value for key,value in binding['research_binding'].items()
-                    if key not in {'version','experiment_question'}}
+                row=worker_research.declaration_snapshot(binding,state['mechanisms'].get(binding['mechanism_ref']))
                 if state['mechanisms'].get(binding['mechanism_ref'])!=row:
                     raise ValueError('Prepared execution changed its accepted worker declaration')
                 return binding
@@ -2647,7 +2646,7 @@ def _cli_parser(*,configuration=True):
     choice=run.add_mutually_exclusive_group();choice.add_argument('--parent-plan');choice.add_argument('--new-plan',action='store_true')
     run.add_argument('--change-intent')
     research_choice=run.add_mutually_exclusive_group()
-    research_choice.add_argument('--mechanism')
+    research_choice.add_argument('--mechanism',help='Existing exact mechanism_ref, or a mechanism number from this task frozen catalog; reuses its accepted question and available criterion')
     research_choice.add_argument('--research',action=_ResearchFileArgument,help=RESEARCH_FILE_HELP)
     run.add_argument('arguments',nargs=argparse.REMAINDER,help='When declared by the selected executor, script arguments after --; passed as argv, never shell text')
     sub.add_parser('lineage-status')
@@ -2749,11 +2748,16 @@ def main(argv=None):
                 review=review_status(config)
                 if review['requested'] and review['enforced']:raise ReviewRequired(review['reason'])
                 previous=worker_research.load(config)
-                original=dict(path=str(records.root/'research'/f'{previous["revision"]+1:06d}.json'))
-                current=worker_research.evolve(previous,declared.get('declarations',[]),scope=config['scope'],original_ref=original)
+                current=worker_research.declare(config,previous,declared)
                 worker_research.publish(config,previous,current)
                 records.research_status(current)
-            print(json.dumps(dict(status='research_declared',accepted=False,research=worker_research.project(current)),allow_nan=False))
+            result=dict(status='research_declared',accepted=False,research=worker_research.project(current))
+            selected=declared.get('mechanism_ref')
+            if selected is None and len(declared.get('declarations',[]))==1:
+                selected=declared['declarations'][0]['mechanism_ref']
+            if selected in current['mechanisms'] and current['mechanisms'][selected]['status']=='active':
+                result['mechanism_ref']=selected
+            print(json.dumps(result,allow_nan=False))
             return 0
         adapter=load(config,path=args.config)
         if args.command in {'capabilities','describe'}:
@@ -2872,7 +2876,12 @@ def main(argv=None):
                 result=dict(result,note=' '.join(item for item in (result.get('note'),'Local execution ignores --parent-plan and --change-intent; no candidate parent or change semantics are declared.') if item))
             result=_run_view(result)
             code={'known_success':0,'known_failed':1}.get(result['status'],2)
-        elif args.command=='lineage-status':result=progress(config);code=0
+        elif args.command=='lineage-status':
+            result=progress(config)
+            optional={'candidate_id','evaluation_key','metric','direction','wall_seconds','parent_candidate'}
+            result['calls']=[{key:value for key,value in row.items() if value is not None or key not in optional}
+                for row in result['calls']]
+            code=0
         elif args.command=='retire':
             accepted_call_id=args.call_id
             config,adapter=original_adapter(config,args.call_id,'retire')
@@ -2955,8 +2964,7 @@ def main(argv=None):
         work=c.workspace(root,feedback_config['scope']['step']) if root is not None else Path(feedback_config['record_dir']).parent.parent
         feedback_work=work if root is not None else None
         result['feedback']=dict(version=1,budget=feedback.budget_hint(work),
-            review=review_feedback(feedback_config),
-            qualification='Execution metadata does not establish scientific or candidate qualification.')
+            review=review_feedback(feedback_config))
     except (_AdmissionBudgetRefused,common._AdmissionBudgetRefused) as error:
         _report_diagnostic(error)
         if args.command=='run' and accepted_call_id is None:

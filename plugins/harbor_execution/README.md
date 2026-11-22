@@ -99,7 +99,7 @@ The bridge publishes a recoverable submission receipt, then the Worker helper
 waits and queries that original call in the same W turn. Each short RPC releases
 the client, record-writer and Harbor dispatch locks before the helper waits,
 so other admitted calls can use the serial bridge slot. Helper segments default
-to 45 seconds. `--wait-seconds` accepts 0 through 300. Zero returns the receipt
+to 180 seconds. `--wait-seconds` accepts 0 through 300. Zero returns the receipt
 without experiment polling. Continue a pending receipt with
 `exp query --call-id <original-call-id>` while the host returns `poll_original`.
 An enforced review boundary returns control to W to close its current response.

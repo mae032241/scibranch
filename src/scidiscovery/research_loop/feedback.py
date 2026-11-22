@@ -51,7 +51,10 @@ def budget_hint(work):
     final = (value.get('current_work_boundary') == 'final_a_return'
              and value.get('final_response_allowance') == 'original_final_a_token_overrun_authorized'
              and value.get('target_kind') == 'final_a_token_target')
-    if any(not (final and key == fields[3] and key in value and value[key] is None)
+    token_fields = (fields[1], fields[3])
+    unlimited_tokens = all(key in value and value[key] is None for key in token_fields)
+    nullable = token_fields if unlimited_tokens else (fields[3],) if final else ()
+    if any(not (key in nullable and key in value and value[key] is None)
            and (not _finite(value.get(key)) or value[key] < 0) for key in fields):
         return unavailable
     target, reserve = value.get('target_state'), value.get('reserve_state')

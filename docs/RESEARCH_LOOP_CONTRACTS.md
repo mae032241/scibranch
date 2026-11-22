@@ -134,9 +134,10 @@ when it can change the research decision, without a mandatory full comparison cy
 
 New preparations freeze `research_strategy_version=3` and start with W. W can
 begin discovery with no candidate or mature hypothesis. During ordinary research,
-before a managed batch it declares a stable mechanism and `experiment_question={question,change_criterion}`
-through `--research JSON_FILE`:
-what it wants to learn and what observations would change the next step. Discovery,
+W registers or changes a mechanism through `--research JSON_FILE` and may record
+`experiment_question={question,change_criterion}`. Repeat a run with
+`--mechanism <mechanism_ref>` to use that exact active declaration. The accepted
+call retains the revision and any existing criterion. Discovery,
 representation search and implementation or optimizer diagnosis are valid purposes.
 Declarations can revise, merge, retire or resume exact identities within the same W
 session; a new hypothesis does not require a preliminary H or W handoff. Each call
@@ -464,9 +465,11 @@ conditional negative results and original locators. Full scientific originals an
 the complete candidate pool remain in their existing indexes; this view adds no
 independent database or execution permission.
 
-Evidence `ref` accepts this W's `artifacts/<exact relative path>` (also the
-producer's `experiments/<exact relative path>` for sealed experiment outputs), an exact
-listed implementation I ID, or an assigned exact `inputs/` locator. Artifact
+Evidence `ref` accepts this W's `artifacts/<exact relative path>`, an exact
+listed implementation I ID, or an assigned exact `inputs/` locator. For a
+managed output, join the returned `output_dir` and output name to cite the
+sealed original directly. The producer's `experiments/<exact relative path>`
+also identifies that original. Artifact
 references are retained as `inputs/history/nodes/<source>/<step>/artifacts/<path>`.
 The existing accepted node implementation inventory carries each exact public
 artifact path and size; publication and fork preserve its original file. Historical
@@ -707,7 +710,8 @@ Bounded delivery correction uses `--mechanism N`, taking the positive decimal
 number from its frozen task catalog. Control binds that number to the exact
 mechanism and H/W source; display labels never resolve identity. Refusals expose
 the fixed public reason and available numbers from the same admission calculation.
-Ordinary research uses live `--research JSON_FILE` declarations instead.
+Ordinary research can reuse an active declaration with
+`--mechanism <mechanism_ref>` after registering it through `--research JSON_FILE`.
 
 Scientific commitment and disposition lists have no fixed four-item or 128-mechanism
 capacity. Exact original identities, frozen catalog/focus, accepted-call consumption,
@@ -1315,7 +1319,7 @@ handoff explanation literally; existing task and call originals remain unchanged
 
 The exact frozen `same_turn_wait` / `scidiscovery.same-turn-wait.v1` execution
 capability enables the Harbor helper to poll in the same W turn. Each short RPC
-releases its locks before the next bounded wait. Segments default to 45 seconds
+releases its locks before the next bounded wait. Segments default to 180 seconds
 and accept `--wait-seconds 0..300`. Zero returns the recoverable receipt without
 polling. A pending segment continues with `exp query --call-id` in the same W
 turn while the host returns `poll_original`. The helper bounds its waits and
@@ -1331,6 +1335,15 @@ cannot acquire the slot, the helper preserves the preceding receipt and
 identifies the blocking submission separately when known. A new unpublished
 request has no submission reference. The helper collects and verifies a
 terminal observation before `consume_terminal`.
+The Worker CLI can group verified retained outputs under a single relative
+`output_dir` and include a bounded `output_preview` of the result or logs. A W
+woken by the host can receive verified result summaries in its next turn, with
+full results available through `work/execution-results.json`. The host keeps
+the original receipts and retained file identities.
+New tasks use `inputs/parents/<step>/experiments/<call_id>/outputs/` for
+historical managed outputs. Published node artifact and experiment roots can
+be mounted read-only for the assigned inputs. Task bindings and older frozen
+paths continue to resolve exact source files.
 
 New host-rendered Harbor configurations default to same-turn waiting when no
 boot-bound cutoff is needed or the container's boot matches the host's verified

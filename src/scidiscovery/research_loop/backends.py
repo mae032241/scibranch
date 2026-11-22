@@ -1732,7 +1732,7 @@ def participant_provider(binding):
 
 
 def _codex_notice_launch(backend, args, work, attempt, env, view_facts, context, *, diagnostic=None):
-    """Qualify only this internal hook in the exact final native namespace."""
+    """Qualify internal hooks with native controls, omitting scientific inputs."""
     from . import budget_notice, shared_input_views
     channel=dict(status='unavailable',reason='hook_preflight_unavailable')
     def report(error):
@@ -1743,10 +1743,10 @@ def _codex_notice_launch(backend, args, work, attempt, env, view_facts, context,
         helper=Path(work)/'work'/budget_notice.HELPER
         view_facts['mounts']['mappings'][str(helper)]=helper
         check=shared_input_views.wrap_from_facts(dict(view_facts,worker_policy=None),[sys.executable,str(helper),
-            '--work',str(work),'--attempt',str(attempt),'--check'])
+            '--work',str(work),'--attempt',str(attempt),'--check'],include_inputs=False)
         for probe_index in range(2):
             with shared_input_views.popen_arguments(check) as (argv,pass_fds):
-                timeout=min(3,context.remaining_seconds())
+                timeout=min(15,context.remaining_seconds())
                 try:
                     visible=subprocess.run(argv,cwd=work,env=env,stdin=subprocess.DEVNULL,
                         stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,pass_fds=pass_fds,timeout=timeout)
@@ -1776,10 +1776,11 @@ def _codex_notice_launch(backend, args, work, attempt, env, view_facts, context,
                 metadata_facts['mounts']['mappings'][str(native_config)]=Path(work)/'work'/budget_notice.EMPTY_CONFIG
         inventories=[]
         for invocation in (args,candidate):
-            metadata=shared_input_views.wrap_from_facts(metadata_facts,backend.hook_inventory_args(invocation,work))
+            metadata=shared_input_views.wrap_from_facts(metadata_facts,
+                backend.hook_inventory_args(invocation,work),include_inputs=False)
             with shared_input_views.popen_arguments(metadata) as (argv,pass_fds):
                 inventories.append(budget_notice.list_hooks(argv,work,env,pass_fds=pass_fds,
-                    timeout=min(5,context.remaining_seconds())))
+                    timeout=min(15,context.remaining_seconds())))
         try:budget_notice.validate_hook_trust(*inventories,declared,work)
         except ValueError as error:
             channel['reason']='hook_trust_unqualified'

@@ -1,4 +1,5 @@
 """Control-owned waiting for the original managed execution, not a native retry."""
+import json
 from pathlib import Path
 import time
 
@@ -8,6 +9,7 @@ from . import budget, contracts as c, execution, experiments as e, checkpoint, e
 
 POLL_SECONDS = 1.
 NAME = 'execution-wait.json'
+WAKE_PREVIEW_BYTES = 4096
 
 
 class ExecutionWaiting(Exception):
@@ -473,9 +475,32 @@ def wait_and_wake(root,step):
         time.sleep(POLL_SECONDS if remaining is None else min(POLL_SECONDS,max(0.,remaining)))
 
 
+def _wake_preview(root,prefix,status,result,outputs,*,max_bytes=WAKE_PREVIEW_BYTES):
+    """Read a few already verified public outputs for a single original call."""
+    from .worker_execution_bridge import _read_preview,_output_previews
+    row=dict(call_id=Path(prefix).name,status=status,result_path=prefix+'/result.json')
+    if len(json.dumps(result,ensure_ascii=False,separators=(',',':')).encode())<=768:
+        row['result']=result
+    def size(value):return len(json.dumps(value,ensure_ascii=False,separators=(',',':')).encode())
+    if max_bytes-size(row)<512:row.pop('result',None)
+    descriptors=[dict(name=item.name,path=item.local_path,size_bytes=item.size_bytes,
+        media_type=item.media_type) for item in outputs]
+    def read(item,limit,tail):
+        original=Path(item['path'])
+        if not original.is_relative_to(root):return None
+        return _read_preview(root,original.relative_to(root),item['size_bytes'],limit,tail=tail)
+    excerpts={item['name']:dict(text=item['text'],truncated=item['truncated'])
+        for item in _output_previews(descriptors,read,
+            lambda item,text,truncated:dict(name=item['name'],text=text,truncated=truncated),
+            failed=status=='known_failed',max_bytes=min(1500,max(0,max_bytes-size(row)-64)))}
+    if excerpts:row['output_dir']=prefix+'/outputs';row['preview']=excerpts
+    return row
+
+
 def wake_packet(root,job,intent):
     """Present verified scientific results to the original W, with bounded navigation."""
-    rows=[];work=c.workspace(root,job['step'])
+    root=Path(root).absolute();rows=[];work=c.workspace(root,job['step'])
+    inline=[];remaining=WAKE_PREVIEW_BYTES-128
     from . import shared_input_views
     shared_input_views.dynamic_root(root,work,'execution-results')
     from . import storage_policy as storage
@@ -500,12 +525,20 @@ def wake_packet(root,job,intent):
                 if c.read(c.regular(destination))!=result:raise e.IntegrityError('Execution wake public result changed')
             else:c.write(destination,result)
             outputs=[]
-            for item in e.scientific_outputs(config,observed):
+            descriptors=e.scientific_outputs(config,observed)
+            for item in descriptors:
                 inventory.entry();inventory.file(item.size_bytes)
                 target=prefix+'/outputs/'+item.name
                 outputs.append(dict(name=item.name,path=target))
             rows.append(dict(status=observed['status'],result=prefix+'/result.json',outputs=outputs,
                 **(dict(native_state=observed['native_state']) if 'native_state' in observed else {})))
+            if remaining>=256:
+                summary=_wake_preview(root,prefix,observed['status'],result,descriptors,max_bytes=remaining-1)
+                def size(row):return len(json.dumps(row,ensure_ascii=False,separators=(',',':')).encode())+1
+                if size(summary)>remaining:summary.pop('preview',None)
+                if size(summary)>remaining:summary.pop('result',None)
+                used=size(summary)
+                if used<=remaining:inline.append(summary);remaining-=used
             continue
         _,config=_config(root,job,accepted)
         e.verify_observation(observed,lambda item:Path(item['path']),interface=config['execution_interface'])
@@ -523,3 +556,4 @@ def wake_packet(root,job,intent):
             **(dict(native_state=observed['native_state']) if 'native_state' in observed else {})))
     c.write(work/'work/execution-results.json',dict(executions=rows,
         limitation='Original execution facts only; interpret their scientific meaning and limitations. Do not resubmit these executions.'))
+    return dict(executions=inline,omitted_count=len(rows)-len(inline)) if inline else None

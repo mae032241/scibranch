@@ -6,6 +6,7 @@ reproduction. Only the explicitly marked tests fork an inert bridge process.
 """
 import json
 import os
+from pathlib import Path
 import select
 import signal
 import subprocess
@@ -956,3 +957,223 @@ def test_followup_query_pending_receipt_retains_exact_known_call_and_both_refere
     assert response['result']['call_id']=='call-A'
     assert response['result']['submission_ref']=='S002'
     assert response['result']['original_submission_ref']=='S001'
+
+
+def display_receipt(tmp_path,*,status='collected',action='consume_terminal'):
+    work=tmp_path/'task';directory=work/'work/experiment';directory.mkdir(parents=True)
+    output_dir=work/'work/retained-experiments/call-A/outputs';output_dir.mkdir(parents=True)
+    outputs=[]
+    for name,text in [('result.json','{"metrics":{"score":0.8},"detail":"'+'r'*1100+'"}'),
+            ('execution-logs/stderr.txt','retained warning\n'),('execution-logs/stdout.txt','completed\n')]:
+        path=output_dir/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_text(text)
+        outputs.append(dict(name=name,path=str(path),size_bytes=len(text.encode()),
+            media_type='application/json' if name.endswith('.json') else 'text/plain',retention='retained_original'))
+    facts=dict(version=1,scope=dict(kind='single_call',node='current'),coverage='accepted_scope',
+        observed_calls=1,additional_calls=0,omitted_rows=0,calls=[dict(call_id='call-A',status='known_success',
+            native_state='succeeded',scientific_result='available',selected_code=dict(commit='a'*40),
+            navigation=dict(result=['work/retained-experiments/call-A/outputs/result.json']))])
+    response=dict(code=0,result=dict(status=status,call_id='call-A',submission_ref='S001',outputs=outputs,
+        execution_facts=facts,adapter_report_interpretation='duplicate',research_note_hint='duplicate',
+        engineering_check=dict(status='not_run',note='original_call_has_no_bound_engineering_check'),
+        handoff=dict(action=action,reason='original_terminal_verified',same_turn_wait=True,instruction='long original instruction')))
+    return directory,response
+
+
+def test_worker_stdout_compacts_validated_retained_receipt_without_mutating_host_bytes(tmp_path):
+    directory,response=display_receipt(tmp_path)
+    request=dict(submission_ref='S001',arguments=['collect','--call-id','call-A'])
+    original=bridge._encoded(request);bridge._publish(directory/'submit.json',original)
+    host=dict(response,request=request,submission_ref='S001')
+    host_bytes=bridge._encoded(host);bridge._publish(directory/'response.json',host_bytes)
+    accepted=bridge._await_response(directory,request,original,bridge.time.monotonic()+1)
+    before=json.loads(json.dumps(accepted))
+    shown=bridge._stdout_result(accepted,directory)
+    assert shown['output_dir']=='work/retained-experiments/call-A/outputs'
+    assert shown['outputs']==[dict(name=item['name'],size_bytes=item['size_bytes']) for item in response['result']['outputs']]
+    assert shown['state']=='known_success' and shown['native_state']=='succeeded'
+    assert shown['code_commit']=='a'*40
+    assert 'execution_facts' not in shown and 'engineering_check' not in shown
+    assert 'research_note_hint' not in shown and 'adapter_report_interpretation' not in shown
+    assert shown['submission_ref']=='S001' and shown['handoff']['action']=='consume_terminal'
+    assert len(shown['output_preview'][0]['text'])>=900
+    assert any('retained warning' in item['text'] for item in shown['output_preview'])
+    assert len(bridge._encoded(shown))<2500
+    assert str(tmp_path) not in json.dumps(shown)
+    assert accepted==before and (directory/'response.json').read_bytes()==host_bytes
+
+
+@pytest.mark.parametrize('change',['foreign_workspace','legacy_public_run','relative_path','traversal_name','invalid_call','unexpected_field'])
+def test_worker_stdout_never_invents_retained_alias_for_unsupported_layout(tmp_path,change):
+    directory,response=display_receipt(tmp_path)
+    result=response['result'];output=result['outputs'][0]
+    if change=='foreign_workspace':output['path']=str(tmp_path/'other'/output['name'])
+    elif change=='legacy_public_run':output['path']=str(tmp_path/'runs/model_run1.pkl')
+    elif change=='relative_path':output['path']='work/retained-experiments/call-A/outputs/result.json'
+    elif change=='traversal_name':output['name']='../result.json'
+    elif change=='invalid_call':result['call_id']='../call-A'
+    else:output['new_receipt_field']='preserve me'
+    before=json.loads(json.dumps(response))
+    shown=bridge._stdout_result(response,directory)
+    assert shown['outputs']==result['outputs']
+    assert 'output_dir' not in shown and 'output_preview' not in shown
+    assert response==before
+
+
+@pytest.mark.parametrize('unsafe',['file_link','directory_link','fifo','missing','size_mismatch','binary','parent'])
+def test_bounded_public_preview_refuses_unsafe_or_unusable_paths(tmp_path,unsafe):
+    public=tmp_path/'public';public.mkdir();target=public/'log.txt';text=b'public log\n'
+    target.write_bytes(text);relative='public/log.txt';size=len(text)
+    if unsafe=='file_link':
+        target.unlink();target.symlink_to(tmp_path/'other.txt');(tmp_path/'other.txt').write_bytes(text)
+    elif unsafe=='directory_link':
+        target.unlink();public.rmdir();(tmp_path/'other').mkdir();(tmp_path/'other/log.txt').write_bytes(text)
+        public.symlink_to(tmp_path/'other',target_is_directory=True)
+    elif unsafe=='fifo':target.unlink();os.mkfifo(target)
+    elif unsafe=='missing':target.unlink()
+    elif unsafe=='size_mismatch':size+=1
+    elif unsafe=='binary':target.write_bytes(b'\x00'*size)
+    else:relative='../public/log.txt'
+    assert bridge._read_preview(tmp_path,relative,size,100) is None
+
+
+def test_public_preview_bounds_large_malformed_logs_and_retains_fallback_path(tmp_path):
+    directory,response=display_receipt(tmp_path)
+    item=response['result']['outputs'][0];path=directory.parent.parent/'work/retained-experiments/call-A/outputs/result.json'
+    path.write_bytes(b'{malformed '+b'x'*100_000);item['size_bytes']=path.stat().st_size
+    shown=bridge._stdout_result(response,directory)
+    preview=shown['output_preview'][0]
+    assert preview['path']==shown['output_dir']+'/result.json'
+    assert preview['text'].startswith('{malformed ') and preview['truncated'] is True
+    assert len(bridge._encoded(shown))<2500
+    assert path.stat().st_size==100_011
+
+
+def test_public_preview_can_read_bounded_tail_without_changing_original(tmp_path):
+    data=b'old prefix\n'+b'x'*10_000+b'final diagnostic\n';path=tmp_path/'log.txt';path.write_bytes(data)
+    observed=bridge._read_preview(tmp_path,'log.txt',len(data),64,tail=True)
+    assert observed is not None and observed[0].endswith('final diagnostic\n') and observed[1] is True
+    assert len(observed[0].encode())==64 and path.read_bytes()==data
+
+
+def test_worker_stdout_does_not_preview_pending_or_exceptional_handoffs(tmp_path):
+    directory,response=display_receipt(tmp_path,action='reconcile_or_stop')
+    response['result']['handoff'].update(reason='original_terminal_unverified',instruction='Keep exact exceptional instruction')
+    shown=bridge._stdout_result(response,directory)
+    assert 'output_preview' not in shown
+    assert shown['handoff']==response['result']['handoff']
+    assert 'execution_facts' in shown
+
+
+def test_worker_stdout_preserves_failure_diagnostics_when_deduplicating_facts(tmp_path):
+    directory,response=display_receipt(tmp_path)
+    row=response['result']['execution_facts']['calls'][0]
+    row.update(status='known_failed',native_state='failed',scientific_result='invalid',
+        public_error=dict(code='solver_failed',diagnostic='Exact useful failure',returncode=7))
+    response['result'].update(diagnostic=dict(path='work/experiment/diagnostics/D1.json'),
+        engineering_check=dict(status='unknown',note='accepted_engineering_check_has_no_verified_outcome'))
+    shown=bridge._stdout_result(response,directory)
+    assert shown['state']=='known_failed' and shown['native_state']=='failed' and shown['returncode']==7
+    assert shown['public_error']==row['public_error'] and shown['scientific_result_status']=='invalid'
+    assert shown['diagnostic']==response['result']['diagnostic']
+    assert shown['engineering_check']==response['result']['engineering_check']
+
+
+@pytest.mark.parametrize('status',['research_note_recorded','caller_error','unknown'])
+def test_worker_stdout_removes_note_interpretation_only_from_acknowledgement(tmp_path,status):
+    response=dict(code=0,result=dict(status=status,interpretation='preserve except note ack',
+        note='authored note or diagnostic',diagnostic=dict(path='work/experiment/diagnostics/D1.json')))
+    shown=bridge._stdout_result(response,tmp_path)
+    assert ('interpretation' in shown)==(status!='research_note_recorded')
+    assert shown['note']==response['result']['note'] and shown['diagnostic']==response['result']['diagnostic']
+
+
+def ordinary_display_feedback():
+    return dict(version=1,qualification='duplicate',review=dict(requested=False,enforced=False,reason=None,
+        inflight_usage_unknown=True,research_wall_deadline=dict(boot_id='boot-A',at_boottime=1100.)),
+        budget=dict(status='observed_advice',observed_at=1.,inflight_usage_unknown=True,
+            target_state='within',reserve_state='within',review_request=dict(requested=False,reason=None,enforced=False),
+            notification_channel=dict(status='unavailable',reason='not_preflighted')))
+
+
+@pytest.mark.parametrize('case',['ordinary','no_wall','wrong_boot','requested','unknown_review','notice','unknown_field','zero_wait'])
+def test_worker_stdout_suppresses_only_consumed_normal_feedback(monkeypatch,tmp_path,case):
+    from scidiscovery.research_loop import budget
+    feedback=ordinary_display_feedback()
+    if case=='no_wall':feedback['review'].pop('research_wall_deadline')
+    elif case=='wrong_boot':feedback['review']['research_wall_deadline']['boot_id']='other-boot'
+    elif case=='requested':feedback['review'].update(requested=True,enforced=True,reason='review_deadline_reached')
+    elif case=='unknown_review':feedback['review'].update(requested=None,reason='current_review_observation_unavailable')
+    elif case=='notice':feedback['budget']['notice']=dict(action='return_control',reason='real_notice')
+    elif case=='unknown_field':feedback['review']['new_field']='preserve me'
+    response=dict(code=0,result=dict(status='running',call_id='call-A',feedback=feedback,
+        handoff=dict(action='poll_original',reason='same_turn_wait',same_turn_wait=True)))
+    original=json.loads(json.dumps(response))
+    monkeypatch.setattr(budget,'clock_stamp',lambda:dict(boot_id='boot-A',at_boottime=1000.))
+    shown=bridge._stdout_result(response,tmp_path,consume_wall=case!='zero_wait')
+    assert ('feedback' not in shown)==(case=='ordinary')
+    assert 'host-private-boot' not in json.dumps(shown)
+    assert response==original
+
+
+def test_worker_helper_help_uses_default_wait_constant(monkeypatch,tmp_path,capsys):
+    monkeypatch.setattr(bridge,'CLIENT_WAIT_SECONDS',180.)
+    assert bridge.main(['--submission-directory',str(tmp_path),'help','query'])==0
+    shown=json.loads(capsys.readouterr().out)
+    assert 'default to 180 seconds' in shown['helper_wait']
+
+
+def test_long_output_list_reserves_complete_generic_media_result_preview(tmp_path):
+    directory,response=display_receipt(tmp_path)
+    output=response['result']['outputs'][0];path=Path(output['path'])
+    text='{"value":"'+'r'*1050+'"}'
+    path.write_text(text);output.update(size_bytes=len(text.encode()),media_type='application/octet-stream')
+    assert output['size_bytes']==1062
+    for index in range(22):
+        name=f'artifact-{index:02d}-'+('x'*50)+'.bin'
+        response['result']['outputs'].append(dict(name=name,path=str(path.parent/name),size_bytes=1024,
+            media_type='application/octet-stream',retention='retained_original'))
+    original=json.loads(json.dumps(response))
+    shown=bridge._stdout_result(response,directory)
+    assert 0<shown['outputs_omitted_count']<25
+    assert shown['outputs_omitted_count']+len(shown['outputs'])==25
+    assert {item['name'] for item in shown['outputs']}>={
+        'result.json','execution-logs/stderr.txt','execution-logs/stdout.txt'}
+    assert shown['output_preview'][0]['text']==text
+    assert shown['output_preview'][0]['truncated'] is False
+    assert len(bridge._encoded(shown))<2500
+    assert response==original and path.read_text()==text
+
+
+def test_failed_stdout_preview_retains_final_error_after_serialized_truncation(tmp_path):
+    directory,response=display_receipt(tmp_path)
+    response['result']['execution_facts']['calls'][0].update(status='known_failed',native_state='failed',returncode=7)
+    item=response['result']['outputs'][1];path=Path(item['path'])
+    data=('earlier output\n'+'\\\"'*10_000+'\nFINAL SOLVER ERROR\n').encode()
+    path.write_bytes(data);item.update(size_bytes=len(data),media_type='application/octet-stream')
+    shown=bridge._stdout_result(response,directory)
+    preview=shown['output_preview'][0]
+    assert preview['path'].endswith('/execution-logs/stderr.txt')
+    assert preview['text'].endswith('FINAL SOLVER ERROR\n') and preview['truncated'] is True
+    assert len(bridge._encoded(shown['output_preview']))<=1500
+    assert shown['returncode']==7 and path.read_bytes()==data
+
+
+def test_stdout_precedes_ordinary_text_and_generic_media_binary_is_rejected(tmp_path):
+    (tmp_path/'ordinary.txt').write_text('ordinary text')
+    (tmp_path/'stdout.txt').write_text('stdout first\n')
+    (tmp_path/'result.json').write_bytes(b'looks textual\xff')
+    outputs=[dict(name=name,size_bytes=(tmp_path/name).stat().st_size,
+        media_type='application/octet-stream' if name!='ordinary.txt' else 'text/plain')
+        for name in ['ordinary.txt','result.json','stdout.txt']]
+    previews=bridge._stdout_preview(tmp_path,'.',outputs)
+    assert [Path(item['path']).name for item in previews]==['stdout.txt','ordinary.txt']
+
+
+def test_legal_utf8_preview_handles_bounded_character_edges_and_rejects_bad_bytes(tmp_path):
+    path=tmp_path/'log.txt';data=('é'*40+'\nfinal error\n').encode();path.write_bytes(data)
+    prefix=bridge._read_preview(tmp_path,'log.txt',len(data),17)
+    tail=bridge._read_preview(tmp_path,'log.txt',len(data),18,tail=True)
+    assert prefix==('é'*8,True)
+    assert tail is not None and tail[0].endswith('final error\n')
+    path.write_bytes(b'ordinary prefix\xff')
+    assert bridge._read_preview(tmp_path,'log.txt',path.stat().st_size,100) is None

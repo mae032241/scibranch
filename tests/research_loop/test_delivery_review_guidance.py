@@ -88,6 +88,10 @@ def test_prepared_current_preserves_worker_led_roles(tmp_path,role,backend_name)
     assert job['research_strategy_version']==c.settings(root)['research_strategy_version']==3
     assert job['native_role_instruction']==guidance.ADVISORY_WORKER_FIRST[role]
     assert prompt.count(guidance.ADVISORY_WORKER_FIRST[role])==1
+    assert job['goal_text'] in prompt
+    if 'question' in task:
+        assert json.dumps(task['question'],ensure_ascii=False) in prompt
+    assert 'Read science-task.json' not in prompt
     if role=='A':
         assert schema['properties']['next_action']['enum']==['continue_w']
     if role=='W':
@@ -126,6 +130,11 @@ def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backen
     prompt,instruction,schema=native.render_scientific_request(first,task,{},
         backend_name=backend_name,instruction_transport='prompt')
     assert first.get('purpose') is None and not first.get('final_only')
+    assert task['parents'][0]['role']=='W'
+    assert json.dumps(task['parents'][0]['summary'],ensure_ascii=False) in prompt
+    assert task['parents'][0]['scientific_result']
+    assert task['parents'][0]['conclusion'] in prompt
+    assert 'Inspect the decisive evidence originals' in prompt
     assert guidance.purpose(first)=='delivery_review'
     assert 'evidence_return' not in task
     assert {'scientific_result','limitations'}<=set(schema['required'])

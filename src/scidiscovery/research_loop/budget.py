@@ -3050,7 +3050,7 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
             wall_deadline=wall_worker)
         if notice is not None:notices[dimension]=notice
     if notices and not (ordinary_w or author or final_return is not None):
-        hint['instruction'] += ' '+' '.join(notice['text'] for notice in notices.values())
+        hint['instruction'] += ' See closeout_notices for the current action.'
     progress_notice=budget_notice.worker_progress_notice(job,intent,active_seconds=duration,
         target_seconds=targets['max_seconds'] if targets else None,
         fragment_enabled=fragment_enabled,
@@ -3065,7 +3065,7 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
         hint['direction_review']=direction_review
         hint['target_state']='reached'
         notices['review']=budget_notice.worker_direction_notice(direction_review)
-        hint['instruction']=notices['review']['text']
+        hint['instruction']='Return for the requested direction review. See closeout_notices.'
     if review.get('research_investment') is not None:
         hint['research_investment']=review['research_investment']
     if review.get('investment_notice'):

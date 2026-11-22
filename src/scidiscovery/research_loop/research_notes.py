@@ -127,7 +127,7 @@ def render(records, *, scope, public_refs, unavailable_notes=(), max_bytes=MAX_B
         omitted_rows=len(diagnostics),notes=rows,unavailable_notes=diagnostics,
         unavailable_note_count=len(diagnostics),coverage='partial' if diagnostics else 'accepted_scope',
         revision_coverage='partial' if diagnostics else 'complete',
-        navigation=[],interpretation=INTERPRETATION)
+        navigation=[])
     return fit_view(value,max_bytes=max_bytes)
 
 
@@ -168,8 +168,7 @@ def combine(previous,current,*,scope,source_cutoff,node_count,navigation,max_byt
     value=dict(version=VERSION,scope=_scope(scope),source_cutoff=source_cutoff,
         node_count=node_count,note_count=0,omitted_rows=0,notes=[],unavailable_notes=[],
         unavailable_note_count=0,coverage='accepted_scope',revision_coverage='complete',
-        navigation=list(dict.fromkeys(path for item in navigation if (path:=_locator(item)) is not None)),
-        interpretation=INTERPRETATION)
+        navigation=list(dict.fromkeys(path for item in navigation if (path:=_locator(item)) is not None)))
     computed=False
     for document in (previous,current):
         if not isinstance(document,dict) or document.get('version')!=VERSION:
@@ -372,7 +371,7 @@ def refresh_navigation(config,*,note_id):
 
 def _acknowledgement(value):
     return dict(status='research_note_recorded',note_id=value['note_id'],
-        call_id=value['call_id'],note=value['public'],interpretation=INTERPRETATION)
+        call_id=value['call_id'],note=value['public'])
 
 
 def recover(config,*,note_id,call_id,binding):

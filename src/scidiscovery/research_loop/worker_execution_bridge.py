@@ -28,7 +28,7 @@ MAX_REQUEST_BYTES = 64_000
 SUBMISSION_DIRECTORY = 'work/experiment'
 SUBMISSION_REF = re.compile(r'S[0-9]{3,6}\Z')
 WAIT_SECONDS = 3600
-CLIENT_WAIT_SECONDS = 45.
+CLIENT_WAIT_SECONDS = 180.
 MAX_CLIENT_WAIT_SECONDS = 300.
 CLIENT_RECEIPT_SECONDS = 5.
 COMMANDS = frozenset({'capabilities','describe','compile','run','lineage-status',
@@ -110,8 +110,8 @@ def _arguments(arguments, work, config=None):
             raise CallerError('Check required options with exp help <command>; separate scientific script arguments with --.')
         value=tokens[1] if inline else arguments[index+1]
         if option=='--mechanism' and arguments[0] in {'run','compile'}:
-            if re.fullmatch(r'[1-9][0-9]*',value) is None:
-                raise CallerError('Use the exact positive decimal mechanism number from the frozen public catalog.')
+            if not value or any(character.isspace() or ord(character)<32 or ord(character)==127 for character in value):
+                raise CallerError('Use an exact existing mechanism_ref or a positive decimal number from the frozen public catalog.')
         if option in PATH_OPTIONS:
             path=research_file_argument(value) if option=='--research' else Path(value)
             if not path.is_absolute():path=work/path
@@ -1404,7 +1404,8 @@ def client(directory, arguments, *, wait_seconds=None, same_turn_wait=False):
             return _wall_closeout(response,call_id)
         if unpublished:return response
         response=next_response
-        if wall_deadline is None:wall_deadline=_research_wall_deadline(response['result'])
+        if wall_deadline is None:
+            wall_deadline=_research_wall_deadline(response['result'])
         response['result']=dict(response['result'],
             **({} if 'call_id' in response['result'] else dict(call_id=call_id)),
             **(dict(original_submission_ref=original_ref) if isinstance(original_ref,str) else {}))
@@ -1418,9 +1419,256 @@ def client(directory, arguments, *, wait_seconds=None, same_turn_wait=False):
     return response
 
 
+def _stdout_workspace(directory):
+    """The helper's exact task workspace; never infer it from result paths."""
+    try:
+        directory=Path(directory).absolute();work=directory.parent.parent
+        if directory!=work/SUBMISSION_DIRECTORY or work.resolve()!=work or directory.resolve()!=directory:
+            return None
+        return work
+    except (OSError,ValueError,TypeError):return None
+
+
+def _stdout_outputs(result,work):
+    """Compact only host-published outputs in this exact task's retained slot."""
+    call_id=result.get('call_id');outputs=result.get('outputs')
+    if (work is None or not isinstance(call_id,str)
+            or re.fullmatch(r'[A-Za-z0-9._-]{1,200}',call_id) is None
+            or call_id in {'.','..'} or not isinstance(outputs,list) or not outputs):return None
+    prefix=Path('work/retained-experiments')/call_id/'outputs';names=set();compact=[]
+    for item in outputs:
+        if (not isinstance(item,dict) or set(item)-{'name','path','media_type','size_bytes','retention'}
+                or not isinstance(item.get('name'),str) or type(item.get('size_bytes')) is not int
+                or item['size_bytes']<0 or item.get('retention')!='retained_original'):return None
+        name=item['name'];relative=Path(name)
+        if (not name or relative.is_absolute() or relative.as_posix()!=name
+                or any(part in {'.','..'} for part in name.split('/')) or '\\' in name
+                or any(ord(char)<32 or ord(char)==127 for char in name)
+                or name in names or item.get('path')!=str(work/prefix/relative)):return None
+        names.add(name);compact.append(dict(name=name,size_bytes=item['size_bytes']))
+    result['output_dir']=prefix.as_posix();result['outputs']=compact
+    return outputs
+
+
+def _read_preview(work,relative,size_bytes,max_bytes,*,tail=False):
+    """Optionally read one bounded ordinary public file, without following links."""
+    fd=None
+    try:
+        raw_relative=os.fspath(relative);relative=Path(raw_relative)
+        if (relative.is_absolute() or not relative.parts or len(relative.parts)>20
+                or len(relative.as_posix().encode('utf-8'))>1024
+                or relative.as_posix()!=raw_relative or '\\' in raw_relative
+                or any(part in {'','.','..'} for part in relative.parts)
+                or type(size_bytes) is not int or size_bytes<0
+                or type(max_bytes) is not int or not 0<max_bytes<=2200):return None
+        fd=os.open(work,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        for part in relative.parts[:-1]:
+            child=os.open(part,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
+            os.close(fd);fd=child
+        child=os.open(relative.name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
+        os.close(fd);fd=child
+        before=os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode) or before.st_size!=size_bytes:return None
+        if tail:os.lseek(fd,max(0,before.st_size-max_bytes),os.SEEK_SET)
+        raw=os.read(fd,max_bytes+1);after=os.fstat(fd)
+        if ((before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns)
+                !=(after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns)):return None
+        raw=raw[:max_bytes]
+        # A bounded slice may cut one UTF-8 character, but malformed bytes
+        # within that slice must never become an apparently textual original.
+        if tail and before.st_size>max_bytes:
+            offset=0
+            while offset<min(3,len(raw)) and raw[offset]&0xc0==0x80:offset+=1
+            raw=raw[offset:]
+        if tail or before.st_size<=max_bytes:text=raw.decode('utf-8')
+        else:
+            import codecs
+            text=codecs.getincrementaldecoder('utf-8')().decode(raw,final=False)
+        if not text or any((ord(char)<32 and char not in '\n\r\t') or 127<=ord(char)<160 for char in text):return None
+        return text,before.st_size>len(text.encode('utf-8'))
+    except (OSError,ValueError,TypeError,UnicodeError):return None
+    finally:
+        if fd is not None:os.close(fd)
+
+
+def _preview_kind(name):
+    """Use exact public filenames, never a provider's generic media label."""
+    basename=Path(name).name
+    if basename=='result.json':return 'result'
+    if basename in {'stderr','stderr.txt','stderr.log'}:return 'stderr'
+    if basename in {'stdout','stdout.txt','stdout.log'}:return 'stdout'
+    return 'text'
+
+
+def _output_previews(outputs,read,render,*,failed=False,max_bytes=1500):
+    """Shared, serialized-byte-bounded handoff of verified public text slices."""
+    previews=[];remaining=min(2200,max(0,max_bytes))-2;attempts=0
+    order=({'stderr':0,'result':1,'stdout':2,'text':3} if failed else
+        {'result':0,'stderr':1,'stdout':2,'text':3})
+    for item in sorted(outputs,key=lambda item:order[_preview_kind(item['name'])]):
+        name=item['name'];kind=_preview_kind(name)
+        if len(previews)>=3 or attempts>=6 or remaining<100:break
+        if (len(name.encode('utf-8'))>512 or len(Path(name).parts)>16
+                or kind=='text' and (not name.endswith(('.txt','.log'))
+                    or item.get('media_type') not in {None,'text/plain','application/json'})):continue
+        attempts+=1;tail=kind!='result'
+        limit=min(1100 if kind=='result' or failed and kind=='stderr' else 400,remaining)
+        observed=read(item,limit,tail)
+        if observed is None:continue
+        text,truncated=observed;preview=render(item,text,truncated)
+        size=len(_encoded(preview))+1
+        while size>remaining and text:
+            length=len(text)*3//4
+            text=text[-length:] if tail and length else text[:length]
+            preview=render(item,text,True);size=len(_encoded(preview))+1
+        if not text or size>remaining:continue
+        previews.append(preview);remaining-=size
+    return previews
+
+
+def _stdout_preview(work,output_dir,outputs,*,failed=False,max_bytes=1500):
+    """Result prefixes and log tails, using the shared legal-text rule."""
+    return _output_previews(outputs,
+        lambda item,limit,tail:_read_preview(work,Path(output_dir)/item['name'],item['size_bytes'],limit,tail=tail),
+        lambda item,text,truncated:dict(path=(Path(output_dir)/item['name']).as_posix(),text=text,truncated=truncated),
+        failed=failed,max_bytes=max_bytes)
+
+
+def _stdout_output_space(result,*,preview_bytes=1500):
+    """Reserve result/log space before a long list can consume the receipt."""
+    outputs=result['outputs'];available=2500-preview_bytes-32
+    if len(_encoded(result))<=available:return
+    important=[item for item in outputs if _preview_kind(item['name'])!='text']
+    ordinary=[item for item in outputs if _preview_kind(item['name'])=='text']
+    if not ordinary:return
+    result['outputs']=important
+    result['outputs_omitted_count']=len(ordinary)
+    remaining=available-len(_encoded(result))
+    for item in ordinary:
+        size=len(_encoded(item))+1
+        if remaining<size:break
+        important.append(item)
+        result['outputs_omitted_count']-=1
+        remaining-=size
+    if result['outputs_omitted_count']==0:result.pop('outputs_omitted_count')
+
+
+def _stdout_execution_facts(result):
+    """Remove only a complete single-call view whose remaining facts are kept."""
+    facts=result.get('execution_facts')
+    if (not isinstance(facts,dict) or not isinstance(facts.get('scope'),dict)
+            or facts['scope'].get('kind')!='single_call'
+            or facts.get('coverage')!='accepted_scope' or facts.get('observed_calls')!=1
+            or facts.get('additional_calls')!=0 or facts.get('omitted_rows')!=0
+            or not isinstance(facts.get('calls'),list) or len(facts['calls'])!=1):return
+    row=facts['calls'][0]
+    if not isinstance(row,dict) or row.get('call_id')!=result.get('call_id'):return
+    if ('diagnostic' in facts or set(row)-{'call_id','status','observation_basis','scientific_result',
+            'native_attempt','native_state','selected_code','public_error','returncode','navigation',
+            'navigation_availability','result_access'}):return
+    for key in ('native_state','returncode'):
+        if key in row and key in result and row[key]!=result[key]:return
+    if (isinstance(row.get('selected_code'),dict) and 'code_commit' in result
+            and row['selected_code'].get('commit')!=result['code_commit']):return
+    from .managed_wait import _handoff_state
+    status=row.get('status')
+    handoff=result.get('handoff');handoff=handoff if isinstance(handoff,dict) else {}
+    terminal=(result.get('status')=='collected'
+        and handoff.get('action')=='consume_terminal'
+        and status in {'known_success','known_failed'})
+    if (status=='unknown' or not terminal
+            and _handoff_state(result.get('state',result.get('status')))!=status):return
+    navigation=row.get('navigation',{})
+    if not isinstance(navigation,dict) or set(navigation)-{'result'}:return
+    aliases=navigation.get('result',[])
+    if not isinstance(aliases,list):return
+    if aliases:
+        output_dir=result.get('output_dir');outputs=result.get('outputs')
+        if not isinstance(output_dir,str) or not isinstance(outputs,list):return
+        paths={output_dir+'/'+item['name'] for item in outputs}
+        if any(alias not in paths for alias in aliases):return
+    if isinstance(row.get('public_error'),dict):
+        if 'public_error' in result and result['public_error']!=row['public_error']:return
+        result.setdefault('public_error',row['public_error'])
+        if 'returncode' in row['public_error']:result.setdefault('returncode',row['public_error']['returncode'])
+    if terminal:result.setdefault('state',status)
+    for key in ('native_state','returncode'):
+        if key in row:result.setdefault(key,row[key])
+    if isinstance(row.get('selected_code'),dict):
+        commit=row['selected_code'].get('commit')
+        if isinstance(commit,str):result.setdefault('code_commit',commit)
+        if isinstance(row['selected_code'].get('entry'),str):result.setdefault('code_entry',row['selected_code']['entry'])
+    if row.get('scientific_result') in {'missing','invalid','unavailable'}:
+        result.setdefault('scientific_result_status',row['scientific_result'])
+    result.pop('execution_facts')
+
+
+def _stdout_routine_feedback(feedback):
+    """Unknown advice, requested reviews and extra notice fields stay visible."""
+    if set(feedback)-{'version','review','budget'}:return False
+    review=feedback.get('review');budget=feedback.get('budget')
+    if (not isinstance(review,dict) or set(review)-{'requested','enforced','reason','inflight_usage_unknown'}
+            or review.get('requested') is not False or review.get('reason') is not None
+            or type(review.get('enforced')) is not bool):return False
+    fields={'status','observed_at','inflight_usage_unknown','shared_observed_tokens_remaining_upper_bound',
+        'shared_active_seconds_remaining','current_work_observed_tokens_remaining_upper_bound',
+        'current_work_active_seconds_available','target_state','reserve_state','review_request',
+        'scope','notification_channel'}
+    if (not isinstance(budget,dict) or set(budget)-fields or budget.get('status')!='observed_advice'
+            or budget.get('target_state')!='within' or budget.get('reserve_state')!='within'
+            or budget.get('review_request')!=dict(requested=False,reason=None,enforced=False)):return False
+    channel=budget.get('notification_channel')
+    return (isinstance(channel,dict) and not set(channel)-{'status','mechanism','reason','limitation'}
+        and (channel.get('status')=='available' and channel.get('mechanism') in {'codex_post_tool_use','pi_tool_result'}
+            or channel.get('status')=='unavailable' and channel.get('reason')=='not_preflighted'))
+
+
+def _stdout_result(response,directory,*,consume_wall=False):
+    """A disposable Worker display, after the exact client receipt is accepted."""
+    result=json.loads(json.dumps(response['result'],ensure_ascii=False,allow_nan=False))
+    result.pop('adapter_report_interpretation',None);result.pop('research_note_hint',None)
+    if result.get('status')=='research_note_recorded':result.pop('interpretation',None)
+    if result.get('engineering_check')==dict(status='not_run',note='original_call_has_no_bound_engineering_check'):
+        result.pop('engineering_check')
+    feedback=result.get('feedback')
+    if isinstance(feedback,dict):
+        # Retire ordinary advice only when this bounded helper has consumed an
+        # exact same-boot wall cutoff. Invalid and unknown feedback stays visible.
+        handoff=result.get('handoff');handoff=handoff if isinstance(handoff,dict) else {}
+        recovery=result.get('recovery');recovery=recovery if isinstance(recovery,dict) else {}
+        wall_consumed=(consume_wall and isinstance(result.get('call_id'),str)
+            and (handoff.get('same_turn_wait') is True or recovery.get('same_turn_wait') is True)
+            and _research_wall_remaining(_research_wall_deadline(result)) is not None)
+        feedback.pop('qualification',None)
+        if isinstance(feedback.get('review'),dict):feedback['review'].pop('research_wall_deadline',None)
+        if wall_consumed and _stdout_routine_feedback(feedback):result.pop('feedback')
+    work=_stdout_workspace(directory);outputs=_stdout_outputs(result,work)
+    _stdout_execution_facts(result)
+    handoff=result.get('handoff')
+    if isinstance(handoff,dict):
+        routine={
+            ('consume_terminal','original_terminal_verified'):
+                'Use output_preview first; read more at output_dir relative paths as needed. Interpret scientific meaning and limitations. Do not resubmit.',
+            ('poll_original','same_turn_wait'):
+                'Continue with exp query --call-id '+str(result.get('call_id',''))+'. Use --wait-seconds 0 for an immediate receipt. Never rerun or resubmit.',
+            ('return_control','host_wait_authorized'):
+                'Return normal scientific JSON with this pending call and limitations; the host monitors the same call.',
+        }
+        instruction=routine.get((handoff.get('action'),handoff.get('reason')))
+        if instruction is not None:handoff['instruction']=instruction
+        if outputs is not None and handoff.get('action')=='consume_terminal':
+            _stdout_output_space(result)
+            returncode=result.get('returncode')
+            previews=_stdout_preview(work,result['output_dir'],outputs,
+                failed=(result.get('state',result.get('status'))=='known_failed'
+                    or type(returncode) is int and returncode!=0),max_bytes=1500)
+            if previews:result['output_preview']=previews
+    return result
+
+
 def main(argv=None):
     arguments=list(sys.argv[1:] if argv is None else argv)
-    scientific=[]
+    scientific=[];consume_wall=False
     from . import experiments as e
     try:
         if len(arguments)<2 or arguments[0]!='--submission-directory':
@@ -1435,10 +1683,11 @@ def main(argv=None):
                 response=dict(code=0,result=dict(status='help',usage='exp resume [--submission-ref Snnn] [--wait-seconds 0..300]',
                     note='Recover the exact original submission response without replay. Without a reference, use the exact current submit.json slot; it is published before execution even if the helper dies before a reply.'))
             else:response=dict(code=0,result=e.cli_help(command))
-            response['result']['helper_wait']='For same-turn executors, --wait-seconds 0 returns an immediate receipt; bounded segments default to 45 seconds and accept up to 300. Continue with exp query --call-id or recover with exp resume --submission-ref; never repeat exp run to recover a reply.'
+            response['result']['helper_wait']='For same-turn executors, --wait-seconds 0 returns an immediate receipt; bounded segments default to '+str(int(CLIENT_WAIT_SECONDS))+' seconds and accept up to '+str(int(MAX_CLIENT_WAIT_SECONDS))+'. Continue with exp query --call-id or recover with exp resume --submission-ref; never repeat exp run to recover a reply.'
             if command is None:response['result']['helper_recovery']='exp resume [--submission-ref Snnn]'
         else:
             response=client(arguments[1],scientific,wait_seconds=wait_seconds,same_turn_wait=same_turn_wait)
+            consume_wall=wait_seconds!=0
     except e.CallerError as error:response=dict(code=2,result=e.caller_feedback(error))
     except _SubmissionSlotBusy as error:
         response=_unknown(reason='original_submission_slot_blocked',note=str(error))
@@ -1458,12 +1707,7 @@ def main(argv=None):
             and not isinstance(response['result'].get('handoff'),dict)):
         from . import managed_wait
         response['result']['handoff']=managed_wait.handoff(None,response['result'],'run')
-    # The helper consumes this host clock binding locally; scientific output
-    # needs the resulting handoff, not the private boot identity.
-    result=response['result'];feedback=result.get('feedback')
-    if isinstance(feedback,dict) and isinstance(feedback.get('review'),dict):
-        review=dict(feedback['review']);review.pop('research_wall_deadline',None)
-        result=dict(result,feedback=dict(feedback,review=review))
+    result=_stdout_result(response,arguments[1] if len(arguments)>1 else None,consume_wall=consume_wall)
     print(json.dumps(result,ensure_ascii=False,allow_nan=False))
     return response['code']
 

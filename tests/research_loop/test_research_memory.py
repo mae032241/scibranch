@@ -332,6 +332,23 @@ def artifact_memory(*references):
             note='Keep the exact residual and its condition') for index,ref in enumerate(references)])])
 
 
+def public_candidate_memory(root,job,view):
+    """Follow the Worker's research index to the complete accepted snapshot."""
+    public=accepted_prefix.visibility(root,job['history']['prefix'])
+    index=view['lineage']['indexes']['research']
+    assert index.startswith('inputs/history/')
+    return c.read(public/index.removeprefix('inputs/history/'))['candidate_memory']
+
+
+def assert_compact_memory_preview(preview,memory):
+    assert preview['question']==memory['question']
+    assert preview['memory_source']==memory['source']
+    assert preview['source']['original'].startswith('inputs/history/')
+    assert 'candidates' not in preview and 'clues' not in preview
+    assert preview.get('omitted_candidates',0)==len(memory['candidates'])
+    assert preview.get('omitted_clues',0)==len(memory['clues'])
+
+
 def test_artifact_memory_reaches_successor_from_current_and_historical_public_inventory(tmp_path,monkeypatch):
     from test_scientific_guidance import prepare
     root=prepare(tmp_path,None,research_strategy_version=3)
@@ -352,7 +369,9 @@ def test_artifact_memory_reaches_successor_from_current_and_historical_public_in
         experiment,experiment]
     job=c.build_job(root,2,'W',[1])
     view=c.read(c.workspace(root,2)/'science-task.json')
-    clue=view['lineage']['research_preview']['clues'][0]
+    retained=public_candidate_memory(root,job,view)
+    assert_compact_memory_preview(view['lineage']['research_preview'],retained)
+    clue=retained['clues'][0]
     assert [row['ref'] for row in clue['evidence']]==canonical
     assert [row['relation'] for row in clue['evidence']]==['supports','opposes','opposes','opposes','opposes']
     assert clue['limited_negative']==authored['clues'][0]['limited_negative']
@@ -375,10 +394,12 @@ def test_artifact_memory_reaches_successor_from_current_and_historical_public_in
     monkeypatch.setattr(accepted_prefix,'_research_memory_facts',metadata_facts)
     finish_memory(root,2,[1],historical)
     third=c.build_job(root,3,'W',[2])
-    preview=c.science_view(third,root)['lineage']['research_preview']
-    assert [row['ref'] for row in preview['clues'][0]['evidence']]==[base+'artifacts/c/unselected.txt',canonical[0]]
+    view=c.science_view(third,root)
+    retained=public_candidate_memory(root,third,view)
+    assert_compact_memory_preview(view['lineage']['research_preview'],retained)
+    assert [row['ref'] for row in retained['clues'][0]['evidence']]==[base+'artifacts/c/unselected.txt',canonical[0]]
     assert sum(path.name=='index.json' for path in reads)==1
-    assert preview['clues'][0]['source']['source_step']==2
+    assert retained['clues'][0]['source']['source_step']==2
     assert all(path.read_bytes()==original for path,original in frozen.items())
     assert c.read(record/'science-output.json')['research_memory']==authored
 
@@ -402,10 +423,13 @@ def test_assigned_parent_aliases_publish_stable_history_evidence_after_assignmen
     finish_memory(root,2,[1],authored,selection=[])
     successor=c.build_job(root,3,'W',[2])
     assert not set(parents)&{row['path'] for row in successor['direct_materials']}
-    preview=c.science_view(successor,root)['lineage']['research_preview']
+    view=c.science_view(successor,root)
+    preview=view['lineage']['research_preview']
+    retained=public_candidate_memory(root,successor,view)
+    assert_compact_memory_preview(preview,retained)
     expected=[public+path.removeprefix('inputs/parents/001/') for path in parents]
-    assert [row['ref'] for row in preview['clues'][0]['evidence']]==expected
-    assert [row['relation'] for row in preview['clues'][0]['evidence']]==['supports','opposes']
+    assert [row['ref'] for row in retained['clues'][0]['evidence']]==expected
+    assert [row['relation'] for row in retained['clues'][0]['evidence']]==['supports','opposes']
     for reference,original in zip(expected,[work/'artifacts/a/residual.txt',work/'artifacts/b/residual.txt']):
         alias=accepted_prefix.visibility(root,successor['history']['prefix'])/reference.removeprefix('inputs/history/')
         assert alias.read_bytes()==original.read_bytes()
@@ -529,7 +553,7 @@ def test_unresolved_execution_facts_survive_material_memory_and_do_not_freeze_ha
         assigned_artifact_memory_job,monkeypatch):
     """Synthetic accepted facts test handoff, without launching or replaying calls."""
     from scidiscovery.research_loop import execution_facts
-    root,job,_,_,_,parents=assigned_artifact_memory_job
+    root,job,_,_,public,parents=assigned_artifact_memory_job
     facts=[execution_facts.accepted_fact(call_id='unresolved-original',status='unknown',
         accepted=dict(call_id='unresolved-original'),observed=None,outputs=None,observation_basis='accepted_call'),
         execution_facts.accepted_fact(call_id='failed-original',status='known_failed',
@@ -556,7 +580,11 @@ def test_unresolved_execution_facts_survive_material_memory_and_do_not_freeze_ha
     assert calls['failed-original']['status']=='known_failed' and calls['failed-original']['scientific_result']=='missing'
     assert calls['failed-original']['public_error']==dict(
         code='process_failed',returncode=9,terminal_observed=True,cleanup_confirmed=True)
-    assert task['lineage']['research_preview']['clues'][0]['evidence'][1]['relation']=='opposes'
+    memory=public_candidate_memory(root,successor,task)
+    assert_compact_memory_preview(task['lineage']['research_preview'],memory)
+    assert [row['ref'] for row in memory['clues'][0]['evidence']]==[
+        public+path.removeprefix('inputs/parents/001/') for path in parents]
+    assert [row['relation'] for row in memory['clues'][0]['evidence']]==['supports','opposes']
     assert successor['step']==3 and successor['role']=='W'
     assert all(path.read_bytes()==original for path,original in originals.items())
 
@@ -572,15 +600,23 @@ def test_unbound_or_ambiguous_artifact_rejects_whole_snapshot_with_countereviden
     old=artifact_memory('artifacts/a/residual.txt','artifacts/b/residual.txt')
     _,_,first=finish_memory(root,1,[],old,files={'a/residual.txt':'positive','b/residual.txt':'negative'})
     first_bytes=(first/'science-output.json').read_bytes()
-    old_memory=accepted_prefix.navigation(root,accepted_prefix.current(root))['research']['candidate_memory']
+    initial=c.build_job(root,2,'W',[1])
+    old_memory=public_candidate_memory(root,initial,c.science_view(initial,root))
     update=artifact_memory('artifacts/new.txt')
     update['question']='A new question requiring both evidence sources'
     update['clues'].append(artifact_memory('artifacts/new.txt',unbound)['clues'][0])
     _,_,second=finish_memory(root,2,[1],update,files={'new.txt':'new public residual'})
     new_bytes=(second/'science-output.json').read_bytes()
     job=c.build_job(root,3,'W',[2])
-    preview=c.science_view(job,root)['lineage']['research_preview']
-    assert preview['question']==old_memory['question'] and preview['clues']==old_memory['clues']
+    view=c.science_view(job,root)
+    preview=view['lineage']['research_preview']
+    retained=public_candidate_memory(root,job,view)
+    assert_compact_memory_preview(preview,retained)
+    assert retained['question']==old_memory['question'] and retained['clues']==old_memory['clues']
+    assert retained['candidates']==old_memory['candidates']
+    assert retained['source']==old_memory['source']
+    assert retained['update_source']['source_step']==2
+    assert retained['update_diagnostics']==[dict(pointer='/research_memory/clues/1',reason='evidence_original_unavailable')]
     assert preview['memory_source']==old_memory['source']
     assert preview['update_source']['source_step']==2
     assert preview['update_diagnostics']==[dict(pointer='/research_memory/clues/1',reason='evidence_original_unavailable')]
@@ -599,17 +635,21 @@ def test_fork_keeps_exact_public_artifact_memory_and_original_source(tmp_path):
     original_task=(c.workspace(parent,2)/'science-task.json').read_bytes()
     original_science=(record/'science-output.json').read_bytes()
     original_artifact=(work/'artifacts/residual.txt').read_bytes()
-    preview=selected['history']['view']['research_preview']
-    reference=preview['clues'][0]['evidence'][0]['ref']
+    task=c.science_view(selected,parent)
+    preview=task['lineage']['research_preview']
+    retained=public_candidate_memory(parent,selected,task)
+    assert_compact_memory_preview(preview,retained)
+    reference=retained['clues'][0]['evidence'][0]['ref']
     with controller._writer(parent):pass
     child=tmp_path/'child';allowance=dict(max_tokens=200,max_seconds=30,max_steps=2)
     planned=fork_service.preview(parent,2,child,budget=allowance)
     assert planned['status']=='fork_preview_ready'
     fork_service.create(parent,2,child,budget=allowance,expected_preview_id=planned['preview_id'],
         operation_id='artifact-memory-cut')
-    fork_runtime.build_selected_job(child,2)
+    inherited=fork_runtime.build_selected_job(child,2)
     view=c.read(c.workspace(child,2)/'science-task.json')
     assert view['lineage']['research_preview']==preview
+    assert public_candidate_memory(child,inherited,view)==retained
     alias=accepted_prefix.visibility(child,accepted_prefix.current(child))/reference.removeprefix('inputs/history/')
     assert alias.read_bytes()==original_artifact
     member=accepted_prefix.member(child,accepted_prefix.current(child),1)
@@ -617,6 +657,100 @@ def test_fork_keeps_exact_public_artifact_memory_and_original_source(tmp_path):
     assert (c.workspace(parent,2)/'science-task.json').read_bytes()==original_task
     assert (record/'science-output.json').read_bytes()==original_science
     assert (work/'artifacts/residual.txt').read_bytes()==original_artifact
+
+
+@pytest.mark.parametrize('layout',['legacy','current'])
+def test_current_managed_output_memory_accepts_exact_worker_path_only_from_its_sealed_source(tmp_path,monkeypatch,layout):
+    """Already accepted old/new seals bind readable outputs without new I/O."""
+    job=dict(step=1,role='W')
+    prefix=dict(branch=dict(goal_id='goal',settings_ref=dict(path=str(tmp_path/'settings.json'))))
+    work=c.workspace(tmp_path,1)
+    name='diagnostics/metrics.json'
+    def material(step,call,source):
+        tail=(f'artifacts/experiments/{call}/artifacts/{name}' if layout=='legacy'
+            else f'experiments/{call}/outputs/{name}')
+        return dict(path=f'inputs/parents/{step:03d}/'+tail,source=str(source),size_bytes=17)
+    alias=f'work/retained-experiments/retained-call/outputs/{name}'
+    accepted=material(1,'retained-call',work/alias)
+    lookalike=f'work/retained-experiments/authored-lookalike/outputs/{name}'
+    foreign=f'work/retained-experiments/foreign-call/outputs/{name}'
+    seal=dict(materials=[accepted,
+        material(1,'authored-lookalike',work/f'artifacts/experiments/authored-lookalike/artifacts/{name}'),
+        material(2,'foreign-call',c.workspace(tmp_path,2)/foreign)])
+    before=copy.deepcopy(seal)
+    missing='work/retained-experiments/retained-call/outputs/diagnostics/missing.json'
+    unretained=f'work/retained-experiments/unretained-call/outputs/{name}'
+    def no_reads(*args,**kwargs):raise AssertionError('Accepted seal facts must not reopen evidence')
+    monkeypatch.setattr(c,'read',no_reads)
+    monkeypatch.setattr(c,'regular',no_reads)
+    facts=accepted_prefix._research_memory_facts(tmp_path,prefix,job,
+        dict(research_memory=artifact_memory(alias)),seal,None)
+    public=f'inputs/history/nodes/goal/001/artifacts/experiments/retained-call/artifacts/{name}'
+    assert facts['references'][alias]==public
+    # Preserve every previously supported alias of the same accepted output.
+    index=sorted(row['path'] for row in seal['materials']).index(accepted['path'])+1
+    for previous in (accepted['path'],f'experiments/retained-call/artifacts/{name}',
+            f'artifacts/experiments/retained-call/artifacts/{name}',public,f'W001-I{index:03d}'):
+        assert facts['references'][previous]==public
+    projected=research_memory.project(artifact_memory(alias),**facts,source={'original':'science.json'})
+    assert projected['diagnostics']==[]
+    assert projected['clues'][0]['evidence'][0]['ref']==public
+    for unavailable in (lookalike,foreign,missing,unretained):
+        assert unavailable not in facts['references']
+        rejected=research_memory.project(artifact_memory(alias,unavailable),**facts,source={})
+        assert rejected['clues']==[]
+        assert rejected['diagnostics']==[dict(pointer='/research_memory/clues/0',reason='evidence_original_unavailable')]
+    assert seal==before
+
+
+@pytest.mark.parametrize('reference',[
+    'inputs/parents/001/experiments/bad',
+    'inputs/parents/001/experiments/call-1/result.json',
+    'inputs/parents/001/experiments/call-1/wrong/result.json',
+    'inputs/parents/001/experiments/call-1/outputs/a/../result.json',
+    'inputs/parents/001/experiments/call-1/outputs//result.json',
+    'inputs/parents/0001/experiments/call-1/outputs/result.json',
+])
+def test_malformed_assigned_managed_reference_is_rejected_while_retained_evidence_survives(
+        tmp_path,monkeypatch,reference):
+    """Use already accepted facts; no execution, replay or science reread."""
+    prefix=dict(branch=dict(goal_id='goal',settings_ref=dict(path=str(tmp_path/'settings.json'))),cutoff=1)
+    parent='inputs/parents/001/experiments/call-1/outputs/result.json'
+    alias='work/retained-experiments/retained-call/outputs/result.json'
+    job=dict(step=2,role='W',direct_materials=[dict(path=reference,size_bytes=17),dict(path=parent,size_bytes=17)])
+    material=dict(path='inputs/parents/002/experiments/retained-call/outputs/result.json',
+        source=str(c.workspace(tmp_path,2)/alias),size_bytes=17)
+    seal=dict(materials=[material]);before=copy.deepcopy((job,seal))
+    reads=[]
+    monkeypatch.setattr(accepted_prefix,'member',lambda *args,**kwargs:dict(navigation=dict(path='nodes/goal/001/index.json')))
+    monkeypatch.setattr(accepted_prefix,'visibility',lambda *args:tmp_path)
+    monkeypatch.setattr(c,'regular',lambda path:path)
+    def metadata_only(path):
+        assert path==tmp_path/'nodes/goal/001/index.json'
+        reads.append(path)
+        return dict(implementations=[dict(id='W001-I001',path='artifacts/experiments/call-1/artifacts/result.json',size_bytes=17)])
+    monkeypatch.setattr(c,'read',metadata_only)
+    value=artifact_memory(reference,parent,alias)
+    facts=accepted_prefix._research_memory_facts(tmp_path,prefix,job,dict(research_memory=value),seal,None)
+    assert reference not in facts['references']
+    assert reads==[tmp_path/'nodes/goal/001/index.json']
+    projected=research_memory.project(artifact_memory(parent,alias),**facts,source={})
+    assert projected['diagnostics']==[]
+    assert [row['ref'] for row in projected['clues'][0]['evidence']]==[
+        'inputs/history/nodes/goal/001/artifacts/experiments/call-1/artifacts/result.json',
+        'inputs/history/nodes/goal/002/artifacts/experiments/retained-call/artifacts/result.json']
+    rejected=research_memory.project(artifact_memory(reference),**facts,source={})
+    assert rejected['clues']==[] and rejected['diagnostics']==[
+        dict(pointer='/research_memory/clues/0',reason='evidence_original_unavailable')]
+    assert (job,seal)==before
+
+
+def test_managed_navigation_requires_matching_step_and_preserves_history_and_author_paths():
+    managed='inputs/parents/001/experiments/call-1/outputs/nested/result.json'
+    assert accepted_prefix._material_nav_path(1,managed)=='artifacts/experiments/call-1/artifacts/nested/result.json'
+    assert accepted_prefix._material_nav_path(2,managed) is None
+    for tail in ('artifacts/experiments/call-1/artifacts/nested/result.json','artifacts/authored/result.json'):
+        assert accepted_prefix._material_nav_path(1,'inputs/parents/001/'+tail)==tail
 
 
 @pytest.fixture
@@ -675,10 +809,12 @@ def test_declared_managed_candidate_and_artifact_memory_reach_successor(
     assert reply['status']=='known_success' and reply['result']['candidates']==declaration['candidates']
     original_result=local_experiments.artifact_directory(config,call)/'result.json'
     result_bytes=original_result.read_bytes()
+    public_outputs=reply['execution_facts']['calls'][0]['navigation']['result']
+    retained_model=next(path for path in public_outputs if Path(path).name=='model.bin')
     memory=selected_memory();row=memory['candidates'][0]
     row.update(candidate=dict(call_id=call,artifact='artifacts/model.bin'),data='Synthetic public fixture',
         evaluation='Declared synthetic quality; no independent validation',evidence=[
-            dict(ref=f'experiments/{call}/artifacts/model.bin',relation='supports',note='The exact declared candidate exists'),
+            dict(ref=retained_model,relation='supports',note='The exact declared candidate exists'),
             dict(ref=f'artifacts/experiments/{call}/artifacts/result.json',relation='opposes',
                 note='The synthetic measurement does not establish scientific validity')])
     _,_,record=finish_memory(root,2,[1],memory,preserve_native_intent=True)
@@ -687,7 +823,9 @@ def test_declared_managed_candidate_and_artifact_memory_reach_successor(
     base='inputs/history/'+str(Path(prefix['tip']['navigation']['path']).parent)+'/'
     expected=[base+f'artifacts/experiments/{call}/artifacts/{name}' for name in ('model.bin','result.json')]
     job=c.build_job(root,3,'W',[2]);view=c.science_view(job,root)
-    retained=view['lineage']['research_preview']['candidates'][0]
+    public=accepted_prefix.visibility(root,job['history']['prefix'])
+    research_index=view['lineage']['indexes']['research']
+    retained=c.read(public/research_index.removeprefix('inputs/history/'))['candidate_memory']['candidates'][0]
     assert retained['candidate']=='W002-C001/artifacts/model.bin'
     assert [item['ref'] for item in retained['evidence']]==expected
     assert [item['relation'] for item in retained['evidence']]==['supports','opposes']
@@ -695,7 +833,6 @@ def test_declared_managed_candidate_and_artifact_memory_reach_successor(
     assert retained['failure_condition']==row['failure_condition'] and retained['limitations']==row['limitations']
     observed=c.read(root/c.read(execution.record(root,2)/'result-identity.json')['observations']['path'])
     assert observed['managed_calls'][0]['execution']['result']['candidates']==declaration['candidates']
-    public=accepted_prefix.visibility(root,job['history']['prefix'])
     assert (public/expected[0].removeprefix('inputs/history/')).read_bytes()==b'synthetic candidate; no scientific qualification'
     assert (public/expected[1].removeprefix('inputs/history/')).read_bytes()==result_bytes
     assert original_result.read_bytes()==result_bytes and (record/'science-output.json').read_bytes()==raw_bytes

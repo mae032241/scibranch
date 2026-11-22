@@ -278,7 +278,7 @@ def at_step(source, step):
     return NodeSource(source.origin_identity, step, source.original_root, source.storage_root)
 
 
-def _check_identity(path, ref, *, context=None):
+def _check_identity(path, ref, *, context=None, observed=None):
     """Compare a saved ordinary identity without upgrading legacy references."""
     saved = ref.get('file_stat')
     if saved is not None and (type(saved) is not list or len(saved) != 4
@@ -294,7 +294,21 @@ def _check_identity(path, ref, *, context=None):
         # Retain the saved schema while checking its inode, size and mtime.
         if saved[1:] != [inode, actual['size_bytes'], modified]:
             raise ValueError('Original file identity changed: ' + str(path))
+    if observed is not None:observed[path]=tuple(actual['source_stat'][:2])
     return path
+
+
+def managed_material_parts(path):
+    """Resolve either frozen managed-output view to its producer, call and name."""
+    parts=PurePosixPath(path).parts
+    if (len(parts)<7 or parts[:2]!=('inputs','parents') or not parts[2].isdecimal()
+            or parts[2]!=f'{int(parts[2]):03d}'):
+        return None
+    if parts[3]=='experiments' and parts[5]=='outputs':
+        return int(parts[2]),parts[4],'/'.join(parts[6:])
+    if len(parts)>=8 and parts[3:5]==('artifacts','experiments') and parts[6]=='artifacts':
+        return int(parts[2]),parts[5],'/'.join(parts[7:])
+    return None
 
 
 def _logical_input(root, path, *, source=None, context=None):
@@ -314,7 +328,8 @@ def _logical_input(root, path, *, source=None, context=None):
     logical='/'.join(parts[3:])
     material_parts = PurePosixPath(logical).parts
     materials = []
-    if len(material_parts) >= 5 and material_parts[:2] == ('inputs', 'parents') and material_parts[3] == 'artifacts':
+    if (len(material_parts)>=5 and material_parts[:2]==('inputs','parents')
+            and (material_parts[3]=='artifacts' or managed_material_parts(logical) is not None)):
         from . import handoff_state, material_references
         producers = {}
         handoff_state.load_material_sources(root,job['material_refs'],sources=producers,source=source)
@@ -393,7 +408,7 @@ def _declared_science(source, actual, ref, *, context=None):
     return _check_identity(actual,ref,context=context)
 
 
-def resolve_root_ref(root, ref, *, context=None):
+def resolve_root_ref(root, ref, *, context=None, observed=None):
     if context is not None:context.remaining_seconds()
     if 'origin_identity' in ref:
         return resolve_ref(for_origin(root, ref['origin_identity']), ref, context=context)
@@ -418,9 +433,9 @@ def resolve_root_ref(root, ref, *, context=None):
     actual = root / path
     if not actual.exists():
         bound=_logical_input(root,path,context=context)
-        if bound is not None:return _check_identity(bound,ref,context=context)
+        if bound is not None:return _check_identity(bound,ref,context=context,observed=observed)
     if actual.exists() or _manifest(root) is None:
-        return _check_identity(actual, ref, context=context)
+        return _check_identity(actual, ref, context=context, observed=observed)
     parts = PurePosixPath(path).parts
     step = None
     if len(parts) >= 2 and parts[0] in {'native-evidence', 'jobs'}:
@@ -444,9 +459,10 @@ def material_path(root, material):
     root = Path(root).absolute()
     saved = material
     parts = PurePosixPath(material.get('path', '')).parts
+    managed=managed_material_parts(material.get('path',''))
     if ('file_stat' not in material and len(parts) >= 5
             and parts[:2] == ('inputs', 'parents') and parts[2].isdecimal()
-            and parts[2] == f'{int(parts[2]):03d}' and parts[3] == 'artifacts'):
+            and parts[2] == f'{int(parts[2]):03d}' and (parts[3] == 'artifacts' or managed is not None)):
         owner = node(root, int(parts[2]))
         seal_path = owner.storage_root / f'native-evidence/{owner.step:03d}/result-identity.json'
         if owner.inherited or seal_path.exists():
@@ -459,26 +475,26 @@ def material_path(root, material):
         else:
             local=PurePosixPath(*parts[4:])
             own=owner.logical_workspace/(str(local) if local.parts[0]=='experiments' else 'artifacts/'+str(local))
-            if Path(material['source'])!=own:
+            if parts[3]=='experiments' or Path(material['source'])!=own:
                 # A stopped managed writer already saved this exact output in
                 # the existing same-call observation before the node seal.
-                if len(local.parts)<4 or local.parts[0]!='experiments' or local.parts[2]!='artifacts':
+                if managed is None:
                     raise ValueError('Unsealed material has no exact current producer original')
                 from . import experiment_client, experiments
-                call=local.parts[1]
+                _,call,name=managed
                 if not experiments.ID.fullmatch(call):raise ValueError('Unsealed managed material call changed')
                 observation=_json(experiment_client.record_directory(root,owner.step)/'calls'/call/'execution-observation.json')
                 experiments.verify_observation(observation,lambda proof:Path(proof['path']),
                     interface=observation['interface'],verify_files=False)
                 matches=[item for item in observation.get('scientific_outputs',observation['outputs'])
-                    if item['name']=='/'.join(local.parts[3:]) and item['path']==material['source']
+                    if item['name']==name and item['path']==material['source']
                     and item['size_bytes']==material['size_bytes']]
                 if len(matches)!=1:raise ValueError('Unsealed managed material differs from its saved original')
                 saved=dict(material,**{key:matches[0][key] for key in ('file_stat',) if key in matches[0]})
     return _material_path(root, saved)
 
 
-def bound_material_path(root, material, *, source, seal):
+def bound_material_path(root, material, *, source, seal, observed=None):
     """Consume an owner's exact producer seal without reopening that seal."""
     public = {key: value for key, value in material.items() if key != 'file_stat'}
     matches = [row for row in seal.get('materials', [])
@@ -487,16 +503,16 @@ def bound_material_path(root, material, *, source, seal):
         raise ValueError('Scientific material differs from its exact producer seal')
     if source.step != int(PurePosixPath(public['path']).parts[2]):
         raise ValueError('Scientific material belongs to another producer')
-    return _material_path(Path(root).absolute(), matches[0])
+    return _material_path(Path(root).absolute(), matches[0],observed=observed)
 
 
-def _material_path(root, saved):
+def _material_path(root, saved, *, observed=None):
     source = Path(saved['source'])
     parts = PurePosixPath(saved.get('path', '')).parts
     ref = dict(path=str(source), **{field: saved[field]
         for field in ('size_bytes', 'file_stat') if field in saved})
     if not source.is_absolute() or source.is_relative_to(root):
-        return resolve_root_ref(root, ref)
+        return resolve_root_ref(root, ref, observed=observed)
     manifest = _manifest(root)
     if manifest is None:
         return _check_identity(files.check_path(source), ref)

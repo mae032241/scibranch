@@ -36,7 +36,7 @@ def initial(config):
     mechanisms = {}
     for row in (config.get('breadth') or {}).get('mechanisms', []):
         if row.get('research_binding') is not None:
-            retained=copy.deepcopy(row['research_binding']);retained.pop('experiment_question',None);retained.pop('version',None)
+            retained=copy.deepcopy(row['research_binding']);retained.pop('version',None)
             mechanisms[row['mechanism_ref']]=retained
             continue
         mechanisms[row['mechanism_ref']] = dict(mechanism_ref=row['mechanism_ref'],
@@ -46,7 +46,7 @@ def initial(config):
             predecessors=[], catalog_binding={key:copy.deepcopy(row[key]) for key in ('ordinal','origin_ref')},
             source_goal_id=row['source_goal_id'],origin_ref=copy.deepcopy(row['origin_ref']))
     for retained in config.get('worker_research_seed',[]):
-        row=copy.deepcopy(retained);row.pop('experiment_question',None);row.pop('version',None)
+        row=copy.deepcopy(retained);row.pop('version',None)
         mechanisms[row['mechanism_ref']]=row
     revision=max((row['revision'] for row in mechanisms.values()),default=0)
     goal_id=_text(config.get('worker_research_goal_id'),'exact host-bound research goal identity')
@@ -67,6 +67,7 @@ def validate_state(value, scope):
                 or type(row.get('exploration')) is not bool):
             raise ValueError('Worker research mechanism identity changed')
         _text(ref, 'stable mechanism reference');_text(row.get('question'), 'mechanism question')
+        if 'experiment_question' in row:_saved_question(row['experiment_question'])
     return value
 
 
@@ -98,7 +99,7 @@ def request(value, *, batch=True):
     if not isinstance(declarations,list):raise ValueError('Explicit worker declarations required')
     seen=set()
     for row in declarations:
-        if (not isinstance(row,dict) or set(row)-{'mechanism_ref','action','question','exploration','predecessors'}
+        if (not isinstance(row,dict) or set(row)-{'mechanism_ref','action','question','exploration','predecessors','experiment_question'}
                 or row.get('action') not in {'declare','revise','merge','retire','resume'}):
             raise ValueError('Explicit worker declaration action required')
         _text(row.get('mechanism_ref'),'stable mechanism reference')
@@ -113,11 +114,60 @@ def request(value, *, batch=True):
                 or len(set(predecessors))!=len(predecessors)):
             raise ValueError('Exact declared predecessor identities required')
         if row['action']=='merge' and not predecessors:raise ValueError('Merge requires its exact predecessors')
+        if 'experiment_question' in row:
+            from .research_memory import experiment_question
+            experiment_question(row['experiment_question'])
     if batch:
         from .research_memory import experiment_question
         _text(value.get('mechanism_ref'),'experiment mechanism reference')
         experiment_question(value.get('experiment_question'))
+    elif 'experiment_question' in value:
+        from .research_memory import experiment_question
+        _text(value.get('mechanism_ref'),'experiment mechanism reference')
+        experiment_question(value['experiment_question'])
     return copy.deepcopy(value)
+
+
+def _saved_question(value):
+    """A frozen independent criterion may be explicitly unavailable."""
+    from .research_memory import experiment_question
+    if isinstance(value,dict) and set(value)=={'question','change_criterion'} and value['change_criterion'] is None:
+        _text(value['question'],'saved experiment question')
+        return copy.deepcopy(value)
+    return experiment_question(value)
+
+
+def declare(config,state,value):
+    """Retain explicitly supplied reusable questions in their original revision."""
+    request(value,batch=False)
+    declarations=copy.deepcopy(value.get('declarations',[]))
+    if 'experiment_question' in value:
+        ref=value['mechanism_ref']
+        selected=next((row for row in declarations if row['mechanism_ref']==ref),None)
+        if selected is None:
+            prior=state['mechanisms'].get(ref)
+            if prior is None:raise ValueError('Experiment question requires an exact declared mechanism')
+            if prior['status']!='active':raise ValueError('Choose an active exact declared mechanism; resume retired identities explicitly')
+            selected=dict(action='revise',mechanism_ref=ref,question=prior['question'],
+                exploration=prior['exploration'],predecessors=copy.deepcopy(prior['predecessors']))
+            declarations.append(selected)
+        elif selected['action']=='declare':
+            prior=state['mechanisms'].get(ref)
+            if (prior is not None and prior['status']=='active'
+                    and prior['question']==selected['question']
+                    and prior['exploration']==selected.get('exploration',False)):
+                if selected.get('predecessors',prior['predecessors'])!=prior['predecessors']:
+                    raise ValueError('Existing identity requires explicit revise, merge, retire or resume')
+                # Reusing the original --research file can change only its
+                # top-level experiment question without renaming its mechanism.
+                selected.update(action='revise',predecessors=copy.deepcopy(prior['predecessors']))
+        if selected.get('action') not in {'declare','revise','merge'}:
+            raise ValueError('Experiment question updates require declare, revise or merge')
+        if 'experiment_question' in selected and selected['experiment_question']!=value['experiment_question']:
+            raise ValueError('Conflicting explicit experiment questions')
+        selected['experiment_question']=copy.deepcopy(value['experiment_question'])
+    source=dict(path=str(Path(config['record_dir'])/'research'/f'{state["revision"]+1:06d}.json'))
+    return evolve(state,declarations,scope=config['scope'],original_ref=source)
 
 
 def identity_instructions(scope):
@@ -146,14 +196,19 @@ def evolve(state, declared, *, scope, original_ref):
             raise ValueError('Mechanism predecessor is outside this task declared scope')
         if action=='declare' and prior is not None:
             if (prior['question']!=declaration['question']
-                    or prior['exploration']!=declaration.get('exploration',False)):
+                    or prior['exploration']!=declaration.get('exploration',False)
+                    or 'experiment_question' in declaration and prior.get('experiment_question')!=declaration['experiment_question']):
                 raise ValueError('Existing identity requires explicit revise, merge, retire or resume')
             continue
         if action=='retire' or action=='resume':
             row=copy.deepcopy(prior);row['status']='retired' if action=='retire' else 'active'
         else:
-            row=dict(prior or {},mechanism_ref=ref,question=declaration['question'],label=declaration['question'],
+            label=prior.get('label',declaration['question']) if prior is not None and prior['question']==declaration['question'] else declaration['question']
+            row=dict(prior or {},mechanism_ref=ref,question=declaration['question'],label=label,
                 status='active',exploration=declaration.get('exploration',False),predecessors=list(predecessors))
+            if prior is not None and prior['question']!=declaration['question']:
+                row.pop('experiment_question',None)
+            if 'experiment_question' in declaration:row['experiment_question']=copy.deepcopy(declaration['experiment_question'])
         comparable={key:item for key,item in row.items() if key not in {'revision','source_ref','original_ref','source_step','source_role'}}
         old={key:item for key,item in (prior or {}).items() if key not in {'revision','source_ref','original_ref','source_step','source_role'}}
         retire_parents=action=='merge' and any(rows[parent]['status']!='retired' for parent in predecessors)
@@ -178,12 +233,23 @@ def prepare(config,state,value):
     """Pure admission: bind the batch to the precise declared revision."""
     from .breadth import OpportunityRequired
     try:
-        request(value)
-        source=dict(path=str(Path(config['record_dir'])/'research'/f'{state["revision"]+1:06d}.json'))
-        updated=evolve(state,value.get('declarations',[]),scope=config['scope'],original_ref=source)
+        validate_state(state,config['scope'])
+        if isinstance(value,str):
+            ref=value
+            if ref not in state['mechanisms']:
+                choices=[row['mechanism_ref'] for row in (config.get('breadth') or {}).get('mechanisms',[])
+                    if str(row['ordinal'])==ref]
+                if len(choices)==1:ref=choices[0]
+            value=dict(mechanism_ref=ref)
+            updated=state
+        else:
+            request(value)
+            updated=declare(config,state,value)
         ref=value['mechanism_ref'];row=updated['mechanisms'].get(ref)
         if row is None or row['status']!='active':raise ValueError('Choose an active exact declared mechanism')
-        snapshot=dict(version=1,**copy.deepcopy(row),experiment_question=copy.deepcopy(value['experiment_question']))
+        snapshot=dict(version=1,**copy.deepcopy(row))
+        snapshot['experiment_question']=copy.deepcopy(row.get('experiment_question',
+            dict(question=row['question'],change_criterion=None)))
         return updated,dict(mechanism_ref=ref,source_step=row['source_step'],source_ref=copy.deepcopy(row['source_ref']),
             source_role=row['source_role'],job_ref=copy.deepcopy(config['scope']['job_ref']),grant=None,
             catalog_binding=None,research_binding=snapshot)
@@ -230,8 +296,7 @@ def check_binding(binding,scope):
             or not isinstance(row.get('predecessors'),list)
             or any(not isinstance(ref,str) or not ref or ref==row['mechanism_ref'] for ref in row['predecessors'])):
         raise ValueError('Saved worker declaration identity changed')
-    from .research_memory import experiment_question
-    _text(row.get('question'),'saved mechanism question');experiment_question(row.get('experiment_question'))
+    _text(row.get('question'),'saved mechanism question');_saved_question(row.get('experiment_question'))
     return binding
 
 
@@ -261,13 +326,20 @@ def check_original(binding,scope,fact):
                 or source_scope.get('role')!='W'):
             raise ValueError('Saved declaration original escaped its author scope')
         validate_state(value,source_scope)
-        row=copy.deepcopy(binding['research_binding']);row.pop('version',None);row.pop('experiment_question',None)
+        row=declaration_snapshot(binding,value['mechanisms'].get(binding['mechanism_ref']))
         if ((row.get('source_scope') is not None and row['source_scope']!=source_scope)
                 or (row.get('source_goal_id') is not None and row['source_goal_id']!=value['goal_id'])):
             raise ValueError('Saved declaration original changed its exact source owner')
         if (value['revision']!=row['revision'] or value['mechanisms'].get(binding['mechanism_ref'])!=row):
             raise ValueError('Saved declaration original changed its frozen revision')
     return fact
+
+
+def declaration_snapshot(binding,original):
+    """Old originals lack a reusable question; their per-call question stays frozen."""
+    row=copy.deepcopy(binding['research_binding']);row.pop('version',None)
+    if not isinstance(original,dict) or 'experiment_question' not in original:row.pop('experiment_question',None)
+    return row
 
 
 def public_text(value, limit):

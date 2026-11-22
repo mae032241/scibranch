@@ -65,6 +65,21 @@ def implementation_files(node):
     return result
 
 
+def _material_nav_path(step,path):
+    # Keep the established public history names, including for new task views.
+    prefix=f'inputs/parents/{step:03d}/'
+    tail=path.removeprefix(prefix)
+    if re.match(r'inputs/parents/[^/]+/experiments(?:/|$)',path):
+        from . import originals
+        try:originals.relative(path)
+        except ValueError:return None
+        managed=originals.managed_material_parts(path)
+        if managed is None or managed[0]!=step:return None
+        _,call,name=managed
+        return f'artifacts/experiments/{call}/artifacts/{name}'
+    return tail
+
+
 def visibility(root, prefix):
     if (prefix.get('version')!=VERSION
             or type(prefix.get('count')) is not int or prefix['count']<0
@@ -181,7 +196,7 @@ def _research_memory_facts(root, prefix, job, payload, seal, observation, *, pri
         for evidence in row.get('evidence',[]):
             reference=evidence.get('ref')
             if (isinstance(reference,str)
-                    and re.fullmatch(r'inputs/parents/[0-9]{3,}/artifacts/.+',reference) is None):
+                    and re.fullmatch(r'inputs/parents/[0-9]{3,}/(?:artifacts|experiments)/.+',reference) is None):
                 references[reference]=reference
     for row in (observation or {}).get('candidates',[]):
         public=current.get(row['id'],row['id']);add(row['id'],public);add(public,public)
@@ -200,20 +215,27 @@ def _research_memory_facts(root, prefix, job, payload, seal, observation, *, pri
         add(choice,fact.get('public_reference',choice))
     from . import originals
     current_base=f'inputs/history/nodes/{originals.identity_key(prefix["branch"])}/{job["step"]:03d}/'
-    local_prefix=f'inputs/parents/{job["step"]:03d}/artifacts/'
+    local_prefix=f'inputs/parents/{job["step"]:03d}/'
     for index,row in enumerate(sorted(seal.get('materials',[]),key=lambda row:row['path']),1):
         path=row['path']
         if not path.startswith(local_prefix):continue
-        artifact='artifacts/'+path[len(local_prefix):]
+        artifact=_material_nav_path(job['step'],path)
+        if artifact is None:raise ValueError('Sealed managed material path is malformed')
         public=current_base+artifact
         local=c.material_name(c.workspace(root,job['step']),row)
         for alias in (path,local,artifact,public,f'{job["role"]}{job["step"]:03d}-I{index:03d}'):
             references[alias]=public
+        managed=originals.managed_material_parts(path)
+        if managed is not None and managed[0]==job['step']:
+            _,call,name=managed
+            alias=f'work/retained-experiments/{call}/outputs/{name}'
+            if row.get('source')==str(c.workspace(root,job['step'])/alias):
+                references[alias]=public
     for row in [*job.get('global_materials',[]),*job.get('direct_refs',[]),
                 *job.get('history',{}).get('files',[])]:
         path=row.get('path')
         if not isinstance(path,str) or not path.startswith('inputs/'):continue
-        if re.fullmatch(r'inputs/parents/[0-9]{3,}/artifacts/.+',path):continue
+        if re.fullmatch(r'inputs/parents/[0-9]{3,}/(?:artifacts|experiments)/.+',path):continue
         references[path]=path
     # The constant-prefix production binding has no per-file history list.
     # Resolve only the exact source nodes W cites, through accepted membership;
@@ -231,12 +253,14 @@ def _research_memory_facts(root, prefix, job, payload, seal, observation, *, pri
         for evidence in row.get('evidence',[]) if isinstance(row,dict) and isinstance(row.get('evidence'),list) else []:
             reference=evidence.get('ref') if isinstance(evidence,dict) else None
             if not isinstance(reference,str) or reference in references:continue
-            artifact=re.fullmatch(r'(?:inputs/history/(nodes/[^/]+/([0-9]{3,})/)(artifacts/.+)|inputs/parents/([0-9]{3,})/(artifacts/.+)|([HWAE])([0-9]{3,})-I([0-9]{3,}))',reference)
+            artifact=re.fullmatch(r'(?:inputs/history/(nodes/[^/]+/([0-9]{3,})/)(artifacts/.+)|inputs/parents/([0-9]{3,})/((?:artifacts|experiments)/.+)|([HWAE])([0-9]{3,})-I([0-9]{3,}))',reference)
             match=re.fullmatch(r'inputs/history/(nodes/[^/]+/([0-9]{3,})/)(science\.json|scientific-original\.json|index\.json|research\.json|research-notes/[A-Za-z0-9._-]+/(?:note\.json|original\.raw))',reference)
             if artifact is None and match is None:continue
             parent_alias=artifact is not None and artifact[4] is not None
             if parent_alias:
                 if reference not in assigned:continue
+                navigation_path=_material_nav_path(int(artifact[4]),reference)
+                if navigation_path is None:continue
                 # The input owner already accepted this exact current binding.
                 # A legacy label-only inventory has no published history alias.
                 references[reference]=reference
@@ -253,8 +277,9 @@ def _research_memory_facts(root, prefix, job, payload, seal, observation, *, pri
             parent=Path(accepted['navigation']['path']).parent.as_posix()+'/'
             if artifact:
                 if artifact[1] is not None and artifact[1]!=parent:continue
+                if not parent_alias:navigation_path=artifact[3]
                 choices=[item for item in implementation_files(node)
-                    if (item['id']==reference if artifact[6] else item['path']==(artifact[3] or artifact[5]))
+                    if (item['id']==reference if artifact[6] else item['path']==navigation_path)
                     and (not parent_alias or item['size_bytes']==assigned[reference]['size_bytes'])]
                 if len(choices)==1:
                     references[reference]='inputs/history/'+parent+choices[0]['path']
@@ -284,9 +309,11 @@ def _material_binding(root, job, seal, observation, candidate_value):
         call,item=declarations[0]
         outputs=[output for output in call.get('outputs',[]) if 'artifacts/'+output['name']==item['artifact']]
         if len(outputs)!=1:return None
-        path=f'inputs/parents/{step:03d}/artifacts/experiments/{call["call_id"]}/artifacts/{outputs[0]["name"]}'
+        path=c.managed_material_path(job,call['call_id'],outputs[0]['name'])
     ordered=sorted(owner_seal['materials'],key=lambda item:item['path'])
-    matches=[(index,item) for index,item in enumerate(ordered,1) if item['path']==path]
+    matches=[(index,item) for index,item in enumerate(ordered,1)
+        if item['path']==path or (implementation is not None
+            and _material_nav_path(owner['step'],item['path'])==f'artifacts/{match[2]}')]
     if len(matches)!=1:return None
     index,item=matches[0]
     return dict(material={key:value for key,value in item.items() if key!='file_stat'},
@@ -617,13 +644,16 @@ def prepare_node(root, job, payload, seal, *, inventory):
                     item['count']+=1
                     item['candidate_id']=value['id'] if item['count']==1 else None
             aliases[public]=value['id']
+    implementations=[]
+    for index,row in enumerate(sorted(seal['materials'],key=lambda row:row['path']),1):
+        path=_material_nav_path(job['step'],row['path'])
+        if path is None:raise ValueError('Sealed managed material path is malformed')
+        implementations.append(dict(id=f'{job["role"]}{job["step"]:03d}-I{index:03d}',
+            label=Path(row['path']).name,path=path,size_bytes=row['size_bytes']))
     node=dict(version=VERSION,step=job['step'],role=job['role'],science='science.json',scientific_original='scientific-original.json',
         recent=recent,node_count=prefix['count']+1,
         previous=prefix['tip']['navigation']['path'] if prefix['tip'] is not None else None,
-        implementations=[dict(id=f'{job["role"]}{job["step"]:03d}-I{index:03d}',
-            label=Path(row['path']).name,path='artifacts/'+row['path'].removeprefix(
-                f'inputs/parents/{job["step"]:03d}/artifacts/'),size_bytes=row['size_bytes'])
-            for index,row in enumerate(sorted(seal['materials'],key=lambda row:row['path']),1)],
+        implementations=implementations,
         scope='Accepted authored science and exact implementation locators; no inherited qualification.')
     if note_publications:
         node['research_note_files']=[dict(path=row['path'].removeprefix(base+'/'),

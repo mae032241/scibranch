@@ -48,6 +48,122 @@ def require_mounts():
     except UnsupportedExecution as error:pytest.skip(str(error))
 
 
+@pytest.mark.parametrize('include_inputs',[True,False])
+def test_mount_facts_projection_is_pure_and_can_omit_inputs(monkeypatch,include_inputs):
+    target=Path('/scientific/task');inputs=target/'inputs'
+    original=Path('/accepted/original.txt');dynamic=target/'work/execution-results'
+    alias=target/'artifacts/input-alias';project=Path('/project/output/input-alias')
+    facts=dict(target=target,mappings={str(inputs/'group/original.txt'):original,
+        str(dynamic):dynamic,str(alias):original},
+        input_mappings=[(inputs/'group/original.txt',original)],
+        project_aliases=[(original,project)])
+    def forbidden(*args,**kwargs):pytest.fail('A pure mount consumer read filesystem facts')
+    monkeypatch.setattr(views,'_exact',forbidden)
+    monkeypatch.setattr(os,'scandir',forbidden)
+    monkeypatch.setattr(Path,'stat',forbidden)
+    arguments=views.mount_arguments_from_facts(facts,include_inputs=include_inputs)
+    triples=mount_triples(arguments)
+    assert (('--ro-bind',str(original),str(inputs/'group/original.txt')) in triples)==include_inputs
+    assert ('--ro-bind',str(dynamic),str(dynamic)) in triples
+    assert ('--ro-bind',str(original),str(alias)) in triples
+    assert ('--ro-bind',str(original),str(project)) in triples
+    assert ['--tmpfs',str(inputs)]==arguments[arguments.index('--tmpfs'):arguments.index('--tmpfs')+2]
+    assert ['--remount-ro',str(inputs)]==arguments[arguments.index('--remount-ro'):arguments.index('--remount-ro')+2]
+    assert ('--dir' in arguments)==include_inputs
+
+
+def test_wrap_facts_metadata_projection_keeps_other_protections(monkeypatch):
+    target=Path('/scientific/task');inputs=target/'inputs';original=Path('/accepted/original.txt')
+    holder=Path('/private/git-holder');dynamic=target/'work/retained-experiments'
+    mounts=dict(target=target,mappings={str(inputs/'original.txt'):original,str(dynamic):dynamic},
+        input_mappings=[(inputs/'original.txt',original)],project_aliases=[])
+    facts=dict(program='/bwrap',holder=holder,ancestors=[],workspace=['--bind',str(target),str(target)],
+        project_mounts=[],worker_policy=None,mounts=mounts)
+    def forbidden(*args,**kwargs):pytest.fail('A pure wrap consumer read filesystem facts')
+    monkeypatch.setattr(views,'_exact',forbidden);monkeypatch.setattr(os,'scandir',forbidden)
+    argv=['native','--permissions=original']
+    command=views.wrap_from_facts(facts,argv,include_inputs=False)
+    triples=mount_triples(command)
+    assert ('--ro-bind',str(original),str(inputs/'original.txt')) not in triples
+    assert ('--ro-bind',str(dynamic),str(dynamic)) in triples
+    assert ('--ro-bind',str(holder),str(holder)) in triples
+    assert command[command.index('--'):]==['--',*argv]
+    assert ['--tmpfs',str(inputs),'--remount-ro',str(inputs)]==command[
+        command.index('--tmpfs'):command.index('--tmpfs')+4]
+
+
+@pytest.mark.parametrize('extra',[None,'directory','file','symlink','call-file','call-symlink'])
+def test_published_experiment_root_matches_selected_calls_or_mounts_individually(tmp_path,monkeypatch,extra):
+    root=tmp_path/'instance'
+    workspace=root/'project/nodes/001'
+    retained=workspace/'work/retained-experiments'
+    target=root/'project/nodes/002'
+    rows=[]
+    for call in ('call-one','call-two'):
+        source=retained/call/'outputs'/'nested'/'result.json'
+        source.parent.mkdir(parents=True);source.write_text('{}')
+        rows.append(dict(source=str(source),path=f'inputs/parents/001/experiments/{call}/outputs/nested/result.json'))
+    artifact=workspace/'artifacts/nested/analysis.json'
+    artifact.parent.mkdir(parents=True);artifact.write_text('{}')
+    rows.append(dict(source=str(artifact),path='inputs/parents/001/artifacts/nested/analysis.json'))
+    if extra=='directory':(retained/'orphan').mkdir()
+    if extra=='file':(retained/'control.json').write_text('{}')
+    if extra=='symlink':(retained/'orphan').symlink_to(retained/'call-one',target_is_directory=True)
+    if extra=='call-file':(retained/'call-one/control.json').write_text('{}')
+    if extra=='call-symlink':
+        (retained/'call-one/alias').symlink_to(retained/'call-two/outputs',target_is_directory=True)
+    inputs=[(target/row['path'],Path(row['source'])) for row in rows]
+    real=os.scandir;observed=[]
+    def scan(path):
+        observed.append(Path(path));return real(path)
+    monkeypatch.setattr(os,'scandir',scan)
+    actual=views._published_input_mappings(inputs,root=root,target=target,
+        sources=dict(material_seals={1:rows}),inventory=views._Inventory())
+    parent=target/'inputs/parents/001'
+    expected={(parent/'artifacts',workspace/'artifacts')}
+    scans=[retained]
+    if extra is None:
+        expected.add((parent/'experiments',retained))
+        scans.extend(retained/call for call in ('call-one','call-two'))
+    else:
+        expected.update((parent/'experiments'/call/'outputs',retained/call/'outputs')
+            for call in ('call-one','call-two'))
+        if extra.startswith('call-'):scans.append(retained/'call-one')
+    assert set(actual)==expected and observed==scans
+
+
+@pytest.mark.parametrize('logical_root,backend_root',[
+    ('artifacts','artifacts'),
+    ('experiments/call/outputs','work/retained-experiments/call/outputs'),
+])
+def test_published_symlink_root_keeps_exact_file_mappings(tmp_path,logical_root,backend_root):
+    root=tmp_path/'instance'
+    target=root/'project/nodes/002'
+    source=root/'project/nodes/001'/backend_root
+    original=tmp_path/'original'
+    original.mkdir();(original/'result.json').write_text('{}')
+    source.parent.mkdir(parents=True)
+    source.symlink_to(original,target_is_directory=True)
+    row=dict(source=str(source/'result.json'),path=f'inputs/parents/001/{logical_root}/result.json')
+    inputs=[(target/row['path'],Path(row['source']))]
+    assert views._published_input_mappings(inputs,root=root,target=target,
+        sources=dict(material_seals={1:[row]}),inventory=views._Inventory())==inputs
+
+
+def test_shared_input_publication_keeps_a_partially_selected_call_at_file_granularity(tmp_path):
+    root=tmp_path/'instance'
+    target=root/'project/nodes/002'
+    retained=root/'project/nodes/001/work/retained-experiments/call/outputs'
+    retained.mkdir(parents=True)
+    rows=[]
+    for name in ('a','b'):
+        source=retained/name;source.write_text(name)
+        rows.append(dict(source=str(source),path=f'inputs/parents/001/experiments/call/outputs/{name}'))
+    inputs=[(target/rows[0]['path'],Path(rows[0]['source']))]
+    assert views._published_input_mappings(inputs,root=root,target=target,
+        sources=dict(material_seals={1:rows}),inventory=views._Inventory())==inputs
+
+
 def test_exact_aliases_and_dynamic_root_order(layout):
     root,work,source,alias,canonical=layout
     # Host framework files keep their protection through any workspace hardlink alias.

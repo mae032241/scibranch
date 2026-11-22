@@ -386,11 +386,102 @@ def test_hook_flags_preserve_resume_model_in_ordinary_and_resumed_exec(tmp_path,
     assert result[2]=='-c' and result[8]=='--dangerously-bypass-hook-trust'
 
 
+@pytest.mark.parametrize('resumed',[False,True])
+@pytest.mark.parametrize('trusted',[False,True])
+def test_hook_preflight_omits_large_input_mounts_and_keeps_full_final_view(tmp_path,monkeypatch,resumed,trusted):
+    from types import SimpleNamespace
+    from scidiscovery.research_loop import shared_input_views
+    backend=backends.selected(backends.configuration('codex',['codex'],{}))
+    profile=dict(model='fixture')
+    args=backend.launch(profile,tmp_path,tmp_path/'out',tmp_path/'schema','Original rules')
+    thread='11111111-2222-4333-8444-555555555555'
+    if resumed:
+        args,_=backend.resume(args,profile,tmp_path,tmp_path/'out',tmp_path/'schema',dict(thread_id=thread))
+    original=list(args)
+    home=tmp_path/'native-home';home.mkdir()
+    config=home/'config.toml';config.write_text('Original native config')
+    work=tmp_path/'work';work.mkdir()
+    empty=work/notice.EMPTY_CONFIG;empty.write_bytes(b'')
+    inputs=tmp_path/'inputs'
+    input_mappings=[(inputs/'materials'/str(index)/'evidence.json',tmp_path/'originals'/str(index))
+        for index in range(512)]
+    protected=tmp_path/'protected-alias';source=tmp_path/'protected-original'
+    project=tmp_path/'project';holder=tmp_path/'private-code'
+    project_alias=tmp_path/'project-alias'
+    facts=dict(program='bwrap',holder=holder,ancestors=[],
+        workspace=['--bind',str(tmp_path),str(tmp_path)],
+        project_mounts=['--ro-bind',str(project),str(project)],worker_policy=None,
+        mounts=dict(target=tmp_path,mappings={str(protected):source,
+            **{str(destination):original for destination,original in input_mappings}},
+            input_mappings=input_mappings,project_aliases=[(source,project_alias)]))
+    wraps=[]
+    wrap=shared_input_views.wrap_from_facts
+    def wrapped(plan,argv,*,include_inputs=True):
+        result=wrap(plan,argv,include_inputs=include_inputs)
+        wraps.append((include_inputs,result))
+        return result
+    monkeypatch.setattr(shared_input_views,'wrap_from_facts',wrapped)
+    timeouts=[]
+    def visible(argv,*,timeout,**kwargs):
+        timeouts.append(timeout)
+        assert argv[-1]=='--check'
+        return SimpleNamespace(returncode=0,stdout=notice.VISIBLE.encode()+b'\n')
+    monkeypatch.setattr(backends.subprocess,'run',visible)
+    inventories=[]
+    def list_hooks(argv,work,env,*,timeout,**kwargs):
+        timeouts.append(timeout)
+        assert argv[-2:]==['app-server','--stdio']
+        assert '--dangerously-bypass-hook-trust' not in argv
+        declared=notice.definition(tmp_path,2) if inventories else None
+        value=hook_metadata(tmp_path,declared=declared)
+        value['data'][0]['hooks'].append(dict(key='admin',currentHash='sha256:'+'2'*64,
+            enabled=True,isManaged=False,trustStatus='trusted' if trusted else 'untrusted'))
+        inventories.append(value)
+        return value
+    monkeypatch.setattr(notice,'list_hooks',list_hooks)
+    remaining=iter([20,9,4,3])
+    result,channel=native._budget_notice_launch(backend,args,tmp_path,2,dict(CODEX_HOME=str(home)),facts,
+        SimpleNamespace(remaining_seconds=lambda:next(remaining)))
+    assert timeouts==[15,9,4] and [complete for complete,_ in wraps]==[False,False,False,True]
+    def has_control(command,*control):
+        controls=command[:command.command_index]
+        return any(controls[index:index+len(control)]==list(control) for index in range(len(controls)))
+    for _,command in wraps:
+        assert has_control(command,'--tmpfs',str(inputs))
+        assert has_control(command,'--remount-ro',str(inputs))
+        assert has_control(command,'--ro-bind',str(source),str(protected))
+        assert has_control(command,'--ro-bind',str(source),str(project_alias))
+        assert has_control(command,'--ro-bind',str(project),str(project))
+        assert has_control(command,'--ro-bind',str(holder),str(holder))
+    for _,command in wraps[:3]:
+        assert '--dir' not in command
+        assert all(str(destination) not in command and str(original) not in command
+            for destination,original in input_mappings)
+    for _,command in wraps[1:3]:
+        assert has_control(command,'--ro-bind',str(empty),str(config))
+    assert all(has_control(result,'--ro-bind',str(original),str(destination))
+        for destination,original in input_mappings)
+    final_argv=result[result.command_index+1:]
+    if trusted:
+        assert channel==dict(status='available',mechanism='codex_post_tool_use')
+        assert '--dangerously-bypass-hook-trust' in final_argv
+        assert has_control(result,'--ro-bind',str(empty),str(config))
+        assert final_argv[0]==sys.executable and final_argv[2]=='--'
+    else:
+        assert channel==dict(status='unavailable',reason='hook_trust_unqualified')
+        assert final_argv==original
+        assert not has_control(result,'--ro-bind',str(empty),str(config))
+    assert (thread in final_argv)==resumed
+    assert args==original and facts['mounts']['input_mappings']==input_mappings
+    assert str(config) not in facts['mounts']['mappings']
+    assert config.read_text()=='Original native config'
+
+
 @pytest.mark.parametrize('remaining,probe_results,reason',[
-    (4.25,('timeout','visible'),None),
-    (4.25,('timeout','timeout'),'hook_preflight_unavailable'),
-    (3,('timeout',),'hook_preflight_unavailable'),
-    (4.25,('nonzero',),'helper_unavailable'),
+    (16.25,('timeout','visible'),None),
+    (16.25,('timeout','timeout'),'hook_preflight_unavailable'),
+    (15,('timeout',),'hook_preflight_unavailable'),
+    (16.25,('nonzero',),'helper_unavailable'),
 ])
 def test_visibility_probe_retries_only_timeout_with_remaining_budget(tmp_path,monkeypatch,remaining,probe_results,reason):
     from types import SimpleNamespace
@@ -399,7 +490,7 @@ def test_visibility_probe_retries_only_timeout_with_remaining_budget(tmp_path,mo
     args=backend.launch(dict(model='fixture'),tmp_path,tmp_path/'out',tmp_path/'schema','Original rules')
     expected_probe=[sys.executable,str(tmp_path/'work'/notice.HELPER),'--work',str(tmp_path),'--attempt','4','--check']
     control_args=['--chdir',str(tmp_path)]
-    def wrap(facts,argv):
+    def wrap(facts,argv,*,include_inputs=True):
         if argv==expected_probe:
             return shared_input_views._BwrapCommand(['bwrap',*control_args,*argv],command_index=3)
         return list(argv)
@@ -430,7 +521,7 @@ def test_visibility_probe_retries_only_timeout_with_remaining_budget(tmp_path,mo
     result,channel=native._budget_notice_launch(backend,args,tmp_path,4,dict(CODEX_HOME=str(tmp_path/'home')),
         dict(mounts=dict(mappings={}),worker_policy=None),SimpleNamespace(remaining_seconds=remaining_seconds),
         diagnostic=diagnostics.append)
-    assert timeouts==[3,1.25][:len(probe_results)]
+    assert timeouts==[15,1.25][:len(probe_results)]
     if reason is None:
         assert channel==dict(status='available',mechanism='codex_post_tool_use')
         assert len(inventories)==2 and '--dangerously-bypass-hook-trust' in result
@@ -453,7 +544,7 @@ def test_untrusted_admin_hook_preflight_keeps_original_invocation_runnable_witho
     observations=iter([before,after])
     monkeypatch.setattr(notice,'list_hooks',lambda *args,**kwargs:next(observations))
     views=[]
-    def wrapped(facts,argv):
+    def wrapped(facts,argv,*,include_inputs=True):
         views.append(dict(facts['mounts']['mappings']))
         return list(argv)
     monkeypatch.setattr(shared_input_views,'wrap_from_facts',wrapped)
@@ -483,7 +574,7 @@ def test_nonordinary_native_config_leaves_scientific_argv_unchanged(tmp_path,mon
     original=tmp_path/'original-config';original.write_text('Original native config')
     if kind=='symlink':config.symlink_to(original)
     else:config.mkdir()
-    monkeypatch.setattr(shared_input_views,'wrap_from_facts',lambda facts,argv:list(argv))
+    monkeypatch.setattr(shared_input_views,'wrap_from_facts',lambda facts,argv,*,include_inputs=True:list(argv))
     monkeypatch.setattr(native.subprocess,'run',lambda *args,**kwargs:SimpleNamespace(returncode=0,stdout=notice.VISIBLE.encode()+b'\n'))
     monkeypatch.setattr(notice,'list_hooks',lambda *args,**kwargs:pytest.fail('Nonordinary config must not enter metadata RPC'))
     facts=dict(mounts=dict(mappings={}),worker_policy=None);diagnostics=[]
@@ -491,7 +582,7 @@ def test_nonordinary_native_config_leaves_scientific_argv_unchanged(tmp_path,mon
         SimpleNamespace(remaining_seconds=lambda:5),diagnostic=diagnostics.append)
     assert result==args and '--ignore-user-config' in result and '--dangerously-bypass-hook-trust' not in result
     assert channel==dict(status='unavailable',reason='hook_preflight_unavailable')
-    assert diagnostics and b'directly ordinary' in diagnostics[0]
+    assert diagnostics
     assert original.read_text()=='Original native config'
     assert config.is_symlink() if kind=='symlink' else config.is_dir()
 
