@@ -187,6 +187,50 @@ def test_query_schema_approval_and_events_do_not_grant_first_ready(native_module
     assert module.first_task_ready(tmp_path / 'absent.json', deadline_epoch=time.time()) is None
 
 
+@pytest.mark.parametrize('extra_pid', [None, 303], ids=['lstart-drift', 'new-pid'])
+def test_reconciliation_compares_bound_container_pids_and_keeps_terminal_receipt(
+        native_module, monkeypatch, tmp_path, extra_pid):
+    module = native_module
+    agent = module.NativeCodexHarborAgent(logs_dir=tmp_path / 'trial' / 'agent',
+        max_seconds=30, max_tokens=None)
+    agent.binding = json.loads(_binding(tmp_path).read_text())
+    call_id = 'a' * 32
+    receipt = module.CONTAINER_ROOT + '/call-' + call_id + '.json'
+    terminal = dict(call_id=call_id, returncode=0, reason='exited', cleanup_confirmed=True)
+    monkeypatch.setattr(module, 'registered_calls', lambda root: [call_id])
+    monkeypatch.setattr(module, 'call_original', lambda root, original_id, binding: dict(receipt=receipt))
+    observations = [
+        b'PID STARTED\n101 Fri Nov 20 10:00:00 2026\n202 Fri Nov 20 10:00:01 2026\n',
+        b'PID STARTED\n101 Fri Nov 20 10:00:02 2026\n202 Fri Nov 20 10:00:19 2026\n',
+    ]
+    if extra_pid is not None:
+        observations[1] += f'{extra_pid} Fri Nov 20 10:00:20 2026\n'.encode()
+    async def command(argv, **kwargs):
+        if argv[:2] == ['docker', 'top']:
+            assert argv == ['docker', 'top', agent.binding['container_id'], '-eo', 'pid,lstart']
+            return observations.pop(0)
+        assert argv[:3] == ['docker', 'cp', agent.binding['container_id'] + ':' + receipt]
+        Path(argv[3]).write_text(json.dumps(terminal))
+        return b''
+    monkeypatch.setattr(module, 'command', command)
+    async def run():
+        agent.task_process_baseline = await agent.task_processes()
+        if extra_pid is None:
+            await agent.reconcile_task_command()
+        else:
+            with pytest.raises(RuntimeError, match='independently observed additional active processes'):
+                await agent.reconcile_task_command()
+    asyncio.run(run())
+    reconciliation = json.loads((agent.root / 'task-command-reconciliation.json').read_text())
+    assert reconciliation['calls'] == [dict(call_id=call_id, receipt=receipt,
+        receipt_status='available', terminal=terminal)]
+    assert reconciliation['processes'][0]['started'] == 'Fri Nov 20 10:00:02 2026'
+    assert reconciliation['processes'][1]['started'] == 'Fri Nov 20 10:00:19 2026'
+    assert [item['pid'] for item in reconciliation['additional_processes']] == (
+        [] if extra_pid is None else [extra_pid])
+    assert reconciliation.get('cleanup_confirmed', False) is (extra_pid is None)
+
+
 @pytest.mark.process_e2e
 @pytest.mark.parametrize('first_state', ['missing', 'active', 'clean', 'clean-active'])
 def test_real_stdio_two_calls_reach_native_final_consumer(native_module, monkeypatch, tmp_path, first_state):

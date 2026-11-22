@@ -301,7 +301,10 @@ class NativeCodexHarborAgent(BaseAgent):
         # original process group even when its own receipt reported cleanup.
         processes = await self.task_processes()
         baseline = self.task_process_baseline
-        extra = [item for item in processes if baseline is None or item not in baseline]
+        # Docker's formatted lstart can drift between observations. Retain it
+        # for diagnostics; compare PID membership in this bound live container.
+        baseline_pids = {item["pid"] for item in baseline} if baseline is not None else set()
+        extra = [item for item in processes if item["pid"] not in baseline_pids]
         reconciliation = dict(calls=observations, cleanup_basis="container_process_observation",
             processes=processes, additional_processes=extra)
         atomic_json(self.root / "task-command-reconciliation.json", reconciliation)
