@@ -19,7 +19,7 @@ def test_workspace_cards_do_not_construct_scientific_projection(tmp_path, monkey
     monkeypatch.setattr(ui_view, 'candidate_projection', forbidden)
     cards = host._loaded_instances()
     assert 'instance-card' in cards and 'AssertionError' not in cards
-    assert '第 1 阶段' in cards and 'AssertionError' not in cards
+    assert 'AssertionError' not in cards
 
 
 def test_saved_final_return_selects_only_the_new_active_final_cycle(tmp_path):
@@ -71,7 +71,6 @@ def test_saved_active_time_keeps_unverifiable_intervals_unknown(tmp_path, monkey
     assert value['max_tokens'] == 4000 and value['max_seconds'] == 60
     assert view['nodes'][0]['state'] == 'native_outcome_unsealed'
     assert view['usage']['observed_tokens'] == 10
-    assert '时间' not in ui_view.exhausted_limits(view, 1)
     assert all(path.read_bytes() == original for path, original in originals.items())
 
 

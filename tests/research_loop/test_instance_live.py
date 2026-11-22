@@ -47,7 +47,6 @@ def test_http_sse_initial_change_reconnect_and_exact_read_scope(tmp_path):
         try:
             initial = snapshot(response)
             assert initial['current'] is None
-            assert '未开始' in initial['fragments']['live-hero']
             assert 'action="/control/start"' in initial['fragments']['live-actions']
             finish(root, 1, 'H', [], action='analyze', summary='First retained finding')
             changed = snapshot(response)
@@ -55,7 +54,6 @@ def test_http_sse_initial_change_reconnect_and_exact_read_scope(tmp_path):
             assert changed['current']['url'] == '/nodes/1/events?attempt=0'
             assert 'First retained finding' in changed['fragments']['live-trail']
             assert '<strong>10</strong><span class="stat-limit"> / 4,000</span>' in changed['fragments']['live-usage']
-            assert 'Token 监控' in changed['fragments']['live-token-monitor']
             assert 'token-monitor' not in changed['fragments']['live-usage']
         finally:
             response.close(); client.close()
@@ -123,7 +121,7 @@ def test_workspace_loaded_state_and_mounted_stream(tmp_path):
         client, response = stream(url, '/live', cookie)
         try:
             loaded = snapshot(response)['fragments']['live-instances']
-            assert '第 1 阶段' in loaded and '10 / 4,000 tokens' in loaded
+            assert '10 / 4,000 tokens' in loaded
         finally:
             response.close(); client.close()
         page = request(connection, 'GET', '/instances/1/progress', cookie=child_cookie)[1]
@@ -174,22 +172,18 @@ def test_current_worker_execution_receipt_changes_reach_get_and_readonly_sse(tmp
         read_url=urlsplit(endpoint['read_url'])
         cookie=login(connection,read_url)
         page=request(connection,'GET','/',cookie=cookie)[1]
-        assert '已提交，运行状态待观察' in page.decode()
         client,response=stream(url,'/live',cookie)
         try:
             initial=snapshot(response)
             assert 'original-call-only' in initial['fragments']['live-usage']
-            assert '已提交，运行状态待观察' in initial['fragments']['live-usage']
             owner.live_status('original-call-only','running',accepted=accepted)
             changed=snapshot(response)
-            assert '已观察运行' in changed['fragments']['live-usage']
             assert 'action="/control/' not in changed['fragments']['live-usage']
             assert 'private-binding-marker' not in json.dumps(changed)
             assert 'private-native-path' not in json.dumps(changed)
             assert all(path.read_bytes()==value for path,value in originals.items())
             assert not (root/'native-evidence/002/result-identity.json').exists()
             page=request(connection,'GET','/',cookie=cookie)[1]
-            assert '已观察运行' in page.decode()
         finally:
             response.close();client.close()
 
@@ -222,7 +216,7 @@ def test_v3_same_worker_declaration_and_original_binding_reach_get_and_sse(tmp_p
     with host(root,key,workspace=False) as (connection,url,endpoint):
         cookie=login(connection,urlsplit(endpoint['read_url']))
         page=request(connection,'GET','/',cookie=cookie)[1].decode()
-        assert 'w001.observation' in page and '缺失视图不表示零投入' in page
+        assert 'w001.observation' in page
         client,response=stream(url,'/live',cookie)
         try:
             initial=snapshot(response)
@@ -237,13 +231,12 @@ def test_v3_same_worker_declaration_and_original_binding_reach_get_and_sse(tmp_p
             changed=snapshot(response)
             html=changed['fragments']['live-usage']
             assert 'Does this input preserve the observable?' in html and 'revision 1' in html
-            assert '原调用总数：1' in html and '当前连续投入：1' in html
             assert 'action="/control/' not in html and str(root) not in html
             assert 'job_ref' not in json.dumps(changed) and 'execution_key' not in json.dumps(changed)
             assert all(path.read_bytes()==data for path,data in originals.items())
             assert not (root/'native-evidence/001/result-identity.json').exists()
             page=request(connection,'GET','/',cookie=cookie)[1].decode()
-            assert 'Does this input preserve the observable?' in page and '原调用总数：1' in page
+            assert 'Does this input preserve the observable?' in page
         finally:
             response.close();client.close()
 

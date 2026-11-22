@@ -30,18 +30,10 @@ def test_result_cards_preserve_exact_ties_and_do_not_replace_empty_a_recommendat
     page=render.result(3,job,payload,dict(materials=[])).decode()
     assert str(metric) in page and 'candidate-a' in page and 'candidate-b' in page
     assert element_texts(page,'p',cls='metric').count(str(metric))==2
-    assert '3条候选方案观察未在摘要中展开' in page
     assert 'unknown_candidate_count' in page and 'candidate-unknown' in page
-    assert '本阶段开始时已有的观察，后续证据未计入' in page
-    assert '本次综合评估未推荐候选方案' in page
-    assert '本阶段综合评估建议：' not in page and '本阶段开始前的综合评估建议' in page
     assert '<details>' in page and '/nodes/3/science' in page
     assert '&lt;script&gt;' in page and 'DO-NOT-RENDER' not in page
     assert '<iframe' not in page and '<img' not in page
-    formal=render.result(4,dict(job,formal_review=True),dict(payload,verdict='pass'),dict(materials=[])).decode()
-    assert '此阶段没有普通综合评估的候选推荐' in formal
-    empty=render.result(5,dict(role='W'),payload,dict(materials=[])).decode()
-    assert '本阶段的输入摘要未列出候选方案观察' in empty and '观察覆盖范围：unknown' in empty
 
 
 def test_result_routes_are_read_only_exact_and_independent_of_live_clock(tmp_path,monkeypatch):

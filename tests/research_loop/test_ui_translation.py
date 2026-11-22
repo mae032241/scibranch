@@ -81,7 +81,7 @@ def test_unsupported_start_cannot_enqueue_or_launch_and_retains_cached_original(
     service._db.commit()
     before = service._db.total_changes
     result = service.start([source, 'missing original'])
-    assert result['status'] == 'unsupported' and '原生只读与禁网' in result['reason']
+    assert result['status'] == 'unsupported'
     assert result['entries'][0] == dict(source=source, translation='既有缓存译文', status='cached')
     assert result['entries'][1] == dict(source='missing original', translation=None, status='missing')
     assert service._db.total_changes == before

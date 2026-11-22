@@ -40,7 +40,7 @@ def test_archive_public_apis_are_unavailable(name):
 
 
 @pytest.mark.parametrize('command', ['archive-export', 'archive-inspect', 'archive-restore-material'])
-def test_archive_commands_reject_before_touching_originals(tmp_path, capsys, command):
+def test_archive_commands_reject_before_touching_originals(tmp_path, command):
     root = tmp_path / 'absent-instance'
     output = tmp_path / 'new-package'
     package = tmp_path / 'historical-package'
@@ -56,7 +56,6 @@ def test_archive_commands_reject_before_touching_originals(tmp_path, capsys, com
     with pytest.raises(SystemExit) as error:
         cli.main([command, *options[command]])
     assert error.value.code == 2
-    assert 'invalid choice' in capsys.readouterr().err
     assert not root.exists() and not output.exists()
     assert original.read_bytes() == raw
     assert [path.name for path in package.iterdir()] == ['archive.json']

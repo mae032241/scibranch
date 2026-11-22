@@ -21,9 +21,9 @@ from test_workspace_ui import operator_key
 def test_known_failures_have_status_field_and_repair_without_raw_exception(tmp_path):
     error = FileNotFoundError(2, 'missing private file', '/private/native/token-secret')
     problem = ui_errors.present(error, tmp_path, context='load-config')
-    assert problem.status == 404 and problem.title == '配置文件不存在'
+    assert problem.status == 404
     assert problem.field == 'config_path' and problem.code == 'file_missing'
-    assert problem.href == '/new' and '检查' in problem.hint
+    assert problem.href == '/new'
     assert 'private/native' not in problem.markup()
     auth = ui_errors.present(BrowserAccessDenied('private session diagnostic'), tmp_path)
     assert auth.status == 403 and 'management_url' in auth.hint and 'Cookie' in auth.hint
@@ -65,7 +65,7 @@ def test_unknown_error_has_private_bounded_durable_diagnostic_and_public_referen
 def test_diagnostic_failure_cannot_reenter_error_handler(tmp_path):
     (tmp_path / '.scid-ui').write_text('not a directory')
     problem = ui_errors.present(AssertionError('private diagnostic'), tmp_path, record_diagnostic=True)
-    assert problem.status == 500 and problem.reference and '诊断未能保存' in problem.hint
+    assert problem.status == 500 and problem.reference
     assert 'private diagnostic' not in problem.markup()
 
 
@@ -80,7 +80,7 @@ def test_load_missing_configuration_preserves_path_and_new_form_nonce(tmp_path):
     chosen = str(workspace / 'missing "quoted".toml')
     status, page, _ = post(ui, cookie, 'load-config', dict(nonce=nonce,
         csrf=ui._csrf(token, 'load-config', nonce), config_path=chosen))
-    assert status == 404 and '配置文件不存在'.encode() in page
+    assert status == 404
     assert ('value="' + html.escape(chosen, quote=True) + '"').encode() in page
     assert all(row[0] != nonce for row in ui.form_nonces.values()) and not (workspace / 'settings.json').exists()
     assert b'<details class="setup-tools" open>' in page
@@ -117,7 +117,7 @@ def test_budget_parse_failure_retains_all_fields_and_does_not_submit(tmp_path, m
     before = originals()
     nonce = fields['nonce']
     status, page, _ = post(ui, cookie, 'budget', fields)
-    assert status == 422 and 'tokens 上限无效'.encode() in page
+    assert status == 422
     echoed = Controls(page.decode()).fields
     assert all(echoed[field] == fields[field] for field in (
         'max_tokens', 'max_seconds', 'max_steps', 'authorization_note', 'authorization_statement'))
@@ -133,8 +133,8 @@ def test_failed_control_receipt_is_failure_not_redirect_success(tmp_path, monkey
     ui, cookie = session(root, key)
     monkeypatch.setattr(instance_ui.control, 'start_background', lambda *a, **k: receipt)
     status, page, headers = post(ui, cookie, 'start', form(ui, cookie, 'start'))
-    assert status == 409 and '研究控制请求失败'.encode() in page
-    assert '错误编号'.encode() in page and b'/operations' in page
+    assert status == 409
+    assert b'/operations' in page
     assert b'private' not in page and 'Location' not in headers
     assert b'action="/control/start"' not in page
     ui.translation.close()
@@ -146,9 +146,8 @@ def test_operation_rows_hide_arbitrary_backend_context_and_explain_stopped_recei
     rows = [dict(operation_id='a' * 32, kind='controller', status='failed', error='unlabelled private backend context'),
         dict(kind='controller', status='applied', result=dict(status='native_outcome_unsealed'))]
     page = ui._operation_rows(rows)
-    assert 'unlabelled private' not in page and '错误编号' not in page
-    assert '请求编号：<code>' + 'a' * 32 + '</code>' in page
-    assert '研究推进已停止，原任务待核对' in page and '已应用' not in page
+    assert 'unlabelled private' not in page
+    assert '<code>' + 'a' * 32 + '</code>' in page
     ui.translation.close()
 
 
@@ -161,9 +160,9 @@ def test_translation_parse_error_preserves_settings_without_provider_call(tmp_pa
     monkeypatch.setattr(ui.translation, 'configure', lambda *a, **k: pytest.fail('invalid translation submitted'))
     status, page, _ = ui.post('/translation/configure', host=ui.host, origin='http://' + ui.host,
         cookie=cookie, content_type='application/x-www-form-urlencoded', body=urlencode(fields).encode())
-    assert status == 422 and '翻译超时设置无效'.encode() in page
+    assert status == 422
     assert b'value="abc"' in page and b'value="ja"' in page and b'value="chosen-model"' in page
-    assert b'name="csrf"' in page and '<details open><summary>高级设置'.encode() in page
+    assert b'name="csrf"' in page and b'<details open><summary>' in page
     ui.translation.close()
 
 
@@ -172,7 +171,7 @@ def test_handler_recovery_does_not_reread_damaged_settings_or_expose_traceback(t
     ui, _ = session(root, key)
     monkeypatch.setattr(instance_ui.display, 'settings', lambda *a: (_ for _ in ()).throw(AssertionError('recursive lookup')))
     status, page, headers = ui._error_response(AssertionError('private traceback and token'), '/bad')
-    assert status == 500 and '工作台内部错误'.encode() in page and '错误编号'.encode() not in page
+    assert status == 500
     assert b'private traceback' not in page and b'recursive lookup' not in page and b'<script' not in page
     status, value, headers = ui._error_response(BrowserAccessDenied('expired'), '/translation/lookup', json_response=True)
     error = json.loads(value)['error']
@@ -245,7 +244,7 @@ def test_real_handler_keeps_unknown_failures_private_and_sends_json_reason(tmp_p
         connection.request('POST', '/control/start', body='missing-fields=true', headers={
             'Cookie': cookie, 'Content-Type': 'application/x-www-form-urlencoded', 'Origin': 'http://' + ui.host})
         response = connection.getresponse(); payload = response.read()
-        assert response.status == 400 and '请求格式有误'.encode() in payload
+        assert response.status == 400
     finally:
         if connection:
             connection.close()

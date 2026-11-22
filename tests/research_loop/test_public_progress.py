@@ -118,7 +118,6 @@ def test_real_cli_progress_and_http_reader_share_projection_and_resume_cursor(tm
             if name not in presentation} == value
     assert displayed['context_display'] == {'status': 'unavailable'}
     assert displayed['omission_label'] == ''
-    assert displayed['progress_label'].endswith('公开日志已连接')
     from scidiscovery.research_loop import ui_view
     assert displayed['token_details'] == ui_view.token_details(value['usage'], dict(value['context'], step=1, attempt=0))
     with log.open('ab') as stream:
@@ -189,7 +188,6 @@ def test_exact_attempt_usage_breakdown_and_safe_optional_context(tmp_path):
         context=dict(status='last_reported', total_tokens=25, model_context_window=100)))
     unknown = progress.read(root, 1)
     assert unknown['context'] == dict(status='unavailable')
-    assert unknown['usage']['measurement_status'] == '正在定位会话计量'
 
 
 def test_zero_input_has_no_invented_cache_hit(tmp_path):

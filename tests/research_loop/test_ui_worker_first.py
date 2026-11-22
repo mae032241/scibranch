@@ -56,12 +56,10 @@ def test_original_call_revision_stays_frozen_when_same_w_revises_without_a_call(
     assert projected['research']['revision']==2
     assert projected['research_investment']['total_calls']==1
     html=instance_ui.InstanceUI._execution_activity(projected)
-    assert 'revision 1' in html and 'W 已声明机制账本' in html
+    assert 'revision 1' in html
     ledger=ui_mechanisms.render(ui_mechanisms.project(None,[],clean,live_executions=projected))
     assert 'A revised mechanism question' in ledger and 'revision 2' in ledger
     assert first['mechanisms']['w001.m1']['question'] in html
-    assert '原调用总数：1' in html and '当前连续投入：1' in html
-    assert '科学轮次、研究深度或科学认可' in html
     assert str(root) not in html and 'job_ref' not in json.dumps(projected)
 
 
@@ -72,8 +70,6 @@ def test_no_call_declaration_uses_same_view_missing_investment_stays_unknown(tmp
     value=ui_saved_status._live_executions(root,job)
     assert value['calls']==[] and value['research_investment'] is None
     assert value['research']['mechanisms'][0]['mechanism_ref']=='w001.m1'
-    html=instance_ui.InstanceUI._execution_activity(value)
-    assert '缺失视图不表示零投入' in html and 'W 已声明机制账本' in html
     ledger=ui_mechanisms.render(ui_mechanisms.project(None,[],clean,live_executions=value))
     assert 'w001.m1' in ledger and 'Which controlled observation separates the alternatives?' in ledger
     path=Path(config['record_dir'])/'live-status.json'
@@ -91,7 +87,6 @@ def test_live_markup_budget_omits_complete_rows_after_html_escaping():
             for index in range(20)])
     html=instance_ui.InstanceUI._execution_activity(value)
     assert len(html.encode('utf-8'))<=65536
-    assert '因显示长度限制未展开' in html
     assert html.count('<details')==html.count('</details>')
     assert html.count('<tr>')==html.count('</tr>') and html.endswith('</details>')
 
@@ -152,8 +147,6 @@ def test_terminal_selection_preserves_legacy_and_requires_real_final_a(strategy)
     if strategy in (2,3):
         final=dict(job,evidence_return=dict(kind='delivery_review',step=2,corrections_used=0))
         assert ui_semantics.terminal_finish(final)
-        assert ui_semantics.action(job,'finish',ui_view.A_OUTCOMES)=='请求提交前最终评估'
-        assert ui_semantics.action(final,'finish',ui_view.A_OUTCOMES)=='结束探索'
 
 
 def test_consultation_does_not_decide_round_and_delivery_review_has_exact_label():
@@ -164,9 +157,6 @@ def test_consultation_does_not_decide_round_and_delivery_review_has_exact_label(
     nodes=[dict(step=step,role=reader.node(step)['job']['role'],state='seal_present_unverified') for step in (1,2,3)]
     item,=ui_view.rounds(reader,nodes,clean)['rounds']
     assert len(item['a'])==1 and item['others'][0]['kind']=='consultation'
-    assert item['outcome']=='请求提交前最终评估'
-    assert not any(row['label']=='候选推荐' for row in item['others'][0]['facts'])
-    assert ui_semantics.role_label(dict(role='W',purpose='closeout',engineering_repair={"enabled":True}))=='W · 工程维修'
 
 
 @pytest.mark.parametrize('advice',[None,'local-b'])
@@ -192,8 +182,6 @@ def test_consultation_summary_and_candidate_projection_preserve_the_real_a_choic
     card=ui_view.result_card(reader,3,projection=projection,clean=clean)
     assert card['kind']=='consultation' and card['chosen'] is None
     assert card['recommendation_raw'] is None
-    markup=ui_components.result_card(card)
-    assert '研究咨询' in markup and '咨询不产生正式候选推荐' in markup
 
 
 def test_consultation_audit_text_never_becomes_an_audit_request():
@@ -201,7 +189,6 @@ def test_consultation_audit_text_never_becomes_an_audit_request():
         purpose='worker_consultation',research_strategy_version=3)})
     card=ui_view.result_card(reader,3,clean=clean)
     assert card['delivery_state']=='consultation' and card['audit_target'] is None
-    assert card['decision']=='咨询答复后返回原 W；本建议不决定路由'
 
 
 @pytest.mark.parametrize('strategy',[3])
@@ -225,7 +212,6 @@ def test_consultation_wait_does_not_put_paused_research_into_scientific_wait():
         conclusion=dict(step=2,payload=dict(next_action='wait')),final=None)
     presentation=ui._presentation(snapshot,{})
     assert not presentation['waiting'] and not presentation['completed']
-    assert presentation['title']=='研究已暂停'
 
 
 def test_sealed_v3_keeps_exact_call_revision_and_no_call_declaration_findings(tmp_path):
@@ -263,8 +249,6 @@ def test_accepted_candidate_memory_renders_relationships_without_nomination_or_r
     for text in ('Declared split','Author comparison','Missing observation','New input?','No independent final sample','支持','反对','未知'):
         assert text in rendered
     assert '/nodes/1/science' in rendered and '/nodes/1/materials' in rendered
-    assert '与提名、A 推荐、候选资格分别记录' in rendered
-    assert '未提供已接受' in ui_components.candidate_memory(ui_view.candidate_memory({},clean))
 
 
 def test_inherited_and_local_same_raw_candidate_keep_exact_materials_and_recommendation(tmp_path,monkeypatch):

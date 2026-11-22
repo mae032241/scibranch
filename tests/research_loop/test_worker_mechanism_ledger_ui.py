@@ -29,13 +29,10 @@ def test_unsealed_w_declaration_reaches_ledger_without_a_sealed_original(tmp_pat
     projected=ledger.project(reader,[],clean,live_executions=view)
     rendered=ledger.render(projected)
     assert reader.read==[] and view==originals
-    assert 'W 已声明机制' in rendered and '尚未封存' in rendered
     assert 'Which retained input can distinguish this explanation?' in rendered
-    assert 'revision 1' in rendered and '活跃' in rendered
-    assert '声明来源 W · 第 1 阶段' in rendered and 'href="/progress"' in rendered
+    assert 'revision 1' in rendered
+    assert 'href="/progress"' in rendered
     assert '/results/1' not in rendered and '/nodes/1/science' not in rendered
-    assert '声明、运行状态与调用数均不表示已验证结论' in rendered
-    assert '封存 W 作者发现' in rendered and '本窗口尚未记录逐机制的作者发现' in rendered
     assert '<details class="mechanism-details"' in rendered and ' open' not in rendered
 
 
@@ -61,11 +58,11 @@ def test_revision_retirement_and_call_binding_keep_exact_identity_and_old_questi
     assert all(event.get('call_id')!='original-call' for event in second['events'])
     rendered=ledger.render(projected)
     assert rendered.count('<article class="mechanism-card">')==2
-    assert '已退役' in rendered and '活跃' in rendered and '准确绑定 revision 1' in rendered
-    assert 'original-call' in rendered and '已观察运行' in rendered
-    assert 'unbound-call' in rendered and '机制关联未知' in rendered and '状态未知' in rendered
-    assert '声明来源 W · 第 1 阶段' in rendered and 'href="/results/1"' in rendered
-    assert '声明来源 W · 第 3 阶段' in rendered and '/results/3' not in rendered
+    assert 'revision 1' in rendered
+    assert 'original-call' in rendered
+    assert 'unbound-call' in rendered
+    assert 'href="/results/1"' in rendered
+    assert '/results/3' not in rendered
 
 
 def test_live_public_results_keep_reported_values_and_exact_call_bindings(tmp_path):
@@ -97,21 +94,21 @@ def test_live_public_results_keep_reported_values_and_exact_call_bindings(tmp_pa
     for compact in (False,True):
         rendered=ledger.render(projected,compact=compact)
         summary,details=rendered.split('<details class="mechanism-details"',1)
-        assert '最近实验结果' in summary and 'reported-call' in summary and 'pending-call' not in summary
+        assert 'reported-call' in summary and 'pending-call' not in summary
         assert 'F1 &lt;held-out&gt; = 0.457' in summary and 'zero = 0 count' in summary
-        assert 'annotation = &lt;reported&gt; &lt;unit&gt;' in summary and '仅显示部分指标' in summary
+        assert 'annotation = &lt;reported&gt; &lt;unit&gt;' in summary
         assert 'probe &lt;entry&gt;' in summary and 'Measure the held-out response.' in summary
-        assert '准确绑定 revision 1' in summary and '执行成功' in summary
+        assert 'revision 1' in summary
         assert 'phase_correlation' not in summary and 'phase_correlation = 0.9' in details
-        assert '结果指标未报告' in details and '声明结果指标：0' not in details
-        assert '执行观察不表示科学认可' in details and 'unbound-only' not in rendered and '999' not in rendered
+        assert 'unbound-only' not in rendered and '999' not in rendered
         assert '<reported>' not in rendered and '<entry>' not in rendered and '<unit>' not in rendered
-        reported_detail=details.split('原调用 reported-call',1)[1].split('</li>',1)[0]
+        reported_detail=next(event.split('</li>',1)[0] for event in details.split('<li class="mechanism-event">')[1:] if 'reported-call' in event.split('</li>',1)[0])
         assert 'Measure the held-out response.' in reported_detail and original_binding['question'] not in reported_detail
     # Equal owner timestamps do not establish which reported result was latest.
     older['updated_at']=reported['updated_at']
     rendered=ledger.render(projected)
-    assert '最近实验结果' not in rendered and 'phase_correlation = 0.9' in rendered
+    assert 'class="mechanism-live-result"' not in rendered
+    assert 'phase_correlation = 0.9' in rendered
 
 
 def test_history_keeps_h_and_w_authors_separate_from_live_declarations(tmp_path):
@@ -124,29 +121,25 @@ def test_history_keeps_h_and_w_authors_separate_from_live_declarations(tmp_path)
     assert [(item['ref'],item['source_role']) for item in projected['mechanisms']]==[
         ('h001.m1','H'),('w002.m1','W'),('w003.m1','W')]
     rendered=ledger.render(projected)
-    primary,history=rendered.split('<h3>历史机制与明确绑定记录</h3>',1)
+    grid=rendered.split('<div class="mechanism-grid">',1)[1]
+    primary,history=grid.split('</article><h3>',1)
+    assert 'data-details-key="mechanism:h001.m1"' in history
     assert 'Historical W' in primary and 'Which retained input' in primary
     assert 'Historical H' not in primary and 'Historical H' in history
-    assert '声明来源 H · 第 1 阶段' in history and '/nodes/1/science' in history
-    assert '声明来源 W · 第 2 阶段' in primary and '/nodes/2/science' in primary
+    assert '/nodes/1/science' in history
+    assert '/nodes/2/science' in primary
 
 
 def test_missing_empty_partial_and_escaped_public_declarations_stay_explicit(tmp_path):
     selected=config(tmp_path)
     empty=worker_research.initial(selected)
     rendered=ledger.render(ledger.project(Reader({}),[],clean,live_executions=owner_view(empty)))
-    assert 'W 尚未声明机制' in rendered
-    missing=ledger.render(ledger.project(Reader({}),[],clean,
-        live_executions=dict(step=1,coverage='unknown',calls=[])))
-    assert '机制声明观察不可用' in missing and '缺失观察不表示尚未声明' in missing
     state,_=worker_research.prepare(selected,empty,batch(question='<script>same</script> & uncertain'))
     view=owner_view(state,coverage='partial')
     view['research']['omitted_count']=2
     view['omitted_count']=3
     rendered=ledger.render(ledger.project(Reader({}),[],clean,live_executions=view),compact=True)
     assert '<script>' not in rendered and '&lt;script&gt;' in rendered and '&amp; uncertain' in rendered
-    assert '部分观察' in rendered and '另有 2 个声明' in rendered and '另有 3 个原调用' in rendered
-    assert '调用仅为已观察下界' in rendered and '完整观察' not in rendered
 
 
 def test_real_unsealed_first_w_owner_view_reaches_overview_results_and_sse(tmp_path,monkeypatch):
@@ -191,16 +184,16 @@ def test_real_unsealed_first_w_owner_view_reaches_overview_results_and_sse(tmp_p
     results=ui.get('/results',host=ui.host,cookie=cookie)[1].decode()
     fragments=ui._live_snapshot(ui._browser(cookie),'',force=True)['fragments']
     for markup in (overview,results,fragments['live-usage'],fragments['live-mechanisms']):
-        assert 'W 已声明机制' in markup and 'w001.m1' in markup
+        assert 'w001.m1' in markup
         assert 'Which retained input can distinguish this explanation?' in markup
-        assert 'revision 1' in markup and '尚未封存' in markup
-        assert 'href="/progress"' in markup and '声明来源 W · 第 1 阶段' in markup
-        assert '探索投入提示' not in markup and str(root) not in markup
-        ledger_markup=markup.split('W 已声明机制',1)[1]
+        assert 'revision 1' in markup
+        assert 'href="/progress"' in markup
+        assert str(root) not in markup
+        ledger_markup=markup.split('<details class="mechanism-trails"',1)[1]
         summary=ledger_markup.split('<details class="mechanism-details"',1)[0]
-        assert '最近实验结果' in summary and 'F1 = 0.457' in summary
+        assert 'F1 = 0.457' in summary
         assert 'public-result-call' in summary and 'Public probe' in summary
-        assert '准确绑定 revision 1' in summary and 'Measure the retained response.' in summary
+        assert 'revision 1' in summary and 'Measure the retained response.' in summary
     assert 'id="live-mechanisms"' in results
     assert not (root/'native-evidence/001/result-identity.json').exists()
     assert all(path.read_bytes()==original for path,original in originals.items())

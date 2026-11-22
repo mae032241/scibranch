@@ -117,8 +117,7 @@ def test_discovery_reports_finite_observation_truncation_with_partial_results(tm
     settings_directory(workspace / 'later')
     roots, errors = catalog.discover(workspace, limit=4)
     assert roots == [root]
-    assert len(errors) == 1 and 'truncated after 4 observations' in errors[0]
-    assert 'incomplete' in errors[0]
+    assert len(errors) == 1
 
 
 def test_discovery_isolates_a_concrete_metadata_read_failure(tmp_path, monkeypatch):

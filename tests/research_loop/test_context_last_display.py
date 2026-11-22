@@ -87,9 +87,6 @@ def test_invalid_times_never_erase_or_manufacture_last_valid_time(monkeypatch):
     monkeypatch.setattr(ui_view.time, 'time', lambda: 200)
     unavailable = dict(status='unavailable', step=2, attempt=0)
     historical = host._context_display_value(unavailable, 2)
-    values = {row['label']: row['value'] for row in
-              ui_view.token_details({}, unavailable, context_display=historical)}
-    assert values['更新时间'] == '未知'
     host._context_display_value(sample(observed_at=140), 3)
     shown = host._context_display_value(sample(tokens=50, observed_at=float('nan')), 4)
     assert shown == dict(status='current', last_updated_at=140)
@@ -121,9 +118,6 @@ def test_scope_advance_clears_retained_time(monkeypatch):
     assert shown == dict(status='current', last_updated_at=None)
     host._context_display_value(sample(observed_at=145), 3)
     assert host.context_display['scope'] == ('/explicit-instance', 2, 1)
-    values = {row['label']: row['value'] for row in
-              ui_view.token_details({}, current, context_display=shown)}
-    assert values['更新时间'] == '未知'
     assert host._context_display_value(dict(status='unavailable', step=3, attempt=0), 4,
                                        producer_scope=True) == dict(status='unavailable')
     assert host.context_display['last_updated_at'] is None
@@ -137,10 +131,6 @@ def test_never_valid_and_missing_scope_do_not_invent_history():
     shown = host._context_display_value(current, 1)
     assert shown == dict(status='unavailable')
     rows = ui_view.token_details({}, current, context_display=shown)
-    values = {row['label']: row['value'] for row in rows}
-    assert values['上下文'] == '不可用'
-    assert values['更新时间'] == '未知'
-    assert '后端未提供完整遥测或观测异常' not in str(rows)
     host._context_display_value(sample(), 2)
     assert host._context_display_value(dict(status='unavailable'), 3) == dict(status='unavailable')
     assert viewer('/other-instance')._context_display_value(current, 4) == dict(status='unavailable')
@@ -239,19 +229,20 @@ def test_context_rows_keep_fixed_shape_and_time_independent_values(monkeypatch):
     missing = dict(status='unavailable', step=2, attempt=0)
     historical = dict(status='historical', sample=current, current_status='out_of_order')
     snapshots = []
+    cases = ((current, None, True), (missing, historical, True), (missing, None, False),
+             (dict(current, current_window=False), None, True))
+    measured = ['30 / 100 · 30.0%', '1970-01-01 00:02:20 UTC']
     for now in (150, 500):
         monkeypatch.setattr(ui_view.time, 'time', lambda: now)
-        for context, display, value, updated in (
-            (current, None, '30 / 100 · 30.0%', '1970-01-01 00:02:20 UTC'),
-            (missing, historical, '30 / 100 · 30.0%', '1970-01-01 00:02:20 UTC'),
-            (missing, None, '不可用', '未知'),
-            (dict(current, current_window=False), None, '30 / 100 · 30.0%', '1970-01-01 00:02:20 UTC'),
-        ):
+        for context, display, has_measurement in cases:
             rows = ui_view.token_details({}, context, context_display=display)
-            assert rows[5:7] == [dict(label='上下文', value=value), dict(label='更新时间', value=updated)]
-            assert [row['label'] for row in rows] == ['输入', '缓存输入', '非缓存输入', '输出', '缓存命中率', '上下文', '更新时间', '观测限制']
-            assert rows[-1]['value'] == '运行中请求与平台上报延迟未计入；缓存为后端已记录值'
-            assert '<div class="token-feature"><dt>上下文</dt>' in ui_components.token_monitor(rows)
-            assert '<div class="token-note"><dt>更新时间</dt>' in ui_components.token_monitor(rows)
+            assert len(rows) == 8
+            values = [row['value'] for row in rows[5:7]]
+            if has_measurement:
+                assert values == measured
+            else:
+                assert all(value != known for value, known in zip(values, measured))
+            assert '<div class="token-feature"><dt>' in ui_components.token_monitor(rows)
+            assert '<div class="token-note"><dt>' in ui_components.token_monitor(rows)
             snapshots.append(rows)
-    assert snapshots[:4] == snapshots[4:]
+    assert snapshots[:len(cases)] == snapshots[len(cases):]

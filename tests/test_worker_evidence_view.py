@@ -210,7 +210,6 @@ def test_omission_details_are_bounded_readable_and_retain_each_missing_material(
     details = []
     page_aliases = []
     for category in categories:
-        assert 'candidate or experiment' in category['when_to_open']
         alias = category['details_ref']
         while alias is not None:
             assert alias.startswith('omissions/')

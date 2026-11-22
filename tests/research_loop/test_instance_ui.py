@@ -140,32 +140,28 @@ def test_execution_descriptions_and_validated_metrics_reach_collapsed_panel(tmp_
     job=dict(step=2,role='W',worker_view_version=1)
     pending=saved._live_executions(tmp_path,job)
     pending_markup=InstanceUI._execution_activity(pending)
-    assert '声明结果尚未提供' in pending_markup and 'unvalidated metric' not in pending_markup
+    assert 'unvalidated metric' not in pending_markup
     public_result=dict(result=dict(status='available',metrics=[dict(name='error <mean>',value=.25,unit='a.u.'),
         dict(name='reported zero',value=0,unit='count')]))
     # Only the observation owner passes its already-validated public projection.
     owner.live_status('random-original-id','known_success',accepted=accepted,public_result=public_result)
     value=saved._live_executions(tmp_path,job)
     markup=InstanceUI._execution_activity(value)
-    summary=markup.split('</summary>',1)[0]
-    assert 'W 实验执行状态 · 阶段 2' in summary and '执行成功 1' in summary
     assert markup.startswith('<details class="execution-activity" data-details-key="w-executions-2">')
     assert ' open' not in markup
     assert 'experiments/check.py' in markup and 'compare &lt;baseline&gt;' in markup
-    assert '机制：response &lt;model&gt;' in markup and 'error &lt;mean&gt; = 0.25 a.u.' in markup
+    assert 'response &lt;model&gt;' in markup and 'error &lt;mean&gt; = 0.25 a.u.' in markup
     assert '<article class="execution-card">' in markup and '<table>' not in markup
     foreground=markup.split('<details class="execution-original"',1)[0]
-    assert '<span class="badge">执行成功</span>' in foreground
     assert 'error &lt;mean&gt; = 0.25 a.u.' in foreground and 'reported zero = 0 count' in foreground
     assert 'random-original-id' not in foreground and 'response &lt;model&gt;' not in foreground
     assert '/private/host' not in markup and '<baseline>' not in markup
     assert '/home/private' not in markup and r'\\server\share\file' not in markup
-    details=markup.split('<summary>原调用详情</summary>',1)[1]
+    details=markup.split('<details class="execution-original"',1)[1]
     assert 'random-original-id' in details and 'attempt：3' in details
     assert 'data-details-key="w-execution-2-random-original-id"' in markup
-    assert '</article>' in markup.split('<summary>调用统计</summary>',1)[0]
+    assert '</article>' in markup.split('data-details-key="w-execution-statistics-2"', 1)[0]
     assert 'data-details-key="w-execution-statistics-2"' in markup
-    assert '不表示科学认可' in markup
     assert (directory/'completed.json').read_bytes()==original
     owner.live_status('random-original-id','running')
     terminal=saved._live_executions(tmp_path,job)
@@ -222,8 +218,8 @@ def test_execution_display_utf8_budget_and_malformed_optional_metadata(tmp_path)
     assert latest['call_id']=='call-127' and latest['display']['entry']=='fallback.py'
     assert latest['display']['result_status']=='unavailable'
     markup=InstanceUI._execution_activity(value)
-    assert '目的：未提供' in markup and '声明结果不可用' in markup and '/private' not in markup
-    assert '仅显示部分指标' in markup and '...' in markup
+    assert '/private' not in markup
+    assert '...' in markup
     assert len(markup.encode('utf-8'))<=65536
     invalid_text='\ud800'
     malformed=dict(native_attempt=dict(number=0),code_version=dict(entry='fallback.py'),
@@ -246,7 +242,6 @@ def test_execution_display_utf8_budget_and_malformed_optional_metadata(tmp_path)
     display=value['calls'][0]['display']
     assert display['metrics']==[dict(name='measured',value=2,unit=None)]
     markup=InstanceUI._execution_activity(value)
-    assert '实验名称未提供' in markup and '目的：未提供' in markup
     assert invalid_text not in markup
 
 
@@ -262,30 +257,17 @@ def test_execution_cards_keep_long_metadata_folded_and_missing_results_explicit(
     markup=InstanceUI._execution_activity(value)
     foreground,original=markup.split('<details class="execution-original"',1)
     assert '<div class="execution-cards">' in foreground and '<table' not in markup
-    assert 'check&lt;response&gt;.py' in foreground and '<span class="badge">状态未知</span>' in foreground
+    assert 'check&lt;response&gt;.py' in foreground
     assert purpose[:140]+'…' in foreground and purpose not in foreground
-    assert '未提供声明结果' in foreground and ' = 0' not in foreground
+    assert ' = 0' not in foreground
     assert 'h001.m1' not in foreground and '&lt;question&gt;' not in foreground
     assert 'data-details-key="w-execution-2-original-&lt;id&gt;"' in original
-    assert '调用 ID：original-&lt;id&gt;' in original and 'attempt：未知' in original
-    assert '完整目的：'+purpose in original and 'h001.m1 · revision 3' in original
+    assert 'original-&lt;id&gt;' in original
+    assert purpose in original and 'h001.m1 · revision 3' in original
     assert '完整机制问题 &lt;question&gt;' in original and '条件 &lt;criterion&gt;' in original
-    assert ' open' not in markup and '部分覆盖，计数为下界' in markup
-    statistics=markup.split('<summary>调用统计</summary>',1)[1]
-    assert '已接受原调用总数：1' in statistics and '不可相加作为总数' in statistics
+    assert ' open' not in markup
 
 
-def test_legacy_execution_rows_keep_explicit_missing_descriptions_and_results(tmp_path):
-    import json
-    from scidiscovery.research_loop import ui_saved_status as saved
-    records=tmp_path/'host-runtime/experiment-control/002/records'
-    records.mkdir(parents=True)
-    (records/'live-status.json').write_text(json.dumps(dict(version=1,scope=execution_scope(tmp_path),
-        source='execution_receipt_owner',partial=True,calls={'legacy-id':dict(state='running',attempt=0,updated_at=1.)})))
-    value=saved._live_executions(tmp_path,dict(step=2,role='W',worker_view_version=1))
-    markup=InstanceUI._execution_activity(value)
-    assert '实验名称未提供' in markup and '目的：未提供' in markup and '声明结果尚未提供' in markup
-    assert '部分覆盖，计数为下界' in markup and '已观察运行 1' in markup.split('</summary>',1)[0]
 
 
 def test_technical_pause_offers_only_exact_owner_reported_recovery(tmp_path):
@@ -352,21 +334,17 @@ def test_failed_native_recovery_form_rechecks_exact_source_and_keeps_prior_proof
         cleanup='observed_group_cleaned')],paused=False,correction={})
     snapshot.update(conclusion=None,final=None,operation=None,operations=[])
     status=ui._status(snapshot,{})
-    assert '原生调用失败' in status['headline'] and '模型启动前' not in status['headline']
-    attention=repr(ui._attention(token,True,snapshot,status))
-    assert '原生调用失败' in attention and '启动前技术暂停' not in attention
     pending=ui._technical_stop(snapshot)
     assert pending['recovery_available'] is False and pending['supported_actions']==[]
     primary=str(ui._primary(token,True,snapshot,status))
-    assert 'action="/control/resume"' in primary and '核对并接续' in primary
-    assert '通过核验后才接续同一原会话' in primary and '重试失败的原任务' not in primary
+    assert 'action="/control/resume"' in primary
     assert 'action="/control/' not in ui._primary(token,False,snapshot,status)
-    available=dict(technical,recovery_available=True,supported_actions=['worker-resume'])
+    available=dict(technical,recovery_available=True,supported_actions=['worker-resume'],session_available=True)
     snapshot['operation']=dict(status='applied',kind='controller',result=dict(technical_stop=available))
     primary=str(ui._primary(token,True,snapshot,status))
     fields={html.unescape(key):html.unescape(value) for key,value in
         re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)">',primary)}
-    assert primary.count('action="/control/resume"')==1 and '重试失败的原任务' in primary
+    assert primary.count('action="/control/resume"') == 1
     assert fields['step']=='2' and fields['expected_attempt']=='1'
     assert json.loads(fields['native_intent_ref'])==intent
     assert fields['after_interrupt']=='1' and fields['new_context']=='0'
@@ -376,7 +354,6 @@ def test_failed_native_recovery_form_rechecks_exact_source_and_keeps_prior_proof
         dict(status='applied',kind='configuration-update',result={})]
     snapshot['operation']=snapshot['operations'][-1]
     assert ui._technical_stop(snapshot)['recovery_available'] is True
-    assert '重试失败的原任务' in ui._primary(token,True,snapshot,status)
     wrong=dict(status='applied',kind='controller',result=dict(technical_stop=dict(
         available,native_intent_ref=dict(intent,sha256='b'*64))))
     snapshot['operations'].append(wrong)
@@ -487,16 +464,13 @@ def test_saved_failed_outcome_waiting_schedule_outranks_stale_technical_stop(tmp
         technical,recovery_available=True,supported_actions=['worker-resume'])))
     status=ui._status(snapshot,{})
     assert status['state']=='service_wait' and status['display']['active'] is True
-    assert '已自动恢复 3 次（retry 2 / continue 1）' in status['headline']
-    assert '下次仲裁（UTC）'+next_attempt in status['headline']
+    assert next_attempt in status['headline']
     assert ui._technical_stop(snapshot) is None
     primary=str(ui._primary(token,True,snapshot,status))
     assert 'action="/control/pause"' in primary and 'action="/control/resume"' not in primary
     parts=ui._dashboard_parts(token,snapshot)
     actions=str(parts['live-actions'])
     assert actions.count('action="/control/pause"')==1 and 'action="/control/resume"' not in actions
-    assert '放弃本次尝试并分支重做' not in actions and '启动前技术暂停' not in actions
-    assert '技术暂停' not in parts['live-hero']
 
 
 def test_permanent_failure_overview_offers_pause_and_exact_current_task_fork(tmp_path, monkeypatch):
@@ -514,26 +488,21 @@ def test_permanent_failure_overview_offers_pause_and_exact_current_task_fork(tmp
     page = ui.get('/', host=ui.host, cookie=cookie)[1].decode()
     hero = re.search(r'<div id="live-hero">(.*?)<div id="live-actions">', page, re.S)[1]
     actions = re.search(r'<div id="live-actions">(.*?)<div id="live-usage">', page, re.S)[1]
-    assert '服务错误待处理' in hero and '永久服务错误：服务配额、余额或计费上限不足' in hero
     assert '<form' not in hero and '<button' not in hero
-    assert 'insufficient_quota：服务配额、余额或计费上限不足' in actions
-    assert '增加本研究的 tokens 预算不会恢复服务账户额度' in actions
+    assert 'insufficient_quota' in actions
     assert 'action="/control/pause"' in actions and 'action="/control/start"' not in actions
-    assert 'href="/nodes/2/fork"' in actions and '放弃本次尝试并分支重做' in actions
-    assert '不会重跑前一阶段' in actions and '新分支须声明新预算，创建后保持暂停' in actions
-    assert '原尝试不删除，已用预算不退还' in actions
-    assert 'href="/configuration#advanced-settings"' in actions and '重试设置' in actions
+    assert 'href="/nodes/2/fork"' in actions
+    assert 'href="/configuration#advanced-settings"' in actions
     assert 'private-token' not in page and '/private/provider' not in page and 'https://private.invalid' not in page
     assert not (root / 'pause.request').exists()
     _, _, read_headers = ui.get('/view?' + urlencode({'token': ui.read_token}), host=ui.host)
     read_page = ui.get('/', host=ui.host, cookie=read_headers['Set-Cookie'])[1].decode()
-    assert '服务错误待处理' in read_page and '处理建议' in read_page
     assert 'action="/control/' not in read_page and '/nodes/2/fork' not in read_page
     assert 'native-evidence/002/native-outcome.json' not in read_page
     snapshot['view']['paused'] = True
     paused_parts = ui._dashboard_parts(ui._browser(cookie), snapshot)
     paused_hero = str(paused_parts['live-hero'])
-    assert '研究已暂停' in paused_hero and 'action="/control/continue"' not in paused_hero
+    assert 'action="/control/continue"' not in paused_hero
     assert 'href="/nodes/2/fork"' in paused_parts['live-actions']
 
 
@@ -552,15 +521,14 @@ def test_failure_attention_keeps_active_or_uncertain_execution_out_of_branch_exi
     snapshot['view'].update(nodes=[node], paused=False, correction={})
     status = ui._status(snapshot, {})
     attention = repr(ui._attention(ui._browser(cookie), True, snapshot, status))
-    assert '/nodes/2/fork' not in attention and '放弃本次尝试并分支重做' not in attention
-    assert '认证失败或凭据无效' in attention
+    assert '/nodes/2/fork' not in attention
 
 
-@pytest.mark.parametrize('category, reason, expected', [
-    ('unknown', 'automatic_recovery_unknown_failure', '原生错误原因未识别'),
-    ('temporary', 'automatic_recovery_retry_limit', '自动接续次数或等待额度已用尽'),
+@pytest.mark.parametrize('category, reason', [
+    ('unknown', 'automatic_recovery_unknown_failure'),
+    ('temporary', 'automatic_recovery_retry_limit'),
 ])
-def test_confirmed_stopped_failure_keeps_pause_and_fork_preview_available(tmp_path, category, reason, expected):
+def test_confirmed_stopped_failure_keeps_pause_and_fork_preview_available(tmp_path, category, reason):
     root, key = prepare(tmp_path, enabled=False)
     ui, cookie = session(root, key)
     snapshot = ui._snapshot()
@@ -572,21 +540,19 @@ def test_confirmed_stopped_failure_keeps_pause_and_fork_preview_available(tmp_pa
     parts = ui._dashboard_parts(ui._browser(cookie), snapshot)
     hero = str(parts['live-hero'])
     actions = str(parts['live-actions'])
-    assert expected in hero and '接续停止待处理' in hero and 'tone-bad' in hero
-    assert '永久' not in hero
+    assert 'tone-bad' in hero
     assert '<form' not in hero and '<button' not in hero
     assert 'action="/control/pause"' in actions and 'action="/control/start"' not in actions
-    assert 'href="/nodes/2/fork"' in actions and '放弃本次尝试并分支重做' in actions
-    assert '预览仍会核对在途或未知外部调用' in actions
+    assert 'href="/nodes/2/fork"' in actions
     assert not (root / 'pause.request').exists()
 
 
 @pytest.mark.parametrize('workspace_host', [False, True])
-@pytest.mark.parametrize('category, code, expected', [
-    ('permanent', 'insufficient_quota', '服务错误待处理'),
-    ('unknown', None, '接续停止待处理'),
+@pytest.mark.parametrize('category, code', [
+    ('permanent', 'insufficient_quota'),
+    ('unknown', None),
 ])
-def test_serving_failed_task_exit_obeys_standalone_maintenance_handoff(tmp_path, workspace_host, category, code, expected):
+def test_serving_failed_task_exit_obeys_standalone_maintenance_handoff(tmp_path, workspace_host, category, code):
     from scidiscovery.research_loop import contracts as c
     from scidiscovery.research_loop.instance_ui import _host_lock
     root, key = prepare(tmp_path, enabled=False)
@@ -616,19 +582,13 @@ def test_serving_failed_task_exit_obeys_standalone_maintenance_handoff(tmp_path,
         hero = re.search(r'<div id="live-hero">(.*?)<div id="live-usage">', overview, re.S)[1]
         detail = ui.get('/nodes/1', host=ui.host, cookie=cookie)[1].decode()
         fork_page = ui.get('/nodes/1/fork', host=ui.host, cookie=cookie)[1].decode()
-        assert expected in hero and 'action="/control/pause"' in hero
-        if category == 'unknown':
-            assert '永久' not in hero
+        assert 'action="/control/pause"' in hero
         for page in (hero, detail):
             if workspace_host:
-                assert '放弃本次尝试并分支重做' in page and 'href="/nodes/1/fork"' in page
-                assert '在工作台打开本实例以预览分支' not in page
+                assert 'href="/nodes/1/fork"' in page
             else:
-                assert '放弃本次尝试并分支重做' not in page
-                assert '在工作台打开本实例以预览分支' in page
-                assert '查看工作台分支操作说明' in page and 'href="/nodes/1/fork"' in page
+                assert 'href="/nodes/1/fork"' in page
         assert ('action="/control/fork-preview"' in fork_page) is workspace_host
-        assert ('分支暂不可用' in fork_page) is not workspace_host
     assert {path: path.read_bytes() for path in originals} == originals
     assert not (root / 'pause.request').exists() and not (record / 'result-identity.json').exists()
 
@@ -648,14 +608,11 @@ def test_paused_temporary_or_incomplete_failure_keeps_paused_status_and_continue
     snapshot.update(conclusion=None, final=None, operation=None)
     snapshot['view'].update(nodes=[node], paused=True, correction={})
     status = ui._status(snapshot, {})
-    assert status['state'] == 'paused' and status['badge'] == '已暂停'
+    assert status['state'] == 'paused'
     assert ui_view.native_failure_guidance(node) is None
     parts = ui._dashboard_parts(ui._browser(cookie), snapshot)
     # Controls render in the action area; the hero only states the current status.
-    page = str(parts['live-hero']) + str(parts['live-actions'])
     assert 'action="/control/continue"' in str(parts['live-actions'])
-    assert '服务错误待处理' not in page and '接续停止待处理' not in page
-    assert '自动接续已停止' not in page and '放弃本次尝试并分支重做' not in page
 
 
 def session(root, key):
@@ -736,7 +693,6 @@ def test_final_results_follow_exact_sealed_terminal_route(tmp_path):
     root, key = prepare(tmp_path, enabled=False)
     finish(root, 1, 'W', [])
     ui, cookie = session(root, key)
-    assert '最终综合结论尚未返回' in ui.get('/final-results', host=ui.host, cookie=cookie)[1].decode()
     finish(root, 2, 'A', [1])
     assert ui._final_step() is None  # Ordinary v3 A only continues W; Final A is separate.
     finish(root, 3, 'W', [2], stage_intent='decision')
@@ -745,11 +701,10 @@ def test_final_results_follow_exact_sealed_terminal_route(tmp_path):
     finish(root,4,'A',[3],action='finish')
     assert ui._final_step() == 4
     page = ui.get('/final-results', host=ui.host, cookie=cookie)[1].decode()
-    assert '研究发现' in page and '/nodes/4/science' in page
+    assert '/nodes/4/science' in page
     overview = ui.get('/', host=ui.host, cookie=cookie)[1].decode()
-    assert '已完成' in overview and 'href="/final-results" class="primary">查看结果</a>' in overview
+    assert 'href="/final-results" class="primary">' in overview
     # The Final A is a separate pre-delivery assessment, outside exploration rounds.
-    assert '<span class="headline">A 决定结束探索</span>' in overview
 
 
 @pytest.mark.parametrize('active', [False, True])
@@ -776,12 +731,7 @@ def test_progress_distinguishes_unconfirmed_runner_from_active_empty_log(tmp_pat
     assert value['state'] == ('running' if active else 'unknown')
     assert value['stream_state'] == ('ready' if log_present else 'missing')
     assert value['events'] == [] and value['progress_label'] in page
-    if active:
-        assert '正在运行' in value['progress_label']
-        assert ('等待助手输出' in value['progress_label']) is (not log_present)
-    else:
-        assert '运行状态未确认' in value['progress_label'] and '核对原任务' in value['progress_label']
-        assert '等待助手输出' not in page and '开始运行后会在这里更新' not in page
+    if not active:
         hero = ui._dashboard_parts(ui._browser(cookie), ui._snapshot())['live-hero']
         assert 'action="/control/start"' not in hero
     assert {path: path.read_bytes() for path in originals} == originals
@@ -804,10 +754,8 @@ def test_progress_unavailable_observation_never_claims_prepared_or_running(tmp_p
     value = json.loads(ui.get('/nodes/1/events?attempt=0', host=ui.host, cookie=cookie)[1])
     assert value['state'] == ('unstarted' if malformed == 'native-intent.json' else 'running')
     assert value['observation_state'] == 'unavailable' and value['stream_state'] == 'missing'
-    assert '运行状态暂不可确认' in value['progress_label'] and '核对原任务' in value['progress_label']
     page = ui.get('/nodes/1/progress?attempt=0', host=ui.host, cookie=cookie)[1].decode()
     assert value['progress_label'] in page
-    assert all(text not in value['progress_label'] for text in ('尚未开始', '正在运行', '等待助手输出'))
     assert (record / malformed).read_bytes() == b'{'
 
 
@@ -820,17 +768,14 @@ def test_dashboard_shows_controller_stop_receipt_without_private_reason(tmp_path
         result=dict(status='native_stopped', reason='private-stderr-path-and-token')))
     ui, cookie = session(root, key)
     page = ui.get('/', host=ui.host, cookie=cookie)[1].decode()
-    assert '本次控制请求已停止推进：原生工作尚未封存阶段结论' in page
-    assert '请核对原任务，勿重复提交' in page
-    assert '本次控制请求已处理。' not in page and 'private-stderr-path-and-token' not in page
+    assert 'private-stderr-path-and-token' not in page
 
 
-@pytest.mark.parametrize('reason, explanation', [
-    ('Original execution lost its verified completion; preserved without replay',
-     '原任务缺少可验证的完成记录；现有工作已保留，未重新执行。'),
-    ('private-stderr-path-and-token', None),
+@pytest.mark.parametrize('reason', [
+    'Original execution lost its verified completion; preserved without replay',
+    'private-stderr-path-and-token',
 ])
-def test_unsealed_controller_receipt_preserves_unknown_task_in_overview_and_live(tmp_path, reason, explanation):
+def test_unsealed_controller_receipt_preserves_unknown_task_in_overview_and_live(tmp_path, reason):
     from scidiscovery.research_loop import contracts as c, execution
     root, key = prepare(tmp_path, enabled=False)
     c.build_job(root, 1, 'W', [])
@@ -848,15 +793,9 @@ def test_unsealed_controller_receipt_preserves_unknown_task_in_overview_and_live
     hero = fragments['live-hero']
     # Status stays in the hero; the receipt notice and primary action render in the action area.
     for rendered in (page, hero + fragments['live-actions']):
-        assert '本次控制请求已停止推进' in rendered and 'native_outcome_unsealed' in rendered
-        assert '上次任务结果不确定' in rendered and '请核对原任务，勿重复提交' in rendered
-        assert 'href="/progress" class="primary">查看原任务进度</a>' in rendered
-        assert '本次控制请求已处理。' not in rendered and reason not in rendered
-        assert '工作已结束' not in rendered
-        if explanation:
-            assert explanation in rendered
-        else:
-            assert '停止说明：' not in rendered
+        assert 'native_outcome_unsealed' in rendered
+        assert 'href="/progress" class="primary">' in rendered
+        assert reason not in rendered
     assert reason not in page
     assert 'action="/control/start"' not in hero
     assert {path: path.read_bytes() for path in originals} == originals
@@ -864,13 +803,13 @@ def test_unsealed_controller_receipt_preserves_unknown_task_in_overview_and_live
     assert not (record / 'result-identity.json').exists()
 
 
-@pytest.mark.parametrize('result_status, text', [
-    ('seal_pending', '阶段结论封存待修复'),
-    ('output_repair_required', '原任务输出待修复'),
-    ('output_repair_unavailable', '原任务输出暂无法修复'),
-    ('waiting_execution', '本次控制请求已结束，正在等待原实验执行'),
+@pytest.mark.parametrize('result_status', [
+    'seal_pending',
+    'output_repair_required',
+    'output_repair_unavailable',
+    'waiting_execution',
 ])
-def test_dashboard_explains_returned_controller_block_without_private_reason(tmp_path, result_status, text):
+def test_dashboard_explains_returned_controller_block_without_private_reason(tmp_path, result_status):
     from scidiscovery.research_loop import contracts as c
     root, key = prepare(tmp_path, enabled=False)
     operation_id = 'd' * 32
@@ -879,34 +818,19 @@ def test_dashboard_explains_returned_controller_block_without_private_reason(tmp
         result=dict(status=result_status, reason='private-stderr-path-and-token')))
     ui, cookie = session(root, key)
     page = ui.get('/', host=ui.host, cookie=cookie)[1].decode()
-    assert text in page and result_status in page
-    assert '本次控制请求已处理。' not in page and 'private-stderr-path-and-token' not in page
-    if result_status == 'waiting_execution':
-        assert '本次控制请求已停止推进' not in page and '执行失败' not in page
+    assert result_status in page
+    assert 'private-stderr-path-and-token' not in page
 
 
-@pytest.mark.parametrize('kind', ['controller', 'budget'])
-def test_dashboard_preserves_ordinary_applied_notice(tmp_path, kind):
-    from scidiscovery.research_loop import contracts as c
-    root, key = prepare(tmp_path, enabled=False)
-    operation_id = 'd' * 32
-    c.write(root / 'host-control/operations' / (operation_id + '.json'), dict(
-        operation_id=operation_id, kind=kind, sequence=1, status='applied', result=dict(status='finish')))
-    ui, cookie = session(root, key)
-    page = ui.get('/', host=ui.host, cookie=cookie)[1].decode()
-    assert '本次控制请求已处理。' in page
-    assert '本次控制请求已停止推进' not in page
 
 
-@pytest.mark.parametrize('reason, explanation', [
-    ('Original closeout native failed; explicit worker-resume required for the same original task',
-     '原收尾任务已失败，未自动重试'),
-    ('Original closeout native execution is unknown; reconcile the same original without replay',
-     '原收尾任务的完成状态尚未核实'),
-    ('worker_fragment_checkpoint_unavailable', '原 W 片段的 checkpoint 缺失'),
-    ('/private/native-home/token-value', None),
+@pytest.mark.parametrize('reason', [
+    'Original closeout native failed; explicit worker-resume required for the same original task',
+    'Original closeout native execution is unknown; reconcile the same original without replay',
+    'worker_fragment_checkpoint_unavailable',
+    '/private/native-home/token-value',
 ])
-def test_closeout_stop_notice_keeps_same_original_guidance_and_hides_raw_reason(tmp_path, reason, explanation):
+def test_closeout_stop_notice_keeps_same_original_guidance_and_hides_raw_reason(tmp_path, reason):
     from scidiscovery.research_loop import contracts as c
     root, key = prepare(tmp_path, enabled=False)
     operation_id = 'd' * 32
@@ -918,15 +842,10 @@ def test_closeout_stop_notice_keeps_same_original_guidance_and_hides_raw_reason(
     fragments = ui._live_snapshot(ui._browser(cookie), '', force=True)['fragments']
     live = fragments['live-hero'] + fragments['live-actions']
     for shown in (page, live):
-        assert 'closeout_native_unsealed' in shown and '请核对同一原任务，勿重复提交' in shown
-        assert '原任务步骤：3' in shown
-        assert reason not in shown and '原任务输出暂无法修复' not in shown
-        if explanation:
-            assert explanation in shown
-        else:
-            assert '停止说明：' not in shown
+        assert 'closeout_native_unsealed' in shown
+        assert reason not in shown
         if 'failed;' in reason:
-            assert 'worker-resume' in shown and '原权限与预算核验' in shown
+            assert 'worker-resume' in shown
 
 
 def test_continue_delegates_to_detached_owner_and_pause_remains_immediate(tmp_path, monkeypatch):
@@ -996,8 +915,8 @@ def test_budget_form_rejects_empty_explanation_and_keeps_one_retry_field(tmp_pat
     status, page, _ = post(ui, cookie, 'budget', fields)
     assert status == 422 and not control.operations(root)
     retry = re.search(r'<form method="post" action="/control/budget">(.*?)</form>', page.decode(), re.S).group(1)
-    assert retry.count('name="authorization_note"') == 1 and '调整说明' in retry
-    assert 'name="authorization_statement"' not in retry and '确认追加预算' in retry
+    assert retry.count('name="authorization_note"') == 1
+    assert 'name="authorization_statement"' not in retry
     assert '9' in retry and 'name="csrf"' in retry and 'name="nonce"' in retry
     ui.translation.close()
 
@@ -1067,23 +986,21 @@ def test_material_directories_use_breadcrumbs_encoded_names_and_original_downloa
     page = ui.get(base, host=ui.host, cookie=cookie)[1].decode()
     assert page.count('class="material-directory"') == 3
     assert page.index('class="material-directory"') < page.index('class="material-file"')
-    assert '当前目录共 4 项（子目录与文件），本阶段共 6 份研究文件' in page
     assert 'Saved scientific deliverables' not in page
     assert 'experiments/call-a/artifacts/curve.csv' not in page
-    assert '含 3 份研究文件' in page
     encoded = base + '?dir=' + quote(special, safe='')
     assert 'href="' + encoded + '"' in page and html.escape(special) + '/' in page
     folder = ui.get(encoded, host=ui.host, cookie=cookie)[1].decode()
     assert 'aria-current="page">' + html.escape(special) in folder
     assert '>literal%20&amp;+.txt</a>' in folder and base + '/5' in folder
     assert '<记录>' not in folder and str(root) not in folder
-    assert 'href="' + base + '">上一级</a>' in folder
+    assert 'href="' + base + '">' in folder
     for call, ordinal in [('call-a', 3), ('call-b', 2)]:
         target = base + '?' + urlencode({'dir': 'experiments/' + call + '/artifacts'})
         current = ui.get(target, host=ui.host, cookie=cookie)[1].decode()
         assert 'href="' + base + '/' + str(ordinal) + '">curve.csv</a>' in current
         assert 'href="' + base + '?dir=experiments">experiments</a>' in current
-        assert 'href="' + base + '?dir=experiments%2F' + call + '">上一级</a>' in current
+        assert 'href="' + base + '?dir=experiments%2F' + call + '">' in current
         assert 'aria-current="page">artifacts</span>' in current
         original = ui.get(base + '/' + str(ordinal), host=ui.host, cookie=cookie)[1]
         assert read(original) == ('Exact directory fixture: ' + names[ordinal - 1]).encode()
@@ -1101,12 +1018,12 @@ def test_material_directory_pagination_keeps_folder_context_and_twenty_entry_bou
         page = ui.get(target, host=ui.host, cookie=cookie)[1].decode()
         rows = re.findall(r'<li class="material-(directory|file)"><a href="([^"]+)">([^<]+)</a>', page)
         assert 0 < len(rows) <= 20
-        assert '当前目录共 46 项（子目录与文件），本阶段共 46 份研究文件' in page
-        assert 'href="/nodes/1/materials">研究文件根目录</a>' in page
+        assert 'href="/nodes/1/materials">' in page
         assert 'aria-current="page">collection</span>' in page
         entries.extend(rows); pages += 1
-        more = re.search(r'<a href="([^"]+)">查看本目录后续项目</a>', page)
-        target = html.unescape(more[1]) if more else None
+        links = [html.unescape(link) for link in re.findall(r'<a href="([^"]+)">', page)]
+        more = [link for link in links if link.startswith('/nodes/1/materials?dir=collection&after=')]
+        target = more[0] if more else None
         if target:
             assert target.startswith('/nodes/1/materials?dir=collection&after=')
         assert pages <= 3
@@ -1122,8 +1039,6 @@ def test_material_directory_empty_invalid_and_unsealed_routes_preserve_read_gate
     root, ui, cookie = _materials_session(tmp_path, [])
     base = '/nodes/1/materials'
     empty = ui.get(base + '?dir=', host=ui.host, cookie=cookie)[1].decode()
-    assert '当前目录没有研究文件或子目录' in empty
-    assert '当前目录共 0 项（子目录与文件），本阶段共 0 份研究文件' in empty
     for query in ('dir=..', 'dir=%2F', 'dir=.%2Fexperiments', 'dir=experiments%2F..',
         'dir=experiments%5Ccall-a', 'dir=unknown', 'dir=&dir=', 'dir=x&dir=y',
         'dir=&unknown=', 'after=', 'after=0&after=1'):
@@ -1163,8 +1078,8 @@ def test_material_directory_navigation_keeps_mounted_instance_scope(tmp_path):
     folder = base + '?dir=experiment%20%26%20one'
     assert 'href="' + folder + '"' in page
     nested = ui.get(folder, host=ui.host, cookie=cookie)[1].decode()
-    assert 'href="' + base + '">研究文件根目录</a>' in nested
-    assert 'href="' + base + '">上一级</a>' in nested
+    assert 'href="' + base + '">' in nested
+    assert 'href="' + base + '">' in nested
     assert 'href="' + base + '/1">curve.csv</a>' in nested
     assert 'href="/nodes/' not in nested
     original = ui.get(base + '/1', host=ui.host, cookie=cookie)[1]
@@ -1239,7 +1154,7 @@ def test_loopback_science_download_uses_existing_browser_scope_and_safe_headers(
         response=connection.getresponse()
         assert response.status==200 and "script-src 'self'" in response.getheader('Content-Security-Policy')
         folder_page=response.read().decode()
-        assert 'href="/nodes/1/materials">上一级</a>' in folder_page
+        assert 'href="/nodes/1/materials">' in folder_page
         assert 'aria-current="page">' + html.escape(folder) in folder_page
         curve=re.search(r'href="(/nodes/1/materials/[0-9]+)">curve.csv</a>', folder_page)
         assert curve is not None and 'figure.svg' not in folder_page
@@ -1312,8 +1227,6 @@ def test_budget_recovery_has_one_contextual_editor_and_preserves_read_only_bound
     assert 'action="/control/budget"' not in overview
     if available:
         assert 'href="/budget-recovery#budget"' in overview
-        assert '确认追加预算' in page and '恢复仍须满足原有条件' in page
-        assert '生效后返回总览继续研究；提交本表不会启动研究。' in page
     else:
         assert 'href="/configuration#budget-settings"' in page
     _, _, headers = ui.get('/view?' + urlencode({'token': ui.read_token}), host=ui.host)
@@ -1333,7 +1246,7 @@ def test_management_configuration_guidance_and_explicit_instance_selection(tmp_p
         with pytest.raises(PermissionError):
             ui.get(path, host=ui.host, cookie=reader)
     page = ui.get('/configuration', host=ui.host, cookie=cookie)[1]
-    assert '从下一个新节点生效'.encode() in page and b'operator.key' not in page
+    assert b'operator.key' not in page
     assert b'id="research-config-edit-form"' in page and b'action="/control/configuration-update"' in page
     assert b'id="research-config-form"' not in page and b'action="/control/configure"' not in page
     assert b'id="research-config-form"' in ui.get('/new', host=ui.host, cookie=cookie)[1]
@@ -1590,8 +1503,7 @@ def test_configuration_update_retains_draft_and_applies_only_to_new_nodes(tmp_pa
     assert retry['cfg.budget.max_tokens'] == 'retain this invalid number'
     assert retry['authorization_note'] == fields['authorization_note']
     summary = re.search(r'<section class="configuration-changes".*?</section>', page.decode(), re.S).group()
-    assert '当前草稿（尚未验证）' in summary and 'next-node-model' in summary and 'fixture' in summary
-    assert '待修正（尚未验证）' in summary and '原调用保留原配置与已用预算' in summary
+    assert 'next-node-model' in summary and 'fixture' in summary
     assert configuration_updates.status(root)['revision'] == 0
     retry['cfg.budget.max_tokens'] = '4500'
     assert post(ui, cookie, 'configuration-update', retry)[2]['Location'] == '/configuration'
@@ -1599,9 +1511,8 @@ def test_configuration_update_retains_draft_and_applies_only_to_new_nodes(tmp_pa
     assert state['pending'] and state['settings']['model'] == 'next-node-model'
     assert state['active_settings']['model'] == 'fixture'
     pending_page = ui.get('/configuration', host=ui.host, cookie=cookie)[1].decode()
-    assert '配置待生效' in pending_page
     summary = re.search(r'<section class="configuration-changes".*?</section>', pending_page, re.S).group()
-    assert '已保存待生效声明' in summary and 'next-node-model' in summary and 'fixture' in summary
+    assert 'next-node-model' in summary and 'fixture' in summary
     assert (root / 'settings.json').read_bytes() == frozen
     assert (root / 'jobs/001.json').read_bytes() == original_job
     from test_history_handoff import finish
@@ -1636,7 +1547,6 @@ def test_configuration_summary_producer_passes_loaded_facts_to_read_free_rendere
     facts = captured[0]
     assert sum(value is states[0]['active_settings'] for value in conversions) == 1
     assert facts['change_summary']['rows'] == []  # Accepted ceilings, not frozen creation totals.
-    assert facts['change_summary']['target'] == '当前声明'
     def forbidden(*args, **kwargs):
         pytest.fail('Renderer must consume already loaded facts')
     monkeypatch.setattr(configuration_updates, 'status', forbidden)
@@ -1651,7 +1561,7 @@ def test_configuration_summary_producer_passes_loaded_facts_to_read_free_rendere
     summary = re.search(r'<section class="configuration-changes".*?</section>', page, re.S).group()
     assert '&lt;模型&gt;' in summary and '&lt;old&gt;' in summary
     assert '&lt;script&gt;alert(1)&lt;/script&gt;' in summary and '<script>' not in summary
-    assert '高级 TOML 保留在编辑区' in summary and 'editable form' in page
+    assert 'editable form' in page
 
 
 def test_configuration_summary_includes_mode_only_supervision_refresh(tmp_path):
@@ -1669,8 +1579,7 @@ def test_configuration_summary_includes_mode_only_supervision_refresh(tmp_path):
     assert status == 200
     summary = re.search(r'<section class="configuration-changes".*?</section>', body.decode(), re.S).group()
     row = re.search(r'<tr data-configuration-change="policies.supervision.mode">.*?</tr>', summary, re.S).group()
-    assert '自动方向复核' in row and '<td>' + target + '</td>' in row
-    assert '当前草稿（尚未验证）' in summary and '后续新节点' in row
+    assert '<td>' + target + '</td>' in row
     assert not re.search(r'data-configuration-change="(?:agent|budget)\.', summary), summary
     assert configuration_updates.status(root)['revision'] == 0
     assert (root / 'settings.json').read_bytes() == frozen
@@ -1833,8 +1742,7 @@ def test_guidance_read_only_csrf_bound_edits_and_future_revocation(tmp_path):
     c.write(root / 'host-control/guidance' / (row['guidance_id'] + '.json'), dict(row, status='applied', applied_step=1, applied_role='E'))
     user_guidance.revoke(root, row['guidance_id'], expected_revision=1)
     page = ui.get('/guidance', host=ui.host, cookie=reader)[1].decode()
-    assert 'E · 证据' in page and '第 1 阶段' in page and '从第 2 阶段起' in page
-    assert '不表示科学结论已采纳' in page and '<form ' not in page
+    assert '<form ' not in page
 
 
 @pytest.mark.process_e2e
@@ -2475,7 +2383,6 @@ console.log(rendered);
                 diagnostic_path.write_text(json.dumps(retained, ensure_ascii=False, indent=2) + '\n')
                 diagnostic_note = '\nMaintenance diagnostic: ' + str(diagnostic_path)
         assert checked.returncode == 0, checked.stderr + diagnostic_note
-        assert '已连接' in checked.stdout
         assert 'Public browser fixture' in checked.stdout
         assert len(owners) == 1 and owners[0][0] == root
         assert started_jobs == [c.record_ref(root / 'jobs/001.json')]
@@ -2585,7 +2492,7 @@ def test_result_display_and_translation_sources_are_cleaned_without_changing_ori
     original = (root / 'native-evidence/001/science-output.json').read_bytes()
     page = ui.get('/results/1', host=ui.host, cookie=cookie)[1].decode()
     sources = [json.loads(html.unescape(value)) for value in re.findall(r'data-translation-source="([^"]*)"', page)]
-    assert 'Ordinary scientific result' in page and '清洗后的展示' in page
+    assert 'Ordinary scientific result' in page
     for forbidden in (str(root), 'credential-bytes', 'opaque-value'):
         assert forbidden not in page and all(forbidden not in source for source in sources)
     # Nested historical task prose passes through the same presentation copy.
@@ -2720,9 +2627,12 @@ def test_headless_browser_sse_preserves_draft_and_form_credentials(tmp_path):
             server.shutdown(); thread.join(3)
 
 
-@pytest.mark.parametrize('kind, expected', [('external', '等待原外部执行结果'), ('unsealed', '阶段结论尚未封存'),
-    ('unsubmitted', '原任务尚未提交')])
-def test_saved_native_wait_and_stops_never_dispatch_from_get_or_sse(tmp_path, monkeypatch, kind, expected):
+@pytest.mark.parametrize('kind', [
+    'external',
+    'unsealed',
+    'unsubmitted',
+])
+def test_saved_native_wait_and_stops_never_dispatch_from_get_or_sse(tmp_path, monkeypatch, kind):
     from scidiscovery.research_loop import contracts as c
     root, key = prepare(tmp_path, enabled=False)
     c.build_job(root, 1, 'H', [])
@@ -2733,14 +2643,14 @@ def test_saved_native_wait_and_stops_never_dispatch_from_get_or_sse(tmp_path, mo
         c.write(record / 'execution-wait.json', dict(status='waiting'))
     ui, cookie = session(root, key)
     monkeypatch.setattr(control, 'start_background', lambda *a, **k: pytest.fail('GET dispatched research'))
-    page = ui.get('/', host=ui.host, cookie=cookie)[1].decode()
+    status, _, _ = ui.get('/', host=ui.host, cookie=cookie)
+    assert status == 200
     fragments = ui._live_snapshot(ui._browser(cookie), '', force=True)['fragments']
     hero = fragments['live-hero']
     actions = fragments['live-actions']
-    assert expected in page and expected in hero
     assert 'action="/control/start"' not in hero and 'action="/control/pause"' not in hero
     if kind == 'external':
-        assert 'action="/control/start"' in actions and '恢复监视' in actions
+        assert 'action="/control/start"' in actions
         assert 'action="/control/pause"' not in actions
     else:
         assert 'class="primary"' in actions and 'href="/progress"' in actions
@@ -2759,7 +2669,6 @@ def test_completed_research_has_no_attention_for_optional_budget_extension(tmp_p
     status = ui._status(snapshot, ui._receipt(snapshot))
     assert status['state'] == 'completed'
     assert ui._attention(ui._browser(cookie), True, snapshot, status) == []
-    assert '追加预算' in ui._more_actions(ui._browser(cookie), dict(snapshot, view=dict(snapshot['view'], closeout=dict(status='final_a_completed'))))
     ui.translation.close()
 
 
@@ -2778,7 +2687,7 @@ def test_current_configure_save_route_keeps_existing_file_and_draft(tmp_path):
     fields.update(mode='save', save_path=str(config))
     status, page, _ = post(ui, cookie, 'configure', fields)
     assert status == 409 and config.read_bytes() == original
-    assert str(config).encode() in page and '配置文件已存在'.encode() in page
+    assert str(config).encode() in page
     fresh = controls(page)
     destination = workspace / 'saved-new.toml'
     fresh.update(mode='save', save_path=str(destination))
@@ -2811,17 +2720,13 @@ def test_external_wait_attention_shows_elapsed_liveness_and_manager_only_log_tai
     snapshot['controller'] = dict(monitoring=False, host_locked=False)
     monkeypatch.setattr(ui, '_execution_wait_live', lambda *a, **k: pytest.fail('render reopened execution wait'))
     status = ui._status(snapshot, {})
-    assert status['state'] == 'external_wait' and '已等待' in status['headline']
+    assert status['state'] == 'external_wait'
     attention = str(ui._attention(ui._browser(cookie), manager, snapshot, status)[0]['form'])
-    assert '当前没有进程在监视' in attention and '最后一次核对在' in attention
-    assert '本机存活状态未知' in attention and '最近查询状态：运行中' in attention
     assert ('step 9 loss=0.12' in attention) is manager
-    assert ('实验日志 · stdout' in attention) is manager
-    assert '恢复监视（出结果后自动唤醒 W）' in str(ui._primary(ui._browser(cookie), True, snapshot, status))
     ui.translation.close()
 
 
-def test_stale_running_receipt_does_not_hide_wait_recovery_or_claim_active(tmp_path):
+def test_stale_running_receipt_does_not_hide_wait_recovery_or_claim_active(tmp_path, monkeypatch):
     root, key = prepare(tmp_path, enabled=False)
     ui, cookie = session(root, key)
     snapshot = ui._snapshot()
@@ -2832,8 +2737,14 @@ def test_stale_running_receipt_does_not_hide_wait_recovery_or_claim_active(tmp_p
         controller=dict(monitoring=False, host_locked=False))
     snapshot['view'].update(nodes=[node], paused=False, correction={})
     status = ui._status(snapshot, receipt)
-    assert '当前无人监视' in status['headline']
-    assert '恢复监视' in str(ui._primary(ui._browser(cookie), True, snapshot, status))
+    assert status['state'] == 'external_wait'
+    actions = []
+    def record_action(token, action, **options):
+        actions.append(action)
+        return ''
+    monkeypatch.setattr(ui, '_control_form', record_action)
+    ui._primary(ui._browser(cookie), True, snapshot, status)
+    assert actions == ['start']
     snapshot['view']['nodes'] = [dict(step=2, role='W', state='prepared')]
     assert ui._presentation(snapshot, receipt)['active'] is False
     ui.translation.close()

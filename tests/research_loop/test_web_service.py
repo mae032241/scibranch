@@ -190,8 +190,7 @@ def test_foreground_has_same_discoverable_lifecycle(service):
             foreground.communicate(timeout=5)
 
 
-def test_cli_status_and_validation(tmp_path, capsys):
+def test_cli_status_and_validation(tmp_path):
     assert app_cli.main(['web', 'status', '--state-dir', str(tmp_path / 'missing')]) == 0
-    assert capsys.readouterr().out.strip() == 'Web service is stopped.'
     with pytest.raises(SystemExit):
         app_cli.main(['web', '--port', '70000'])

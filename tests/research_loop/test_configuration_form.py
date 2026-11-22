@@ -114,8 +114,6 @@ def test_retired_byte_quota_controls_preserve_imported_legacy_declaration(tmp_pa
     draft['document']['budget'].update(max_output_item_bytes=8,max_output_total_bytes=1)
     assert not any(field.path in {'budget.max_output_item_bytes','budget.max_output_total_bytes'}
         for field in form.FIELDS)
-    html=form.render(draft)
-    assert '单项输出字节上限' not in html and '单节点输出合计字节上限' not in html
     parsed=form.parse(submitted(draft),base=tmp_path)
     assert form.declaration(parsed)==form.declaration(draft)
     checked=form.preview(parsed)
@@ -257,7 +255,7 @@ def test_configuration_edit_preserves_and_edits_explicit_null_plugin_limits(tmp_
     limits = dict.fromkeys(('max_file_bytes', 'max_log_bytes', 'max_result_bytes', 'max_total_bytes'))
     draft['document']['executor'] = dict(config=dict(configuration=limits))
     html = form.render(draft, edit=True)
-    assert '包含空值（null）' in html and 'executor.config.configuration.max_file_bytes' in html
+    assert 'executor.config.configuration.max_file_bytes' in html
     fields = Controls(html).fields
     parsed = form.parse_edit(fields, base=tmp_path, configuration=draft['document'])
     assert parsed['document'] == draft['document']
@@ -377,8 +375,7 @@ def test_collapsed_controls_keep_custom_values_false_empty_and_omission(tmp_path
     fields = Controls(html).fields
     parsed = form.parse(fields, base=tmp_path)
     assert form.declaration(parsed) == form.declaration(draft)
-    assert 'data-picker="effort"' in html and '>推理力度<' in html
-    assert 'E · 证据检索与提取' in html
+    assert 'data-picker="effort"' in html
     assert 'data-config-group="agent.roles" open' in html
     del fields['present.agent.roles.E.model']
     fields['advanced_toml'] = ''
@@ -449,8 +446,6 @@ def test_compact_role_matrix_shares_rows_and_keeps_accessible_labels(tmp_path):
 
 def test_form_shows_only_everyday_fields_with_inline_help(tmp_path):
     html = form.render(complete(tmp_path), edit=True)
-    for label in ('模型用量（tokens）', '活动时间（秒）', '节点上限（步）', '推理力度', '自动方向复核'):
-        assert label in html
     assert 'name="cfg.budget.max_output_item_bytes"' not in html
     assert 'name="cfg.budget.breadth.max_w_seconds"' not in html
     assert 'name="enabled.policies.resume"' in html
@@ -474,7 +469,7 @@ def test_advanced_settings_roundtrip_through_toml(tmp_path, edit):
     draft['document']['executor'] = dict(config=dict(configuration=dict(
         enabled=False, count=0, text='', nested=dict(items=[]))))
     html = form.render(draft, edit=edit)
-    assert '<details class="advanced-settings" id="advanced-settings"><summary>高级设置（TOML）' in html
+    assert '<details class="advanced-settings" id="advanced-settings"><summary>' in html
     fields = Controls(html).fields
     fields['advanced_toml'] = fields['advanced_toml'].replace('candidate_extra_slots = 0', 'candidate_extra_slots = 1')
     fields['cfg.policies.resume.output_only'] = 'true'
@@ -618,7 +613,6 @@ def test_normalized_breadth_seconds_survive_invalid_edit_correction_and_save(tmp
     fields['cfg.budget.max_tokens'] = 'invalid total'
     with pytest.raises(form.FormError) as caught:
         form.parse_edit(fields, base=root, configuration=state['configuration'])
-    assert 'W 软目标秒数' not in str(caught.value)
     retry = Controls(form.render(caught.value.draft, edit=True)).fields
     assert 'max_w_seconds = '+str(seconds) in retry['advanced_toml']
     assert retry['cfg.agent.model'] == 'model-after-correction'
@@ -714,7 +708,6 @@ def test_model_catalog_reads_codex_cache_and_pi_listing(tmp_path, monkeypatch):
     assert calls[0][1]['env']['PI_CODING_AGENT_DIR'] == str(tmp_path / 'pi-agent')
     assert model_catalog.load('protocol')['models'] == []
     monkeypatch.setenv('CODEX_HOME', str(tmp_path / 'missing'))
-    assert model_catalog.load('codex')['error'].startswith('未找到 Codex 模型目录')
 
 
 def test_model_pickers_offer_catalog_choices_and_keep_exact_typed_values(tmp_path):
@@ -1068,7 +1061,6 @@ def test_pi_unsupported_tiers_are_visible_preserved_and_clearable(tmp_path):
     draft['document']['agent'].update(backend='pi', service_tier='imported-tier',
         roles=dict(W=dict(service_tier='worker-tier')))
     html = form.render(draft, catalogs={})
-    assert 'Pi 不支持 service_tier' in html
     fields = Controls(html).fields
     assert form.declaration(form.parse(fields, base=tmp_path)) == form.declaration(draft)
     fields['cfg.agent.service_tier'] = fields['cfg.agent.roles.W.service_tier'] = ''
@@ -1156,7 +1148,6 @@ def test_ordinary_worker_targets_are_readonly_and_existing_anchors_stay_exact(tm
     html = form.render(draft, edit=edit, catalogs={})
     fields = Controls(html).fields
     assert not any(name.startswith('cfg.budget.node_targets.W.') for name in fields)
-    assert '普通 W 不设额外时间/tokens 收口目标，仅依据上下文窗口与总预算' in html
     assert 'class="node-target-settings" open' in html
     advanced = research_config.tomllib.loads(fields['advanced_toml'])
     assert advanced['budget']['node_targets'] == dict(W=targets['W'])

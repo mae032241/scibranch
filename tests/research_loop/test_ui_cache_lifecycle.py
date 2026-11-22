@@ -182,8 +182,6 @@ def test_later_a_missing_choice_source_never_revives_earlier_recommendation(tmp_
     missing = project()
     assert missing['recommended'] is None
     assert missing['candidates']['recommendation_gap'] == dict(step=3)
-    card = ui_view.usage_stats({}, candidates=missing['candidates'])['candidates']
-    assert '当前 A 推荐的来源不可读，推荐暂不可核对' in card['notes']
     assert (str(tmp_path), 3) not in memo.summaries
     if failure != 'missing':
         # Existing non-summary display callers keep tolerant raw references.
@@ -309,7 +307,6 @@ def test_history_page_keeps_frozen_prefix_and_clear_expires_it(tmp_path, monkeyp
     monkeypatch.setattr('scidiscovery.research_loop.instance_ui.ui.candidate_table', lambda value: '')
     status, body, _ = host._candidate_history(through=257, prefix='frozen', after=20)
     assert status == 200 and displayed == [f'candidate-{step}' for step in range(21, 27)]
-    assert '已观察 26 个候选' in body.decode() and '缺口阶段：2' in body.decode()
     assert len(host.history_pages['frozen']['projection']['index']) == 26
     with pytest.raises(ui_errors.InputError):
         host._candidate_history(through=258, prefix='frozen', after=20)

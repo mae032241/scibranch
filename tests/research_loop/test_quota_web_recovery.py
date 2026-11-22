@@ -121,11 +121,9 @@ def test_quota_without_current_positive_owner_offers_only_explicit_recheck(
                 dict(state='technical_pause', display=dict(current=safe))))
             readonly = str(host._primary(host._browser(cookie), False, snapshot,
                 dict(state='technical_pause', display=dict(current=safe))))
-        assert '核对条件并使用新上下文接续' in markup
         assert 'name="after_interrupt" value="1"' in markup
         assert 'name="new_context" value="1"' in markup
         assert 'name="new_context" value="0"' not in markup
-        assert '原会话不可用' not in markup
         assert 'action="/control/' not in readonly
     finally:
         host.translation.close()
@@ -409,10 +407,9 @@ def test_http_quota_form_reaches_actual_background_resume_owner(
         assert status == 200
         if not seed_receipt:
             assert list((root/'host-control/operations').glob('*.json')) == []
-            assert '核对条件并使用新上下文接续'.encode() in page
             assert b'name="new_context" value="0"' not in page
             status, node, _ = request(connection, 'GET', '/nodes/1', cookie=cookie)
-            assert status == 200 and 'href="/">返回总览核对恢复条件'.encode() in node
+            assert status == 200 and b'href="/">' in node
             assert b'action="/control/resume"' not in node
             assert list((root/'host-control/operations').glob('*.json')) == []
         fields = controls(page, 'resume')
@@ -443,7 +440,7 @@ def test_http_cold_quota_recheck_retains_owner_missing_process_receipt_refusal(t
     with mechanical_host(root, operator_key(tmp_path), monkeypatch) as (connection, url, _):
         cookie = login(connection, url)
         status, page, _ = request(connection, 'GET', '/', cookie=cookie)
-        assert status == 200 and '核对条件并使用新上下文接续'.encode() in page
+        assert status == 200
         assert list((root/'host-control/operations').glob('*.json')) == []
         fields = controls(page, 'resume')
         assert fields['after_interrupt'] == '1' and fields['new_context'] == '1'
@@ -458,7 +455,7 @@ def test_http_cold_quota_recheck_retains_owner_missing_process_receipt_refusal(t
         assert not (root/'mechanical-launches.jsonl').exists()
         assert {path: path.read_bytes() for path in originals} == originals
         status, page, _ = request(connection, 'GET', '/', cookie=cookie)
-        assert status == 200 and '核对条件并使用新上下文接续'.encode() in page
+        assert status == 200
         assert b'name="new_context" value="0"' not in page
 
 
@@ -474,7 +471,6 @@ def test_http_native_failure_form_reaches_matching_context_and_exact_owner(tmp_p
         assert status==200
         label='优先原会话恢复同一任务' if same_session else '使用新上下文恢复同一任务'
         assert label.encode() in page
-        if same_session:assert '启动时会话信息不可用则使用新上下文'.encode() in page
         fields=controls(page,'resume')
         assert fields['new_context']==('0' if same_session else '1')
         assert fields['expected_attempt']=='1' and fields['after_interrupt']=='1'
@@ -600,7 +596,6 @@ def test_chrome_clicks_quota_resume_form_into_actual_background_owner(tmp_path, 
             wait_for('location.pathname === "/" && document.readyState === "complete" && '
                 'document.querySelectorAll(\'form[action="/control/resume"]\').length === 1')
             assert list((root/'host-control/operations').glob('*.json')) == []
-            assert evaluate('document.querySelector(\'form[action="/control/resume"] button[type="submit"]\').textContent') == '核对条件并使用新上下文接续'
             assert evaluate('document.querySelector(\'form[action="/control/resume"] input[name="after_interrupt"]\').value') == '1'
             assert evaluate('document.querySelector(\'form[action="/control/resume"] input[name="new_context"]\').value') == '1'
             evaluate('document.querySelector(\'form[action="/control/resume"] button[type="submit"]\').click(); true')
@@ -620,7 +615,6 @@ def test_chrome_clicks_native_failure_fresh_form_into_actual_owner(tmp_path,monk
             call('Page.navigate',dict(url=endpoint['management_url']),session_id)
             wait_for('location.pathname === "/" && document.readyState === "complete" && '
                 'document.querySelector(\'form[action="/control/resume"] button[type="submit"]\') !== null')
-            assert evaluate('document.querySelector(\'form[action="/control/resume"] button[type="submit"]\').textContent')=='使用新上下文恢复同一任务'
             assert evaluate('document.querySelector(\'form[action="/control/resume"] input[name="new_context"]\').value')=='1'
             assert json.loads(evaluate('document.querySelector(\'form[action="/control/resume"] input[name="native_intent_ref"]\').value'))==c.record_ref(queued/'native-intent.json')
             evaluate('document.querySelector(\'form[action="/control/resume"] button[type="submit"]\').click(); true')

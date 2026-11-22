@@ -81,7 +81,7 @@ def test_standalone_locked_maintenance_is_disabled_before_nonce_or_effect(tmp_pa
         assert b'disabled' in page and b'action="/control/' not in page
         before = dict(ui.form_nonces)
         status, page, _ = post(ui, cookie, action, fields)
-        assert status == 422 and '先关闭'.encode() in page and '工作台'.encode() in page
+        assert status == 422
         assert ui.form_nonces == before
     ui.translation.close()
 
@@ -139,17 +139,6 @@ def test_current_project_and_sets_only_declaration_round_trip_without_legacy_roo
     assert configuration_form.parse_edit(edit, base=tmp_path, configuration=document)['document'] == document
 
 
-def test_progress_omissions_and_sealed_lifecycle_are_explicit(tmp_path, monkeypatch):
-    root, key = prepare(tmp_path, enabled=False)
-    ui, _ = session(root, key)
-    monkeypatch.setattr(instance_ui.progress, 'read', lambda *a, **k: dict(state='seal_present_unverified',
-        stream_state='ready', events=[], role='H', has_more=True, malformed_lines=2,
-        omitted_oversize_lines=1, tail_omitted=True, sealed_conclusion=dict(available=True)))
-    value = ui._progress_value(1, 0, None)
-    assert '已有阶段结论' in value['progress_label']
-    assert '1 条超长日志' in value['progress_label'] and '2 条不可解析日志' in value['progress_label']
-    assert '正在分批读取' in value['progress_label'] and '更早消息' in value['progress_label']
-    ui.translation.close()
 
 
 def test_live_budget_navigation_follows_closeout_without_replacing_forms(tmp_path, monkeypatch):

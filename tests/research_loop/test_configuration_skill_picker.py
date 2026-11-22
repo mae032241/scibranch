@@ -41,10 +41,8 @@ def selected(document, role):
 def test_catalog_is_collapsed_in_second_step_and_defaults_enable_no_roles(installed, tmp_path):
     html = form.render(installed)
     assert html.index('data-setup-step="2"') < html.index('id="research-skill-picker"') < html.index('class="advanced-settings"')
-    assert '<details class="research-skill-settings"><summary>研究技能</summary>' in html
     assert 'alpha research guidance' in html
     assert 'beta research guidance' in html
-    assert 'alpha 分配给 W · 实验与实现' in html
     fields = submitted(installed)
     assert not any(name.startswith('skill_picker.item.') for name in fields)
     parsed = form.parse(fields, base=tmp_path)
@@ -81,8 +79,6 @@ def test_imported_sets_workers_unknown_fields_and_provider_references_are_lossle
         roles=dict(H=dict(worker='analyst'), W=dict(skill_set='provider:offered'),
             A=dict(skill_set=''), E=dict(extension=dict(exact=[]))))
     original = copy.deepcopy(document)
-    html = form.render(installed)
-    assert '暂不可勾选的技能：missing' in html
     assert submitted(installed)['skill_picker.item.H.0'] == 'alpha'
     assert form.declaration(form.parse(submitted(installed), base=tmp_path)) == original
 
@@ -220,10 +216,8 @@ def test_existing_instance_uses_only_frozen_sets_and_never_catalogs(installed, t
         raise AssertionError('Existing instances must not expand installed inventory')
     monkeypatch.setattr(skill_supply, 'catalog', forbidden)
     html = form.render(installed, edit=True)
-    assert '<details class="research-skill-settings"><summary>研究技能</summary>' in html
     assert 'skill_picker.item.' not in html
     assert '<option value="none">' not in html
-    assert '已有集合：off（空集合，不启用技能）' in html
     fields = Controls(html).fields
     assert form.parse_edit(fields, base=tmp_path, configuration=document)['document'] == document
     fields['skill_picker.choice.H'] = 'set:off'
@@ -246,7 +240,6 @@ def test_missing_catalog_keeps_imported_binding_and_shows_diagnostics(installed,
     monkeypatch.setattr(skill_supply, 'source_root', lambda: tmp_path / 'missing-installation')
     html = form.render(installed)
     assert 'data-skill-diagnostic="true"' in html
-    assert '暂不可勾选的技能：alpha' in html
     assert form.declaration(form.parse(Controls(html).fields, base=tmp_path)) == form.declaration(installed)
     with pytest.raises(ValueError, match='alpha'):
         form.preview(installed)

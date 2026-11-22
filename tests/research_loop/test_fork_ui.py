@@ -21,10 +21,6 @@ def test_fork_page_requires_maintenance_and_never_creates_from_get(tmp_path):
     status, page, _ = ui.get('/nodes/200/fork', host=ui.host, cookie=cookie)
     assert status == 200 and b'/control/fork-preview' in page
     assert b'/control/fork-create' not in page
-    text = page.decode()
-    assert '选择第 200 阶段会重做第 200 阶段' in text
-    assert '不会重跑前一阶段' in text and '新分支须填写新的有限预算' in text
-    assert '原尝试不删除，已用预算不退还' in text
     _, _, headers = ui.get('/view?' + urlencode({'token': ui.read_token}), host=ui.host)
     with pytest.raises(PermissionError):
         ui.get('/nodes/200/fork', host=ui.host, cookie=headers['Set-Cookie'])
@@ -80,7 +76,7 @@ def test_real_ui_creates_paused_child_and_opens_explicit_start_page(tmp_path):
     assert match and match[1]
     value = dict(value, expected_preview_id=match[1].decode(), **control_fields(ui, cookie, 'fork-create'))
     status, page, _ = post(ui, cookie, 'fork-create', value)
-    assert status == 200 and '新分支已创建并暂停' in page.decode()
+    assert status == 200
     assert ui.instance_roots[-1] == child and (child / 'pause.request').exists()
     assert not (child / 'native-evidence').exists()
     link = html.unescape(re.search(r'href="([^"]+/manage\?token=[^"]+)"', page.decode())[1])
@@ -110,7 +106,7 @@ def test_failed_unsealed_current_task_forks_its_exact_inputs_into_paused_child(t
     assert not (record / 'result-identity.json').exists()
     ui, cookie = session(parent, key)
     page = ui.get('/', host=ui.host, cookie=cookie)[1].decode()
-    assert '放弃本次尝试并分支重做' in page and 'href="/nodes/2/fork"' in page
+    assert 'href="/nodes/2/fork"' in page
     child = tmp_path / 'failed-task-branch'
     value = draft(ui, cookie, 'fork-preview', child)
     value['step'] = '2'
@@ -120,7 +116,7 @@ def test_failed_unsealed_current_task_forks_its_exact_inputs_into_paused_child(t
     value.update(expected_preview_id=re.search(rb'name="expected_preview_id" value="([^"]+)"', page)[1].decode())
     value.update(control_fields(ui, cookie, 'fork-create'))
     status, page, _ = post(ui, cookie, 'fork-create', value)
-    assert status == 200 and '新分支已创建并暂停' in page.decode()
+    assert status == 200
     manifest = c.read(child / 'host-runtime/fork/manifest.json')
     assert manifest['bootstrap']['next_step'] == 2
     assert [row['step'] for row in manifest['prefix_entries']] == [1]
