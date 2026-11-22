@@ -66,7 +66,8 @@ def entry(monkeypatch):
             self.model_name, self.extra_env = model_name, {}
     sys.modules['harbor.agents.base'].BaseAgent = BaseAgent
     sys.modules['harbor.environments.docker.docker'].DockerEnvironment = object
-    spec = importlib.util.spec_from_file_location('_science_task_entry', PLUGIN / 'harbor_execution/harbor_agent.py')
+    monkeypatch.syspath_prepend(str(PLUGIN))
+    spec = importlib.util.spec_from_file_location('harbor_execution._science_task_entry', PLUGIN / 'harbor_execution/harbor_agent.py')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -99,6 +100,18 @@ def test_task_shapes_return_independent_nested_mutable_values(entry, profile):
         first['bundle_files']['mutated'] = '/mutated/delivery'
     assert second == expected
     assert entry.task_shape(profile) == expected
+
+
+def test_holdout_profile_shapes_copy_mapping_values_and_opt_in_public_readability(entry):
+    assert len(entry.HOLDOUT12_PROFILES) == 12
+    for profile in entry.HOLDOUT12_PROFILES:
+        shape = entry.task_shape(profile)
+        assert shape['readable_delivery'] is True
+        original = entry.task_shape(profile)
+        for name in ('argv', 'public_files', 'bundle_files', 'bundle_roots'):
+            if name in shape:
+                shape[name].clear()
+        assert entry.task_shape(profile) == original
 
 
 @pytest.mark.parametrize('profile', ['unsupported', '', None, []])
@@ -209,6 +222,19 @@ def test_three_file_bundle_preserves_bytes_and_exact_declared_targets(entry, tmp
         path: payloads[Path(path).name] for path in CONTRACTS[profile]['outputs']}
 
 
+def test_all_holdout_bundles_deliver_required_members_to_their_original_targets(entry, tmp_path):
+    for profile in entry.HOLDOUT12_PROFILES:
+        shape = entry.task_shape(profile)
+        if not shape['bundle']:
+            continue
+        payloads = {member: ('authored ' + member + '\n').encode() for member in shape['bundle_files']}
+        artifact = tmp_path / (profile + '.tar')
+        artifact.write_bytes(_tar_bytes(list(payloads.items())))
+        files = entry.bundle_delivery_files(artifact, profile, tmp_path / profile)
+        assert {target: selected.read_bytes() for selected, target in files} == {
+            target: payloads[member] for member, target in shape['bundle_files'].items()}
+
+
 @pytest.mark.parametrize('invalid', ['missing', 'extra', 'duplicate', 'traversal', 'absolute',
                                     'nested', 'directory', 'symlink', 'hardlink', 'fifo'])
 def test_invalid_exact_bundles_reject_before_materializing(entry, tmp_path, invalid):
@@ -236,11 +262,77 @@ def test_invalid_exact_bundles_reject_before_materializing(entry, tmp_path, inva
     assert not destination.exists()
 
 
-@pytest.mark.parametrize('profile', CONTRACTS)
+def test_nested_required_file_and_authorized_helpers_preserve_bytes_and_exec_bits(entry, tmp_path):
+    artifact = tmp_path / 'confirmed.tar'
+    with tarfile.open(artifact, 'w') as archive:
+        folder = tarfile.TarInfo('solver/')
+        folder.type = tarfile.DIRTYPE
+        archive.addfile(folder)
+        for name, content in [('solver/amr_poisson3d.py', b'authored solver\n'),
+                              ('solver/helpers/utils.py', b'authored helper\n')]:
+            member = tarfile.TarInfo(name)
+            member.size, member.mode = len(content), 0o751
+            archive.addfile(member, io.BytesIO(content))
+    files = entry.bundle_delivery_files(artifact, 'amr-poisson-optimize', tmp_path / 'selected')
+    assert {original: selected.read_bytes() for selected, original in files} == {
+        '/app/solver/amr_poisson3d.py': b'authored solver\n',
+        '/app/solver/helpers/utils.py': b'authored helper\n'}
+    assert all(selected.stat().st_mode & 0o777 == 0o711 for selected, _ in files)
+
+
+@pytest.mark.parametrize('profile, required, forbidden', [
+    ('amr-poisson-optimize', 'solver/amr_poisson3d.py', 'solver/beta_field3d.py'),
+    ('amr-poisson-optimize', 'solver/amr_poisson3d.py', 'solver/geom3d.py'),
+    ('finite-free-stam', 'FiniteFree/Goal.lean', 'FiniteFree/Defs.lean'),
+])
+def test_helper_roots_protect_declared_immutable_originals(entry, tmp_path, profile, required, forbidden):
+    artifact = tmp_path / 'invalid.tar'
+    artifact.write_bytes(_tar_bytes([(required, b'authored\n'), (forbidden, b'forbidden\n')]))
+    destination = tmp_path / 'selected'
+    with pytest.raises(ValueError, match='immutable task original'):
+        entry.bundle_delivery_files(artifact, profile, destination)
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize('invalid', ['missing', 'extra', 'traversal', 'absolute', 'symlink', 'hardlink', 'fifo'])
+def test_helper_root_bundles_reject_invalid_members_before_materializing(entry, tmp_path, invalid):
+    files = [('solver/amr_poisson3d.py', b'authored\n'), ('solver/helpers/utils.py', b'helper\n')]
+    if invalid == 'missing':
+        files.pop(0)
+    elif invalid == 'extra':
+        files.append(('unapproved/file.py', b'extra\n'))
+    elif invalid in {'traversal', 'absolute'}:
+        files[1] = (('solver/../' if invalid == 'traversal' else '/') + 'utils.py', b'invalid\n')
+    else:
+        kind = {'symlink': tarfile.SYMTYPE, 'hardlink': tarfile.LNKTYPE, 'fifo': tarfile.FIFOTYPE}[invalid]
+        files[1] = (files[1][0], ('type', kind))
+    artifact = tmp_path / 'invalid.tar'
+    artifact.write_bytes(_tar_bytes(files))
+    destination = tmp_path / 'selected'
+    with pytest.raises(ValueError):
+        entry.bundle_delivery_files(artifact, 'amr-poisson-optimize', destination)
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize('profile', [*CONTRACTS, 'synthetic-readable-single', 'synthetic-readable-bundle'])
 def test_host_run_downloads_only_explicit_public_files_and_uploads_confirmed_delivery(
         entry, monkeypatch, tmp_path, profile):
     """Exercise the real entry path with mechanical process/transport doubles."""
-    contract = CONTRACTS[profile]
+    readable = profile.startswith('synthetic-readable-')
+    if readable:
+        bundled = profile.endswith('bundle')
+        contract = dict(public=[], outputs=(['/app/solver/main.py', '/app/solver/helpers/utils.py']
+            if bundled else ['/app/output/results.csv']))
+        shape = dict(runtime='python', argv=(entry.CONTAINER_PYTHON, '-B', '-u'),
+            public_files=(), artifact='/app/solver' if bundled else contract['outputs'][0],
+            bundle=bundled, readable_delivery=True)
+        if bundled:
+            shape.update(bundle_files={'solver/main.py': '/app/solver/main.py'},
+                bundle_roots={'solver': '/app/solver'})
+        monkeypatch.setattr(entry, '_TASK_PROFILES', {**entry._TASK_PROFILES,
+            profile: (shape, 'Synthetic public transport contract.\n')})
+    else:
+        contract = CONTRACTS[profile]
     template = TEMPLATE
     if profile == 'ode-law-discovery':
         template = tmp_path / 'ode.research.toml'
@@ -251,7 +343,8 @@ def test_host_run_downloads_only_explicit_public_files_and_uploads_confirmed_del
         model_name='gpt-6.1-sol', task_profile=profile)
     agent.binding = dict(container_id='a' * 64, docker_argv=['docker'], environment={}, user='0')
     payloads = {path: ('confirmed ' + path + '\n').encode() for path in contract['outputs']}
-    content = (_tar_bytes([(Path(path).name, payload) for path, payload in payloads.items()])
+    content = (_tar_bytes([((path.removeprefix('/app/') if readable else Path(path).name), payload)
+        for path, payload in payloads.items()])
         if len(payloads) > 1 else next(iter(payloads.values())))
     downloads, uploads, commands = [], [], []
     class Environment:
@@ -261,12 +354,21 @@ def test_host_run_downloads_only_explicit_public_files_and_uploads_confirmed_del
             downloads.append((original, local.name))
             local.write_bytes(('original ' + original).encode())
         async def upload_file(self, local, original):
+            if readable:
+                assert original in contract['outputs']
+                if len(payloads) > 1:
+                    assert local.stat().st_mode & 0o077 == 0
             uploads.append((original, local.read_bytes()))
     async def command(argv, **kwargs):
         commands.append(argv)
         if argv[0] == 'docker':
-            assert argv[:8] == ['docker', 'exec', '--user', '0', 'a' * 64, '/bin/sh', '-c', 'mkdir -p -- "$@"']
-            assert set(argv[9:]) == {str(Path(path).parent) for path in contract['outputs']}
+            assert argv[:7] == ['docker', 'exec', '--user', '0', 'a' * 64, '/bin/sh', '-c']
+            if argv[7] == 'mkdir -p -- "$@"':
+                assert set(argv[9:]) == {str(Path(path).parent) for path in contract['outputs']}
+                assert not uploads
+            else:
+                assert readable and argv[7] == 'chmod a+r -- "$@"'
+                assert argv[9:] == [uploads[-1][0]]
         else:
             assert argv[1] in {'config-check', 'prepare'}
             config = tomllib.loads(Path(argv[3]).read_text())
@@ -311,4 +413,5 @@ def test_host_run_downloads_only_explicit_public_files_and_uploads_confirmed_del
     assert len(uploads) == len(payloads)
     assert (agent.private_root / 'objective.md').read_text() == objective
     assert (agent.private_root / 'navigation.md').read_text() == entry.task_navigation(profile)
-    assert sum(argv[0] == 'docker' for argv in commands) == (1 if len(payloads) > 1 else 0)
+    expected_docker = 1 + len(payloads) if readable else (1 if len(payloads) > 1 else 0)
+    assert sum(argv[0] == 'docker' for argv in commands) == expected_docker

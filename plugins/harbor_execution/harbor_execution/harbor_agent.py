@@ -28,6 +28,8 @@ from harbor.environments.docker.docker import DockerEnvironment
 
 from scidiscovery.research_loop.storage_policy import Deadline
 
+from .tbs_holdout_profiles import HOLDOUT12_PROFILES
+
 
 HARBOR_VERSION = "0.25.0"
 CONTAINER_PYTHON = "/usr/local/bin/python"
@@ -204,6 +206,7 @@ _TASK_PROFILES = MappingProxyType({
             "in the container. Nominate and deliver the retained results.csv itself as the artifact. "
             "Its exact confirmed bytes go to /workspace/output/results.csv.\n"),
     ),
+    **HOLDOUT12_PROFILES,
 })
 
 
@@ -216,8 +219,9 @@ def task_shape(profile):
     result = dict(shape)
     result["argv"] = list(shape["argv"])
     result["public_files"] = list(shape["public_files"])
-    if "bundle_files" in shape:
-        result["bundle_files"] = dict(shape["bundle_files"])
+    for name in ("bundle_files", "bundle_roots"):
+        if name in shape:
+            result[name] = dict(shape[name])
     return result
 
 
@@ -271,6 +275,9 @@ def bundle_delivery_files(artifact, profile, destination, *, context=None):
     if not shape["bundle"]:
         raise ValueError("this task delivers its single original file directly")
     exact_files = shape.get("bundle_files")
+    roots = shape.get("bundle_roots", {})
+    required = set(shape.get("bundle_required", ()))
+    excluded = set(shape.get("bundle_exclude", ()))
     destination = Path(destination)
     with Path(artifact).open("rb") as raw, tarfile.open(
             fileobj=_ArchiveReader(raw, context), mode="r:*") as archive:
@@ -285,8 +292,14 @@ def bundle_delivery_files(artifact, profile, destination, *, context=None):
                     or path.as_posix() != name or any(part in {"", ".", ".."} for part in name.split("/"))
                     or len(name.encode("utf-8")) > 4096):
                 raise ValueError("delivery TAR contains an invalid relative path")
-            if exact_files is not None:
-                allowed = not item.isdir() and name in exact_files
+            if name in excluded:
+                raise ValueError("delivery TAR contains an immutable task original")
+            if exact_files is not None or roots:
+                allowed = (not item.isdir() and name in (exact_files or {}))
+                if item.isdir() and exact_files is not None:
+                    allowed = any(member.startswith(name + "/") for member in exact_files)
+                if path.parts[0] in roots and (item.isdir() or len(path.parts) >= 2):
+                    allowed = True
             else:
                 allowed = path.parts[0] == "small_area_submission" and (item.isdir() or len(path.parts) >= 2)
             if not allowed:
@@ -301,7 +314,9 @@ def bundle_delivery_files(artifact, profile, destination, *, context=None):
             selected.append((item, path))
         if len(selected) > MAX_BUNDLE_FILES:
             raise ValueError("delivery TAR exceeds its file count bound")
-        if exact_files is not None and names != set(exact_files):
+        if exact_files is not None:
+            required.update(exact_files)
+        if not required.issubset(names):
             raise ValueError("delivery TAR must contain every declared task artifact file")
         if profile == "small-area-equivalence" and "small_area_submission/solve.py" not in names:
             raise ValueError("delivery TAR must include small_area_submission/solve.py")
@@ -332,7 +347,12 @@ def bundle_delivery_files(artifact, profile, destination, *, context=None):
             if size != item.size:
                 raise ValueError("delivery TAR file is incomplete")
             target.chmod(0o600 | (item.mode & 0o111))
-            original = exact_files[path.as_posix()] if exact_files is not None else str(PurePosixPath("/app") / path)
+            if exact_files is not None and path.as_posix() in exact_files:
+                original = exact_files[path.as_posix()]
+            elif path.parts[0] in roots:
+                original = str(PurePosixPath(roots[path.parts[0]]).joinpath(*path.parts[1:]))
+            else:
+                original = str(PurePosixPath("/app") / path)
             delivered.append((target, original))
     context.remaining_seconds()
     return delivered
@@ -678,10 +698,13 @@ async def bind_main_container(environment, private_root, task_profile="symbolic-
         else item.get("Config", {}).get("User") or "0")
     shape = task_shape(task_profile)
     if shape["runtime"] == "shell":
+        readiness = (["-e", 'cat("scid-original-environment-ok\\n")']
+            if PurePosixPath(shape["argv"][0]).name == "Rscript"
+            else ["-c", "printf '%s\\n' scid-original-environment-ok"])
         probe_argv = ["/bin/bash", "-c", 'set -e; test "$(id -u)" = 0; '
             'for tool in setsid timeout cat stat mkfifo mkdir sleep date rm mv; do '
             'command -v "$tool" >/dev/null; done; '
-            '/usr/bin/Rscript --vanilla -e \'cat("scid-original-environment-ok\\n")\'']
+            '"$@"', "scid-interpreter-probe", *shape["argv"], *readiness]
     else:
         probe = ("import os,sys; assert sys.platform=='linux' and os.geteuid()==0; ")
         if task_profile == "symbolic-regression":
@@ -1075,7 +1098,7 @@ class SciDiscoveryHarborAgent(BaseAgent):
                     boottime_deadline=None if started_boot is None else self._transport_cutoff)
             else:
                 files = [(artifact, self.shape["artifact"])]
-            if self.shape["bundle"]:
+            if self.shape["bundle"] or self.shape.get("readable_delivery"):
                 parents = sorted({str(PurePosixPath(original).parent) for _, original in files})
                 await _command([*self.binding["docker_argv"], "exec", "--user", self.binding["user"],
                     self.binding["container_id"], "/bin/sh", "-c", 'mkdir -p -- "$@"',
@@ -1085,6 +1108,11 @@ class SciDiscoveryHarborAgent(BaseAgent):
                     transport_timeout(120, total_only=True))
                 if deadline is not None:
                     transport_timeout(120)
+                if self.shape.get("readable_delivery"):
+                    await _command([*self.binding["docker_argv"], "exec", "--user", self.binding["user"],
+                        self.binding["container_id"], "/bin/sh", "-c", 'chmod a+r -- "$@"',
+                        "scid-delivery", original], timeout=transport_timeout(30))
+                    transport_timeout(30)
             completed = True
         try:
             if started_boot is None:

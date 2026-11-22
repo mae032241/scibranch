@@ -317,6 +317,51 @@ def test_binding_rejects_ambiguous_main_before_inspection(entry, monkeypatch, tm
         asyncio.run(entry.bind_main_container(Environment(), tmp_path))
 
 
+@pytest.mark.parametrize('profile, interpreter', [
+    ('finite-free-stam', ['/bin/bash']),
+    ('duan-thesis', ['/usr/local/bin/Rscript', '--vanilla']),
+    ('highdim-mediation-debiasing', ['/usr/bin/Rscript', '--vanilla']),
+])
+def test_shell_binding_probes_the_selected_original_interpreter(entry, monkeypatch, tmp_path, profile, interpreter):
+    full = 'a' * 64
+    class Environment:
+        session_id, context_id = 'Exact_Trial', 'context-id'
+        @classmethod
+        def runtime(cls):
+            return types.SimpleNamespace(engine=('docker',))
+        async def _run_docker_compose_command(self, command, **kwargs):
+            assert command == ['ps', '--all', '--quiet', 'main']
+            return types.SimpleNamespace(stdout=full[:12])
+        def _resolve_user(self, _value):
+            return None
+    calls = []
+    async def command(argv, **kwargs):
+        calls.append(argv)
+        if argv[1] == 'inspect':
+            return json.dumps([dict(Id=full, State=dict(Running=True), Config=dict(User='',
+                Labels={'com.docker.compose.service': 'main',
+                    'com.docker.compose.project': 'exact_trial'}))])
+        assert argv[:7] == ['docker', 'exec', '--user', '0', full, '/bin/bash', '-c']
+        assert 'test "$(id -u)" = 0' in argv[7]
+        assert 'command -v "$tool"' in argv[7]
+        assert argv[7].endswith('"$@"')
+        assert argv[8:9 + len(interpreter)] == ['scid-interpreter-probe', *interpreter]
+        readiness = argv[9 + len(interpreter):]
+        if interpreter[0] == '/bin/bash':
+            assert readiness == ['-c', "printf '%s\\n' scid-original-environment-ok"]
+            assert all('Rscript' not in argument for argument in argv)
+        else:
+            assert readiness == ['-e', 'cat("scid-original-environment-ok\\n")']
+        return 'scid-original-environment-ok\n'
+    monkeypatch.setattr(entry, 'DockerEnvironment', Environment)
+    monkeypatch.setattr(entry, 'version', lambda _name: '0.25.0')
+    monkeypatch.setattr(entry, '_command', command)
+    binding = asyncio.run(entry.bind_main_container(Environment(), tmp_path, profile))
+    assert entry.task_shape(profile)['argv'] == interpreter
+    assert binding['container_id'] == full
+    assert [argv[1] for argv in calls] == ['inspect', 'exec']
+
+
 # This fake framework performs no scientific computation and calls no model.
 FAKE_CLI = r'''
 import json, os, pathlib, subprocess, sys, time, tomllib
