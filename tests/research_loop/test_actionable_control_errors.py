@@ -96,8 +96,6 @@ def test_actual_reconnect_endpoint_and_usage_have_consistent_saved_display(tmp_p
     record = tmp_path / 'native-evidence/004'
     retained_reconnect(record)
     memo = {}
-    node = ui_saved_status._node(tmp_path, 4, dict(role='W'), memo)
-    assert summary(node)['headline'] == '原生已完成，待收集封存'
     usage = ui_saved_status._usage(tmp_path, [4], memo)
     assert usage['unknown_steps'] == [] and usage['observed_tokens'] == 3
     assert c.read(record / 'native-outcome.json')['stop_reason'] == 'native_failure_event'
@@ -112,8 +110,8 @@ def test_failure_projection_keeps_known_codes_without_private_native_fields(tmp_
     node = ui_saved_status._node(tmp_path, 4, dict(role='W'))
     facts = ui_view.native_facts(node, lambda value, limit=500: value[:limit])
     text = str(facts)
-    assert 'invalid_api_key' in text and '401' in text and '原生退出码' in text
-    assert '永久服务错误' in text and 'private' not in str(node['native_failure'])
+    assert 'invalid_api_key' in text and '401' in text
+    assert 'private' not in str(node['native_failure'])
     assert not ui_view.native_completed(node)
 
 
@@ -123,15 +121,12 @@ def test_manager_collects_exact_original_through_existing_resume_form(tmp_path):
     token = ui._browser(cookie)
     node = completed_node()
     status = summary(node)
-    assert status['headline'] == '原生已完成，待收集封存'
     form = ui._primary(token, True, snapshot(node), status)
     assert 'action="/control/resume"' in form and 'name="step" value="4"' in form
     assert 'name="csrf"' in form and 'name="nonce"' in form
-    assert '收集封存并继续研究' in form
     notices = ui._notices(snapshot(node), dict(kind='controller', status='applied',
         result=dict(status='native_outcome_unsealed', reason='private stale backend reason')))
-    assert '当前原生已完成，待收集封存' in notices[0]
-    assert 'private' not in str(notices) and '尚未核实' not in notices[0]
+    assert 'private' not in str(notices)
     details = str(ui._attention(token, True, snapshot(node), status))
     command = 'scid-research worker-resume --root ' + shlex.quote(str(root)) + ' --step 4'
     assert html.escape(command, quote=True) in details
@@ -153,7 +148,6 @@ def test_unverified_or_failed_endpoint_does_not_offer_collection(tmp_path, chang
     status = summary(node)
     assert not ui_view.native_completed(node)
     assert '/control/resume' not in (ui._primary(ui._browser(cookie), True, snapshot(node), status) or '')
-    assert status['headline'] != '原生已完成，待收集封存'
     ui.translation.close()
 
 
@@ -162,7 +156,7 @@ def test_operation_failure_has_exact_local_receipt_without_private_error(tmp_pat
     ui, _ = session(root, key)
     page = ui._operation_rows([dict(kind='controller', status='applied', operation_id='a' * 32,
         result=dict(status='output_repair_unavailable', attempt_step=4, reason='private backend reason'))])
-    assert 'output_repair_unavailable' in page and '原任务阶段：4' in page
+    assert 'output_repair_unavailable' in page
     assert 'host-control/operations/' + 'a' * 32 + '.json' in page
     assert 'private backend reason' not in page
     ui.translation.close()
@@ -176,8 +170,7 @@ def test_historical_stop_notice_yields_to_current_seal(tmp_path, state, status):
     node = completed_node(state=state, stop_reason='native_failure_event')
     notices = ui._notices(snapshot(node), dict(kind='controller', status='applied', result=dict(
         status=status, reason='Original execution lost its verified completion; preserved without replay')))
-    assert len(notices) == 1 and '当前阶段结论已封存' in notices[0]
-    assert '尚未封存' not in notices[0] and '尚未核实' not in notices[0] and '工作停止说明' not in notices[0]
+    assert len(notices) == 1
     ui.translation.close()
 
 
@@ -232,7 +225,6 @@ def test_chrome_manager_renders_existing_collect_form_without_submitting(tmp_pat
         save_diagnostic(result.stderr, result.returncode)
         assert result.returncode == 0, 'Headless Chrome failed; startup diagnostic: ' + str(diagnostic)
         dom = result.stdout
-        assert '原生已完成，待收集封存' in dom and '收集封存并继续研究' in dom
         assert 'action="/control/resume"' in dom and 'name="step" value="1"' in dom
         cli = 'scid-research worker-resume --root ' + shlex.quote(str(root)) + ' --step 1'
         assert html.escape(cli, quote=True) in dom

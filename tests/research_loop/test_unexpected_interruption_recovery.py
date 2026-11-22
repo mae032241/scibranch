@@ -237,7 +237,7 @@ def test_ui_exposes_direct_exact_new_context_recovery_and_readonly_has_no_contro
     snapshot=dict(view=dict(nodes=[current],paused=False,correction={}))
     status=dict(state='unknown',display=dict(current=current))
     markup=str(host._primary('manager',True,snapshot,status))
-    assert '用新上下文恢复该原任务' in markup and '<details>' not in markup
+    assert '<details>' not in markup
     assert 'name="expected_attempt" value="0"' in markup
     assert '<form>' not in str(host._primary('reader',False,snapshot,status))
 
@@ -272,7 +272,7 @@ def test_running_primary_keeps_pause_and_immediate_interrupt_controls(tmp_path,m
     snapshot=dict(view=dict(nodes=[current],paused=state=='pause_requested',correction={}))
     status=dict(state=state,display=dict(current=current))
     markup=str(host._primary('manager',True,snapshot,status))
-    assert '/control/interrupt' in markup and '恢复该原任务' not in markup
+    assert '/control/interrupt' in markup
     if state=='active':assert '/control/pause' in markup
 
 

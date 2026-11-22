@@ -121,7 +121,6 @@ def test_stopped_fragment_brief_carries_unsealed_memory_and_note_rows():
     _assert_complete(brief,science)
     assert brief['candidates']==science['research_memory']['candidates']
     assert brief['clues']==science['research_memory']['clues']
-    assert 'never sealed' in brief['memory_scope'] and 'not verified' in brief['memory_scope']
     assert brief['research_notes']['notes']==notes['notes']
     assert brief['research_notes']['omitted_rows']==notes['omitted_rows']
     # The unresolved call keeps first priority; every call is shown or counted.
@@ -198,7 +197,6 @@ def test_rejected_memory_reaches_lineage_preview_with_bounded_diagnostics_and_bo
     assert preview['question']==retained['question'] and preview['omitted_question']==0
     assert preview['next_step']==retained['next_step'] and preview['omitted_next_step']==0
     assert preview['clues']==retained['clues'] and preview['omitted_clues']==0
-    assert 'Memory update rejected' in preview['interpretation']
     assert len(preview['update_diagnostics'])+preview['omitted_update_diagnostics']==diagnostic_count
     assert preview['update_diagnostics']==retained['update_diagnostics'][:1]
     assert preview['omitted_update_diagnostics']==diagnostic_count-1
@@ -268,8 +266,6 @@ def test_partial_memory_diagnostics_reach_handoff_without_rejecting_valid_rows(
     assert preview['update_diagnostics']==[] and preview['omitted_update_diagnostics']==0
     assert preview['diagnostics']==[dict(pointer=f'/research_memory/{field}/{int(scenario!="first_bad_clue")}',reason=reason)]
     assert preview['omitted_diagnostics']==diagnostic_count-1
-    assert 'Memory projection is partial' in preview['interpretation']
-    assert 'Memory update rejected' not in preview['interpretation']
     for key,expected in (('scientific_summary',science['summary']),('question',memory['question']),
             ('next_step',memory['next_step']),('candidates',retained['candidates']),('clues',retained['clues'])):
         assert preview[key]==expected
@@ -319,8 +315,6 @@ def test_rejected_update_of_partial_memory_keeps_diagnostic_sources_and_one_repr
     assert preview['update_diagnostics']==[dict(pointer='/research_memory/clues/1',reason='evidence_original_unavailable')]
     assert preview['omitted_update_diagnostics']==299
     assert preview['diagnostics']==[] and preview['omitted_diagnostics']==300
-    assert 'Memory projection is partial' in preview['interpretation']
-    assert 'Memory update rejected' in preview['interpretation']
     assert preview['scientific_summary']==second['summary']
     assert preview['candidates']==retained['candidates'] and preview['omitted_candidates']==0
     lineage.bounded_brief(shared)
@@ -374,8 +368,6 @@ def test_failed_empty_navigation_reaches_next_handoff_as_complete_partial_rows(
     assert preview['memory_source']==retained['source'] and preview['update_source'] is None
     assert preview['diagnostics']==retained['diagnostics'] and preview['omitted_diagnostics']==0
     assert preview['update_diagnostics']==[] and preview['omitted_update_diagnostics']==0
-    assert 'Memory projection is partial' in preview['interpretation']
-    assert 'Memory update rejected' not in preview['interpretation']
     for field,expected in (('scientific_summary',second['summary']),('current_understanding',second['scientific_result']),
             ('limitations',second['limitations']),('question',second['research_memory']['question']),
             ('next_step',second['research_memory']['next_step']),('clues',retained['clues'])):

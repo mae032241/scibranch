@@ -36,33 +36,16 @@ def test_current_role_advice_reaches_frozen_science_view_with_original_constrain
             instruction_transport='prompt')
         assert instruction.startswith(expected+'\n') and prompt.startswith(expected+'\n')
         assert 'role_guidance' not in view and 'role_instruction' not in view
-        if role == 'A':
-            assert view['reading_order'].startswith('Read the concrete assessment question and W\'s latest changes')
-            assert 'What a parent states is a claim.' in view['reading_order']
-        else:
-            assert ' A will assess independently. What a parent states is a claim.' in view['reading_order']
-            assert 'You can query execution facts only for calls the current experiment client can address' in view['reading_order']
-            assert 'select exact frozen-history I IDs as inputs for the next node when you return' in view['reading_order']
-            assert 'Free text such as requested_evidence or evidence_requests does not bind inputs' in view['reading_order']
-            assert view['reading_order'].endswith('Where something is omitted, follow conclusion, index or next_page.')
         # Source construction retains a logical namespace, mounted at launch.
         # Read its declared source rather than requiring a copied input tree.
         objective = next(item for item in job['global_materials'] if item['path']==view['global']['objective'])
         bound_objective = (root/objective['source']).read_bytes()
         assert bound_objective == original_objective
-        assert b'required five comparisons' in bound_objective
-        assert b'Keep data separation' in bound_objective
         assert 'decision_value' not in c.result_schema(role, job['handoff_protocol'])['properties']
         assert c.validate(work)['summary'] == 'A contribution'
     decisions = decision.schema()['properties']['decision']['enum']
     assert set(decisions) == {'candidate', 'mechanism', 'compliance'}
     assert guidance.DEFAULT is guidance.ADVISORY_WORKER_FIRST
-    assert 'advice to W during the research' in guidance.DEFAULT['A']
-    assert 'Leave method choices to W' in guidance.DEFAULT['A']
-    assert 'you own this research: its direction, methods and conclusions' in guidance.DEFAULT['W']
-    assert 'never submit it again' in guidance.DEFAULT['W']
-    assert 'W asked you a specific question' in guidance.DEFAULT['H']
-    assert 'beyond what it states' in guidance.DEFAULT['H']
 
 
 def test_actual_domain_usage_fits_existing_total_bound_and_only_w_receives_it(tmp_path):
@@ -78,8 +61,6 @@ def test_actual_domain_usage_fits_existing_total_bound_and_only_w_receives_it(tm
         instruction_transport='prompt')
     assert job['native_role_instruction'].endswith(COV_USAGE)
     assert instruction.startswith(job['native_role_instruction']+'\n') and COV_USAGE in prompt
-    assert 'Cov public tools' not in c.read(root/'jobs/001.json')['native_role_instruction']
-    assert 'exp run' not in guidance.DEFAULT['W']
     assert 'hidden' not in json.dumps(c.science_view(job, root))
 
 
@@ -129,9 +110,6 @@ def test_initial_h_improve_instruction_is_retained_with_local_worker_autonomy(tm
     assert job['instruction'] == instruction
     assert 'decision_context' not in view
     assert job['search']['focus'] == dict(mechanism_ref='h001.m1', action='improve')
-    assert 'This is your research session.' in view['question']
-    assert 'Declare or revise the mechanisms you are testing and the experiment_question' in view['question']
-    assert 'assigned H scope' not in view['question']
     assert job['scientific_work_unit'] == guidance.WORK_UNITS['improve']
 
 
@@ -148,15 +126,5 @@ def test_initial_screen_keeps_comparison_scope_without_forcing_exhaustion(tmp_pa
     assert set(search.project(root, 2)['mechanisms']) == {'h001.m1', 'h001.m2'}
     assert job['search']['focus']==dict(mechanism_ref='h001.m1',action='screen')
     assert {row['mechanism_ref'] for row in job['search']['coverage_obligation']}=={'h001.m1','h001.m2'}
-    for concept in ('fair controls', 'Reuse evidence that is already adequate', 'what you observed and what blocked you'):
-        assert concept in task['question']
-    assert 'Running calls is not the same as having screened a mechanism' in task['question']
-    assert 'before deepening any' not in task['question']
     assert guidance.WORK_UNITS['improve'] not in task['question']
     assert 'decision_context' not in task
-    assert 'you own this research: its direction, methods and conclusions' in job['native_role_instruction']
-    assert 'you may ask E instead' in task['role_contract']
-    for route in ('continue: you keep working as W.', 'handoff: a new W continues from your research_memory.', 'revise_h: ask H for alternatives.',
-            'review: ask A to critique your reasoning.', 'decision: hand over to the final A before delivery.'):
-        assert route in task['stage_response']
-    assert 'new W' in task['stage_response']

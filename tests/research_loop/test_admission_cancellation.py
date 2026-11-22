@@ -139,7 +139,6 @@ def test_real_instance_admission_lock_contention_has_no_invented_call(tmp_path, 
     assert result['status']=='known_not_started' and result['accepted'] is False
     assert 'call_id' not in result and 'call_id' not in result['handoff']
     assert result['handoff']['reason']=='execution_not_accepted'
-    assert 'Reconcile this same original call' not in result['handoff']['instruction']
     assert e.Records(config).calls()==[] and _temporary(e.Records(config))==[]
     _no_host_preparation(root,config)
     assert execution_resume.capture_pending(root,c.read(root/'jobs/002.json')) is None

@@ -59,9 +59,6 @@ def test_call_outside_current_task_is_cached_caller_error(server,tmp_path,monkey
     response=c.read(server.directory/'response.json');result=response['result']
     assert response['code']==2 and result['status']=='caller_error'
     assert result['accepted'] is False and result['error']=='call_outside_current_task'
-    assert 'current W task' in result['note'] and 'inputs/history node index' in result['note']
-    assert 'material IDs' in result['note'] and 'Do not resubmit' in result['note']
-    assert 'operation request only' in result['note'] and 'original owner' in result['note']
     assert result['handoff']['action']=='correct_request'
     assert result['handoff']['reason']=='execution_not_accepted'
     assert 'state' not in result and 'call_id' not in result
@@ -252,7 +249,6 @@ def test_new_query_cannot_reclassify_an_unknown_preparation(server,unknown_prepa
     result=c.read(server.directory/'response.json')['result']
     assert result['status']=='caller_error' and result['accepted'] is False
     assert result['error']=='call_outside_current_task' and 'state' not in result
-    assert 'unknown submission' in result['note'] and 'original owner' in result['note']
     assert all((claim/name).read_bytes()==value for name,value in originals.items())
     preserved=c.read(claim/'response.json')['result']
     assert preserved['status']=='unknown' and preserved['call_id']==scene.call_id

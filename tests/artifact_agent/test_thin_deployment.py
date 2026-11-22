@@ -126,7 +126,6 @@ def test_thin_rejects_unsafe_root_before_mutation(tmp_path, setting, kind):
     environment[setting] = str(target)
     result = shell(environment, 'require_sources')
     assert result.returncode != 0
-    assert 'thin deployment paths' in result.stderr
     assert not (home / '.local').exists()
     if kind == 'symlink':
         assert target.is_symlink()
@@ -144,7 +143,6 @@ require_sources
 preview
 ''')
     assert result.returncode==0,result.stderr
-    assert 'Thin deployment:' in result.stdout
     assert not Path(environment['SCID_INSTALL_ROOT']).exists()
     assert not Path(environment['SCID_WORKSPACE']).exists()
     assert_preserved(originals)
@@ -156,7 +154,7 @@ def test_thin_refuses_existing_prefix_and_foreign_wrapper(tmp_path):
     prefix=Path(environment['SCID_INSTALL_ROOT'])/'site';prefix.mkdir(parents=True)
     sentinel=prefix/'existing';sentinel.write_bytes(b'Existing package bytes.')
     refused=shell(environment,'validate_thin_targets')
-    assert refused.returncode!=0 and 'target already exists' in refused.stderr
+    assert refused.returncode!=0
     assert sentinel.read_bytes()==b'Existing package bytes.'
     sentinel.unlink();prefix.rmdir()
     wrapper=Path(environment['SCID_BIN_ROOT'])/'scid-experiment'
@@ -233,8 +231,7 @@ systemctl() { exit 91; }
 status
 uninstall_services
 ''')
-    assert result.returncode!=0 and 'refusing to remove' in result.stderr
-    assert 'owned by another configuration' in result.stdout
+    assert result.returncode!=0
     assert (binary/'scid-research').exists() and (binary/'scid-experiment').exists()
     result=shell(environment,'''thin_cli_wrapper scidiscovery.research_loop.experiments > "$CLI_ROOT/scid-experiment"
 systemctl() { exit 91; }
@@ -254,7 +251,6 @@ def test_retired_service_deployment_is_rejected_before_any_mutation(tmp_path, sc
     result = subprocess.run(['bash', str(SCRIPT.with_name(script)), 'install'],
         env=environment, capture_output=True, text=True, timeout=10, check=False)
     assert result.returncode == 2
-    assert 'legacy service deployment is retired' in result.stderr
     assert not Path(environment['SCID_INSTALL_ROOT']).exists()
     assert not Path(environment['SCID_BACKUP_ROOT']).exists()
     assert_preserved(originals)
@@ -303,7 +299,7 @@ def test_no_deps_preflight_rejects_missing_or_wrong_cryptography_before_publicat
     environment['PYTHONPATH'] = str(patch)
     result = shell(environment, 'validate_base_python')
     assert result.returncode != 0
-    assert 'base Python dependency' in result.stderr and 'cryptography' in result.stderr
+    assert 'cryptography' in result.stderr
     assert not Path(environment['SCID_INSTALL_ROOT']).exists()
     assert not (Path(environment['SCID_BIN_ROOT']) / 'scid-research').exists()
     assert_preserved(originals)

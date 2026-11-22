@@ -154,7 +154,6 @@ def test_command_failure_preserves_safe_repair_across_process_boundary(tmp_path,
     public = str(caught.value) + json.dumps(caught.value.details)
     assert caught.value.details[0]["code"] == "tcad_transport_configuration_invalid"
     assert caught.value.details[0]["repairable"] is False
-    assert "administrator" in public and "before remote contact" in public
     for private in (str(tmp_path), "private-host", "/private/key", "identity_file"):
         assert private not in public
     # Full engineering facts stay available to the control plane.

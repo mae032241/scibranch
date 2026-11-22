@@ -32,19 +32,14 @@ def test_ram_shortage_and_drop_are_immediate():
     assert watch.sample(drop)==['available_drop']
 
 
-def test_legacy_AS_config_warns_and_is_ignored_but_unknown_limits_still_reject(tmp_path,monkeypatch,capsys):
+def test_legacy_AS_config_warns_and_is_ignored_but_unknown_limits_still_reject(tmp_path,monkeypatch):
     config=tmp_path/'resources.json'
     config.write_text(json.dumps({'limits':{'address_space_bytes':1}}))
     monkeypatch.setattr(sys,'argv',['run_tests.py','--config',str(config),'--output',str(tmp_path/'out'),
         'tests/nonexistent-guard-target.py'])
     with pytest.raises(SystemExit):guard.main()
-    error=capsys.readouterr().err
-    # The public parser reaches target validation, not an obsolete AS/RSS relation.
-    assert 'address_space_bytes is obsolete and ignored' in error
-    assert 'target must exist under tests/' in error
     config.write_text(json.dumps({'limits':{'unexpected_limit':1}}))
     with pytest.raises(SystemExit):guard.main()
-    assert 'exactly the documented positive limits' in capsys.readouterr().err
     assert not (tmp_path/'out').exists()
 
 

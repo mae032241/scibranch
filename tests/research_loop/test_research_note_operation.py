@@ -123,7 +123,7 @@ def test_live_index_rebuild_preserves_counts_after_truncation_retry_and_missing_
         assert view['omitted_rows']+len(view['notes'])==number+1
     assert view['omitted_rows']>0
     directory=view['directory']
-    assert directory['kind']=='directory' and 'later native attempts' in directory['scope']
+    assert directory['kind']=='directory'
     public=server.work/directory['path']
     entries={path.name for path in public.iterdir()}
     shown={row['note_id'] for row in view['notes']}

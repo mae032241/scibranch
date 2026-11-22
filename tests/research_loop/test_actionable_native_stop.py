@@ -26,7 +26,6 @@ def test_native_diagnostic_stays_typed_and_private_fields_never_become_ui_text()
         assert event['transport_diagnostic']['next_action']=='reconcile_original_without_replay'
         public=ui_errors.native_stop_problem(event['transport_diagnostic']).markup()
         assert 'context_report' in public and 'turn_identity_changed' in public
-        assert '状态未知' in public and '不要重新提交' in public
         assert 'private' not in public and 'resubmit everything' not in public
     for key,value in [('phase',[]),('code','private failure'),('original_call_state',{}),
             ('thread_bound',1),('turn_bound',None)]:
@@ -78,7 +77,6 @@ def test_saved_stop_and_attention_use_loaded_facts_without_reading_private_strea
         'native-intent.json','native-outcome.json']
     rendered=str(ui._attention(ui._browser(cookie),False,snapshot(node),summary(node)))
     assert 'context_report' in rendered and 'turn_identity_changed' in rendered
-    assert '不要重新提交' in rendered and '已用预算保留' in rendered
     assert '<details open>' in rendered
     assert (record/'native-outcome.json').read_bytes()==original
     ui.translation.close()

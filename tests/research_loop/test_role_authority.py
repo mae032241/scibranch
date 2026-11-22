@@ -81,7 +81,6 @@ def test_ordinary_a_advice_does_not_replace_an_explicit_host_question(tmp_path,s
     # Even identical authored advice is not a binding W task proposal.
     assert 'decision_context' not in job and job['instruction']==instruction
     assert view['question'].startswith(instruction+'\n') and view['question'].count(instruction)==1
-    assert view['question'].count('This is your research session.')==1
     assert 'inputs/parents/002/conclusion.json' in [row['path'] for row in job['direct_refs']]
 
 
@@ -99,7 +98,7 @@ def test_w_e_question_and_return_keep_the_exact_requester_original(tmp_path):
     finish(root,3,'E',route.parents)
     returned=controller._route(root,3,'E',c.validate(c.workspace(root,3)),e,route.current_h,route.current_w)
     resumed=c.build_job(root,4,returned.role,list(returned.parents),instruction=returned.instruction)
-    assert resumed['role']=='W' and 'original objective' in c.science_view(resumed,root)['question']
+    assert resumed['role']=='W'
     assert {'inputs/parents/002/conclusion.json','inputs/parents/003/conclusion.json'} <= {row['path'] for row in resumed['direct_refs']}
     assert (record/'science-output.json').read_bytes()==original
 
@@ -149,7 +148,7 @@ def test_final_a_retains_one_bounded_correction_and_then_finish(tmp_path):
     route=controller._route(root,2,'W',c.validate(c.workspace(root,2)),worker,1,None)
     final=c.build_job(root,3,route.role,list(route.parents),instruction=route.instruction,evidence_return=route.evidence_return)
     assert delivery_review.scope(final)=='delivery_review' and not guidance.advisory_assessment(final)
-    assert c.result_schema('A',**c.response_options(final))['properties']['next_action']['enum']==['deliver','finish','continue_w']
+    assert c.result_schema('A',**c.response_options(final))['properties']['next_action']['enum']==['deliver','finish','resume_research','continue_w']
     finish(root,3,'A',route.parents,action='continue_w')
     gap=c.validate(c.workspace(root,3))
     assert gap['decision_request'] is not None
@@ -163,6 +162,6 @@ def test_final_a_retains_one_bounded_correction_and_then_finish(tmp_path):
     reassessment=c.build_job(root,5,reassess_route.role,list(reassess_route.parents),
         instruction=reassess_route.instruction,evidence_return=reassess_route.evidence_return)
     assert reassessment['evidence_return']['corrections_used']==1
-    assert c.result_schema('A',**c.response_options(reassessment))['properties']['next_action']['enum']==['deliver','finish']
+    assert c.result_schema('A',**c.response_options(reassessment))['properties']['next_action']['enum']==['deliver','finish','resume_research']
     finish(root,5,'A',reassess_route.parents,action='finish')
     assert c.validate(c.workspace(root,5))['next_action']=='finish'

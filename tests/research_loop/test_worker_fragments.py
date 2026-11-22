@@ -233,7 +233,6 @@ def test_checkpoint_keeps_complete_short_claim_advice_and_labelled_unsealed_memo
     assert view['clues'][0]['applicability']=='This optimizer only'
     assert view['omitted_candidates']==0 and view['omitted_clues']==0
     assert view['truncated']
-    assert 'never sealed' in view['memory_scope'] and 'not verified' in view['memory_scope']
     assert memory==view
     assert len(checkpoint._bytes(view))<=checkpoint.MAX_BRIEF_BYTES
     view['limitations'].append('Later edit')

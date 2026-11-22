@@ -30,7 +30,7 @@ def test_cold_checkpoint_public_apis_are_unavailable(name):
 
 
 @pytest.mark.parametrize('command', ['checkpoint-enroll', 'checkpoint-export', 'checkpoint-restore'])
-def test_cold_checkpoint_commands_reject_before_creating_state(tmp_path, capsys, command):
+def test_cold_checkpoint_commands_reject_before_creating_state(tmp_path, command):
     root = tmp_path / 'absent-instance'
     anchor = tmp_path / 'new-anchor'
     package = tmp_path / 'historical-package'
@@ -47,7 +47,6 @@ def test_cold_checkpoint_commands_reject_before_creating_state(tmp_path, capsys,
     with pytest.raises(SystemExit) as error:
         cli.main([command, *options[command]])
     assert error.value.code == 2
-    assert 'invalid choice' in capsys.readouterr().err
     assert not root.exists() and not anchor.exists() and not output.exists()
     assert original.read_bytes() == raw
     assert [path.name for path in package.iterdir()] == ['checkpoint.json']

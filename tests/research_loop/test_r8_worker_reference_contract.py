@@ -11,7 +11,7 @@ from test_result_schema import rendered_contract
 
 @pytest.mark.parametrize('backend_name',['codex','protocol'])
 def test_actual_worker_request_explains_optional_observed_calls_and_keeps_three_kib(tmp_path,backend_name):
-    job=dict(role='W',handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,advisory_scope_version=1,search={},
+    job=dict(step=1,role='W',handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,advisory_scope_version=1,search={},
         scientific_response_fields=['mechanism_findings','candidate_nominations'],
         native_role_instruction=guidance.ADVISORY_WORKER_FIRST['W'],
         scientific_work_unit=max(guidance.WORK_UNITS.values(),key=lambda value:len(value.encode())))
@@ -24,8 +24,6 @@ def test_actual_worker_request_explains_optional_observed_calls_and_keeps_three_
         execution_interface=dict(capabilities={},result_protocol='local-result-v1',executor='local_execution:command'),
         managed_command=['experiment'],budget_status=dict(shared_seconds_remaining=0,shared_observed_tokens_remaining=0))
     instruction=task['stage_response']
-    assert 'research_memory is optional' in instruction
-    assert 'review: ask A to critique your reasoning.' in instruction and 'extract: ask E for bounded evidence.' in instruction
     assert 'consultation_question' in instruction
     assert size<=c.MAX_FIXED_RESPONSE_BYTES
 

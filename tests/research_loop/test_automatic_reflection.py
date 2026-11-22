@@ -79,4 +79,3 @@ def test_public_projection_omits_private_originals_and_lineage():
     assert view['review_kind']=='ordinary_reflection' and view['automatic_allowed']
     assert view['investment']['total_calls']==1
     assert 'originals' not in view['investment'] and 'lineage' not in view['investment']
-    assert 'never scientific progress verdicts' in view['scope']

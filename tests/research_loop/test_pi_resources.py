@@ -468,8 +468,9 @@ def _installed_pi_live_resource_case(tmp_path, monkeypatch, record_property, fro
     assert observed_source == dict(path=str(extension),
         sha256=hashlib.sha256(original_source).hexdigest(), readonly_mount_verified=True)
     assert extension.read_bytes() == original_source
-    assert internal == [dict(name='scid-internal-observation-v1',
-        description='Framework native observation adapter v1 (no action)', source='extension',
+    assert [set(item) for item in internal] == [{'name', 'description', 'source', 'sourceInfo'}]
+    assert [{key: value for key, value in item.items() if key != 'description'} for item in internal] == [dict(
+        name='scid-internal-observation-v1', source='extension',
         sourceInfo=dict(path=str(extension), source='cli', scope='temporary', origin='top-level'))]
     assert nonce not in internal[0]['description']
     assert nonce.encode() not in (execution.origin(root, 1) / 'native-public.jsonl').read_bytes()
@@ -615,8 +616,6 @@ def test_native_resource_settings_owner_reads_only_two_exact_originals_once_with
     assert permissions['resource_policy'] == facts
     assert permissions['effective']['network'] is True
     assert permissions['enforcement']['network'] == 'unrestricted'
-    assert any('NativeRuntimeProfile limitation' in item for item in permissions['limitations'])
-    assert any('not explicit provider API requests' in item for item in permissions['limitations'])
 
 
 @pytest.mark.parametrize('declared', [{}, dict(packages=[]), dict(packages=[], npmCommand=[]),

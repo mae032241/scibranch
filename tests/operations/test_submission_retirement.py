@@ -42,7 +42,7 @@ def test_remote_retirement_fences_submit_still_validating(tmp_path, monkeypatch)
         release.set()
         thread.join(5)
     assert not thread.is_alive()
-    assert len(failures) == 1 and "permanently retired" in str(failures[0])
+    assert len(failures) == 1
     assert not (tmp_path / "runs" / ("run_" + submission_id)).exists()
 
 

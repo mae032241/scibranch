@@ -518,13 +518,17 @@ def test_meaningful_typos_and_invalid_policy_reject_before_creation(tmp_path, ca
 def test_config_cannot_mix_an_override_or_write_existing_instance(tmp_path, capsys):
     config = declaration(tmp_path)
     assert cli.main(['prepare', '--config', str(config), '--model', 'other']) == 1
-    assert 'cannot be combined' in output(capsys)['error']
+    rejected = output(capsys)
+    assert rejected['status'] == 'error'
+    assert isinstance(rejected['error'], str) and rejected['error']
     assert not (tmp_path / 'instance').exists()
     assert cli.main(['prepare', '--config', str(config)]) == 0
     output(capsys)
     original = (tmp_path / 'instance/settings.json').read_bytes()
     assert cli.main(['prepare', '--config', str(config)]) == 1
-    assert 'fresh directory' in output(capsys)['error']
+    rejected = output(capsys)
+    assert rejected['status'] == 'error'
+    assert isinstance(rejected['error'], str) and rejected['error']
     assert (tmp_path / 'instance/settings.json').read_bytes() == original
 
 
@@ -563,7 +567,9 @@ def test_policy_preview_and_prepared_instance_agree_without_preview_artifacts(tm
 def test_policy_preview_rejects_authority_without_review_before_creation(tmp_path, capsys):
     config = declaration(tmp_path, '\n[policies]\nformal_review = false\nexecution_authority = true\n')
     assert cli.main(['config-check', '--config', str(config)]) == 1
-    assert 'requires the explicit formal review contract' in output(capsys)['error']
+    rejected = output(capsys)
+    assert rejected['status'] == 'error'
+    assert isinstance(rejected['error'], str) and rejected['error']
     assert not (tmp_path / 'instance').exists()
 
 

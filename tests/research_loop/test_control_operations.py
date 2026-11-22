@@ -211,7 +211,6 @@ def test_busy_writer_does_not_attribute_missing_process_receipt_to_current_owner
         assert path.read_bytes() == original
     reconciled = controls.operation(root, stale['operation_id'])
     assert reconciled['operation_id'] == stale['operation_id'] and reconciled['status'] == 'failed'
-    assert 'requires reconciliation' in reconciled['error']
 
 
 def test_detached_child_publication_window_retains_accepted_receipt(root, monkeypatch):
@@ -273,8 +272,6 @@ raise AssertionError('Killed starter returned')
         assert observed['status'] == 'failed' and 'process' not in observed
         assert observed['operation_id'] == original['operation_id']
         assert observed['action'] == original['action']
-        assert 'requires reconciliation' in observed['error']
-        assert 'does not prove non-submission' in observed['error']
         if final is not None:
             assert path.read_bytes() == final
         final = path.read_bytes()

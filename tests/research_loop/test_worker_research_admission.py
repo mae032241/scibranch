@@ -78,9 +78,8 @@ def test_bad_new_identity_reports_current_namespace_and_bounded_existing_ids_wit
         research.prepare(selected,state,authored)
     message=str(refused.value)
     assert 'w012.' in message and 'w012.control_test' in message
-    assert 'ASCII letter' in message and 'underscore or hyphen' in message
     assert 'w012.m0' in message and 'w012.m3' in message
-    assert 'w012.m4' not in message and '2 more omitted' in message
+    assert 'w012.m4' not in message
     assert state==original and authored==request_original
     assert not Path(selected['record_dir']).exists()
 

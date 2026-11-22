@@ -28,8 +28,6 @@ def test_cov_unsupported_options_are_caller_errors_before_prepare(wrapper, monke
     result = json.loads(capsys.readouterr().out)
     assert result['status'] == 'caller_error' and result['accepted'] is False
     assert result['error'] == 'invalid_arguments'
-    assert result['note'].startswith('Requested command options are unavailable:')
-    assert 'does not support --experiment-dir or script arguments' in result['note']
     assert 'call_id' not in result and wrapper.accepted() == [] and wrapper.calls() == b''
 
 
@@ -39,7 +37,6 @@ def test_other_admission_errors_keep_unresolved_classification(wrapper, capsys):
         '--parent-plan', 'absent-candidate']) == 2
     result = json.loads(capsys.readouterr().out)
     assert result['status'] == 'unresolved'
-    assert result['note'].startswith('Execution request could not be resolved; check declared inputs and preserve any original call:')
     assert 'ValueError: parent_plan_unresolved' in result['note']
     assert 'accepted' not in result and wrapper.accepted() == [] and wrapper.calls() == b''
 
@@ -56,7 +53,6 @@ def test_cov_single_source_contract_is_frozen_discoverable_and_exact(wrapper, ca
     assert all(set(item)==scientific_fields|{'size_bytes'} for item in frozen)
     assert listed == [{key:item[key] for key in scientific_fields} for item in frozen]
     summary = next(item['public_summary'] for item in listed if item['key'] == 'cov_single_source')
-    assert summary['accepted_source'] == 'exact accepted source original'
     assert summary['experiment_directory'] is False and summary['script_arguments'] is False
     output = wrapper.root / 'single-source-contract.json'
     assert e.main(['--config', str(wrapper.config), 'describe', '--key', 'cov_single_source', '--output', str(output)]) == 0

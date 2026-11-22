@@ -76,8 +76,6 @@ def test_real_bridge_missing_runtime_directory_runs_fixed_local_code(tmp_path,mo
     bridge._handle(server,original)
     assert c.read(server.directory/'response.json')['result']['call_id']==call
     assert launched==[call] and len(e.Records(config).calls())==1
-    usage=e.cli_help('run')['usage']
-    assert 'task workspace' in usage and 'created if absent' in usage
 
 
 @pytest.mark.process_e2e

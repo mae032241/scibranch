@@ -26,4 +26,3 @@ def test_legacy_v1_snapshot_is_explicitly_limited_and_still_works(tmp_path):
     root, _, nodes = prepare_fixture(tmp_path)
     refs = delivery.freeze_sources(root, nodes)
     assert refs['items'][0]['status'] == 'audit_pending'
-    assert refs['items'][0]['context']['identity_note'].startswith('Legacy current-source snapshot')

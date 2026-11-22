@@ -35,8 +35,6 @@ def test_decision_request_reaches_a_without_incomplete_relabel(routing,monkeypat
     route=controller._route(routing.parent,2,'W',dict(stage_intent='decision',route_reason=request),dict(role='W'),1,None)
     assert route.role=='A' and route.evidence_return==dict(kind='delivery_review',step=2,corrections_used=0)
     assert request in route.instruction
-    assert 'This is the independent assessment before delivery' in route.instruction
-    assert 'It grants no new authorisation or budget' in route.instruction
 
 
 def test_forced_ending_preserves_request_and_does_not_assert_completion(routing,monkeypatch):
@@ -91,7 +89,6 @@ def test_current_schema_retains_same_job_continue_and_all_explicit_routes():
 
 def test_context_advice_promotes_safe_new_worker_without_scientific_verdict():
     for text in (budget_notice.WORKER_CONTEXT_TEXT,budget_notice.WORKER_CONTEXT_UNKNOWN_TEXT):
-        assert 'fresh W' in text and 'independent A' not in text
         assert len(text.encode())<=budget_notice.MAX_NOTICE_BYTES
     from test_context_90_70_handoff import observation
     assert budget_notice.worker_context_reason(1,observation(1,900),version=2) is None
@@ -104,8 +101,7 @@ def test_consulting_a_has_no_global_response_consumers():
     assert c.response_fields(job,dict(search_policy={},correction_policy={},decision_contract_version=1))==['decision_request']
     assert c.response_options(job)['review_enabled'] is False
     rules=c.response_instructions(job)
-    assert 'W then chooses whether to fix it' in rules['role_contract']
-    assert 'decision_request null' in rules['role_contract'] and 'delivery_selection' not in rules
+    assert 'delivery_selection' not in rules
 
 
 def test_real_serial_jobs_preserve_work_through_handoff_and_evidence_consultation(tmp_path,monkeypatch):

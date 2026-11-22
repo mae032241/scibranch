@@ -204,8 +204,6 @@ def test_codex_prompt_json_transport_keeps_scientific_content_open_and_native_co
     request=fallback.request(prompt,profile=profile,work=tmp_path,schema=schema).decode()
     assert native_backend.request(prompt,profile=profile,work=tmp_path,schema=schema).decode()==request
     assert request.startswith(prompt+'\n') and original not in request
-    assert request.count('Return only one JSON object as your final response')==1
-    assert 'no Markdown fences or surrounding prose' in request
     assert request.endswith(backends.JSON_RESPONSE_INSTRUCTION)
     assert schema.read_text()==original
 
@@ -256,7 +254,6 @@ def test_ordinary_protocol_projects_current_schema_over_retained_strict_original
     packet=json.loads(backend.request(prompt,profile={},work=tmp_path,schema=schema,response_schema=current))
     assert packet['response_schema']==c.result_schema('A',**c.response_options(job))
     assert 'legacy_large_required_table' not in packet['prompt']
-    assert 'Current response rules; scope binds:' in packet['prompt']
     assert instruction.startswith(job['native_role_instruction']+'\n')
     assert schema.read_bytes()==before and task['final_response']==['summary','legacy_large_required_table']
 
@@ -318,7 +315,7 @@ def test_public_final_preview_keeps_truncation_visible_without_becoming_terminal
     backend=backends.selected(dict(native_backend='codex',native_launcher_argv=['codex']))
     event=dict(type='item.completed',item=dict(type='agent_message',text='final preview',text_truncated=True))
     projected=public_output.event(backend.public_events(event)[0],lambda text:text)
-    assert projected['text_truncated'] is True and '显示片段' in projected['text']
+    assert projected['text_truncated'] is True
     assert backend.terminal_message(event) is None and backend.terminal_binding(event) is None
 
 

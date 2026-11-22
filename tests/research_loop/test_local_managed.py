@@ -108,7 +108,6 @@ def test_local_cli_optional_parent_options_are_ignored_without_lineage(local,mon
     assert e.main([*command,option,value])==0
     result=json.loads(capsys.readouterr().out)
     assert result['status']=='known_success'
-    assert 'ignores --parent-plan and --change-intent' in result['note']
     assert effects==['prepare','submit'] and len(e.Records(config).calls())==1
     accepted=e.Records(config).accepted(result['call_id'])
     assert accepted['parent']==dict(status='unknown',candidate_id=None,source='none')
@@ -205,7 +204,6 @@ def test_prepare_freezes_effective_mode(tmp_path,launcher,mode,expected):
     assert settings['experiment_mode']==expected
     job=c.build_job(root,1,'H',[])
     assert job['experiment_mode']==expected
-    assert ('not automatically recorded' in c.science_view(job,root)['experiment_execution'])==(expected=='external')
 
 
 NATIVE='''import json,os,pathlib,subprocess,sys

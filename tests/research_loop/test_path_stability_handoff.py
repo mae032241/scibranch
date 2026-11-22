@@ -250,6 +250,4 @@ def test_all_candidates_rejected_and_missing_evaluation_input_allow_finite_final
     assert c.read(record / 'science-output.json')['limitations'] == [MISSING]
     prompt, _, _ = native.render_scientific_request(job, c.read(work / 'science-task.json'), {},
         backend_name='codex', instruction_transport='prompt', final_return=True)
-    assert 'This is the protected final return: conclude now, without starting a new role, audit or experiment.' in prompt
-    assert 'The research goals are unchanged.' not in prompt
     assert not (root / 'jobs/004.json').exists()

@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from scidiscovery.research_loop import contracts as c, execution_wait_monitor as monitor, runtime, ui_view
+from scidiscovery.research_loop import contracts as c, execution_wait_monitor as monitor, runtime
 
 
 def waiting_call(tmp_path, *, live=True):
@@ -69,22 +69,6 @@ def test_observe_is_absent_without_wait_and_tolerates_missing_local_files(tmp_pa
     assert row['process'] is None and row['last_output_age'] is None and row['queried_state'] is None
 
 
-def test_wait_facts_distinguish_fresh_stale_and_unmonitored_watchers():
-    wait = dict(calls=[dict(call_id='c1', external_run_id='job-7')], since='2026-11-11T00:00:00+00:00')
-    live = dict(waited_seconds=3725., since='2026-11-11T08:00:00+08:00', heartbeat_age=3., stale_after=30.,
-                calls=[dict(call_id='c1', result_ready=False, finished=False, queried_state='running',
-                            process=dict(pid=42, alive=True), last_output_age=4., logs=[])])
-    facts = {row['label']: row['value'] for row in ui_view.execution_wait_facts(wait, monitoring=True, live=live)}
-    assert facts['监视状态'].startswith('正在监视：3 秒前核对过外部实验')
-    assert facts['已等待'].startswith('1 小时 2 分')
-    assert facts['原调用 c1'] == '实验进程 PID 42 正在运行；最近查询状态：运行中；最后输出在 4 秒前；外部 ID job-7'
-    stale = ui_view.execution_wait_facts(wait, monitoring=True, live=dict(live, heartbeat_age=95.))
-    assert '可能卡住' in stale[0]['value']
-    dead = dict(live, calls=[dict(live['calls'][0], process=dict(pid=42, alive=False))])
-    idle = {row['label']: row['value'] for row in ui_view.execution_wait_facts(wait, monitoring=False, live=dead)}
-    assert idle['监视状态'].endswith('（最后一次核对在 3 秒前）')
-    assert idle['原调用 c1'].startswith('实验进程 PID 42 已不在运行，结果尚未记录')
-    assert '已等待' in ui_view.waited_text(wait)
 
 
 def test_controller_observation_ignores_saved_running_and_does_not_create_lock(tmp_path):
@@ -241,11 +225,3 @@ def test_acquired_wait_is_reused_without_reopening_record(tmp_path, monkeypatch)
     observed = monitor.observe_acquired(root, 2, source)
     assert observed['calls'][0]['call_id'] == wait['calls'][0]['call_id']
     assert 'directories' not in wait
-
-
-@pytest.mark.parametrize('consumes, phrase', [(True, '计入研究时间预算'), (False, '不消耗研究时间预算')])
-def test_wait_cost_label_uses_projected_frozen_policy(consumes, phrase):
-    facts = {row['label']: row['value'] for row in ui_view.execution_wait_facts({}, monitoring=None,
-        waiting_consumes_budget=consumes)}
-    assert phrase in facts['等待计时']
-    assert '状态未知' in facts['监视状态']

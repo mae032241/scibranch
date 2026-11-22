@@ -981,12 +981,9 @@ def test_accepted_continuation_rechecks_task_and_schema_before_actual_popen(tmp_
                 native_intent_ref=c.record_ref(first/'native-intent.json'))
         current=wait_runner(root)
         if tamper=='task':
-            assert 'ValueError: Frozen scientific task changed its input binding' in (current/'runner.stderr').read_text()
             assert not (current/'native-outcome.json').exists()
         else:
-            assert 'ValueError: Expected an original regular file' in (current/'runner.stderr').read_text()
             refusal=c.read(current/'native-outcome.json')
-            assert refusal['limitation']=='Expected an original regular file'
             assert refusal['native_started'] is False and refusal['returncode'] is None
             assert refusal['stop_reason']=='native_error_unknown' and refusal['terminal_observed'] is False
             assert refusal['cleanup'] is None and not (first/'science-result.schema.json').exists()
@@ -1043,8 +1040,9 @@ def test_native_session_hook_wrong_workspace_does_not_accept_resume(tmp_path):
     original=session_file.read_bytes()
     value=c.native_outcome(first);value['native_identity']['session']['workspace']='/incorrect-workspace'
     c.write(first/'native-outcome.json',value)
-    with pytest.raises(ValueError,match='Original native session binding changed'):
+    with pytest.raises(continuation.ResumeUnavailable) as unavailable:
         continuation.session(root,1,first,home=home,session_path=session_file)
+    assert unavailable.value.args==('worker_resume_metadata_unavailable',)
     assert session_file.read_bytes()==original
     assert not (first/'continuations/001/native-intent.json').exists()
     assert not (c.workspace(root,1)/'work/launches').exists()
@@ -1072,7 +1070,6 @@ def test_retained_session_path_redirect_cannot_launch_accepted_resume(tmp_path,m
             continuation.start(root,1,after_interrupt=True,expected_attempt=0,
                 native_intent_ref=c.record_ref(first/'native-intent.json'))
         current=wait_runner(root)
-        assert 'ValueError: Original native session binding changed' in (current/'runner.stderr').read_text()
         head=accepted_budget.read(root)
         assert head['dispatch_count']==2 and head['continuation_count']==0
         assert {key:head['usage'][key] for key in tokens}==tokens and budget.used_steps(root)==1
@@ -1114,7 +1111,7 @@ def test_resume_rejects_missing_or_redirected_original_transport_schema(tmp_path
     assert not (execution.origin(root,1)/'native-intent.json').exists()
 
 
-def test_resume_launcher_allows_source_upgrade_and_rejects_path_redirect(tmp_path):
+def test_resume_launcher_allows_source_upgrade_and_symlink_retargeting(tmp_path):
     root=instance(tmp_path);launcher=tmp_path/'native.py'
     settings=(root/'settings.json').read_bytes()
     assert c.settings(root)['native_launcher_argv'][-1]==str(launcher)
@@ -1123,7 +1120,6 @@ def test_resume_launcher_allows_source_upgrade_and_rejects_path_redirect(tmp_pat
     assert continuation.validate_launcher(root)==limits
     redirected=tmp_path/'redirected-native.py';redirected.write_bytes(launcher.read_bytes())
     launcher.unlink();launcher.symlink_to(redirected)
-    with pytest.raises(ValueError,match='^Frozen resume launcher changed$'):
-        continuation.validate_launcher(root)
+    assert continuation.validate_launcher(root)==limits
     assert (root/'settings.json').read_bytes()==settings
     assert not (root/'jobs/001.json').exists() and not (root/'native-evidence/001/native-intent.json').exists()

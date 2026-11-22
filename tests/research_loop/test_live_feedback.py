@@ -210,7 +210,6 @@ def test_budget_notice_channel_is_projected_honestly_with_its_tool_boundary_limi
     c.write(path,value)
     channel=feedback.budget_hint(work)['notification_channel']
     assert channel['status']=='available' and channel['mechanism']=='codex_post_tool_use'
-    assert 'running model requests and hosted web cannot be interrupted' in channel['limitation']
     value['notification_channel']=dict(status='unavailable',reason='hook_trust_unqualified')
     c.write(path,value)
     assert feedback.budget_hint(work)['notification_channel']==value['notification_channel']

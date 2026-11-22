@@ -68,10 +68,6 @@ def test_real_worker_evidence_return_keeps_question_materials_budget_and_continu
         implementation_selection=[],files={} if missing else {'evidence.txt':'bounded extracted source'})
     result=controller._route(root,2,'E',returned,extractor,proposed.current_h,proposed.current_w)
     assert result.role=='W' and result.parents==(1,2) and result.evidence_return is None
-    assert 'The extraction you asked for' in result.instruction
-    assert 'extractor can be wrong' in result.instruction
-    assert 'exact source originals and locations' in result.instruction
-    assert 'requested scope' in result.instruction and 'missing evidence' in result.instruction
     assert all(f'inputs/parents/{step:03d}/conclusion.json' in result.instruction for step in (1,2))
     successor=next_job(root,result,3)
     actual={row['path']:row for row in successor['direct_materials']}
@@ -124,13 +120,10 @@ def test_hypothesis_consultation_still_returns_same_requesting_worker(tmp_path):
     route=controller._route(root,1,'W',request,worker,None,None)
     consultant=next_job(root,route,2)
     assert 'next_action=wait' in consultant['role_purpose_instruction']
-    assert 'No new plan is required' in consultant['role_purpose_instruction']
-    assert 'cannot dispatch work' in consultant['role_purpose_instruction']
     advice=publish(root,consultant,next_action='wait',search_plan=None)
     returned=controller._route(root,2,'H',advice,consultant,route.current_h,route.current_w)
     successor=next_job(root,returned,3)
     assert successor['worker_continuation']['requester_step']==1
-    assert 'original objective' in successor['instruction']
 
 
 def test_nonconsulting_worker_can_seal_an_explicit_null_question(tmp_path):

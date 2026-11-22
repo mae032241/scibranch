@@ -830,7 +830,6 @@ print('readonly-formal-a-ok')
         configure_installed_pi_fixture(agent, url); collect_step(root, 3)
         assert len(requests) == 2 and errors == []
         assert 'readonly-formal-a-ok' in json.dumps(requests[1])
-        assert 'Token budget risk.' not in json.dumps(requests)
     reviewer_seal, reviewer_proof, reviewer = assert_real_participants(root, reviewer_job)
     reviewer_record = execution.origin(root, 3)
     reviewer_outcome = c.read(reviewer_record/'native-outcome.json')

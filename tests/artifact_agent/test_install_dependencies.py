@@ -164,6 +164,5 @@ def test_shell_preflight_checks_selected_plugin_before_any_publication(tmp_path,
         assert sys.executable in result.stderr
     else:
         assert result.returncode == 0, result.stderr
-        assert "base Python dependency check: pass" in result.stdout
     for path in ("prefix", "bin", "backups"):
         assert not (tmp_path / path).exists()

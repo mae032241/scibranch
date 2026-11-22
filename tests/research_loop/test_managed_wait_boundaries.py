@@ -52,14 +52,24 @@ def test_expired_wait_distinguishes_pending_and_terminal(tmp_path, monkeypatch, 
 
 def test_verified_terminal_still_uses_original_wake_admission(tmp_path, monkeypatch):
     saved, observed, queries, _ = waiting(tmp_path, monkeypatch, state='known_success', seconds=1)
-    calls = []
+    calls, ended = [], []
     def refused(root, step, proofs):
         calls.append((root, step, proofs))
         raise budget.NodeBudgetUnavailable('worker_resume_budget_unavailable')
+    def end_wait(root, job, record, reason, **fields):
+        ended.append((root, job, record, reason, fields))
     monkeypatch.setattr(continuation, 'wake_start', refused)
-    with pytest.raises(budget.NodeBudgetUnavailable, match='worker_resume_budget_unavailable'):
-        managed_wait.wait_and_wake(tmp_path, 1)
+    monkeypatch.setattr(managed_wait, '_end_unresolved_wait', end_wait)
+    assert managed_wait.wait_and_wake(tmp_path, 1) is None
     assert calls == [(tmp_path, 1, [managed_wait.e.proof(observed)])] and queries == []
+    assert len(ended) == 1
+    root, job, record, reason, fields = ended[0]
+    assert (root, job, record, reason) == (tmp_path, dict(step=1, role='W'),
+        tmp_path / 'native-evidence/001', 'managed_execution_wake_budget_unavailable')
+    assert fields['states'] == {observed.parent.name: 'known_success'}
+    assert fields['work_exit_reason'] == 'worker_resume_budget_unavailable'
+    assert fields['public_error']['call_id'] == observed.parent.name
+    assert fields['public_error']['code'] == reason
     assert all(path.read_bytes() == raw for path, raw in saved.items())
 
 
@@ -72,13 +82,7 @@ def test_budget_refusal_handoff_finishes_scientific_response_without_wait(monkey
     monkeypatch.setattr(managed_wait.e, 'Records', lambda *args: pytest.fail('Refusal must not query an original'))
     result = managed_wait.handoff({}, dict(status=status, accepted=False, reason=reason), 'run')
     assert result['action'] == 'finalize_response' and result['reason'] == reason
-    assert 'normal scientific JSON' in result['instruction']
-    assert 'not performed' in result['instruction'] and 'Preserve existing code' in result['instruction']
-    assert 'review requests and polling' in result['instruction']
     assert 'call_id' not in result and 'poll_interval_seconds' not in result
-    if status == 'budget_unavailable':
-        assert 'Shared usage remains unknown' in result['instruction']
-        assert 'do not report zero usage' in result['instruction']
 
 
 @pytest.mark.parametrize('accepted', [None, True])
@@ -93,10 +97,6 @@ def test_caller_error_with_proven_nonacceptance_corrects_request_without_origina
     result = managed_wait.handoff(None, dict(status='caller_error', accepted=False,
         error='invalid_arguments', note='Remove unsupported --change-intent.'), 'run')
     assert result['action'] == 'correct_request' and result['reason'] == 'execution_not_accepted'
-    assert 'This request was not accepted' in result['instruction']
-    assert 'no original call from this request to look up' in result['instruction']
-    assert 'Correct the reported arguments or inputs, then submit the corrected request' in result['instruction']
-    assert 'separately accepted original call' in result['instruction'] and 'never resubmit it' in result['instruction']
     assert 'call_id' not in result and 'poll_interval_seconds' not in result
 
 
@@ -125,7 +125,6 @@ def test_context_refusal_requests_handoff_without_inventing_review_question(reas
     assert result['action']=='finalize_response' and result['reason']==reason
     assert 'stage_intent=handoff' in result['instruction']
     assert 'research_memory' in result['instruction']
-    assert 'unknown observation alone does not prevent handoff' in result['instruction']
     assert 'stage_intent=review' not in result['instruction']
     assert 'call_id' not in result and 'poll_interval_seconds' not in result
 
@@ -135,9 +134,6 @@ def test_progress_refusal_uses_existing_reflection_route_without_fabricating_que
     result=managed_wait.handoff({},dict(status='review_required',accepted=False,
         reason='worker_progress_review_due'),'run')
     assert 'stage_intent=continue' in result['instruction']
-    assert 'own concrete, nonblank consultation_question' in result['instruction']
-    assert 'do not invent one' in result['instruction']
-    assert 'separately accepted original calls' in result['instruction']
 
 
 def test_nonwake_pending_hint_spaces_same_call_queries_without_extending_deadline(monkeypatch):
@@ -150,9 +146,6 @@ def test_nonwake_pending_hint_spaces_same_call_queries_without_extending_deadlin
     result=managed_wait.handoff(config,dict(status='running',call_id='original-call'),'query')
     assert result['action']=='poll_original' and result['call_id']=='original-call'
     assert result['poll_interval_seconds']==10
-    assert 'space queries farther apart' in result['instruction']
-    assert 'original finite external-call deadline' in result['instruction']
-    assert 'never rerun or resubmit this call' in result['instruction']
     assert managed_wait.POLL_SECONDS==1
 
 

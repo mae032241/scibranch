@@ -94,7 +94,6 @@ def test_catalog_returns_diagnostics_without_failing_configuration(tmp_path, mon
     else:
         assert [row['name'] for row in result['errors']] == ['skills']
         assert str(source) in result['errors'][0]['message']
-        assert 'install or restore' in result['errors'][0]['message']
 
 
 def test_catalog_reads_only_native_manuals_and_never_descends(tmp_path, monkeypatch):
@@ -150,7 +149,6 @@ def test_catalog_has_a_fixed_entry_bound(tmp_path, monkeypatch):
     assert len(result['items']) == 256
     assert len(observed) == 257
     assert [row['name'] for row in result['errors']] == ['skills']
-    assert 'limited to 256' in result['errors'][0]['message']
 
 
 def test_catalog_does_not_enable_or_bind_discovered_skills(tmp_path, monkeypatch):

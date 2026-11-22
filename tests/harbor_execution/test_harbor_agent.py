@@ -494,10 +494,8 @@ def test_nonzero_host_exit_reports_original_failure_with_confirmed_cleanup(entry
     message = str(error.value)
     run_log = agent.private_root / "run.log"
     receipt_path = agent.private_root / "host-terminal.json"
-    assert "reason exited, exit code 1" in message
     assert str(run_log) in message
     assert str(receipt_path) in message
-    assert "did not finish with confirmed cleanup" not in message
     assert "KeyError" not in message
     assert events == ["container-stopped"]
     receipt = json.loads(receipt_path.read_text())

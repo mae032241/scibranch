@@ -205,7 +205,10 @@ def test_author_closeout_turn1_and_turn2_recover_with_wait_fn_and_typed_incomple
     monkeypatch.setattr(backends.Codex, 'recovery_capability', lambda self, kind:
         dict(status='supported', mechanism='synthetic_recovery_peer')
         if kind in {'automatic_recovery', 'resume'} else cap(self, kind))
-    monkeypatch.setattr(continuation, '_automatic_session', lambda *_: dict(thread_id='original'))
+    session_home = root / 'fixture-native-home'
+    session = dict(thread_id='original', home=str(session_home),
+        path=str(session_home / 'sessions/original.jsonl'))
+    monkeypatch.setattr(continuation, '_automatic_session', lambda *_: session)
 
     def write_turn_files(turn_record, intent, *, returncode, stop_reason, terminal_observed=False,
             native_failure=None, science=None):
@@ -224,6 +227,8 @@ def test_author_closeout_turn1_and_turn2_recover_with_wait_fn_and_typed_incomple
         report = dict(budget.node_report(root, job, intent, turn_meter), usage_observed=True)
         out = dict(returncode=returncode, stop_reason=stop_reason, terminal_observed=terminal_observed,
             native_started=True, native_activity_observed=False, thread_id='original',
+            native_identity=dict(session=session, home=session['home'], path=session['path']),
+            native_thread_event=dict(type='thread.started', thread_id=session['thread_id']),
             cleanup='observed_group_cleaned', native_failure=native_failure,
             native_stream=stream_binding(turn_record / 'native.jsonl'),
             execution_processes={
@@ -268,7 +273,7 @@ def test_author_closeout_turn1_and_turn2_recover_with_wait_fn_and_typed_incomple
         native_profile=i1['native_profile'], task_ref=i1['task_ref'],
         root_intent_ref=i1['root_intent_ref'], previous=execution.proof(p1),
         scope_source_ref=c.record_ref(p1 / 'native-intent.json'),
-        session=dict(thread_id='original'),
+        session=session,
         budget_slice=dict(i1['budget_slice'], boot_id=boot_id, advance_seconds=budget.snapshot(root)['advance_seconds'],
             previous_tokens=t2, previous_seconds=s2),
         author_closeout=i1['author_closeout'], worker_view_version=i1['worker_view_version'],
@@ -308,7 +313,7 @@ def test_author_closeout_turn1_and_turn2_recover_with_wait_fn_and_typed_incomple
         native_profile=i3['native_profile'], task_ref=i3['task_ref'],
         root_intent_ref=i3['root_intent_ref'], previous=execution.proof(p3),
         scope_source_ref=c.record_ref(p3 / 'native-intent.json'),
-        session=dict(thread_id='original'),
+        session=session,
         budget_slice=dict(i3['budget_slice'], boot_id=boot_id, advance_seconds=budget.snapshot(root)['advance_seconds'],
             previous_tokens=t4, previous_seconds=s4),
         author_closeout=i3['author_closeout'], author_closeout_facts=i3['author_closeout_facts'],
@@ -319,12 +324,13 @@ def test_author_closeout_turn1_and_turn2_recover_with_wait_fn_and_typed_incomple
         automatic_recovery=dict(action='retry', reason='native_temporary', startup_retry=False,
             source_attempt=3, counters=dict(continues=0, retries=1, wait_seconds=0.), wait_seconds=0.))
     accepted_budget.accept_native(root, 1, p4, i4)
+    legacy_facts = 'author-closeout-facts.json'
     legacy_turn2_prompt, _, _ = native.render_scientific_request(
         {k: v for k, v in job.items() if k != 'worker_view_version'}, dict(step=1, role='W'),
         {k: v for k, v in i4.items() if k != 'worker_view_version'},
         backend_name='codex', instruction_transport='flag',
-        author=dict(facts='author-closeout-facts.json', limits=dict(max_observed_tokens=50, max_seconds=10)))
-    assert 'read author-closeout-facts.json.' in legacy_turn2_prompt
+        author=dict(facts=legacy_facts, limits=dict(max_observed_tokens=50, max_seconds=10)))
+    assert legacy_facts in legacy_turn2_prompt
     write_turn_files(p4, i4, returncode=0, stop_reason=None, terminal_observed=True,
         science=dict(summary='Recovered author turn 2.', scientific_result='Preserved original calls cleanly.',
             limitations=['Fixture closeout limit.'], stage_intent='decision'))

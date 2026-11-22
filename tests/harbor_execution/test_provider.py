@@ -541,7 +541,7 @@ def test_recovery_adopts_atomic_final_after_interrupted_collection(tmp_path, reg
         raise BackendError("host response lost after atomic transfer")
     backend.after_read = interrupted
     result = adapter.result(prepared.name)
-    assert result["status"] == "unknown" and "Output transfer is unavailable" in result["note"]
+    assert result["status"] == "unknown"
     assert "host response lost after atomic transfer" in result["public_error"]["diagnostic"]
     assert result["public_error"]["code"] == "BackendError"
     assert result["native_state"] == "succeeded" and result["returncode"] == 0

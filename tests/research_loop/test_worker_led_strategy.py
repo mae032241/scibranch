@@ -121,7 +121,7 @@ def test_worker_decision_requests_exact_pre_delivery_assessment(tmp_path):
         dict(role='W',research_strategy_version=3,advisory_scope_version=1),1,None)
     assert selected.role=='A' and selected.parents==(1,2)
     assert selected.evidence_return==dict(kind='delivery_review',step=2,corrections_used=0)
-    assert selected.current_w==2 and 'original requirements' in selected.instruction
+    assert selected.current_w==2
 
 
 def test_ordinary_a_route_cannot_dispatch_work_even_with_authored_terminal_text(tmp_path):

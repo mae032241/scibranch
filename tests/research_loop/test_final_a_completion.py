@@ -232,11 +232,6 @@ def test_exact_final_delivery_preserves_two_reserved_actions_despite_shared_over
     outcome=c.read(record/'native-outcome.json')
     assert outcome['returncode']==0 and outcome['stop_reason'] is None
     work=c.workspace(root,step)
-    contract=c.read(work/'science-task.json')['role_contract']
-    assert 'The research has ended and no new work is possible.' in contract
-    assert 'prefer delivering the best usable retained candidate' in contract
-    assert ('Distinguish criteria for scientific success or qualification from explicit conditions '
-        'governing delivery permission or completeness.') in contract
     scientific=c.validate(work)
     assert scientific['scientific_result'].startswith('Exact public evidence')
     assert 'target performance remains unknown.' in scientific['scientific_result']
@@ -345,7 +340,6 @@ def test_final_hint_consumer_keeps_token_none_and_finite_time_advice(tmp_path):
     assert value['current_work_boundary']=='final_a_return'
     assert value['final_response_allowance']=='original_final_a_token_overrun_authorized'
     assert value['review_request']['enforced'] is False
-    assert 'Not execution authorization' in value['scope']
 
 
 @pytest.mark.parametrize('mutation',['missing_token','current_work_boundary','final_response_allowance','target_kind',

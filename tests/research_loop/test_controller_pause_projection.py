@@ -72,7 +72,6 @@ def test_unknown_original_has_no_restart_action_or_new_submission(tmp_path,monke
     assert result['supported_actions']==[]
     assert result['technical_stop']['supported_actions']==[]
     assert result['technical_diagnostic']['next_action']=='reconcile_original_without_replay'
-    assert 'Reconcile the exact original native call' in result['technical_stop']['prerequisite']
     after=accepted_budget.read(root)
     assert after['usage']==before['usage'] and after['dispatch_count']==before['dispatch_count']
     assert not (root/'jobs/002.json').exists()

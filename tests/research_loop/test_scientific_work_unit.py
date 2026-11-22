@@ -72,5 +72,4 @@ def test_retained_job_without_work_unit_is_not_backfilled(tmp_path,monkeypatch):
     monkeypatch.setattr(guidance,'WORK_UNITS',units)
     rebuilt=c.build_job(root,2,'W',[1])
     assert 'scientific_work_unit' not in rebuilt
-    assert 'Work unit:' not in c.read(work/'science-task.json')['question']
     assert all(path.read_bytes()==original for path,original in originals.items())

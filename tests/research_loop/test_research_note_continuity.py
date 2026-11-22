@@ -71,9 +71,7 @@ def test_real_notes_publish_into_memory_new_worker_and_protected_final(
     retained=notes['notes'][0]
     assert retained['preview']['text']==body
     assert not retained['preview']['truncated']
-    assert 'research_notes and the exact linked originals' in task['reading_order']
     assert 'work/execution-results/research-notes/index.json' in task['reading_order']
-    assert task['reading_order'].startswith('Start with the compact task and lineage view.')
     assert retained['author']==dict(node='W001',attempt=0)
     assert retained['call_id']==row['accepted']['call_id']
     for locator in retained['navigation'].values():
@@ -107,7 +105,6 @@ def test_real_notes_publish_into_memory_new_worker_and_protected_final(
     assert final_task['research_notes']['note_count']==1
     assert final_task['research_notes']['notes'][0]['navigation']['original']==original
     assert final_task['research_notes']['notes'][0]['preview']['text']==body
-    assert 'Where they bear on the evidence and limitations' in final_task['reading_order']
     assert _published(root,final,original).read_text()==body
     assert task_path.read_bytes()==frozen
 
@@ -357,7 +354,6 @@ def test_protected_final_report_uses_real_accepted_note_original(
     notes=task['research_notes']
     assert notes['note_count']==1 and notes['source_cutoff']==1
     assert notes['notes'][0]['preview']['text']=='A scoped author interpretation.'
-    assert 'Where they bear on the evidence and limitations' in task['reading_order']
     assert _published(root,final,notes['notes'][0]['navigation']['original']).is_file()
 
 

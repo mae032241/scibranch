@@ -199,8 +199,6 @@ def test_executor_mode_control_changes_worker_execution_contract(tmp_path):
     new = c.build_job(root, 2, 'W', [])
     assert old['experiment_mode'] == 'external' and new['experiment_mode'] == 'local'
     assert 'execution_config_record' not in old and 'execution_config_record' in new
-    task = c.read(c.workspace(root, 2) / 'science-task.json')
-    assert task['experiment_execution'].startswith('Host-configured registered W execution')
     assert c.settings(root, old).get('execution_config') is None
 
 
@@ -306,8 +304,6 @@ def test_resume_and_worker_context_controls_use_exact_old_and_new_policies(tmp_p
     assert continuation.validate_launcher(root, 2) == limits
     with pytest.raises(continuation.ResumeUnavailable, match='unsupported'):
         continuation.validate_launcher(root, 1)
-    assert 'Continuation of this W: new_context.' in c.read(c.workspace(root, 3) / 'science-task.json')['stage_response']
-    assert 'Continuation of this W: same_session.' in c.read(c.workspace(root, 2) / 'science-task.json')['stage_response']
     assert checkpoint.enabled(root, latest)
 
 

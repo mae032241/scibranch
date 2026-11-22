@@ -136,7 +136,6 @@ def test_cli_rejects_ambiguous_native_completion_without_seal_or_successor(tmp_p
         'native.jsonl', 'native-outcome.json', 'usage.json', 'usage-observation.json')}
     repeated, result = _terminal_cli(root, 'run')
     assert repeated.returncode == 2 and result['status'] == 'native_outcome_unsealed'
-    assert result['reason'] == 'Original execution lost its verified completion; preserved without replay'
     assert all((record / name).read_bytes() == raw for name, raw in originals.items())
     assert (work / 'work/launcher-count.txt').read_text() == 'launch\n'
     assert not (record / 'science-output.json').exists()

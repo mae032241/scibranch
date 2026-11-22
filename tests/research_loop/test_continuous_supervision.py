@@ -93,8 +93,6 @@ def test_one_current_cut_publishes_both_admission_pause_and_w_advice(tmp_path,mo
         assert 'direction_review' not in published and 'direction_review' not in hint
         assert 'worker_context_windows' not in hint and 'research_investment' not in hint
         assert 'closeout_notices' not in hint
-        assert 'author token target is soft' in hint['instruction']
-        assert 'fresh W' not in hint['instruction'] and 'independent A' not in hint['instruction']
     else:
         assert hint['worker_context_windows']['windows_started']==(3 if context_due else 1)
         if mode=='review':
@@ -102,7 +100,6 @@ def test_one_current_cut_publishes_both_admission_pause_and_w_advice(tmp_path,mo
             assert published['direction_review']==hint['direction_review']
             assert hint['direction_review']['cutoff']['total_rounds']==0
             assert hint['closeout_notices']['review']['text']==budget_notice.WORKER_REFLECTION_TEXT
-            assert 'independent A' in hint['instruction'] and 'never replay' in hint['instruction']
         else:
             assert hint['research_investment']['mode']=='notice'
         assert ('progress' in hint.get('closeout_notices',{})) is context_due

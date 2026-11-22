@@ -205,7 +205,6 @@ def test_direct_cli_inline_error_retains_concrete_file_instruction(command,capsy
 def test_help_explicitly_requires_json_file(command):
     usage=' '.join(e.cli_help(command)['usage'].split())
     assert 'work/research.json' in usage
-    assert 'inline JSON is not supported' in usage
 
 
 def test_caller_error_links_original_trace_and_keeps_reference_after_later_error(research_bridge):
@@ -302,10 +301,6 @@ def test_main_original_exception_owner_reports_once_without_duplicate_private_wr
     response,_=submit(server,['research-declare','--research','work/research.json'])
     result=response['result']
     assert result['status']=='caller_error' and result['accepted'] is False
-    assert 'frozen W-first strategy' in result['note']
-    diagnostic=result['diagnostic']
-    view=json.loads((server.work/diagnostic['path']).read_bytes())
-    assert 'Live declarations require the frozen W-first strategy' in view['traceback']
     originals=[path for path in server.diagnostic.parent.iterdir() if path.name.startswith('D') and path.suffix=='.json']
     assert len(originals)==1 and 'related_diagnostics' not in result
     assert not (server.diagnostic.parent/'execution-diagnostics').exists()

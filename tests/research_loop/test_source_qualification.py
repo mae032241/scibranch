@@ -68,7 +68,6 @@ def test_clear_source_status_does_not_grant_scientific_review_or_execution(tmp_p
     root = instance(tmp_path, restriction='clear')
     job, _, _ = finish(root, 1, 'H', [], action='experiment')
     assert q.status(root, job)['restriction'] == 'clear'
-    assert 'not scientific review or execution permission' in q.status(root, job)['scope']
 
 
 

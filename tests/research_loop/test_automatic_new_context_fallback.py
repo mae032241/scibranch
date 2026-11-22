@@ -1106,8 +1106,6 @@ def test_reenter_locked_output_repair_new_context_projects_draft_or_missing_evid
     prompt, _, _ = native.render_scientific_request(job, dict(step=1, role='W'), reentry,
         backend_name='codex', instruction_transport='flag')
     if draft_kind!='public_draft':
-        assert 'the original repair draft is unavailable' in prompt
-        assert 'do not invent prior output or replay original experiment calls' in prompt
         if draft_kind=='removed':
             diagnostic=projected.read_bytes()
             raw_path.write_bytes(draft_bytes)
@@ -1120,7 +1118,6 @@ def test_reenter_locked_output_repair_new_context_projects_draft_or_missing_evid
                 native.write_repair_source_projection(root,1,work,reentry,settings=settings)
             assert projected.read_bytes()==diagnostic
         return
-    assert 'Read work/repair-source-output.json: unverified original response bytes from this task to repair.' in prompt
 
     # Post-reentry tampering of the original draft refuses BEFORE launch.
     raw_path.write_bytes(b'tampered draft')
@@ -1394,7 +1391,6 @@ def test_startup_retry_output_repair_projects_public_evidence_and_binds_native_h
         assert str(root) not in projected.read_text()
         prompt,_,_=native.render_scientific_request(job,dict(step=1,role='H'),intent2,
             backend_name='codex',instruction_transport='flag')
-        assert 'the original repair draft is unavailable' in prompt
     assert stat.S_IMODE(projected.stat().st_mode) == 0o400
     assert (work / 'work/science-resume.json').exists()
 

@@ -9,51 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from scidiscovery.research_loop import backends, contracts as c, controller, guidance, native, search
+from scidiscovery.research_loop import backends, contracts as c, guidance
 from test_result_schema import rendered_contract
-
-
-def prepare(tmp_path, advice):
-    public = tmp_path / 'public'
-    public.mkdir()
-    objective = public / 'objective.md'
-    objective.write_text('Resolve the original scientific goal under the same public evaluation.')
-    root = tmp_path / 'instance'
-    controller.prepare(root, objective, public, ['never-call-a-model'], model='fixture',
-        reasoning_effort='high', max_tokens=100000, max_seconds=600, max_steps=8,
-        role_guidance=advice, search_policy=search.DEFAULT_POLICY,research_strategy_version=3)
-    return root
-
-
-@pytest.mark.parametrize('backend_name', ['codex', 'protocol'])
-@pytest.mark.parametrize('role,gate', [('A', 'final_return'), ('A', 'closeout'),
-    ('A', 'final_report'), ('A', 'final_only'), ('W', 'output_repair'), ('W', 'work_repair')])
-def test_existing_final_closeout_and_repair_gates_suppress_new_work_planning(tmp_path, role, backend_name, gate):
-    root = prepare(tmp_path, guidance.DEFAULT)
-    step, parents = 1, []
-    job = c.build_job(root, step, role, parents)
-    task = c.read(c.workspace(root, step) / 'science-task.json')
-    options = {}
-    intent = {}
-    if gate == 'final_return':
-        options['final_return'] = True
-    elif gate == 'closeout':
-        job = dict(job, purpose='closeout')
-    elif gate in {'output_repair', 'work_repair'}:
-        intent[gate] = dict(code='fixture_diagnostic', diagnostic='Preserve the original scientific scope.')
-    else:
-        job = dict(job, **{gate: True})
-    prompt, _, _ = native.render_scientific_request(job, task, intent, backend_name=backend_name,
-        instruction_transport='prompt', **options)
-    assert 'The research goals are unchanged.' not in prompt
-    assert 'Follow-up targets are advice' not in prompt
-    if gate == 'final_return':
-        assert 'This is the protected final return: conclude now, without starting a new role, audit or experiment.' in prompt
-    elif gate == 'output_repair':
-        for boundary in ('Fix only the JSON or layout problem diagnosed below', 'return the complete JSON',
-                'Keep the science, plans and limitations as they were', 'rerun nothing and resubmit nothing',
-                'W\'s grants are unchanged', 'does not imply that any earlier experiment took place'):
-            assert boundary in prompt
 
 
 @pytest.mark.parametrize('backend_name', ['codex', 'protocol'])

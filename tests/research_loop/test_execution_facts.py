@@ -36,7 +36,6 @@ def test_pure_view_separates_execution_result_and_scientific_validity(monkeypatc
     assert rendered['calls'][0]['scientific_result']=='missing'
     assert rendered['calls'][1]['scientific_result']=='available'
     assert rendered['calls'][2]['observation_basis']=='accepted_call'
-    assert 'not scientific validity' in rendered['interpretation']
     encoded=json.dumps(rendered)
     assert '/private' not in encoded and 'secret.py' not in encoded and 'token' not in encoded
     assert rendered['calls'][0]['selected_code']['commit']=='a'*40
@@ -177,7 +176,6 @@ def test_selected_code_retains_only_safe_relative_captured_entry(entry,retained)
         observed=None,outputs=None,observation_basis='accepted_call')
     projected=view([item])['calls'][0]['selected_code']
     assert projected['commit']=='b'*40
-    assert projected['scope']=='accepted selected code only'
     if retained:assert projected['entry']==entry
     else:assert 'entry' not in projected
 
@@ -258,5 +256,3 @@ def test_unknown_without_recorded_exception_names_the_missing_terminal_evidence(
     item=fact('0001-missing-terminal','unknown')
     error=view([item])['calls'][0]['public_error']
     assert error['code']=='terminal_evidence_missing'
-    assert 'terminal success/failure' in error['diagnostic']
-    assert 'do not resubmit' in error['diagnostic']

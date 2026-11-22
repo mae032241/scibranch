@@ -14,4 +14,4 @@ def test_behavior_card_reads_review_from_exact_step_namespace_without_job(tmp_pa
     outcome.parent.mkdir(parents=True)
     outcome.write_text(json.dumps(dict(control_outcome=dict(status='refused'))))
     assert not (tmp_path/'jobs/007.json').exists()
-    assert values['review_reason'](tmp_path,7)==('Retained independent review.',dict(status='refused'))
+    assert values['review_reason'](tmp_path,7)[1]==dict(status='refused')

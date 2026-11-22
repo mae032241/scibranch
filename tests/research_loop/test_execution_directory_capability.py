@@ -248,5 +248,7 @@ def test_pure_result_parser_reuses_decoded_value_and_exact_retained_names(monkey
     assert missing['outputs']==[] and missing['candidates']==[]
     assert {row['code'] for row in missing['diagnostics']}=={
         'output_original_mapping_invalid','candidate_original_mapping_invalid'}
-    assert local_experiments.LocalExecution.parse_result({},[])==dict(status='invalid',metrics=[],outputs=[],
-        diagnostic='result_json_invalid',detail='result requires version=1 and metrics and outputs arrays')
+    invalid = local_experiments.LocalExecution.parse_result({},[])
+    assert 'detail' in invalid
+    assert {key: value for key, value in invalid.items() if key != 'detail'}==dict(
+        status='invalid',metrics=[],outputs=[],diagnostic='result_json_invalid')

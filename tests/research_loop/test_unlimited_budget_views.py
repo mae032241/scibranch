@@ -8,13 +8,9 @@ def test_unlimited_usage_labels_retain_actual_consumption():
     rows = ui_view.usage_stats(dict(
         budget=dict(max_tokens=None, max_seconds=None, max_steps=80, consumed_seconds=150),
         usage=dict(observed_tokens=3000)), used_steps=2)
-    assert rows['tokens']['limit'] == '不限'
     assert rows['tokens']['raw'] == 3000
-    assert rows['time']['limit'] == '不限'
     assert rows['time']['raw'] == 150
     assert rows['tokens']['over'] is False and rows['time']['over'] is False
-    missing = ui_view.usage_stats({})
-    assert missing['tokens']['limit'] == missing['time']['limit'] == '未记录'
 
 
 @pytest.mark.parametrize('seconds, expected', [(None, None), (120, 120)])

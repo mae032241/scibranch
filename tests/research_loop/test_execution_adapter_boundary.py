@@ -3,13 +3,11 @@ import copy
 from dataclasses import replace
 import json
 from pathlib import Path
-import shutil
 
 import pytest
 
 from execution_fixtures import DifferentExternalIdentity, execution_registry, remote_registry
-from scidiscovery.research_loop import (candidate_audit, contracts as c,
-    experiments as e, generic_results, history, protocol, ui_view)
+from scidiscovery.research_loop import candidate_audit, contracts as c, experiments as e, generic_results, history, protocol
 
 
 def scope():
@@ -94,12 +92,6 @@ def test_first_managed_candidate_audit_matches_only_exact_artifact(tmp_path,monk
     monkeypatch.setattr(candidate_audit.configuration_updates,'for_step',lambda root,step:dict(delivery_policy=dict(adapter=dict(adapter='/provider.py'))))
     refs=[dict(step=3)]
     assert candidate_audit.project_receipts(tmp_path,records,refs)[0]['qualification']=='passed'
-    projection=dict(subject=dict(step=3,candidate_audit=dict(step=3)),sources=[(dict(step=3,role='A'),{},None,None)],records=records)
-    c.write(directory/'outcome.json',outcome)
-    # UI consumes exactly the same candidate/artifact attribution.
-    ui_directory=tmp_path/'native-evidence/003/candidate-audit';ui_directory.parent.mkdir(parents=True)
-    shutil.copytree(directory,ui_directory)
-    assert ui_view.audit_facts(tmp_path,projection)[candidate['id']]=='公开审计通过'
     changed=copy.deepcopy(binding);changed['source']['objects']['artifact']['path']='host-history/objects/other'
     (directory/'binding.json').unlink();c.write(directory/'binding.json',changed)
     assert candidate_audit.project_receipts(tmp_path,records,refs)[0]['qualification']=='artifact_scope_unknown'

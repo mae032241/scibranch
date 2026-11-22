@@ -68,10 +68,9 @@ def test_request_renderer_dispatches_the_declared_class_contract(declared_provid
 
     assert backends.renderer(declared_provider.name) is declared_provider
     assert instruction.startswith(job['native_role_instruction'] + '\n')
-    assert instruction.endswith('\nIndependent fields: ' + ','.join(schema['required']))
-    assert 'Independent prompt: Read science-task.json and the inputs it names.' in prompt
+    assert instruction.endswith(','.join(schema['required']))
     if transport == 'prompt':
-        assert prompt.startswith(instruction + '\nIndependent prompt: ')
+        assert prompt.startswith(instruction)
     else:
         assert job['native_role_instruction'] not in prompt
 

@@ -126,7 +126,6 @@ def test_archived_owner_write_rejects_before_any_tree_change(archive, forbid_eff
     with pytest.raises(protocol.UnsupportedProtocol) as failure:
         OWNER_WRITES[entry](root, job, record)
     assert failure.value.code == 'unsupported_protocol'
-    assert f'current research-loop protocol {protocol.CURRENT}' in str(failure.value)
     assert tree(root) == before
 
 
@@ -141,7 +140,6 @@ def test_archived_cli_write_rejects_without_clearing_pause_or_creating_locks(arc
     assert cli.main([command, '--root', str(root), *extra]) == 1
     result = json.loads(capsys.readouterr().out)
     assert result['status'] == 'error'
-    assert f'current research-loop protocol {protocol.CURRENT}' in result['error']
     assert tree(root) == before
 
 

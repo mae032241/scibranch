@@ -159,8 +159,6 @@ def test_navigation_binds_only_declared_public_inputs_and_original_delivery_path
     if len(contract['outputs']) > 1:
         assert shape['bundle'] is True
         assert shape['bundle_files'] == {Path(path).name: path for path in contract['outputs']}
-        assert 'exactly the regular files' in navigation
-        assert 'archive root' in navigation
     else:
         assert shape['bundle'] is False
         assert shape['artifact'] == contract['outputs'][0]

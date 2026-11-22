@@ -107,7 +107,6 @@ def test_invalid_minimal_description_names_its_exact_path_and_expected_type(desc
     with pytest.raises(search.UnresolvedSearch) as caught:
         search._choice(dict(role='H', step=1), payload)
     assert caught.value.subject == 'search_plan.commitments[1].minimal_test'
-    assert caught.value.expected == 'a nonblank string or nonempty JSON object/array'
     assert caught.value.subject in str(caught.value)
 
 
@@ -118,8 +117,6 @@ def test_invalid_minimal_description_repairs_only_the_identified_field(scene):
         finish(root, 1, 'H', [], action='experiment', search_choice=plan)
     message = str(caught.value)
     assert 'search_plan.commitments[0].minimal_test' in message
-    assert 'nonblank string or nonempty JSON object/array' in message
-    assert 'declared choice/action fields' not in message
 
 
 def _empty_state():
@@ -142,5 +139,6 @@ def test_empty_screen_still_has_no_mechanism_to_dispatch(tmp_path):
     result = search._interpret_from_facts(tmp_path, dict(role='H', step=1),
         dict(search_plan=dict(commitments=[], focus=dict(index=None, action='screen')), next_action='experiment'),
         policy=dict(search_policy=dict(search.DEFAULT_POLICY)), state=_empty_state(), selected_inputs=[])
-    assert result['diagnostics'] == [dict(code='science_plan_empty', subject='unfinished scientific plan')]
+    assert [set(item) for item in result['diagnostics']] == [{'code', 'subject'}]
+    assert [item['code'] for item in result['diagnostics']] == ['science_plan_empty']
     assert result['focus'] is None

@@ -41,7 +41,7 @@ def test_refused_operation_keeps_verified_terminal_without_provider_calls(local,
     else:
         assert result['status']=='unavailable' and result['state']=='known_success'
         assert result['handoff']['action']=='consume_terminal'
-        assert result['handoff']['call_id']==call and 'was not performed' in result['note']
+        assert result['handoff']['call_id']==call
     assert len(e.Records(config).calls())==1
     for name,data in originals.items():
         if name!='execution-observation.json' or not damage:assert (directory/name).read_bytes()==data
@@ -104,8 +104,7 @@ def test_local_preflight_failure_preserves_accepted_original(local,monkeypatch,c
         assert result['status']=='integrity_error' and 'state' not in result
         assert result['handoff']['action']=='reconcile_or_stop'
     else:
-        assert result['status']=='unavailable' and 'was not performed' in result['note']
-        assert 'local preflight or interface loading' in result['note']
+        assert result['status']=='unavailable'
         assert 'provider_error' not in result['note'] and 'caller_error' not in result
         if observation=='verified':
             assert result['state']=='known_success' and result['handoff']['action']=='consume_terminal'

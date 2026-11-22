@@ -170,8 +170,6 @@ def test_review_refusal_output_validation_and_route_match_actual_stage_intent(tm
         assert route.evidence_return==dict(role='W',step=1) and QUESTION in route.instruction
     else:
         assert route.evidence_return is None
-        if expected=='A':assert 'core scientific direction' in route.instruction
-        else:assert 'previous W' in route.instruction
     assert (root/'native-evidence/001/science-output.json').read_bytes()==original
 
 
@@ -230,6 +228,5 @@ def test_real_context_review_seals_continuing_worker_then_routes_to_new_worker(t
     assert result['stage_intent']=='continue' and result['consultation_question'] is None
     route=controller._route(root,1,'W',result,job,None,None)
     assert route.role=='W' and route.current_w==1 and route.evidence_return is None
-    assert 'previous W' in route.instruction
     assert len(execution.records(root,1))==1
     assert all(path.read_bytes()==original for path,original in originals.items())

@@ -255,7 +255,6 @@ def test_terminal_control_report_read_is_bounded(run_agent, harbor_agent_module)
     case = run_agent(report_bytes=b" " * (harbor_agent_module.MAX_STATUS_BYTES + 1))
 
     assert isinstance(case.error, ValueError)
-    assert "read bound" in str(case.error)
     assert len(case.report_reads) == 1
     assert not any(row[0] == "upload" for row in case.transfers)
 

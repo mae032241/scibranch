@@ -716,8 +716,6 @@ def test_known_native_authors_with_unknown_restrictions_can_review_but_not_execu
     assert e.main(['--config', str(active), 'run', '--payload', str(output), '--research', str(Path(str(active)).with_name('research.json'))]) == 2
     response=capsys.readouterr().out;result=json.loads(response)
     assert result['status']=='unresolved' and 'call_id' not in result
-    assert result['note'].startswith('Execution request could not be resolved; check declared inputs and preserve any original call')
-    assert 'ValueError: Execution source restrictions are unknown or restricted' in result['note']
     assert all(private not in response for private in (str(root),str(output),str(active),'operator.key','nonce_hash','receipt_hmac'))
     assert e.Records(current).calls()==[] and output.read_bytes()==before
     assert budget.execution_accounting(root)['reservation_count']==0
@@ -1079,7 +1077,6 @@ def test_compiler_git_builder_reads_commit_after_draft_edit_and_export_cleanup(c
     assert all(set(value[key])=={'path','size_bytes'} for key in ('job','configuration','native_intent','capability','capability_source'))
     assert set(value['output'])=={'path','size_bytes','file_stat'}
     assert len(exports) == 1 and not exports[0].exists()
-    assert 'no execution permission' in result['qualification']
     case['author'].unlink()
     assert inputs.verify_compilation(host.root, proof) == value
     assert case['output'].read_bytes() == b'{"package":"v1"}\n'

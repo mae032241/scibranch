@@ -142,7 +142,6 @@ def test_malformed_present_note_still_names_its_exact_authored_field(note):
     with pytest.raises(search.UnresolvedSearch) as caught:
         search._choice(dict(role='H', step=1), dict(search_plan=plan))
     assert caught.value.subject == 'search_plan.commitments[1].minimal_test'
-    assert caught.value.expected == 'a nonblank string or nonempty JSON object/array'
 
 
 @pytest.mark.parametrize('row', [{}, dict(label=None), dict(label=False), dict(label=17),

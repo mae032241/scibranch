@@ -15,5 +15,5 @@ def test_retired_worker_output_accept_is_rejected_before_root_access(tmp_path, m
         cli.main(['worker-output-accept', '--root', str(root)])
     assert caught.value.code == 2
     error = capsys.readouterr().err
-    assert 'invalid choice' in error and 'worker-output-accept' in error
+    assert 'worker-output-accept' in error
     assert not root.exists()

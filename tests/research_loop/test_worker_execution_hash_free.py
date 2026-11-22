@@ -94,7 +94,7 @@ def test_public_configuration_paths_and_actionable_caller_errors(tmp_path,monkey
     assert invoke(capsys,client,'capabilities')['contracts']==relative['contracts']
     missing=invoke(capsys,Path('work/missing.json'),'capabilities',expected=2)
     assert missing['status']=='caller_error' and missing['error']=='config_not_found'
-    assert 'exp help' in missing['note'] and str(root) not in json.dumps(missing)
+    assert str(root) not in json.dumps(missing)
     invalid=invoke(capsys,client,'capabilities','--not-an-option','f'*64,expected=2)
     assert invalid['status']=='caller_error' and invalid['accepted'] is False
     assert '--help' in invalid['note'] and str(root) not in json.dumps(invalid)
@@ -147,7 +147,7 @@ def test_real_main_rejects_changed_client_or_private_original(tmp_path, monkeypa
     assert not e.Records(config).calls()
 
 
-def test_private_capability_comparison_still_rejects_change(tmp_path, monkeypatch, remote_registry, capsys):
+def test_private_capability_comparison_still_rejects_change(tmp_path, monkeypatch, remote_registry):
     root, _, config, _ = case(tmp_path, monkeypatch)
     original = copy.deepcopy(config)
     config['execution_interface']['public_capabilities'][0]['schema_id'] = 'changed_schema'

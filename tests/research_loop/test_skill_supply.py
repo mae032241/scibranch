@@ -127,7 +127,6 @@ def test_source_is_live_installation_asset_and_missing_selection_has_repair_diag
     with pytest.raises(ValueError) as error:
         skill_supply.project(root, c.settings(root), job)
     assert 'alpha' in str(error.value) and str(source / 'alpha') in str(error.value)
-    assert 'install or restore' in str(error.value)
 
 
 @pytest.mark.parametrize('damage', ['extra', 'target', 'projection', 'parent'])

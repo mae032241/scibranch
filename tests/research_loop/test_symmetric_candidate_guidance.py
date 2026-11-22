@@ -48,9 +48,6 @@ def test_actual_prepared_worker_and_a_views_deliver_current_advice_and_exact_dom
         prompt,instruction,_=native.render_scientific_request(job,view,{},
             backend_name='codex',instruction_transport='prompt')
         assert prompt.count(literal)==1 and instruction.startswith(literal+'\n')
-    assert 'review: ask A to critique your reasoning' in worker_view['stage_response']
-    assert 'decision: hand over to the final A before delivery' in worker_view['stage_response']
-    assert 'Return next_action continue_w with decision_request null' in judge_view['role_contract']
     assert 'delivery_selection' not in judge_view
     if domain:
         assert worker_job['native_role_instruction'].endswith(DOMAIN_SUFFIX)

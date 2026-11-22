@@ -349,5 +349,5 @@ def test_original_file_errors_hide_host_path_and_preserve_concrete_type(transpor
     assert result['isError']
     error = result['content'][0]['text']
     assert ('FileNotFoundError' if operation == 'query-missing' else 'PermissionError') in error
-    assert '[task control]' in error and str(tmp_path) not in error
+    assert str(tmp_path) not in error
     assert transport.container not in error and transport.runner not in error

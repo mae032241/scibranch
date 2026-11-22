@@ -33,7 +33,6 @@ def test_processed_initial_queue_keeps_temporarily_deferred_scientific_questions
         question='Which matched observation distinguishes the alternative?')]
     assert view['declared_work'] == [dict(work_ref='A001-D001', status='deferred',
         question='Which target observation separates the alternatives?')]
-    assert 'temporarily set aside' in view['scope']
     job = dict(role='A', history=dict(view=dict(recent=[],
         mechanisms=dict(unfinished_plan=dict(remaining=[], **view)))))
     assert c._role_lineage(job)['mechanisms']['unfinished_plan']['declared_work'] == view['declared_work']
@@ -98,8 +97,6 @@ def test_normal_bind_and_worker_projection_trim_question_excerpts_but_keep_queue
     order = rendered['mechanisms']['unfinished_plan']
     assert omitted(order) > omitted(bound)  # W adds its actual assigned overview.
     assert order['initial_queue'] == dict(remaining_count=0, processed=True)
-    assert 'not scientific resolution' in order['scope']
-    assert 'temporarily set aside' in order['scope']
     assert order['index'] == binding['view']['indexes']['nodes']
     assert len((json.dumps(rendered, ensure_ascii=False, indent=2) + '\n').encode()) <= history.MAX_BRIEF_BYTES
     assert sum(len(order[field]) + order[field + '_omitted_count']

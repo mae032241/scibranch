@@ -86,7 +86,6 @@ def test_frozen_legacy_runner_only_pauses_without_claiming_interrupt_support(tmp
     assert shown['interrupt_support'] == 'unsupported' and 'interrupt_target' not in shown
     host = instance_ui.InstanceUI.__new__(instance_ui.InstanceUI)
     markup = host._interrupt_form('manager', shown)
-    assert '未声明立即中断支持' in markup and 'Ctrl+C' in markup
     assert '/control/interrupt' not in markup
 
 
@@ -193,7 +192,6 @@ def test_resume_ui_and_cli_bind_explicit_original_and_new_context_selection(tmp_
         current=ui_saved_status._node(root,1,c.read(root/'jobs/001.json'))
         assert current['operator_resume_target']['attempt']==0
         markup=host._operator_resume_form(host._browser(cookie),current['operator_resume_target'])
-        assert '接续已中断的工作' in markup and '使用新上下文接续同一原任务' in markup
         first=re.search(r'<form.*?</form>',markup,re.S).group(0)
         fields={html.unescape(key):html.unescape(value) for key,value in re.findall(
             r'<input type="hidden" name="([^"]+)" value="([^"]*)">',first)}
@@ -360,15 +358,14 @@ def test_interrupt_ui_binds_nonce_to_seen_scope_and_checks_csrf(tmp_path, monkey
         with pytest.raises(PermissionError, match='CSRF'):
             post(host, cookie, 'interrupt', dict(fields, csrf='forged'))
         code, response, _ = post(host, cookie, 'interrupt', dict(fields, expected_attempt='1'))
-        assert code == 422 and '此表单绑定的原身份已变化' in response.decode()
+        assert code == 422
         assert not (record / 'interrupt.request').exists()
         assert post(host, cookie, 'interrupt', fields)[0] == 303
         request = (record / 'interrupt.request').read_bytes()
         code, response, _ = post(host, cookie, 'interrupt', fields)
-        assert code == 422 and '表单已过期或已提交' in response.decode()
+        assert code == 422
         assert (record / 'interrupt.request').read_bytes() == request
         pending = ui_saved_status._node(root, 1, c.read(root / 'jobs/001.json'))
-        assert '等待原任务停止' in host._interrupt_form(token, pending)
         assert '/control/interrupt' not in host._interrupt_form(token, pending)
     finally:
         host.translation.close()

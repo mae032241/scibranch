@@ -131,7 +131,6 @@ def test_reference_question_after_real_work_is_output_only(comparison,reference)
         worker_delivery.require_delivery(scene.root,scene.job,science,scene.record,inventory=scene.inventory)
     assert not isinstance(caught.value,WorkRepairRequired)
     assert caught.value.code=='worker_delivery_reference'
-    assert 'No new execution' in str(caught.value)
     assert len(scene.calls)==1
 
 

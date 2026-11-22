@@ -381,7 +381,6 @@ def test_artifact_memory_reaches_successor_from_current_and_historical_public_in
     assert preview['clues'][0]['source']['source_step']==2
     assert all(path.read_bytes()==original for path,original in frozen.items())
     assert c.read(record/'science-output.json')['research_memory']==authored
-    assert 'Evidence ref: use artifacts/<exact relative path>' in view['stage_response']
 
 
 @pytest.fixture

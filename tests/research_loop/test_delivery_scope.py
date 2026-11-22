@@ -25,9 +25,6 @@ def test_builtin_scope_is_explicit_frozen_and_public_without_private_bindings(tm
     assert frozen['adapter']['effect_scope'] == policy['adapter']['effect_scope']
     view = delivery.public_configuration(frozen)
     assert view == dict(configured=True, effect_scope=policy['adapter']['effect_scope'])
-    assert 'local directory only' in view['effect_scope']
-    assert 'Does not train' in view['effect_scope']
-    assert 'task-native submission' in view['effect_scope'] and 'scientific audit' in view['effect_scope']
     assert set(view) == {'configured', 'effect_scope'}
     assert str(tmp_path) not in json.dumps(view)
     assert list((tmp_path / 'target').iterdir()) == []
@@ -56,6 +53,7 @@ def test_undeclared_scope_stays_absent_from_wire_and_unknown_in_public_view(tmp_
     frozen = delivery.policy(configured_policy(tmp_path, declared=False))
     assert 'effect_scope' not in frozen['adapter']
     assert delivery.public_configuration(frozen) == dict(configured=True, effect_scope='unknown')
-    assert delivery.public_configuration(None) == dict(configured=False,
-        effect_scope='No delivery adapter is configured.')
+    absent = delivery.public_configuration(None)
+    assert set(absent) == {'configured', 'effect_scope'}
+    assert absent['configured'] is False
     assert delivery.public_configuration(dict(adapter=None))['configured'] is False

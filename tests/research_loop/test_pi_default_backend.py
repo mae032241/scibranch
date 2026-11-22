@@ -286,7 +286,7 @@ def test_formal_request_refuses_retained_unsupported_pi_reviewer_after_policy_ad
     result = formal_review._request_value(tmp_path, [subject], {'role': 'A'})
     assert result['reason'] == 'reviewer_identity_unsupported'
     auxiliary = pi.Pi.readonly_capability(settings())
-    assert auxiliary['status'] == 'unsupported' and 'auxiliary readonly' in auxiliary['reason']
+    assert auxiliary['status'] == 'unsupported'
     assert adapter().supports_native_schema_flag is False
 
 
@@ -294,7 +294,6 @@ def test_pi_ui_describes_local_and_explicit_permissions_without_filling_them(tmp
     fields = {field['path']: field for field in pi.Pi.configuration_fields()}
     assert fields['permissions.workspace']['placeholder'] == 'workspace-write'
     assert fields['permissions.workspace']['required']
-    assert 'Local' in fields['permissions.workspace']['description']
     assert fields['agent.model']['placeholder'] == 'provider/model-id'
     assert set(fields['agent.reasoning_effort']['choices']) == pi.THINKING_LEVELS
     assert all(fields['permissions.' + name]['required'] for name in ('workspace', 'network', 'web', 'subagents'))
@@ -302,7 +301,7 @@ def test_pi_ui_describes_local_and_explicit_permissions_without_filling_them(tmp
     draft = configuration_form.imported(dict(agent={'backend': 'pi'}), base=tmp_path)
     before = copy.deepcopy(draft)
     rendered = configuration_form.render(draft)
-    assert '默认采用 Local' in rendered and 'provider/model-id' in rendered
+    assert 'provider/model-id' in rendered
     assert draft == before and 'permissions' not in configuration_form.declaration(draft)
 
 

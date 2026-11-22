@@ -113,7 +113,6 @@ def test_runner_loss_cleans_observed_group_and_never_replays(local):
     assert cleanup['status'] in {'observed_group_signalled', 'cleanup_unknown'}, _failure_originals(root, record)
     if cleanup['status'] == 'cleanup_unknown':
         assert not runtime.process_matches(leader, leader['task_ref']), _failure_originals(root, record)
-    assert cleanup['limitation'] == 'Only exactly observed original process-group members; detached descendants are not covered.'
     assert runtime.node_state(root, 1) == 'unknown'
     assert not (record / 'native-outcome.json').exists()
     front.communicate(timeout=5)

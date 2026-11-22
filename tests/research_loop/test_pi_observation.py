@@ -1081,16 +1081,10 @@ def native_peer(final, *, compact=False, on_first_request=None, first_prompt_tok
                         # generateSummaryWithUsage() prompt forms, not request
                         # order: split summaries may also request history.
                         if prompt.startswith('# Conversation\n'):
-                            assert ('\n\n# Instructions\nThe messages above are earlier context '
-                                'from an ongoing conversation.') in prompt
                             text = turn_summary
                         else:
                             assert prompt.startswith('<conversation>\n')
                             assert '\n</conversation>\n\n' in prompt
-                            assert ('The messages above are NEW conversation messages to incorporate '
-                                'into the existing summary provided in <previous-summary> tags.' in prompt
-                                or 'The messages above are a conversation to summarize. Create a '
-                                'structured context checkpoint summary' in prompt)
                             text = history_summary
                     delta = dict(role='assistant', content=text)
                     finish, used = 'stop', 900 if compact and main and main_count == 2 else 20

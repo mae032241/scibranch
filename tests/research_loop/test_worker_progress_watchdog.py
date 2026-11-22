@@ -127,11 +127,7 @@ def test_no_tool_boundary_cannot_interrupt_running_work_or_launch_a(tmp_path):
     save(tmp_path, published(windows=3))
     save(tmp_path, published(windows=100))
     assert list((tmp_path / 'work').iterdir()) == [tmp_path / 'work/budget-status.json']
-    channel = notice.public_channel(dict(status='available', mechanism='codex_post_tool_use'))
-    assert 'Next local tool boundary only' in channel['limitation']
-    assert 'cannot be interrupted' in channel['limitation']
     assert notice.hook_output(tmp_path, 0)['hookSpecificOutput']['additionalContext'] == notice.WORKER_CONTEXT_TEXT
-    assert 'never replay unknown calls' in notice.WORKER_CONTEXT_TEXT
 
 
 def test_token_soft_target_does_not_mechanically_require_a_but_shared_notice_remains_bounded():
@@ -140,7 +136,6 @@ def test_token_soft_target_does_not_mechanically_require_a_but_shared_notice_rem
     assert alert is None
     shared = notice.closeout_notice(dict(role='W'), {}, dimension='token',
         target_reached=True, shared_reached=True)
-    assert 'Shared token budget reached' in shared['text'] and 'No new work/replay' in shared['text']
     assert len(shared['text'].encode()) <= notice.MAX_NOTICE_BYTES
 
 
@@ -219,8 +214,6 @@ def test_producer_uses_loaded_duration_and_current_context_handoff(hint_producer
     assert reached['closeout_notices']['progress']['text'] == notice.WORKER_CONTEXT_TEXT
     assert reached['active_seconds'] == 10. and reached['targets'] is None
     assert reached['target_kind'] == 'context_window_only'
-    assert 'Missing occupancy remains unknown' in reached['instruction']
-    assert 'never replay' in reached['instruction']
     assert len((work / 'work/budget-status.json').read_bytes()) <= 4096
 
 

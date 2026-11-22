@@ -29,7 +29,6 @@ def test_resource_attribution_is_one_bounded_identity_checked_sample(monkeypatch
     assert len(diagnostic['processes'])==16 and diagnostic['sampled_at_unix']>0
     assert [row['resident_kib'] for row in diagnostic['processes']]==sorted(range(24,40),reverse=True)
     assert all(row['parent_pid']==10 and row['boot_id']=='fixture-boot' and row['process_group']==10 for row in diagnostic['processes'])
-    assert 'hard quota' in diagnostic['limitation']
     assert 'full_reference' not in diagnostic
 
 

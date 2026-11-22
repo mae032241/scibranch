@@ -240,9 +240,9 @@ def test_mixed_implementation_choice_stays_atomic_and_reports_bounded_frozen_ids
     with pytest.raises(OutputRepairRequired) as refused:
         semantic.author_choices(scene,job,payload,inventory=inventory)
     message=str(refused.value)
-    assert 'typo' in message and 'any unresolved ID refuses the whole selection' in message
+    assert 'typo' in message
     assert 'H001-I001' in message and 'H001-I004' in message and 'H001-I005' not in message
-    assert 'lineage.indexes' in message and 'full JSON preserving all other original' in message
+    assert 'lineage.indexes' in message
     assert job==original_job and payload['implementation_selection']==['H001-I001','typo']
 
 

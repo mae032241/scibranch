@@ -151,7 +151,6 @@ def test_accepted_provider_refusal_keeps_original_unknown(tmp_path, monkeypatch,
     assert result['accepted'] is True
     assert not {'reason', 'budget_exhausted', 'budget_unavailable'}.intersection(result)
     assert 'private/provider/path' not in json.dumps(result)
-    assert 'Never resubmit' in result['note']
     # A new explicit run may pass admission while this original stays unknown.
     # Exact reconciliation uses lookup/query and cannot submit it a second time.
     selected,capabilities,expected_calls=e._original_dispatch_state(config,prepared)
@@ -231,7 +230,6 @@ def test_cli_expired_shared_deadline_refuses_before_acceptance(tmp_path, monkeyp
     assert result['status'] == 'budget_exhausted' and result['accepted'] is False
     assert result['reason'] == 'shared_time_exhausted'
     assert result['handoff']['action'] == 'finalize_response'
-    assert 'normal scientific JSON' in result['handoff']['instruction']
     assert 'call_id' not in result and str(tmp_path) not in reply.stdout
     assert e.Records(config).calls() == [] and not (records / 'calls').exists()
     assert not marker.exists()

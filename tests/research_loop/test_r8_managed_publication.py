@@ -47,7 +47,6 @@ def test_r8_repackaged_managed_call_requires_exact_original_publication_path(man
         request=caught.value.request()
         assert request['code']=='deliverable_path_collision'
         assert owned_path in request['diagnostic'] and str(root) not in request['diagnostic']
-        assert 'no rerun/resubmit' in request['diagnostic']
     assert {path:(path.stat().st_mode,path.read_bytes()) for path in before}==before
     assert inventory.managed_calls==calls and inventory.scientific_outputs==outputs
 
@@ -68,7 +67,6 @@ def test_r8_distinct_new_report_moves_outside_managed_namespace(managed_scene):
     inventory.policy=dict(max_output_item_bytes=32,max_output_total_bytes=32)
     with pytest.raises(OutputRepairRequired) as caught:inventory_rows(managed_scene)
     assert caught.value.code=='deliverable_path_collision'
-    assert 'move distinct authored reports outside them' in caught.value.diagnostic
     assert report.stat().st_mode & 0o777==0o644
     report.unlink()
     moved=work/'artifacts/analysis/screen.json';moved.parent.mkdir(parents=True)

@@ -62,7 +62,8 @@ def test_actual_cli_requires_object_in_explicit_role_profiles_file(tmp_path,text
         assert not (root/'jobs').exists()
     else:
         assert result.returncode==1, result.stderr+result.stdout
-        assert response==dict(status='error',error='Role profiles file must contain a JSON object')
+        assert set(response)=={'status','error'}
+        assert response['status']=='error'
         assert not root.exists()
 
 

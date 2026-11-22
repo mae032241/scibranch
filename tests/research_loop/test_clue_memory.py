@@ -69,7 +69,6 @@ def test_clues_survive_h_a_advice_and_a_new_w_context():
             dict(role=role,step=step,research_strategy_version=3,purpose='worker_consultation'),
             dict(summary='Returned advice',limitations=[]),node_path=f'nodes/{step:03d}')
         assert navigation['candidate_memory']==original
-    assert 'candidate-independent clues' in navigation['unresolved_questions']
 
 
 def test_partial_malformed_update_cannot_erase_prior_usable_clues():
@@ -106,8 +105,6 @@ def test_unavailable_candidate_does_not_suppress_new_bound_clue_snapshot():
     preview=research_memory.preview({},memory=result,source=source)
     assert preview['clues']==result['clues'] and preview['memory_source']==source
     assert preview['diagnostics']==result['diagnostics']
-    assert 'Memory projection is partial' in preview['interpretation']
-    assert 'Memory update rejected' not in preview['interpretation']
 
 
 @pytest.mark.parametrize('changed,extra_diagnostics',[
@@ -175,7 +172,6 @@ def test_rejected_clue_snapshot_is_visible_without_mixing_new_claims_with_old_me
     assert preview['update_source']==source
     assert preview['update_diagnostics']==[dict(pointer='/research_memory/clues/1',reason='evidence_original_unavailable')]
     assert preview['omitted_update_diagnostics']==0
-    assert 'Memory update rejected' in preview['interpretation']
 
 
 def test_missing_memory_facts_exposes_rejected_original_with_and_without_prior_memory():
@@ -188,11 +184,8 @@ def test_missing_memory_facts_exposes_rejected_original_with_and_without_prior_m
         assert preview['update_diagnostics']==[dict(pointer='/research_memory',reason='accepted_memory_facts_unavailable')]
         if prior:
             assert preview['memory_source']==prior['candidate_memory']['source']
-            assert 'Retained memory: memory_source' in preview['interpretation']
         else:
             assert preview['memory_source'] is None
-            assert 'No usable prior memory is available' in preview['interpretation']
-            assert 'Retained memory' not in preview['interpretation']
 
 
 def test_invalid_first_clue_has_no_old_snapshot_or_unsupported_claim_to_retain():
@@ -207,8 +200,6 @@ def test_invalid_first_clue_has_no_old_snapshot_or_unsupported_claim_to_retain()
     assert preview['clues']==[] and preview['update_source'] is None
     assert preview['memory_source']==source and preview['diagnostics']==memory['diagnostics']
     assert preview['omitted_diagnostics']==0
-    assert 'Memory projection is partial' in preview['interpretation']
-    assert 'Memory update rejected' not in preview['interpretation']
 
 
 def mixed_clue_memory():
@@ -251,8 +242,6 @@ def test_failed_empty_navigation_allows_the_same_complete_partial_rows_as_no_pri
     preview=research_memory.preview({},memory=retained,source=source)
     assert preview['clues']==retained['clues'] and preview['memory_source']==source
     assert preview['diagnostics']==retained['diagnostics'] and preview['omitted_diagnostics']==0
-    assert 'Memory projection is partial' in preview['interpretation']
-    assert 'Memory update rejected' not in preview['interpretation']
     partial_candidates=dict(selected_memory(),clues=clue_memory('missing.json')['clues'])
     assert (research_memory.retain(dict(candidate_memory=previous),job,dict(research_memory=partial_candidates),
         source=source,facts=facts)

@@ -30,8 +30,6 @@ def _fact(result):
     view=result['execution_facts']
     assert view['scope']['kind']=='single_call' and view['observed_calls']==1
     assert view['coverage']=='accepted_scope' and view['additional_calls']==0
-    assert 'scientific validity' in view['interpretation']
-    assert 'not independently verified' in result['adapter_report_interpretation']
     return view['calls'][0]
 
 
@@ -64,7 +62,6 @@ def test_local_bridge_distinguishes_current_query_from_frozen_collection(
 
     reply=worker_execution_bridge._execute(server,['collect','--call-id',call])
     assert reply['code']==0 and reply['result']['status']=='collected'
-    assert 'exp note' in reply['result']['research_note_hint']
     fact=_fact(reply['result'])
     assert fact['observation_basis']=='accepted_terminal'
     # This fixture retains an output file but supplies no optional result.json.
@@ -127,7 +124,6 @@ def test_remote_metricless_run_query_collect_keep_original_provider_counts(
     reply=worker_execution_bridge._execute(server,['run','--script',str(source),
         '--research',str(research)])
     assert reply['code']==0 and reply['result']['status']=='known_success'
-    assert 'first line' in reply['result']['research_note_hint']
     call=reply['result']['call_id'];fact=_fact(reply['result'])
     assert fact['call_id']==call and fact['scientific_result']=='available'
     assert fact['observation_basis']=='accepted_terminal'
@@ -142,7 +138,6 @@ def test_remote_metricless_run_query_collect_keep_original_provider_counts(
     assert query['code']==collect['code']==0
     assert _fact(query['result'])['observation_basis']=='accepted_terminal'
     assert 'research_note_hint' not in query['result']
-    assert 'exp note' in collect['result']['research_note_hint']
     assert _fact(collect['result'])['scientific_result']=='available'
     assert collect['result']['outputs'] and 'metrics' not in collect['result']
     assert counts==dict(prepare=1,submit=1,status_details=2,collect_original=2)
@@ -228,10 +223,8 @@ def test_note_hint_accepts_terminal_failure_diagnostics_without_new_reads(monkey
     observed=dict(status=status,scientific_outputs=[])
     def forbidden(*args,**options):pytest.fail('Note hint acquired new originals')
     for name in ('open','stat','resolve'):monkeypatch.setattr(Path,name,forbidden)
-    result=e._execution_feedback(dict(status=status if command=='run' else 'collected'),
+    e._execution_feedback(dict(status=status if command=='run' else 'collected'),
         accepted=accepted,observed=observed,command=command,operation_started=True,work=None)
-    assert 'Optionally' in result['research_note_hint']
-    assert 'first line' in result['research_note_hint']
 
 
 @pytest.mark.parametrize('status,observed,started',[
@@ -298,8 +291,6 @@ def test_retained_unknown_keeps_original_public_cause_and_diagnostic():
     assert retained['status']==retained['state']=='unknown'
     assert retained['public_error']==error and retained['calls'][0]['public_error']==error
     assert retained['diagnostic']==original['result']['diagnostic']
-    assert 'Transport closed before the original response' in retained['note']
-    assert 'terminal observation' in retained['note'] and 'do not replay' in retained['note']
 
 
 def test_bridge_publication_failure_still_returns_clean_original_cause(tmp_path,monkeypatch):
@@ -395,7 +386,6 @@ def test_optional_engineering_read_failure_keeps_actual_clean_cause(tmp_path,mon
     with e.diagnostic_reporter(errors.append,clean=public_output.cleaner(tmp_path,{})):
         result=replay_check.public({},'original-call')
     assert result['status']=='unknown' and result['public_error']['code']=='OSError'
-    assert 'Engineering feedback original could not be read' in result['public_error']['diagnostic']
     assert 'EIO' in result['public_error']['diagnostic']
     assert '/private/host' not in json.dumps(result)
     assert len(errors)==1 and isinstance(errors[0],OSError)

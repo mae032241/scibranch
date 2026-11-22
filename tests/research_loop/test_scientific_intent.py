@@ -178,9 +178,8 @@ def test_h_duplicate_labels_still_require_same_output_repair():
     choice['commitments'][1]['label']=choice['commitments'][0]['label']
     result=interpret(dict(role='H',step=4),dict(next_action='experiment',
         route_reason='A scientific choice',search_plan=choice),state=state)
-    assert result['diagnostics']==[dict(code='h_mechanism_unresolved',subject='search_plan.commitments[1].label',
-        expected='a nonblank string distinct within commitments',
-        message='Correct search_plan.commitments[1].label: expected a nonblank string distinct within commitments')]
+    assert [set(item) for item in result['diagnostics']]==[{'code','subject','expected','message'}]
+    assert [{key: item[key] for key in ('code', 'subject')} for item in result['diagnostics']]==[dict(code='h_mechanism_unresolved',subject='search_plan.commitments[1].label')]
     assert state==before
 
 

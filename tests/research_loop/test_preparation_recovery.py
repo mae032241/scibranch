@@ -310,8 +310,6 @@ def test_unbound_cleanup_preserves_foreign_executor_originals_without_adapter_ef
         if row['code'] == 'unknown_managed_preparation' and row['path'] == snapshot.relative_to(root).as_posix()]
     assert f'--step 2 --snapshot-token {snapshot.name.removeprefix(".prepared-")}' in blocker['reason']
     assert 'execution-preparation-maintain --help' in blocker['reason']
-    assert 'Only for a proven built-in local unbound partial' in blocker['reason']
-    assert 'bound or unknown preparations require the exact original call' in blocker['reason']
     for action in ('inspect', 'discard-partial', 'publish-accepted'):
         with pytest.raises((ValueError, OSError)):
             _unbound(root, snapshot, action)

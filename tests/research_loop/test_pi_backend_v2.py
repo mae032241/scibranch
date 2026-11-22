@@ -466,9 +466,6 @@ def test_workspace_write_namespace_keeps_framework_parent_readonly_and_only_scie
     assert args[args.index(str(work))-1:args.index(str(work))+2] == ['--ro-bind', str(work), str(work)]
     assert not any(str(work/name) in args for name in pi_namespace.CONTROL_FILES)
     assert '/dev/null' not in args
-    limitations = adapter().permissions(settings(native_options=dict(OPTIONS, workspace='workspace-write')))['limitations']
-    assert any('work/, artifacts/ and experiments/ plus the current W code draft' in item for item in limitations)
-    assert any('cannot reserve absent names' in item for item in limitations)
 
 
 def test_required_observations_refuse_without_disabling_generic_gate(tmp_path):

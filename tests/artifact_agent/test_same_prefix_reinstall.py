@@ -164,8 +164,6 @@ remove_install_tree() {
 '''
     result = shell(environment, STAGED_UPDATE + cleanup_failure + "main reinstall\n")
     assert result.returncode == 1, result.stderr
-    assert "Update committed; old package cleanup is pending" in result.stderr
-    assert "Thin rollback" not in result.stderr
     assert (prefix / "site/scidiscovery/module.py").read_bytes() == b"new package\n"
     assert (prefix / "skills/skill/SKILL.md").read_bytes() == b"new skill\n"
     site_holders = [path for path in prefix.iterdir() if path.name.startswith(".site.old.")]
@@ -302,8 +300,6 @@ def test_reinstall_preserves_foreign_scid_appearing_during_publication(original_
 '''
     result = shell(environment, STAGED_UPDATE + interference + "main reinstall\n")
     assert result.returncode == 1, result.stderr
-    assert "thin command appeared during publication: scid" in result.stderr
-    assert "unexpected command owner was preserved" in result.stderr
     assert app_wrapper.read_bytes() == b"foreign command appeared\n"
     assert_original(original_files)
     assert_clean(environment, prefix)

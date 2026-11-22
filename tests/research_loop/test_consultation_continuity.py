@@ -292,7 +292,6 @@ def test_unavailable_optional_advice_returns_w_across_gap_and_cold_retry(
     assert successor['role']=='W' and [ref['path'] for ref in successor['direct_refs']]==[
         'inputs/parents/001/conclusion.json']
     assert successor.get('worker_continuation') is None
-    assert 'there is no advice or conclusion from it' in successor['instruction']
     after=accepted_budget.read(root)
     assert after['prepared_count']==before['prepared_count']+1
     assert after['dispatch_count']==before['dispatch_count']

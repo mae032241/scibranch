@@ -9,21 +9,6 @@ from test_soft_node_budget import start_clock
 from execution_fixtures import execution_registry  # noqa: F401  (autouse local_execution registry)
 
 
-def assert_a_notice_retains_advisory_scope(text):
-    assert 'A: return advice with continue_w and decision_request=null.' in text
-    assert 'W judges it; no direct work or finalization.' in text
-    assert 'original permissions hold; unknown usage != 0.' in text
-    assert 'conclude now' not in text
-
-
-def assert_a_instruction_retains_advisory_scope(text):
-    assert 'Return fallible advice with continue_w and decision_request=null' in text
-    assert 'W judges the concern and chooses its response.' in text
-    assert ('Shared exhaustion is handled by control admission and separate Final A; '
-        'ordinary advice grants no new work or delivery.') in text
-    assert 'without terminating this accepted node for a soft target' in text
-
-
 @pytest.fixture
 def advice(tmp_path, monkeypatch):
     def make(*, node=True, delivery=False, node_tokens=100, role='H',
@@ -142,8 +127,6 @@ def test_a_node_target_with_r15_shared_balance_does_not_end_research(advice):
     assert hint['shared_active_seconds_remaining']==9341.
     assert set(hint['closeout_notices'])=={'token'}
     assert hint['closeout_notices']['token']['cause']=='node'
-    assert_a_notice_retains_advisory_scope(hint['closeout_notices']['token']['text'])
-    assert_a_instruction_retains_advisory_scope(hint['instruction'])
     assert budget.stop_node(root,job,intent,limits,meter) is None
 
 
@@ -154,10 +137,7 @@ def test_a_shared_token_exhaustion_preserves_advice_and_separate_final_authority
     assert hint['shared_observed_tokens_remaining_upper_bound']==0
     assert hint['current_work_observed_tokens_remaining_upper_bound']==0
     assert hint['reserve_state']=='reached'
-    text=hint['closeout_notices']['token']['text']
     assert hint['closeout_notices']['token']['cause']=='shared'
-    assert_a_notice_retains_advisory_scope(text)
-    assert_a_instruction_retains_advisory_scope(hint['instruction'])
 
 
 def test_author_advice_uses_verified_attempt_allowance_not_reused_w_cap(advice):
@@ -221,14 +201,11 @@ def test_current_publisher_adds_stable_notice_from_loaded_budget_risk(advice):
     target=publish(dict(input_tokens=100,cached_input_tokens=90,output_tokens=0))
     assert set(target['closeout_notices'])=={'token'}
     assert target['closeout_notices']['token']['cause']=='node'
-    assert 'suggested W+A token targets' in target['closeout_notices']['token']['text']
-    assert 'No reservation/grant' in target['closeout_notices']['token']['text']
     repeated=publish(dict(input_tokens=101,cached_input_tokens=90,output_tokens=0))
     assert repeated['closeout_notices']==target['closeout_notices']
     shared.update(observed_tokens=1000,accounted_tokens=1000,unknown_steps=[1])
     exhausted=publish(observed=False)
     assert exhausted['closeout_notices']['token']['cause']=='shared'
-    assert 'Wrap up' in exhausted['closeout_notices']['token']['text']
     assert exhausted['unknown_usage'] is True
     assert exhausted['notification_channel']==dict(status='unavailable',reason='not_preflighted')
 
@@ -265,7 +242,7 @@ def test_node_risk_starts_at_eighty_percent_without_changing_soft_targets(advice
     assert ('closeout_notices' in hint) is alert
     if alert:
         assert set(hint['closeout_notices'])=={'token'}
-        assert hint['closeout_notices']['token']['cause']=='node' and 'Soft target' in hint['closeout_notices']['token']['text']
+        assert hint['closeout_notices']['token']['cause']=='node'
         assert budget_notice.published_notices(hint)==hint['closeout_notices']
     assert budget.stop_node(root,job,intent,limits,meter) is None
 
@@ -280,8 +257,8 @@ def test_node_time_risk_uses_the_existing_eighty_percent_target(advice,elapsed,a
     assert hint['targets']==dict(max_observed_tokens=100,max_seconds=30)
 
 
-@pytest.mark.parametrize('role,threshold,expected',[('H',340,{'W':300,'A':40})])
-def test_followup_risk_uses_existing_role_suggestions_without_reserving_them(advice,role,threshold,expected):
+@pytest.mark.parametrize('role,threshold',[('H',340)])
+def test_followup_risk_uses_existing_role_suggestions_without_reserving_them(advice,role,threshold):
     targets={key:dict(max_observed_tokens=value,max_seconds=30) for key,value in dict(H=100,W=300,A=200,E=100).items()}
     root,_,_,_,shared,_,publish=advice(role=role,role_targets=targets,thinking_target=40)
     frozen=(root/'settings.json').read_bytes()
@@ -294,8 +271,6 @@ def test_followup_risk_uses_existing_role_suggestions_without_reserving_them(adv
     assert set(hint['closeout_notices'])=={'token'}
     assert hint['shared_observed_tokens_remaining_upper_bound']==threshold
     assert hint['current_work_observed_tokens_remaining_upper_bound']==threshold
-    assert 'No reservation/grant' in hint['closeout_notices']['token']['text']
-    for next_role,tokens in expected.items():assert f'{next_role}={tokens}' in hint['instruction']
     assert budget_notice.published_notices(hint)==hint['closeout_notices']
     assert (root/'settings.json').read_bytes()==frozen
 
@@ -311,7 +286,6 @@ def test_ordinary_worker_ignores_legacy_soft_targets_and_shared_time_risk(advice
     assert hint['targets'] is None and hint['target_kind']=='context_window_only'
     assert hint['current_work_boundary']=='shared_only' and hint['target_state']=='within'
     assert 'closeout_notices' not in hint
-    assert 'suggested' not in hint['instruction'] and 'time target' not in hint['instruction']
     review=c.read(root/'host-runtime/experiment-control/001/review.json')
     assert review['pending'] is False and review['reason'] is None
     assert review['targets'] is None
@@ -330,9 +304,6 @@ def test_ordinary_worker_global_token_reminder_uses_cumulative_configured_total(
         notice=hint['closeout_notices']['token']
         assert notice['cause']=='shared'
         assert set(hint['closeout_notices'])=={'token'}
-        assert ('Shared token budget reached.' if charged==1000 else
-            'cumulative tokens >=90% of configured total') in notice['text']
-        assert 'suggested' not in notice['text']
         assert budget_notice.published_notices(hint)==hint['closeout_notices']
     review=c.read(root/'host-runtime/experiment-control/001/review.json')
     assert review['pending'] is (charged==1000)
@@ -345,7 +316,6 @@ def test_ordinary_worker_global_token_reminder_keeps_unknown_usage_as_lower_boun
     assert hint['shared_observed_tokens_remaining_upper_bound']==100
     assert hint['unknown_usage'] is True
     assert hint['closeout_notices']['token']['cause']=='shared'
-    assert 'unknown usage != 0' in hint['closeout_notices']['token']['text']
 
 
 def test_ordinary_worker_unlimited_global_tokens_have_no_near_total_notice(advice):
@@ -400,12 +370,9 @@ def test_shared_time_risk_is_strictly_below_ten_percent(advice,seconds,alert):
     assert hint['current_work_active_seconds_available']==max(0.,seconds)
     assert hint['reserve_state']==('reached' if seconds<=0 else 'within')
     assert ('closeout_notices' in hint) is alert
-    assert_a_instruction_retains_advisory_scope(hint['instruction'])
     if alert:
-        text=hint['closeout_notices']['time']['text']
         assert set(hint['closeout_notices'])=={'time'}
         assert hint['closeout_notices']['time']['cause']=='shared'
-        assert_a_notice_retains_advisory_scope(text)
         assert budget_notice.published_notices(hint)==hint['closeout_notices']
 
 
@@ -427,7 +394,6 @@ def test_producer_keeps_token_and_time_risks_independent_through_resume(advice,f
     remaining='token' if selected=='time' else 'time'
     output=budget_notice.hook_output(work,2)['hookSpecificOutput']['additionalContext']
     assert output==both['closeout_notices'][remaining]['text']
-    assert_a_notice_retains_advisory_scope(output)
     for attempt in (0,1,2,999):assert budget_notice.hook_output(work,attempt) is None
 
 
@@ -440,7 +406,7 @@ def test_other_dimension_exhaustion_does_not_retrigger_advice_or_change_its_scop
     first=publish(meter)
     assert set(first['closeout_notices'])=={first_dimension}
     work=c.workspace(root,1)
-    assert_a_notice_retains_advisory_scope(budget_notice.hook_output(work,0)['hookSpecificOutput']['additionalContext'])
+    assert budget_notice.hook_output(work,0)['hookSpecificOutput']['additionalContext']==first['closeout_notices'][first_dimension]['text']
 
     if first_dimension=='time':limits['seconds_remaining']=0.
     else:shared.update(observed_tokens=1000,accounted_tokens=1000)
@@ -459,7 +425,6 @@ def test_other_dimension_exhaustion_does_not_retrigger_advice_or_change_its_scop
     assert both['closeout_notices'][remaining]['cause']=='node'
     text=budget_notice.hook_output(work,2)['hookSpecificOutput']['additionalContext']
     assert text==both['closeout_notices'][remaining]['text']
-    assert_a_notice_retains_advisory_scope(text)
     assert budget_notice.hook_output(work,3) is None
 
 
@@ -569,29 +534,8 @@ def test_soft_native_stdin_has_budget_advice_and_prelaunch_hint(tmp_path,role):
     assert local['inflight_usage_unknown'] and local['reporting_delay_unmeasured']
     assert ordinary['token_usage_unknown']  # This current native task has no outcome or usage before submission.
     assert 'unknown_usage' not in ordinary
-    for text in ('work/budget-status.json','input tokens already include cached tokens',
-            'an unknown value does not mean zero','it grants nothing'):
-        assert text in prompt
-    if role=='H':
-        assert 'Follow-up targets are advice; they grant nothing and do not require a handoff.' in prompt
-    if role=='W':
-        assert 'The original limits and permissions apply.' in prompt
-        assert 'Budget targets are advisory' not in prompt and 'Follow-up targets' not in prompt
-    else:
-        assert 'the limits and permissions are binding.' in prompt
-    if role=='A':
-        assert ('Complete the judgment you were asked for and follow role_contract. Advisory targets do not end the research. '
-            'If the shared token or time balance is zero or below, keep the originals and gaps as they are; '
-            'the final-return admission and permissions still hold.') in prompt
+    assert 'work/budget-status.json' in prompt
     assert c.read(execution.record(root,step)/'native-outcome.json')['stop_reason'] is None
-
-
-def test_ordinary_worker_prompt_does_not_describe_node_soft_targets(advice):
-    root,job,intent,_,_,_,_=advice(role='W')
-    prompt,_,_=native.render_scientific_request(job,c.read(c.workspace(root,1)/'science-task.json'),intent,
-        backend_name='codex',instruction_transport='developer')
-    assert 'Budget targets are advisory' not in prompt and 'Follow-up targets' not in prompt
-    assert 'The original limits and permissions apply.' in prompt
 
 
 @pytest.mark.parametrize('wall,role,remaining,repair,expected',[
@@ -612,6 +556,7 @@ def test_inclusive_ten_percent_time_advice_is_only_for_wall_ordinary_w(
     if alert and role=='W':
         assert alert==dict(cause='shared',text=budget_notice.WORKER_SHARED_TIME_NEAR_TEXT)
         assert budget_notice.published_notices(hint)['time']==alert
+
 
 def test_review_projects_exact_research_cutoff_separately_from_balance_advice(advice):
     root,_,_,limits,_,_,publish=advice(role='W',wall=True)

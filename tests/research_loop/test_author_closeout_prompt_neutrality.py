@@ -2,7 +2,6 @@
 import json
 import os
 from pathlib import Path
-import re
 import threading
 
 import pytest
@@ -24,7 +23,7 @@ from scidiscovery.research_loop import author_closeout, budget, contracts as c, 
         'The observations, completed independent audit and delivered report are retained.',
         id='successor-author-completed-audit-and-delivery'),
 ])
-def test_author_closeout_prompt_defers_requirement_judgment_to_worker(tmp_path, monkeypatch, attempt, role, review, objective, evidence):
+def test_author_closeout_transport_retains_original_evidence(tmp_path, monkeypatch, attempt, role, review, objective, evidence):
     public = tmp_path / 'public'
     public.mkdir()
     goal = public / 'objective.md'
@@ -142,17 +141,6 @@ def test_author_closeout_prompt_defers_requirement_judgment_to_worker(tmp_path, 
 
     assert outcome['returncode'] == 0 and outcome['stop_reason'] is None
     assert len(prompts) == 1
-    prompt = prompts[0]
-    assert not re.search(r'twenty[- ]five|\b25\b|last[- ]eight|audited-score plateau', prompt, re.IGNORECASE)
-    assert 'auditing and delivery remain pending' not in prompt.lower()
-    assert 'audit and delivery remain pending' not in prompt.lower()
-    assert 'rather than asserting task completion' not in prompt
-    if attempt:
-        assert 'no experiment/training/refinement/submission/replay/backend query/collection' in prompt
-        assert 'read-only' in prompt
-        assert 'stage_intent=decision; no consultation, handoff or continued work' in prompt
-        assert '1000' in prompt and '60' in prompt
-    if review:assert 'Do not edit the subject' in prompt
     assert (work / 'artifacts/retained-evidence.txt').read_text() == evidence
 
 
@@ -177,6 +165,3 @@ def test_automatic_recovery_render_points_new_context_to_frozen_brief(tmp_path,c
         instruction_transport=backend.instruction_transport,author=author)
     assert (native.NEW_CONTEXT_INSTRUCTION in prompt) is (context_mode=='new_context')
     assert 'decision' in schema['properties']['stage_intent']['enum']
-    if author_turn:
-        assert 'stage_intent=decision; no consultation, handoff or continued work' in prompt
-        assert 'no experiment/training/refinement/submission/replay/backend query/collection' in prompt

@@ -33,7 +33,7 @@ def test_advice_has_no_foreground_task_or_material_selection_authority(tmp_path)
         scientific_result='No material reasoning issue was found; the advice imposes no new constraints.')
     route=controller._route(root,2,'A',answer,assessor,None,1)
     assert route.role=='W' and 'BAN BROAD' not in route.instruction
-    assert 'focus' not in route.instruction and 'original objective' in route.instruction
+    assert 'focus' not in route.instruction
     successor=next_job(root,route,3)
     assert all(row in successor['direct_materials'] for row in retained)
     assert correction.project(root)['counters']==dict(no_progress=0,unknown=0)
@@ -62,7 +62,7 @@ def test_explicit_operational_review_merges_exact_w_consultation_and_charges_onc
     assert c.build_job(root,2,'A',list(selected.parents),instruction=selected.instruction,evidence_return=selected.evidence_return,supervision_request=frozen)==assessor
     assert accepted_budget.read(root)['search']['supervision']==state
     resumed=controller._route(root,2,'A',response,assessor,None,1)
-    assert resumed.role=='W' and 'original objective' in resumed.instruction
+    assert resumed.role=='W'
     assert controller._supervision_route(2,response,resumed,facts=controller._supervision_facts(root,c.settings(root)),source_job=assessor)[0]==resumed
 
 
@@ -70,7 +70,8 @@ def test_separate_current_final_contract_keeps_its_actions(tmp_path):
     final=dict(role='A',step=2,research_strategy_version=3,advisory_scope_version=1,
         evidence_return=delivery_review.make('delivery_review',1,0))
     assert not guidance.advisory_assessment(final)
-    assert c.result_schema('A',**c.response_options(final))['properties']['next_action']['enum']==['deliver','finish','continue_w']
+    assert c.result_schema('A',**c.response_options(final))['properties']['next_action']['enum']==[
+        'deliver','finish','resume_research','continue_w']
     assert not guidance.advisory_assessment(dict(final,evidence_return=None,formal_review=dict(version=1)))
 
 

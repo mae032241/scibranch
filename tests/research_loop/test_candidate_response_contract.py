@@ -112,7 +112,8 @@ def test_invalid_explicit_implementation_selection_cannot_inherit_a_previous_cho
         raw_ref=c.file_ref(record/'science-output.json')))
     inventory=c.accept_current_inventory(scene,4)
     assert inventory.selected_inputs==[]
-    assert inventory.selection_diagnostics==[dict(code='implementation_unresolved',subject='unparseable explicit selection')]
+    assert [set(item) for item in inventory.selection_diagnostics]==[{'code','subject'}]
+    assert [item['code'] for item in inventory.selection_diagnostics]==['implementation_unresolved']
     consumed=native.usage(scene)
     with pytest.raises(OutputRepairRequired,match='implementation_selection'):
         c.seal_result_from_inventory(scene,4,inventory=inventory)

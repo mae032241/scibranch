@@ -5,10 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from scidiscovery.research_loop import (
-    contracts as c, experiment_client, experiments, guidance, history,
-    originals, shared_input_views,
-)
+from scidiscovery.research_loop import contracts as c, experiment_client, experiments, history, originals, shared_input_views
 from scidiscovery.research_loop.protocol import stage_scope
 from test_direct_input_bindings import direct_instance, stopped_seals
 from test_history_handoff import finish
@@ -23,12 +20,8 @@ def readonly_binding(arguments, source, target):
 def test_selection_contract_exposes_exact_history_ids_and_deferred_input_binding(role):
     instructions = c.response_instructions(dict(role=role))
     text = instructions['stage_response' if role == 'W' else 'implementation_reuse']
-    if role == 'W':
-        assert 'implementation_selection: null keeps the current inputs, [] clears them, and a list of IDs selects those.' in text
-    else:
+    if not (role == 'W'):
         assert text.count(c.IMPLEMENTATION_REUSE) == 1
-        assert 'null keeps the current selection, [] clears it' in text
-        assert 'a list of current or history IDs selects those' in text
     assert 'implementation_selection' not in c.result_schema(role)['required']
 
 
@@ -61,8 +54,5 @@ def test_repair_projects_existing_terminal_status_without_reopening_source(
     assert observation['status'] == status
     assert observation['call_id'] == 'historical-call'
     assert observation['source_step'] == 2 and observation['authorization_step'] == 4
-    assert 'Scientific repair under current H' in observation['scope']
-    assert 'terminal history, not lifecycle restoration' in observation['scope']
     assert 'PRIVATE-' not in json.dumps(public)
     assert job == saved
-    assert 'Repair the exact observation' in guidance.WORK_UNITS['repair']

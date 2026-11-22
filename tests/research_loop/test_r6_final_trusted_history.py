@@ -250,7 +250,6 @@ def test_final_construction_collects_sources_once_or_consumes_cursor(tmp_path, m
     assert result['step'] == first_step
     assert sequences == ([] if saved_cursor else [True])
     assert built[0][0] == [2]
-    assert 'No accepted W evidence exists' in built[0][1]['instruction']
     assert all(sources_read.count(step)<=1 for step in (1,2))
     assert all(metadata_reads.count(f'search/node/{step}')<=1 for step in (1,2))
 

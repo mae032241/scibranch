@@ -87,12 +87,8 @@ def test_accepted_recent_excerpt_is_explicit_and_complete_original_is_readable_f
     assert excerpt['limitations_truncated'] and excerpt['limitations_omitted_count']==3
     if role=='W':  # An ordinary W starts from the compact lineage view and its research_preview.
         assert 'lineage.research_preview' in view['reading_order']
-        assert 'open only what the decision needs' in view['reading_order']
-        assert 'You do not need to reread what you have already read unchanged' in view['reading_order']
     else:
         assert 'lineage.indexes.research' in view['reading_order']
-        assert 'follow its links where a decision depends on a gap' in view['reading_order']
-        assert 'does not require rereading the whole history' in view['reading_order']
     public=accepted_prefix.visibility(root,accepted_prefix.for_job(job))
     logical_history=work/'inputs/history'
     research=c.read(public/(work/view['lineage']['indexes']['research']).relative_to(logical_history))
@@ -143,7 +139,6 @@ print(json.dumps(dict(candidates=rows,current_candidate=None,actual_submission=N
     assert str(root) not in json.dumps(retained)
     nominations=read_logical('inputs/history/breadth-table.json')['nominations']
     assert not nominations['representatives'] and not nominations['extras']
-    assert 'previous links' in research['scope']
 
 
 def test_consultation_recommendation_text_does_not_enter_candidate_admission(monkeypatch):

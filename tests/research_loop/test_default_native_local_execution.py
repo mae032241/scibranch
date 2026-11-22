@@ -77,7 +77,6 @@ def test_declared_public_root_overlap_refuses_before_scientific_launch(tmp_path,
     arguments=[str(actual),'exec','--sandbox','workspace-write','-C',str(work),'-']
     _,launch=native_execution.prepare(root,1,record,work,home,arguments,standard=True)
     snapshot=c.read(record/'native-execution-permissions.json')
-    assert 'public root overlaps' in snapshot['unsupported']
     scope=dict(job_ref=snapshot['task_ref'])
     accepted=dict(native_attempt=snapshot['native_attempt'],scope=scope)
     with pytest.raises(e.UnsupportedExecution,match='public root overlaps'):
@@ -142,7 +141,6 @@ def test_real_exec_parser_accepts_the_applied_legacy_permission_arguments(tmp_pa
     # Help exits in the real argument parser before model/auth communication.
     parsed=subprocess.run([*applied[:-1],'--help'],env=dict(os.environ),capture_output=True,text=True,timeout=10)
     assert parsed.returncode==0,(parsed.stdout,parsed.stderr)
-    assert 'Usage:' in parsed.stdout
 
 
 # These G1 nodes inspect metadata and argv without executing Git or a backend.

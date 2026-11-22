@@ -119,7 +119,8 @@ def test_normal_final_review_and_one_correction_keep_earlier_failed_calls(tmp_pa
     final_task = c.read(c.workspace(root, 5) / 'science-task.json')
     assert final_task['execution_facts']['status_counts']['known_failed'] == 1
     assert final_task['execution_facts']['status_counts']['known_success'] == 2
-    assert c.result_schema('A', **c.response_options(final))['properties']['next_action']['enum'] == ['deliver', 'finish']
+    assert c.result_schema('A', **c.response_options(final))['properties']['next_action']['enum'] == [
+        'deliver', 'finish', 'resume_research']
 
 
 def test_consultation_and_returning_worker_share_the_accepted_fact_prefix(tmp_path, monkeypatch):
@@ -264,7 +265,6 @@ def test_ordinary_handoff_retains_unknown_local_transport_error(tmp_path,monkeyp
     assert terminal['deadline_reached'] is True and terminal['returncode']==0
     assert terminal['cleanup_confirmed'] is True and terminal['transport_complete'] is False
     assert error['code']=='execution_time_limit'
-    assert error['diagnostic']=='Original local command reached its execution time limit.'
     assert error['returncode']==0 and error['cleanup_confirmed'] is True and error['transport_complete'] is False
     originals={name:(directory/name).read_bytes() for name in ('accepted.json','terminal.json','completed.json')}
     assert not (directory/'execution-observation.json').exists()

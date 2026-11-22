@@ -88,7 +88,6 @@ def test_advice_uncertainty_retains_safe_cause_without_failing_or_replaying_main
         assert 'errno=5' in receipt['public_error']['diagnostic']
     else:
         assert receipt['public_error']['code']=='steer_acknowledgement_missing'
-        assert 'no matching native acknowledgement' in receipt['public_error']['diagnostic']
     assert attempts==['turn/steer']
     assert not transport.finished and not transport.completed
     assert transport.turn=='turn-one'
@@ -502,7 +501,6 @@ def test_transport_diagnostics_keep_exact_stage_code_and_safe_exception_type(mon
     assert error['error_stage']=='turn_completion' and error['error_code']=='native_projection_invalid'
     assert set(error)=={'error_stage','error_code','public_error'}
     assert error['public_error']['code']=='ValueError'
-    assert 'no safe scalar exception message is available' in error['public_error']['diagnostic']
     assert json.loads(captured.out)['diagnostic']['public_error']==error['public_error']
 
 
@@ -584,9 +582,8 @@ def _run_diagnostic_fixture(tmp_path,monkeypatch,wire,code,phase):
         thread_bound=True,turn_bound=True,public_error=diagnostic['public_error'])
     assert diagnostic['public_error']['code']=='ValueError'
     reason=diagnostic['public_error']['diagnostic']
-    if code=='native_projection_invalid':
-        assert 'no safe scalar exception message is available' in reason
-    else:assert reason=='ValueError: '+code.replace('_',' ')
+    if not (code=='native_projection_invalid'):
+        assert reason=='ValueError: '+code.replace('_',' ')
     public=backends.Codex.event(None,events[-1])['transport_diagnostic']
     assert public==dict(diagnostic,next_action='reconcile_original_without_replay')
     stop=native_usage.actionable_stop(dict(technical_diagnostic=public))

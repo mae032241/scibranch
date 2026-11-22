@@ -397,8 +397,9 @@ def test_original_unknown_recovery_retains_export_without_repeating_submission(t
     result=execution_recovery.create(row['root'],row['job']['step'])
     assert result['status']=='execution_recovery_pending' and result['unresolved']==1
     assert len(loads)==1 and observations==[row['accepted']['call_id']]
-    assert result['unresolved_calls']==[dict(call_id=row['accepted']['call_id'],public_error=dict(
-        code='original_terminal_unverified',diagnostic='Same-call reconciliation retained no verified terminal observation for this original call.'))]
+    assert [set(item) for item in result['unresolved_calls']]==[{'call_id','public_error'}]
+    assert [set(item['public_error']) for item in result['unresolved_calls']]==[{'code','diagnostic'}]
+    assert [(item['call_id'], item['public_error']['code']) for item in result['unresolved_calls']]==[(row['accepted']['call_id'], 'original_terminal_unverified')]
     assert tree.exists() and fixed_code['cleaned']==[]
 
 

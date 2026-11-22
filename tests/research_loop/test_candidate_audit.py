@@ -129,7 +129,6 @@ def test_unknown_audit_returns_cause_to_next_a_without_replaying_original(tmp_pa
         assert successor['source_cutoff']==2
         assert successor['history']['prefix']['cutoff']==3
         assert successor['delivery_sources']==job['delivery_sources']
-        assert 'original audit response was not received' in successor['instruction']
         packet=c.read(c.workspace(root,4)/'science-task.json')
         assert 'TimeoutError' in json.dumps(packet)
         assert packet['candidate_audit']['qualification']=='not_completed'
