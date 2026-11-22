@@ -285,9 +285,10 @@ def test_nested_required_file_and_authorized_helpers_preserve_bytes_and_exec_bit
     ('amr-poisson-optimize', 'solver/amr_poisson3d.py', 'solver/geom3d.py'),
     ('finite-free-stam', 'FiniteFree/Goal.lean', 'FiniteFree/Defs.lean'),
 ])
-def test_helper_roots_protect_declared_immutable_originals(entry, tmp_path, profile, required, forbidden):
+@pytest.mark.parametrize('suffix',['','/child.py'],ids=['original','descendant'])
+def test_helper_roots_protect_declared_immutable_originals(entry, tmp_path, profile, required, forbidden, suffix):
     artifact = tmp_path / 'invalid.tar'
-    artifact.write_bytes(_tar_bytes([(required, b'authored\n'), (forbidden, b'forbidden\n')]))
+    artifact.write_bytes(_tar_bytes([(required, b'authored\n'), (forbidden+suffix, b'forbidden\n')]))
     destination = tmp_path / 'selected'
     with pytest.raises(ValueError, match='immutable task original'):
         entry.bundle_delivery_files(artifact, profile, destination)
@@ -368,7 +369,7 @@ def test_host_run_downloads_only_explicit_public_files_and_uploads_confirmed_del
                 assert not uploads
             else:
                 assert readable and argv[7] == 'chmod a+r -- "$@"'
-                assert argv[9:] == [uploads[-1][0]]
+                assert argv[9:] == [original for original, _ in uploads]
         else:
             assert argv[1] in {'config-check', 'prepare'}
             config = tomllib.loads(Path(argv[3]).read_text())
@@ -413,5 +414,5 @@ def test_host_run_downloads_only_explicit_public_files_and_uploads_confirmed_del
     assert len(uploads) == len(payloads)
     assert (agent.private_root / 'objective.md').read_text() == objective
     assert (agent.private_root / 'navigation.md').read_text() == entry.task_navigation(profile)
-    expected_docker = 1 + len(payloads) if readable else (1 if len(payloads) > 1 else 0)
+    expected_docker = 2 if readable else (1 if len(payloads) > 1 else 0)
     assert sum(argv[0] == 'docker' for argv in commands) == expected_docker

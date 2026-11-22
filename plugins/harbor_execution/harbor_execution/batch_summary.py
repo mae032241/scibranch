@@ -14,7 +14,8 @@ CSV_FIELDS = ('group', 'case', 'trial_name', 'status', 'scientific_reward',
               'output_tokens', 'total_tokens', 'usage_status', 'usage_source',
               'research_seconds', 'research_time_source', 'trial_seconds',
               'runner_seconds', 'shell_returncode', 'native_first_task_ready',
-              'result_path', 'stdout_log', 'config_path', 'max_tokens', 'max_seconds')
+              'result_path', 'stdout_log', 'config_path', 'max_tokens', 'max_seconds',
+              'original_work', 'verifier_status', 'verifier_infra_exception')
 
 
 def read_json(path):
@@ -65,17 +66,29 @@ def initial_row(job):
     return row
 
 
-def summarize(job, terminal):
+def summarize(job, terminal, *, records=None):
+    """Summarize a call, or only supplied verified records for an older seal.
+
+    An absent supplied record is unknown, rather than evidence of absence.
+    """
+    def record(key, path):
+        if records is None:
+            return read_json(path)
+        value = records.get(key)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
     row = initial_row(job)
-    row.update(status='infra_error', shell_returncode=terminal.get('returncode'),
-               runner_seconds=terminal.get('runner_seconds'))
+    row.update(status='infra_error', shell_returncode=(terminal or {}).get('returncode'),
+               runner_seconds=(terminal or {}).get('runner_seconds'))
     failures = []
-    if terminal.get('outer_interrupted'):
+    if terminal and terminal.get('outer_interrupted'):
         failures.append(dict(exception_type='OuterInterruption', exception_message='Original trial state requires manual same-call reconciliation; no retry.'))
-    if terminal.get('returncode') != 0:
+    if terminal is not None and terminal.get('returncode') != 0:
         failures.append(dict(exception_type='HarborProcessError', exception_message='Harbor launcher did not exit with code zero.'))
     try:
-        result = read_json(job['result_path'])
+        result = record('result', job['result_path'])
         if result.get('trial_name') != job['trial_name'] or not result.get('finished_at'):
             raise ValueError('Original Harbor result lacks the exact completed trial identity')
         if result.get('exception_info'):
@@ -100,7 +113,11 @@ def summarize(job, terminal):
         pass
     elif job['group'] == 'native':
         try:
-            ready = read_json(trial_root / 'agent/native-codex/task-first-ready.json')
+            ready = record('native_ready', trial_root / 'agent/native-codex/task-first-ready.json')
+            if ready is None and records is not None:
+                row['infra_exception'] = failures or None
+                row['status'] = 'infra_error' if failures else 'unknown'
+                return row
             admitted = (isinstance(ready, dict) and re.fullmatch(r'[0-9a-f]{32}', str(ready.get('call_id', '')))
                 and ready.get('server') == 'original_task' and ready.get('tool') == 'task_exec'
                 and ready.get('cleanup_confirmed') is True and type(ready.get('returncode')) is int
@@ -114,19 +131,39 @@ def summarize(job, terminal):
             failures.append(dict(exception_type='NativeAdmissionError', exception_message=str(error)))
     else:
         status_path = trial_root / 'agent/scidiscovery-host/final-status.json'
-        if status_path.is_file():
+        if records is not None or status_path.is_file():
             try:
-                status = read_json(status_path)
-                usage = status.get('usage', {})
-                original = {target: usage.get(source) for source, target in (
-                    ('input_tokens', 'n_input_tokens'), ('cached_input_tokens', 'n_cache_tokens'),
-                    ('output_tokens', 'n_output_tokens'))}
-                row.update(usage_fields(original, 'scidiscovery-host/final-status.json:usage'))
+                status = record('framework_status', status_path)
+                if status is not None:
+                    usage = status.get('usage', {})
+                    original = {target: usage.get(source) for source, target in (
+                        ('input_tokens', 'n_input_tokens'), ('cached_input_tokens', 'n_cache_tokens'),
+                        ('output_tokens', 'n_output_tokens'))}
+                    row.update(usage_fields(original, 'scidiscovery-host/final-status.json:usage'))
             except (OSError, ValueError, TypeError, AttributeError) as error:
                 failures.append(dict(exception_type='UsageRecordError', exception_message=str(error)))
     row['infra_exception'] = failures or None
     if not failures:
-        row['status'] = 'awaiting_verification' if job.get('defer_verification') else 'graded'
+        row['status'] = ('unknown' if terminal is None else
+            'awaiting_verification' if job.get('defer_verification') else 'graded')
+    return row
+
+
+def retain_original_work(row, original_work):
+    """Keep verifier success separate from the immutable work outcome."""
+    row.update(verifier_status=row['status'], verifier_infra_exception=row['infra_exception'],
+        original_work=original_work)
+    for key in ('input_tokens', 'cached_input_tokens', 'output_tokens', 'total_tokens',
+            'usage_status', 'usage_source', 'research_seconds', 'research_time_source',
+            'native_first_task_ready'):
+        row[key] = original_work.get(key)
+    row['infra_exception'] = [*(original_work.get('infra_exception') or []),
+        *(row['verifier_infra_exception'] or [])] or None
+    if row['status'] == 'graded':
+        if original_work['status'] == 'infra_error':
+            row['status'] = 'infra_error'
+        elif original_work['status'] != 'awaiting_verification':
+            row['status'] = 'original_work_unknown'
     return row
 
 

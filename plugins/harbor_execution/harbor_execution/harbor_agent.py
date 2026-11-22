@@ -292,7 +292,7 @@ def bundle_delivery_files(artifact, profile, destination, *, context=None):
                     or path.as_posix() != name or any(part in {"", ".", ".."} for part in name.split("/"))
                     or len(name.encode("utf-8")) > 4096):
                 raise ValueError("delivery TAR contains an invalid relative path")
-            if name in excluded:
+            if name in excluded or any(parent.as_posix() in excluded for parent in path.parents):
                 raise ValueError("delivery TAR contains an immutable task original")
             if exact_files is not None or roots:
                 allowed = (not item.isdir() and name in (exact_files or {}))
@@ -1108,11 +1108,11 @@ class SciDiscoveryHarborAgent(BaseAgent):
                     transport_timeout(120, total_only=True))
                 if deadline is not None:
                     transport_timeout(120)
-                if self.shape.get("readable_delivery"):
-                    await _command([*self.binding["docker_argv"], "exec", "--user", self.binding["user"],
-                        self.binding["container_id"], "/bin/sh", "-c", 'chmod a+r -- "$@"',
-                        "scid-delivery", original], timeout=transport_timeout(30))
-                    transport_timeout(30)
+            if self.shape.get("readable_delivery"):
+                await _command([*self.binding["docker_argv"], "exec", "--user", self.binding["user"],
+                    self.binding["container_id"], "/bin/sh", "-c", 'chmod a+r -- "$@"',
+                    "scid-delivery", *(original for _, original in files)], timeout=transport_timeout(30))
+                transport_timeout(30)
             completed = True
         try:
             if started_boot is None:

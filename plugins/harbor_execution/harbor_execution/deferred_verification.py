@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -13,7 +14,7 @@ from harbor.models.trial.config import ArtifactConfig, TrialConfig
 from harbor.trial.artifact_handler import artifact_host_path
 from harbor.trial.trial import Trial
 
-from .batch_summary import initial_row, publish_summary, read_json, summarize, write_json
+from .batch_summary import initial_row, publish_summary, read_json, retain_original_work, summarize, write_json
 
 
 class OriginalMissingError(ValueError):
@@ -32,7 +33,7 @@ def file_identity(path):
         raise OriginalChangedError('original is no longer a regular file: ' + str(path))
     try:
         with path.open('rb') as stream:
-            return dict(size_bytes=path.stat().st_size,
+            return dict(size_bytes=os.fstat(stream.fileno()).st_size,
                 sha256=hashlib.file_digest(stream, 'sha256').hexdigest())
     except FileNotFoundError as error:
         raise OriginalMissingError('original is missing: ' + str(path)) from error
@@ -86,7 +87,7 @@ def retained_entries(source, artifacts):
         for artifact in declarations(artifacts)]
 
 
-def seal_work(job):
+def seal_work(job, terminal):
     root, source = Path(job['case_root']), Path(job['result_path']).parent
     result = read_json(job['result_path'])
     call = read_json(root / 'original-call.json')
@@ -100,16 +101,26 @@ def seal_work(job):
     records += [source / name for name in ('config.json', 'result.json', 'artifacts/manifest.json')]
     records.append(Path(job['config'].task.path) / 'task.toml')
     files = {str(path): file_identity(path) for path in records}
+    # Admission and host usage are work evidence too. Freeze their exact bytes
+    # or their observed absence; a later verifier cannot replace those facts.
+    observations = {}
+    for path in (source / 'agent/native-codex/task-first-ready.json',
+            source / 'agent/scidiscovery-host/final-status.json'):
+        if path.exists() or path.is_symlink():
+            files[str(path)] = file_identity(path)
+        else:
+            observations[str(path)] = dict(kind='missing', scorable=False)
     for path, digest in job['original_inputs'].items():
         observed = file_identity(path)
         if observed['sha256'] != digest:
             raise OriginalChangedError('original input changed: ' + path)
         files[path] = observed
-    seal = dict(version=1, original_trial_id=call['trial_id'], original_trial_name=job['trial_name'],
+    seal = dict(version=2, original_trial_id=call['trial_id'], original_trial_name=job['trial_name'],
         batch_config_path=job['batch_config_path'], case=job['case'],
         work_source_hashes=job['work_source_hashes'],
         original_result=job['result_path'], original_cleanup=str(root / 'cleanup.json'),
-        files=files, artifacts=retained_entries(source, job['artifacts']),
+        files=files, work_observations=observations, work_terminal=terminal,
+        original_work=summarize(job, terminal), artifacts=retained_entries(source, job['artifacts']),
         manifest=read_json(source / 'artifacts/manifest.json'),
         config=json.loads(job['config'].model_dump_json()),
         roles={session: {**role, 'environment_dir': str(role['environment_dir'])}
@@ -125,9 +136,46 @@ def validate_originals(seal):
     for path, expected in seal['files'].items():
         if file_identity(path) != expected:
             raise OriginalChangedError('original bytes changed: ' + path)
+    for path, expected in seal.get('work_observations', {}).items():
+        if artifact_identity(path) != expected:
+            raise OriginalChangedError('original work observation changed: ' + path)
     for artifact in seal['artifacts']:
         if artifact_identity(artifact['retained_path']) != artifact['identity']:
             raise OriginalChangedError('original delivery changed: ' + artifact['retained_path'])
+
+
+def original_work_summary(seal):
+    if 'original_work' in seal:
+        return seal['original_work']
+    # Compatibility: only consult exact originals whose identities were frozen
+    # by the old seal. In particular, never invent a zero launcher return code
+    # or treat an unfrozen admission record as present or absent.
+    source = Path(seal['original_result']).parent
+    records = {'result': read_json(seal['original_result'])}
+    for key, path in (('native_ready', source / 'agent/native-codex/task-first-ready.json'),
+            ('framework_status', source / 'agent/scidiscovery-host/final-status.json')):
+        if str(path) in seal['files']:
+            records[key] = read_json(path)
+    terminal_path = str(Path(seal['job']['case_root']) / 'launcher-terminal.json')
+    terminal = read_json(terminal_path) if terminal_path in seal['files'] else None
+    return summarize(dict(seal['job'], defer_verification=True), terminal, records=records)
+
+
+def is_verified_empty_materialization(seal, item, observed):
+    """Accept only Harbor's exact manifest-declared missing-directory replay."""
+    from harbor.constants import MAIN_SERVICE_NAME
+    from harbor.models.task.artifacts import effective_artifact_service
+
+    if (item['identity'] != dict(kind='missing', scorable=False)
+            or observed != dict(kind='directory', entries=[], scorable=True)):
+        return False
+    artifact = ArtifactConfig(**item['declaration'])
+    destination = Path(item['retained_path']).relative_to(Path(seal['original_result']).parent).as_posix()
+    matching = [entry for entry in seal['manifest']
+        if entry['source'].rstrip('/') == artifact.source.rstrip('/')
+        and (entry.get('service') or MAIN_SERVICE_NAME) == effective_artifact_service(artifact)
+        and entry['destination'] == destination]
+    return bool(matching and matching[-1]['status'] == 'empty' and matching[-1]['type'] == 'directory')
 
 
 def bind_regrade_source(trial, job):
@@ -170,12 +218,12 @@ def bind_regrade_source(trial, job):
             artifact = ArtifactConfig(**item['declaration'])
             original = Path(item['retained_path'])
             target = artifact_host_path(self.paths.artifacts_dir, artifact)
+            if artifact_identity(original) != item['identity']:
+                raise OriginalChangedError('original delivery changed before seeding: ' + str(original))
             if item['identity']['kind'] == 'missing':
                 continue  # Harbor coverage owns the honest empty/failed decision.
             if not item['identity']['scorable']:
                 raise ValueError('declared delivery contains unsupported links or special files: ' + artifact.source)
-            if artifact_identity(original) != item['identity']:
-                raise OriginalChangedError('original delivery changed before seeding: ' + str(original))
             target.parent.mkdir(parents=True, exist_ok=True)
             refused = copy_via_tar(original, target.parent)
             if refused or artifact_identity(target) != item['identity']:
@@ -209,13 +257,18 @@ async def score_case(config_path, case_id, launch):
         original_seal=str(original_root / 'deferred-seal.json'), native_agent_started=False,
         no_automatic_retry=True, no_automatic_resubmission=True)
     write_json(root / 'score-receipt.json', receipt)
-    job, terminal = None, None
+    job, terminal, work = None, None, None
     try:
-        seal = read_json(original_root / 'deferred-seal.json')
+        try:
+            seal = read_json(original_root / 'deferred-seal.json')
+        except FileNotFoundError as error:
+            raise OriginalMissingError('original deferred seal is missing') from error
         if (seal['batch_config_path'] != str(Path(config_path).resolve()) or seal['case'] != case_id
                 or seal['original_trial_name'] != cases[0]['trial_name']):
             raise OriginalChangedError('score selection differs from the sealed exact original')
         validate_originals(seal)
+        work = original_work_summary(seal)
+        receipt['original_work'] = work
         original = TrialConfig.model_validate(seal['config'])
         name = 'score-' + hashlib.sha256((seal['original_trial_id'] + ':' + case_id).encode()).hexdigest()[:24]
         config = original.model_copy(deep=True, update=dict(trial_name=name, trials_dir=root / 'trials',
@@ -246,17 +299,22 @@ async def score_case(config_path, case_id, launch):
         terminal = await launch(job)
         write_json(root / 'launcher-terminal.json', terminal)
         validate_originals(seal)
-        row = summarize(job, terminal)
+        row = retain_original_work(summarize(job, terminal), work)
         receipt.update(status=row['status'], score_result=job['result_path'],
             original_result=seal['original_result'], original_trial_id=seal['original_trial_id'],
-            scientific_reward=row['scientific_reward'], infra_exception=row['infra_exception'])
+            scientific_reward=row['scientific_reward'], infra_exception=row['infra_exception'],
+            verifier_status=row['verifier_status'], verifier_infra_exception=row['verifier_infra_exception'])
     except BaseException as error:
-        receipt.update(status='original_missing' if isinstance(error, (OriginalMissingError, FileNotFoundError)) else
+        receipt.update(status='original_missing' if isinstance(error, OriginalMissingError) else
             'original_changed' if isinstance(error, OriginalChangedError) else 'unscorable',
             exception_type=type(error).__name__, exception_message=str(error))
         row = initial_row(job) if job else dict(case=case_id, status=receipt['status'])
         row.update(status=receipt['status'], infra_exception=[dict(
             exception_type=type(error).__name__, exception_message=str(error))])
+        if work is not None:
+            retain_original_work(row, work)
+        receipt.update(infra_exception=row['infra_exception'], verifier_status=row.get('verifier_status'),
+            verifier_infra_exception=row.get('verifier_infra_exception'))
         if not isinstance(error, Exception):
             receipt['status'] = 'interrupted_requires_reconciliation'
             raise
@@ -289,4 +347,4 @@ async def score_case(config_path, case_id, launch):
         publish_summary(root, [row])
     write_json(original_root / 'score-summary.json', dict(version=1, cases=[row], receipt=str(root / 'score-receipt.json')))
     print(json.dumps(receipt, indent=2))
-    return 0 if receipt['status'] == 'graded' else 1
+    return 0 if receipt.get('verifier_status') == 'graded' else 1

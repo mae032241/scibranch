@@ -305,12 +305,16 @@ def bind_artifact_receipt(trial, job):
             else:
                 entry['status'] = 'missing' if not retained.exists() else 'not_a_regular_file'
             if job.get('score'):
-                from .deferred_verification import artifact_identity, OriginalChangedError
+                from .deferred_verification import (
+                    artifact_identity, is_verified_empty_materialization, OriginalChangedError)
                 entry['identity'] = artifact_identity(retained)
-                expected = next(item['identity'] for item in job['source_seal']['artifacts']
+                sealed = next(item for item in job['source_seal']['artifacts']
                     if item['declaration'] == artifact.model_dump(mode='json'))
+                expected = sealed['identity']
                 if entry['identity'] != expected:
-                    raise OriginalChangedError('seeded delivery differs before original upload: ' + artifact.source)
+                    if not is_verified_empty_materialization(job['source_seal'], sealed, entry['identity']):
+                        raise OriginalChangedError('seeded delivery differs before original upload: ' + artifact.source)
+                    entry.update(original_identity=expected, materialization='verified_manifest_empty_directory')
             entries.append(entry)
         receipt = dict(trial_id=str(trial.id), target_session=verifier_session,
             status='claimed_before_original_upload', entries=entries, receiver_hash_checked=False)
@@ -425,15 +429,16 @@ async def launch_case(job):
                 caught.cleanup_confirmed = True
             except AttributeError:
                 pass
+    terminal = dict(returncode=0 if result is not None else None, runner_seconds=time.monotonic() - started,
+        outer_interrupted=False)
     if job.get('defer_verification') and not job.get('score'):
         from .deferred_verification import seal_work
         try:
-            seal_work(job)
+            seal_work(job, terminal)
         except Exception as error:
             error.cleanup_confirmed = True
             raise
-    return dict(returncode=0 if result is not None else None, runner_seconds=time.monotonic() - started,
-                outer_interrupted=False)
+    return terminal
 
 
 def _job_conflict_keys(job):
