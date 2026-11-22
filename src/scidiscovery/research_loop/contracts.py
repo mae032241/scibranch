@@ -451,12 +451,13 @@ def response_instructions(job):
     if scoped is not None and scoped['kind']=='delivery_review':
         fields['delivery_selection']=('deliver accepts one exact existing candidate: give candidate_recommendation and your rationale. '
             'finish declines every candidate: give no recommendation and state the limits truthfully. '
-            'resume_research returns to ordinary W research within the remaining original budget for any feasible worthwhile work '
-            'beyond one permitted check, even a single material gap needing broader research, a new mechanism, iterative methods, '
-            'evidence or implementation, or H/A/E. Multiple separately actionable gaps needing separate work are an example. '
+            'When worthwhile material work remains within the original remaining budget and permissions, prefer resume_research. '
+            'Use it for broader or iterative investigation, a new mechanism, or consultation, even for one material gap. '
+            'It returns to ordinary W research. '
             'W chooses directions and methods. '
             'Give decision_request {decision: candidate|mechanism|compliance, question, change_criterion} with a nonblank question and change_criterion. '
-            +('continue_w asks W, once only, for one bounded focused check addressing a material objective or evidence gap: give '
+            +('continue_w asks W, once only, for one bounded discriminating check within the existing correction scope '
+              'that can settle a material uncertainty or explicitly determine the next candidate or research choice: give '
               'the same decision_request shape. W chooses the methods.' if scoped['corrections_used']==0 else
               'The one bounded correction has been used; worthwhile work remaining requires resume_research.'))
     elif scoped is not None:

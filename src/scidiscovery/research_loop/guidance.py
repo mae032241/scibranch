@@ -278,11 +278,11 @@ def resume_research(step, request, instruction):
 
 
 def delivery_reassessment(instruction):
-    return ('W has reported on the bounded check you requested. Assess the exact retained originals against your '
-        'requested criterion for resolving the gap, showing material progress, or changing the next research step '
-        'or supported candidate. '
-        'No further bounded correction can be requested; resume_research returns to ordinary research within '
-        'the remaining original budget. '+instruction)
+    return ('W has reported on the bounded check you requested. First assess the exact retained originals against '
+        'your requested criterion, then independently reassess the original objectives and remaining material gaps. '
+        'A negative result applies to the variant and conditions actually tested. '
+        'If feasible worthwhile material work remains within the remaining original budget and permissions, '
+        'choose resume_research to return to ordinary research. No further bounded correction can be requested. '+instruction)
 
 
 def pre_delivery_assessment(instruction, *, ordinary_request=False):

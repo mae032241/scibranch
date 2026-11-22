@@ -197,13 +197,14 @@ profiling/optimization that meet those conditions. That same A
 may accept exact `deliver`, reject every candidate with `finish` and no
 recommendation, request one bounded discriminating check within the existing
 correction scope with `continue_w`, or return to ordinary W research with
-`resume_research`. One bounded focused check may address related doubts, read
+`resume_research`. Choose `continue_w` only when that check can settle a material
+uncertainty or explicitly determine the next candidate or research choice.
+One bounded focused check may address related doubts, read
 retained evidence and use only already-frozen active mechanisms, without new
 declarations or H/A/E consultations. An empty eligible set only prevents new
-managed execution. Use `resume_research` for any feasible worthwhile work beyond
-that single permitted check, even a single material gap needing broader research,
-a new mechanism, iterative methods, evidence or implementation, or H/A/E. Multiple
-separately actionable gaps needing separate work are an example. Used correction
+managed execution. When worthwhile material work remains within the original
+remaining budget and permissions, prefer `resume_research`. Use it for broader or
+iterative investigation, a new mechanism, or consultation, even for one material gap. Used correction
 with worthwhile work remaining also requires `resume_research`. Both
 further-work actions require a meaningful `scientific_result` and a concrete
 `decision_request` with a nonblank question for the next work. Its
@@ -211,7 +212,11 @@ further-work actions require a meaningful `scientific_result` and a concrete
 or change the next research step or supported candidate; it need not reverse a
 deliver-versus-finish decision. The generated pre-delivery question defers action
 descriptions to `delivery_selection`; W receives the exact requested criterion,
-and reassessment applies it to the retained originals. `resume_research` remains available before or after
+and reassessment first applies it to the retained originals, then independently
+reassesses the original objectives and remaining material gaps. A negative result
+applies to the variant and conditions actually tested; feasible worthwhile
+material work remaining within the original budget and permissions calls for
+`resume_research`. `resume_research` remains available before or after
 the one correction; it does not bind W to one gap or a prescribed method.
 Multiple blocked gaps alone do not warrant reopening research. The
 ordinary W can choose directions and H/A/E consultations, and request a fresh
