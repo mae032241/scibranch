@@ -426,6 +426,8 @@ def _shared_view_context(root, job, intent, limits, *, final_return=None, author
     if final_return is not None:
         policy=control_budget.node_limits(root,job)
         seconds=min(seconds,policy['max_seconds']-control_budget._node_duration(root,job,intent,limits))
+        if limits.get('final_wall_seconds_remaining') is not None:
+            seconds=min(seconds,limits['final_wall_seconds_remaining'])
     if author_permit is not None:
         start_seconds=(intent['budget_slice']['previous_seconds']
             if author_start_seconds is None else author_start_seconds)
@@ -748,6 +750,7 @@ def run_native(root: Path, step: int, attempt=0):
         if attempt else intent['task_ref']))
     closeout_preparation_seconds=(control_budget.closeout_state(root)['begin']['preparation_seconds']
         if job.get('purpose')=='closeout' else None)
+    final_deadline=control_budget.final_wall_deadline(root,final_return,settings)
     def advice_cut():
         # This invocation already owns its live meter. Load one accepted head
         # and pass that same cut to the budget and advice consumers.
@@ -761,6 +764,9 @@ def run_native(root: Path, step: int, attempt=0):
         shared=accepted_budget.usage_from_facts(head,
             job_rows=accepted_budget.load_usage_rows(head),current_native=live)
         cut=control_budget._snapshot(root,head.base,accepted_budget.AcceptedEvents(head),sample_stamp=stamp)
+        if final_deadline is not None:
+            cut['final_wall_seconds_remaining']=(max(0.,final_deadline['at_boottime']-stamp['at_boottime'])
+                if final_deadline['boot_id']==stamp['boot_id'] else 0.)
         research_investment=None
         if job['role']=='W' and not is_author and job.get('research_strategy_version')==3 and experiment_config is not None:
             from . import experiment_client, worker_research
@@ -821,6 +827,10 @@ def run_native(root: Path, step: int, attempt=0):
             # all shared limits; this fresh intent alone is not missing usage.
             limits,advice_facts=advice_cut()
             latest=advice_facts['shared']
+            author_expires_first = False
+            if is_author and limits.get('wall_deadline_bounded'):
+                elapsed = control_budget._node_duration(root,job,intent,limits) - author_start_seconds
+                author_expires_first = permit['max_seconds'] - elapsed < limits['seconds_remaining']
             stop = ('wall_limit' if final_return is None and budget_limits.reached(limits['seconds_remaining']) else
                     'usage_unknown' if control_budget.final_a_usage_unknown(final_return, latest, ignore_step=step) else
                     'token_limit' if final_return is None and budget_limits.reached(budget_limits.remaining(
@@ -893,8 +903,21 @@ def run_native(root: Path, step: int, attempt=0):
             context_observation=backend.snapshot_observation(live_meter)
             if observe_interrupt():
                 raise _OperatorInterrupt('Operator interrupted this exact original before native submission')
-            launch_started = True
             with shared_input_views.popen_arguments(args) as (launch_args, pass_fds):
+                if settings.get('wall_deadline') is not None:
+                    # Readonly preparation and hook preflight can cross a hard
+                    # boundary after initial admission. This attempt still owns
+                    # positive non-submission until the actual Popen below.
+                    limits,_=advice_cut()
+                    cutoff_reason=(control_budget.exploration_stop(root,job,limits) if final_return is None else
+                        'node_slice_time_limit' if budget_limits.reached(limits.get('final_wall_seconds_remaining')) else None)
+                    if is_author:
+                        elapsed=control_budget._node_duration(root,job,intent,limits)-author_start_seconds
+                        if elapsed>=permit['max_seconds'] and (cutoff_reason is None or author_expires_first):
+                            cutoff_reason='author_closeout_wall_limit'
+                    if cutoff_reason:
+                        raise control_budget.NodeBudgetUnavailable(cutoff_reason)
+                launch_started = True
                 try:
                     process = subprocess.Popen(launch_args, cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                                stderr=err, env=env, start_new_session=True, pass_fds=pass_fds)
@@ -1040,13 +1063,16 @@ def run_native(root: Path, step: int, attempt=0):
                     # Pause is a next-node barrier. Accepted work can finish and
                     # seal; it must not become an unknown submission on resume.
                     limits,advice_facts=advice_cut()
-                    if final_return is None:
-                        stop = stop or control_budget.exploration_stop(root, job, limits)
-                    stop = stop or control_budget.stop_node(root, job, intent, limits, meter)
+                    author_stop = None
                     if is_author:
                         elapsed=control_budget._node_duration(root,job,intent,limits)-author_start_seconds
                         if elapsed>=permit['max_seconds']:
-                            stop=stop or 'author_closeout_wall_limit'
+                            author_stop='author_closeout_wall_limit'
+                    if author_expires_first:
+                        stop = stop or author_stop
+                    if final_return is None:
+                        stop = stop or control_budget.exploration_stop(root, job, limits)
+                    stop = stop or control_budget.stop_node(root, job, intent, limits, meter) or author_stop
                     stop = stop or search.stop_reason(root, job, search_intent, limits, meter)
                     if stop or hint_dirty or time.monotonic()>=next_hint:
                         control_budget.write_node_hint(root,job,intent,limits,meter,facts=advice_facts,observed=observed,
@@ -1064,6 +1090,7 @@ def run_native(root: Path, step: int, attempt=0):
         from .native_usage import MetadataUnavailable
         stop = ('provider_quota_exhausted' if quota_source is not None and process is None
                 and isinstance(error,continuation.ResumeUnavailable) and str(error)=='provider_quota_exhausted' else
+            error.reason if isinstance(error,control_budget.NodeBudgetUnavailable) and process is None and not launch_started else
             'operator_interrupt' if isinstance(error, _OperatorInterrupt) else
             'native_metadata_unsupported' if isinstance(error, MetadataUnavailable) and process is None else
             'shared_input_view_unsupported' if isinstance(error,UnsupportedExecution) and process is None else
@@ -1079,7 +1106,7 @@ def run_native(root: Path, step: int, attempt=0):
         try:
             backend.end_turn_input(turn_input_context)
         except BaseException as turn_input_error:
-            if error is None:
+            if error is None or isinstance(error,control_budget.NodeBudgetUnavailable):
                 error=turn_input_error
                 stop='native_error_unknown'
         try:
@@ -1121,6 +1148,12 @@ def run_native(root: Path, step: int, attempt=0):
                 process.stdin.close()
         _cleanup_code_exports(root, code_exports, launch_started=launch_started,
             process=process, cleanup=cleanup, bridge_stopped=bridge_stopped)
+    if (isinstance(error,control_budget.NodeBudgetUnavailable) and process is None
+            and not launch_started and stop==error.reason and bridge_stopped):
+        write(record/'usage.json',dict(input_tokens=0,cached_input_tokens=0,output_tokens=0))
+        write(record/'native-outcome.json',dict(returncode=None,stop_reason=stop,native_started=False,
+            usage=usage(root),thread_id=None,limitation='Budget stopped the original intent before native submission.'))
+        return
     native_failure = backend.combine_failures(native_failures, completed_before=completed_before
         if terminal_observed and process is not None and process.returncode == 0
             and cleanup == 'observed_group_cleaned' else None)

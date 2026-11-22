@@ -431,14 +431,15 @@ def require_delivery(root,job,science,record,*,inventory,source_attempt=None):
     result=assessment(root,job,science,record,inventory=inventory,source_attempt=source_attempt)
     require_output_clarification(science,result)
     if result['status']=='incomplete':
-        ending=record/'stage-end.json'
-        if ending.exists():
-            from . import checkpoint
-            value=checkpoint.stage_end(root,job,record)
-            if value.get('work_exit') is not None:
-                reason=validate_exit(root,job,record,value['work_exit'])
-                if value['reason']!=reason:raise history.ObserverIntegrityError('Stage ending changed its verified Worker exception')
-                return dict(result,status='partial',reason=reason)
+        value=inventory.stage_end
+        if value is not None and value.get('work_exit') is not None:
+            reason=validate_exit(root,job,record,value['work_exit'])
+            expected={'managed_execution_wait_deadline':'wall_limit',
+                'managed_execution_terminal_wake_deadline':'wall_limit',
+                'managed_execution_wake_budget_unavailable':'worker_resume_budget_unavailable'}
+            if expected.get(value['reason'],value['reason'])!=reason:
+                raise history.ObserverIntegrityError('Stage ending changed its verified Worker exception')
+            return dict(result,status='partial',reason=reason)
         failure=result.get('file_correction')
         if failure is not None:
             error=WorkRepairRequired('PermissionError (EACCES). Read '+failure['log']+
@@ -523,6 +524,12 @@ def authorize_exit(root,job,record,reason):
         try:continuation.session(root,job['step'],record)
         except continuation.ResumeUnavailable as error:
             if str(error)==reason:return dict(value,kind='session',native_jsonl=_original(root,record/'native.jsonl'))
+    if reason in {'wall_limit','token_limit','step_limit','worker_resume_node_exhausted','worker_resume_budget_unavailable'}:
+        tokens,seconds=budget._attempt_consumption(root,job,paths[:number+1])
+        value=dict(value,kind='budget',consumption=dict(tokens=tokens,seconds=seconds),
+            limits=budget.node_limits(root,job),shared=dict(budget.snapshot(root),used_steps=budget.used_steps(root)),meter=native.usage(root))
+        validate_exit(root,job,record,value)
+        return value
     admission=budget.review_configuration(root,job)
     if admission['mode']=='soft':
         sample=budget.clock_stamp()
@@ -532,19 +539,6 @@ def authorize_exit(root,job,record,reason):
             accepted=dict(value,kind='host_review',review=original,sample=sample)
             validate_exit(root,job,record,accepted)
             return accepted
-    if reason in {'wall_limit','token_limit','step_limit'}:
-        tokens,seconds=budget._attempt_consumption(root,job,paths[:number+1])
-        value=dict(value,kind='budget',consumption=dict(tokens=tokens,seconds=seconds),
-            limits=budget.node_limits(root,job),shared=dict(budget.snapshot(root),used_steps=budget.used_steps(root)),meter=native.usage(root))
-        validate_exit(root,job,record,value)
-        return value
-    if reason in {'worker_resume_node_exhausted','worker_resume_budget_unavailable'}:
-        try:budget.accept_continuation(root,job,paths[:number+1])
-        except budget.NodeBudgetUnavailable as error:
-            if error.reason==reason:
-                tokens,seconds=budget._attempt_consumption(root,job,paths[:number+1])
-                return dict(value,kind='budget',consumption=dict(tokens=tokens,seconds=seconds),
-                    limits=budget.node_limits(root,job),shared=dict(budget.snapshot(root),used_steps=budget.used_steps(root)),meter=native.usage(root))
     raise ValueError('No original host exception authorizes incomplete W delivery: '+reason)
 
 
@@ -620,16 +614,10 @@ def validate_exit(root,job,record,value):
         elif reason=='worker_resume_budget_unavailable':
             # The control snapshot is immutable in stage-end; source consumption
             # and policy are checked above. Later amendments never rewrite it.
-            shared=value['shared'];meter=value['meter'];soft=budget.node_mode(root)=='soft'
+            shared=value['shared'];meter=value['meter']
             reserve=budget.delivery_reserve(configuration_updates.for_job(root, job)) or dict(tokens=0,seconds=0,steps=0)
-            actual_only=True
-            needed_tokens=0 if soft or actual_only else max(0,value['limits']['max_observed_tokens']-tokens)
-            needed_seconds=0. if soft else max(0.,value['limits']['max_seconds']-seconds)
-            if not (shared['max_tokens']-meter.get('accounted_tokens', meter['observed_tokens'])<needed_tokens+reserve['tokens']
-                    or shared['seconds_remaining']<needed_seconds+reserve['seconds']
-                    or (soft or actual_only) and shared['max_tokens']-meter.get('accounted_tokens', meter['observed_tokens'])<=reserve['tokens']
-                    or soft and shared['seconds_remaining']<=reserve['seconds']
-                    or budget.effective_max_steps(root)-shared.get('used_steps',budget.used_steps(root))<1+reserve['steps']):
+            if not budget.shared_continuation_blocked(shared, meter.get('accounted_tokens',meter['observed_tokens']),
+                    shared['used_steps'], reserve):
                 raise history.ObserverIntegrityError('Worker shared budget did not require exit')
         elif reason in {'wall_limit','token_limit','step_limit'}:
             shared=value['shared'];meter=value['meter']

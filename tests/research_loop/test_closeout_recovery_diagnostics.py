@@ -224,3 +224,50 @@ def test_final_boundary_resume_unavailable_reuses_inventory_outcome_without_disk
     result = controller._run_closeout(closeout.root)
     assert result == dict(status='closeout_native_unsealed', step=1,
         reason='Original closeout native failed; explicit worker-resume required for the same original task')
+
+
+@pytest.mark.parametrize('event,code,rejected,expected',[
+    ('turn.failed','capacity_exceeded',False,True),
+    ('error','capacity_exceeded',True,True),
+    ('turn.incomplete','native_process_exit',False,False),
+    ('error','connection_error',False,False),
+])
+def test_stopped_recovery_requires_positive_native_original(tmp_path,event,code,rejected,expected):
+    from scidiscovery.research_loop import continuation, native_recovery, native_usage
+    stream=tmp_path/'native.jsonl'
+    stream.write_text('original bounded failure stream')
+    outcome=dict(native_started=True,returncode=1,terminal_observed=False,stop_reason='native_failure_event',
+        native_activity_observed=False,cleanup='observed_group_cleaned',
+        native_stream=native_usage.stream_binding(stream),native_failure=native_recovery.classify(
+            dict(type=event,code=code,accepted=not rejected)))
+    assert continuation.known_recovery_stop(tmp_path,policy={},intent={},outcome=outcome) is expected
+    outcome['technical_diagnostic']=dict(phase='turn_start',code='response_lost',
+        original_call_state='unknown',thread_bound=True,turn_bound=False)
+    assert not continuation.known_recovery_stop(tmp_path,policy={},intent={},outcome=outcome)
+
+
+@pytest.mark.parametrize('event,code,ambiguous,expected',[
+    ('turn.failed','capacity_exceeded',False,True),
+    ('turn.interrupted','capacity_exceeded',False,True),
+    ('turn.failed','capacity_exceeded',True,False),
+    ('turn.incomplete','native_process_exit',False,False),
+    ('error','connection_error',False,False),
+])
+def test_stopped_recovery_uses_exact_compact_failed_turn(tmp_path,event,code,ambiguous,expected):
+    from scidiscovery.research_loop import backends, continuation, native_recovery, native_usage
+    raw=[dict(type='error',code='connection_error'),dict(type=event,code=code)]
+    stream=tmp_path/'native.jsonl'
+    import json
+    stream.write_text(''.join(json.dumps(row)+'\n' for row in raw))
+    failures=[native_recovery.classify(row) for row in raw]
+    diagnostic=native_recovery.combine(failures)
+    assert diagnostic['event_type']=='error'
+    evidence=dict(version=1,source='native_owner_v1',ambiguous=ambiguous,activity=False,thread='original',
+        failures=backends.Codex.terminal_failure_evidence(failures))
+    outcome=dict(native_started=True,returncode=1,terminal_observed=False,stop_reason='native_failure_event',
+        native_activity_observed=False,cleanup='observed_group_cleaned',thread_id='original',
+        native_stream=native_usage.stream_binding(stream),native_failure=diagnostic,terminal_evidence=evidence)
+    assert continuation.known_recovery_stop(tmp_path,policy={},intent={},outcome=outcome) is expected
+    outcome['technical_diagnostic']=dict(phase='context_report',code='turn_identity_changed',
+        original_call_state='unknown',thread_bound=True,turn_bound=False)
+    assert not continuation.known_recovery_stop(tmp_path,policy={},intent={},outcome=outcome)

@@ -206,3 +206,44 @@ def test_running_wall_continuation_retains_predecessor_cost_for_protected_final(
     monkeypatch.setattr(budget,'_attempt_consumption',changed_predecessor)
     with pytest.raises(ValueError,match='consumed original budget'):
         budget._validate_stopped_report(root,stopped)
+
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize('unknown',[False,True])
+def test_stopped_recovery_wait_routes_only_known_original_to_final(tmp_path,monkeypatch,composed_registry,unknown):
+    """An exact same-call terminal diagnosis can close the wait without replay."""
+    import test_managed_execution_wait as fixture
+    source=fixture.LAUNCHER
+    failure=("if role=='W':\n"
+        " send(dict(method='turn/completed',params=dict(threadId=thread,turn=dict(id='turn-one',items=[],status='failed',"
+        "error=dict(message='temporary capacity failure',codexErrorInfo='serverOverloaded')))))\n"
+        " raise SystemExit(7)\n")
+    if unknown:
+        source=source.replace("if not rpc_failure:send(",
+            "if role=='W':\n  send(dict(id=message['id'],error=dict(code=-32000,message='temporaryFailure: capacity_exceeded')))\n"
+            "  raise SystemExit(7)\n if not rpc_failure:send(")
+    else:
+        source=source.replace("if role=='W':\n task=",failure+"if role=='W':\n task=")
+    monkeypatch.setattr(fixture,'LAUNCHER',source)
+    stamp=budget.clock_stamp()
+    cutoff=dict(boot_id=stamp['boot_id'],at_boottime=stamp['at_boottime']+8.)
+    root,_=fixture.standard_instance(tmp_path,monkeypatch,wall_deadline=cutoff,recovery_backoff=30)
+    with _transport_guard(35):
+        result=controller.run(root)
+    record=execution.origin(root,1)
+    outcome=c.read(record/'native-outcome.json')
+    assert not (record/'result-identity.json').exists()
+    assert len(execution.records(root,1))==1
+    if unknown:
+        assert outcome['technical_diagnostic']['original_call_state']=='unknown'
+        assert budget.closeout_state(root)['begin'] is None
+        assert not (root/'jobs/002.json').exists()
+    else:
+        saved=c.read(record/'automatic-recovery.json')
+        assert saved['status']=='stopped' and saved['limitation']=='wall_limit',result
+        begin=budget.closeout_state(root)['begin']
+        stopped=begin['stopped_original']
+        assert begin['mode']=='final' and stopped['continuation_stop']['reason']=='wall_limit'
+        assert stopped['records']['automatic-recovery.json']==c.record_ref(record/'automatic-recovery.json')
+        assert c.read(root/'jobs/002.json')['final_only'] is True
+        assert budget._validate_stopped_report(root,stopped)==stopped

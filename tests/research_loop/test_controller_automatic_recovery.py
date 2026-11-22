@@ -1018,3 +1018,46 @@ def test_worker_closeout_passes_native_call_wait_fn_to_author_closeout(tmp_path,
         assert seen == [('start', root.resolve(), 1, dict(
             max_tokens=500, max_seconds=30., authorization_note='begin closeout',
             wait_fn=controller._native_call))]
+
+
+@pytest.mark.parametrize('window,known,starts',[(5.,True,True),(2.,True,False),(5.,False,False)])
+def test_protected_final_backoff_uses_original_finite_window(recovery,monkeypatch,window,known,starts):
+    scene=recovery
+    scene.limits.update(seconds_remaining=0.,wall_deadline_bounded=True)
+    settings=dict(resume_policy=dict(automatic_recovery=scene.policy),
+        wall_deadline=dict(boot_id='fixture-boot',at_boottime=90.))
+    contracts.write(scene.root/'jobs/001.json',dict(step=1,role='A',final_only=True))
+    event=dict(kind='final_a_return',step=1,seq=1,boot_id='fixture-boot',at_boottime=100.,
+        anchor=dict(limits=dict(max_seconds=window)))
+    path=scene.root/'control-ledger/000001.json';contracts.write(path,event)
+    marker=dict(seq=1,record=contracts.record_ref(path))
+    contracts.write(scene.record/'native-intent.json',dict(step=1,budget_slice=dict(final_return=marker)))
+    monkeypatch.setattr(controller.configuration_updates,'for_step',lambda *_:settings)
+    monkeypatch.setattr(budget,'final_a_return',lambda *args:event)
+    monkeypatch.setattr(controller.continuation,'known_recovery_stop',lambda *args,**kwargs:known)
+    inventory=SimpleNamespace(policy=settings,native_outcome={})
+    if starts:
+        controller._wait_automatic_recovery(scene.root,1,scene.decision,inventory=inventory)
+        assert scene.sleeps==[1.,1.,1.] and len(scene.launches)==1
+    else:
+        with pytest.raises(budget.NodeBudgetUnavailable,match='worker_resume_node_exhausted' if known else 'wall_limit'):
+            controller._wait_automatic_recovery(scene.root,1,scene.decision,inventory=inventory)
+        assert not scene.launches and scene.sleeps==([1.,1.] if known else [])
+
+
+@pytest.mark.parametrize('reason',['managed_execution_status_unknown','managed_execution_terminal_wake_deadline'])
+def test_legacy_incomplete_ending_preserves_reason_at_wall(tmp_path,monkeypatch,reason):
+    from scidiscovery.research_loop import managed_wait
+    root=tmp_path/'instance'
+    ending=dict(reason=reason)
+    path=root/'native-evidence/001/stage-end.json'
+    contracts.write(path,ending)
+    original=path.read_bytes()
+    inventory=SimpleNamespace(stage_end=ending,policy=dict(wall_deadline={'at_boottime':1.}))
+    monkeypatch.setattr(budget,'snapshot',lambda *_:dict(seconds_remaining=0.))
+    with pytest.raises(budget.NodeBudgetUnavailable,match='wall_limit'):
+        managed_wait.check_ended_admission(root,inventory)
+    (root/'pause.request').touch()
+    with pytest.raises(managed_wait.ExecutionWaiting,match='paused_'):
+        managed_wait.check_ended_admission(root,inventory)
+    assert path.read_bytes()==original and 'work_exit' not in inventory.stage_end

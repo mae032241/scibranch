@@ -137,7 +137,7 @@ def test_render_split_preserves_profile_and_roundtrips_original_toml(entry):
     assert tomllib.loads(text) == parsed
     assert parsed['budget']['max_seconds'] == 4800
     assert parsed['budget']['wall_deadline'] == deadline
-    assert parsed['delivery']['closeout_a'] == dict(max_seconds=405., max_observed_tokens=300000)
+    assert parsed['delivery']['closeout_a'] == dict(max_seconds=390., max_observed_tokens=300000)
     for key in ('agent', 'permissions', 'stamp', 'items'):
         assert parsed[key] == original[key]
     assert entry.closeout_reservation(5400) == 600
@@ -155,7 +155,7 @@ def test_render_rejects_reservation_that_cannot_fit_delivery_and_export(entry):
             model_name=None, closeout_seconds=150, wall_deadline=deadline)
     _, parsed = entry.render_configuration(_split_template(), {}, max_seconds=5400,
         model_name=None, closeout_seconds=600, wall_deadline=deadline, available_seconds=300)
-    assert parsed['delivery']['closeout_a']['max_seconds'] == 105
+    assert parsed['delivery']['closeout_a']['max_seconds'] == 90
 
 
 @pytest.mark.parametrize('boot_now, expected', [(9., 0), (11., 124)])
@@ -179,6 +179,38 @@ def test_host_supervisor_uses_boot_deadline_without_epoch_authority(entry, monke
         deadline_boottime=10., boot_id=entry.boot_id())
     assert result == expected
     assert calls == ([['original-cli']] if expected == 0 else [])
+    assert json.loads(receipt.read_text())['cleanup_confirmed'] is True
+
+
+def test_host_supervisor_keeps_term_and_kill_grace_across_suspend(entry, monkeypatch, tmp_path):
+    import importlib
+
+    runner = importlib.import_module('harbor_execution.host_runner')
+    clocks = dict(boot=10., monotonic=0.)
+    signals = []
+    monkeypatch.setattr(runner, '_STOP', False)
+    monkeypatch.setattr(runner, '_subreaper', lambda: None)
+    monkeypatch.setattr(runner.signal, 'signal', lambda *args: None)
+    monkeypatch.setattr(runner, '_reap_adopted', lambda: None)
+    monkeypatch.setattr(runner.subprocess, 'Popen', lambda *args, **kwargs: types.SimpleNamespace(poll=lambda: 0))
+    monkeypatch.setattr(runner.time, 'clock_gettime', lambda clock: clocks['boot'])
+    monkeypatch.setattr(runner.time, 'monotonic', lambda: clocks['monotonic'])
+    monkeypatch.setattr(runner.time, 'sleep', lambda seconds: clocks.update(monotonic=clocks['monotonic']+seconds))
+    monkeypatch.setattr(runner, '_owned_descendants',
+        lambda: [] if runner.signal.SIGKILL in signals else [123])
+
+    def signal_owned(processes, number):
+        assert processes == [123]
+        if not signals:
+            clocks['boot'] += 60.
+        signals.append(number)
+
+    monkeypatch.setattr(runner, '_signal_owned', signal_owned)
+    receipt = tmp_path / 'terminal.json'
+    result = runner.supervise(['original-cli'], None, receipt,
+        deadline_boottime=100., boot_id=entry.boot_id())
+    assert result == 0
+    assert signals[0] == runner.signal.SIGTERM and signals[-1] == runner.signal.SIGKILL
     assert json.loads(receipt.read_text())['cleanup_confirmed'] is True
 
 
@@ -347,7 +379,8 @@ def test_split_wall_starts_before_download_and_ignores_epoch_jump(entry, monkeyp
     assert events == [b'def predict(x): return x\n']
 
 
-def test_split_wall_cancels_blocked_transfer_after_boottime_jump(entry, monkeypatch, tmp_path):
+@pytest.mark.parametrize('over_total_wall', [False, True])
+def test_split_wall_cancels_blocked_transfer_after_boottime_jump(entry, monkeypatch, tmp_path, over_total_wall):
     agent, environment, events = _fake_agent(entry, monkeypatch, tmp_path)
     agent.max_seconds = 5400
     agent.closeout_seconds = 600
@@ -356,9 +389,9 @@ def test_split_wall_cancels_blocked_transfer_after_boottime_jump(entry, monkeypa
     monkeypatch.setattr(entry, 'boottime', lambda: clock[0])
     async def download(*args):
         events.append('download-started')
-        # Simulate a suspend that exhausts active wall while retaining the
-        # separately reserved cleanup time. The transfer never returns itself.
-        clock[0] = initial + 5400 - entry.CLEANUP_SECONDS + 1
+        # The suspended transfer never returns by itself, including when
+        # the clock jumps past both the active and total cutoffs.
+        clock[0] = initial + 5401 - (0 if over_total_wall else entry.CLEANUP_SECONDS)
         try:
             await asyncio.Event().wait()
         finally:
@@ -371,6 +404,27 @@ def test_split_wall_cancels_blocked_transfer_after_boottime_jump(entry, monkeypa
     asyncio.run(run())
     assert events == ['download-started', 'download-cancelled', 'container-stopped']
     assert agent._runner is None
+
+
+@pytest.mark.parametrize('failure', [False, True])
+def test_boot_deadline_keeps_the_outcome_of_a_completed_task(entry, monkeypatch, failure):
+    clock = [0.]
+    monkeypatch.setattr(entry, 'boottime', lambda: clock[0])
+    original_error = ValueError('transport failed before it could return a result')
+    receipt = object()
+
+    async def complete():
+        clock[0] = 1.
+        if failure:
+            raise original_error
+        return receipt
+
+    if failure:
+        with pytest.raises(ValueError) as caught:
+            asyncio.run(entry._await_boottime(complete(), 1.))
+        assert caught.value is original_error
+    else:
+        assert asyncio.run(entry._await_boottime(complete(), 1.)) is receipt
 
 
 @pytest.mark.process_e2e
@@ -529,6 +583,36 @@ def test_technical_hold_retains_original_deadline_without_an_explicit_repair(ent
     with pytest.raises(TimeoutError,match='original Harbor trial deadline'):
         asyncio.run(agent._wait_technical_recovery(root,types.SimpleNamespace(),
             deadline=time.time()+5,monotonic_deadline=time.monotonic()+.02,initial_status=initial))
+
+
+def test_technical_hold_stops_a_blocked_status_read_before_export_window(entry, monkeypatch, tmp_path):
+    agent = entry.SciDiscoveryHarborAgent(logs_dir=tmp_path/'logs', config_template=TEMPLATE,
+        max_seconds=5400, closeout_seconds=600, poll_seconds=.05)
+    root = agent.private_root/'instance'
+    root.mkdir()
+    initial = _technical_status(root)
+    agent._transport_cutoff = 1000.
+    cutoff = agent._transport_cutoff - entry.EXPORT_SECONDS
+    clock = [cutoff - 5.]
+    finished = []
+    monkeypatch.setattr(entry, 'boottime', lambda: clock[0])
+
+    async def status(*args, **kwargs):
+        clock[0] = cutoff + 1.
+        try:
+            await asyncio.Event().wait()
+        finally:
+            finished.append(True)
+
+    monkeypatch.setattr(agent, '_status', status)
+
+    async def recover():
+        with pytest.raises(TimeoutError, match='original Harbor trial deadline'):
+            await asyncio.wait_for(agent._wait_technical_recovery(root, types.SimpleNamespace(),
+                deadline=time.time()+5., monotonic_deadline=time.monotonic()+5., initial_status=initial), timeout=1.)
+
+    asyncio.run(recover())
+    assert clock[0] < agent._transport_cutoff and finished == [True]
 
 
 def test_recovery_operation_must_name_exact_failed_attempt(entry,tmp_path):

@@ -45,16 +45,16 @@ def supervise(argv, deadline_epoch, receipt, *, deadline_boottime=None, boot_id=
     try:
         while process is not None:
             returncode = process.poll()
+            if returncode is not None:
+                break
             expired = cutoff is not None and (clock() >= cutoff or (
                 deadline_boottime is None and time.time() >= deadline_epoch))
             if _STOP or expired:
                 reason = "cancelled" if _STOP else "deadline"
                 break
-            if returncode is not None:
-                break
             time.sleep(.05)
-        stop_started = clock()
-        while process is not None and clock() - stop_started < 8:
+        stop_started = time.monotonic()
+        while process is not None and time.monotonic() - stop_started < 8:
             returncode = process.poll()
             # Do not let generic adopted-child reaping consume Popen's status.
             if returncode is not None:
@@ -63,7 +63,7 @@ def supervise(argv, deadline_epoch, receipt, *, deadline_boottime=None, boot_id=
             if not observed and returncode is not None:
                 cleanup = True
                 break
-            number = signal.SIGTERM if clock() - stop_started < 2 else signal.SIGKILL
+            number = signal.SIGTERM if time.monotonic() - stop_started < 2 else signal.SIGKILL
             _signal_owned(observed, number)
             time.sleep(.05)
     finally:

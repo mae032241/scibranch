@@ -710,3 +710,10 @@ def test_wall_deadline_rejects_invalid_tuple(tmp_path,deadline):
     document['budget']['wall_deadline']=deadline
     with pytest.raises(ValueError,match='wall_deadline'):
         research_config.from_document(document,base=tmp_path)
+
+
+def test_validate_update_rejects_non_table_budget(tmp_path):
+    research_config.prepare(declaration(tmp_path))
+    root=tmp_path/'instance'
+    with pytest.raises(ValueError,match='budget must be a table'):
+        research_config.validate_update(root,dict(research_config.to_document(root),budget='invalid'))

@@ -262,6 +262,11 @@ when a local tool boundary is available. If the research cutoff arrives during
 an experiment wait, the host retains the original execution state and then
 proceeds to protected final assessment without another W wake.
 
+The wait for explicit recovery ends at the host runner cutoff, leaving time
+for final export. After active work is cancelled, the agent gives the exact
+host, recovery owner, and container separate bounded stop attempts. A timeout
+leaves that cleanup unconfirmed.
+
 The batch owner reads and accepts each pinned template original once and passes
 its immutable `config_template_text` through the Harbor agent kwargs. The agent
 renders that accepted original when a queued trial starts, even if its source

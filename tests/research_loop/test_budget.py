@@ -612,3 +612,22 @@ def test_wall_deadline_charges_wait_and_bounds_both_snapshot_paths(clocked,monke
     stamp=budget.clock_stamp();stamp.update(boot_id='another-boot',at_boottime=1.)
     monkeypatch.setattr(budget,'clock_stamp',lambda:dict(stamp))
     assert budget.snapshot(root)['seconds_remaining']==0
+
+
+@pytest.mark.parametrize('clocked',[dict(wall_deadline=dict(
+    boot_id=budget.clock_stamp()['boot_id'],at_boottime=118.),
+    node_budget_policy={role:dict(max_seconds=5,max_observed_tokens=10) for role in 'HWAE'})],indirect=True)
+def test_wall_amendment_refuses_unlimited_before_publication(clocked):
+    root,now=clocked
+    before=accepted_budget.read(root)
+    with pytest.raises(ValueError,match='wall_deadline requires a finite'):
+        budget.amend(root,max_seconds='unlimited',authorization_note='test amendment')
+    with budget._ledger_writer(root):
+        events,parent=budget._events(root)
+        limits={k:before['ceilings'][k] for k in ('max_tokens','max_seconds')}
+        with pytest.raises(ValueError,match='wall_deadline requires a finite'):
+            budget._append(root,before.base,events,parent,kind='budget_amend',before=limits,
+                after=dict(limits,max_seconds=None),authorization_note='test writer')
+    assert accepted_budget.read(root)['seq']==before['seq']
+    budget.amend(root,max_seconds=60,authorization_note='test finite amendment')
+    assert budget.snapshot(root)['seconds_remaining']==118.-now[0]

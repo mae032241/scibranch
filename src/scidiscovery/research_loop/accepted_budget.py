@@ -483,6 +483,10 @@ def _append_prepared(root, state, *, kind, stamp, index_updates,
         durations, _, _ = clock_sample(state['clock'], stamp)
         event.update(uptime_accounting=True, observed_advance_seconds=durations['advance'])
     next_state = _apply(state, event)
+    if kind in {'budget_amend', 'final_a_return'}:
+        from .budget import validate_wall_ceiling
+        limits = event['after'] if kind == 'budget_amend' else state['ceilings']
+        validate_wall_ceiling(state.base, limits['max_seconds'])
     path = Path(root)/'control-ledger'/f'{event["seq"]:06d}.json'
     path.parent.mkdir(parents=True, exist_ok=True)
     atomic_files.publish_bytes(path, _bytes(event))

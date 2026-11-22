@@ -253,6 +253,7 @@ def pending(root):
     record=Path(root)/current['native_record']
     if not (record/NAME).exists():return False
     value=validate(root,job,record)
+    if (record/'stage-end.json').exists():return False
     for item in value['calls']:
         path=Path(item['accepted']['path']).parent/'execution-observation.json'
         if not path.exists():return True
@@ -269,7 +270,7 @@ def _unknown_error(call,details):
         diagnostic='This same accepted call has no known execution state or verified terminal result. Reconcile the original call; never resubmit it.')
 
 
-def _retain_unresolved_execution(root,job,record,reason,*,inventory,public_error):
+def _retain_unresolved_execution(root,job,record,reason,*,inventory,public_error,work_exit_reason=None):
     """Publish the already-stopped owner's error without recursive sealing."""
     from . import execution_facts, public_output
     clean=public_output.cleaner(root,inventory.policy)
@@ -288,7 +289,14 @@ def _retain_unresolved_execution(root,job,record,reason,*,inventory,public_error
         diagnostic=public_error['diagnostic'].encode('utf-8')
         public_error=dict(public_error,diagnostic_truncated=True,diagnostic=diagnostic[:len(diagnostic)//2].decode('utf-8',errors='ignore')+
             ' [Diagnostic truncated; the original host diagnostic is retained.]')
-    checkpoint.end_stage(root,inventory.job,record,reason,inventory=inventory,public_error=public_error)
+    work_exit=None
+    if work_exit_reason is not None and inventory.payload is not None:
+        from . import worker_delivery
+        delivery=worker_delivery.assessment(root,inventory.job,inventory.payload,record,inventory=inventory)
+        if delivery['status']=='incomplete':
+            work_exit=worker_delivery.authorize_exit(root,inventory.job,record,work_exit_reason)
+    checkpoint.end_stage(root,inventory.job,record,reason,inventory=inventory,
+        public_error=public_error,work_exit=work_exit)
     # Mutations pass their new accepted fact forward. The seal consumer must
     # not reopen this just-published diagnostic or query the original again.
     view=inventory.execution_fact_view
@@ -298,13 +306,38 @@ def _retain_unresolved_execution(root,job,record,reason,*,inventory,public_error
     inventory.managed_call_metadata[public_error['call_id']]['public_error']=public_error
 
 
-def _end_unresolved_wait(root,job,record,reason,*,states,public_error):
+def _end_unresolved_wait(root,job,record,reason,*,states,public_error,work_exit_reason=None):
     """Hand the stopped author's exact output and unresolved calls onward."""
-    from . import continuation, execution_wait_monitor
+    from . import execution_wait_monitor
     execution_wait_monitor.record_poll(root,job['step'],states)
     inventory=c.accept_current_inventory(root,job['step'])
-    _retain_unresolved_execution(root,job,record,reason,inventory=inventory,public_error=public_error)
-    return continuation.seal_or_repair(root,job['step'],inventory=inventory)
+    _retain_unresolved_execution(root,job,record,reason,inventory=inventory,public_error=public_error,
+        work_exit_reason=work_exit_reason)
+    return _seal_ended_wait(root,job['step'],inventory)
+
+
+def _seal_ended_wait(root,step,inventory):
+    from . import continuation
+    if (root/'pause.request').exists():
+        raise ExecutionWaiting('paused_before_execution_wake')
+    return continuation.seal_or_repair(root,step,inventory=inventory)
+
+
+def check_ended_admission(root,inventory):
+    ending=inventory.stage_end
+    if ending is None or not ending['reason'].startswith('managed_execution_'):return
+    if (root/'pause.request').exists():raise ExecutionWaiting('paused_before_execution_wake')
+    if inventory.policy.get('wall_deadline') is None and ending['reason']!='managed_execution_wake_budget_unavailable':
+        return
+    from . import native
+    limits=budget.snapshot(root)
+    if budget_limits.reached(limits['seconds_remaining']):
+        raise budget.NodeBudgetUnavailable('wall_limit')
+    meter=native.usage(root)
+    reserve=budget.delivery_reserve(inventory.policy) or dict(tokens=0,seconds=0,steps=0)
+    if budget.shared_continuation_blocked(limits,meter.get('accounted_tokens',meter['observed_tokens']),
+            budget.used_steps(root),reserve):
+        raise budget.NodeBudgetUnavailable('worker_resume_budget_unavailable')
 
 
 def wait_and_wake(root,step):
@@ -313,6 +346,11 @@ def wait_and_wake(root,step):
     value=validate(root,job,record)
     from . import continuation
     from . import execution_wait_monitor
+    if (record/'stage-end.json').exists() or (record/'stage-end.json').is_symlink():
+        inventory=c.accept_current_inventory(root,step)
+        if inventory.stage_end is None:
+            raise e.IntegrityError('Managed wait lost its original stage ending')
+        return _seal_ended_wait(root,step,inventory)
     accounting_checked=set()
     while True:
         terminals=[];has_pending=False;states={}
@@ -394,7 +432,7 @@ def wait_and_wake(root,step):
             reason='managed_execution_wait_deadline' if has_pending else 'managed_execution_terminal_wake_deadline'
             call_id=next((call for call,state in states.items() if state in PENDING_EXECUTION_STATES),
                 Path(value['calls'][0]['accepted']['path']).parent.name)
-            _end_unresolved_wait(root,job,record,reason,states=states,
+            _end_unresolved_wait(root,job,record,reason,states=states,work_exit_reason='wall_limit',
                 public_error=dict(call_id=call_id,code=reason,diagnostic=(
                     'The research wall deadline ended this stopped W wait. Retain the exact original call and its unresolved result; never resubmit it.'
                     if has_pending else
@@ -405,7 +443,14 @@ def wait_and_wake(root,step):
         if budget_limits.reached(remaining):
             raise ExecutionWaiting('managed_execution_wait_deadline' if has_pending else 'managed_execution_terminal_wake_deadline')
         if not has_pending:
-            continuation.wake_start(root,step,terminals)
+            try:
+                continuation.wake_start(root,step,terminals)
+            except budget.NodeBudgetUnavailable as error:
+                if error.reason!='worker_resume_budget_unavailable':raise
+                reason='managed_execution_wake_budget_unavailable'
+                _end_unresolved_wait(root,job,record,reason,states=states,work_exit_reason=error.reason,
+                    public_error=dict(call_id=Path(value['calls'][0]['accepted']['path']).parent.name,
+                        code=reason,diagnostic='Shared budget prevents a W wake. Retain verified original terminal results for final assessment; never replay them.'))
             return
         budget.transition(root,'waiting','managed_execution_pending')
         remaining=budget.snapshot(root)['seconds_remaining']

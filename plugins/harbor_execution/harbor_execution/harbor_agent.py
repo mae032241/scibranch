@@ -36,6 +36,7 @@ MAX_BUNDLE_FILES = 128
 EXPORT_SECONDS = 60.
 CLEANUP_SECONDS = 45.
 PREPARE_SECONDS = 15.
+WORKER_STOP_SECONDS = 15.
 
 
 def closeout_reservation(max_seconds):
@@ -58,13 +59,13 @@ async def _await_boottime(awaitable, cutoff):
     task = asyncio.ensure_future(awaitable)
     try:
         while True:
+            if task.done():
+                return task.result()
             remaining = cutoff - boottime()
             if remaining <= 0:
                 raise TimeoutError("original Harbor trial deadline reached")
             done, _ = await asyncio.wait((task,), timeout=min(.05, remaining))
             if done:
-                if boottime() >= cutoff:
-                    raise TimeoutError("original Harbor trial deadline reached")
                 return task.result()
     except BaseException:
         task.cancel()
@@ -434,7 +435,7 @@ def render_configuration(template, bindings, *, max_seconds, model_name,
             if type(available_seconds) not in (int, float) or not math.isfinite(available_seconds):
                 raise ValueError("remaining total wall must be finite")
             available = min(available, available_seconds)
-        a_seconds = available - side_effects - PREPARE_SECONDS - EXPORT_SECONDS - CLEANUP_SECONDS
+        a_seconds = available - side_effects - WORKER_STOP_SECONDS - PREPARE_SECONDS - EXPORT_SECONDS - CLEANUP_SECONDS
         closeout_a = delivery.get("closeout_a", {})
         original_a = closeout_a.get("max_seconds")
         if (type(original_a) not in (int, float) or not math.isfinite(original_a)
@@ -763,16 +764,22 @@ class SciDiscoveryHarborAgent(BaseAgent):
         # Cancellation can arrive in the first status/operation await, before
         # an accepted repair has been observed. Retain its exact source first.
         self._technical_hold_binding=dict(instance=instance,goal_id=goal,technical_stop=source)
+        cutoff = self._transport_cutoff - EXPORT_SECONDS if self.closeout_seconds is not None else None
+        def remaining():
+            return cutoff - boottime() if cutoff is not None else self._remaining_wall(deadline, monotonic_deadline)
+        async def observe(call):
+            return await _await_boottime(call, cutoff) if cutoff is not None else await call
         claimed=None
         while True:
-            left=self._remaining_wall(deadline, monotonic_deadline)
+            left=remaining()
             if left <= 0:raise TimeoutError('original Harbor trial deadline reached during technical pause')
-            status=await self._status(root,context,timeout=min(15.,left))
+            status=await observe(self._status(root,context,timeout=min(15.,left)))
             if status.get('instance') != instance or status.get('goal_id') != goal:
                 raise ValueError('technical recovery changed the original research identity')
-            left=self._remaining_wall(deadline, monotonic_deadline)
+            left=remaining()
             if left <= 0:raise TimeoutError('original Harbor trial deadline reached during technical pause')
-            operations=await self._operations(root,timeout=min(15.,left))
+            operations=await observe(self._operations(root,timeout=min(15.,left)))
+            if remaining() <= 0:raise TimeoutError('original Harbor trial deadline reached during technical pause')
             relevant=[]
             for operation in sorted(operations,key=lambda row:row.get('sequence',0)):
                 sequence=operation.get('sequence')
@@ -813,9 +820,9 @@ class SciDiscoveryHarborAgent(BaseAgent):
                         raise RuntimeError('technical recovery is unavailable under current original gates')
                 elif report.get('scientific_route') != 'wait' and report.get('status') != 'paused':
                     raise RuntimeError('explicit recovery did not finish or reach an actionable original pause')
-            left=self._remaining_wall(deadline, monotonic_deadline)
+            left=remaining()
             if left <= 0:raise TimeoutError('original Harbor trial deadline reached during technical pause')
-            await asyncio.sleep(min(self.poll_seconds,left))
+            await observe(asyncio.sleep(min(self.poll_seconds,left)))
 
     def _remaining_wall(self, deadline, monotonic_deadline):
         if self.closeout_seconds is not None:
@@ -878,9 +885,10 @@ class SciDiscoveryHarborAgent(BaseAgent):
                     held_operation_id=held,active_operation_id=active['operation_id'])
         except Exception:
             pass  # The receipt keeps uncertainty; container cleanup still runs.
-        temporary=self.private_root/'held-recovery-cleanup.json.part'
-        temporary.write_text(json.dumps(result,allow_nan=False))
-        temporary.replace(self.private_root/'held-recovery-cleanup.json')
+        finally:
+            temporary=self.private_root/'held-recovery-cleanup.json.part'
+            temporary.write_text(json.dumps(result,allow_nan=False))
+            temporary.replace(self.private_root/'held-recovery-cleanup.json')
         if result.get('cleanup_confirmed') is not True:
             raise RuntimeError('held recovery cleanup_unknown')
 
@@ -1042,36 +1050,30 @@ class SciDiscoveryHarborAgent(BaseAgent):
             if not completed:
                 # Shield cleanup from the outer Harbor cancellation. Container
                 # removal and subsequent verifier lifecycle remain Harbor-owned.
-                cleaning = self._cleanup(root, context)
-                if started_boot is not None:
-                    cleaning = _await_boottime(cleaning, self._total_cutoff)
-                cleanup = asyncio.create_task(cleaning)
-                try:
-                    await asyncio.shield(cleanup)
-                except asyncio.CancelledError:
-                    await cleanup
+                cleanup = asyncio.create_task(self._cleanup(root, context))
+                while not cleanup.done():
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError:
+                        continue
+                cleanup.result()
 
     async def _cleanup(self, root, context):
-        host_error = None
-        try:
-            await self._stop_host()
-        except asyncio.CancelledError:
-            raise
-        except BaseException as error:
-            host_error = error
-        try:
-            await self._stop_recovery_owner(root)
-        except asyncio.CancelledError:
-            raise
-        except BaseException as error:
-            host_error=host_error or error
-        try:
-            await self._stop_container()
-        finally:
-            if not asyncio.current_task().cancelling() and root.exists():
-                try:
-                    await self._status(root, context)
-                except Exception:
-                    pass
-        if host_error:
-            raise RuntimeError("host descendant shutdown was not confirmed (cleanup_unknown)") from host_error
+        # MONOTONIC grace survives a suspend past the active BOOTTIME cutoff.
+        # Each owner gets a stop attempt even if an earlier one timed out.
+        errors = []
+        for owner, stop, seconds in (("host", self._stop_host, 12.),
+                ("recovery", lambda: self._stop_recovery_owner(root), 15.),
+                ("container", self._stop_container, 15.)):
+            try:
+                await asyncio.wait_for(stop(), seconds)
+            except Exception as error:
+                errors.append((owner, error))
+        if root.exists():
+            try:
+                await asyncio.wait_for(self._status(root, context), 3.)
+            except Exception:
+                pass
+        if errors:
+            owners = ", ".join(owner for owner, _ in errors)
+            raise RuntimeError(f"shutdown was not confirmed for {owners} (cleanup_unknown)") from errors[0][1]

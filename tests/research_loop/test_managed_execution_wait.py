@@ -323,7 +323,8 @@ def run_cli(root,*,on_wait=None):
 
 
 def standard_instance(tmp_path,monkeypatch,*,wake='default',adaptive_batches=2,same_focus=False,
-        repeat_output_repair=False,temporary_wake_failure=False,seconds=120,node_seconds=20,wall_deadline=None):
+        repeat_output_repair=False,temporary_wake_failure=False,seconds=120,node_seconds=20,wall_deadline=None,
+        recovery_backoff=None):
     """Use the real prepare CLI and its standard Codex defaulting path."""
     public=tmp_path/'public';public.mkdir()
     objective=public/'objective.md';objective.write_text('Read the same original managed result and retain its limitations.')
@@ -335,7 +336,8 @@ def standard_instance(tmp_path,monkeypatch,*,wake='default',adaptive_batches=2,s
     monkeypatch.setenv('PATH',str(executable.parent)+os.pathsep+os.environ['PATH'])
     root=tmp_path/'instance';nodes=tmp_path/'nodes.json'
     c.write(nodes,{role:dict(max_observed_tokens=200,max_seconds=node_seconds) for role in 'HWAE'})
-    launcher=['codex'] if wake=='default' and not temporary_wake_failure else [str(executable)]
+    launcher=(['codex'] if wake=='default' and not temporary_wake_failure and recovery_backoff is None
+        else [str(executable)])
     options=dict(collect=True,terminal_status='known_success',adaptive_batches=adaptive_batches,worker_first=True,
         same_focus=same_focus,repeat_output_repair=repeat_output_repair,temporary_wake_failure=temporary_wake_failure)
     selection=tmp_path/'execution.json';c.write(selection,dict(executor='composed_execution:fixture',configuration=options))
@@ -365,6 +367,11 @@ def standard_instance(tmp_path,monkeypatch,*,wake='default',adaptive_batches=2,s
             budget=dict(max_tokens=1000,max_seconds=seconds,max_steps=7,wall_deadline=wall_deadline,
                 node_targets=c.read(nodes)),
             executor=dict(mode='local',config=c.read(selection)))
+        if recovery_backoff is not None:
+            tables['policies']=dict(resume=dict(max_attempts=2,protocol='codex_exec_resume',usage_scope='turn',
+                output_repair=True,output_only=True,execution_wake=True,native_home=str(home),
+                automatic_recovery=dict(enabled=True,max_attempts=2,initial_backoff_seconds=recovery_backoff,
+                    max_backoff_seconds=recovery_backoff,max_wait_seconds=2*recovery_backoff,jitter_fraction=0)))
         declaration.write_text('version = 1\n'+''.join('['+name+']\n'+
             ''.join(key+' = '+toml(value)+'\n' for key,value in table.items()) for name,table in tables.items()))
         arguments=['prepare','--config',str(declaration)]
@@ -977,7 +984,7 @@ def test_wait_gate_never_converts_uncertain_native_facts_to_free_waiting(tmp_pat
 @pytest.mark.parametrize('terminal',[False,True])
 def test_wall_wait_exhaustion_seals_original_and_reaches_protected_final(
         tmp_path,composed_registry,monkeypatch,terminal):
-    from scidiscovery.research_loop import checkpoint, runtime
+    from scidiscovery.research_loop import checkpoint, managed_wait, runtime
     stamp=budget.clock_stamp()
     deadline=dict(boot_id=stamp['boot_id'],at_boottime=stamp['at_boottime']+120.)
     root,_=standard_instance(tmp_path,monkeypatch,adaptive_batches=1,wall_deadline=deadline)
@@ -996,7 +1003,23 @@ def test_wall_wait_exhaustion_seals_original_and_reaches_protected_final(
         roles.append(job['role'])
         return start(selected,step,*args,**kwargs)
     monkeypatch.setattr(runtime,'start',final_start)
+    class SimulatedCrash(BaseException):
+        pass
+    with monkeypatch.context() as stopped:
+        def crash_before_seal(*args):
+            raise SimulatedCrash
+        stopped.setattr(managed_wait,'_seal_ended_wait',crash_before_seal)
+        with pytest.raises(SimulatedCrash):
+            controller.run(root)
+    stage_bytes=(record/'stage-end.json').read_bytes()
+    assert not (record/'result-identity.json').exists()
+    if not terminal:e.load(config).complete(call)
+    monkeypatch.setattr(managed_wait,'_end_unresolved_wait',lambda *args,**kwargs:
+        pytest.fail('An already accepted end cannot be rewritten on restart'))
+    monkeypatch.setattr(type(e.load(config)),'status_details',lambda *args,**kwargs:
+        pytest.fail('An already ended wait cannot issue another poll'))
     result=controller.run(root)
+    assert (record/'stage-end.json').read_bytes()==stage_bytes
     assert result['status']!='waiting_execution',result
     ended=checkpoint.stage_end(root,c.read(root/'jobs/001.json'),record)
     assert ended['reason']==('managed_execution_terminal_wake_deadline' if terminal else 'managed_execution_wait_deadline')

@@ -226,7 +226,7 @@ def test_framework_plan_splits_original_total_wall_without_changing_template_pin
     assert job['config'].agent.kwargs['config_template_text'].encode() == original
     assert template.read_bytes() == original
     assert job['framework_contract']['budget']['max_seconds'] == 4800
-    assert job['framework_contract']['closeout_a_seconds'] == 405
+    assert job['framework_contract']['closeout_a_seconds'] == 390
     assert job['framework_contract']['profile'] == {
         key: document['profile'][key] for key in ('model', 'reasoning_effort', 'service_tier')}
     batch.Trial.create.assert_not_awaited()

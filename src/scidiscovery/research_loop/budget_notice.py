@@ -40,8 +40,8 @@ WORKER_CONTEXT_90_TEXT = ('W context >=90%: prepare a safe checkpoint; compactio
     'Handoff only after current post-compaction occupancy >70%. Reconcile originals; never replay.')
 WORKER_SHARED_TOKEN_NEAR_TEXT = ('Shared cumulative tokens >=90% of configured total. Preserve progress; '
     'continue useful work within original permissions/shared limits. No handoff required; unknown usage != 0.')
-WORKER_SHARED_TIME_NEAR_TEXT = ('Shared time <=10% remaining. Save candidate, evidence and gaps; prepare independent A handoff. '
-    'Reconcile originals; never replay unknown calls. Advice only; permissions/budgets hold.')
+WORKER_SHARED_TIME_NEAR_TEXT = ('Shared time <=10% remaining. The host stops this turn at the research wall deadline. '
+    'Save candidate, evidence and gaps for A handoff. Return scientific JSON before cutoff. Never replay unknown calls.')
 HELPER = '.scid-budget-notice.py'
 EMPTY_CONFIG = '.scid-budget-notice-empty-config.toml'
 VISIBLE = 'scid-budget-hook-visible-v1'
@@ -53,7 +53,7 @@ UNAVAILABLE_REASONS = {'not_preflighted', 'unsupported_backend', 'undeclared_nat
 def public_channel(value):
     if isinstance(value, dict) and value in (dict(status='available', mechanism='codex_post_tool_use'),
             dict(status='available', mechanism='pi_tool_result')):
-        return dict(value, limitation='Next local tool boundary only; running model requests and hosted web cannot be interrupted.')
+        return dict(value, limitation='This notice reaches the next local tool boundary. It cannot interrupt running requests or hosted web.')
     reason = value.get('reason') if isinstance(value, dict) else None
     return dict(status='unavailable', reason=reason if reason in UNAVAILABLE_REASONS else 'not_preflighted')
 

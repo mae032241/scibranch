@@ -517,7 +517,10 @@ def validate_update(root, document, *, base=None):
     for key in ('version', 'research', 'ui', 'project'):
         if document.get(key, baseline.get(key)) != baseline.get(key):
             raise ValueError(f'{key} is immutable for an existing research instance')
-    if document.get('budget', {}).get('wall_deadline') != baseline['budget'].get('wall_deadline'):
+    budget_table = document.get('budget', {})
+    if not isinstance(budget_table, dict):
+        raise ValueError('budget must be a table')
+    if budget_table.get('wall_deadline') != baseline['budget'].get('wall_deadline'):
         raise ValueError('wall_deadline is immutable for an existing research instance')
     candidate = copy.deepcopy(document)
     for key in ('version', 'research', 'ui', 'project'):

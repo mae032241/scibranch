@@ -58,6 +58,11 @@ def wall_deadline_policy(value):
     return dict(value)
 
 
+def validate_wall_ceiling(settings, max_seconds):
+    if settings.get('wall_deadline') is not None and max_seconds is None:
+        raise ValueError('wall_deadline requires a finite max_seconds')
+
+
 def _seconds_remaining(settings, limit, consumed, now):
     remaining = budget_limits.remaining(limit, consumed)
     deadline = wall_deadline_policy(settings.get('wall_deadline'))
@@ -1242,6 +1247,7 @@ def amend(root, *, max_tokens=None, max_seconds=None, max_steps=None, authorizat
 
 def _validate_unlimited_node_targets(limits, settings):
     """Unlimited globals need finite targets from this produced configuration."""
+    validate_wall_ceiling(settings, limits['max_seconds'])
     if any(limits[key] is None for key in ('max_tokens', 'max_seconds')):
         targets = settings.get('node_budget_policy')
         if targets is None:
@@ -1430,12 +1436,27 @@ def cleaned_wall_stop(settings, job, outcome):
         and outcome.get('cleanup') == 'observed_group_cleaned')
 
 
-def stopped_report_original(root, step):
+def stopped_report_original(root, step, *, continuation_reason=None):
     """Bind a cleaned stopped native task; its scientific output stays unqualified."""
     job_path = Path(root) / 'jobs' / f'{step:03d}.json'
     record = contracts.host_record(contracts.workspace(root, step))
     from . import execution
     chain = execution.records(root, step) if (record / 'native-intent.json').exists() else [record]
+    if continuation_reason in {'wall_limit','worker_resume_budget_unavailable'} and (chain[-1]/'native-outcome.json').exists():
+        source = chain[-1]
+        outcome = contracts.read(contracts.regular(source/'native-outcome.json'))
+        if outcome.get('stop_reason') in {None,'native_failure_event'}:
+            from . import native
+            limits=snapshot(root)
+            usage=native.usage(root)
+            stop=dict(reason=continuation_reason,source_attempt=len(chain)-1,
+                max_tokens=limits['max_tokens'],seconds_remaining=limits['seconds_remaining'],
+                max_steps=limits['max_steps'],used_steps=used_steps(root),
+                accounted_tokens=usage.get('accounted_tokens',usage['observed_tokens']))
+            value=dict(step=step,job_ref=contracts.record_ref(contracts.regular(job_path)),
+                records=_stopped_chain_records(record,chain,continuation_stop=True),continuation_stop=stop)
+            _validate_stopped_report(root,value)
+            return value
     if len(chain) > 1:
         value = dict(step=step, job_ref=contracts.record_ref(contracts.regular(job_path)),
             records=_stopped_chain_records(record, chain))
@@ -1452,7 +1473,7 @@ def stopped_report_original(root, step):
     return value
 
 
-def _stopped_chain_records(origin, chain):
+def _stopped_chain_records(origin, chain, *, continuation_stop=False):
     """Use the existing original-relative record map for every accepted attempt."""
     from . import execution
     records = {}
@@ -1460,17 +1481,69 @@ def _stopped_chain_records(origin, chain):
         names = set(execution.proof(record))
         names.update(name for name in ('usage-observation.json', 'runner-process.json', 'native-process.json')
             if (record / name).exists())
+        if continuation_stop:
+            names.update(name for name in ('science-output.json','execution-wait.json','automatic-recovery.json')
+                if (record/name).exists())
         for name in sorted(names):
-            records[(record / name).relative_to(origin).as_posix()] = contracts.record_ref(contracts.regular(record / name))
+            records[(record / name).relative_to(origin).as_posix()] = contracts.record_ref(contracts.regular(record / name,limit=None))
     return records
 
 
+def _validate_continuation_stop(root, job, chain, value):
+    from . import continuation, native_usage, worker_delivery
+    stop=value['continuation_stop']
+    if (not isinstance(stop,dict) or set(stop)!={'source_attempt','reason','max_tokens','seconds_remaining',
+            'max_steps','used_steps','accounted_tokens'} or type(stop['source_attempt']) is not int
+            or stop['source_attempt']!=len(chain)-1
+            or any(type(stop[k]) is not int or stop[k]<0 for k in ('used_steps','accounted_tokens'))
+            or type(stop['max_steps']) is not int or stop['max_steps']<=0
+            or stop['max_tokens'] is not None and (type(stop['max_tokens']) is not int or stop['max_tokens']<=0)
+            or stop['seconds_remaining'] is not None and (type(stop['seconds_remaining']) not in (int,float)
+                or not math.isfinite(stop['seconds_remaining']) or stop['seconds_remaining']<0)):
+        raise ValueError('Invalid continuation admission observation')
+    settings=contracts.settings(root,job)
+    reserve=delivery_reserve(settings) or dict(tokens=0,seconds=0,steps=0)
+    if not (stop['reason']=='wall_limit' and stop['seconds_remaining']==0
+            or stop['reason']=='worker_resume_budget_unavailable'
+                and shared_continuation_blocked(stop,stop['accounted_tokens'],stop['used_steps'],reserve)):
+        raise ValueError('Continuation admission did not reach its shared boundary')
+    record=chain[-1]
+    intent=contracts.read(contracts.regular(record/'native-intent.json'))
+    outcome=contracts.read(contracts.regular(record/'native-outcome.json'))
+    if intent.get('task_ref')!=value['job_ref'] or intent.get('attempt',0)!=stop['source_attempt']:
+        raise ValueError('Stopped continuation differs from its accepted intent')
+    worker_delivery._writers_stopped(root,job,record,chain=chain,intent=intent,outcome=outcome)
+    continuation._native_writer_facts(record,outcome)
+    diagnostic=native_usage.transport_diagnostic(outcome.get('technical_diagnostic'))
+    if (type(outcome.get('returncode')) is not int or outcome.get('native_started') is not True
+            or outcome.get('cleanup')!='observed_group_cleaned'
+            or outcome.get('technical_diagnostic') is not None and (
+                diagnostic is None or diagnostic['original_call_state']=='unknown')):
+        raise ValueError('Stopped continuation has an unresolved native effect')
+    if outcome['returncode']==0 and outcome.get('terminal_observed') is True and not outcome.get('stop_reason'):
+        raw=record/'science-output.json'
+        if outcome.get('output_status')=='missing':
+            if outcome.get('raw_ref') is not None or raw.exists() or raw.is_symlink():
+                raise ValueError('Stopped continuation changed its missing scientific output')
+        elif contracts.file_ref(contracts.regular(raw,limit=None))!=outcome.get('raw_ref'):
+            raise ValueError('Stopped continuation changed its scientific output')
+        return
+    if not continuation.known_recovery_stop(record,policy=settings,intent=intent,outcome=outcome):
+        raise ValueError('Stopped recovery requires a verified terminal or rejected original')
+    saved=contracts.read(contracts.regular(record/'automatic-recovery.json'))
+    if (saved.get('status')!='stopped' or saved.get('action') not in {'retry','continue'}
+            or saved.get('source_attempt')!=stop['source_attempt'] or saved.get('task_ref')!=value['job_ref']
+            or saved.get('source_intent_ref')!=contracts.record_ref(record/'native-intent.json')
+            or saved.get('limitation')!=stop['reason']):
+        raise ValueError('Stopped recovery lost its original admission refusal')
+
+
 def _validate_stopped_report(root, value):
-    if (not isinstance(value, dict) or set(value) != {'step', 'job_ref', 'records'}
+    if (not isinstance(value, dict) or set(value)-{'continuation_stop'} != {'step', 'job_ref', 'records'}
             or type(value['step']) is not int or value['step'] <= 0 or not isinstance(value['records'], dict)
             or any(not isinstance(name, str) or Path(name).is_absolute() or '..' in Path(name).parts
                 for name in value['records'])
-            or not any('/' in name for name in value['records']) and set(value['records']) not in (set(), {'native-intent.json', 'native-outcome.json', 'usage.json'},
+            or 'continuation_stop' not in value and not any('/' in name for name in value['records']) and set(value['records']) not in (set(), {'native-intent.json', 'native-outcome.json', 'usage.json'},
                     {'native-intent.json', 'native-outcome.json', 'usage-observation.json'},
                     {'native-intent.json', 'native-outcome.json', 'usage-observation.json', 'usage.json'})):
         raise ValueError('Final report requires the exact stopped original')
@@ -1480,16 +1553,20 @@ def _validate_stopped_report(root, value):
     record = contracts.host_record(contracts.workspace(root, value['step']))
     if (contracts.record_ref(path) != value['job_ref']
             or (record / 'result-identity.json').exists()
-            or any(contracts.record_ref(contracts.regular(record / name)) != proof for name, proof in value['records'].items())):
+            or any(contracts.record_ref(contracts.regular(record / name,limit=None)) != proof for name, proof in value['records'].items())):
         raise ValueError('Stopped report original identity changed')
-    if any('/' in name for name in value['records']):
+    if 'continuation_stop' in value or any('/' in name for name in value['records']):
         from . import continuation, execution
         chain = execution.records(root, value['step'])
-        if len(chain) < 2 or value['records'] != _stopped_chain_records(record, chain):
+        if ((len(chain) < 2 and 'continuation_stop' not in value) or value['records'] !=
+                _stopped_chain_records(record, chain, continuation_stop='continuation_stop' in value)):
             raise ValueError('Final report requires the exact accepted chain and budget stop')
         from . import configuration_updates
         final_outcome = contracts.read(contracts.regular(chain[-1] / 'native-outcome.json'))
-        if (prelaunch_budget_reason(root, value['step'], chain[-1]) is None
+        if 'continuation_stop' in value:
+            _validate_continuation_stop(root,job,chain,value)
+            if len(chain)==1:return value
+        elif (prelaunch_budget_reason(root, value['step'], chain[-1]) is None
                 and not cleaned_wall_stop(configuration_updates.for_job(root, job), job, final_outcome)):
             raise ValueError('Final report requires a pre-submission refusal or cleaned original wall stop')
         continuation.validate_repair_chain(root, value['step'], chain)
@@ -1505,11 +1582,24 @@ def _validate_stopped_report(root, value):
         if (last.get('task_ref') != value['job_ref'] or anchor.get('task_ref') != value['job_ref']
                 or anchor.get('previous_tokens') != tokens or anchor.get('previous_seconds') != seconds):
             raise ValueError('Stopped continuation changed its consumed original budget')
-        for prior in chain[:-1]:
+        for index, prior in enumerate(chain[:-1]):
             if not (prior / 'native-outcome.json').exists():
                 continuation.interruption(root, job, prior)
                 continue
             outcome = contracts.read(prior / 'native-outcome.json')
+            successor = contracts.read(contracts.regular(chain[index+1]/'native-intent.json'))
+            if successor.get('continuation_kind')=='reentry' and successor.get('interruption')==dict(path=str(prior/'interruption.json')):
+                continuation.interruption(root,job,prior)
+                continue
+            if successor.get('continuation_kind')=='technical_restart':
+                if (successor.get('technical_restart')!=dict(source_attempt=index,
+                        outcome_ref=contracts.record_ref(prior/'native-outcome.json'))
+                        or successor.get('root_intent_ref')!=contracts.record_ref(record/'native-intent.json')
+                        or successor.get('previous')!=execution.proof(prior)):
+                    raise ValueError('Stopped technical restart changed its original source')
+                continuation._require_never_started(outcome,
+                    continuation._prelaunch_original_facts(root,value['step'],prior,attempt=index))
+                continue
             if (type(outcome.get('returncode')) is not int or outcome.get('cleanup') != 'observed_group_cleaned'
                     or outcome.get('stop_reason') in {'native_error_unknown', 'cleanup_unknown'}):
                 raise ValueError('Final report cannot summarize a live or unknown-effect original')
@@ -1823,6 +1913,13 @@ def _validate_final_a_event(root, settings, event, previous):
     settings = contracts.settings(root, job)
     anchor, selection, reserve = event['anchor'], event['selection'], event['reserve']
     ceilings, max_steps, _ = _ceiling_limits(contracts.settings(root), previous)
+    legacy_wall_bound=None
+    if ceilings['max_seconds'] is None and settings.get('wall_deadline') is not None:
+        deadline=wall_deadline_policy(settings['wall_deadline'])
+        prior_stamp=previous.state['last_stamp'] if isinstance(previous,accepted_budget.AcceptedEvents) else previous[-1] if previous else None
+        legacy_wall_bound=(0. if deadline['boot_id']!=event['boot_id'] else
+            max(0.,deadline['at_boottime']-(prior_stamp['at_boottime'] if prior_stamp is not None
+                and prior_stamp['boot_id']==event['boot_id'] else 0.)))
     if (not isinstance(anchor, dict) or set(anchor) != {'task_ref', 'role', 'boot_id', 'advance_seconds', 'limits', 'shared_limits'}
             or anchor['task_ref'] != contracts.record_ref(job_path) or anchor['role'] != 'A'
             or anchor['boot_id'] != event['boot_id']
@@ -1834,7 +1931,11 @@ def _validate_final_a_event(root, settings, event, previous):
             or type(selection['max_steps']) is not int or selection['max_steps'] != max_steps
             or type(selection['used_steps']) is not int or not _selection_accounts_job(root, job, selection['used_steps'])
             or type(selection['accounted_tokens']) is not int or selection['accounted_tokens'] < 0
-            or ceilings['max_seconds'] is None and selection['seconds_remaining'] is not None
+            or ceilings['max_seconds'] is None and (
+                selection['seconds_remaining'] is not None if legacy_wall_bound is None else
+                type(selection['seconds_remaining']) not in (int,float) or
+                not math.isfinite(selection['seconds_remaining']) or selection['seconds_remaining'] < 0 or
+                selection['seconds_remaining'] > legacy_wall_bound)
             or ceilings['max_seconds'] is not None and (
                 type(selection['seconds_remaining']) not in (int, float)
                 or not math.isfinite(selection['seconds_remaining'])
@@ -1955,6 +2056,19 @@ def _final_a_return_from_facts(root, job, intent, *, policy, events):
             or intent['budget_slice'] != expected_anchor):
         raise ValueError('Final A return reference or original attempt changed')
     return accepted
+
+
+def final_wall_deadline(root, accepted, policy):
+    if accepted is None or policy.get('wall_deadline') is None:
+        return None
+    # The accepted return's original event starts one window for all attempts.
+    event=contracts.read(contracts.regular(Path(root)/'control-ledger'/f'{accepted["seq"]:06d}.json'))
+    if any(event.get(key)!=accepted.get(key) for key in ('kind','seq','step','anchor')):
+        raise ValueError('Final wall deadline changed its original acceptance')
+    seconds=event['anchor']['limits']['max_seconds']
+    if policy.get('delivery_policy') is not None:
+        seconds=min(seconds,policy['delivery_policy']['closeout_a']['max_seconds'])
+    return wall_deadline_policy(dict(boot_id=event['boot_id'],at_boottime=event['at_boottime']+seconds))
 
 
 def final_a_barrier(root, *, before_step=None, events=None):
@@ -2403,7 +2517,8 @@ def stop_node(root, job, intent, limits, meter):
     if (intent.get('budget_slice') or {}).get('final_return') is not None:
         final_a_return(root, job, intent)
         duration = _node_duration(root, job, intent, limits)
-        return 'node_slice_time_limit' if duration >= policy['max_seconds'] else None
+        return 'node_slice_time_limit' if (duration >= policy['max_seconds'] or
+            budget_limits.reached(limits.get('final_wall_seconds_remaining'))) else None
     if policy is None:
         return None
     duration = _node_duration(root, job, intent, limits)
@@ -2417,6 +2532,12 @@ def node_report(root, job, intent, meter):
                 cached_input_tokens=meter['cached_input_tokens'], output_tokens=meter['output_tokens'],
                 observed_tokens=meter['input_tokens'] + meter['output_tokens'] + intent['budget_slice'].get('previous_tokens', 0), dispatches=1 + intent.get('attempt', 0),
                 limits=intent['budget_slice']['limits'])
+
+
+def shared_continuation_blocked(limits, accounted_tokens, used_steps, reserve):
+    return (budget_limits.reached(budget_limits.remaining(limits['max_tokens'], accounted_tokens), reserve['tokens'])
+        or budget_limits.reached(limits['seconds_remaining'], reserve['seconds'])
+        or limits['max_steps'] - used_steps < 1 + reserve['steps'])
 
 
 def accept_continuation(root, job, paths, *, output_repair=None, automatic_recovery=None, inventory=None,
@@ -2459,7 +2580,10 @@ def accept_continuation(root, job, paths, *, output_repair=None, automatic_recov
     if final is not None:
         original=contracts.read(contracts.regular(paths[0]/'native-intent.json'))
         final_a_return(root,job,original)
-        if seconds >= policy['max_seconds']:
+        frozen=contracts.settings(root,job)
+        deadline=final_wall_deadline(root,final,frozen)
+        if (seconds >= policy['max_seconds'] or deadline is not None and (
+                stamp['boot_id']!=deadline['boot_id'] or stamp['at_boottime']>=deadline['at_boottime'])):
             raise NodeBudgetUnavailable('worker_resume_node_exhausted')
         return dict(original['budget_slice'],boot_id=stamp['boot_id'],advance_seconds=limits['advance_seconds'],
             previous_tokens=tokens,previous_seconds=seconds)
@@ -2469,10 +2593,8 @@ def accept_continuation(root, job, paths, *, output_repair=None, automatic_recov
     node_mode(root)
     reserve = (closeout_floor(settings, preparation_seconds=closeout_state(root)['begin']['preparation_seconds'])
         if job.get('purpose') == 'closeout' else delivery_reserve(settings)) or dict(tokens=0, seconds=0, steps=0)
-    if (budget_limits.reached(budget_limits.remaining(
-                limits['max_tokens'], meter.get('accounted_tokens', meter['observed_tokens'])), reserve['tokens'])
-            or budget_limits.reached(limits['seconds_remaining'], reserve['seconds'])
-            or step_limit(root) - used_steps(root) < 1 + reserve['steps']):
+    if shared_continuation_blocked(limits, meter.get('accounted_tokens', meter['observed_tokens']),
+            used_steps(root), reserve):
         raise NodeBudgetUnavailable('worker_resume_budget_unavailable')
     return dict(task_ref=contracts.record_ref(root / 'jobs' / f'{job["step"]:03d}.json'), role=job['role'],
                 boot_id=stamp['boot_id'], advance_seconds=limits['advance_seconds'], limits=policy,
@@ -2856,7 +2978,7 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
             'Independent reflection and direction supervision follow ledger/control due state. '
             'At exhausted shared budgets, finish bounded actions and return scientific JSON. '
             'Unknown usage!=0; remaining upper bounds are advice, not grants or billing/request caps. '
-            'Notice: next local tool boundary only; running model requests and hosted web cannot be interrupted. '
+            'Notice: delivered at the next local tool boundary. '
             'Original finite external-call and resource limits still apply.')
         if context_max is not None:
             from . import native_usage
@@ -2905,7 +3027,7 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
     if final_return is not None:
         hint.update(target_kind='final_a_token_target', final_response_allowance='original_final_a_token_overrun_authorized',
             current_work_observed_tokens_remaining_upper_bound=None,
-            current_work_active_seconds_available=node_seconds,
+            current_work_active_seconds_available=budget_limits.minimum(node_seconds,limits.get('final_wall_seconds_remaining')),
             instruction='Complete this same final scientific return and explain completed work, unfinished work and any evidence gap. Token targets and reference ceilings do not terminate this original return; all actual usage is retained. The original finite call duration, resources and transport boundaries remain enforced; shared time and step exhaustion do not revoke this completion. No further scientific turn is authorized.')
     notices={}
     for dimension,used,target,shared_reached,shared_risk in (
@@ -2946,6 +3068,10 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
         hint['research_investment']=review['research_investment']
     if review.get('investment_notice'):
         notices['investment']=budget_notice.worker_investment_notice()
+    if (settings.get('wall_deadline') is not None and not closeout and final_return is None
+            and not job.get('final_only') and not job.get('final_report')):
+        hint['instruction'] += (' The research wall deadline applies to this running turn. '
+            'Return your scientific output before shared time reaches zero.')
     if notices:hint['closeout_notices']=notices
     data=(json.dumps(hint,ensure_ascii=False,indent=2,allow_nan=False)+'\n').encode()
     if len(data)>4096:raise ValueError('Budget advice exceeds byte bound')

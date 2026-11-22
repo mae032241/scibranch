@@ -515,6 +515,39 @@ def automatic_source(root, step, record):
     return _automatic_source_from_facts(record, policy=policy, intent=intent, outcome=outcome)
 
 
+def known_recovery_stop(record, *, policy, intent, outcome):
+    """Positive terminal/rejection evidence for closing an exhausted shared clock."""
+    from . import native_recovery, native_usage
+    outcome=_native_writer_facts(record,outcome)
+    diagnostic=native_usage.transport_diagnostic(outcome.get('technical_diagnostic'))
+    if (outcome.get('native_started') is not True or type(outcome.get('returncode')) is not int
+            or outcome.get('cleanup')!='observed_group_cleaned' or outcome.get('terminal_observed') is not False
+            or outcome.get('stop_reason') not in {None,'native_failure_event'}):
+        return False
+    if outcome.get('technical_diagnostic') is not None:
+        return diagnostic is not None and diagnostic['original_call_state'] in {'terminal','not_submitted'}
+    failure=outcome.get('native_failure') or {}
+    if native_recovery.recoverable_source(outcome):
+        if (failure.get('not_accepted') is True and outcome.get('native_activity_observed') is False
+                or failure.get('event_type') in {'turn.failed','turn.interrupted','turn.incomplete'}
+                    and 'native_process_exit' not in failure.get('codes',[])):
+            return True
+        # The representative may be an earlier error of equal rank. The
+        # owner's compact list retains every event, including synthetic
+        # process-exit incompletions that do not establish a terminal turn.
+        facts=outcome.get('terminal_evidence')
+        if (isinstance(facts,dict) and type(facts.get('version')) is int and facts['version']==1
+                and facts.get('source')=='native_owner_v1' and facts.get('ambiguous') is False
+                and facts.get('thread')==outcome.get('thread_id')
+                and facts.get('activity') is outcome['native_activity_observed']):
+            rows=facts.get('failures')
+            if (isinstance(rows,list) and 0<len(rows)<=256 and all(isinstance(row,dict) for row in rows)
+                    and any(row.get('event_type') in ('turn.failed','turn.interrupted') for row in rows)):
+                return True
+    return (outcome.get('native_format_rejected') is True and
+        _format_source_from_facts(record,policy=policy,intent=intent,outcome=outcome) is not None)
+
+
 def _native_writer_facts(record, outcome):
     """Use the exact stopped writer's compact facts and bound original stat."""
     from .native_usage import stream_binding
@@ -1838,7 +1871,10 @@ def _reenter_locked(root, step, *, explicit=False, expected_attempt=None, native
 
 
 def _work_exit(root,job,record,reason,*,inventory):
-    from . import worker_delivery
+    from . import managed_wait, worker_delivery
+    if inventory.stage_end is not None:
+        managed_wait.check_ended_admission(root,inventory)
+        raise ResumeUnavailable(reason)
     paths=execution.records(root,job['step'])
     _eligible_original(root,job['step'],paths,successful=True,wait_runner=True,
         budgeted=budget.node_limits(root,job) is not None)
@@ -1943,6 +1979,8 @@ def seal_or_repair(root, step, *, inventory):
         return c.seal_result_from_inventory(root, step,inventory=inventory)
     except WorkRepairRequired as error:
         inventory=error.inventory
+        from . import managed_wait
+        managed_wait.check_ended_admission(root,inventory)
         job=inventory.job;record=inventory.record
         decision=automatic_decision(root,step,inventory=inventory)
         if decision['action'] in {'continue','retry'}:raise AutomaticRecoveryRequired(decision,inventory=inventory)
@@ -1953,6 +1991,8 @@ def seal_or_repair(root, step, *, inventory):
         except ResumeUnavailable as error:
             return _work_exit(root,job,record,str(error),inventory=inventory)
     except OutputRepairRequired:
+        from . import managed_wait
+        managed_wait.check_ended_admission(root,inventory)
         if not (inventory.policy.get('resume_policy') or {}).get('output_repair', False):
             raise
         try:return start(root, step,inventory=inventory)
@@ -2542,7 +2582,11 @@ def start(root, step, *, inventory=None, expected_attempt=None, after_interrupt=
     if runtime.node_state(root, step) == 'interrupted':
         reenter(root, step)
         return native.wait_native(root, step, _reentry_started=True)
-    if runtime.node_state(root, step) in {'running','waiting','unstarted'} or (len(paths) > 1 and runtime.node_state(root, step) == 'unknown'):
+    state=runtime.node_state(root,step)
+    ended_wait=(state=='waiting' and inventory is not None and inventory.record==paths[-1]
+        and inventory.stage_end is not None)
+    if (state in {'running','unstarted'} or state=='waiting' and not ended_wait
+            or len(paths)>1 and state=='unknown'):
         return native.wait_native(root, step)  # An accepted attempt is collected before cap checks.
     last = paths[-1]
     outcome = c.native_outcome(last)

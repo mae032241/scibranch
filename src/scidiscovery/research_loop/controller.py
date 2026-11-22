@@ -695,14 +695,22 @@ def _wait_automatic_recovery(root, step, decision, *, inventory):
         stamp = budget.clock_stamp()
         limits = budget.snapshot(root, sample_stamp=stamp)
         final_transport=False
-        if decision.get('format_fallback') is True and remaining <= 0:
-            # Only negotiation of this already accepted final return can pass
-            # its consumed shared clock; the original per-call clock remains.
+        final_deadline=None
+        source_intent=contracts.read(contracts.regular(path.parent/'native-intent.json'))
+        if (source_intent.get('budget_slice') or {}).get('final_return') is not None and decision.get('work_repair') is None:
             current=continuation.automatic_decision(root,step,inventory=inventory)
-            original=contracts.read(contracts.regular(execution.origin(root,step)/'native-intent.json'))
-            if current == decision and (original.get('budget_slice') or {}).get('final_return') is not None:
+            if current == decision and current['action'] in {'retry','continue'}:
                 job=contracts.read(contracts.regular(root/'jobs'/f'{step:03d}.json'))
-                final_transport=budget.final_a_return(root,job,original) is not None
+                settings=inventory.policy if inventory is not None else configuration_updates.for_step(root,step)
+                outcome=inventory.native_outcome if inventory is not None else contracts.native_outcome(path.parent)
+                accepted=budget.final_a_return(root,job,source_intent)
+                final_transport=(accepted is not None and
+                    continuation.known_recovery_stop(path.parent,policy=settings,intent=source_intent,outcome=outcome))
+                final_deadline=budget.final_wall_deadline(root,accepted,settings)
+        wall=None
+        if limits.get('wall_deadline_bounded') and not final_transport:
+            policy_facts=inventory.policy if inventory is not None else configuration_updates.for_step(root,step)
+            wall=policy_facts['wall_deadline']
         active = limits['time_budget_basis'] == 'active'
         remaining_seconds = limits['seconds_remaining']
         shared_until = (None if remaining_seconds is None else
@@ -720,7 +728,20 @@ def _wait_automatic_recovery(root, step, decision, *, inventory):
             # Existing charged waits and elapsed budgets keep their deadline.
             shared_left = (float('inf') if shared_until is None else
                 max(0., remaining_seconds if not limits['waiting_consumes_budget'] else shared_until - shared_now))
-            if shared_left <= 0 and not final_transport:
+            if wall is not None:
+                wall_left = wall['at_boottime'] - time.clock_gettime(time.CLOCK_BOOTTIME) if wall['boot_id']==stamp['boot_id'] else 0.
+                shared_left = min(shared_left, max(0.,wall_left))
+            if final_transport:
+                shared_left = float('inf')
+            if final_deadline is not None:
+                final_left=(final_deadline['at_boottime']-time.clock_gettime(time.CLOCK_BOOTTIME)
+                    if final_deadline['boot_id']==stamp['boot_id'] else 0.)
+                if final_left<=0:
+                    saved.update(status='stopped',next_attempt_at=None,limitation='worker_resume_node_exhausted')
+                    contracts.write(path,saved)
+                    raise budget.NodeBudgetUnavailable('worker_resume_node_exhausted')
+                shared_left=min(shared_left,final_left)
+            if shared_left <= 0:
                 saved.update(status='stopped', next_attempt_at=None, limitation='wall_limit')
                 contracts.write(path, saved)
                 raise budget.NodeBudgetUnavailable('wall_limit')
@@ -2128,7 +2149,8 @@ def _resume_final(root, begin):
 
 def _budget_denied(reason):
     return (reason in {'step_limit', 'closeout_budget_unavailable', 'bounded_steps_exhausted',
-                      'engineering_repair_budget_unavailable', 'token_limit', 'wall_limit', 'usage_unknown'}
+                      'engineering_repair_budget_unavailable', 'worker_resume_budget_unavailable',
+                      'token_limit', 'wall_limit', 'usage_unknown'}
             or reason.startswith(('node_budget_unavailable_', 'closeout_reserve_', 'closeout_protected_')))
 
 
@@ -2147,8 +2169,8 @@ def _start_budget_closeout(root, cutoff, step, blocked_role, reason, *, resume_c
         # Preserve every prepared or cleaned stopped original, including an A.
         # A FINAL assignment is explicit and never relabels its original job.
         try:
-            stopped = budget.stopped_report_original(root, step)
-        except (ValueError, OSError):
+            stopped = budget.stopped_report_original(root, step, continuation_reason=reason)
+        except (ValueError, OSError, continuation.ResumeUnavailable):
             return _closeout_result(root, 'exported_unsubmitted', reason='original_execution_unresolved', step=step)
         step += 1
     begin = budget.begin_closeout(root, cutoff, step, reason, final_only=True, stopped_original=stopped,resume_cursor=resume_cursor)
