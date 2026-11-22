@@ -6,7 +6,7 @@ import sys
 
 import pytest
 
-from scidiscovery.research_loop import accepted_budget, budget,configuration_updates,contracts as c,controller,execution,native,profiles,runtime
+from scidiscovery.research_loop import accepted_budget, backends, budget,configuration_updates,contracts as c,controller,execution,native,profiles,runtime
 from test_history_handoff import finish
 
 
@@ -108,6 +108,9 @@ def test_native_request_and_startup_events_drain_together(tmp_path,monkeypatch):
     assert int((c.workspace(root,1)/'work/request-received').read_text())>len(PADDING)
     assert (root/'pause.request').exists()
     assert (record/'native.jsonl').stat().st_size>256*1024
+    assert outcome['native_progress']['coverage']=='unknown'
+    assert outcome['native_progress']['first'] is None and outcome['native_progress']['last'] is None
+    assert outcome['native_progress']['tools']['observed_wait_seconds'] is None
     assert not runtime.process_matches(c.read(record/'native-process.json'),execution.identity(root,1))
 
 
@@ -144,3 +147,90 @@ def test_native_blocked_request_keeps_original_final_a_hard_clock(tmp_path,monke
     assert not (c.workspace(root,3)/'work/request-received').exists()
     assert not (record/'continuations').exists()
     assert not runtime.process_matches(c.read(record/'native-process.json'),execution.identity(root,3))
+
+
+def test_progress_observation_matches_tools_and_measures_union_wait_without_retaining_ids():
+    observed=native._NativeProgress(100.)
+    def event(phase,state,at,item=None):
+        value=dict(phase=phase,state=state,thread_id='PRIVATE-thread')
+        if item is not None:value['item_id']=item
+        observed.observe(value,at)
+    event('model','started',101.)
+    event('tool','started',102.,'PRIVATE-one')
+    event('tool','started',104.,'PRIVATE-two')
+    event('tool','progress',107.,'PRIVATE-two')
+    event('tool','completed',108.,'PRIVATE-one')
+    event('tool','completed',111.,'PRIVATE-two')
+    event('model','completed',112.)
+    summary=observed.snapshot(120.)
+    assert summary['coverage']=='partial'
+    assert summary['clock']=='monotonic_since_native_start'
+    assert summary['first']==dict(seconds=1.,phase='model',state='started')
+    assert summary['last']==dict(seconds=12.,phase='model',state='completed')
+    assert summary['tools']==dict(started=2,completed=2,open=0,observed_wait_seconds=9.)
+    assert summary['events']==7 and summary['observed_seconds']==20.
+    assert 'PRIVATE' not in json.dumps(summary)
+
+
+def test_progress_observation_leaves_missing_unmatched_and_opaque_activity_unknown():
+    observed=native._NativeProgress(10.)
+    for value in [None,dict(activity=True),dict(phase=[],state='progress'),
+            dict(phase='tool',state='completed',thread_id='thread',item_id='unknown'),
+            dict(phase='model',state='progress',thread_id='PRIVATE\ninvalid')]:
+        observed.observe(value,11.)
+    summary=observed.snapshot(12.)
+    assert summary['coverage']=='unknown' and summary['events']==0
+    assert summary['first'] is None and summary['last'] is None
+    assert summary['tools']['observed_wait_seconds'] is None
+    observed.observe(dict(phase='tool',state='started',thread_id='thread',item_id='one'),13.)
+    # Duplicate starts and another turn's completion cannot move last progress.
+    observed.observe(dict(phase='tool',state='started',thread_id='thread',item_id='one'),14.)
+    observed.observe(dict(phase='tool',state='completed',thread_id='thread',turn_id='other',item_id='one'),15.)
+    summary=observed.snapshot(16.)
+    assert summary['last']['seconds']==3.
+    assert summary['tools']==dict(started=1,completed=0,open=1,observed_wait_seconds=3.)
+
+
+def test_progress_observation_bounds_active_tool_tracking():
+    observed=native._NativeProgress(0.)
+    for number in range(257):
+        observed.observe(dict(phase='tool',state='started',thread_id='thread',item_id=str(number)),1.)
+    summary=observed.snapshot(2.)
+    assert summary['tracking_limited'] is True
+    assert summary['events']==256 and summary['tools']['open']==0
+    assert summary['tools']['observed_wait_seconds']==0.
+
+
+@pytest.mark.parametrize('boundary',['model','loss'])
+def test_progress_loss_or_model_work_stops_unclosed_tool_time_without_completion(boundary):
+    observed=native._NativeProgress(0.)
+    observed.observe(dict(phase='tool',state='started',thread_id='thread',item_id='tool'),1.)
+    if boundary=='model':observed.observe(dict(phase='model',state='progress',thread_id='thread'),3.)
+    else:observed.limit(3.)
+    summary=observed.snapshot(100.)
+    assert summary['tracking_limited'] is True
+    assert summary['tools']==dict(started=1,completed=0,open=0,observed_wait_seconds=2.)
+
+
+@pytest.mark.process_e2e
+def test_native_owner_retains_only_normalized_progress_summary(tmp_path,monkeypatch):
+    root,record=_scene(tmp_path,monkeypatch)
+    normalize=backends.Protocol.event
+    def observed_event(self,value):
+        result=normalize(self,value)
+        # Exercise the shared normalized seam independently of provider grammar.
+        if 'session' in result or result.get('completed'):
+            result['progress']=dict(phase='model',state='completed' if result.get('completed') else 'started',
+                thread_id='PRIVATE-native-progress-identity')
+        return result
+    monkeypatch.setattr(backends.Protocol,'event',observed_event)
+    with _transport_guard():native.run_native(root,1)
+    outcome=c.read(record/'native-outcome.json')
+    summary=outcome['native_progress']
+    assert summary['coverage']=='partial' and summary['events']==2
+    assert summary['first']['state']=='started' and summary['last']['state']=='completed'
+    assert summary['last']['seconds']<=summary['observed_seconds']
+    assert 'PRIVATE' not in json.dumps(summary)
+    assert c.native_outcome(record)['native_progress']==summary
+    assert 'native_progress' not in (record/'native-public.jsonl').read_text()
+    assert outcome['terminal_observed'] and outcome['stop_reason'] is None

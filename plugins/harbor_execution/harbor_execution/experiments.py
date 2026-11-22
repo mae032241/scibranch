@@ -13,7 +13,7 @@ from scidiscovery.operations.runtime_plugins import RuntimePluginContribution, R
 from scidiscovery.plugin_runtime.workspace import atomic_json
 from scidiscovery.plugin_runtime.diagnostics import redact
 from scidiscovery.research_loop import experiments as e, storage_policy as storage
-from scidiscovery.research_loop.experiment_client import frozen_code_directory_capability
+from scidiscovery.research_loop.experiment_client import frozen_code_directory_capability, same_turn_wait_capability
 from scidiscovery.research_loop.local_experiments import LocalExecution, RESULT_SCHEMA, artifact_directory
 
 from .config import configure, validate
@@ -26,7 +26,7 @@ _RESULT_DECLARATION_BYTES = e.MAX_BYTES
 _TERMINAL = frozenset({"succeeded", "failed", "cancelled"})
 _STATES = _TERMINAL | {"submitted", "running", "cancelling", "unknown"}
 _BACKEND_FIELDS = ("container_id", "docker_argv", "python_argv", "container_root", "max_seconds",
-    "deadline_epoch", "environment", "user", "max_log_bytes", "runner_mode")
+    "deadline_epoch", "environment", "user", "max_log_bytes", "runner_mode", "research_deadline", "collection_deadline")
 
 
 @dataclass(frozen=True)
@@ -49,7 +49,7 @@ class HarborExecution:
         # Preserve the existing exact symbolic-call target bytes: the optional
         # new mode is bound only when it was explicitly configured.
         self._target = {key: self.config.get(key) for key in _BACKEND_FIELDS
-                        if key != "runner_mode" or key in self.config}
+                        if key not in {"runner_mode", "research_deadline", "collection_deadline"} or key in self.config}
         self.backend = backend if backend is not None else DockerBackend(
             {key: self.config[key] for key in _BACKEND_FIELDS if key in self.config})
         self._lease = None
@@ -59,15 +59,16 @@ class HarborExecution:
         return LifecycleCapabilities(lookup_submission=True, query=True, cancel=True,
             collect=True, atomic_admission=True)
 
-    @staticmethod
-    def capabilities():
+    def capabilities(self):
         contract = dict(kind="original_task_container", cwd="per_call_scratch_outside_app",
             code="complete_host_frozen_code_directory", native_permissions="original_task_container",
             optional_result=dict(protocol=e.LOCAL_RESULT_PROTOCOL, path="artifacts/result.json",
                 schema=RESULT_SCHEMA),
             limitations="Transport completion does not qualify scientific results. Read task data by its original absolute public path. Do not modify /app during experiments; final delivery owns the selected task artifact.")
-        return (AdapterCapability("task_container", "execution", "scidiscovery.task-container.v1", 1,
+        items = (AdapterCapability("task_container", "execution", "scidiscovery.task-container.v1", 1,
             "application/json", e.encoded(contract), contract), frozen_code_directory_capability())
+        # Omission preserves the exact public contracts of loaded legacy calls.
+        return items + ((same_turn_wait_capability(),) if self.config.get("same_turn_wait") is True else ())
 
     @e.record_effect
     def prepare(self, payload, *, preparation_profile, exchange_directory):
@@ -307,8 +308,27 @@ class HarborExecution:
             raise e.UnsupportedExecution("Original external execution is unknown; use same-call lookup")
         return self._cancel(facts)
 
-    def _transfer(self, accepted, relative, destination, retained, context, inventory):
-        context.remaining_seconds()
+    def _collection_clock(self):
+        """Observe the original total clock once at the collection writer boundary."""
+        deadline = self.config.get("collection_deadline")
+        if deadline is None:
+            return time.time, self.config.get("deadline_epoch")
+        if Path("/proc/sys/kernel/random/boot_id").read_text().strip() != deadline["boot_id"]:
+            raise TimeoutError("Original trial collection clock belongs to another boot")
+        return (lambda: time.clock_gettime(time.CLOCK_BOOTTIME)), deadline["at_boottime"]
+
+    @staticmethod
+    def _collection_remaining(context, total_deadline):
+        timeout = context.remaining_seconds()
+        clock, deadline = total_deadline
+        if deadline is not None:
+            timeout = min(timeout, deadline - clock())
+        if timeout <= 0:
+            raise TimeoutError("Original trial collection deadline reached")
+        return timeout
+
+    def _transfer(self, accepted, relative, destination, retained, context, inventory, total_deadline):
+        self._collection_remaining(context, total_deadline)
         inventory.entry()
         inventory.limit("max_files", inventory.files + 1)
         call_id = accepted["call_id"]
@@ -320,14 +340,10 @@ class HarborExecution:
         if not destination.exists():
             with storage.mutation(self.records.storage_root(), 0, policy=self.config.get("storage_policy"),
                     context=context, target=destination):
-                timeout = context.remaining_seconds()
-                if self.config.get("deadline_epoch") is not None:
-                    timeout = min(timeout, self.config["deadline_epoch"] - time.time())
-                if timeout <= 0:
-                    raise TimeoutError("Original trial collection deadline reached")
+                timeout = self._collection_remaining(context, total_deadline)
                 self.backend.read_file(call_id, relative, destination, max_bytes=None,
                     timeout_seconds=timeout)
-        context.remaining_seconds()
+        self._collection_remaining(context, total_deadline)
         item = e.proof(destination, context=context)
         if destination.stat().st_mode & 0o777 != 0o400:
             raise e.IntegrityError("Backend transfer did not seal its original")
@@ -338,18 +354,25 @@ class HarborExecution:
     def _completion(self, accepted, native):
         call_id = accepted["call_id"]
         directory = self.records.directory(call_id)
-        context = storage.Deadline(self.config["collection_seconds"])
+        total_deadline = self._collection_clock()
+        clock, deadline = total_deadline
+        seconds = e.collection_operation_seconds(self.config)
+        if deadline is not None:
+            seconds = min(seconds, deadline - clock())
+        if seconds <= 0:
+            raise TimeoutError("Original trial collection deadline reached")
+        context = storage.Deadline(seconds)
         inventory = storage.Inventory(self.config.get("storage_policy"), context=context)
         retained = {}
         logs = [self._transfer(accepted, "control/" + name + ".raw", directory / (name + ".raw"),
-            retained, context, inventory) for name in ("stdout", "stderr")]
+            retained, context, inventory, total_deadline) for name in ("stdout", "stderr")]
         output_root = artifact_directory(self.records.config, call_id)
         result_path = output_root / "result.json"
         outputs = []
         author_diagnostics = []
         try:
             original = self._transfer(accepted, "work/artifacts/result.json", result_path,
-                retained, context, inventory)
+                retained, context, inventory, total_deadline)
         except FileMissing:
             result = dict(status="missing", metrics=[], outputs=[],
                 detail="Write artifacts/result.json with version=1, metrics and outputs to declare scientific results.")
@@ -404,7 +427,7 @@ class HarborExecution:
                     names.add(relative)
                     try:
                         item = self._transfer(accepted, "work/" + name, output_root / relative,
-                            retained, context, inventory)
+                            retained, context, inventory, total_deadline)
                     except FileMissing:
                         author_diagnostics.append(dict(field=field, code="declared_output_missing"))
                         continue
@@ -435,11 +458,13 @@ class HarborExecution:
         if "mechanism_binding" in accepted:
             collection["mechanism_binding"] = accepted["mechanism_binding"]
         collection_path = directory / "collected.json"
+        self._collection_remaining(context, total_deadline)
         if collection_path.exists():
             if json.loads(e.read(collection_path)) != collection:
                 raise e.IntegrityError("Interrupted collection descriptor binding changed")
         else:
             self.records.publish(call_id, "collected.json", collection)
+        self._collection_remaining(context, total_deadline)
         self.records.publish(call_id, "completed.json", completed)
         return completed
 

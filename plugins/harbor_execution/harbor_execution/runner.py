@@ -42,6 +42,17 @@ control=$root/control
 source "$control/request.sh"
 log_truncated=false
 
+elapsed_now() {
+  local uptime ignored; read -r uptime ignored < /proc/uptime
+  printf '%s\n' "${uptime%%.*}"
+}
+execution_now() {
+  if [[ -n ${execution_boot_id-} ]]; then
+    elapsed_now
+  else date +%s; fi
+}
+clock_deadline=${execution_deadline_seconds:-$deadline_seconds}
+
 emit() {
   local state=$1 reason=$2 code=$3 cleaned=$4 started=${5:-null} finished=${6:-null}
   printf '{"call_id":"%s","state":"%s","reason":"%s","returncode":%s,"cleanup_confirmed":%s,"started_at":%s,"finished_at":%s,"deadline_epoch":%s,"native_identity":{"container_id":"%s"},"log_truncated":%s}\n' \
@@ -68,6 +79,12 @@ case "$operation" in
     fi
     status ;;
   launch)
+    if [[ -n ${execution_boot_id-} ]]; then
+      read -r native_boot < /proc/sys/kernel/random/boot_id
+      if [[ "$native_boot" != "$execution_boot_id" ]]; then
+        emit unknown original_research_clock_unavailable null false; exit 0
+      fi
+    fi
     # A durable one-time claim survives any uncertain Docker reply. Neither
     # status nor an existing claim can start another scientific process.
     if mkdir "$control/launched" 2>/dev/null; then
@@ -79,13 +96,24 @@ case "$operation" in
     done
     status ;;
   supervise)
+    if [[ -n ${execution_boot_id-} ]]; then
+      read -r native_boot < /proc/sys/kernel/random/boot_id
+      if [[ "$native_boot" != "$execution_boot_id" ]]; then
+        emit unknown original_research_clock_unavailable null false > "$control/unresolved.json.part"
+        mv "$control/unresolved.json.part" "$control/unresolved.json"; exit 0
+      fi
+    fi
     printf '%s\n' "$$" > "$control/supervisor.pid.part"
     mv "$control/supervisor.pid.part" "$control/supervisor.pid"
     started=$(date +%s)
     reason=exited
     code=null
     clean=true
-    remaining=$((deadline_seconds - started))
+    remaining=$((clock_deadline - $(execution_now)))
+    # Integer uptime can understate the current BOOTTIME by almost a second.
+    # Keep the detached timeout's relative bound conservative as well; the
+    # shell fallback may finish up to two seconds before the exact cutoff.
+    [[ -n ${execution_boot_id-} ]] && remaining=$((remaining - 1))
     : > "$control/stdout.raw"
     : > "$control/stderr.raw"
     if ((remaining <= 0)); then
@@ -108,7 +136,7 @@ case "$operation" in
           kill -TERM -- "-$science" 2>/dev/null || true
           break
         fi
-        if (( $(date +%s) >= deadline_seconds )); then reason=timeout; break; fi
+        if (( $(execution_now) >= clock_deadline )); then reason=timeout; break; fi
         sleep .05
       done
       # Finish/stop only the original timeout group. No container inventory or
@@ -116,16 +144,16 @@ case "$operation" in
       kill -TERM -- "-$science" 2>/dev/null || true
       sleep .2
       kill -KILL -- "-$science" 2>/dev/null || true
-      until=$(( $(date +%s) + 3 ))
+      until=$(( $(elapsed_now) + 3 ))
       while kill -0 "$science" 2>/dev/null; do
-        if (( $(date +%s) >= until )); then clean=false; break; fi
+        if (( $(elapsed_now) >= until )); then clean=false; break; fi
         sleep .05
       done
       if [[ "$clean" == true ]]; then wait "$science"; code=$?; fi
       if [[ "$reason" == exited && ( "$code" == 124 || "$code" == 137 ) ]]; then reason=timeout; fi
-      until=$(( $(date +%s) + 3 ))
+      until=$(( $(elapsed_now) + 3 ))
       while kill -0 "$out_reader" 2>/dev/null || kill -0 "$err_reader" 2>/dev/null; do
-        if (( $(date +%s) >= until )); then clean=false; break; fi
+        if (( $(elapsed_now) >= until )); then clean=false; break; fi
         sleep .05
       done
       if kill -0 -- "-$science" 2>/dev/null; then clean=false; fi
@@ -245,11 +273,28 @@ def validate_request(request):
     deadline = request.get("deadline_epoch")
     if type(deadline) not in (float, int) or not math.isfinite(deadline):
         raise ValueError("finite original deadline is required")
+    bound = request.get("execution_deadline")
+    if bound is not None and (not isinstance(bound, dict) or set(bound) != {"boot_id", "at_boottime"}
+            or not isinstance(bound["boot_id"], str) or not bound["boot_id"]
+            or type(bound["at_boottime"]) not in (float, int) or not math.isfinite(bound["at_boottime"])
+            or bound["at_boottime"] <= 0):
+        raise ValueError("invalid original boot-bound execution deadline")
+
+
+def _execution_clock(request):
+    """Bind the native clock once; an unmatched host boot grants no execution."""
+    bound = request.get("execution_deadline")
+    if bound is None:
+        return time.time, request["deadline_epoch"]
+    if Path("/proc/sys/kernel/random/boot_id").read_text().strip() != bound["boot_id"]:
+        raise ValueError("Original research cutoff belongs to another native boot; no execution was started")
+    return lambda: time.clock_gettime(time.CLOCK_BOOTTIME), bound["at_boottime"]
 
 
 def prepare(call_root, request):
     """Claim transfer once. An incomplete existing claim is never restarted."""
     validate_request(request)
+    _execution_clock(request)  # Fail before claiming a mismatched native boot.
     call_root = Path(call_root)
     try:
         call_root.mkdir(mode=0o700)
@@ -324,6 +369,7 @@ def launch(call_root):
     control = Path(call_root) / "control"
     request = read_json(control / "request.json")
     validate_request(request)
+    _execution_clock(request)  # No launch claim or process on a different boot.
     fd = os.open(control / "launch.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         # A query never takes this lock. Only exact-call launchers serialize.
@@ -412,11 +458,12 @@ def _reap_adopted():
 def _execute(call_root):
     control = Path(call_root) / "control"
     request = read_json(control / "request.json")
-    deadline_monotonic = time.monotonic() + max(0., request["deadline_epoch"] - time.time())
+    clock, deadline = _execution_clock(request)
+    deadline_monotonic = time.monotonic() + max(0., deadline - clock())
     # No authored instruction executes before its exact PID/start identity is
     # durable and the supervisor releases this bounded gate.
     while not (control / "execute.json").exists():
-        if time.time() >= request["deadline_epoch"] or time.monotonic() >= deadline_monotonic:
+        if clock() >= deadline or time.monotonic() >= deadline_monotonic:
             return 124
         time.sleep(.01)
     gate = read_json(control / "execute.json")
@@ -435,7 +482,8 @@ def supervise(call_root):
     request = read_json(control / "request.json")
     validate_request(request)
     started = time.time()
-    deadline_monotonic = time.monotonic() + max(0., request["deadline_epoch"] - started)
+    clock, deadline = _execution_clock(request)
+    deadline_monotonic = time.monotonic() + max(0., deadline - clock())
     identity = dict(call_id=request["call_id"], container_id=request.get("container_id"),
                     started_at=started, supervisor=process_identity(os.getpid()))
     child = None
@@ -451,7 +499,7 @@ def supervise(call_root):
         for name in sizes:
             fd = os.open(control / (name + ".raw"), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             logs[name] = os.fdopen(fd, "wb")
-        if time.time() >= request["deadline_epoch"]:
+        if clock() >= deadline:
             reason, cleanup_confirmed = "timeout", True
         else:
             child = subprocess.Popen([sys.executable, "-B", str(Path(__file__).absolute()),
@@ -467,10 +515,9 @@ def supervise(call_root):
                 selector.register(stream, selectors.EVENT_READ, name)
             reason = "exited"
             while True:
-                now = time.time()
                 if (control / "cancel.json").exists() and reason == "exited":
                     reason = "cancelled"
-                if (now >= request["deadline_epoch"] or time.monotonic() >= deadline_monotonic) and reason == "exited":
+                if (clock() >= deadline or time.monotonic() >= deadline_monotonic) and reason == "exited":
                     reason = "timeout"
                 returncode = child.poll()
                 stopping = reason != "exited" or returncode is not None

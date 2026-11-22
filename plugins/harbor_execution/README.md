@@ -90,8 +90,44 @@ scientific dependency, framework, credential or native agent environment is
 installed in the container. `environment` supplies explicit string values;
 `HOME`, `PYTHONHOME` and `PYTHONPATH` overrides are rejected. Optional `user`
 selects an existing task-container user. Optional finite `deadline_epoch` retains
-the whole-trial cutoff; each call also retains its original `max_seconds`
-deadline. Recovery never grants a new execution window.
+the compatible epoch-based whole-trial cutoff; each call also retains its original
+`max_seconds` deadline. Recovery never grants a new execution window.
+
+Optional `same_turn_wait: true` advertises the exact
+`scidiscovery.same-turn-wait.v1` capability in the frozen execution interface.
+The bridge publishes a recoverable submission receipt, then the Worker helper
+waits and queries that original call in the same W turn. Each short RPC releases
+the client, record-writer and Harbor dispatch locks before the helper waits,
+so other admitted calls can use the serial bridge slot. Helper segments default
+to 45 seconds. `--wait-seconds` accepts 0 through 300. Zero returns the receipt
+without experiment polling. Continue a pending receipt with
+`exp query --call-id <original-call-id>` while the host returns `poll_original`.
+An enforced review boundary returns control to W to close its current response.
+The helper also bounds its waits and follow-up requests by the verified
+same-boot research cutoff and leaves time to return the current receipt.
+After an interrupted submission, use `exp resume --submission-ref Snnn`, or
+`exp resume` for the exact current submission slot, to recover the original
+response. Completed replies, including research notes, are returned directly.
+If a follow-up request cannot acquire the bridge slot, the last receipt remains
+available. Never repeat `exp run` to retrieve a reply. A known terminal status
+still requires same-call collection and original-output verification before
+`consume_terminal` permits consumption.
+
+Newly rendered host-entry configurations default to same-turn waiting when no
+boot-bound cutoff is needed, or the original container shares the host's verified
+boot. A finite host research cutoff with an unverified native boot uses the
+epoch/async path and rejects an explicit same-turn request. For a verified
+same-boot research cutoff, the host also binds
+`research_deadline = {boot_id, at_boottime}` to that exact original BOOTTIME
+deadline and `collection_deadline` to an earlier cutoff than host-runner exit,
+leaving time to return the receipt and export state.
+Experiment execution and collection thus have separate BOOTTIME limits that
+survive UTC clock changes. Completed authorized outputs can be collected in the
+remaining closeout window, under `collection_seconds` and `collection_deadline`.
+Legacy and remote profiles retain their original `deadline_epoch` path.
+Neither collection nor recovery
+extends execution permission. The shell runner's conservative integer-uptime
+bound may stop up to two seconds before the exact research cutoff.
 
 This initial backend supports only an original root effective task-container
 user. It rejects configured or observed non-root users before upload, and never

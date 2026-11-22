@@ -41,6 +41,83 @@ NEW_CONTEXT_INSTRUCTION = 'Read work/science-resume.json first: the stopped atte
 OPERATOR_INTERRUPT_VERSION = 1
 
 
+class _NativeProgress:
+    """Bounded diagnostic of accepted lifecycle frames, never an idle policy.
+
+    Times are relative to this invocation's monotonic sample, not restartable
+    deadlines. Tool intervals describe observed matching starts and ends only;
+    missing frames cannot prove that a tool or model was idle. Identities stay
+    in memory solely to match active tool items and never enter the summary.
+    """
+    def __init__(self, started_at):
+        self.started_at = started_at
+        self.first = self.last = None
+        self.events = self.tool_starts = self.tool_completions = 0
+        self.tools = set()
+        self.wait_started = None
+        self.wait_seconds = 0.
+        self.limited = False
+
+    def limit(self, now):
+        """End an uncertain interval without inventing tool completions."""
+        self.limited = True
+        if self.wait_started is not None:
+            self.wait_seconds += max(0., now - self.wait_started)
+        self.wait_started = None
+        self.tools.clear()
+
+    def observe(self, progress, now):
+        if (not isinstance(progress, dict)
+                or set(progress) - {'phase', 'state', 'thread_id', 'turn_id', 'item_id'}
+                or not isinstance(progress.get('phase'), str)
+                or progress['phase'] not in {'model', 'tool', 'compaction', 'retry'}
+                or not isinstance(progress.get('state'), str)
+                or progress['state'] not in {'started', 'progress', 'completed'}):
+            return
+        identifiers = [progress.get('thread_id')]
+        identifiers.extend(progress[key] for key in ('turn_id', 'item_id') if key in progress)
+        if any(not isinstance(value, str) or not 1 <= len(value) <= 256
+                or any(ord(char) < 32 or ord(char) == 127 for char in value) for value in identifiers):
+            return
+        phase, state = progress['phase'], progress['state']
+        if phase == 'tool':
+            if 'item_id' not in progress: return
+            key = (progress['thread_id'], progress.get('turn_id'), progress['item_id'])
+            if state == 'started':
+                if key in self.tools: return
+                if len(self.tools) >= 256:
+                    self.limit(now)
+                    return
+                if not self.tools: self.wait_started = now
+                self.tools.add(key)
+                self.tool_starts += 1
+            elif key not in self.tools:
+                return
+            elif state == 'completed':
+                self.tools.remove(key)
+                self.tool_completions += 1
+                if not self.tools:
+                    self.wait_seconds += max(0., now - self.wait_started)
+                    self.wait_started = None
+        elif phase == 'model' and self.tools:
+            # Model traffic does not prove which overlapping tools finished.
+            # Stop the unclosed interval and report the lost coverage instead.
+            self.limit(now)
+        sample = dict(seconds=round(max(0., now - self.started_at), 6), phase=phase, state=state)
+        if self.first is None: self.first = sample
+        self.last = sample
+        self.events += 1
+
+    def snapshot(self, now):
+        waiting = self.wait_seconds
+        if self.wait_started is not None: waiting += max(0., now - self.wait_started)
+        return dict(version=1, coverage='partial' if self.events else 'unknown',
+            clock='monotonic_since_native_start', observed_seconds=round(max(0., now - self.started_at), 6),
+            events=self.events, first=self.first, last=self.last, tracking_limited=self.limited,
+            tools=dict(started=self.tool_starts, completed=self.tool_completions, open=len(self.tools),
+                observed_wait_seconds=round(waiting, 6) if self.tool_starts else None))
+
+
 def _needs_new_context_brief(intent):
     return (intent.get('context_mode') == 'new_context'
         and intent.get('continuation_kind') in {'repair', 'reentry', 'operator_resume', 'automatic_recovery', 'execution_wake'})
@@ -651,6 +728,8 @@ def run_native(root: Path, step: int, attempt=0):
         if job.get('worker_view_version')==1:
             from .worker_execution_bridge import SUBMISSION_DIRECTORY
             command=[sys.executable,'-m','scidiscovery.research_loop.worker_execution_bridge','--submission-directory',SUBMISSION_DIRECTORY]
+            from .experiment_client import supports_same_turn_wait
+            if supports_same_turn_wait(interface):command.append('--same-turn-wait')
         else:command=[sys.executable,'-m','scidiscovery.research_loop.experiments','--config','work/experiment-config.json']
     if intent.get('execution_wake'):
         from . import managed_wait,continuation
@@ -704,6 +783,7 @@ def run_native(root: Path, step: int, attempt=0):
     backend.apply_home(env,home,isolated=settings.get('resume_policy') is not None)
     meter_home=backend.actual_home(env,work,home,isolated=settings.get('resume_policy') is not None)
     process = None
+    progress_observation = progress_summary = None
     process_id = None
     stop = None
     error = None
@@ -928,6 +1008,7 @@ def run_native(root: Path, step: int, attempt=0):
                     launch_failed = True
                     launch_started = False
                     raise
+                progress_observation = _NativeProgress(time.monotonic())
             process_id = runtime.process_identity(process.pid, execution.identity(root, step, attempt))
             write(record / "native-process.json", process_id)
             request = memoryview(backend.request(prompt, profile=profile, work=work, schema=schema_path,formal_review=bool(job.get('formal_review')),response_schema=response_schema))
@@ -988,6 +1069,13 @@ def run_native(root: Path, step: int, attempt=0):
                                     public_log.write(json.dumps(published,ensure_ascii=False)+'\n')
                                     public_log.flush()
                             event = backend.event(event)
+                            if progress_observation is not None and progress_summary is None:
+                                if event.get('progress_limited'):
+                                    progress_observation.limit(time.monotonic())
+                                if event.get('progress') is not None:
+                                    progress_observation.observe(event['progress'], time.monotonic())
+                                if event.get('completed') or event.get('terminal_failure'):
+                                    progress_summary = progress_observation.snapshot(time.monotonic())
                             if event.get('completed') or event.get('terminal_failure'):
                                 backend.retire_turn_input(turn_input_context)
                             if event.get('turn_input') is not None:
@@ -1103,6 +1191,8 @@ def run_native(root: Path, step: int, attempt=0):
                 public_error=dict(code=type(error).__name__,
                     diagnostic=redact(public_clean(str(error),2048)))))
     finally:
+        if progress_observation is not None and progress_summary is None:
+            progress_summary = progress_observation.snapshot(time.monotonic())
         try:
             backend.end_turn_input(turn_input_context)
         except BaseException as turn_input_error:
@@ -1229,6 +1319,8 @@ def run_native(root: Path, step: int, attempt=0):
           budget_notification=notice_channel,
           metering=backend.snapshot_observation(live_meter) if process is None else observation,
           limitation='Observed token metadata only; running requests and reporting delay are unmeasured.')
+    if progress_summary is not None:
+        outcome['native_progress'] = progress_summary
     if (record / 'native.jsonl').exists():
         from .native_usage import stream_binding
         outcome['native_stream'] = stream_binding(record / 'native.jsonl')

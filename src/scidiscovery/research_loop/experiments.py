@@ -189,15 +189,18 @@ def _require_new_execution(config):
             raise ReviewRequired('User pause prevents new W declarations and scientific execution')
 
 
-def _review_observation(value, stamp):
+def _review_observation(value, stamp, *, research_wall_deadline=None):
     """Interpret the same live or archived host observation without new grants."""
     reason=('host_review_observation_unavailable' if value is None else
         'review_deadline_reached' if value['deadline_boottime'] is not None and stamp['at_boottime']>=value['deadline_boottime'] else
         'host_review_observation_expired' if stamp['at_boottime']>=value['valid_until_boottime'] else
         value['reason'] if value['pending'] else None)
-    return dict(requested=bool(reason),reason=reason,
+    result=dict(requested=bool(reason),reason=reason,
         enforced=reason not in {'target_tokens_reached','target_time_reached',
             'host_review_observation_expired','host_review_observation_unavailable'},inflight_usage_unknown=True)
+    if research_wall_deadline is not None:
+        result['research_wall_deadline']=research_wall_deadline
+    return result
 
 
 def review_status(config):
@@ -221,7 +224,11 @@ def review_status(config):
         if (deadline is not None and (type(deadline) not in (int,float) or not 0<deadline<float('inf'))
                 or type(lease) not in (int,float) or not 0<lease<float('inf')):
             raise IntegrityError('Host review facts require an original deadline and finite lease')
-        return _review_observation(value,stamp)
+        try:research_wall_deadline=budget.wall_deadline_policy(value.get('research_wall_deadline'))
+        except ValueError:research_wall_deadline=None
+        if research_wall_deadline is not None and research_wall_deadline['boot_id']!=stamp['boot_id']:
+            research_wall_deadline=None
+        return _review_observation(value,stamp,research_wall_deadline=research_wall_deadline)
     except FileNotFoundError:
         return _review_observation(None,stamp)
     except (KeyError,TypeError) as exc:
@@ -398,6 +405,10 @@ def _public_capabilities(adapter):
             expected=experiment_client.frozen_code_directory_capability()
             if item!=expected or encoded(dict(item.public_summary))!=encoded(dict(expected.public_summary)):
                 raise IntegrityError('Registered code directory capability differs from its declared contract')
+        if item.key==experiment_client.SAME_TURN_WAIT_KEY:
+            expected=experiment_client.same_turn_wait_capability()
+            if item!=expected or encoded(dict(item.public_summary))!=encoded(dict(expected.public_summary)):
+                raise IntegrityError('Registered same-turn wait capability differs from its declared contract')
         result.append(dict(key=item.key,kind=item.kind,schema_id=item.schema_id,
             payload_schema_version=item.payload_schema_version,media_type=item.media_type,
             public_summary=dict(item.public_summary),size_bytes=len(item.content)))
@@ -2001,6 +2012,11 @@ def reconcile_verified_observation(config, adapter, call_id, observation, *, ope
     _cleanup_terminal_code_export(config,call_id,observation)
 
 
+def collection_operation_seconds(config):
+    """Use the original adapter's validated collection limit when declared."""
+    return config.get('collection_seconds',config['max_seconds'])
+
+
 @_configuration_effect
 def reconcile_saved_observation(config, adapter, call_id, *, operation_context=None):
     """Verify saved terminal controls and reconcile accounting and export cleanup.
@@ -2009,7 +2025,7 @@ def reconcile_saved_observation(config, adapter, call_id, *, operation_context=N
     status or collects and publishes terminal evidence.
     """
     from . import storage_policy as storage
-    operation_context=storage.Deadline(config['max_seconds'],operation_context)
+    operation_context=storage.Deadline(collection_operation_seconds(config),operation_context)
     path=Records(config).directory(call_id)/'execution-observation.json'
     return _saved_observation(config,adapter,call_id,path,
         operation_context=operation_context,verify_files=False)
@@ -2024,7 +2040,7 @@ def record_observation(config, adapter, call_id, *, collected=None, operation_co
     readers consume only this immutable projection and its retained originals.
     """
     from . import shared_originals, storage_policy as storage, experiment_client
-    operation_context=storage.Deadline(config['max_seconds'],operation_context)
+    operation_context=storage.Deadline(collection_operation_seconds(config),operation_context)
     records=Records(config);directory=records.directory(call_id)
     storage_root=experiment_client.root_for_configuration(config,allow_standalone=True) or records.root
     inventory=storage.Inventory(config.get('storage_policy'),context=operation_context)
@@ -2444,6 +2460,12 @@ def _submit_descriptor(config, adapter, capabilities, prepared, accepted):
         adapter.dispatch_lease(accepted)
         external_id,state=adapter.submit(prepared)
         records.bind_external(call_id,external_id,state)
+        from . import experiment_client
+        if experiment_client.supports_same_turn_wait(config['execution_interface']):
+            # Publish the recoverable original handle before querying terminal
+            # evidence or transferring even an already-finished call's outputs.
+            return dict(call_id=call_id,status='submitted',
+                note=' '.join(item for item in ('Original submission receipt is bound. Query this same call for its current state; terminal results require verified collection. Never resubmit.',accepted.get('note')) if item))
         operation='terminal observation or collection'
         observed=record_observation(config,adapter,call_id)
         operation='result'
@@ -2869,7 +2891,7 @@ def main(argv=None):
             accepted_call_id=args.call_id
             if args.command=='collect':
                 from . import storage_policy as storage
-                operation_context=storage.Deadline(config['max_seconds'])
+                operation_context=storage.Deadline(collection_operation_seconds(config))
                 storage.check(operation_context)
             original_operation_started=True
             if args.command=='query':result=adapter.status_details(args.call_id)

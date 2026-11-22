@@ -113,7 +113,14 @@ class Backend(ABC):
         """Return a provider-owned opaque collector; control must not inspect its attributes."""
         ...
     @abstractmethod
-    def event(self, value): ...
+    def event(self, value):
+        """Normalize owned protocol facts, optionally including ``progress``.
+
+        Progress is bounded lifecycle metadata only: phase, state and observed
+        identities. Its absence is unknown, not evidence of a stalled model or
+        tool. It grants no idle-interrupt capability or timeout policy.
+        """
+        ...
     @abstractmethod
     def public_events(self, value): ...
     @abstractmethod
@@ -469,7 +476,7 @@ class CodexEvents:
                         else:
                             self.selected = self.kind in {'thread.started', 'thread.observed', 'turn.completed',
                             'turn.failed', 'turn.incomplete', 'turn.interrupted', 'turn.started',
-                            'context.reported', 'context.compacted', 'transport.diagnostic', 'turn.input', 'error'}
+                            'context.reported', 'context.compacted', 'transport.diagnostic', 'turn.input', 'native.progress', 'native.progress_limited', 'error'}
                     elif len(self.pending) > self.HEADER_BYTES or complete:
                         self.selected = False
                     # The same chunk may contain a selected message/control.
@@ -486,7 +493,9 @@ class CodexEvents:
                         if isinstance(value, dict): events.append(value)
                         elif self.nonempty:events.append(dict(type='opaque.activity'))
                     except (ValueError, RecursionError):
-                        if self.nonempty:events.append(dict(type='opaque.activity'))
+                        if self.kind=='native.progress':events.append(dict(type='native.progress_limited'))
+                        elif self.nonempty:events.append(dict(type='opaque.activity'))
+                elif self.kind=='native.progress':events.append(dict(type='native.progress_limited'))
                 elif self.kind and self.kind.startswith('item.'):
                     events.append(dict(type=self.kind))  # Activity only, with no behavioral body.
                 elif self.nonempty:events.append(dict(type='opaque.activity'))
@@ -1009,6 +1018,19 @@ class Codex(Backend):
         kind = value.get('type')
         if kind == 'turn.input':
             return dict(turn_input=value)
+        if kind == 'native.progress_limited':
+            return dict(progress_limited=True)
+        if kind == 'native.progress':
+            progress = value.get('progress')
+            if (not isinstance(progress, dict)
+                    or set(progress) != {'phase', 'state', 'thread_id', 'turn_id', 'item_id'}
+                    or not isinstance(progress.get('phase'), str) or progress['phase'] not in {'model', 'tool'}
+                    or not isinstance(progress.get('state'), str) or progress['state'] not in {'started', 'progress', 'completed'}
+                    or any(not isinstance(progress.get(key), str)
+                        or re.fullmatch(r'[A-Za-z0-9_-]{1,256}', progress[key]) is None
+                        for key in ('thread_id', 'turn_id', 'item_id'))):
+                return dict(progress_limited=True)
+            return dict(activity=True, progress=dict(progress))
         if kind=='transport.diagnostic':
             selected=transport_diagnostic(value.get('diagnostic'))
             return dict(transport_diagnostic=selected) if selected is not None else {}

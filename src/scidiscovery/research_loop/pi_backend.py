@@ -544,6 +544,8 @@ class PiEvents:
         self.unidentified_compaction = False
         self.identified_compaction_tokens = dict.fromkeys(self.usage.live['compaction'], 0)
         self.turn_input_payloads = set()
+        self.progress_message = False
+        self.progress_retry = False
 
     def failure(self, source=None, *, kind='turn.failed', fatal=True, activity=True):
         failure = failure_projection(source or {}, event_type=kind)
@@ -642,6 +644,75 @@ class PiEvents:
         return self.failure(activity=kind != 'agent_settled')
 
     def event(self, value):
+        """Annotate accepted native lifecycle without exposing its payloads.
+
+        Pi has no native turn ID in these frames. The current session is the
+        only identity asserted here; it is never substituted for a turn ID.
+        Existing accounting, failures and settlement remain the decision owner.
+        """
+        kind = value.get('type')
+        was_open = self.open_message
+        was_progress_retry = self.progress_retry
+        was_compacting = self.compacting
+        call = value.get('toolCallId')
+        was_tool = isinstance(call, str) and call in self.tools
+        observing = not self.accounting_only and not self.settled
+        result = self._event(value)
+        if (not observing or self.session is None or self.profile is None):
+            self.progress_message = False
+            return result
+        if result.get('failed'):
+            # Accepted failure/settlement ends the observed work, but supplies
+            # no evidence about individual outstanding tool completions.
+            result['progress_limited'] = True
+        if not isinstance(kind,str):
+            self.progress_message = False
+            return result
+        phase = state = None
+        if kind in {'tool_execution_start', 'tool_execution_update', 'tool_execution_end'}:
+            invalid_identity=(not isinstance(call,str) or not 1 <= len(call) <= 256
+                or any(ord(char)<32 or ord(char)==127 for char in call))
+            if (result.get('failed') or invalid_identity
+                    or kind != 'tool_execution_start' and not was_tool):
+                if was_tool or invalid_identity: result['progress_limited'] = True
+                return result
+            phase = 'tool'
+            state = {'tool_execution_start': 'started', 'tool_execution_update': 'progress',
+                'tool_execution_end': 'completed'}[kind]
+        elif kind == 'message_start':
+            message = value.get('message')
+            self.progress_message = (not result.get('failed') and isinstance(message, dict)
+                and message.get('role') == 'assistant')
+            if self.progress_message:
+                phase, state = 'model', 'started'
+        elif kind == 'message_update' and was_open and self.progress_message:
+            update = value.get('assistantMessageEvent')
+            if (not result.get('failed') and isinstance(update, dict) and isinstance(update.get('type'), str)
+                    and update['type'] in {'text_delta', 'thinking_delta', 'toolcall_delta'}):
+                phase, state = 'model', 'progress'
+        elif kind == 'message_end' and was_open:
+            message = value.get('message')
+            if self.progress_message and isinstance(message, dict) and message.get('role') == 'assistant':
+                phase, state = 'model', 'completed'
+            self.progress_message = False
+        elif kind in {'compaction_start', 'compaction_end', 'auto_retry_start', 'auto_retry_end'}:
+            if (kind == 'compaction_start' and (was_compacting or result.get('failed'))
+                    or kind == 'compaction_end' and not was_compacting
+                    or kind == 'auto_retry_start' and was_progress_retry
+                    or kind == 'auto_retry_end' and not was_progress_retry):
+                return result
+            phase = 'compaction' if kind.startswith('compaction_') else 'retry'
+            state = 'started' if kind.endswith('_start') else 'completed'
+            if phase == 'retry': self.progress_retry = state == 'started'
+        elif kind == 'agent_settled' and self.settled:
+            phase, state = 'model', 'completed'
+        if phase is not None:
+            progress = dict(phase=phase, state=state, thread_id=self.session)
+            if phase == 'tool': progress['item_id'] = call
+            result['progress'] = progress
+        return result
+
+    def _event(self, value):
         kind = value.get('type')
         if not isinstance(kind, str): return self.failure()
         if kind == CONTEXT_EVENT:

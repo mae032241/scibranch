@@ -10,6 +10,37 @@ import stat
 VERSION = 1
 FROZEN_CODE_DIRECTORY_KEY = 'frozen_code_directory'
 FROZEN_CODE_DIRECTORY_SCHEMA = 'scidiscovery.frozen-code-directory.v1'
+SAME_TURN_WAIT_KEY = 'same_turn_wait'
+SAME_TURN_WAIT_SCHEMA = 'scidiscovery.same-turn-wait.v1'
+
+
+def same_turn_wait_capability():
+    """Declare recoverable submission receipts and bounded same-turn polling."""
+    from scidiscovery.operations.execution import AdapterCapability
+    contract=dict(version=1,submission='recoverable_receipt',pending='poll_original',
+        terminal='verified_collection',client_wait='bounded_segment')
+    content=(json.dumps(contract,ensure_ascii=False,sort_keys=True,allow_nan=False)+'\n').encode()
+    return AdapterCapability(SAME_TURN_WAIT_KEY,'execution_wait',SAME_TURN_WAIT_SCHEMA,1,
+        'application/json',content,contract)
+
+
+def supports_same_turn_wait(interface):
+    """Consume only the exact optional frozen declaration, without record reads."""
+    from .experiments import IntegrityError
+    if not isinstance(interface,dict):raise IntegrityError('Frozen execution interface is malformed')
+    rows=interface.get('public_capabilities',[])
+    if not isinstance(rows,list) or any(not isinstance(row,dict) for row in rows):
+        raise IntegrityError('Frozen public execution capabilities are malformed')
+    selected=[row for row in rows if row.get('key')==SAME_TURN_WAIT_KEY]
+    if not selected:return False
+    item=same_turn_wait_capability()
+    expected=dict(key=item.key,kind=item.kind,schema_id=item.schema_id,
+        payload_schema_version=item.payload_schema_version,media_type=item.media_type,
+        public_summary=dict(item.public_summary),size_bytes=len(item.content))
+    try:same=json.dumps(selected,sort_keys=True,allow_nan=False)==json.dumps([expected],sort_keys=True,allow_nan=False)
+    except (ValueError,TypeError):same=False
+    if not same:raise IntegrityError('Frozen same-turn wait capability differs from its declared contract')
+    return True
 
 
 def frozen_code_directory_capability():

@@ -2,8 +2,8 @@
 
 This adapter is executed inside the existing scientific namespace/process group.
 It never opens a rollout or attaches another observer to an active thread. RPC
-submission is single shot; an uncertain response is never retried. Tool events
-are rejected at their header before JSON decoding.
+submission is single shot; an uncertain response is never retried. Tool bodies
+remain opaque; only allowlisted lifecycle identities may be projected.
 """
 from __future__ import annotations
 
@@ -33,6 +33,12 @@ SCOPE = 'codex_app_server_single_agent_v1'
 _STRING = re.compile(rb'"(?:[^"\\]|\\.)*"')
 _SCALAR = re.compile(rb'(?:-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true|false|null)')
 _STRING_BOUNDARY=re.compile(rb'["\\\x00-\x1f]')
+# Deliberately narrow: unsupported items do not imply observable tool waits.
+PROGRESS_ITEMS = {'commandExecution': 'tool', 'mcpToolCall': 'tool',
+    'reasoning': 'model', 'agentMessage': 'model'}
+PROGRESS_DELTAS = {'item/commandExecution/outputDelta': 'commandExecution',
+    'item/reasoning/summaryTextDelta': 'reasoning', 'item/reasoning/summaryPartAdded': 'reasoning',
+    'item/reasoning/textDelta': 'reasoning', 'item/agentMessage/delta': 'agentMessage'}
 
 
 def effective_service_tier(requested,reported):
@@ -85,6 +91,14 @@ class _LineReader:
     def whitespace(self):
         while self.peek() in (32,9,10,13):self.pop()
 
+    def drain(self):
+        """Discard exactly this LF frame, including its already-read remainder."""
+        self.position=len(self.buffer)
+        while not self.ended:
+            self.buffer=self.stream.readline(65536)
+            self.ended=not self.buffer or self.buffer.endswith(b'\n')
+        self.position=len(self.buffer)
+
 
 def assistant_message(stream,prefix):
     """Stream one genuine agentMessage string, never hydrate its JSON text."""
@@ -98,21 +112,27 @@ def terminal_message(stream,prefix):
         turn=dict(id=True,status=True,error=dict(codexErrorInfo='quota')))))
 
 
-def _stream_message(stream,prefix,shape):
-    reader=_LineReader(stream,prefix);spools=[]
+def _stream_message(stream,prefix,shape,*,optional=False):
+    reader=_LineReader(stream,prefix);spools=[];raw_strings=[];strict_item=False;metadata_errors=[]
 
-    def skip_string():
+    def skip_string(sink=None):
         if reader.pop()!=34:raise ValueError('Native opaque string framing invalid')
+        if sink is not None:sink(b'"')
         while True:
             if not reader.fill():raise ValueError('Native opaque string framing incomplete')
             match=_STRING_BOUNDARY.search(reader.buffer,reader.position)
-            if match is None:reader.position=len(reader.buffer);continue
+            end=match.start() if match else len(reader.buffer)
+            if sink is not None:sink(reader.buffer[reader.position:end])
+            if match is None:reader.position=end;continue
             reader.position=match.start();tag=reader.pop()
+            if sink is not None:sink(bytes((tag,)))
             if tag==34:return
             if tag!=92:raise ValueError('Native opaque string control invalid')
             escape=reader.pop()
+            if sink is not None:sink(bytes((escape,)))
             if escape==117:
-                for _ in range(4):reader.pop()
+                raw=bytes(reader.pop() for _ in range(4))
+                if sink is not None:sink(raw)
 
     def skip_value():
         # Only JSON framing is consumed. No opaque key, string, tool argument,
@@ -138,14 +158,17 @@ def _stream_message(stream,prefix,shape):
         collected=bytearray() if metadata else None
         decoder=codecs.getincrementaldecoder('utf-8')()
         def write(data,*,escaped=False):
-            nonlocal decoder
+            nonlocal decoder,collected
             if escaped:
                 decoder.decode(b'',final=True);decoder=codecs.getincrementaldecoder('utf-8')()
             else:decoder.decode(data,final=False)
             if sink is not None:sink.write(data)
             if collected is not None:
                 collected.extend(data)
-                if len(collected)>256:raise ValueError('Native assistant metadata invalid')
+                if len(collected)>256:
+                    if not optional or strict_item:raise ValueError('Native assistant metadata invalid')
+                    metadata_errors.append(ValueError('Native assistant metadata invalid'))
+                    collected=None
         while True:
             if not reader.fill():raise ValueError('Native assistant string incomplete')
             match=_STRING_BOUNDARY.search(reader.buffer,reader.position)
@@ -176,6 +199,7 @@ def _stream_message(stream,prefix,shape):
             write(chr(code).encode('utf-8'),escaped=True)
 
     def value(selected,depth=0):
+        nonlocal strict_item
         if depth>32:raise ValueError('Native assistant metadata nesting invalid')
         reader.whitespace();tag=reader.peek()
         if selected is None:skip_value();return None
@@ -183,8 +207,28 @@ def _stream_message(stream,prefix,shape):
             if tag!=34:skip_value();return None
             info=string(metadata=True)
             return info if info=='usageLimitExceeded' else None
+        if selected=='deferred':
+            if tag!=34:skip_value();return None
+            # Before the exact item tag is known, text may be an opaque tool
+            # field. Keep raw JSON bytes in an unnamed disk-backed inode;
+            # neither Unicode decoding nor the assistant sink sees them yet.
+            raw=None;storage_error=None
+            try:raw=tempfile.TemporaryFile();raw_strings.append(raw)
+            except OSError as error:storage_error=error
+            def copy_raw(data):
+                nonlocal storage_error
+                if storage_error is None:
+                    try:raw.write(data)
+                    except OSError as error:storage_error=error
+            skip_string(copy_raw)
+            return raw,storage_error
         if selected=='spool' and tag!=34:raise ValueError('Native assistant text must be a string')
-        if selected is True and tag in (123,91):raise ValueError('Native assistant metadata must be scalar')
+        if selected is True and tag in (123,91):
+            if not optional or strict_item:raise ValueError('Native assistant metadata must be scalar')
+            # The discriminator may follow this field. Keep its shape error
+            # until exact structural item.type determines strictness.
+            metadata_errors.append(ValueError('Native assistant metadata must be scalar'))
+            skip_value();return None
         if tag==34:
             if selected=='spool':
                 spool=AssistantSpool();spools.append(spool);string(spool);return spool
@@ -200,10 +244,27 @@ def _stream_message(stream,prefix,shape):
                 reader.whitespace()
                 if reader.pop()!=58:raise ValueError('Native assistant metadata separator invalid')
                 child=selected.get(key) if output is not None else None
+                if child=='assistant':
+                    child=('spool' if output.get('type')=='agentMessage' else
+                        'deferred' if 'type' not in output else None)
                 found=value(child,depth+1)
                 if output is not None and child is not None:output[key]=found
+                if (output is not None and selected.get('text')=='assistant'
+                        and key=='type' and found in ('agentMessage','contextCompaction')):
+                    strict_item=True
                 reader.whitespace();delimiter=reader.pop()
-                if delimiter==125:return output
+                if delimiter==125:
+                    if (output is not None and selected.get('text')=='assistant'
+                            and 'text' in output and not isinstance(output['text'],AssistantSpool)):
+                        deferred=output.pop('text')
+                        if output.get('type')=='agentMessage':
+                            if deferred is None:raise ValueError('Native assistant text must be a string')
+                            raw,storage_error=deferred
+                            if storage_error is not None:raise storage_error
+                            raw.seek(0)
+                            output['text']=_stream_message(raw,b'','spool')
+                            spools.append(output['text'])
+                    return output
                 if delimiter!=44:raise ValueError('Native assistant metadata separator invalid')
         if tag==91:
             reader.pop();reader.whitespace()
@@ -217,14 +278,30 @@ def _stream_message(stream,prefix,shape):
             raw.append(reader.pop())
             if len(raw)>256:raise ValueError('Native assistant scalar invalid')
         if not raw:raise ValueError('Native assistant scalar missing')
-        return json.loads(raw) if selected is True else None
+        if selected is True:
+            try:return json.loads(raw)
+            except ValueError as error:
+                if not optional or strict_item:raise
+                metadata_errors.append(error)
+        return None
     try:
         projected=value(shape);reader.whitespace()
         if reader.peek() is not None:raise ValueError('Native assistant trailing bytes')
+        if metadata_errors:
+            if strict_item:raise metadata_errors[0]
+            return None
         return projected
-    except BaseException:
+    except BaseException as error:
         for spool in spools:spool.close()
+        if (optional and not strict_item
+                and isinstance(error,(ValueError,TypeError,RecursionError,OverflowError))):
+            reader.drain()
+            return None
         raise
+    finally:
+        for raw in raw_strings:
+            try:raw.close()
+            except OSError:pass
 
 
 def metadata_json(line):
@@ -415,10 +492,32 @@ def native_lines(stream):
     while True:
         prefix=stream.readline(MAX_HEADER)
         if not prefix:return
-        tag=re.search(rb'"item"\s*:\s*\{\s*(?:"id"\s*:\s*"[A-Za-z0-9_-]{1,256}"\s*,\s*)?"type"\s*:\s*"([A-Za-z]+)"',prefix)
         method=re.match(rb'^\s*\{\s*"method"\s*:\s*"item/completed"',prefix)
-        if method is not None and tag is not None and tag[1]==b'agentMessage':
-            yield assistant_message(stream,prefix)
+        lifecycle = re.match(rb'^\s*\{\s*"method"\s*:\s*"item/(?:started|completed)"', prefix)
+        delta = re.match(rb'^\s*\{\s*"method"\s*:\s*"([A-Za-z0-9_/]+)"', prefix)
+        delta = delta if delta is not None and delta[1].decode('ascii') in PROGRESS_DELTAS else None
+        if lifecycle is not None or delta is not None:
+            # The selected shape never decodes arguments, output, deltas or
+            # reasoning text, including bodies larger than MAX_EVENT. Only
+            # exact params.item.type can select the assistant text decoder.
+            projected = _stream_message(stream, prefix, dict(method=True,
+                params=dict(threadId=True, turnId=True, itemId=True,
+                    item=dict(id=True, type=True, status=True, phase=True,
+                        text='assistant' if method is not None else None))), optional=True)
+            params = projected.get('params') if isinstance(projected,dict) else None
+            item = params.get('item') if isinstance(params,dict) else None
+            identifiers = ((params.get('threadId'),params.get('turnId'),
+                params.get('itemId') if delta is not None else item.get('id'))
+                if isinstance(params,dict) and (delta is not None or isinstance(item,dict)) else ())
+            if (method is not None and isinstance(item,dict)
+                    and item.get('type') in ('agentMessage','contextCompaction')):
+                # A genuine control remains strict even when its type followed
+                # opaque fields outside the header selection window.
+                yield projected
+            elif identifiers and all(isinstance(value,str) and IDENTITY.fullmatch(value) for value in identifiers):
+                yield projected
+            elif projected is None:
+                yield dict(method='scidiscovery/progressDropped',params={})
             continue
         terminal=re.match(rb'^\s*\{\s*"method"\s*:\s*"turn/(?:started|completed)"',prefix)
         if terminal is not None:
@@ -448,6 +547,51 @@ class Transport:
         self.turn_submission_possible = False
         self.input_pending = {}
         self.input_seen = set()
+        self.progress_items = {}
+
+    def _progress(self, method, params):
+        """Optional matched lifecycle; never a completion or timeout decision."""
+        if (self.finished or self.thread is None or self.turn is None
+                or params.get('threadId') != self.thread or params.get('turnId') != self.turn):
+            return
+        item = params.get('item')
+        if not isinstance(item, dict): item = {}
+        item_id = params.get('itemId') if method in PROGRESS_DELTAS else item.get('id')
+        if not isinstance(item_id, str) or IDENTITY.fullmatch(item_id) is None:
+            return
+        if method == 'item/started':
+            item_type=item.get('type')
+            phase = PROGRESS_ITEMS.get(item_type) if isinstance(item_type,str) else None
+            if phase is None or item_id in self.progress_items:
+                return
+            if len(self.progress_items) >= 256:
+                self.emit(dict(type='native.progress_limited'))
+                self.progress_items.clear()
+                return
+            if phase == 'tool' and item.get('status') != 'inProgress': return
+            self.progress_items[item_id] = item['type']
+            state = 'started'
+        else:
+            item_type = self.progress_items.get(item_id)
+            if item_type is None:
+                return
+            if method in PROGRESS_DELTAS:
+                if item_type != PROGRESS_DELTAS[method]: return
+                state = 'progress'
+            else:
+                if item.get('type') != item_type:
+                    # A matching completion with unusable type metadata cannot
+                    # leave the previously observed interval running forever.
+                    self.progress_items.clear()
+                    self.emit(dict(type='native.progress_limited'))
+                    return
+                # item/completed is the lifecycle fact. Optional status enums
+                # can evolve without leaving a matched tool falsely open.
+                del self.progress_items[item_id]
+                state = 'completed'
+            phase = PROGRESS_ITEMS[item_type]
+        self.emit(dict(type='native.progress', progress=dict(phase=phase, state=state,
+            thread_id=self.thread, turn_id=self.turn, item_id=item_id)))
 
     def queue_input(self, request):
         """Append advice to the exact existing turn, without another model call."""
@@ -533,6 +677,11 @@ class Transport:
         return mismatches
 
     def receive(self, message, prompt):
+        if message.get('method')=='scidiscovery/progressDropped':
+            if self.progress_items:
+                self.progress_items.clear()
+                self.emit(dict(type='native.progress_limited'))
+            return
         if 'id' in message:
             request_id = message.get('id')
             if isinstance(request_id, str) and request_id.startswith('input-'):
@@ -619,6 +768,16 @@ class Transport:
         params = message.get('params')
         if not isinstance(params, dict): raise ValueError('Native notification metadata invalid')
         method = message.get('method')
+        item = params.get('item')
+        if method == 'item/started' or method in PROGRESS_DELTAS:
+            self._progress(method, params)
+            return
+        if (method == 'item/completed' and isinstance(item,dict)
+                and item.get('type') not in ('agentMessage','contextCompaction')):
+            # Let matched tracking handle evolving types; foreign or untracked
+            # optional items carry no public/control fact.
+            self._progress(method,params)
+            return
         if method == 'error':
             # Error strings can contain request/tool bodies. Keep only the
             # typed fact and preserve the real terminal as the completion gate.
@@ -654,6 +813,7 @@ class Transport:
         elif method == 'item/completed':
             item = params.get('item')
             if not isinstance(item, dict): raise ValueError('Native public item invalid')
+            if item.get('type') == 'agentMessage': self._progress(method, params)
             if item.get('type') == 'contextCompaction':
                 self.emit(dict(type='context.compacted'))
             elif item.get('type') == 'agentMessage' and isinstance(item.get('text'), str):

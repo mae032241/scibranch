@@ -68,8 +68,8 @@ def test_ordinary_roles_and_owner_response_schemas_use_one_pi_request(tmp_path, 
 
 
 @pytest.mark.parametrize('kind,used,role,field,choices', [
-    ('delivery_review', 0, 'A', 'next_action', ['deliver', 'finish', 'continue_w']),
-    ('delivery_review', 1, 'A', 'next_action', ['deliver', 'finish']),
+    ('delivery_review', 0, 'A', 'next_action', ['deliver', 'finish', 'resume_research', 'continue_w']),
+    ('delivery_review', 1, 'A', 'next_action', ['deliver', 'finish', 'resume_research']),
     ('delivery_correction', 1, 'W', 'stage_intent', ['continue', 'handoff', 'decision']),
 ])
 def test_v3_pi_request_keeps_current_delivery_schema_and_remaining_shared_budget(
@@ -241,7 +241,10 @@ def failed_controlled_exit(tmp_path, *, diagnostic='fetch failed'):
     backend.event(dict(type='session', version=3, id='exact-session', timestamp=STAMP, cwd=str(work)))
     failure = backend.event(dict(type='message_end', message=dict(message(reason='error'),
         errorMessage=diagnostic)))['failure']
-    assert backend.event(dict(type='agent_settled', aborted=False)) == dict(failed=True)
+    settled = backend.event(dict(type='agent_settled', aborted=False))
+    assert settled.get('failed') is True
+    assert not settled.get('completed') and 'result_text' not in settled
+    assert backend.authorship_scope({}) is False
     start = dict(type=pi_observation.BOUND, nonce=proof['nonce'], path=proof['path'],
         workspace=proof['workspace'], session_id='exact-session')
     receipt = dict(type=pi_transport.CONTROLLED_EXIT, version=1, argv=argv,

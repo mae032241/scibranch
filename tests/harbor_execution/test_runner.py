@@ -5,6 +5,7 @@ import errno
 import os
 from pathlib import Path
 import shutil
+import shlex
 import subprocess
 import sys
 import time
@@ -15,11 +16,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "plugins/harbor_exe
 from harbor_execution import runner
 
 
-def _call(tmp_path, script, *, seconds=5, log_bytes=4096):
+def _call(tmp_path, script, *, seconds=5, log_bytes=4096, execution_deadline=None):
     root = tmp_path / "original-call"
     request = dict(call_id="original-call", container_id="a" * 64, entry="science.py", arguments=[],
                    python_argv=[sys.executable, "-B", "-u"], deadline_epoch=time.time() + seconds,
                    max_log_bytes=log_bytes)
+    if execution_deadline is not None:
+        request['execution_deadline'] = execution_deadline
     assert runner.prepare(root, request)
     (root / "code/science.py").write_text(script)
     shutil.copyfile(runner.__file__, root / "control/runner.py")
@@ -151,6 +154,135 @@ def test_deadline_survives_client_exit_preserves_logs_and_bounds_descendants(tmp
             pass
     finally:
         _stop(root)
+
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize('boot_bound', [False, True])
+def test_original_research_cutoff_stops_native_after_client_exit_with_legacy_fallback(tmp_path, boot_bound):
+    cutoff = (dict(boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+        at_boottime=time.clock_gettime(time.CLOCK_BOOTTIME) + .8) if boot_bound else None)
+    root = _call(tmp_path, "import pathlib,time\npathlib.Path('started').write_text('once')\ntime.sleep(30)\n",
+        seconds=30 if boot_bound else .8, execution_deadline=cutoff)
+    try:
+        _command(root, 'launch')
+        terminal = _terminal(root, timeout=4)
+        assert terminal['state'] == 'failed' and terminal['reason'] == 'timeout'
+        assert (root / 'work/started').read_text() == 'once'
+        saved = runner.read_json(root / 'control/request.json')
+        if boot_bound:
+            assert saved['execution_deadline'] == cutoff
+            # The independent research cutoff stopped science while the
+            # original total epoch still permits authorized result collection.
+            assert saved['deadline_epoch'] - time.time() > 20
+        else:
+            assert 'execution_deadline' not in saved
+        assert _command(root, 'launch')['native_identity'] == terminal['native_identity']
+    finally:
+        _stop(root)
+
+
+def test_boot_mismatch_cannot_prepare_or_claim_native_launch(tmp_path, monkeypatch):
+    root = _call(tmp_path, "raise AssertionError('must not execute')\n")
+    request = runner.read_json(root / 'control/request.json')
+    request['execution_deadline'] = dict(boot_id='another-original-boot',
+        at_boottime=time.clock_gettime(time.CLOCK_BOOTTIME) + 10)
+    target = tmp_path / 'unclaimed'
+    with pytest.raises(ValueError, match='another native boot'):
+        runner.prepare(target, request)
+    assert not target.exists()
+    runner.atomic_json(root / 'control/request.json', request)
+    monkeypatch.setattr(subprocess, 'Popen', lambda *args, **kwargs: pytest.fail('Mismatched boot must not launch'))
+    with pytest.raises(ValueError, match='another native boot'):
+        runner.launch(root)
+    assert not (root / 'control/launch.json').exists()
+
+
+@pytest.mark.process_e2e
+@pytest.mark.skipif(sys.platform != 'linux', reason='Shell cleanup uses Linux uptime')
+def test_shell_cleanup_remains_finite_when_epoch_stops_advancing(tmp_path):
+    root = tmp_path / 'shell-cleanup'
+    control = root / 'control'
+    control.mkdir(parents=True)
+    (root / 'work').mkdir()
+    script = control / 'runner.sh'
+    script.write_text(runner.SHELL_RUNNER)
+    total = time.time() + 30
+    settings = dict(call_id='shell-cleanup', container_id='a' * 64,
+        deadline_epoch=str(total), deadline_seconds=str(int(total)))
+    request = '\n'.join(key + '=' + shlex.quote(value) for key, value in settings.items())
+    request += '''
+date() { printf '0\\n'; }
+cat() {
+  if (($#)); then command cat "$@"; else
+    printf '%s\\n' "$BASHPID" >> "$control/readers"
+    exec /bin/sleep 30
+  fi
+}
+science_argv=(/bin/true)
+'''
+    (control / 'request.sh').write_text(request)
+    try:
+        completed = subprocess.run(['/bin/bash', str(script), 'supervise', str(root)],
+            capture_output=True, timeout=8, start_new_session=True)
+        assert completed.returncode == 0, completed.stderr
+        terminal = json.loads((control / 'unresolved.json').read_text())
+        assert terminal['state'] == 'unknown'
+        assert terminal['reason'] == 'cleanup_unconfirmed'
+        assert terminal['cleanup_confirmed'] is False
+        assert terminal['started_at'] == terminal['finished_at'] == 0
+    finally:
+        readers = control / 'readers'
+        for pid in readers.read_text().splitlines() if readers.exists() else ():
+            try:
+                os.kill(int(pid), 9)
+            except ProcessLookupError:
+                pass
+
+
+@pytest.mark.process_e2e
+@pytest.mark.skipif(sys.platform != 'linux', reason='Shell research cutoff uses Linux uptime')
+def test_shell_original_boot_cutoff_survives_client_exit_before_total_deadline(tmp_path):
+    root = tmp_path / 'shell-call'
+    control = root / 'control'
+    control.mkdir(parents=True)
+    (root / 'work').mkdir()
+    script = control / 'runner.sh'
+    script.write_text(runner.SHELL_RUNNER)
+    total = time.time() + 30
+    cutoff = int(time.clock_gettime(time.CLOCK_BOOTTIME) + 3)
+    settings = dict(call_id='shell-call', container_id='a' * 64, deadline_epoch=str(total),
+        deadline_seconds=str(int(total)), execution_deadline_seconds=str(cutoff),
+        execution_boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip())
+    request = '\n'.join(key + '=' + shlex.quote(value) for key, value in settings.items())
+    request += '\nscience_argv=(/bin/bash -c ' + shlex.quote('printf once > started; sleep 30') + ')\n'
+    (control / 'request.sh').write_text(request)
+    def command(operation):
+        result = subprocess.run(['/bin/bash', str(script), operation, str(root)],
+            capture_output=True, timeout=8)
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)
+    def terminal():
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            value = command('status')
+            if value['state'] in {'failed', 'cancelled', 'succeeded', 'unknown'}:
+                return value
+            time.sleep(.03)
+        raise AssertionError('Shell runner exceeded its original finite cutoff')
+    try:
+        command('launch')
+        # No host callback or polling is needed to supply the research cutoff.
+        time.sleep(3)
+        observed = terminal()
+        assert observed['state'] == 'failed' and observed['reason'] == 'timeout'
+        assert observed['cleanup_confirmed'] is True
+        assert (root / 'work/started').read_text() == 'once'
+        assert total - time.time() > 20
+        assert command('launch') == observed
+    finally:
+        if not (control / 'terminal.json').exists():
+            command('cancel')
+            terminal()
 
 
 @pytest.mark.process_e2e

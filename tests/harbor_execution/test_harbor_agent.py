@@ -148,6 +148,35 @@ def test_render_split_preserves_profile_and_roundtrips_original_toml(entry):
             model_name=None, closeout_seconds=600, wall_deadline=deadline)
 
 
+@pytest.mark.parametrize('native_supported', [False, True])
+def test_render_binds_exact_supported_research_clock_and_preserves_total_deadline(entry, native_supported):
+    template = _split_template() + '\n[executor.config.configuration]\ndeadline_epoch = 9000\n'
+    cutoff = dict(boot_id='same-original-boot', at_boottime=5800.)
+    total = dict(boot_id=cutoff['boot_id'], at_boottime=6400.)
+    _, parsed = entry.render_configuration(template, {}, max_seconds=5400, model_name=None,
+        closeout_seconds=600, wall_deadline=cutoff,
+        native_research_deadline=cutoff if native_supported else None,
+        native_collection_deadline=total if native_supported else None)
+    provider = parsed['executor']['config']['configuration']
+    assert provider['deadline_epoch'] == 9000
+    assert provider['same_turn_wait'] is native_supported
+    assert parsed['budget']['wall_deadline'] == cutoff
+    if native_supported:
+        assert provider['research_deadline'] == cutoff
+        assert provider['collection_deadline'] == total
+    else:
+        assert 'research_deadline' not in provider
+        assert 'collection_deadline' not in provider
+    # An explicit async selection still carries the exact supported native
+    # cutoff; wait mode cannot change the original execution permission.
+    _, explicit = entry.render_configuration(template + 'same_turn_wait = false\n', {},
+        max_seconds=5400, model_name=None, closeout_seconds=600, wall_deadline=cutoff,
+        native_research_deadline=cutoff, native_collection_deadline=total)
+    assert explicit['executor']['config']['configuration']['same_turn_wait'] is False
+    assert explicit['executor']['config']['configuration']['research_deadline'] == cutoff
+    assert explicit['executor']['config']['configuration']['collection_deadline'] == total
+
+
 def test_render_rejects_reservation_that_cannot_fit_delivery_and_export(entry):
     deadline = dict(boot_id='same-boot', at_boottime=5800.)
     with pytest.raises(ValueError, match='cannot fit'):
@@ -156,6 +185,19 @@ def test_render_rejects_reservation_that_cannot_fit_delivery_and_export(entry):
     _, parsed = entry.render_configuration(_split_template(), {}, max_seconds=5400,
         model_name=None, closeout_seconds=600, wall_deadline=deadline, available_seconds=300)
     assert parsed['delivery']['closeout_a']['max_seconds'] == 90
+
+
+def test_remote_finite_research_rejects_explicit_unenforceable_same_turn(entry):
+    template = _split_template() + '\n[executor.config.configuration]\nsame_turn_wait = true\n'
+    cutoff = dict(boot_id='original-host-boot', at_boottime=5800.)
+    with pytest.raises(ValueError, match='same-boot research cutoff'):
+        entry.render_configuration(template, {}, max_seconds=5400, model_name=None,
+            closeout_seconds=600, wall_deadline=cutoff)
+    _, parsed = entry.render_configuration(template.replace('same_turn_wait = true', 'same_turn_wait = false'),
+        {}, max_seconds=5400, model_name=None, closeout_seconds=600, wall_deadline=cutoff)
+    assert parsed['executor']['config']['configuration']['same_turn_wait'] is False
+    _, legacy = entry.render_configuration(template, {}, max_seconds=5400, model_name=None)
+    assert legacy['executor']['config']['configuration']['same_turn_wait'] is True
 
 
 @pytest.mark.parametrize('boot_now, expected', [(9., 0), (11., 124)])
@@ -328,6 +370,12 @@ def _fake_agent(entry, monkeypatch, tmp_path, *, deadline=False, cancel=False, e
     async def stopped():
         events.append("container-stopped")
     monkeypatch.setattr(agent, "_stop_container", stopped)
+    original_command = entry._command
+    async def command(argv, **kwargs):
+        if argv[:2] == ['docker', 'exec'] and argv[-1] == 'cat /proc/sys/kernel/random/boot_id':
+            return entry.boot_id() + '\n'
+        return await original_command(argv, **kwargs)
+    monkeypatch.setattr(entry, '_command', command)
     class Environment:
         async def download_file(self, source, destination):
             assert source == "/app/regressor.py"
@@ -375,6 +423,12 @@ def test_split_wall_starts_before_download_and_ignores_epoch_jump(entry, monkeyp
     parsed = json.loads((agent.private_root / 'instance/fake-config.json').read_text())
     assert parsed['budget']['max_seconds'] == 4800
     assert parsed['budget']['wall_deadline'] == dict(boot_id=entry.boot_id(), at_boottime=initial+4800)
+    assert parsed['executor']['config']['configuration']['research_deadline'] == parsed['budget']['wall_deadline']
+    assert parsed['executor']['config']['configuration']['same_turn_wait'] is True
+    assert parsed['executor']['config']['configuration']['collection_deadline'] == dict(
+        boot_id=entry.boot_id(), at_boottime=agent._transport_cutoff-entry.EXPORT_SECONDS-entry.WORKER_STOP_SECONDS)
+    assert (parsed['executor']['config']['configuration']['collection_deadline']['at_boottime']
+        + entry.WORKER_STOP_SECONDS == agent._transport_cutoff-entry.EXPORT_SECONDS)
     assert agent._total_cutoff == initial+5400
     assert events == [b'def predict(x): return x\n']
 

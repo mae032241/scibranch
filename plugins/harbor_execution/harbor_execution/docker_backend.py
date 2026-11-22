@@ -53,6 +53,11 @@ CALL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _PREPARE = r'''
 import json,os,sys
 root,request=sys.argv[1],json.loads(sys.argv[2])
+deadline=request.get('execution_deadline')
+if deadline is not None:
+ with open('/proc/sys/kernel/random/boot_id') as stream:native_boot=stream.read().strip()
+ if native_boot!=deadline['boot_id']:
+  raise ValueError('Original research cutoff belongs to another native boot; no execution was prepared')
 os.makedirs(os.path.dirname(root),mode=0o700,exist_ok=True)
 try:
  os.mkdir(root,0o700)
@@ -85,6 +90,10 @@ print(json.dumps({'runner_present':stat.S_ISREG(mode)}))
 _PREPARE_SHELL = r'''
 set -eu
 root=$1
+if [[ -n ${4-} ]]; then
+ read -r native_boot < /proc/sys/kernel/random/boot_id
+ [[ "$native_boot" == "$4" ]] || { printf '%s\n' 'Original research cutoff belongs to another native boot; no execution was prepared' >&2; exit 2; }
+fi
 mkdir -p "${root%/*}"
 if mkdir "$root" 2>/dev/null; then
  chmod 700 "$root"
@@ -285,15 +294,41 @@ class DockerBackend:
         request = dict(call_id=call_id, container_id=self.container_id, entry=entry,
                        arguments=list(arguments), deadline_epoch=deadline,
                        python_argv=self.python_argv)
+        research = self.config.get("research_deadline")
+        if research is not None:
+            if Path("/proc/sys/kernel/random/boot_id").read_text().strip() != research["boot_id"]:
+                raise BackendError("Original research cutoff belongs to another host boot; no execution was prepared")
+            total = self.config.get("collection_deadline")
+            now_boot = time.clock_gettime(time.CLOCK_BOOTTIME)
+            cutoff = min(research["at_boottime"], now_boot + self.max_seconds)
+            if total is not None:
+                if total["boot_id"] != research["boot_id"]:
+                    raise BackendError("Original total cutoff belongs to another boot; no execution was prepared")
+                # The pinned BOOTTIME total is authority. UTC is retained in
+                # request diagnostics, never mixed back into these cutoffs.
+                cutoff = min(cutoff, total["at_boottime"])
+            else:
+                # Configurations predating the boot-bound total retain their
+                # exact epoch fallback and omitted contract fields.
+                cutoff = min(cutoff, now_boot + max(0., deadline - time.time()))
+            request["execution_deadline"] = dict(boot_id=research["boot_id"], at_boottime=cutoff)
         encoded = json.dumps(request, allow_nan=False, separators=(",", ":"))
         if self.runner_mode == "shell":
             values = dict(call_id=call_id, container_id=self.container_id,
                           deadline_epoch=str(deadline), deadline_seconds=str(math.floor(deadline)))
             settings = "\n".join(key + "=" + shlex.quote(value) for key, value in values.items())
+            native_deadline = request.get("execution_deadline")
+            if native_deadline is not None:
+                # /proc/uptime has the BOOTTIME basis. Round the absolute
+                # cutoff down so the shell fallback can stop slightly early,
+                # never after its original research permission.
+                settings += "\nexecution_boot_id=" + shlex.quote(native_deadline["boot_id"])
+                settings += "\nexecution_deadline_seconds=" + str(math.floor(native_deadline["at_boottime"]))
             science = self.python_argv + [root + "/code/" + entry] + list(arguments)
             settings += "\nscience_argv=(" + shlex.join(science) + ")\n"
             prepared = self._json(self._exec(["/bin/bash", "-c", _PREPARE_SHELL,
-                                             "scid-prepare", root, encoded, settings]))
+                                             "scid-prepare", root, encoded, settings] +
+                ([native_deadline["boot_id"]] if native_deadline is not None else [])))
         else:
             prepared = self._json(self._exec(self.python_argv + ["-c", _PREPARE, root, encoded]))
         if not prepared.get("created"):

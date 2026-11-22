@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from scidiscovery.research_loop import accepted_budget, budget, budget_notice, contracts as c, controller, execution, native, protocol
+from scidiscovery.research_loop import accepted_budget, budget, budget_notice, contracts as c, controller, execution, experiments, feedback, native, protocol
 from test_node_budget import instance, policy, target
 from test_soft_node_budget import start_clock
 from execution_fixtures import execution_registry  # noqa: F401  (autouse local_execution registry)
@@ -231,6 +231,29 @@ def test_current_publisher_adds_stable_notice_from_loaded_budget_risk(advice):
     assert 'Wrap up' in exhausted['closeout_notices']['token']['text']
     assert exhausted['unknown_usage'] is True
     assert exhausted['notification_channel']==dict(status='unavailable',reason='not_preflighted')
+
+
+@pytest.mark.parametrize('role','HAE')
+def test_instruction_follows_actual_published_risk_without_treating_unknown_as_exhausted(advice,role):
+    _,_,_,_,shared,_,publish=advice(role=role)
+    unknown=publish(observed=False)
+    within=publish()
+    assert unknown['unknown_usage'] is True and within['unknown_usage'] is False
+    assert unknown['target_state']==within['target_state']=='within'
+    assert 'closeout_notices' not in unknown and 'closeout_notices' not in within
+    assert unknown['instruction']==within['instruction']
+    for tokens,state in ((80,'near'),(100,'reached')):
+        hint=publish(dict(input_tokens=tokens,cached_input_tokens=0,output_tokens=0))
+        assert hint['target_state']==state and hint['reserve_state']=='within'
+        assert hint['instruction']!=within['instruction']
+        assert hint['closeout_notices']['token']['cause']=='node'
+        assert hint['closeout_notices']['token']['text'] in hint['instruction']
+    shared.update(observed_tokens=1000,accounted_tokens=1000,unknown_steps=[1])
+    exhausted=publish(observed=False)
+    assert exhausted['target_state']=='within' and exhausted['reserve_state']=='reached'
+    assert exhausted['unknown_usage'] is True
+    assert exhausted['closeout_notices']['token']['cause']=='shared'
+    assert exhausted['closeout_notices']['token']['text'] in exhausted['instruction']
 
 
 @pytest.mark.parametrize('tokens,state,alert',[(79,'within',False),(80,'near',True),(99,'near',True),(100,'reached',True)])
@@ -464,6 +487,49 @@ def test_negative_node_time_is_rejected_without_replacing_the_last_hint(advice):
     assert path.read_bytes()==original
 
 
+@pytest.mark.parametrize('detail_bytes,trimmed',[(768,False),(10_000,True)])
+def test_multi_notice_budget_hint_fits_both_readers(advice,monkeypatch,detail_bytes,trimmed):
+    from scidiscovery.research_loop import feedback
+
+    root,_,_,limits,shared,_,publish=advice(role='W',wall=True,fragment_policy=dict(
+        context='same_session',max_context_windows=1,context_handoff_version=2))
+    previous=publish()
+    direction=dict(review_kind='ordinary_reflection',mechanism_ref='mechanism-001',
+        reason='independent_reflection',detail='x'*detail_bytes)
+    investment=dict(mode='notice',due=True,total_calls=32,consecutive_calls=16,
+        mechanism_ref='mechanism-001',coverage='live')
+    original=budget.publish_review
+    def with_detail(*args,**kwargs):
+        return dict(original(*args,**kwargs),direction_review=direction,
+            research_investment=investment,investment_notice=True)
+    monkeypatch.setattr(budget,'publish_review',with_detail)
+    shared.update(observed_tokens=900,accounted_tokens=900)
+    limits['seconds_remaining']=1.
+    observation=dict(context_windows=dict(coverage='live',windows_started=2),
+        context=dict(status='last_reported',total_tokens=71,model_context_window=100,
+            current_window=True,observed_at=123.))
+    hint=publish(context_observation=observation)
+    work=c.workspace(root,1)
+    assert set(hint['closeout_notices'])=={'time','token','progress','review','investment'}
+    assert budget_notice.read_hint(work)==hint['closeout_notices']
+    reported=feedback.budget_hint(work)
+    assert reported['status']=='observed_advice'
+    for field in ('shared_observed_tokens_remaining_upper_bound','shared_active_seconds_remaining',
+            'current_work_observed_tokens_remaining_upper_bound','current_work_active_seconds_available',
+            'target_state','reserve_state'):
+        assert reported[field]==hint[field]
+    assert hint['shared_observed_tokens_remaining_upper_bound']==100
+    assert hint['shared_active_seconds_remaining']==1.
+    assert hint['shared_observed_tokens_remaining_upper_bound']!=previous['shared_observed_tokens_remaining_upper_bound']
+    if trimmed:
+        assert hint['direction_review']==dict(review_kind='ordinary_reflection')
+        assert hint['research_investment']==dict(mode='notice',due=True)
+    else:
+        assert hint['direction_review']==direction
+        assert hint['research_investment']==investment
+        assert len((json.dumps(hint,ensure_ascii=False,indent=2)+'\n').encode())>4096
+
+
 @pytest.mark.process_e2e
 @pytest.mark.parametrize('role','HWAE')
 def test_soft_native_stdin_has_budget_advice_and_prelaunch_hint(tmp_path,role):
@@ -546,3 +612,55 @@ def test_inclusive_ten_percent_time_advice_is_only_for_wall_ordinary_w(
     if alert and role=='W':
         assert alert==dict(cause='shared',text=budget_notice.WORKER_SHARED_TIME_NEAR_TEXT)
         assert budget_notice.published_notices(hint)['time']==alert
+
+def test_review_projects_exact_research_cutoff_separately_from_balance_advice(advice):
+    root,_,_,limits,_,_,publish=advice(role='W',wall=True)
+    frozen=c.settings(root)['wall_deadline']
+    limits['seconds_remaining']=1.
+    publish()
+    review=c.read(root/'host-runtime/experiment-control/001/review.json')
+    assert review['research_wall_deadline']==frozen
+    assert review['deadline_boottime']<frozen['at_boottime']
+    config=dict(scope=review['scope'],native_attempt=review['native_attempt'],
+        admission=dict(version=experiments.ADMISSION_VERSION,mode='soft',
+            directory=str(root/'host-runtime/experiment-control/001'),stage_anchor=review['stage_anchor']))
+    assert experiments.review_feedback(config)['research_wall_deadline']==frozen
+    limits['seconds_remaining']=0.
+    publish()
+    assert c.read(root/'host-runtime/experiment-control/001/review.json')['research_wall_deadline']==frozen
+
+
+@pytest.mark.parametrize('scope',['absent','other_role','author','final_return','closeout','final_only','final_report','other_boot'])
+def test_review_does_not_project_a_research_cutoff_outside_its_scope(advice,monkeypatch,scope):
+    root,job,intent,_,_,_,publish=advice(role='W',wall=scope!='absent')
+    if scope=='other_role':job['role']='A'
+    elif scope=='author':intent['continuation_kind']='author_closeout'
+    elif scope=='closeout':job['purpose']='closeout'
+    elif scope in {'final_only','final_report'}:job[scope]=True
+    if scope in {'other_boot','final_return'}:
+        original=budget.publish_review
+        def scoped(*args,**kwargs):
+            facts=dict(kwargs['facts'])
+            if scope=='other_boot':facts['stamp']=dict(facts['stamp'],boot_id='other-boot')
+            else:facts['final_return']={}
+            return original(*args,**dict(kwargs,facts=facts))
+        monkeypatch.setattr(budget,'publish_review',scoped)
+    publish()
+    review=c.read(root/'host-runtime/experiment-control/001/review.json')
+    assert 'research_wall_deadline' not in review
+
+
+def test_reached_reserve_adds_advice_without_ending_accepted_work(advice,monkeypatch):
+    root,job,intent,limits,shared,_,publish=advice()
+    monkeypatch.setattr(budget,'delivery_reserve',lambda settings:dict(tokens=100,seconds=0.,steps=0))
+    shared.update(observed_tokens=899,accounted_tokens=899)
+    before=publish()
+    shared.update(observed_tokens=900,accounted_tokens=900)
+    reached=publish()
+    assert before['reserve_state']=='within' and reached['reserve_state']=='reached'
+    assert reached['instruction']!=before['instruction']
+    assert 'advisory' in reached['instruction'] and 'does not end' in reached['instruction']
+    assert reached['shared_observed_tokens_remaining_upper_bound']==100
+    assert reached['target_state']=='within'
+    assert reached['closeout_notices']==before['closeout_notices']
+    assert budget.stop_node(root,job,intent,limits,dict(input_tokens=20,cached_input_tokens=19,output_tokens=5)) is None

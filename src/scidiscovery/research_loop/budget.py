@@ -2970,7 +2970,7 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
         reserve_scope='external_closeout_floor' if closeout else 'minimal_closeout_reserve',
         current_work_observed_tokens_remaining_upper_bound=available_tokens,
         current_work_active_seconds_available=available_seconds,
-        instruction='Near/reached limits, targets or reserve: finish bounded actions and return your scientific JSON. Unknown coverage is not zero usage; reported consumption is a lower bound, and remaining upper bounds are not grants or request/billing caps. Shared ceilings are checked before the next node, without terminating this accepted node for a soft target. Original finite external-call and resource limits still apply.')
+        instruction='Use the reported target, reserve and shared-balance state for this accepted work. Unknown coverage is not zero usage; reported consumption is a lower bound, and remaining upper bounds are not grants or request/billing caps. Shared ceilings are checked before the next node, without terminating this accepted node for a soft target. Original finite external-call and resource limits still apply.')
     if ordinary_w:
         hint['instruction'] = ('Continue useful work within original permissions; retain progress/best/residuals. '
             'Native context handoff uses observed capacity; missing occupancy remains unknown. '
@@ -3016,9 +3016,9 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
                 'At exhausted shared budgets, summarize existing results and gaps and use finish/deliver to request the protected final A. '
                 'Ordinary A does not authorize adapter submission; no new H/W/E is authorized at exhaustion.')
         else:
-            hint['instruction'] += (' Node targets/shared risk advise finishing the current assessment: retain unmet goals '
-                'and choose normal next_action by evidence/shared balance (continue_w/revise_h/extract allowed); '
-                'node targets do not end research. If shared tokens remaining<=0 or shared time remaining<=0, '
+            hint['instruction'] += (' Choose normal next_action by the evidence and shared balance '
+                '(continue_w/revise_h/extract allowed). Node targets are advisory. '
+                'If the shared token or time balance is exhausted, '
                 'ordinary A must conclude now: summarize existing results and deliver an eligible existing candidate '
                 'or finish with gaps, with no new H/W/E or extra FINAL; permissions hold.')
     if author:
@@ -3049,6 +3049,8 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
             author=author,final_return=final_return is not None,
             wall_deadline=wall_worker)
         if notice is not None:notices[dimension]=notice
+    if notices and not (ordinary_w or author or final_return is not None):
+        hint['instruction'] += ' '+' '.join(notice['text'] for notice in notices.values())
     progress_notice=budget_notice.worker_progress_notice(job,intent,active_seconds=duration,
         target_seconds=targets['max_seconds'] if targets else None,
         fragment_enabled=fragment_enabled,
@@ -3068,13 +3070,26 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
         hint['research_investment']=review['research_investment']
     if review.get('investment_notice'):
         notices['investment']=budget_notice.worker_investment_notice()
+    if ordinary and hint['reserve_state']=='reached':
+        hint['instruction'] += (' At the closeout reserve, consider returning current results and gaps within existing permissions; '
+            'reserve state is advisory and does not end this accepted work.')
     if (settings.get('wall_deadline') is not None and not closeout and final_return is None
             and not job.get('final_only') and not job.get('final_report')):
         hint['instruction'] += (' The research wall deadline applies to this running turn. '
             'Return your scientific output before shared time reaches zero.')
     if notices:hint['closeout_notices']=notices
     data=(json.dumps(hint,ensure_ascii=False,indent=2,allow_nan=False)+'\n').encode()
-    if len(data)>4096:raise ValueError('Budget advice exceeds byte bound')
+    if len(data)>4096:
+        data=(json.dumps(hint,ensure_ascii=False,separators=(',',':'),allow_nan=False)+'\n').encode()
+    if len(data)>4096:
+        # Optional detail can grow independently of the fresh budget facts.
+        # Keep the fields needed to validate every already-rendered notice.
+        for key,fields in (('direction_review',('review_kind',)),
+                ('research_investment',('mode','due'))):
+            if isinstance(hint.get(key),dict):
+                hint[key]={field:hint[key][field] for field in fields if field in hint[key]}
+        data=(json.dumps(hint,ensure_ascii=False,separators=(',',':'),allow_nan=False)+'\n').encode()
+    if len(data)>4096:return  # Optional advice must not interrupt accepted native work.
     directory=contracts.workspace(root,job['step'])/'work'
     fd=None;temporary=None
     try:
@@ -3235,6 +3250,13 @@ def publish_review(root,job,intent,limits,meter,*,facts,observed,context_observa
             deadline_boottime=None if remaining is None else stamp['at_boottime']+remaining,
             valid_until_boottime=stamp['at_boottime']+10,pending=bool(reason),reason=reason,
             observed_tokens_lower_bound=consumed,inflight_usage_unknown=True,targets=projected_targets)
+        research_deadline=wall_deadline_policy(settings.get('wall_deadline'))
+        if (job['role']=='W' and research_deadline is not None and research_deadline['boot_id']==stamp['boot_id']
+                and not author and facts.get('final_return') is None
+                and job.get('purpose')!='closeout' and not job.get('final_only') and not job.get('final_report')):
+            # This exact frozen cutoff owns the running research turn. The
+            # balance/reserve projection above is only an observation.
+            value['research_wall_deadline']=research_deadline
         if direction_review is not None:value['direction_review']=direction_review
         path=directory/'review.json'
         if path.exists():

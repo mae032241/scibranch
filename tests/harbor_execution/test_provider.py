@@ -264,6 +264,36 @@ def test_terminal_collection_preserves_candidates_and_downloads_once(tmp_path, r
     assert "/tmp/scid-trial" not in public + details
 
 
+def test_same_turn_submit_binds_receipt_before_collecting_even_immediate_terminal(tmp_path, registered, monkeypatch):
+    config, adapter, backend, prepared, accepted = case(tmp_path, registered, dict(same_turn_wait=True))
+    scientific_files(backend)
+    launch = backend.launch
+    def finished_at_launch(call_id, *args, **kwargs):
+        launch(call_id, *args, **kwargs)
+        backend.terminal(call_id)
+        return backend.state(call_id)
+    monkeypatch.setattr(backend, "launch", finished_at_launch)
+    result = e._submit_descriptor(config, adapter, e.lifecycle_capabilities(adapter), prepared, accepted)
+    assert result["call_id"] == prepared.name and result["status"] == "submitted"
+    assert adapter.records.external(prepared.name) == prepared.name
+    assert adapter.status_details(prepared.name)["state"] == "succeeded"
+    assert backend.reads == [] and len(backend.launches) == 1
+    directory = adapter.records.directory(prepared.name)
+    assert (directory / "submission.json").exists()
+    assert not (directory / "completed.json").exists()
+    assert not (directory / "execution-observation.json").exists()
+    # Native terminal visibility and a recoverable submission are insufficient
+    # to consume a result. Only the existing collection path publishes it.
+    observed = e.record_observation(config, adapter, prepared.name)
+    assert observed["status"] == "known_success" and len(backend.reads) == 4
+    original = (directory / "execution-observation.json").read_bytes()
+    reads = list(backend.reads)
+    assert e.record_observation(config, adapter, prepared.name) == observed
+    assert len(adapter.collect_original(prepared.name)) == 4
+    assert backend.reads == reads and len(backend.launches) == 1
+    assert (directory / "execution-observation.json").read_bytes() == original
+
+
 def test_missing_output_keeps_observations_and_allows_corrected_core_dispatch(tmp_path, registered, monkeypatch):
     config, adapter, backend, prepared, accepted = case(tmp_path, registered)
     dispatch(adapter, prepared, accepted)
@@ -378,6 +408,127 @@ def test_transfer_receives_remaining_collection_and_original_trial_budget(tmp_pa
     assert adapter.result(prepared.name)["status"] == "known_success"
     assert len(backend.timeouts) == 4
     assert all(0 < seconds <= bound for seconds in backend.timeouts)
+
+
+@pytest.mark.parametrize('operation', ['record', 'reconcile'])
+def test_common_observation_preserves_separate_original_collection_window(
+        tmp_path, registered, monkeypatch, operation):
+    config, adapter, backend, prepared, accepted = case(tmp_path, registered,
+        dict(max_seconds=1, collection_seconds=120))
+    dispatch(adapter, prepared, accepted)
+    scientific_files(backend)
+    backend.terminal(prepared.name)
+    if operation == 'reconcile':
+        assert e.record_observation(config, adapter, prepared.name)['status'] == 'known_success'
+    elapsed = [time.monotonic()]
+    monkeypatch.setattr('scidiscovery.research_loop.storage_policy.time.monotonic', lambda: elapsed[0])
+    saved_observation = e._saved_observation
+    def advance(config, adapter, call_id, path, *, operation_context, verify_files):
+        elapsed[0] += 2
+        assert operation_context.remaining_seconds() > 100
+        return saved_observation(config, adapter, call_id, path,
+            operation_context=operation_context, verify_files=verify_files)
+    monkeypatch.setattr(e, '_saved_observation', advance)
+    observe = e.record_observation if operation == 'record' else e.reconcile_saved_observation
+    assert observe(config, adapter, prepared.name)['status'] == 'known_success'
+    assert len(backend.launches) == 1
+
+
+def test_collection_operation_window_preserves_generic_execution_fallback():
+    assert e.collection_operation_seconds(dict(max_seconds=9)) == 9
+    assert e.collection_operation_seconds(dict(max_seconds=9, collection_seconds=120)) == 120
+
+
+def test_terminal_collection_uses_total_window_after_research_cutoff(tmp_path, registered):
+    research = dict(boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+        at_boottime=time.clock_gettime(time.CLOCK_BOOTTIME) - 1)
+    _, adapter, backend, prepared, accepted = case(tmp_path, registered,
+        dict(research_deadline=research, deadline_epoch=time.time() + 30))
+    # Retained native terminal evidence may be collected after research ends;
+    # the frozen total deadline remains the collection bound.
+    dispatch(adapter, prepared, accepted)
+    scientific_files(backend)
+    backend.terminal(prepared.name)
+    assert adapter.result(prepared.name)['status'] == 'known_success'
+    assert len(backend.reads) == 4
+    assert all(0 < seconds <= 30 for seconds in backend.timeouts)
+
+
+def test_total_deadline_prevents_publication_after_already_sealed_transfers(tmp_path, registered, monkeypatch):
+    total = time.time() + 30
+    _, adapter, backend, prepared, accepted = case(tmp_path, registered, dict(deadline_epoch=total))
+    dispatch(adapter, prepared, accepted)
+    scientific_files(backend)
+    backend.terminal(prepared.name)
+    parse = __import__('scidiscovery.research_loop.local_experiments', fromlist=['LocalExecution']).LocalExecution.parse_result
+    clock = [total - 20]
+    monkeypatch.setattr('harbor_execution.experiments.time.time', lambda: clock[0])
+    def parse_after_total(value, outputs):
+        parsed = parse(value, outputs)
+        clock[0] = total + 1
+        return parsed
+    monkeypatch.setattr('harbor_execution.experiments.LocalExecution.parse_result', parse_after_total)
+    result = adapter.result(prepared.name)
+    directory = adapter.records.directory(prepared.name)
+    assert result['status'] == 'unknown' and result['native_state'] == 'succeeded'
+    assert len(backend.reads) == 4
+    assert not (directory / 'collected.json').exists()
+    assert not (directory / 'completed.json').exists()
+    # A retry may reuse sealed bytes within the original total window. A saved
+    # completion then remains available read-only after that window closes.
+    clock[0] = total - 10
+    monkeypatch.setattr('harbor_execution.experiments.LocalExecution.parse_result', parse)
+    assert len(adapter.collect_original(prepared.name)) == 4
+    completed = adapter.result(prepared.name)
+    clock[0] = total + 1
+    assert adapter.result(prepared.name) == completed
+    assert len(backend.reads) == 4
+
+
+@pytest.mark.parametrize('epoch_slew', [-86400., 86400.])
+@pytest.mark.parametrize('expire_at_publication', [False, True])
+def test_boot_total_collection_ignores_epoch_slew_and_stops_publication_at_original_cutoff(
+        tmp_path, registered, monkeypatch, epoch_slew, expire_at_publication):
+    epoch = time.time()
+    native = time.clock_gettime(time.CLOCK_BOOTTIME)
+    boot_id = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    total = dict(boot_id=boot_id, at_boottime=native + 20)
+    _, adapter, backend, prepared, accepted = case(tmp_path, registered,
+        dict(deadline_epoch=epoch + 30, collection_deadline=total,
+            research_deadline=dict(boot_id=boot_id, at_boottime=native - 1)))
+    dispatch(adapter, prepared, accepted)
+    scientific_files(backend)
+    backend.terminal(prepared.name)
+    clock = [native]
+    original_clock = time.clock_gettime
+    monkeypatch.setattr('harbor_execution.experiments.time.time', lambda: epoch + epoch_slew)
+    monkeypatch.setattr('harbor_execution.experiments.time.clock_gettime',
+        lambda selected: clock[0] if selected == time.CLOCK_BOOTTIME else original_clock(selected))
+    if expire_at_publication:
+        parse = __import__('scidiscovery.research_loop.local_experiments', fromlist=['LocalExecution']).LocalExecution.parse_result
+        def parse_at_cutoff(value, outputs):
+            result = parse(value, outputs)
+            clock[0] = total['at_boottime'] + 1
+            return result
+        monkeypatch.setattr('harbor_execution.experiments.LocalExecution.parse_result', parse_at_cutoff)
+    result = adapter.result(prepared.name)
+    directory = adapter.records.directory(prepared.name)
+    assert len(backend.reads) == 4
+    assert all(0 < seconds <= 20 for seconds in backend.timeouts)
+    if expire_at_publication:
+        assert result['status'] == 'unknown' and result['native_state'] == 'succeeded'
+        assert not (directory / 'collected.json').exists()
+        assert not (directory / 'completed.json').exists()
+        with pytest.raises(e.UnsupportedExecution):
+            adapter.collect_original(prepared.name)
+    else:
+        assert result['status'] == 'known_success'
+        original = (directory / 'completed.json').read_bytes()
+        clock[0] = total['at_boottime'] + 1
+        assert adapter.result(prepared.name) == result
+        assert len(adapter.collect_original(prepared.name)) == 4
+        assert (directory / 'completed.json').read_bytes() == original
+    assert len(backend.reads) == 4 and len(backend.launches) == 1
 
 
 def test_recovery_adopts_atomic_final_after_interrupted_collection(tmp_path, registered):

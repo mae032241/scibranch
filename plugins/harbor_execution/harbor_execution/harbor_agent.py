@@ -386,7 +386,8 @@ def _toml(value):
 
 
 def render_configuration(template, bindings, *, max_seconds, model_name,
-                         closeout_seconds=None, wall_deadline=None, available_seconds=None):
+                         closeout_seconds=None, wall_deadline=None, available_seconds=None,
+                         native_research_deadline=None, native_collection_deadline=None):
     """Render explicit host-only bindings into an ordinary user-owned TOML."""
     if not isinstance(template, str) or len(template.encode("utf-8")) > MAX_STATUS_BYTES:
         raise ValueError("configuration template exceeds its read bound")
@@ -411,6 +412,33 @@ def render_configuration(template, bindings, *, max_seconds, model_name,
     profile = parsed.get("agent", {})
     if model_name is not None and profile.get("model") != model_name:
         raise ValueError("Harbor model_name must match the declared research model")
+    provider = executor["config"].setdefault("configuration", {})
+    # A newly rendered local, same-boot profile uses same-turn waiting. A
+    # remote Docker boot retains its existing epoch/async default; explicit
+    # user selections and loaded legacy configuration bytes remain intact.
+    if (wall_deadline is not None and native_research_deadline is None
+            and provider.get("same_turn_wait") is True):
+        raise ValueError("same_turn_wait requires the original same-boot research cutoff; "
+            "select same_turn_wait = false for this remote Docker runtime")
+    provider.setdefault("same_turn_wait", wall_deadline is None or native_research_deadline is not None)
+    if native_research_deadline is not None:
+        if native_research_deadline != wall_deadline:
+            raise ValueError("native research cutoff must be the exact host wall_deadline")
+        if "research_deadline" in provider and provider["research_deadline"] != native_research_deadline:
+            raise ValueError("template research cutoff differs from this original run")
+        provider["research_deadline"] = dict(native_research_deadline)
+    if native_collection_deadline is not None:
+        if (not isinstance(native_collection_deadline, dict)
+                or set(native_collection_deadline) != {"boot_id", "at_boottime"}
+                or native_research_deadline is None
+                or native_collection_deadline.get("boot_id") != native_research_deadline["boot_id"]
+                or type(native_collection_deadline.get("at_boottime")) not in (int, float)
+                or not math.isfinite(native_collection_deadline["at_boottime"])
+                or native_collection_deadline["at_boottime"] < native_research_deadline["at_boottime"]):
+            raise ValueError("native collection cutoff must preserve the same original boot and total permission")
+        if "collection_deadline" in provider and provider["collection_deadline"] != native_collection_deadline:
+            raise ValueError("template collection cutoff differs from this original run")
+        provider["collection_deadline"] = dict(native_collection_deadline)
     if closeout_seconds is not None:
         if (type(max_seconds) not in (int, float) or not math.isfinite(max_seconds)
                 or type(closeout_seconds) not in (int, float) or not math.isfinite(closeout_seconds)
@@ -444,11 +472,11 @@ def render_configuration(template, bindings, *, max_seconds, model_name,
         closeout_a["max_seconds"] = min(original_a, a_seconds)
         parsed["budget"]["max_seconds"] = max_seconds - closeout_seconds
         parsed["budget"]["wall_deadline"] = dict(wall_deadline)
-        # Inline tables preserve the parsed TOML data model without a new
-        # serializer dependency or fragile edits of comments and dotted keys.
-        text = "\n".join(_toml(key) + " = " + _toml(value) for key, value in parsed.items()) + "\n"
-        if len(text.encode("utf-8")) > MAX_STATUS_BYTES or tomllib.loads(text) != parsed:
-            raise ValueError("narrowed configuration failed its bounded TOML roundtrip")
+    # Inline tables preserve the parsed TOML data model without a new
+    # serializer dependency or fragile edits of comments and dotted keys.
+    text = "\n".join(_toml(key) + " = " + _toml(value) for key, value in parsed.items()) + "\n"
+    if len(text.encode("utf-8")) > MAX_STATUS_BYTES or tomllib.loads(text) != parsed:
+        raise ValueError("narrowed configuration failed its bounded TOML roundtrip")
     return text, parsed
 
 
@@ -928,6 +956,19 @@ class SciDiscoveryHarborAgent(BaseAgent):
         completed = False
         async def active():
             nonlocal completed
+            native_research_deadline = None
+            if research_deadline is not None:
+                # This read-only preflight belongs to the same total trial
+                # budget. Docker contexts may point at a different Linux boot;
+                # never interpret a host BOOTTIME cutoff on that remote clock.
+                try:
+                    native_boot = await _command([*self.binding["docker_argv"], "exec", "--user", self.binding["user"],
+                        self.binding["container_id"], "/bin/sh", "-c", "cat /proc/sys/kernel/random/boot_id"],
+                        timeout=transport_timeout(15))
+                except (RuntimeError, TimeoutError):
+                    native_boot = ""
+                if native_boot.strip() == research_deadline["boot_id"]:
+                    native_research_deadline = research_deadline
             for original, name in self.shape["public_files"]:
                 await asyncio.wait_for(environment.download_file(original, public / name),
                     transport_timeout(120, total_only=True))
@@ -955,7 +996,11 @@ class SciDiscoveryHarborAgent(BaseAgent):
             text, parsed = render_configuration(template, bindings,
                 max_seconds=self.max_seconds, model_name=self.model_name,
                 closeout_seconds=self.closeout_seconds, wall_deadline=research_deadline,
-                available_seconds=None if started_boot is None else self._total_cutoff-boottime())
+                available_seconds=None if started_boot is None else self._total_cutoff-boottime(),
+                native_research_deadline=native_research_deadline,
+                native_collection_deadline=(dict(boot_id=native_research_deadline["boot_id"],
+                    at_boottime=self._transport_cutoff - EXPORT_SECONDS - WORKER_STOP_SECONDS)
+                    if native_research_deadline is not None else None))
             provider = parsed["executor"]["config"].get("configuration", {})
             if (provider.get("python_argv", [CONTAINER_PYTHON, "-B", "-u"]) != self.shape["argv"]
                     or provider.get("runner_mode", "python") != self.shape["runtime"]):

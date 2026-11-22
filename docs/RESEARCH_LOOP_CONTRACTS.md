@@ -60,6 +60,13 @@ tool/input bodies; complete assistant final bytes are streamed separately from t
 bounded public preview. Host clocks, scientific decisions and managed experiment
 adapters retain their existing owners.
 
+The shared native runner records the first and last model, tool, compaction and
+retry progress reported by the backend. It counts observed tool starts,
+completions and open tools and measures observed wait time from native startup
+on a monotonic clock. The summary contains only timing and lifecycle metadata.
+Coverage is partial when progress is observed and unknown otherwise. Hard
+deadlines and original-call recovery rules govern interruption.
+
 Backend-specific model, permissions, native resources, Skills, telemetry and resume
 profiles belong to the [configuration and backend reference](RESEARCH_CONFIGURATION.md).
 Codex, explicit protocol and experimental Pi implement the same complete `Backend`
@@ -1285,17 +1292,54 @@ Executor receipts carry a compact host-generated `handoff.action`: `return_contr
 `poll_original`, `consume_terminal`, or `reconcile_or_stop`. The same pure decision
 rule drives host waiting. Consumption requires a verified original terminal,
 not a returned status string. `poll_original` requires waiting and querying the
-same original call in the same native turn at a one-second interval while it is
-pending and queryable, until the handoff changes or an actual original budget,
-time or host-stop limit is reached. It has no query-count limit. Terminal status
+same original call in the same native turn while it is pending and queryable,
+until the handoff changes or an actual original budget, time or host-stop limit
+is reached. It has no query-count limit. Terminal status
 strings require same-call reconciliation before consumption; unknown or unavailable
 facts require reconciliation or an explicit obstacle instead of blind polling.
 This is a Worker handoff contract, not a forced scheduler or an added execution grant. New tasks freeze the
 handoff explanation literally; existing task and call originals remain unchanged.
 
+The exact frozen `same_turn_wait` / `scidiscovery.same-turn-wait.v1` execution
+capability enables the Harbor helper to poll in the same W turn. Each short RPC
+releases its locks before the next bounded wait. Segments default to 45 seconds
+and accept `--wait-seconds 0..300`. Zero returns the recoverable receipt without
+polling. A pending segment continues with `exp query --call-id` in the same W
+turn while the host returns `poll_original`. The helper bounds its waits and
+follow-up RPCs by the verified same-boot research cutoff, leaving time to
+return the current receipt. At an enforced review boundary or when the next
+poll would run into that cutoff, W returns its scientific JSON with the
+original call and its last observed state. Advisory targets and reserves
+continue to guide work within the accepted turn.
+`exp resume --submission-ref Snnn` retrieves the exact original response.
+Omitting the reference selects the exact current slot. Completed receipts,
+including research notes, are returned directly. If a later automatic RPC
+cannot acquire the slot, the helper preserves the preceding receipt and
+identifies the blocking submission separately when known. A new unpublished
+request has no submission reference. The helper collects and verifies a
+terminal observation before `consume_terminal`.
+
+New host-rendered Harbor configurations default to same-turn waiting when no
+boot-bound cutoff is needed or the container's boot matches the host's verified
+boot. A finite research cutoff with an unverified or remote boot uses the
+compatible epoch and asynchronous defaults and rejects an explicit same-turn
+request.
+A verified same-boot `research_deadline` binds
+experiment execution to the original host BOOTTIME research cutoff, while
+`collection_deadline` leaves time for the original receipt and export before
+host-runner exit.
+These separate cutoffs survive UTC clock changes. Collection also respects
+`collection_seconds`, allowing completed authorized outputs to be retained during
+closeout without extending execution permission. Legacy and remote profiles keep
+their original `deadline_epoch` path.
+
 `native_recovery.py` classifies structured native failure fields and narrowly
 matched native failure envelopes, then supplies one bounded recovery decision
 through the existing continuation/controller path.
+Codex app-server applies strict thread and turn checks to final assistant
+messages and compaction completions. It filters unrelated item completions
+before those checks. Optional tool and model progress is matched within the
+active turn and carries only lifecycle metadata.
 Intermediate top-level `error` diagnostics do not override a later successful native endpoint: a unique completion, zero exit and confirmed cleanup resolve those earlier diagnostics. True failed/incomplete/interrupted turns, errors or activity after completion, duplicate completion and missing terminal evidence retain their existing failure handling. The same terminal interpretation is used by collection, repair admission, history validation and usage coverage. When retained pending bytes match the original final message and terminal counters, the ordinary collection path can seal that same call without another model turn; it preserves the original outcome, pending output, usage and attempt identity.
 
 Recovery preserves native diagnostic categories: temporary, incomplete, permanent

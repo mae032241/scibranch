@@ -1000,3 +1000,290 @@ def test_legacy_unknown_or_malformed_rows_emit_only_opaque_activity(payload,monk
     assert events==[dict(type='opaque.activity')]
     assert backends.Codex.event(None,events[0])==dict(activity=True)
     assert backends.Codex.format_observation(None,events[0])=='activity'
+
+
+@pytest.mark.parametrize('item_type,delta_method', [
+    ('commandExecution', 'item/commandExecution/outputDelta'),
+    ('reasoning', 'item/reasoning/textDelta'),
+    ('agentMessage', 'item/agentMessage/delta'),
+    ('mcpToolCall', None),
+])
+def test_owned_progress_is_compact_bound_and_never_decodes_private_bodies(
+        tmp_path, monkeypatch, item_type, delta_method):
+    transport, declaration, events, sent = ready(tmp_path)
+    original = json.loads
+    def guarded(value, *args, **kwargs):
+        assert b'SECRET_PROGRESS_BODY' not in value if isinstance(value, (bytes, bytearray)) else 'SECRET_PROGRESS_BODY' not in value
+        return original(value, *args, **kwargs)
+    monkeypatch.setattr(rpc.json, 'loads', guarded)
+    def item(method, status):
+        return dict(method=method, params=dict(threadId=transport.thread, turnId=transport.turn,
+            item=dict(type=item_type, id='item-one', status=status,
+                arguments='SECRET_PROGRESS_BODY' * 10000, summary=['SECRET_PROGRESS_BODY'])))
+    rows = [item('item/started', 'inProgress')]
+    if delta_method:
+        rows.append(dict(method=delta_method, params=dict(threadId=transport.thread,
+            turnId=transport.turn, itemId='item-one', delta='SECRET_PROGRESS_BODY' * 10000)))
+    if item_type != 'agentMessage': rows.append(item('item/completed', 'completed'))
+    for row in rows:
+        for selected in rpc.native_lines(io.BytesIO((json.dumps(row) + '\n').encode())):
+            transport.receive(selected, 'Private prompt')
+    progress = [event for event in events if event['type'] == 'native.progress']
+    expected = ['started', *(['progress'] if delta_method else []),
+        *(['completed'] if item_type != 'agentMessage' else [])]
+    assert [event['progress']['state'] for event in progress] == expected
+    phase = 'tool' if item_type in {'commandExecution', 'mcpToolCall'} else 'model'
+    selector = backends.CodexEvents()
+    for event in progress:
+        projected = selector.feed((json.dumps(event) + '\n').encode())
+        assert backends.Codex.event(None, projected[0]) == dict(activity=True,
+            progress=dict(phase=phase, state=event['progress']['state'], thread_id=transport.thread,
+                turn_id=transport.turn, item_id='item-one'))
+        assert len(json.dumps(event)) < 512
+    assert not transport.finished and not declaration['pending'].exists()
+    assert [entry['method'] for entry in sent].count('turn/start') == 1
+
+
+def test_optional_progress_rejects_foreign_unmatched_and_invalid_tool_lifecycles(tmp_path):
+    transport, declaration, events, sent = ready(tmp_path)
+    def receive(method, *, thread='thread-one', turn='turn-one', status='inProgress', item_id='tool-one'):
+        transport.receive(dict(method=method, params=dict(threadId=thread, turnId=turn,
+            itemId=item_id, item=dict(type='commandExecution', id=item_id, status=status))), 'Private prompt')
+    receive('item/completed', status='completed')
+    receive('item/commandExecution/outputDelta')
+    receive('item/started', thread='foreign')
+    receive('item/started', turn='foreign')
+    receive('item/started', status='unknown')
+    receive('item/started', item_id='/private/tool')
+    assert not any(event['type'] == 'native.progress' for event in events)
+    receive('item/started')
+    receive('item/started')
+    receive('item/completed', status='unknown')
+    receive('item/completed', status='completed')
+    receive('item/commandExecution/outputDelta')
+    assert [event['progress']['state'] for event in events if event['type'] == 'native.progress'] == ['started', 'completed']
+    assert not transport.finished and not declaration['pending'].exists()
+    assert backends.Codex.event(None, dict(type='native.progress', progress=dict(phase='tool', state='started'))) == dict(progress_limited=True)
+
+
+@pytest.mark.parametrize('bad_metadata', [b'"status":[]', b'"status":"' + b'x'*300 + b'"',
+    b'"status":invalid', b'"id":{"unexpected":true}'])
+@pytest.mark.parametrize('padding', [100, 100000])
+def test_optional_invalid_progress_drains_only_its_lf_frame_and_preserves_final(
+        tmp_path, monkeypatch, bad_metadata, padding):
+    transport, declaration, events, sent = ready(tmp_path)
+    original=json.loads
+    def guarded(value,*args,**kwargs):
+        assert b'PRIVATE_BODY' not in value if isinstance(value,(bytes,bytearray)) else 'PRIVATE_BODY' not in value
+        return original(value,*args,**kwargs)
+    monkeypatch.setattr(rpc.json,'loads',guarded)
+    transport.receive(dict(method='item/started',params=dict(threadId='thread-one',turnId='turn-one',
+        item=dict(type='commandExecution',id='observed-tool',status='inProgress'))),'Private prompt')
+    invalid=(b'{"method":"item/started","params":{"threadId":"thread-one","turnId":"turn-one",'
+        b'"item":{"type":"commandExecution",'+bad_metadata+b',"opaque":"'+b'PRIVATE_BODY'*padding+b'"}}}\n')
+    final=dict(method='item/completed',params=dict(threadId='thread-one',turnId='turn-one',
+        item=dict(type='agentMessage',id='final-one',phase='final_answer',text='Exact final')))
+    terminal=dict(method='turn/completed',params=dict(threadId='thread-one',
+        turn=dict(id='turn-one',status='completed',items=[])))
+    wire=invalid+(json.dumps(final)+'\n'+json.dumps(terminal)+'\n').encode()
+    for value in rpc.native_lines(io.BytesIO(wire)):transport.receive(value,'Private prompt')
+    assert transport.finished and transport.completed
+    assert declaration['pending'].read_text()=='Exact final'
+    assert any(event['type']=='native.progress_limited' for event in events)
+    assert [entry['method'] for entry in sent].count('turn/start')==1
+
+
+@pytest.mark.parametrize('item_type',[None,False,[],'futureItem'])
+def test_matching_tool_completion_with_unusable_type_limits_open_tracking(tmp_path,item_type):
+    transport,_,events,_=ready(tmp_path)
+    transport.receive(dict(method='item/started',params=dict(threadId='thread-one',turnId='turn-one',
+        item=dict(type='commandExecution',id='tool-one',status='inProgress'))),'Private prompt')
+    item=dict(id='tool-one',status='completed')
+    if item_type is not None:item['type']=item_type
+    row=dict(method='item/completed',params=dict(threadId='thread-one',turnId='turn-one',item=item))
+    for value in rpc.native_lines(io.BytesIO((json.dumps(row)+'\n').encode())):
+        transport.receive(value,'Private prompt')
+    assert transport.progress_items=={}
+    assert events[-1]==dict(type='native.progress_limited')
+    assert [event['progress']['state'] for event in events if event['type']=='native.progress']==['started']
+
+
+def test_unbound_optional_progress_loss_does_not_publish_coverage_marker(tmp_path):
+    transport,_,events,_=ready(tmp_path)
+    row=b'{"method":"item/started","params":{"item":{"type":[]}}}\n'
+    for value in rpc.native_lines(io.BytesIO(row)):transport.receive(value,'Private prompt')
+    assert not any(event['type']=='native.progress_limited' for event in events)
+
+
+def test_optional_completion_projects_metadata_after_oversize_opaque_fields(tmp_path,monkeypatch):
+    transport, _, events, _ = ready(tmp_path)
+    original=json.loads
+    def guarded(value,*args,**kwargs):
+        assert b'PRIVATE_BODY' not in value if isinstance(value,(bytes,bytearray)) else 'PRIVATE_BODY' not in value
+        return original(value,*args,**kwargs)
+    monkeypatch.setattr(rpc.json,'loads',guarded)
+    rows=[dict(method='item/started',params=dict(threadId='thread-one',turnId='turn-one',
+        item=dict(arguments='PRIVATE_BODY'*10000,status='inProgress',id='tool-one',type='mcpToolCall'))),
+        dict(method='item/completed',params=dict(threadId='thread-one',turnId='turn-one',
+        item=dict(result=dict(content='PRIVATE_BODY'*10000),status='futureStatus',id='tool-one',type='mcpToolCall')))]
+    for value in rpc.native_lines(io.BytesIO(''.join(json.dumps(row)+'\n' for row in rows).encode())):
+        transport.receive(value,'Private prompt')
+    assert [event['progress']['state'] for event in events if event['type']=='native.progress']==['started','completed']
+    assert transport.progress_items=={} and not transport.finished
+
+
+def test_reordered_assistant_after_opaque_fields_keeps_strict_final_spool(tmp_path):
+    transport,declaration,_,_=ready(tmp_path)
+    rows=[dict(method='item/completed',params=dict(threadId='thread-one',turnId='turn-one',
+        item=dict(opaque='PRIVATE_BODY'*10000,id='final-one',type='agentMessage',text='Exact final',phase='final_answer'))),
+        dict(method='turn/completed',params=dict(threadId='thread-one',turn=dict(id='turn-one',status='completed')))]
+    for value in rpc.native_lines(io.BytesIO(''.join(json.dumps(row)+'\n' for row in rows).encode())):
+        transport.receive(value,'Private prompt')
+    assert transport.completed and declaration['pending'].read_text()=='Exact final'
+    invalid=dict(rows[0],params=dict(rows[0]['params'],item=dict(rows[0]['params']['item'],text=[])))
+    with pytest.raises(ValueError,match='text must be a string'):
+        list(rpc.native_lines(io.BytesIO((json.dumps(invalid)+'\n').encode())))
+
+
+@pytest.mark.parametrize('item_id',[None,'observed-tool'])
+def test_wire_compaction_without_id_and_with_tracked_id_remains_authoritative(tmp_path,item_id):
+    transport,_,events,_=ready(tmp_path)
+    transport.receive(dict(method='item/started',params=dict(threadId='thread-one',turnId='turn-one',
+        item=dict(type='commandExecution',id='observed-tool',status='inProgress'))),'Private prompt')
+    item=dict(type='contextCompaction')
+    if item_id is not None:item['id']=item_id
+    row=dict(method='item/completed',params=dict(threadId='thread-one',turnId='turn-one',item=item))
+    for selected in rpc.native_lines(io.BytesIO((json.dumps(row)+'\n').encode())):
+        transport.receive(selected,'Private prompt')
+    assert events[-1]==dict(type='context.compacted')
+    assert not any(event['type']=='native.progress_limited' for event in events)
+    assert [event['progress']['state'] for event in events if event['type']=='native.progress']==['started']
+    transport.close()
+
+
+@pytest.mark.parametrize('field,value,error',[
+    ('threadId','foreign-thread','thread changed'),
+    ('turnId','foreign-turn','turn changed'),
+    ('turnId',None,'identity unavailable'),
+    ('threadId',{},'metadata must be scalar')])
+def test_wire_compaction_without_id_keeps_strict_control_identity(tmp_path,field,value,error):
+    transport,_,events,_=ready(tmp_path)
+    params=dict(threadId='thread-one',turnId='turn-one',item=dict(type='contextCompaction'))
+    params[field]=value
+    with pytest.raises(ValueError,match=error):
+        for selected in rpc.native_lines(io.BytesIO((json.dumps(dict(method='item/completed',params=params))+'\n').encode())):
+            transport.receive(selected,'Private prompt')
+    assert not any(event['type']=='context.compacted' for event in events)
+    transport.close()
+
+
+@pytest.mark.parametrize('item_type',['fileChange','userMessage','plan'])
+def test_foreign_unsupported_wire_completion_keeps_following_final(tmp_path,item_type):
+    transport,declaration,events,_=ready(tmp_path)
+    rows=[dict(method='item/completed',params=dict(threadId='foreign-thread',turnId='foreign-turn',
+        item=dict(type=item_type,id='unsupported-one',text='PRIVATE_BODY'))),
+        dict(method='item/completed',params=dict(threadId='thread-one',turnId='turn-one',
+            item=dict(type='agentMessage',text='Exact final',phase='final_answer'))),
+        dict(method='turn/completed',params=dict(threadId='thread-one',turn=dict(id='turn-one',status='completed')))]
+    for selected in rpc.native_lines(io.BytesIO(''.join(json.dumps(row)+'\n' for row in rows).encode())):
+        transport.receive(selected,'Private prompt')
+    assert transport.completed and declaration['pending'].read_bytes()==b'Exact final'
+    assert 'PRIVATE_BODY' not in json.dumps(events)
+
+
+@pytest.mark.parametrize('ensure_ascii',[False,True])
+def test_long_assistant_text_before_type_keeps_exact_final_bytes(tmp_path,ensure_ascii):
+    transport,declaration,events,_=ready(tmp_path)
+    text='Exact α 🙂 \\"\n'*20000
+    rows=[dict(method='item/completed',params=dict(threadId='thread-one',turnId='turn-one',
+        item=dict(text=text,phase='final_answer',id='final-one',type='agentMessage'))),
+        dict(method='turn/completed',params=dict(threadId='thread-one',turn=dict(id='turn-one',status='completed')))]
+    try:
+        wire=''.join(json.dumps(row,ensure_ascii=ensure_ascii)+'\n' for row in rows).encode()
+        for selected in rpc.native_lines(io.BytesIO(wire)):transport.receive(selected,'Private prompt')
+        assert transport.completed and declaration['pending'].read_bytes()==text.encode()
+        final=next(event['item'] for event in events if event['type']=='item.completed')
+        assert final['text_truncated'] is True
+        assert final['final_binding']==dict(sha256=hashlib.sha256(text.encode()).hexdigest(),size_bytes=len(text.encode()))
+    finally:transport.close()
+
+
+@pytest.mark.parametrize('item_type',['mcpToolCall','commandExecution','fileChange'])
+def test_nested_fake_agent_tag_before_tool_type_never_decodes_opaque_text(tmp_path,monkeypatch,item_type):
+    transport,declaration,events,_=ready(tmp_path)
+    decoder_factory=rpc.codecs.getincrementaldecoder
+    class GuardedDecoder:
+        def __init__(self):self.decoder=decoder_factory('utf-8')()
+        def decode(self,data,final=False):
+            assert b'OPAQUE_TEST_MARKER' not in data
+            return self.decoder.decode(data,final=final)
+    monkeypatch.setattr(rpc.codecs,'getincrementaldecoder',lambda encoding:GuardedDecoder)
+    write=rpc.AssistantSpool.write
+    def guarded_write(self,data):
+        assert b'OPAQUE_TEST_MARKER' not in data
+        return write(self,data)
+    monkeypatch.setattr(rpc.AssistantSpool,'write',guarded_write)
+    rows=[dict(method='item/completed',params=dict(threadId='foreign-thread',turnId='foreign-turn',
+        item=dict(arguments=dict(item=dict(type='agentMessage')),
+            text='OPAQUE_TEST_MARKER'*10000,type=item_type,id='tool-one'))),
+        dict(method='item/completed',params=dict(threadId='thread-one',turnId='turn-one',
+            item=dict(type='agentMessage',text='Exact final',phase='final_answer'))),
+        dict(method='turn/completed',params=dict(threadId='thread-one',turn=dict(id='turn-one',status='completed')))]
+    for selected in rpc.native_lines(io.BytesIO(''.join(json.dumps(row)+'\n' for row in rows).encode())):
+        transport.receive(selected,'Private prompt')
+    assert transport.completed and declaration['pending'].read_bytes()==b'Exact final'
+    assert 'OPAQUE_TEST_MARKER' not in json.dumps(events)
+    assert [event['item']['text'] for event in events if event['type']=='item.completed']==['Exact final']
+
+
+@pytest.mark.parametrize('failure',['create','write','close'])
+@pytest.mark.parametrize('item_type',['mcpToolCall','agentMessage'])
+def test_deferred_text_storage_errors_are_strict_only_for_confirmed_assistant(
+        tmp_path,monkeypatch,failure,item_type):
+    transport,declaration,events,_=ready(tmp_path)
+    temporary_file=rpc.tempfile.TemporaryFile
+    calls=[];raw_streams=[]
+    class FaultyRaw:
+        def __init__(self):
+            self.stream=temporary_file();raw_streams.append(self.stream)
+        def __getattr__(self,name):return getattr(self.stream,name)
+        def write(self,data):
+            if failure=='write':raise OSError(28,'Synthetic deferred storage failure')
+            return self.stream.write(data)
+        def close(self):
+            self.stream.close()
+            if failure=='close':raise OSError(5,'Synthetic deferred cleanup failure')
+    def temporary(*args,**kwargs):
+        calls.append(True)
+        if len(calls)==1:
+            if failure=='create':raise OSError(28,'Synthetic deferred storage failure')
+            return FaultyRaw()
+        return temporary_file(*args,**kwargs)
+    monkeypatch.setattr(rpc.tempfile,'TemporaryFile',temporary)
+    rows=[dict(method='item/completed',params=dict(threadId='thread-one',turnId='turn-one',
+        item=dict(text='Deferred text'*10000,type=item_type,id='item-one'))),
+        dict(method='item/completed',params=dict(threadId='thread-one',turnId='turn-one',
+            item=dict(type='agentMessage',text='Exact final',phase='final_answer'))),
+        dict(method='turn/completed',params=dict(threadId='thread-one',turn=dict(id='turn-one',status='completed')))]
+    wire=''.join(json.dumps(row)+'\n' for row in rows).encode()
+    def receive():
+        for selected in rpc.native_lines(io.BytesIO(wire)):transport.receive(selected,'Private prompt')
+    try:
+        if item_type=='agentMessage' and failure!='close':
+            with pytest.raises(OSError,match='Synthetic deferred storage failure'):receive()
+            assert not transport.finished and not declaration['pending'].exists()
+            assert not any(event['type']=='item.completed' for event in events)
+        else:
+            receive()
+            assert transport.completed and declaration['pending'].read_bytes()==b'Exact final'
+        assert all(stream.closed for stream in raw_streams)
+    finally:transport.close()
+
+
+@pytest.mark.parametrize('row',[b'{"type":"native.progress","progress":invalid}\n',
+    b'{"type":"native.progress","progress":"'+b'x'*70000+b'"}\n'])
+def test_optional_compact_progress_loss_preserves_following_terminal(row):
+    events=backends.CodexEvents().feed(row+b'{"type":"turn.completed","native_terminal":true}\n')
+    assert events[0]==dict(type='native.progress_limited')
+    assert backends.Codex.event(None,events[0])==dict(progress_limited=True)
+    assert backends.Codex.event(None,events[1])['completed'] is True

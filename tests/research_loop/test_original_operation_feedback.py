@@ -6,7 +6,7 @@ import pytest
 
 from execution_fixtures import execution_registry
 from test_local_managed import local
-from scidiscovery.research_loop import contracts as c, experiments as e
+from scidiscovery.research_loop import budget, contracts as c, experiments as e
 from scidiscovery.research_loop.local_experiments import LocalExecution
 
 
@@ -163,3 +163,61 @@ def test_accepted_input_integrity_error_never_becomes_caller_repair(local,monkey
     assert result['handoff']['action']=='reconcile_or_stop'
     assert '/opt/hidden-call' not in json.dumps(result)
     assert e.Records(config).accepted(result['call_id'])['call_id']==result['call_id']
+
+
+@pytest.fixture
+def research_review(tmp_path,monkeypatch):
+    stamp=dict(boot_id='original-boot',at_boottime=100.,at_unix=1000.)
+    monkeypatch.setattr(budget,'clock_stamp',lambda:dict(stamp))
+    scope=dict(step=1);anchor=dict(sha256='original-task',bytes=1)
+    attempt=dict(number=0,execution_key=anchor)
+    config=dict(scope=scope,native_attempt=attempt,
+        admission=dict(version=e.ADMISSION_VERSION,mode='soft',directory=str(tmp_path),stage_anchor=anchor))
+    value=dict(scope=scope,stage_anchor=anchor,native_attempt=attempt,boot_id=stamp['boot_id'],
+        deadline_boottime=150.,valid_until_boottime=110.,pending=False,reason=None,
+        research_wall_deadline=dict(boot_id=stamp['boot_id'],at_boottime=200.))
+    def feedback():
+        (tmp_path/'review.json').write_text(json.dumps(value))
+        return e.review_feedback(config)
+    return value,feedback
+
+
+@pytest.mark.parametrize('observation',['live','expired','advisory_deadline_reached','legacy'])
+def test_review_feedback_keeps_original_cutoff_distinct_from_observation_lease(research_review,observation):
+    value,feedback=research_review
+    cutoff=dict(value['research_wall_deadline'])
+    if observation=='expired':value['valid_until_boottime']=99.
+    elif observation=='advisory_deadline_reached':value['deadline_boottime']=99.
+    elif observation=='legacy':del value['research_wall_deadline']
+    result=feedback()
+    if observation=='legacy':assert 'research_wall_deadline' not in result
+    else:assert result['research_wall_deadline']==cutoff
+    if observation=='expired':assert result['reason']=='host_review_observation_expired'
+    elif observation=='advisory_deadline_reached':assert result['reason']=='review_deadline_reached'
+
+
+@pytest.mark.parametrize('damage',['scope','stage_anchor','native_attempt','boot_id'])
+def test_review_feedback_withholds_cutoff_without_original_binding(research_review,damage):
+    value,feedback=research_review
+    value[damage]='changed-original'
+    result=feedback()
+    assert 'research_wall_deadline' not in result
+    assert result['reason']=='current_review_observation_unavailable' and result['enforced'] is False
+
+
+@pytest.mark.parametrize('reason,enforced',[('target_tokens_reached',False),('reserve_reached',True)])
+@pytest.mark.parametrize('damage',['cutoff_boot','cutoff_extra','cutoff_missing','cutoff_zero',
+    'cutoff_bool','cutoff_infinite','cutoff_nan'])
+def test_invalid_optional_cutoff_preserves_validated_review_status(research_review,damage,reason,enforced):
+    value,feedback=research_review
+    value.update(pending=True,reason=reason)
+    if damage=='cutoff_boot':value['research_wall_deadline']['boot_id']='other-boot'
+    elif damage=='cutoff_extra':value['research_wall_deadline']['private_path']='/private/host-control'
+    elif damage=='cutoff_missing':del value['research_wall_deadline']['at_boottime']
+    else:
+        value['research_wall_deadline']['at_boottime']={
+            'cutoff_zero':0.,'cutoff_bool':True,'cutoff_infinite':float('inf'),'cutoff_nan':float('nan')}[damage]
+    result=feedback()
+    assert 'research_wall_deadline' not in result
+    assert result['requested'] is True and result['reason']==reason and result['enforced'] is enforced
+    assert 'private' not in json.dumps(result)

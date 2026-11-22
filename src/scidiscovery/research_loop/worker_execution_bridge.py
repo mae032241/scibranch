@@ -28,14 +28,23 @@ MAX_REQUEST_BYTES = 64_000
 SUBMISSION_DIRECTORY = 'work/experiment'
 SUBMISSION_REF = re.compile(r'S[0-9]{3,6}\Z')
 WAIT_SECONDS = 3600
+CLIENT_WAIT_SECONDS = 45.
+MAX_CLIENT_WAIT_SECONDS = 300.
+CLIENT_RECEIPT_SECONDS = 5.
 COMMANDS = frozenset({'capabilities','describe','compile','run','lineage-status',
-    'query','lookup','collect','cancel','reconcile','retire','research-declare','note'})
+    'query','lookup','collect','cancel','reconcile','retire','research-declare','note','resume'})
 PATH_OPTIONS = frozenset({'--script','--payload','--experiment-dir','--implementation',
     '--scientific-files','--output','--research','--note-file'})
 VALUE_OPTIONS = PATH_OPTIONS | {'--start','--key','--parent-plan','--change-intent','--mechanism','--call-id','--note-id','--supersedes'}
 FLAG_OPTIONS = frozenset({'--metadata','--new-plan'})
 _LOCAL_LAUNCH = ContextVar('scientific_local_launch', default=None)
 _LOCAL_LAUNCH_CONTEXT = ContextVar('scientific_local_launch_context', default=None)
+
+
+class _SubmissionSlotBusy(ValueError):
+    """A transient refusal before this request acquired or published its slot."""
+    def __init__(self,note,*,error='submission_slot_pending',blocking_submission_ref=None):
+        super().__init__(note);self.error=error;self.blocking_submission_ref=blocking_submission_ref
 
 
 class _FileReplaced(ValueError):
@@ -388,13 +397,17 @@ def _recover_note_ack(server,submission_ref,arguments,*,binding):
 def _execute(server, arguments, *, submission_ref=None, claim_binding=None):
     from . import experiments as e
     config=_configuration(server)
+    if arguments[:1]==['resume']:
+        return _recover_submission(server,arguments)
     arguments=_arguments(arguments,server.work,config)
     if submission_ref is not None and arguments[:1]==['note'] and not isinstance(claim_binding,dict):
         raise e.IntegrityError('Claimed authored note requires its explicit original claim binding')
     from . import contracts as c,experiment_client,budget,budget_limits
     shared_deadline=_bridge_deadline(experiment_client.root_for_configuration(config),config)
+    operation_seconds=(e.collection_operation_seconds(config)
+        if arguments[:1] in (['collect'],['reconcile']) else config['max_seconds'])
     deadline=budget_limits.minimum(shared_deadline,
-        time.clock_gettime(time.CLOCK_BOOTTIME)+config['max_seconds']+8)
+        time.clock_gettime(time.CLOCK_BOOTTIME)+operation_seconds+8)
     c.write(server.record/'bridge-operation.json',dict(boot_id=budget.clock_stamp()['boot_id'],deadline_boottime=deadline))
     if server.stop.is_set():return _unknown(note='The original task submission lifetime ended before command dispatch. '
         'No command response was acquired; inspect the original submission and reconcile any original call without replay.')
@@ -446,12 +459,12 @@ def _execute(server, arguments, *, submission_ref=None, claim_binding=None):
     return dict(code=code,result=result)
 
 
-def _unknown(*, note=None):
-    from . import managed_wait
+def _unknown(*, note=None, reason='original_submission_unconfirmed'):
     return dict(code=2,result=dict(status='unknown',
         note=note or 'The original submission has no verified response and terminal acknowledgement. '
             'Preserve the submission and reconcile its original call; no automatic replay.',
-        handoff=managed_wait.handoff(None,{},'run')))
+        handoff=dict(action='reconcile_or_stop',reason=reason,
+            instruction='Preserve this original submission and reconcile its exact response or call; never replay the operation.')))
 
 
 def _call_evidence(config, call_id):
@@ -496,10 +509,11 @@ def _verify_note_evidence(config,notes,*,purpose,result):
         if value[key]!=e.proof(path):raise e.IntegrityError('Cached authored note original changed')
 
 
-def _verify_calls(config, calls, *, arguments=None, response=None, notes=()):
+def _verify_calls(config, calls, *, arguments=None, response=None, notes=(), external_bindings=None):
     """Pure original-byte verification; no factory, backend query or replay."""
     from . import experiments as e
-    purpose=_request_consumption(arguments) if calls and arguments is not None else None
+    purpose=(_request_consumption(arguments)
+        if calls and arguments is not None and arguments[:1]!=['resume'] else None)
     result=response.get('result',{}) if isinstance(response,dict) else {}
     note_request=(purpose is not None and purpose.command=='note')
     consume=(purpose is not None and purpose.command=='collect' and result.get('status')=='collected')
@@ -519,6 +533,8 @@ def _verify_calls(config, calls, *, arguments=None, response=None, notes=()):
                 for key,value in call.items()):
             raise e.IntegrityError('Cached submission original call changed')
         accepted=records.accepted(call['call_id']);selected=[];source_controls=()
+        if external_bindings is not None:
+            external_bindings[call['call_id']]=records.external(call['call_id'])
         if current['observation'] is None and accepted.get('execution_authority') is not None:
             body=accepted.get('interface',{}).get('config_record')
             if isinstance(body,dict) and body.get('record_dir') is not None:
@@ -561,7 +577,7 @@ def _verify_calls(config, calls, *, arguments=None, response=None, notes=()):
                 for key in ('prepared_ref','authority'):
                     item=accepted['tcad'].get(key)
                     if isinstance(item,dict) and 'path' in item:bound(item)
-            if (directory/'submission.json').exists():records.external(call['call_id'])
+            if external_bindings is None and (directory/'submission.json').exists():records.external(call['call_id'])
             process=directory/'process.json'
             if accepted.get('interface',{}).get('terminal_evidence')=='local_process' and process.exists():
                 identity=json.loads(e.read(process))
@@ -602,8 +618,78 @@ def _verify_calls(config, calls, *, arguments=None, response=None, notes=()):
     return complete
 
 
+def _recover_submission(server,arguments):
+    """Recover only one exact claimed response; never repeat its operation."""
+    from . import contracts as c,experiments as e,experiment_client
+    if (len(arguments)!=3 or arguments[1]!='--submission-ref'
+            or not SUBMISSION_REF.fullmatch(arguments[2])):
+        raise e.CallerError('Use exp resume --submission-ref Snnn to recover that exact original submission.')
+    reference=arguments[2];claim=server.claims/reference
+    try:mode=claim.lstat().st_mode
+    except FileNotFoundError:
+        raise e.CallerError('The requested submission reference has no original claim.',
+            error='submission_claim_missing') from None
+    if not stat.S_ISDIR(mode):raise e.IntegrityError('Recovered submission claim namespace changed')
+    def incomplete():
+        response=_unknown(reason='original_submission_incomplete',note='This exact submission claim has no sealed original response yet. '
+            'Wait for or reconcile this same submission; never repeat its operation.')
+        response['result']['submission_ref']=reference
+        return response
+    try:
+        request=_submission(_read_file(claim/'submit.json'))
+        binding_path=claim/'binding.json'
+        binding_path.lstat()  # Clean absence is partial; existing aliases still fail regular validation.
+        binding=c.read(c.regular(binding_path))
+    except FileNotFoundError:return incomplete()
+    if (request['submission_ref']!=reference or not isinstance(binding,dict)
+            or set(binding)!={'step','attempt','configuration','retained_at_start','submission'}
+            or binding['step']!=server.client['step']
+            or type(binding['attempt']) is not int or binding['attempt']<0
+            or binding['configuration'].get('scope')!=server.configuration['scope']
+            or binding['configuration'].get('record_dir')!=server.configuration['record_dir']
+            or binding['configuration'].get('native_attempt',{}).get('number')!=binding['attempt']
+            or any(e.proof(claim/'submit.json').get(key)!=value for key,value in binding['submission'].items())):
+        raise e.IntegrityError('Recovered submission differs from its original task and attempt')
+    response_path=claim/'response.json';outcome=claim/'outcome.json'
+    if not response_path.exists() or not outcome.exists():
+        return incomplete()
+    expected=c.read(c.regular(outcome));response=json.loads(_read_file(response_path))
+    if (not isinstance(expected,dict) or set(expected) not in ({'submission','response','calls'},{'submission','response','calls','notes'})
+            or any(e.proof(claim/'binding.json').get(key)!=value for key,value in expected['submission'].items())
+            or any(e.proof(response_path).get(key)!=value for key,value in expected['response'].items())
+            or not isinstance(expected['calls'],list)
+            or set(response)!={'submission_ref','request','code','result'}
+            or response['submission_ref']!=reference or response['request']!=request):
+        raise e.IntegrityError('Recovered submission original acknowledgement changed')
+    external_bindings={}
+    complete=_verify_calls(server.configuration,expected['calls'],arguments=request['arguments'],
+        response=response,notes=expected.get('notes',()),external_bindings=external_bindings)
+    same_attempt=(binding['attempt']==server.client['attempt']
+        and binding['configuration']==server.configuration)
+    if not complete or not same_attempt:response=_pending_cache(response,expected['calls'])
+    call_id=response['result'].get('call_id')
+    original_bound=(isinstance(call_id,str)
+        and external_bindings.get(call_id) is not None)
+    same_turn=(same_attempt and original_bound
+        and experiment_client.supports_same_turn_wait(binding['configuration']['execution_interface']))
+    result=dict(response['result'],submission_ref=reference,
+        recovery=dict(submission_ref=reference,attempt=binding['attempt'],
+            current_attempt_match=same_attempt,
+            original_call_bound=original_bound,same_turn_wait=same_turn))
+    if same_turn and not complete:
+        result['handoff']=dict(action='poll_original',reason='same_attempt_original_bound',
+            call_id=call_id,same_turn_wait=True,
+            instruction='This cached receipt does not establish the current execution state. '
+                'Query only this verified same-attempt original call to obtain a current observation; never resubmit.')
+    if not same_attempt:
+        result['handoff']=dict(action='reconcile_or_stop',reason='original_attempt_reconciliation_required',
+            instruction='This receipt belongs to another original native attempt. Use explicit reconcile for its exact call_id under the current task permissions before further operations; this receipt grants no current execution authority. Never repeat the submission.',
+            **(dict(call_id=result['call_id']) if isinstance(result.get('call_id'),str) else {}))
+    return dict(code=response['code'],result=result)
+
+
 def _pending_cache(response,calls):
-    result=_unknown(note='The retained response does not establish a terminal observation or submission retirement '
+    result=_unknown(reason='original_receipt_requires_reconciliation',note='The retained response does not establish a terminal observation or submission retirement '
         'for every original call. Reconcile those same calls; do not replay the submission.')
     original=response.get('result',{})
     # These are already public response fields. Keep the original cause even
@@ -793,7 +879,7 @@ def terminal_caller_error(root,job,record):
     claims=Path(config['record_dir']).parent/'worker-submissions'
     if not claims.exists():return None
     latest=[];latest_stamp=None;accepted_claims={}
-    readonly={'capabilities','describe','lineage-status','query','lookup','help','--help','-h'}
+    readonly={'capabilities','describe','lineage-status','query','lookup','resume','help','--help','-h'}
     for claim in claims.iterdir():
         if not SUBMISSION_REF.fullmatch(claim.name) or claim.resolve()!=claim or not claim.is_dir():
             raise e.IntegrityError('Original scientific submission namespace changed')
@@ -1080,31 +1166,9 @@ def stopped(record, identity):
         raise ValueError('Original execution bridge cleanup is unconfirmed')
 
 
-def _client(directory, arguments):
-    """Write an ordinary scientific command and wait for its same-reference result."""
-    directory=Path(directory).absolute()
-    if directory.resolve()!=directory or not directory.is_dir():
-        raise ValueError('Ordinary scientific submission directory unavailable')
+def _await_response(directory,request,original,deadline):
+    """Await one slot response without extending this helper's segment."""
     path=directory/'submit.json';reply=directory/'response.json'
-    try:previous=_submission(_read_file(path))
-    except FileNotFoundError:previous=None
-    prior_response=None
-    if reply.exists():prior_response=json.loads(_read_response(reply))
-    if previous is not None and (not isinstance(prior_response,dict)
-            or prior_response.get('submission_ref')!=previous['submission_ref']
-            or prior_response.get('request')!=previous):
-        if previous!=_client_request(previous['submission_ref'],arguments):
-            raise ValueError('An original submission still awaits its result')
-        request=previous
-    else:
-        number=1 if previous is None else int(previous['submission_ref'][1:])+1
-        if number>999999:raise ValueError('Submission reference bound exhausted')
-        request=_client_request(f'S{number:03d}',arguments)
-        _submission(_encoded(request))
-        _publish(path,_encoded(request))
-    original=_read_file(path)
-    if _submission(original)!=request:raise ValueError('Scientific submission slot was replaced')
-    deadline=time.monotonic()+WAIT_SECONDS
     while time.monotonic()<deadline:
         try:
             response=json.loads(_read_response(reply))
@@ -1116,45 +1180,270 @@ def _client(directory, arguments):
                     or type(response['code']) is not int or response['code'] not in {0,1,2,3}
                     or not isinstance(response['result'],dict)):
                 raise ValueError('Scientific submission response is unavailable')
-            return {key:response[key] for key in ('code','result')}
+            return dict(code=response['code'],result=dict(response['result'],
+                submission_ref=request['submission_ref']))
         except FileNotFoundError:time.sleep(.05)
-    raise ValueError('Original scientific submission result is unknown; do not replay')
+    response=_unknown(reason='original_submission_response_pending',note='This helper segment ended before the exact submission response was available. '
+        'Use exp resume --submission-ref '+request['submission_ref']+'; never repeat the original operation.')
+    response['result']['submission_ref']=request['submission_ref']
+    return response
 
 
-def client(directory, arguments):
-    """Serialize thin helpers only; hand-written submissions remain ordinary files."""
+def _client(directory, arguments, *, deadline=None):
+    """Issue one slot RPC. Its caller owns only the short request/reply lock."""
     directory=Path(directory).absolute()
     if directory.resolve()!=directory or not directory.is_dir():
         raise ValueError('Ordinary scientific submission directory unavailable')
-    path=directory/'.client.lock'
-    fd=os.open(path,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW|os.O_NONBLOCK,0o600)
+    if deadline is None:deadline=time.monotonic()+WAIT_SECONDS
+    path=directory/'submit.json';reply=directory/'response.json'
+    try:previous=_submission(_read_file(path))
+    except FileNotFoundError:previous=None
+    prior_response=None
+    if reply.exists():prior_response=json.loads(_read_response(reply))
+    pending=(previous is not None and (not isinstance(prior_response,dict)
+        or prior_response.get('submission_ref')!=previous['submission_ref']
+        or prior_response.get('request')!=previous))
+    recovery_ref=None
+    if arguments[:1]==['resume']:
+        if len(arguments)==1:
+            if previous is None:
+                from .experiments import CallerError
+                raise CallerError('There is no exact submission slot to resume',error='submission_claim_missing')
+            arguments=['resume','--submission-ref',previous['submission_ref']]
+        if len(arguments)!=3 or arguments[1]!='--submission-ref' or not SUBMISSION_REF.fullmatch(arguments[2]):
+            from .experiments import CallerError
+            raise CallerError('Use exp resume --submission-ref Snnn to recover that exact original submission')
+        recovery_ref=arguments[2]
+        if pending:
+            # A dead helper cannot make the bridge process another request
+            # before its original operation has supplied its exact response.
+            original=_read_file(path)
+            response=_await_response(directory,previous,original,deadline)
+            if recovery_ref==previous['submission_ref']:return response
+            if time.monotonic()>=deadline:
+                response=_unknown(reason='original_submission_slot_blocked',note='The current slot still blocks recovery of this requested original submission. '
+                    'Resume the requested reference again; never repeat either original operation.')
+                response['result'].update(submission_ref=recovery_ref,
+                    blocking_submission_ref=previous['submission_ref'])
+                return response
+            pending=False
+    if pending:
+        if previous!=_client_request(previous['submission_ref'],arguments):
+            raise _SubmissionSlotBusy('An original submission still awaits its result; use exp resume --submission-ref '+previous['submission_ref'],
+                blocking_submission_ref=previous['submission_ref'])
+        request=previous
+    else:
+        if time.monotonic()>=deadline:
+            response=_unknown(reason='submission_not_published',note='The helper segment ended before a new slot request was published. '
+                'Preserve existing original calls; continue by query or exact submission recovery, never by repeating a run.')
+            if recovery_ref is not None:response['result']['submission_ref']=recovery_ref
+            return response
+        number=1 if previous is None else int(previous['submission_ref'][1:])+1
+        if number>999999:raise ValueError('Submission reference bound exhausted')
+        request=_client_request(f'S{number:03d}',arguments)
+        _submission(_encoded(request))
+        # The recoverable reference is public before any accepted effect, even
+        # if this helper dies before the host publishes its first response.
+        _publish(path,_encoded(request))
+    original=_read_file(path)
+    if _submission(original)!=request:raise ValueError('Scientific submission slot was replaced')
+    return _await_response(directory,request,original,deadline)
+
+
+def _client_rpc(directory,arguments,*,deadline=None):
+    """Serialize one bounded RPC; no experiment polling owns this lock."""
+    directory=Path(directory).absolute()
+    if directory.resolve()!=directory or not directory.is_dir():
+        raise ValueError('Ordinary scientific submission directory unavailable')
+    fd=os.open(directory/'.client.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW|os.O_NONBLOCK,0o600)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):raise ValueError('Ordinary client lock file required')
-        deadline=time.monotonic()+WAIT_SECONDS
+        if deadline is None:deadline=time.monotonic()+WAIT_SECONDS
         while True:
             try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB);break
             except BlockingIOError:
-                if time.monotonic()>=deadline:raise ValueError('Original scientific submission still owns its slot')
+                if time.monotonic()>=deadline:raise _SubmissionSlotBusy('Original scientific submission still owns its slot',error='submission_lock_busy')
                 time.sleep(.05)
-        return _client(directory,arguments)
+        return _client(directory,arguments,deadline=deadline)
     finally:os.close(fd)
+
+
+def _client_options(arguments):
+    """Strip helper wait controls without interpreting the script's argv tail."""
+    from . import experiments as e
+    result=[];wait=None;index=0
+    while index<len(arguments):
+        value=arguments[index]
+        if value=='--':result.extend(arguments[index:]);break
+        option,separator,inline=value.partition('=')
+        if option!='--wait-seconds':result.append(value);index+=1;continue
+        if wait is not None:raise e.CallerError('Choose --wait-seconds only once.')
+        if not separator:
+            index+=1
+            if index>=len(arguments):raise e.CallerError('--wait-seconds requires a finite number of seconds.')
+            inline=arguments[index]
+        try:wait=float(inline)
+        except ValueError:raise e.CallerError('--wait-seconds requires a finite number of seconds.') from None
+        if not 0<=wait<=MAX_CLIENT_WAIT_SECONDS:
+            raise e.CallerError('Choose --wait-seconds from 0 through '+str(int(MAX_CLIENT_WAIT_SECONDS))+'.')
+        index+=1
+    return result,wait
+
+
+def _research_wall_deadline(result):
+    """Accept only the optional exact wall fact, never reserve or budget advice."""
+    from . import budget
+    try:
+        return budget.wall_deadline_policy(result.get('feedback',{}).get('review',{}).get('research_wall_deadline'))
+    except (ValueError,TypeError,AttributeError,OverflowError):return None
+
+
+def _research_wall_remaining(deadline):
+    if deadline is None:return None
+    from . import budget
+    try:
+        stamp=budget.clock_stamp()
+        current=stamp['at_boottime']
+        if (stamp['boot_id']!=deadline['boot_id'] or type(current) not in (int,float)
+                or not 0<=current<float('inf')):return None
+        return deadline['at_boottime']-current
+    except (OSError,ValueError,KeyError,TypeError,OverflowError):return None
+
+
+def _wall_closeout(response,call_id):
+    return dict(response,result=dict(response['result'],handoff=dict(
+        action='finalize_response',reason='research_wall_deadline_reached',call_id=call_id,
+        instruction='Return normal scientific JSON now. The original research wall deadline leaves no safe polling receipt window. '
+            'Preserve this exact original call, its last observed state, evidence and unresolved limitations; never rerun or resubmit.')))
+
+
+def client(directory, arguments, *, wait_seconds=None, same_turn_wait=False):
+    """Consume opted-in calls in this turn, releasing all RPC locks between polls."""
+    from scidiscovery.operations.execution import PENDING_EXECUTION_STATES
+    from .managed_wait import _handoff_state
+    started=time.monotonic()
+    # Legacy blocking executors retain their original first-RPC behavior. An
+    # explicit helper bound also bounds acquisition of its initial receipt.
+    # Zero disables experiment polling and keeps a separate short receipt RPC.
+    first_wait=(CLIENT_WAIT_SECONDS if same_turn_wait else None) if wait_seconds is None else (CLIENT_RECEIPT_SECONDS if wait_seconds==0 else wait_seconds)
+    first_deadline=None if first_wait is None else started+first_wait
+    response=_client_rpc(directory,arguments,deadline=first_deadline)
+    result=response['result'];handoff=result.get('handoff',{})
+    recovery=result.get('recovery',{})
+    opted=(handoff.get('same_turn_wait') is True or recovery.get('same_turn_wait') is True)
+    if arguments[:1] not in (['run'],['query'],['lookup'],['reconcile'],['resume']):return response
+    if not opted or wait_seconds==0:return response
+    original_ref=recovery.get('submission_ref',result.get('submission_ref'))
+    call_id=result.get('call_id',handoff.get('call_id'))
+    if not isinstance(call_id,str):return response
+    deadline=started+(CLIENT_WAIT_SECONDS if wait_seconds is None else wait_seconds)
+    interval=1.;recovering=(arguments[:1]==['resume']
+        and recovery.get('current_attempt_match') is True
+        and recovery.get('original_call_bound') is True
+        and recovery.get('same_turn_wait') is True
+        and handoff.get('action')=='poll_original')
+    operation=arguments[0];wall_deadline=_research_wall_deadline(result)
+    while time.monotonic()<deadline:
+        result=response['result'];handoff=result.get('handoff',{})
+        if handoff.get('action')=='consume_terminal':break
+        review=result.get('feedback',{}).get('review',{})
+        if review.get('requested') is True and review.get('enforced') is True:break
+        if (result.get('accepted') is False
+                or result.get('status') in {'unavailable','unresolved','integrity_error','caller_error',
+                    'known_not_started','review_required','budget_exhausted','budget_unavailable'}
+                or result.get('status')=='unknown' and not recovering
+                or operation=='query' and response['code']!=0
+                or result.get('call_id',call_id)!=call_id or handoff.get('call_id',call_id)!=call_id):break
+        state=_handoff_state(result.get('state',result.get('status')))
+        if (operation in {'run','query'} and response['code'] in ({0,1} if operation=='run' else {0})
+                and state in {'known_success','known_failed'}
+                and _handoff_state(result.get('status',state))==state
+                and handoff.get('action')=='reconcile_or_stop'
+                and handoff.get('reason')=='original_terminal_unverified'):
+            operation='collect'
+        elif (state in PENDING_EXECUTION_STATES or recovering) and handoff.get('action')=='poll_original':
+            operation='query'
+            if not recovering:
+                wall_remaining=_research_wall_remaining(wall_deadline)
+                if wall_remaining is not None and wall_remaining<=interval+CLIENT_RECEIPT_SECONDS:
+                    return _wall_closeout(response,call_id)
+                remaining=deadline-time.monotonic()
+                if remaining<=interval+CLIENT_RECEIPT_SECONDS:break
+                # No client, record-writer or Harbor dispatch lease survives
+                # this sleep, allowing another admitted call to use the slot.
+                time.sleep(interval)
+                interval=min(10.,interval*1.5)
+        else:break
+        # Keep a usable receipt window for the next operation. The current
+        # response remains authoritative if this segment cannot acquire more.
+        wall_remaining=_research_wall_remaining(wall_deadline)
+        if wall_remaining is not None and wall_remaining<=CLIENT_RECEIPT_SECONDS:
+            return _wall_closeout(response,call_id)
+        now=time.monotonic()
+        if deadline-now<CLIENT_RECEIPT_SECONDS:break
+        rpc_deadline=(deadline if wall_remaining is None else
+            min(deadline,now+wall_remaining-CLIENT_RECEIPT_SECONDS))
+        terminal=response if operation=='collect' else None
+        try:next_response=_client_rpc(directory,[operation,'--call-id',call_id],deadline=rpc_deadline)
+        except _SubmissionSlotBusy as error:
+            response=dict(response,result=dict(response['result'],polling_blocked=dict(reason=error.error)))
+            if error.blocking_submission_ref is not None:
+                response=dict(response,result=dict(response['result'],
+                    blocking_submission_ref=error.blocking_submission_ref))
+            wall_remaining=_research_wall_remaining(wall_deadline)
+            return (_wall_closeout(response,call_id)
+                if wall_remaining is not None and wall_remaining<=CLIENT_RECEIPT_SECONDS else response)
+        unpublished=(next_response['result'].get('handoff',{}).get('reason')=='submission_not_published'
+            and 'submission_ref' not in next_response['result'])
+        wall_remaining=_research_wall_remaining(wall_deadline)
+        if (wall_remaining is not None and wall_remaining<=CLIENT_RECEIPT_SECONDS
+                and (unpublished or next_response['result'].get('handoff',{}).get('reason')=='original_submission_response_pending')):
+            blocking=next_response['result'].get('submission_ref')
+            if isinstance(blocking,str):
+                response=dict(response,result=dict(response['result'],blocking_submission_ref=blocking))
+            return _wall_closeout(response,call_id)
+        if unpublished:return response
+        response=next_response
+        if wall_deadline is None:wall_deadline=_research_wall_deadline(response['result'])
+        response['result']=dict(response['result'],
+            **({} if 'call_id' in response['result'] else dict(call_id=call_id)),
+            **(dict(original_submission_ref=original_ref) if isinstance(original_ref,str) else {}))
+        recovering=False
+        if operation=='collect':
+            if response['result'].get('handoff',{}).get('action')!='consume_terminal':
+                response['result']['last_observed_terminal']=dict(call_id=call_id,state=state,
+                    **(dict(submission_ref=terminal['result']['submission_ref'])
+                        if isinstance(terminal['result'].get('submission_ref'),str) else {}))
+            return response
+    return response
 
 
 def main(argv=None):
     arguments=list(sys.argv[1:] if argv is None else argv)
+    scientific=[]
     from . import experiments as e
     try:
         if len(arguments)<2 or arguments[0]!='--submission-directory':
             raise e.CallerError('Use exp help from the assigned task; the tool selects its own submission directory.')
-        scientific=arguments[2:]
+        same_turn_wait=arguments[2:3]==['--same-turn-wait']
+        scientific,wait_seconds=_client_options(arguments[3 if same_turn_wait else 2:])
         control=scientific[:scientific.index('--')] if '--' in scientific else scientific
         if not scientific or scientific[0] in {'help','--help','-h'} or '--help' in control or '-h' in control:
             command=(scientific[1] if scientific and scientific[0]=='help' and len(scientific)==2 else
                 scientific[0] if scientific and scientific[0] in COMMANDS else None)
-            response=dict(code=0,result=e.cli_help(command))
+            if command=='resume':
+                response=dict(code=0,result=dict(status='help',usage='exp resume [--submission-ref Snnn] [--wait-seconds 0..300]',
+                    note='Recover the exact original submission response without replay. Without a reference, use the exact current submit.json slot; it is published before execution even if the helper dies before a reply.'))
+            else:response=dict(code=0,result=e.cli_help(command))
+            response['result']['helper_wait']='For same-turn executors, --wait-seconds 0 returns an immediate receipt; bounded segments default to 45 seconds and accept up to 300. Continue with exp query --call-id or recover with exp resume --submission-ref; never repeat exp run to recover a reply.'
+            if command is None:response['result']['helper_recovery']='exp resume [--submission-ref Snnn]'
         else:
-            response=client(arguments[1],scientific)
+            response=client(arguments[1],scientific,wait_seconds=wait_seconds,same_turn_wait=same_turn_wait)
     except e.CallerError as error:response=dict(code=2,result=e.caller_feedback(error))
+    except _SubmissionSlotBusy as error:
+        response=_unknown(reason='original_submission_slot_blocked',note=str(error))
+        if error.blocking_submission_ref is not None:
+            response['result']['blocking_submission_ref']=error.blocking_submission_ref
     except (OSError,ValueError) as error:
         from scidiscovery.plugin_runtime.diagnostics import redact,exception_facts
         # The thin client has no host configuration. Reuse the existing pure
@@ -1165,11 +1454,17 @@ def main(argv=None):
         response=dict(code=3,result=dict(status='unknown',
             note=note+'. Preserve the original submission reference; reconcile its response and original call without replay.',
             public_error=dict(code=type(error).__name__,diagnostic=note)))
-    if (arguments[2:3]!=['note'] and response['result'].get('status') in {'unknown','integrity_error','caller_error'}
+    if (scientific[:1]!=['note'] and response['result'].get('status') in {'unknown','integrity_error','caller_error'}
             and not isinstance(response['result'].get('handoff'),dict)):
         from . import managed_wait
         response['result']['handoff']=managed_wait.handoff(None,response['result'],'run')
-    print(json.dumps(response['result'],ensure_ascii=False,allow_nan=False))
+    # The helper consumes this host clock binding locally; scientific output
+    # needs the resulting handoff, not the private boot identity.
+    result=response['result'];feedback=result.get('feedback')
+    if isinstance(feedback,dict) and isinstance(feedback.get('review'),dict):
+        review=dict(feedback['review']);review.pop('research_wall_deadline',None)
+        result=dict(result,feedback=dict(feedback,review=review))
+    print(json.dumps(result,ensure_ascii=False,allow_nan=False))
     return response['code']
 
 

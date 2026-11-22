@@ -42,6 +42,8 @@ Linux 只读挂载保护科学命名空间中的
 
 每个原生后端实现完整的 `Backend` 抽象类，拥有配置准备、profile 与权限投影、启动／续接、观测、终态证据、恢复能力、作者证明和公开配置投影。控制层和 UI 消费统一事实，可选遥测缺失保持 unknown。标准 Codex 适配器持有一个 app-server 输运，通过准确 thread／turn 通知采集，不读取私有 rollout；投影跳过工具和输入正文，完整助手最终回答独立流式保留，公开预览保持紧凑。宿主时钟、科学判断和受管实验执行器沿用既有 owner。
 
+共用原生运行器记录后端报告的首末模型、工具、压缩和重试进展。它统计观察到的工具开始、完成和未闭合次数，并用从原生进程启动算起的单调时钟记录等待时长。摘要只保留时间和生命周期元数据。观察到进展时覆盖为 partial，缺少进展记录时为 unknown。中断由既有硬死线和原调用恢复规则处理。
+
 后端模型、权限、原生资源、Skills、遥测及续接配置由[配置与后端参考](RESEARCH_CONFIGURATION.md)维护。
 Codex、显式 protocol 和实验性 Pi 实现同一完整 `Backend` 类，不新增启动、观测、恢复或作者证明
 的外部子协议 registry。可选遥测可以不可用；必要身份及必需元数据／准入检查仍严格执行。
@@ -592,13 +594,17 @@ W 合同说明冻结的唤醒权限及 pending 时正常交回方式，但不强
 执行器回执给出宿主生成的紧凑 `handoff.action`，与宿主等待共用一个纯判定规则：
 `return_control`、`poll_original`、`consume_terminal`、`reconcile_or_stop`。
 消费终态必须核验精确原件，不能只凭状态字符串。`poll_original` 要求在同一 native turn
-按 1 秒间隔持续等待和查询同一原调用，只要仍 pending 且可查，就持续到交接指示改变或
+持续等待和查询同一原调用，只要仍 pending 且可查，就持续到交接指示改变或
 实际原预算、时间或宿主停止限制触发，不设查询次数上限。终态字符串须先对同一调用
 reconcile 再消费；unknown 或不可用事实须核对或明确报告障碍，不能盲轮询。
 这是交接合同，不强制任意模型交回，也不增加执行权限。新任务冻结这段交接说明，旧任务和调用原件不改。
 
+冻结执行接口的 `same_turn_wait`／`scidiscovery.same-turn-wait.v1` 能力启用 Harbor helper 的同轮等待。每个短 RPC 都在下一次有界等待前释放锁。默认每段 45 秒，`--wait-seconds` 接受 0–300，零值只返回可恢复回执。分段结束仍 pending 且宿主返回 `poll_original` 时，在同一 W 轮次用 `exp query --call-id` 续查。helper 按同 boot 核验的研究截止限制休眠和后续 RPC，并留出返回回执的时间。到达强制复核边界，或剩余时间已不够再查询时，W 返回科学 JSON 并保留原调用和最近观测状态。软目标和预留线继续为已接受工作提供建议。提交响应中断时，`exp resume --submission-ref Snnn` 恢复该次原响应。省略引用时选择准确当前槽。已完成的回执（含研究笔记）直接返回。后续自动 RPC 未能获取槽位时，helper 保留上一份回执，已知的阻塞提交另列。新请求在发布前没有提交引用。终态原件经收集和核验后才能 `consume_terminal`。
+
+新宿主渲染的 Harbor 配置在无须 boot 绑定截止或核实容器与宿主同 boot 时默认启用同轮等待。有有限宿主研究截止但未核实 boot 或连接远端 Docker 时，默认沿用 epoch 和异步路径，显式要求同轮等待会被拒绝。同 boot 的 `research_deadline` 使用原宿主 BOOTTIME 研究截止，`collection_deadline` 在 host runner 退出前预留返回回执和导出状态的时间。两个截止都以 BOOTTIME 计时。收集同时服从 `collection_seconds`。收尾窗口可保留已完成的授权产物，实验执行权限仍按原研究截止结束。旧配置与远端 profile 保留原 `deadline_epoch` 路径。
+
 `native_recovery.py` 分类原生结构化失败字段及窄匹配的原生失败信封，通过既有 continuation/controller 路径给出唯一
-有界恢复决定。中途的顶层 `error` 诊断不否决后续明确的原生成功终态：唯一完成事件、零退出码和已确认清理可解除此前诊断。真正失败、中断或未完成的 turn、完成后的错误或活动、重复完成及缺少终态证据仍沿用原失败处理。收集、补正准入、历史校验和用量覆盖使用同一终态解释。留存 pending 输出与原最终消息字节、终态计数一致时，普通收集入口可封存同一调用，不新增模型回合；原 outcome、pending、usage 和 attempt 身份保留。
+有界恢复决定。Codex app-server 严格核验助手最终消息和压缩完成帧的线程及轮次，先过滤无关项完成通知。可选工具和模型进展只匹配当前轮次，仅携带生命周期元数据。中途的顶层 `error` 诊断不否决后续明确的原生成功终态：唯一完成事件、零退出码和已确认清理可解除此前诊断。真正失败、中断或未完成的 turn、完成后的错误或活动、重复完成及缺少终态证据仍沿用原失败处理。收集、补正准入、历史校验和用量覆盖使用同一终态解释。留存 pending 输出与原最终消息字节、终态计数一致时，普通收集入口可封存同一调用，不新增模型回合；原 outcome、pending、usage 和 attempt 身份保留。
 
 恢复保留 temporary、incomplete、permanent 或 unknown 原生诊断。若原 session 可安全续接，
 除明确服务商硬额度证据外，各类失败均可在同一任务内有限退避恢复，不因分类本身立即停止，也不把 permanent 伪装成 temporary。

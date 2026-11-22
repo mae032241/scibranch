@@ -11,7 +11,7 @@ from scidiscovery.research_loop.experiments import HOST_CONFIGURATION_FIELDS
 _FIELDS = frozenset({"container_id", "docker_argv", "python_argv", "container_root",
     "max_seconds", "deadline_epoch", "environment", "user", "max_log_bytes",
     "max_file_bytes", "max_total_bytes", "max_output_files", "max_result_bytes",
-    "collection_seconds", "runner_mode"})
+    "collection_seconds", "runner_mode", "same_turn_wait", "research_deadline", "collection_deadline"})
 _DEFAULTS = dict(docker_argv=["docker"], python_argv=["/usr/local/bin/python", "-B", "-u"],
     max_seconds=60, max_log_bytes=None, max_file_bytes=None,
     max_total_bytes=None, max_output_files=128, max_result_bytes=None,
@@ -24,6 +24,23 @@ def validate(configuration, *, host=False):
     if not isinstance(configuration, dict) or set(configuration) - allowed:
         raise ValueError("Harbor execution configuration contains unsupported fields")
     value = dict(_DEFAULTS, **configuration)
+    # Keep this optional field absent in legacy frozen configurations.
+    if "same_turn_wait" in value and type(value["same_turn_wait"]) is not bool:
+        raise ValueError("same_turn_wait requires an explicit boolean")
+    for name in ("research_deadline", "collection_deadline"):
+        if name not in value:
+            continue
+        deadline = value[name]
+        if (not isinstance(deadline, dict) or set(deadline) != {"boot_id", "at_boottime"}
+                or not isinstance(deadline["boot_id"], str) or not deadline["boot_id"]
+                or type(deadline["at_boottime"]) not in (int, float)
+                or not math.isfinite(deadline["at_boottime"]) or deadline["at_boottime"] <= 0):
+            raise ValueError(name + " requires an original finite boot-bound cutoff")
+        value[name] = dict(deadline)
+    if "research_deadline" in value and "collection_deadline" in value:
+        research, total = value["research_deadline"], value["collection_deadline"]
+        if research["boot_id"] != total["boot_id"] or research["at_boottime"] > total["at_boottime"]:
+            raise ValueError("research and collection deadlines require the same original boot and ordered cutoffs")
     if value.get("runner_mode", "python") not in {"python", "shell"}:
         raise ValueError("runner_mode must be python or shell")
     if not isinstance(value.get("container_id"), str) or not re.fullmatch(r"[0-9a-f]{64}", value["container_id"]):

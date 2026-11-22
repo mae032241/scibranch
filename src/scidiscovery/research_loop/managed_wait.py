@@ -50,9 +50,11 @@ def handoff_action(state,*,original_bound,query,wake_authorized,terminal_verifie
 
 def handoff(config,result,command,call_id=None):
     """A replaceable next-step hint, derived from host originals and returned state."""
+    same_turn=False
     def hint(action,reason,instruction,**fields):
         return dict(action=action,reason=reason,instruction=instruction,
-            **(dict(call_id=call_id) if call_id is not None else {}),**fields)
+            **(dict(call_id=call_id) if call_id is not None else {}),
+            **(dict(same_turn_wait=True) if same_turn else {}),**fields)
     stop=lambda reason:hint('reconcile_or_stop',reason,
         'Reconcile this same original call once if supported, or report the unresolved obstacle. Never blindly poll, rerun or resubmit.')
     if result.get('accepted') is False and result.get('status')=='caller_error':
@@ -99,6 +101,7 @@ def handoff(config,result,command,call_id=None):
         records=e.Records(config);records.accepted(call_id)
         original=e.original_configuration(config,call_id)
         query=original['execution_interface']['capabilities']['query']
+        same_turn=experiment_client.supports_same_turn_wait(original['execution_interface'])
         state=_handoff_state(result.get('state',result.get('status')));verified=False
         observed=e._retained_observation(config,call_id)
         if observed is not None:
@@ -126,7 +129,7 @@ def handoff(config,result,command,call_id=None):
                     and intent.get('task_ref')==c.record_ref(root/'jobs'/f'{step:03d}.json')):
                 wake=True
         action=handoff_action(state,original_bound=external is not None,query=query,
-            wake_authorized=wake,terminal_verified=verified)
+            wake_authorized=wake and not same_turn,terminal_verified=verified)
         if action=='consume_terminal':
             failure=observed.get('public_result',{}).get('author_file_error')
             if failure is not None:
@@ -143,6 +146,19 @@ def handoff(config,result,command,call_id=None):
             return hint(action,'host_wait_authorized',
                 'Return normal scientific JSON now with this pending original call and limitations. The host monitors this same call; wake retains the original task, permissions and budget.')
         if action=='reconcile_or_stop':return stop('original_terminal_unverified' if state in {'known_success','known_failed'} else 'original_state_or_query_unavailable')
+        review=result.get('feedback',{}).get('review',{})
+        if review.get('requested') is True and review.get('enforced') is True:
+            return hint('finalize_response',review.get('reason'),
+                'Return normal scientific JSON now for the host review boundary. Stop polling this original call. '
+                'Preserve its exact identity, pending status, findings and unresolved limitations for the existing host route. '
+                'This boundary does not establish completion or scientific qualification; never rerun or resubmit the call.')
+        if same_turn:
+            return hint(action,'same_turn_wait',
+                'Wait and query only this original call in the current W turn. The helper polls outside its submission lock in bounded segments. '
+                'At a segment boundary continue with exp query --call-id '+call_id+'; use --wait-seconds 0 for an immediate receipt when dispatching concurrent calls. '
+                'A native terminal state requires collect or reconcile and verified retained originals before consumption. '
+                'At the original deadline or host stop preserve this call and return normal scientific JSON; never rerun or resubmit.',
+                poll_interval_seconds=1.)
         return hint(action,'host_wake_unavailable',
             'Query only this same original call in this native turn while pending and queryable. Use poll_interval_seconds as an initial interval; if the state is unchanged, space queries farther apart to match expected completion, within the original finite external-call deadline. Query sooner when a status-change notification arrives. Do not repeat unchanged status text. Stop when handoff changes, an original resource boundary or host stop is reached. Shared soft targets do not terminate this accepted node; reported usage is a lower bound and unknown coverage is not zero usage. Shared ceilings are checked before the next node or wake. At an actual stop, return normal scientific JSON with the pending limitation; never rerun or resubmit this call.',
             poll_interval_seconds=10.)
