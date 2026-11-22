@@ -14,6 +14,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from test_provider import registered  # noqa: F401
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -50,12 +51,16 @@ class Record:
 
 
 @pytest.fixture
-def batch(monkeypatch):
+def batch(monkeypatch, registered):
     # Installing Harbor is a separate check. These records expose exactly the
     # SDK surface consumed here and do not claim compatibility qualification.
     monkeypatch.syspath_prepend(str(PLUGIN))
     monkeypatch.setattr(sys, 'path', [part for part in sys.path
         if '/.trial/' not in part and '/.agents/' not in part])
+    if registered is not None:
+        # The serial runner puts fixtures under .trial. Keep this exact
+        # source registration while ignoring prior trial installations.
+        monkeypatch.syspath_prepend(str(registered))
     monkeypatch.setenv('PYTHONPATH', '')
     for name in ('native_agent', 'process_guard', 'run_compare', 'cached_image', 'validate_launch_contract'):
         monkeypatch.setitem(sys.modules, name, None)  # Historical top-level imports are forbidden.
@@ -100,9 +105,11 @@ def batch(monkeypatch):
         def model_validate(raw):
             return Record(task=Record(path=Path(raw['task']['path'])),
                 trial_name=raw['trial_name'], trials_dir=Path(raw['trials_dir']),
-                agent=Record(**raw['agent']), verifier=Record(override_timeout_sec=None),
-                environment=Record(**dict(raw['environment'], env={},
-                    **{'override_' + field: None for field in ('cpus', 'memory_mb', 'storage_mb', 'gpus', 'tpu')})))
+                agent=Record(**raw['agent']), verifier=Record(**dict(
+                    dict(override_timeout_sec=None, disable=False), **raw.get('verifier', {}))),
+                environment=Record(**dict(dict(env={},
+                    **{'override_' + field: None for field in ('cpus', 'memory_mb', 'storage_mb', 'gpus', 'tpu')}),
+                    **raw['environment'])))
     class Trial:
         create = AsyncMock(side_effect=AssertionError('unexpected original call'))
         def _separate_verifier_session_id(self, key):
@@ -123,7 +130,7 @@ def batch(monkeypatch):
         'harbor.models.task.paths': dict(TaskPaths=TaskPaths),
         'harbor.models.task.verifier_mode': dict(resolve_verifier_environment_definition=lambda task, paths:
             SimpleNamespace(bundled_tests=True, directory=paths.tests_dir, config=task.verifier.environment)),
-        'harbor.models.trial.config': dict(TrialConfig=TrialConfig, ArtifactConfig=Record),
+        'harbor.models.trial.config': dict(TrialConfig=TrialConfig, ArtifactConfig=Record, SourceTrialConfig=Record),
         'harbor.trial.trial': dict(Trial=Trial),
         'harbor.trial.artifact_handler': dict(artifact_host_path=lambda root, artifact:
             Path(root) / artifact.source.lstrip('/')),
@@ -132,7 +139,7 @@ def batch(monkeypatch):
         vars(sys.modules[name]).update(fields)
     package = importlib.import_module('harbor_execution')
     for name in ('batch', 'batch_summary', 'cached_image', 'launch_contract', 'native_agent',
-            'process_guard', 'harbor_agent', 'task_mcp'):
+            'process_guard', 'harbor_agent', 'task_mcp', 'deferred_verification'):
         # Record both module and package-attribute originals before reimporting,
         # so no mechanical SDK bindings leak to another test's imports.
         monkeypatch.setitem(sys.modules, 'harbor_execution.' + name, None)
@@ -342,6 +349,8 @@ def test_queued_template_change_consumes_accepted_original_at_real_agent_render(
         pass
     async def command(argv, **kwargs):
         import tomllib
+        if argv[-3:] == ['/bin/sh', '-c', 'cat /proc/sys/kernel/random/boot_id']:
+            return entry.boot_id()
         assert argv[-3] == 'config-check'
         captured.update(tomllib.loads(Path(argv[-1]).read_text()))
         raise Rendered
@@ -811,3 +820,303 @@ def test_task_cancellation_during_shielded_cleanup_aborts_batch(batch, monkeypat
     assert json.loads((run_root / 'case-first/cleanup.json').read_text())['cleanup_confirmed']
     assert json.loads((run_root / 'case-first/launcher-terminal.json').read_text())['outer_interrupted']
     assert not (run_root / 'case-second').exists()
+
+
+def _sealed_deferred_work(batch, tmp_path):
+    path, _ = _document(tmp_path, 'native')
+    document = json.loads(path.read_text())
+    document['defer_verification'] = True
+    path.write_text(json.dumps(document))
+    _, jobs = batch.load_plan(path)
+    job = jobs[0]
+    root, source = Path(job['case_root']), Path(job['result_path']).parent
+    source.mkdir(parents=True)
+    artifact = source / 'artifacts/app/regressor.py'
+    artifact.parent.mkdir(parents=True)
+    artifact.write_text('original delivery\n')
+    convention = source / 'artifacts/logs/artifacts'
+    (convention / 'nested').mkdir(parents=True)
+    (convention / 'nested/data.bin').write_bytes(b'exact nested delivery\x00')
+    manifest = [dict(source='/app/regressor.py', destination='artifacts/app/regressor.py', type='file', status='ok'),
+        dict(source='/logs/artifacts', destination='artifacts/logs/artifacts', type='file', status='ok')]
+    batch.write_json(source / 'artifacts/manifest.json', manifest)
+    trial_id = '12345678-1234-1234-1234-123456789abc'
+    batch.write_json(root / 'original-call.json', dict(trial_id=trial_id))
+    batch.write_json(root / 'cleanup.json', dict(cleanup_confirmed=True))
+    config = json.loads(job['config'].model_dump_json())
+    batch.write_json(root / 'trial.json', config)
+    batch.write_json(source / 'config.json', config)
+    batch.write_json(source / 'result.json', dict(id=trial_id, trial_name=job['trial_name'],
+        started_at='2026-01-01T00:00:00Z', finished_at='2026-01-01T00:00:02Z', verifier_result=None))
+    ready = source / 'agent/native-codex/task-first-ready.json'
+    ready.parent.mkdir(parents=True)
+    batch.write_json(ready, dict(call_id='0' * 32, server='original_task', tool='task_exec',
+        cleanup_confirmed=True, returncode=0, confirmed_at=1.0))
+    deferred = importlib.import_module('harbor_execution.deferred_verification')
+    seal = deferred.seal_work(job)
+    return path, document, job, deferred, seal
+
+
+def test_deferred_config_defaults_off_and_requires_boolean(batch, tmp_path):
+    path, _ = _document(tmp_path, 'native')
+    assert batch.load_plan(path)[1][0]['config'].verifier.disable is False
+    document = json.loads(path.read_text())
+    document['defer_verification'] = 'true'
+    path.write_text(json.dumps(document))
+    with pytest.raises(ValueError, match='must be a boolean'):
+        batch.load_plan(path)
+
+
+def test_deferred_work_seals_directory_contents_and_reports_pending(batch, tmp_path):
+    _, _, job, deferred, seal = _sealed_deferred_work(batch, tmp_path)
+    assert job['config'].verifier.disable is True
+    row = batch.summarize(job, dict(returncode=0, outer_interrupted=False))
+    assert row['status'] == 'awaiting_verification'
+    assert row['scientific_reward'] is None and row['infra_exception'] is None
+    directory = seal['artifacts'][1]['identity']
+    assert directory['kind'] == 'directory'
+    assert [entry['path'] for entry in directory['entries']] == ['nested', 'nested/data.bin']
+    assert seal['manifest'][1]['type'] == 'file'
+    deferred.validate_originals(seal)
+    # A known work error still remains an error even with scoring deferred.
+    result = batch.read_json(job['result_path'])
+    result['exception_info'] = dict(exception_type='AgentError', exception_message='known failure')
+    batch.write_json(job['result_path'], result)
+    assert batch.summarize(job, dict(returncode=0))['status'] == 'infra_error'
+
+
+@pytest.mark.parametrize('change', ['nested_bytes', 'extra_file', 'removed_file', 'manifest', 'result'])
+def test_deferred_seal_detects_original_tampering(batch, tmp_path, change):
+    _, _, job, deferred, seal = _sealed_deferred_work(batch, tmp_path)
+    source = Path(job['result_path']).parent
+    nested = source / 'artifacts/logs/artifacts/nested/data.bin'
+    if change == 'nested_bytes':
+        nested.write_bytes(b'changed')
+    elif change == 'extra_file':
+        nested.with_name('added.txt').write_text('changed membership')
+    elif change == 'removed_file':
+        nested.unlink()
+    else:
+        target = source / ('result.json' if change == 'result' else 'artifacts/manifest.json')
+        target.write_text(target.read_text() + '\n')
+    with pytest.raises(deferred.OriginalChangedError, match='changed'):
+        deferred.validate_originals(seal)
+
+
+def test_score_uses_exact_seal_without_agent_home_or_framework_preflight(batch, monkeypatch, tmp_path):
+    path, document, job, deferred, seal = _sealed_deferred_work(batch, tmp_path)
+    _cached_host(batch, monkeypatch, document)
+    monkeypatch.setattr(batch, 'load_plan', Mock(side_effect=AssertionError('no model/template admission')))
+    monkeypatch.setattr(batch, 'preflight', AsyncMock(side_effect=AssertionError('no work preflight')))
+    monkeypatch.setattr(batch, 'native_home_blockers', Mock(side_effect=AssertionError('no native home dependency')))
+    original_bytes = {name: Path(name).read_bytes() for name in seal['files']}
+    # Former agent template/runtime pins stay in the seal; grading does not
+    # require those work-only inputs to remain installed after completion.
+    for work_source in document['source_hashes']:
+        Path(work_source).unlink()
+    launched = []
+    async def launch(score_job):
+        launched.append(score_job)
+        assert score_job['config'].verifier.disable is False
+        assert score_job['config'].source_trial.path == Path(job['result_path']).parent
+        assert [role['original_config'] for role in score_job['roles'].values()] == [
+            role['original_config'] for role in job['roles'].values()]
+        root = Path(score_job['case_root'])
+        result = Path(score_job['result_path'])
+        result.parent.mkdir(parents=True)
+        batch.write_json(result, dict(trial_name=score_job['trial_name'], finished_at='2026-01-01T00:00:03Z',
+            verifier_result=dict(rewards=dict(reward=0.75))))
+        batch.write_json(root / ('dispatch-' + tuple(score_job['roles'])[1] + '.json'), dict(claimed_at=1))
+        batch.write_json(root / 'cleanup.json', dict(cleanup_confirmed=True))
+        return dict(returncode=0)
+    monkeypatch.setattr(batch, 'launch_case', launch)
+    assert asyncio.run(batch.main(['--config', str(path), '--score', '--case', job['case']])) == 0
+    assert len(launched) == 1
+    receipt = batch.read_json(Path(job['case_root']) / 'score/score-receipt.json')
+    assert receipt['status'] == 'graded' and receipt['scientific_reward'] == {'reward': 0.75}
+    assert receipt['native_agent_started'] is False
+    assert receipt['external_dispatch'] and receipt['dispatch_state'] == 'known_terminal'
+    assert all(Path(name).read_bytes() == raw for name, raw in original_bytes.items())
+    with pytest.raises(FileExistsError):
+        asyncio.run(batch.main(['--config', str(path), '--score', '--case', job['case']]))
+    assert len(launched) == 1
+
+
+@pytest.mark.parametrize('failure', ['missing', 'changed', 'unknown_dispatch'])
+def test_score_original_and_unknown_failures_never_resubmit(batch, monkeypatch, tmp_path, failure):
+    path, document, job, deferred, seal = _sealed_deferred_work(batch, tmp_path)
+    _cached_host(batch, monkeypatch, document)
+    launch = AsyncMock()
+    if failure == 'missing':
+        Path(job['result_path']).unlink()
+    elif failure == 'changed':
+        Path(job['result_path']).write_text('changed')
+    else:
+        async def unknown(score_job):
+            batch.write_json(Path(score_job['case_root']) / ('dispatch-' + tuple(score_job['roles'])[1] + '.json'), {})
+            raise TimeoutError('original verifier start response unavailable')
+        launch.side_effect = unknown
+    assert asyncio.run(deferred.score_case(path, job['case'], launch)) == 1
+    receipt = batch.read_json(Path(job['case_root']) / 'score/score-receipt.json')
+    assert receipt['status'] == {'missing': 'original_missing', 'changed': 'original_changed',
+        'unknown_dispatch': 'unscorable'}[failure]
+    assert receipt['no_automatic_resubmission'] is True
+    assert launch.await_count == (1 if failure == 'unknown_dispatch' else 0)
+    if failure == 'unknown_dispatch':
+        assert receipt['dispatch_state'] == 'unknown_requires_reconciliation'
+    with pytest.raises(FileExistsError):
+        asyncio.run(deferred.score_case(path, job['case'], launch))
+    assert launch.await_count == (1 if failure == 'unknown_dispatch' else 0)
+
+
+def test_score_sigterm_cancels_original_call_and_preserves_claim(batch, monkeypatch, tmp_path):
+    import os
+    import signal
+
+    path, document, job, _, _ = _sealed_deferred_work(batch, tmp_path)
+    _cached_host(batch, monkeypatch, document)
+    cleaned = []
+    async def launch(score_job):
+        batch.write_json(Path(score_job['case_root']) / ('dispatch-' + tuple(score_job['roles'])[1] + '.json'), {})
+        try:
+            os.kill(os.getpid(), signal.SIGTERM)
+            await asyncio.sleep(10)
+        finally:
+            cleaned.append(True)
+            batch.write_json(Path(score_job['case_root']) / 'cleanup.json', dict(cleanup_confirmed=True))
+    monkeypatch.setattr(batch, 'launch_case', launch)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(batch.main(['--config', str(path), '--score', '--case', job['case']]))
+    assert cleaned == [True]
+    receipt = batch.read_json(Path(job['case_root']) / 'score/score-receipt.json')
+    assert receipt['status'] == 'interrupted_requires_reconciliation'
+    assert receipt['external_dispatch'] and receipt['dispatch_state'] == 'known_terminal_failure'
+    assert (Path(job['case_root']) / 'score-claim.json').is_file()
+
+
+@pytest.mark.parametrize('probe_clean', [True, False])
+def test_score_kernel_probe_is_external_dispatch_even_before_environment_start(
+        batch, monkeypatch, tmp_path, probe_clean):
+    path, document, job, deferred, _ = _sealed_deferred_work(batch, tmp_path)
+    _cached_host(batch, monkeypatch, document)
+    async def launch(score_job):
+        batch.write_json(Path(score_job['case_root']) / 'kernel-probe.json', [dict(
+            name='exact-private-probe', status='probe_returned_and_cleaned' if probe_clean else 'probe_cleanup_unconfirmed',
+            dispatched=True, cleanup_confirmed=probe_clean, run_exception='TimeoutExpired')])
+        raise RuntimeError('kernel probe failed')
+    assert asyncio.run(deferred.score_case(path, job['case'], launch)) == 1
+    receipt = batch.read_json(Path(job['case_root']) / 'score/score-receipt.json')
+    assert receipt['external_dispatch'] is True and receipt['environment_dispatches'] == []
+    assert receipt['dispatch_state'] == ('known_terminal_failure' if probe_clean else 'unknown_requires_reconciliation')
+    assert receipt['kernel_probe_dispatches'][0]['name'] == 'exact-private-probe'
+
+
+@pytest.mark.parametrize('collection_status', ['ok', 'failed'])
+def test_regrade_convention_type_observation_is_narrow_and_source_manifest_is_immutable(
+        batch, monkeypatch, tmp_path, collection_status):
+    import shutil
+
+    _, _, job, deferred, seal = _sealed_deferred_work(batch, tmp_path)
+    # The observed manifest change here is an inert input to the adapter. A
+    # real score first validates these bytes against its original seal.
+    seal['manifest'][1]['status'] = collection_status
+    manifest_path = Path(job['result_path']).parent / 'artifacts/manifest.json'
+    original_bytes = manifest_path.read_bytes()
+    artifact_manifest = ModuleType('harbor.models.trial.artifact_manifest')
+    artifact_manifest.ArtifactManifestEntry = SimpleNamespace(model_validate=lambda raw: Record(**raw))
+    monkeypatch.setitem(sys.modules, artifact_manifest.__name__, artifact_manifest)
+    captured = []
+    class RegradeTrial:
+        verifier_timeout_sec = job['verifier_seconds']
+        task = SimpleNamespace(config=SimpleNamespace(artifacts=job['artifacts']))
+        config = SimpleNamespace(artifacts=[])
+        paths = SimpleNamespace(artifacts_dir=tmp_path / 'score/artifacts')
+        def _separate_verifier_session_id(self, key):
+            return tuple(job['roles'])[1]
+        def _artifact_coverage_problems(self, **facts):
+            captured.extend(facts['entries'])
+            return ['original collection failed'] if any(entry.status == 'failed' for entry in facts['entries']) else []
+        def _raise_artifact_coverage_error(self, problems):
+            if problems:
+                raise ValueError(problems[0])
+        def _materialize_empty_artifacts(self, **facts):
+            pass
+    regrade = ModuleType('harbor.trial.regrade')
+    regrade.RegradeTrial = RegradeTrial
+    monkeypatch.setitem(sys.modules, regrade.__name__, regrade)
+    def copy_via_tar(source, destination):
+        if source.is_dir():
+            shutil.copytree(source, destination / source.name)
+        else:
+            shutil.copy2(source, destination / source.name)
+        return []
+    monkeypatch.setattr(sys.modules['harbor.trial.artifact_handler'], 'copy_via_tar', copy_via_tar, raising=False)
+    score_root = tmp_path / 'score-observation'
+    score_root.mkdir()
+    trial = RegradeTrial()
+    deferred.bind_regrade_source(trial, dict(job, source_seal=seal, case_root=str(score_root)))
+    if collection_status == 'failed':
+        with pytest.raises(ValueError, match='collection failed'):
+            trial._validate_artifact_coverage()
+        assert captured[1].type == 'file'
+        assert batch.read_json(score_root / 'replay-manifest-observation.json') == []
+    else:
+        trial._validate_artifact_coverage()
+        assert captured[1].type == 'directory'
+        trial._seed_from_source()
+        assert deferred.artifact_identity(trial.paths.artifacts_dir / 'logs/artifacts') == seal['artifacts'][1]['identity']
+        assert batch.read_json(score_root / 'replay-manifest-observation.json')[0]['source_record_modified'] is False
+    assert seal['manifest'][1]['type'] == 'file'
+    assert manifest_path.read_bytes() == original_bytes
+
+
+def test_installed_harbor_directory_tar_upload_and_tamper_detection(monkeypatch, tmp_path):
+    """Optional SDK transport contract; no Docker, model or provider is used."""
+    import logging
+    import shutil
+
+    handler_module = pytest.importorskip('harbor.trial.artifact_handler')
+    if not hasattr(handler_module, 'ArtifactHandler'):
+        pytest.skip('requires installed Harbor rather than inert mechanical SDK bindings')
+    monkeypatch.syspath_prepend(str(PLUGIN))
+    real_batch = importlib.import_module('harbor_execution.batch')
+    deferred = importlib.import_module('harbor_execution.deferred_verification')
+    config_module = importlib.import_module('harbor.models.trial.config')
+    artifact = config_module.ArtifactConfig(source='/app/delivery')
+    artifacts = tmp_path / 'source/artifacts'
+    directory = handler_module.artifact_host_path(artifacts, artifact)
+    (directory / 'nested').mkdir(parents=True)
+    (directory / 'nested/value.bin').write_bytes(b'exact nested transport\x00')
+    (directory / 'empty').mkdir()
+    expected = deferred.artifact_identity(directory)
+    receiver = tmp_path / 'receiver'
+    destinations = []
+    async def upload_dir(*, source_dir, target_dir):
+        destinations.append(target_dir)
+        shutil.copytree(source_dir, receiver)
+    target = SimpleNamespace(session_id='exact-verifier', empty_dirs=AsyncMock(),
+        upload_dir=upload_dir, upload_file=AsyncMock(), ensure_dirs=AsyncMock())
+    handler = handler_module.ArtifactHandler(artifacts=[artifact], logger=logging.getLogger(__name__))
+    trial = SimpleNamespace(id='original-score', _artifact_handler=handler,
+        _separate_verifier_session_id=lambda key: target.session_id)
+    job = dict(case_root=str(tmp_path), artifacts=[artifact], score=True,
+        source_seal=dict(artifacts=[dict(declaration=artifact.model_dump(mode='json'), identity=expected)]))
+    original_upload = real_batch.bind_artifact_receipt(trial, job)
+    try:
+        asyncio.run(handler.upload_artifacts(target, artifacts,
+            source_artifacts_dir='/logs/artifacts', target_artifacts_dir='/logs/artifacts'))
+        assert destinations == ['/app/delivery']
+        assert deferred.artifact_identity(receiver) == expected
+        assert (receiver / 'nested/value.bin').read_bytes() == b'exact nested transport\x00'
+        assert (receiver / 'empty').is_dir()
+        receipt = real_batch.read_json(tmp_path / 'artifact-upload.json')
+        assert receipt['status'] == 'original_upload_returned'
+        assert receipt['entries'][0]['identity'] == expected
+        (directory / 'nested/value.bin').write_bytes(b'tampered')
+        with pytest.raises(deferred.OriginalChangedError, match='differs before original upload'):
+            asyncio.run(handler.upload_artifacts(target, artifacts,
+                source_artifacts_dir='/logs/artifacts', target_artifacts_dir='/logs/artifacts'))
+        assert destinations == ['/app/delivery']
+        assert (receiver / 'nested/value.bin').read_bytes() == b'exact nested transport\x00'
+    finally:
+        handler.upload_artifacts = original_upload

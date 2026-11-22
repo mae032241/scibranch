@@ -91,12 +91,14 @@ def summarize(job, terminal):
         if isinstance(rewards, dict) and rewards and all(
                 type(value) in (int, float) and math.isfinite(value) for value in rewards.values()):
             row['scientific_reward'] = rewards
-        else:
+        elif not job.get('defer_verification'):
             failures.append(dict(exception_type='MissingOriginalReward', exception_message='No finite original verifier rewards are available.'))
     except (OSError, ValueError, TypeError, AttributeError) as error:
         failures.append(dict(exception_type=type(error).__name__, exception_message=str(error)))
     trial_root = Path(job['result_path']).parent
-    if job['group'] == 'native':
+    if job.get('score'):
+        pass
+    elif job['group'] == 'native':
         try:
             ready = read_json(trial_root / 'agent/native-codex/task-first-ready.json')
             admitted = (isinstance(ready, dict) and re.fullmatch(r'[0-9a-f]{32}', str(ready.get('call_id', '')))
@@ -124,7 +126,7 @@ def summarize(job, terminal):
                 failures.append(dict(exception_type='UsageRecordError', exception_message=str(error)))
     row['infra_exception'] = failures or None
     if not failures:
-        row['status'] = 'graded'
+        row['status'] = 'awaiting_verification' if job.get('defer_verification') else 'graded'
     return row
 
 

@@ -91,6 +91,7 @@ def registered(tmp_path, monkeypatch):
         (metadata / "entry_points.txt").write_text(
             "[scidiscovery.execution_interfaces]\nharbor_execution = harbor_execution.experiments:REGISTRATION\n")
         monkeypatch.syspath_prepend(str(metadata.parent))
+        return metadata.parent
 
 
 def case(tmp_path, registered, extra=None):

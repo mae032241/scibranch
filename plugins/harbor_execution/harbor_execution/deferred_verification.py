@@ -1,0 +1,292 @@
+"""Operator-only seals and once-only replay of explicit Harbor deliveries."""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import sys
+import time
+from types import MethodType, SimpleNamespace
+
+from harbor.models.trial.config import ArtifactConfig, TrialConfig
+from harbor.trial.artifact_handler import artifact_host_path
+from harbor.trial.trial import Trial
+
+from .batch_summary import initial_row, publish_summary, read_json, summarize, write_json
+
+
+class OriginalMissingError(ValueError):
+    pass
+
+
+class OriginalChangedError(ValueError):
+    pass
+
+
+def file_identity(path):
+    path = Path(path)
+    if path.is_symlink():
+        raise OriginalChangedError('original is a symlink: ' + str(path))
+    if path.exists() and not path.is_file():
+        raise OriginalChangedError('original is no longer a regular file: ' + str(path))
+    try:
+        with path.open('rb') as stream:
+            return dict(size_bytes=path.stat().st_size,
+                sha256=hashlib.file_digest(stream, 'sha256').hexdigest())
+    except FileNotFoundError as error:
+        raise OriginalMissingError('original is missing: ' + str(path)) from error
+
+
+def artifact_identity(path):
+    """Hash only this exact declared delivery, including directory membership.
+
+    This is deliberately not source discovery: recursion is confined to one
+    declared artifact. Links and special files are retained as an explicit
+    unscorable observation, never followed into another tree.
+    """
+    path = Path(path)
+    if path.is_symlink():
+        return dict(kind='symlink', scorable=False)
+    if path.is_file():
+        return dict(kind='file', scorable=True, **file_identity(path))
+    if not path.exists():
+        return dict(kind='missing', scorable=False)
+    if not path.is_dir():
+        return dict(kind='special', scorable=False)
+    entries = []
+    def visit(directory):
+        for child in sorted(directory.iterdir()):
+            name = child.relative_to(path).as_posix()
+            if child.is_symlink():
+                entries.append(dict(path=name, kind='symlink'))
+            elif child.is_dir():
+                entries.append(dict(path=name, kind='directory'))
+                visit(child)
+            elif child.is_file():
+                entries.append(dict(path=name, kind='file', **file_identity(child)))
+            else:
+                entries.append(dict(path=name, kind='special'))
+    visit(path)
+    return dict(kind='directory', entries=entries,
+        scorable=all(entry['kind'] in ('file', 'directory') for entry in entries))
+
+
+def declarations(artifacts):
+    result = [ArtifactConfig(source=item) if isinstance(item, str) else item for item in artifacts]
+    if not any(item.source.rstrip('/') == '/logs/artifacts' for item in result):
+        result.append(ArtifactConfig(source='/logs/artifacts'))
+    return result
+
+
+def retained_entries(source, artifacts):
+    return [dict(declaration=artifact.model_dump(mode='json'),
+        retained_path=str(artifact_host_path(source / 'artifacts', artifact)),
+        identity=artifact_identity(artifact_host_path(source / 'artifacts', artifact)))
+        for artifact in declarations(artifacts)]
+
+
+def seal_work(job):
+    root, source = Path(job['case_root']), Path(job['result_path']).parent
+    result = read_json(job['result_path'])
+    call = read_json(root / 'original-call.json')
+    cleanup = read_json(root / 'cleanup.json')
+    if (not result.get('finished_at') or result.get('trial_name') != job['trial_name']
+            or str(result.get('id')) != call['trial_id'] or not cleanup.get('cleanup_confirmed')):
+        raise ValueError('deferred work lacks a completed exact original and confirmed cleanup')
+    if result.get('verifier_result') is not None or not job['config'].verifier.disable:
+        raise ValueError('deferred work unexpectedly ran verification')
+    records = [root / name for name in ('trial.json', 'original-call.json', 'cleanup.json')]
+    records += [source / name for name in ('config.json', 'result.json', 'artifacts/manifest.json')]
+    records.append(Path(job['config'].task.path) / 'task.toml')
+    files = {str(path): file_identity(path) for path in records}
+    for path, digest in job['original_inputs'].items():
+        observed = file_identity(path)
+        if observed['sha256'] != digest:
+            raise OriginalChangedError('original input changed: ' + path)
+        files[path] = observed
+    seal = dict(version=1, original_trial_id=call['trial_id'], original_trial_name=job['trial_name'],
+        batch_config_path=job['batch_config_path'], case=job['case'],
+        work_source_hashes=job['work_source_hashes'],
+        original_result=job['result_path'], original_cleanup=str(root / 'cleanup.json'),
+        files=files, artifacts=retained_entries(source, job['artifacts']),
+        manifest=read_json(source / 'artifacts/manifest.json'),
+        config=json.loads(job['config'].model_dump_json()),
+        roles={session: {**role, 'environment_dir': str(role['environment_dir'])}
+            for session, role in job['roles'].items()},
+        job={key: job[key] for key in ('group', 'case', 'trial_name', 'case_root', 'config_path',
+            'result_path', 'stdout_log', 'max_seconds', 'max_tokens', 'verifier_seconds')})
+    with (root / 'deferred-seal.json').open('x') as stream:
+        json.dump(seal, stream, indent=2)
+    return seal
+
+
+def validate_originals(seal):
+    for path, expected in seal['files'].items():
+        if file_identity(path) != expected:
+            raise OriginalChangedError('original bytes changed: ' + path)
+    for artifact in seal['artifacts']:
+        if artifact_identity(artifact['retained_path']) != artifact['identity']:
+            raise OriginalChangedError('original delivery changed: ' + artifact['retained_path'])
+
+
+def bind_regrade_source(trial, job):
+    """Use Harbor's validation and tar transport on the accepted declared inputs."""
+    from harbor.models.trial.artifact_manifest import ArtifactManifestEntry
+    from harbor.trial.artifact_handler import copy_via_tar
+    from harbor.trial.regrade import RegradeTrial
+
+    if type(trial) is not RegradeTrial or trial.verifier_timeout_sec != job['verifier_seconds']:
+        raise ValueError('expected the exact bounded single-step Harbor regrade')
+    if trial._separate_verifier_session_id('trial') != tuple(job['roles'])[1]:
+        raise ValueError('regrade verifier session differs from the exact cached binding')
+    seal = job['source_seal']
+    source = Path(seal['original_result']).parent
+    entries = [ArtifactManifestEntry.model_validate(item) for item in seal['manifest']]
+    observations = []
+    by_path = {item['retained_path']: item['identity'] for item in seal['artifacts']}
+    for index, entry in enumerate(entries):
+        path = str(source / entry.destination)
+        if (entry.source == '/logs/artifacts' and entry.destination == 'artifacts/logs/artifacts'
+                and entry.status == 'ok' and entry.type == 'file'
+                and by_path.get(path, {}).get('kind') == 'directory'
+                and by_path[path]['scorable']):
+            entries[index] = entry.model_copy(update=dict(type='directory'))
+            observations.append(dict(source=entry.source, destination=entry.destination,
+                recorded_type='file', observed_type='directory', source_record_modified=False))
+    write_json(Path(job['case_root']) / 'replay-manifest-observation.json', observations)
+
+    def validate_coverage(self):
+        problems = self._artifact_coverage_problems(source_artifacts_dir=source / 'artifacts',
+            source_record_dir=source, entries=entries,
+            declared_artifacts=[*self.task.config.artifacts, *self.config.artifacts])
+        self._raise_artifact_coverage_error(problems)
+
+    def seed(self):
+        # Regrade's default copies every agent log and artifact. Only these
+        # explicitly sealed deliveries are verifier inputs; use Harbor's own
+        # sanitized tar copy for them and retain source metadata in its result.
+        for item in seal['artifacts']:
+            artifact = ArtifactConfig(**item['declaration'])
+            original = Path(item['retained_path'])
+            target = artifact_host_path(self.paths.artifacts_dir, artifact)
+            if item['identity']['kind'] == 'missing':
+                continue  # Harbor coverage owns the honest empty/failed decision.
+            if not item['identity']['scorable']:
+                raise ValueError('declared delivery contains unsupported links or special files: ' + artifact.source)
+            if artifact_identity(original) != item['identity']:
+                raise OriginalChangedError('original delivery changed before seeding: ' + str(original))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            refused = copy_via_tar(original, target.parent)
+            if refused or artifact_identity(target) != item['identity']:
+                raise OriginalChangedError('Harbor tar transport did not retain exact declared delivery: ' + artifact.source)
+        self._materialize_empty_artifacts(target_artifacts_dir=self.paths.artifacts_dir,
+            entries=entries, declared_artifacts=[*self.task.config.artifacts, *self.config.artifacts])
+
+    trial._validate_artifact_coverage = MethodType(validate_coverage, trial)
+    trial._seed_from_source = MethodType(seed, trial)
+
+
+async def score_case(config_path, case_id, launch):
+    """One score claim per exact original; no agent/home/framework preflight."""
+    from harbor.models.trial.config import SourceTrialConfig
+    from . import batch
+    from .cached_image import CACHED_COMPOSE, CACHED_COMPOSE_TEXT
+
+    document = read_json(config_path)
+    if document.get('defer_verification') is not True:
+        raise ValueError('--score requires the exact deferred work config')
+    cases = [case for case in document['cases'] if case['id'] == case_id]
+    if len(cases) != 1:
+        raise ValueError('--case must identify exactly one original job')
+    original_root = Path(document['run_root']) / case_id
+    with (original_root / 'score-claim.json').open('x') as stream:
+        json.dump(dict(claimed_at=time.time(), config=str(Path(config_path).resolve()), case=case_id,
+            no_automatic_retry=True, no_automatic_resubmission=True), stream, indent=2)
+    root = original_root / 'score'
+    root.mkdir(mode=0o700, exist_ok=False)
+    receipt = dict(case=case_id, status='claimed_before_validation', external_dispatch=False,
+        original_seal=str(original_root / 'deferred-seal.json'), native_agent_started=False,
+        no_automatic_retry=True, no_automatic_resubmission=True)
+    write_json(root / 'score-receipt.json', receipt)
+    job, terminal = None, None
+    try:
+        seal = read_json(original_root / 'deferred-seal.json')
+        if (seal['batch_config_path'] != str(Path(config_path).resolve()) or seal['case'] != case_id
+                or seal['original_trial_name'] != cases[0]['trial_name']):
+            raise OriginalChangedError('score selection differs from the sealed exact original')
+        validate_originals(seal)
+        original = TrialConfig.model_validate(seal['config'])
+        name = 'score-' + hashlib.sha256((seal['original_trial_id'] + ':' + case_id).encode()).hexdigest()[:24]
+        config = original.model_copy(deep=True, update=dict(trial_name=name, trials_dir=root / 'trials',
+            verifier=original.verifier.model_copy(update=dict(disable=False)),
+            source_trial=SourceTrialConfig(action='regrade', type='local',
+                path=Path(seal['original_result']).parent, trial_id=seal['original_trial_id'])))
+        sessions = (name + '__env', Trial._separate_verifier_session_id(SimpleNamespace(config=config), 'trial'))
+        roles = {session: {**role, 'environment_dir': Path(role['environment_dir'])}
+            for session, role in zip(sessions, seal['roles'].values(), strict=True)}
+        job = dict(seal['job'], case_root=str(root), config_path=str(root / 'trial.json'),
+            result_path=str(root / 'trials' / name / 'result.json'), trial_name=name,
+            config=config, roles=roles, artifacts=[ArtifactConfig(**item['declaration'])
+                for item in seal['artifacts']], source_seal=seal, score=True, defer_verification=False)
+        if (batch.version('harbor') != '0.25.0' or sys.platform != 'linux'
+                or list(batch.DockerEnvironment.runtime().engine) != ['docker']
+                or not shutil.which('docker') or CACHED_COMPOSE.read_text() != CACHED_COMPOSE_TEXT
+                or document['kernel_probe_image'] != batch.DockerEnvironment._EGRESS_CONTROL_KERNEL_PROBE_IMAGE):
+            raise RuntimeError('original Harbor 0.25.0 Linux cached Docker transport is required')
+        for image, identity in ((roles[sessions[1]]['image'], roles[sessions[1]]['image']),
+                (document['sidecar_image'], document['sidecar_image']),
+                (document['kernel_probe_image'], document['kernel_probe_id'])):
+            observed = json.loads(await batch.command(['docker', 'image', 'inspect', image], timeout=15))
+            if len(observed) != 1 or observed[0]['Id'] != identity:
+                raise RuntimeError('cached score image unavailable or changed: ' + image)
+        for session in roles:
+            if any((await batch.project_resources(session)).values()):
+                raise RuntimeError('exact score project requires reconciliation: ' + session)
+        terminal = await launch(job)
+        write_json(root / 'launcher-terminal.json', terminal)
+        validate_originals(seal)
+        row = summarize(job, terminal)
+        receipt.update(status=row['status'], score_result=job['result_path'],
+            original_result=seal['original_result'], original_trial_id=seal['original_trial_id'],
+            scientific_reward=row['scientific_reward'], infra_exception=row['infra_exception'])
+    except BaseException as error:
+        receipt.update(status='original_missing' if isinstance(error, (OriginalMissingError, FileNotFoundError)) else
+            'original_changed' if isinstance(error, OriginalChangedError) else 'unscorable',
+            exception_type=type(error).__name__, exception_message=str(error))
+        row = initial_row(job) if job else dict(case=case_id, status=receipt['status'])
+        row.update(status=receipt['status'], infra_exception=[dict(
+            exception_type=type(error).__name__, exception_message=str(error))])
+        if not isinstance(error, Exception):
+            receipt['status'] = 'interrupted_requires_reconciliation'
+            raise
+    finally:
+        # A dispatch receipt marks the exact call boundary, even if the response
+        # or final cleanup is absent. Such calls must never be submitted again.
+        if job:
+            sessions_dispatched = [session for session in job['roles']
+                if (root / ('dispatch-' + session + '.json')).exists()]
+            probes = read_json(root / 'kernel-probe.json') if (root / 'kernel-probe.json').is_file() else []
+            dispatched_probes = [probe for probe in probes if probe.get('dispatched') is True]
+            cleanup = read_json(root / 'cleanup.json') if (root / 'cleanup.json').is_file() else {}
+            probes_clean = all(probe.get('cleanup_confirmed') is True
+                and probe.get('final_cleanup_confirmed') is not False for probe in dispatched_probes)
+            receipt.update(external_dispatch=bool(sessions_dispatched or dispatched_probes),
+                environment_dispatches=sessions_dispatched,
+                kernel_probe_dispatches=[dict(name=probe['name'], status=probe['status'],
+                    cleanup_confirmed=probe.get('cleanup_confirmed'),
+                    final_cleanup_confirmed=probe.get('final_cleanup_confirmed'),
+                    returncode=probe.get('returncode'), run_exception=probe.get('run_exception'))
+                    for probe in dispatched_probes], cleanup_confirmed=cleanup.get('cleanup_confirmed'))
+            known_failure = probes_clean and (cleanup.get('cleanup_confirmed') is True
+                or (dispatched_probes and not sessions_dispatched))
+            receipt['dispatch_state'] = ('known_terminal' if terminal is not None else
+                'known_terminal_failure' if known_failure else 'unknown_requires_reconciliation'
+                if receipt['external_dispatch'] else 'not_dispatched')
+        receipt['cleanup_path'] = str(root / 'cleanup.json')
+        write_json(root / 'score-receipt.json', receipt)
+    if job:
+        publish_summary(root, [row])
+    write_json(original_root / 'score-summary.json', dict(version=1, cases=[row], receipt=str(root / 'score-receipt.json')))
+    print(json.dumps(receipt, indent=2))
+    return 0 if receipt['status'] == 'graded' else 1

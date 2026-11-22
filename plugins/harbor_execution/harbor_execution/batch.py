@@ -93,6 +93,9 @@ def framework_configuration(document, case, config, template):
 def load_plan(path):
     """Read original bindings once; plan mode has no subprocess or launch effects."""
     document = read_json(path)
+    deferred = document.get('defer_verification', False)
+    if type(deferred) is not bool:
+        raise ValueError('defer_verification must be a boolean')
     profile, budget = document['profile'], document['budget']
     mode = document.get('mode', 'native')
     if (document['version'] != 1 or profile['model'] != 'gpt-6.1-sol'
@@ -184,7 +187,7 @@ def load_plan(path):
             trial_name=name, trials_dir=str(case_root / 'trials'),
             agent=dict(**agent, model_name=profile['model'], skip_model_parsing=True,
                 override_timeout_sec=budget['max_seconds'] + 120),
-            environment=dict(type='docker')))
+            environment=dict(type='docker'), verifier=dict(disable=deferred)))
         contract = framework_configuration(document, case, config, template) if mode == 'framework' else None
         verifier_session = Trial._separate_verifier_session_id(SimpleNamespace(config=config), 'trial')
         if mode == 'framework':
@@ -205,7 +208,11 @@ def load_plan(path):
             config_path=str(case_root / 'trial.json'), result_path=str(case_root / 'trials' / name / 'result.json'),
             stdout_log=str(run_root / 'operator.log'), **budget,
             config=config, roles=roles, artifacts=task.artifacts,
-            verifier_seconds=task.verifier.timeout_sec, framework_contract=contract))
+            verifier_seconds=task.verifier.timeout_sec, framework_contract=contract,
+            defer_verification=deferred, batch_config_path=str(Path(path).resolve()),
+            work_source_hashes=document['source_hashes'],
+            original_inputs={str(Path(path).resolve()): hashlib.sha256(Path(path).read_bytes()).hexdigest(),
+                **{str(task_path / source): digest for source, digest in case['public_source_hashes'].items()}}))
     if not jobs:
         raise ValueError('batch must declare explicit cases')
     return document, jobs
@@ -293,8 +300,17 @@ def bind_artifact_receipt(trial, job):
                 with retained.open('rb') as stream:
                     entry.update(size_bytes=os.fstat(stream.fileno()).st_size,
                         sha256=hashlib.file_digest(stream, 'sha256').hexdigest(), status='retained_regular_file')
+            elif retained.is_dir():
+                entry['status'] = 'retained_directory'
             else:
                 entry['status'] = 'missing' if not retained.exists() else 'not_a_regular_file'
+            if job.get('score'):
+                from .deferred_verification import artifact_identity, OriginalChangedError
+                entry['identity'] = artifact_identity(retained)
+                expected = next(item['identity'] for item in job['source_seal']['artifacts']
+                    if item['declaration'] == artifact.model_dump(mode='json'))
+                if entry['identity'] != expected:
+                    raise OriginalChangedError('seeded delivery differs before original upload: ' + artifact.source)
             entries.append(entry)
         receipt = dict(trial_id=str(trial.id), target_session=verifier_session,
             status='claimed_before_original_upload', entries=entries, receiver_hash_checked=False)
@@ -328,6 +344,8 @@ async def launch_case(job):
     publish = lambda value: write_json(root / 'cached-image-bindings.json', value)
     async def start(environment, force_build):
         session = environment.session_id
+        if job.get('score') and session != tuple(roles)[1]:
+            raise RuntimeError('deferred scoring permits only the exact separate verifier')
         if session not in roles or id(environment) in owned:
             raise RuntimeError('unbound or repeated environment start; reconcile without retry')
         for pending in roles.keys() - {item.session_id for item in owned.values()}:
@@ -351,15 +369,19 @@ async def launch_case(job):
         with cached_constructor_identity(roles, probe_records=probes,
                 publish_probe=lambda value: write_json(root / 'kernel-probe.json', value)):
             trial = await Trial.create(config)
-            if (trial.agent_environment.session_id != next(iter(roles))
+            if not job.get('score') and (trial.agent_environment.session_id != next(iter(roles))
                     or trial.agent_timeout_sec != config.agent.override_timeout_sec):
                 raise RuntimeError('actual Harbor environment identity or budget differs')
-            if job['group'] == 'framework':
+            if job.get('score'):
+                from .deferred_verification import bind_regrade_source
+                bind_regrade_source(trial, job)
+            elif job['group'] == 'framework':
                 validate_runtime_contract(trial, sessions=tuple(roles),
                     harbor_seconds=config.agent.override_timeout_sec, verifier_seconds=job['verifier_seconds'])
             write_json(root / 'original-call.json', dict(trial_id=str(trial.id), trial_name=job['trial_name'],
                 result_path=str(trial.paths.result_path), status='claimed_before_Trial.run',
-                artifact_declarations=job['artifacts'], verifier_seconds=job['verifier_seconds']))
+                artifact_declarations=[item if isinstance(item, str) else item.model_dump(mode='json')
+                    for item in job['artifacts']], verifier_seconds=job['verifier_seconds']))
             original_upload = bind_artifact_receipt(trial, job)
             result = await trial.run()
     except BaseException as error:
@@ -403,6 +425,13 @@ async def launch_case(job):
                 caught.cleanup_confirmed = True
             except AttributeError:
                 pass
+    if job.get('defer_verification') and not job.get('score'):
+        from .deferred_verification import seal_work
+        try:
+            seal_work(job)
+        except Exception as error:
+            error.cleanup_confirmed = True
+            raise
     return dict(returncode=0 if result is not None else None, runner_seconds=time.monotonic() - started,
                 outer_interrupted=False)
 
@@ -417,7 +446,21 @@ async def main(argv=None):
     parser.add_argument('--config', required=True, type=Path)
     parser.add_argument('--plan', action='store_true')
     parser.add_argument('--check', action='store_true')
+    parser.add_argument('--score', action='store_true')
+    parser.add_argument('--case', help='exact case ID for a single deferred score call')
     args = parser.parse_args(argv)
+    if args.score:
+        if args.plan or args.check or not args.case:
+            parser.error('--score requires --case and cannot combine with --plan or --check')
+        from .deferred_verification import score_case
+        loop, current = asyncio.get_running_loop(), asyncio.current_task()
+        loop.add_signal_handler(signal.SIGTERM, current.cancel)
+        try:
+            return await score_case(args.config, args.case, launch_case)
+        finally:
+            loop.remove_signal_handler(signal.SIGTERM)
+    if args.case:
+        parser.error('--case requires --score; prepare a one-case work config for concurrent processes')
     document, jobs = load_plan(args.config)
     if args.plan:
         print(json.dumps(dict(profile=document['profile'], budget=document['budget'],
@@ -488,7 +531,7 @@ async def main(argv=None):
             print('Completed ' + job['case'] + ': ' + row['status'], flush=True)
     finally:
         loop.remove_signal_handler(signal.SIGTERM)
-    return 0 if all(item['status'] == 'graded' for item in rows) else 1
+    return 0 if all(item['status'] in ('graded', 'awaiting_verification') for item in rows) else 1
 
 
 if __name__ == '__main__':
