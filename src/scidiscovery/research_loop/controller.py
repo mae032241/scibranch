@@ -25,6 +25,7 @@ _DEFAULT_SUPERVISION_POLICY = object()
 
 def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str], *,
             max_tokens: int | None, max_seconds: float | None, max_steps: int,
+            wall_deadline: dict | None = None,
             model: str, reasoning_effort: str, service_tier: str = "default",
             max_output_item_bytes: int | None = None,
             max_output_total_bytes: int | None = None,
@@ -119,6 +120,11 @@ def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str],
         raise ValueError("max_seconds must be positive and finite")
     if (max_tokens is None or max_seconds is None) and node_budget_policy is None:
         raise ValueError('Unlimited global budgets require explicit finite all-role budget.node_targets')
+    wall_deadline = budget.wall_deadline_policy(wall_deadline)
+    if _existing_settings is not None and wall_deadline != _existing_settings.get('wall_deadline'):
+        raise ValueError('wall_deadline is immutable for an existing research instance')
+    if wall_deadline is not None and max_seconds is None:
+        raise ValueError('wall_deadline requires a finite max_seconds budget')
     storage_context = storage.Deadline(65 if max_seconds is None else max_seconds)
     from . import project_layout
     if (_existing_settings is not None and _existing_settings.get('project') is None
@@ -308,8 +314,11 @@ def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str],
         max_output_item_bytes=max_output_item_bytes,
         max_output_total_bytes=max_output_total_bytes,
         storage_policy=storage_limits)
+    if wall_deadline is not None:
+        settings['wall_deadline'] = wall_deadline
     if _existing_settings is None:
-        settings['active_waiting_policy'] = 'excluded'
+        if wall_deadline is None:
+            settings['active_waiting_policy'] = 'excluded'
     else:
         # Operational edits retain the original accounting interpretation,
         # including absent legacy markers. They cannot refund consumed time.

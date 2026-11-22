@@ -41,6 +41,34 @@ def clock_stamp():
                 boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip())
 
 
+def wall_deadline_policy(value):
+    """Validate an absolute Linux boot-clock cutoff without creating a clock."""
+    if value is None:
+        return None
+    try:
+        cutoff = value.get('at_boottime') if isinstance(value, dict) else None
+        finite = type(cutoff) in (int, float) and math.isfinite(cutoff) and cutoff > 0
+    except OverflowError:
+        finite = False
+    if (not isinstance(value, dict) or set(value) != {'boot_id', 'at_boottime'}
+            or not isinstance(value.get('boot_id'), str) or not value['boot_id'].strip()
+            or value['boot_id'] != value['boot_id'].strip()
+            or not finite):
+        raise ValueError('wall_deadline requires an original boot_id and positive finite at_boottime')
+    return dict(value)
+
+
+def _seconds_remaining(settings, limit, consumed, now):
+    remaining = budget_limits.remaining(limit, consumed)
+    deadline = wall_deadline_policy(settings.get('wall_deadline'))
+    if deadline is None:
+        return remaining
+    now = clock_stamp() if now is None else now
+    wall_remaining = (max(0., deadline['at_boottime'] - now['at_boottime'])
+        if deadline['boot_id'] == now['boot_id'] else 0.)
+    return budget_limits.minimum(remaining, wall_remaining)
+
+
 def waiting_is_free(settings):
     """Consume the frozen policy; an absent marker retains historical charges."""
     if 'active_waiting_policy' in settings and settings['active_waiting_policy'] != 'excluded':
@@ -933,10 +961,11 @@ def _snapshot(root, settings, events, *, sample_stamp=None):
         consumed = consumed_seconds(settings, durations, elapsed)
         return dict(state['ceilings'], original_max_steps=settings['max_steps'], time_budget_basis=clock['basis'],
             waiting_consumes_budget=not waiting_is_free(settings),
+            **(dict(wall_deadline_bounded=True) if settings.get('wall_deadline') is not None else {}),
             advance_seconds=durations['advance'], waiting_seconds=durations['waiting'],
             paused_seconds=durations['paused'], unclassified_seconds=durations['unclassified'],
             elapsed_seconds=elapsed, consumed_seconds=consumed,
-            seconds_remaining=budget_limits.remaining(state['ceilings']['max_seconds'], consumed), clock_phase=phase,
+            seconds_remaining=_seconds_remaining(settings, state['ceilings']['max_seconds'], consumed, now), clock_phase=phase,
             ledger_events=state['seq'], historical_time='unknown_before_ledger' if clock['basis'] == 'elapsed'
                 else 'recorded_active_with_unmeasured_paused_gap' if clock['bridged'] else 'recorded',
             **(dict(unmeasured_paused_gap=True) if clock['bridged'] else {}),
@@ -966,8 +995,9 @@ def _snapshot(root, settings, events, *, sample_stamp=None):
     consumed = consumed_seconds(settings, durations, elapsed)
     return dict(**limits, max_steps=max_steps, original_max_steps=settings['max_steps'], time_budget_basis=basis, advance_seconds=advance, waiting_seconds=waiting,
                 waiting_consumes_budget=not waiting_is_free(settings),
+                **(dict(wall_deadline_bounded=True) if settings.get('wall_deadline') is not None else {}),
                 paused_seconds=paused, unclassified_seconds=unclassified, elapsed_seconds=elapsed, consumed_seconds=consumed,
-                seconds_remaining=budget_limits.remaining(limits['max_seconds'], consumed), clock_phase=phase,
+                seconds_remaining=_seconds_remaining(settings, limits['max_seconds'], consumed, now), clock_phase=phase,
                 ledger_events=len(events), historical_time='unknown_before_ledger' if basis == 'elapsed' else
                 'recorded_active_with_unmeasured_paused_gap' if bridged else 'recorded',
                 **(dict(unmeasured_paused_gap=True) if bridged else {}),
@@ -982,7 +1012,7 @@ def status_snapshot(root):
     """
     root = Path(root)
     settings = contracts.settings(root)
-    if settings.get('time_budget_basis', 'elapsed') != 'active':
+    if settings.get('time_budget_basis', 'elapsed') != 'active' or settings.get('wall_deadline') is not None:
         return snapshot(root, settings)
     events, _ = _events(root)
     phase = events.state['clock']['phase']
@@ -1391,6 +1421,15 @@ def prelaunch_budget_reason(root, step, record):
     return outcome['stop_reason']
 
 
+def cleaned_wall_stop(settings, job, outcome):
+    """Recognize a stopped original under its frozen opt-in research clock."""
+    return (wall_deadline_policy(settings.get('wall_deadline')) is not None
+        and job.get('purpose') != 'closeout' and not job.get('final_only') and not job.get('final_report')
+        and outcome.get('stop_reason') == 'wall_limit' and outcome.get('native_started') is True
+        and type(outcome.get('returncode')) is int
+        and outcome.get('cleanup') == 'observed_group_cleaned')
+
+
 def stopped_report_original(root, step):
     """Bind a cleaned stopped native task; its scientific output stays unqualified."""
     job_path = Path(root) / 'jobs' / f'{step:03d}.json'
@@ -1446,20 +1485,25 @@ def _validate_stopped_report(root, value):
     if any('/' in name for name in value['records']):
         from . import continuation, execution
         chain = execution.records(root, value['step'])
-        if (len(chain) < 2 or value['records'] != _stopped_chain_records(record, chain)
-                or prelaunch_budget_reason(root, value['step'], chain[-1]) is None):
-            raise ValueError('Final report requires the exact accepted chain and pre-submission budget refusal')
+        if len(chain) < 2 or value['records'] != _stopped_chain_records(record, chain):
+            raise ValueError('Final report requires the exact accepted chain and budget stop')
+        from . import configuration_updates
+        final_outcome = contracts.read(contracts.regular(chain[-1] / 'native-outcome.json'))
+        if (prelaunch_budget_reason(root, value['step'], chain[-1]) is None
+                and not cleaned_wall_stop(configuration_updates.for_job(root, job), job, final_outcome)):
+            raise ValueError('Final report requires a pre-submission refusal or cleaned original wall stop')
         continuation.validate_repair_chain(root, value['step'], chain)
         continuation.validate_fragment_chain(root, value['step'], chain)
-        # Prior accepted work remains consumed. The last refusal has no new
-        # invocation report; only its predecessor reports can supply this cost.
+        # The last accepted anchor retains its predecessors' exact cost. A
+        # running final attempt keeps its own additional consumption report.
         last = contracts.read(chain[-1] / 'native-intent.json')
         tokens, seconds = _attempt_consumption(root, job, chain[:-1],
             automatic_successor=last if last.get('continuation_kind') == 'automatic_recovery' else None,
             operator_successor=last if last.get('continuation_kind') == 'operator_resume' else None,
             reentry_successor=last if last.get('continuation_kind')=='reentry' else None)
         anchor = last.get('budget_slice') or {}
-        if anchor.get('previous_tokens') != tokens or anchor.get('previous_seconds') != seconds:
+        if (last.get('task_ref') != value['job_ref'] or anchor.get('task_ref') != value['job_ref']
+                or anchor.get('previous_tokens') != tokens or anchor.get('previous_seconds') != seconds):
             raise ValueError('Stopped continuation changed its consumed original budget')
         for prior in chain[:-1]:
             if not (prior / 'native-outcome.json').exists():
@@ -2690,6 +2734,9 @@ def action_outcome(root, intent, result):
 
 def exploration_stop(root, job, limits):
     node_mode(root)
+    if (limits.get('wall_deadline_bounded') is True and budget_limits.reached(limits['seconds_remaining'])
+            and job.get('purpose') != 'closeout' and not job.get('final_only') and not job.get('final_report')):
+        return 'wall_limit'
     return None
 
 
@@ -2770,6 +2817,7 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
     ordinary=not (delivery_review.scope(job) is not None or author or final_return is not None or job.get('formal_review') or closeout
         or job.get('final_report') or job.get('final_only') or intent.get('output_repair') or intent.get('work_repair'))
     ordinary_w=budget_notice.ordinary_worker(job,intent,author=author,final_return=final_return is not None)
+    wall_worker=ordinary_w and settings.get('wall_deadline') is not None
     followup_tokens={}
     if ordinary:
         for role in ('W','A') if job['role']=='H' else ():
@@ -2863,7 +2911,8 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
     for dimension,used,target,shared_reached,shared_risk in (
             ('time',duration,targets['max_seconds'] if targets else None,budget_limits.reached(shared_seconds),
                 shared_seconds is not None and limits['max_seconds'] is not None
-                    and shared_seconds<.1*limits['max_seconds']),
+                    and (shared_seconds<=.1*limits['max_seconds'] if wall_worker
+                         else shared_seconds<.1*limits['max_seconds'])),
             ('token',consumed,targets['max_observed_tokens'] if targets else None,budget_limits.reached(remaining),
                 (remaining is not None and limits['max_tokens'] is not None
                     and remaining<=.1*limits['max_tokens']) if ordinary_w else
@@ -2875,7 +2924,8 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
             shared_expired=dimension=='time' and budget_limits.reached(shared_seconds),
             shared_exhausted=budget_limits.reached(remaining) or budget_limits.reached(shared_seconds),
             followup_tokens=followup_tokens if dimension=='token' else None,
-            author=author,final_return=final_return is not None)
+            author=author,final_return=final_return is not None,
+            wall_deadline=wall_worker)
         if notice is not None:notices[dimension]=notice
     progress_notice=budget_notice.worker_progress_notice(job,intent,active_seconds=duration,
         target_seconds=targets['max_seconds'] if targets else None,

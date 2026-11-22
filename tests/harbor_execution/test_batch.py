@@ -198,11 +198,37 @@ def test_plan_uses_maintained_two_mode_dependencies_and_original_resources(batch
     assert all(role['declared_config'] == role['original_config'] for role in jobs[0]['roles'].values())
     assert document['profile']['reasoning_effort'] == 'high'
     if mode == 'native':
+        assert 'closeout_seconds' not in config.agent.kwargs
         assert config.agent.kwargs['command_mode'] == 'shell'
         assert config.agent.kwargs['ephemeral'] is True
     else:
+        assert config.agent.kwargs['closeout_seconds'] == 600
+        assert jobs[0]['framework_contract']['budget']['max_seconds'] == 1200
+        assert jobs[0]['framework_contract']['runtime_total_seconds'] == 1800
         assert config.agent.kwargs['config_template_text'] == template.read_text()
         assert jobs[0]['framework_contract']['permissions']['effective'] == document['profile']['native_permissions']
+    batch.Trial.create.assert_not_awaited()
+
+
+def test_framework_plan_splits_original_total_wall_without_changing_template_pin(batch, tmp_path):
+    path, template = _document(tmp_path)
+    template.write_text(template.read_text().replace('max_seconds = 1800', 'max_seconds = 5400')
+        .replace('max_seconds = 300', 'max_seconds = 1800'))
+    original = template.read_bytes()
+    document = json.loads(path.read_text())
+    document['budget']['max_seconds'] = 5400
+    document['source_hashes'][str(template)] = hashlib.sha256(original).hexdigest()
+    path.write_text(json.dumps(document))
+    _, jobs = batch.load_plan(path)
+    job = jobs[0]
+    assert job['max_seconds'] == 5400
+    assert job['config'].agent.override_timeout_sec == 5520
+    assert job['config'].agent.kwargs['config_template_text'].encode() == original
+    assert template.read_bytes() == original
+    assert job['framework_contract']['budget']['max_seconds'] == 4800
+    assert job['framework_contract']['closeout_a_seconds'] == 405
+    assert job['framework_contract']['profile'] == {
+        key: document['profile'][key] for key in ('model', 'reasoning_effort', 'service_tier')}
     batch.Trial.create.assert_not_awaited()
 
 

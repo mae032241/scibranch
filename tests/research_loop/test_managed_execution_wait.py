@@ -323,7 +323,7 @@ def run_cli(root,*,on_wait=None):
 
 
 def standard_instance(tmp_path,monkeypatch,*,wake='default',adaptive_batches=2,same_focus=False,
-        repeat_output_repair=False,temporary_wake_failure=False,seconds=120,node_seconds=20):
+        repeat_output_repair=False,temporary_wake_failure=False,seconds=120,node_seconds=20,wall_deadline=None):
     """Use the real prepare CLI and its standard Codex defaulting path."""
     public=tmp_path/'public';public.mkdir()
     objective=public/'objective.md';objective.write_text('Read the same original managed result and retain its limitations.')
@@ -352,6 +352,22 @@ def standard_instance(tmp_path,monkeypatch,*,wake='default',adaptive_batches=2,s
                 initial_backoff_seconds=0,max_backoff_seconds=0,max_wait_seconds=0,jitter_fraction=0)
         path=tmp_path/'resume.json';c.write(path,policy)
         arguments+=['--worker-resume-policy',str(path)]
+    if wall_deadline is not None:
+        assert wake=='default' and not temporary_wake_failure
+        def toml(value):
+            if isinstance(value,dict):return '{ '+', '.join(key+' = '+toml(item) for key,item in value.items())+' }'
+            if isinstance(value,list):return '['+', '.join(toml(item) for item in value)+']'
+            if isinstance(value,bool):return str(value).lower()
+            return json.dumps(value)
+        declaration=tmp_path/'research.toml'
+        tables=dict(research=dict(root=str(root),objective=str(objective),public_root=str(public)),
+            agent=dict(launcher=launcher,model='no-model',reasoning_effort='high'),
+            budget=dict(max_tokens=1000,max_seconds=seconds,max_steps=7,wall_deadline=wall_deadline,
+                node_targets=c.read(nodes)),
+            executor=dict(mode='local',config=c.read(selection)))
+        declaration.write_text('version = 1\n'+''.join('['+name+']\n'+
+            ''.join(key+' = '+toml(value)+'\n' for key,value in table.items()) for name,table in tables.items()))
+        arguments=['prepare','--config',str(declaration)]
     prepared=subprocess.run([sys.executable,'-m','scidiscovery.research_loop.cli',*arguments],
         capture_output=True,text=True,timeout=15)
     assert prepared.returncode==0,(prepared.stdout,prepared.stderr)
@@ -956,3 +972,40 @@ def test_wait_gate_never_converts_uncertain_native_facts_to_free_waiting(tmp_pat
     managed_wait.before_seal(root,job,record,inventory=inventory)
     assert not (record/'execution-wait.json').exists() and not (record/'checkpoint.json').exists()
     assert len(e.Records(config).calls())==1
+
+
+@pytest.mark.parametrize('terminal',[False,True])
+def test_wall_wait_exhaustion_seals_original_and_reaches_protected_final(
+        tmp_path,composed_registry,monkeypatch,terminal):
+    from scidiscovery.research_loop import checkpoint, runtime
+    stamp=budget.clock_stamp()
+    deadline=dict(boot_id=stamp['boot_id'],at_boottime=stamp['at_boottime']+120.)
+    root,_=standard_instance(tmp_path,monkeypatch,adaptive_batches=1,wall_deadline=deadline)
+    config,call=stop_at_waiting(root)
+    record=execution.origin(root,1);directory=e.Records(config).directory(call)
+    originals={path:path.read_bytes() for path in (
+        root/'settings.json',record/'native-intent.json',record/'native-outcome.json',
+        record/'science-output.json',directory/'accepted.json',directory/'submission.json')}
+    if terminal:e.load(config).complete(call)
+    stamp=budget.clock_stamp();stamp['at_boottime']=deadline['at_boottime']+1.
+    monkeypatch.setattr(budget,'clock_stamp',lambda:dict(stamp))
+    start=runtime.start;roles=[]
+    def final_start(selected,step,*args,**kwargs):
+        job=c.read(selected/'jobs'/f'{step:03d}.json')
+        assert job['role']=='A' and job.get('final_only') is True
+        roles.append(job['role'])
+        return start(selected,step,*args,**kwargs)
+    monkeypatch.setattr(runtime,'start',final_start)
+    result=controller.run(root)
+    assert result['status']!='waiting_execution',result
+    ended=checkpoint.stage_end(root,c.read(root/'jobs/001.json'),record)
+    assert ended['reason']==('managed_execution_terminal_wake_deadline' if terminal else 'managed_execution_wait_deadline')
+    assert (record/'result-identity.json').exists()
+    fact=c.read(root/c.read(record/'result-identity.json')['observations']['path'])['managed_calls'][0]
+    assert fact['call_id']==call
+    assert bool(fact.get('observation')) is terminal
+    assert budget.closeout_state(root)['begin']['mode']=='final'
+    assert c.read(root/'jobs/002.json')['final_only'] is True and roles==['A']
+    assert len(execution.records(root,1))==1 and len(e.Records(config).calls())==1
+    assert (c.workspace(root,1)/'work/launches').read_text()=='exec\n'
+    assert {path:path.read_bytes() for path in originals}==originals

@@ -1,11 +1,14 @@
 """Backend-neutral native stop facts survive the owner, recovery and UI seams."""
 import json
+from pathlib import Path
+import time
 
 import pytest
 
-from scidiscovery.research_loop import (accepted_budget, backends, contracts as c, native,
+from scidiscovery.research_loop import (accepted_budget, backends, budget, contracts as c, controller, execution, native,
     native_recovery, native_usage, ui_errors, ui_saved_status)
 from test_actionable_control_errors import completed_node, snapshot, summary
+from test_composed_execution_results import composed_registry
 from test_execution_authority import prepare
 from test_instance_ui import session
 from test_native_transport_stall import _scene, _transport_guard
@@ -110,3 +113,96 @@ def test_owner_retains_neutral_process_diagnosis_usage_and_same_original(tmp_pat
     assert outcome['budget_slice']['observed_tokens']==23
     assert (record/'native-intent.json').read_bytes()==original
     assert not (record/'continuations').exists()
+
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize('reported',[False,True])
+def test_running_wall_cutoff_cleans_exact_original_before_protected_final(tmp_path,monkeypatch,reported):
+    from scidiscovery.research_loop import continuation, runtime
+    prepare_original=controller.prepare
+    launcher_source="""import json,os,sys,time
+json.loads(sys.stdin.read())
+if os.environ['THIN_HWA_ROLE']!='A':
+ if REPORTED:print(json.dumps(dict(type='usage',usage=dict(input_tokens=19,cached_input_tokens=2,output_tokens=4))),flush=True)
+ time.sleep(60)
+else:
+ print(json.dumps(dict(type='session',session_id='fixture-protected-final')),flush=True)
+ payload=dict(summary='Retained interrupted original',scientific_result='Original work stopped at the research wall cutoff.',limitations=['No verified scientific output from the interrupted original.'],implementation_selection=None,candidate_recommendation=None,next_action='finish',route_reason='No qualified scientific delivery.',final_coverage=[])
+ print(json.dumps(dict(type='result',result=payload)),flush=True)
+ print(json.dumps(dict(type='completed',usage=dict(input_tokens=11,cached_input_tokens=0,output_tokens=3))),flush=True)
+"""
+    def prepare_wall(*args,**kwargs):
+        stamp=budget.clock_stamp()
+        kwargs['wall_deadline']=dict(boot_id=stamp['boot_id'],at_boottime=stamp['at_boottime']+5.)
+        Path(args[3][1]).write_text('REPORTED='+repr(reported)+'\n'+launcher_source)
+        return prepare_original(*args,**kwargs)
+    with monkeypatch.context() as preparation:
+        preparation.setattr(controller,'prepare',prepare_wall)
+        root,record=_scene(tmp_path,monkeypatch,'blocked')
+    original=(record/'native-intent.json').read_bytes()
+    started=time.monotonic()
+    with _transport_guard(),pytest.raises(RuntimeError,match='not a verified terminal result'):
+        native.run_native(root,1)
+    assert time.monotonic()-started<12.
+    outcome=c.read(record/'native-outcome.json')
+    assert budget.cleaned_wall_stop(c.settings(root),c.read(root/'jobs/001.json'),outcome)
+    assert outcome['terminal_observed'] is False and outcome['metering']['coverage']=='unknown'
+    assert not runtime.process_matches(c.read(record/'native-process.json'),execution.identity(root,1))
+    assert (record/'native-intent.json').read_bytes()==original
+    if reported:assert c.read(record/'usage.json')==dict(input_tokens=19,cached_input_tokens=2,output_tokens=4)
+    def no_recovery(*args,**kwargs):pytest.fail('Cleaned wall stop must precede automatic recovery')
+    with monkeypatch.context() as stopped:
+        stopped.setattr(continuation,'automatic_decision',no_recovery)
+        with pytest.raises(budget.NodeBudgetUnavailable,match='wall_limit'):
+            native.wait_native(root,1)
+    stopped=budget.stopped_report_original(root,1)
+    assert stopped['step']==1 and not (record/'result-identity.json').exists()
+    with _transport_guard():
+        result=controller._start_budget_closeout(root,0,1,'H','wall_limit')
+    assert result.get('reason')!='original_execution_unresolved',result
+    assert c.read(root/'jobs/002.json')['final_only'] is True
+    final_outcome=c.read(execution.record(root,2)/'native-outcome.json')
+    assert final_outcome['native_started'] is True and final_outcome['final_a_completion']
+    assert len(execution.records(root,1))==1 and not (record/'continuations').exists()
+
+
+@pytest.mark.process_e2e
+def test_running_wall_continuation_retains_predecessor_cost_for_protected_final(
+        tmp_path,monkeypatch,composed_registry):
+    import test_managed_execution_wait as wait_fixture
+    from scidiscovery.research_loop import experiments as e
+    source=wait_fixture.LAUNCHER
+    marker=" else:\n  assert (app_server or fresh_wake"
+    assert marker in source
+    monkeypatch.setattr(wait_fixture,'LAUNCHER',source.replace(marker,
+        " else:\n  time.sleep(60)\n  assert (app_server or fresh_wake",1))
+    stamp=budget.clock_stamp()
+    deadline=dict(boot_id=stamp['boot_id'],at_boottime=stamp['at_boottime']+8.)
+    root,_=wait_fixture.standard_instance(tmp_path,monkeypatch,adaptive_batches=1,wall_deadline=deadline)
+    config,call=wait_fixture.stop_at_waiting(root)
+    e.load(config).complete(call)
+    origin=execution.origin(root,1)
+    first_originals={path:path.read_bytes() for path in (
+        origin/'native-intent.json',origin/'native-outcome.json',origin/'science-output.json')}
+    with _transport_guard(20):result=controller.run(root)
+    assert result.get('reason')!='original_execution_unresolved',result
+    chain=execution.records(root,1)
+    assert len(chain)==2
+    last=c.read(chain[-1]/'native-intent.json')
+    assert last['continuation_kind']=='execution_wake'
+    outcome=c.read(chain[-1]/'native-outcome.json')
+    assert budget.cleaned_wall_stop(c.settings(root),c.read(root/'jobs/001.json'),outcome)
+    assert outcome['metering']['coverage']=='unknown' and outcome['terminal_observed'] is False
+    stopped=budget.stopped_report_original(root,1)
+    assert any(name.startswith('continuations/001/') for name in stopped['records'])
+    assert c.read(root/'jobs/002.json')['final_only'] is True
+    assert c.read(execution.record(root,2)/'native-outcome.json')['final_a_completion']
+    assert len(e.Records(config).calls())==1
+    assert {path:path.read_bytes() for path in first_originals}==first_originals
+    consumption=budget._attempt_consumption
+    def changed_predecessor(*args,**kwargs):
+        tokens,seconds=consumption(*args,**kwargs)
+        return tokens+1,seconds
+    monkeypatch.setattr(budget,'_attempt_consumption',changed_predecessor)
+    with pytest.raises(ValueError,match='consumed original budget'):
+        budget._validate_stopped_report(root,stopped)

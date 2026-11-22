@@ -28,7 +28,7 @@ def assert_a_instruction_retains_advisory_scope(text):
 def advice(tmp_path, monkeypatch):
     def make(*, node=True, delivery=False, node_tokens=100, role='H',
             role_targets=None, thinking_target=None, max_tokens=1000, max_seconds=120,
-            fragment_policy=None):
+            fragment_policy=None, wall=False):
         public=tmp_path/'public';public.mkdir();objective=public/'objective.md';objective.write_text('Bounded scientific question.')
         root=tmp_path/'instance'
         reserve=(dict(closeout_a=dict(max_observed_tokens=10,max_seconds=1),inflight_tokens=5,
@@ -46,6 +46,8 @@ def advice(tmp_path, monkeypatch):
             launcher=[str(executable)]
         controller.prepare(root,objective,public,launcher,max_tokens=max_tokens,max_seconds=max_seconds,max_steps=6,
             model='fixture',reasoning_effort='high',search_policy=None,node_budget_mode='soft',
+            wall_deadline=(dict(boot_id=budget.clock_stamp()['boot_id'],
+                at_boottime=budget.clock_stamp()['at_boottime']+120.) if wall else None),
             node_budget_policy=(role_targets or policy(tokens=node_tokens,seconds=30)) if node else None,delivery_policy=reserve,
             role_budget_policy=dict(version=1,min_w_share=.65,max_thinking_share=.35,
                 thinking_node_target_tokens=thinking_target) if thinking_target is not None else None,
@@ -524,3 +526,23 @@ def test_ordinary_worker_prompt_does_not_describe_node_soft_targets(advice):
         backend_name='codex',instruction_transport='developer')
     assert 'Budget targets are advisory' not in prompt and 'Follow-up targets' not in prompt
     assert 'The original limits and permissions apply.' in prompt
+
+
+@pytest.mark.parametrize('wall,role,remaining,repair,expected',[
+    (True,'W',12.,False,True), (True,'W',12.01,False,False),
+    (True,'W',11.99,False,True), (False,'W',12.,False,False),
+    (False,'W',11.99,False,False), (True,'A',12.,False,False),
+    (False,'A',12.,False,False), (True,'A',11.99,False,True),
+    (True,'W',12.,True,False),
+])
+def test_inclusive_ten_percent_time_advice_is_only_for_wall_ordinary_w(
+        advice,wall,role,remaining,repair,expected):
+    _,_,intent,limits,_,_,publish=advice(role=role,wall=wall)
+    limits['seconds_remaining']=remaining
+    if repair:intent['output_repair']=True
+    hint=publish()
+    alert=hint.get('closeout_notices',{}).get('time')
+    assert (alert is not None) is expected
+    if alert and role=='W':
+        assert alert==dict(cause='shared',text=budget_notice.WORKER_SHARED_TIME_NEAR_TEXT)
+        assert budget_notice.published_notices(hint)['time']==alert

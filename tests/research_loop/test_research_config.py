@@ -674,3 +674,39 @@ def test_launcher_declaration_preserves_invoked_symlink_identity(tmp_path):
     options=research_config.from_document(document,base=tmp_path)
     assert options['launcher']==[str(invoked),'literal-argument']
     assert invoked.resolve()==target
+
+
+def test_wall_deadline_roundtrip_and_revision_immutability(tmp_path):
+    import copy
+    from scidiscovery.research_loop import budget, configuration_updates
+    deadline=dict(boot_id=budget.clock_stamp()['boot_id'],at_boottime=12345.5)
+    config=declaration(tmp_path,'wall_deadline = { boot_id = '+json.dumps(deadline['boot_id'])+
+        ', at_boottime = '+str(deadline['at_boottime'])+' }\n')
+    research_config.prepare(config)
+    root=tmp_path/'instance';frozen=c.settings(root)
+    assert frozen['wall_deadline']==deadline and 'active_waiting_policy' not in frozen
+    document=research_config.to_document(root)
+    assert document['budget']['wall_deadline']==deadline
+    assert research_config.from_document(document,base=tmp_path)['wall_deadline']==deadline
+    for change in ('remove','boot','extend'):
+        changed=copy.deepcopy(document)
+        if change=='remove':changed['budget'].pop('wall_deadline')
+        elif change=='boot':changed['budget']['wall_deadline']['boot_id']='other-boot'
+        else:changed['budget']['wall_deadline']['at_boottime']+=1
+        with pytest.raises(ValueError,match='wall_deadline is immutable'):
+            configuration_updates.submit(root,changed,expected_revision=0)
+    changed=copy.deepcopy(document);changed['agent']['model']='new-model'
+    configuration_updates.submit(root,changed,expected_revision=0)
+    assert configuration_updates.editable(root)['wall_deadline']==deadline
+    assert c.settings(root)==frozen
+
+
+@pytest.mark.parametrize('deadline',[{},dict(boot_id='',at_boottime=1),dict(boot_id='boot',at_boottime=0),
+    dict(boot_id='boot',at_boottime=float('inf')),dict(boot_id='boot',at_boottime=True),
+    dict(boot_id='boot',at_boottime=10**500),
+    dict(boot_id='boot',at_boottime=1,at_unix=123)])
+def test_wall_deadline_rejects_invalid_tuple(tmp_path,deadline):
+    document=research_config.read_declaration(declaration(tmp_path))
+    document['budget']['wall_deadline']=deadline
+    with pytest.raises(ValueError,match='wall_deadline'):
+        research_config.from_document(document,base=tmp_path)

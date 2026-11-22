@@ -40,6 +40,8 @@ WORKER_CONTEXT_90_TEXT = ('W context >=90%: prepare a safe checkpoint; compactio
     'Handoff only after current post-compaction occupancy >70%. Reconcile originals; never replay.')
 WORKER_SHARED_TOKEN_NEAR_TEXT = ('Shared cumulative tokens >=90% of configured total. Preserve progress; '
     'continue useful work within original permissions/shared limits. No handoff required; unknown usage != 0.')
+WORKER_SHARED_TIME_NEAR_TEXT = ('Shared time <=10% remaining. Save candidate, evidence and gaps; prepare independent A handoff. '
+    'Reconcile originals; never replay unknown calls. Advice only; permissions/budgets hold.')
 HELPER = '.scid-budget-notice.py'
 EMPTY_CONFIG = '.scid-budget-notice-empty-config.toml'
 VISIBLE = 'scid-budget-hook-visible-v1'
@@ -71,7 +73,7 @@ def ordinary_worker(job, intent, *, author=False, final_return=False):
 
 def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, target_near=False,
         shared_risk=False, shared_expired=False, shared_exhausted=False, followup_tokens=None,
-        author=False, final_return=False):
+        author=False, final_return=False, wall_deadline=False):
     """Render only already-loaded observations; unknown usage is never zero."""
     if dimension not in {'token', 'time'}:
         raise ValueError('Unknown budget advice dimension')
@@ -81,7 +83,7 @@ def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, t
         # Accepted node anchors remain accounting facts. W's cumulative token
         # reminder is independent of node targets and suggested follow-up work.
         target_reached = target_near = False
-        shared_risk = shared_risk and dimension == 'token'
+        shared_risk = shared_risk and (dimension == 'token' or wall_deadline)
         followup_tokens = None
     # Global exhaustion changes ordinary A's advice, not this dimension's trigger.
     if not (target_reached or target_near or shared_reached or shared_risk):
@@ -149,6 +151,8 @@ def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, t
             text = (risk+' A: end this assessment; retain unmet goals. '
                 'Choose normal next_action by evidence/shared balance. '
                 'Soft targets do not end research; permissions hold; unknown usage != 0.')
+    elif ordinary_w and dimension == 'time' and wall_deadline and shared_risk and not shared_reached:
+        text = WORKER_SHARED_TIME_NEAR_TEXT
     elif ordinary_w and dimension == 'token' and shared_risk and not shared_reached:
         text = WORKER_SHARED_TOKEN_NEAR_TEXT
     elif (job['role'] == 'W' and not (job.get('purpose') == 'closeout'

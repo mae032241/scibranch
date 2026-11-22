@@ -252,6 +252,16 @@ plugin to another snapshot. Use a fresh explicit interpreter invocation with the
 target snapshot's PYTHONPATH instead. A source snapshot does not install or prove
 the identity of external dependencies.
 
+For a framework batch, `budget.max_seconds` and the accepted template's
+original `budget.max_seconds` declare the trial wall allowance. The host agent
+starts that clock before staging task inputs and reserves up to 600 seconds for
+final assessment, delivery and cleanup. The generated research configuration
+uses the earlier cutoff on Linux `CLOCK_BOOTTIME`. Managed execution waits use
+that research allowance, and ordinary W receives an advisory at the last 10%
+when a local tool boundary is available. If the research cutoff arrives during
+an experiment wait, the host retains the original execution state and then
+proceeds to protected final assessment without another W wake.
+
 The batch owner reads and accepts each pinned template original once and passes
 its immutable `config_template_text` through the Harbor agent kwargs. The agent
 renders that accepted original when a queued trial starts, even if its source

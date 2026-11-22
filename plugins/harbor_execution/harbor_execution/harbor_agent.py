@@ -7,6 +7,7 @@ scientific container.
 from __future__ import annotations
 
 import asyncio
+import datetime
 from importlib.metadata import version
 import json
 import math
@@ -32,6 +33,53 @@ HARBOR_VERSION = "0.25.0"
 CONTAINER_PYTHON = "/usr/local/bin/python"
 MAX_STATUS_BYTES = 4 * 1024 * 1024
 MAX_BUNDLE_FILES = 128
+EXPORT_SECONDS = 60.
+CLEANUP_SECONDS = 45.
+PREPARE_SECONDS = 15.
+
+
+def closeout_reservation(max_seconds):
+    """Reserve the end of the original adapter wall for bounded closeout."""
+    if type(max_seconds) not in (int, float) or not math.isfinite(max_seconds) or max_seconds <= 0:
+        raise ValueError("closeout reservation requires finite positive total max_seconds")
+    return min(600., max_seconds / 3.)
+
+
+def boottime():
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def boot_id():
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+async def _await_boottime(awaitable, cutoff):
+    """Cancel and join protected work promptly after a same-boot suspend."""
+    task = asyncio.ensure_future(awaitable)
+    try:
+        while True:
+            remaining = cutoff - boottime()
+            if remaining <= 0:
+                raise TimeoutError("original Harbor trial deadline reached")
+            done, _ = await asyncio.wait((task,), timeout=min(.05, remaining))
+            if done:
+                if boottime() >= cutoff:
+                    raise TimeoutError("original Harbor trial deadline reached")
+                return task.result()
+    except BaseException:
+        task.cancel()
+        # Cancellation of the caller must still join the child's existing
+        # command reaping or cooperative archive-extractor shutdown.
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except BaseException:
+                break
+        if task.done() and not task.cancelled():
+            task.exception()
+        raise
 
 
 _TASK_NAVIGATION_COMMON = ("Absolute task paths refer to the original scientific container. "
@@ -289,13 +337,15 @@ def bundle_delivery_files(artifact, profile, destination, *, context=None):
     return delivered
 
 
-async def _bundle_delivery_files(artifact, profile, destination, *, timeout):
+async def _bundle_delivery_files(artifact, profile, destination, *, timeout, boottime_deadline=None):
     """Join the local extractor after cancellation before any final upload."""
     deadline = Deadline(min(120., timeout))
     cancelled = threading.Event()
     def remaining_seconds():
         if cancelled.is_set():
             raise TimeoutError("delivery extraction cancelled")
+        if boottime_deadline is not None and boottime() >= boottime_deadline:
+            raise TimeoutError("original Harbor trial deadline reached during export")
         return deadline.remaining_seconds()
     context = SimpleNamespace(remaining_seconds=remaining_seconds)
     extraction = asyncio.create_task(asyncio.to_thread(bundle_delivery_files,
@@ -323,6 +373,8 @@ def _toml(value):
         return json.dumps(value, ensure_ascii=False)
     if isinstance(value, bool):
         return "true" if value else "false"
+    if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
+        return value.isoformat()
     if type(value) in (int, float) and math.isfinite(value):
         return str(value)
     if isinstance(value, list):
@@ -332,8 +384,11 @@ def _toml(value):
     raise ValueError("unsupported template value")
 
 
-def render_configuration(template, bindings, *, max_seconds, model_name):
+def render_configuration(template, bindings, *, max_seconds, model_name,
+                         closeout_seconds=None, wall_deadline=None, available_seconds=None):
     """Render explicit host-only bindings into an ordinary user-owned TOML."""
+    if not isinstance(template, str) or len(template.encode("utf-8")) > MAX_STATUS_BYTES:
+        raise ValueError("configuration template exceeds its read bound")
     text = template
     for key, value in bindings.items():
         token = "__SCID_" + key + "__"
@@ -342,6 +397,8 @@ def render_configuration(template, bindings, *, max_seconds, model_name):
         text = text.replace(token, _toml(value))
     if re.search(r"__SCID_[A-Z_]+__", text):
         raise ValueError("configuration template contains an unbound host field")
+    if len(text.encode("utf-8")) > MAX_STATUS_BYTES:
+        raise ValueError("rendered configuration exceeds its read bound")
     parsed = tomllib.loads(text)
     executor = parsed.get("executor", {})
     if (executor.get("mode") not in (None, "local")
@@ -353,6 +410,44 @@ def render_configuration(template, bindings, *, max_seconds, model_name):
     profile = parsed.get("agent", {})
     if model_name is not None and profile.get("model") != model_name:
         raise ValueError("Harbor model_name must match the declared research model")
+    if closeout_seconds is not None:
+        if (type(max_seconds) not in (int, float) or not math.isfinite(max_seconds)
+                or type(closeout_seconds) not in (int, float) or not math.isfinite(closeout_seconds)
+                or not 0 < closeout_seconds < max_seconds):
+            raise ValueError("closeout_seconds must fit inside finite total max_seconds")
+        if (not isinstance(wall_deadline, dict) or set(wall_deadline) != {"boot_id", "at_boottime"}
+                or not isinstance(wall_deadline["boot_id"], str) or not wall_deadline["boot_id"]
+                or type(wall_deadline["at_boottime"]) not in (int, float)
+                or not math.isfinite(wall_deadline["at_boottime"]) or wall_deadline["at_boottime"] <= 0):
+            raise ValueError("closeout requires the absolute boot-bound research wall_deadline")
+        if "wall_deadline" in parsed["budget"]:
+            raise ValueError("the original template must leave the research wall_deadline to this run")
+        delivery = parsed.get("delivery", {})
+        side_effects = 0.
+        for key, default in (("cleanup_seconds", 15.), ("submit_seconds", 30.), ("confirm_seconds", 30.)):
+            value = delivery.get(key, default)
+            if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+                raise ValueError("delivery requires finite positive " + key)
+            side_effects += value
+        available = closeout_seconds
+        if available_seconds is not None:
+            if type(available_seconds) not in (int, float) or not math.isfinite(available_seconds):
+                raise ValueError("remaining total wall must be finite")
+            available = min(available, available_seconds)
+        a_seconds = available - side_effects - PREPARE_SECONDS - EXPORT_SECONDS - CLEANUP_SECONDS
+        closeout_a = delivery.get("closeout_a", {})
+        original_a = closeout_a.get("max_seconds")
+        if (type(original_a) not in (int, float) or not math.isfinite(original_a)
+                or original_a <= 0 or a_seconds <= 0):
+            raise ValueError("closeout reservation cannot fit A, delivery side effects, export and cleanup")
+        closeout_a["max_seconds"] = min(original_a, a_seconds)
+        parsed["budget"]["max_seconds"] = max_seconds - closeout_seconds
+        parsed["budget"]["wall_deadline"] = dict(wall_deadline)
+        # Inline tables preserve the parsed TOML data model without a new
+        # serializer dependency or fragile edits of comments and dotted keys.
+        text = "\n".join(_toml(key) + " = " + _toml(value) for key, value in parsed.items()) + "\n"
+        if len(text.encode("utf-8")) > MAX_STATUS_BYTES or tomllib.loads(text) != parsed:
+            raise ValueError("narrowed configuration failed its bounded TOML roundtrip")
     return text, parsed
 
 
@@ -587,7 +682,7 @@ class SciDiscoveryHarborAgent(BaseAgent):
 
     def __init__(self, logs_dir, model_name=None, *, config_template, config_template_text=None,
                  scid_argv=None, max_seconds=1800, poll_seconds=2,
-                 task_profile="symbolic-regression", **kwargs):
+                 task_profile="symbolic-regression", closeout_seconds=None, **kwargs):
         super().__init__(logs_dir=logs_dir, model_name=model_name, **kwargs)
         overlay = self.extra_env
         if any(key in overlay and overlay[key] != os.environ.get(key)
@@ -612,6 +707,11 @@ class SciDiscoveryHarborAgent(BaseAgent):
         if not self.scid_argv or any(not isinstance(part, str) or not part for part in self.scid_argv):
             raise ValueError("scid_argv must be an explicit command argument list")
         self.max_seconds, self.poll_seconds = max_seconds, poll_seconds
+        if closeout_seconds is not None and (max_seconds is None
+                or type(closeout_seconds) not in (int, float) or not math.isfinite(closeout_seconds)
+                or not 0 < closeout_seconds < max_seconds):
+            raise ValueError("closeout_seconds must fit inside finite total max_seconds")
+        self.closeout_seconds = closeout_seconds
         self.task_profile = task_profile
         self.shape = task_shape(task_profile)
         self.private_root = Path(logs_dir).absolute() / "scidiscovery-host"
@@ -665,12 +765,12 @@ class SciDiscoveryHarborAgent(BaseAgent):
         self._technical_hold_binding=dict(instance=instance,goal_id=goal,technical_stop=source)
         claimed=None
         while True:
-            left=min(deadline-time.time(),monotonic_deadline-time.monotonic())
+            left=self._remaining_wall(deadline, monotonic_deadline)
             if left <= 0:raise TimeoutError('original Harbor trial deadline reached during technical pause')
             status=await self._status(root,context,timeout=min(15.,left))
             if status.get('instance') != instance or status.get('goal_id') != goal:
                 raise ValueError('technical recovery changed the original research identity')
-            left=min(deadline-time.time(),monotonic_deadline-time.monotonic())
+            left=self._remaining_wall(deadline, monotonic_deadline)
             if left <= 0:raise TimeoutError('original Harbor trial deadline reached during technical pause')
             operations=await self._operations(root,timeout=min(15.,left))
             relevant=[]
@@ -713,9 +813,14 @@ class SciDiscoveryHarborAgent(BaseAgent):
                         raise RuntimeError('technical recovery is unavailable under current original gates')
                 elif report.get('scientific_route') != 'wait' and report.get('status') != 'paused':
                     raise RuntimeError('explicit recovery did not finish or reach an actionable original pause')
-            left=min(deadline-time.time(),monotonic_deadline-time.monotonic())
+            left=self._remaining_wall(deadline, monotonic_deadline)
             if left <= 0:raise TimeoutError('original Harbor trial deadline reached during technical pause')
             await asyncio.sleep(min(self.poll_seconds,left))
+
+    def _remaining_wall(self, deadline, monotonic_deadline):
+        if self.closeout_seconds is not None:
+            return self._transport_cutoff - boottime()
+        return min(deadline-time.time(), monotonic_deadline-time.monotonic())
 
     async def _stop_container(self):
         if self.binding:
@@ -780,18 +885,28 @@ class SciDiscoveryHarborAgent(BaseAgent):
             raise RuntimeError('held recovery cleanup_unknown')
 
     async def run(self, instruction, environment, context):
+        started_boot = boottime() if self.closeout_seconds is not None else None
+        started = time.time()
         if self.binding is None:
             raise RuntimeError("setup must bind the original Harbor container first")
         from scidiscovery.research_loop.generic_delivery import descriptor
-        started = time.time()
         deadline = None if self.max_seconds is None else started + self.max_seconds
         monotonic_deadline=None if self.max_seconds is None else time.monotonic()+self.max_seconds
+        if started_boot is not None:
+            self._total_cutoff = started_boot + self.max_seconds
+            self._transport_cutoff = self._total_cutoff - CLEANUP_SECONDS
+            research_deadline = dict(boot_id=boot_id(),
+                at_boottime=started_boot + self.max_seconds - self.closeout_seconds)
+        else:
+            research_deadline = None
 
         def transport_timeout(limit, *, total_only=False):
             if deadline is None:
                 return limit
-            remaining = min(deadline-time.time(),monotonic_deadline-time.monotonic())
-            return max(.01, remaining if total_only else min(limit, remaining))
+            remaining = self._remaining_wall(deadline, monotonic_deadline)
+            if remaining <= 0:
+                raise TimeoutError("original Harbor trial deadline reached")
+            return remaining if total_only else min(limit, remaining)
 
         root = self.private_root / "instance"
         public = self.private_root / "public"
@@ -803,7 +918,8 @@ class SciDiscoveryHarborAgent(BaseAgent):
         navigation = self.private_root / "navigation.md"
         navigation.write_text(task_navigation(self.task_profile))
         completed = False
-        try:
+        async def active():
+            nonlocal completed
             for original, name in self.shape["public_files"]:
                 await asyncio.wait_for(environment.download_file(original, public / name),
                     transport_timeout(120, total_only=True))
@@ -816,14 +932,22 @@ class SciDiscoveryHarborAgent(BaseAgent):
                 CONTAINER_USER=self.binding["user"])
             if deadline is not None:
                 bindings["DEADLINE_EPOCH"] = deadline
-            template = (self.config_template.read_text() if self.config_template_text is None
-                else self.config_template_text)
+            if self.config_template_text is None:
+                with self.config_template.open("rb") as stream:
+                    original = stream.read(MAX_STATUS_BYTES + 1)
+                if len(original) > MAX_STATUS_BYTES:
+                    raise ValueError("configuration template exceeds its read bound")
+                template = original.decode("utf-8")
+            else:
+                template = self.config_template_text
             for key, value in (("CONTAINER_PYTHON_ARGV", self.shape["argv"]),
                                ("RUNNER_MODE", self.shape["runtime"])):
                 if "__SCID_" + key + "__" in template:
                     bindings[key] = value
             text, parsed = render_configuration(template, bindings,
-                max_seconds=self.max_seconds, model_name=self.model_name)
+                max_seconds=self.max_seconds, model_name=self.model_name,
+                closeout_seconds=self.closeout_seconds, wall_deadline=research_deadline,
+                available_seconds=None if started_boot is None else self._total_cutoff-boottime())
             provider = parsed["executor"]["config"].get("configuration", {})
             if (provider.get("python_argv", [CONTAINER_PYTHON, "-B", "-u"]) != self.shape["argv"]
                     or provider.get("runner_mode", "python") != self.shape["runtime"]):
@@ -832,11 +956,14 @@ class SciDiscoveryHarborAgent(BaseAgent):
             config.write_text(text)
             for verb in ("config-check", "prepare"):
                 await _command([*self.scid_argv, verb, "--config", str(config)],
-                    timeout=max(.1, transport_timeout(60)), output=self.private_root / "prepare.log",
+                    timeout=transport_timeout(60), output=self.private_root / "prepare.log",
                     env=self._host_env)
             receipt = self.private_root / "host-terminal.json"
             run_log = self.private_root / "run.log"
             deadline_argv = [] if deadline is None else ["--deadline-epoch", str(deadline)]
+            if started_boot is not None:
+                deadline_argv = ["--deadline-boottime", str(self._transport_cutoff - EXPORT_SECONDS),
+                    "--boot-id", research_deadline["boot_id"]]
             with run_log.open("ab") as stream:
                 self._runner = await asyncio.create_subprocess_exec(sys.executable, "-B",
                     str(Path(__file__).with_name("host_runner.py")), *deadline_argv,
@@ -844,8 +971,8 @@ class SciDiscoveryHarborAgent(BaseAgent):
                     stdin=asyncio.subprocess.DEVNULL, stdout=stream, stderr=stream, env=self._host_env)
                 waiter = asyncio.create_task(self._runner.wait())
                 while self._runner.returncode is None:
-                    if deadline is not None and time.time() >= deadline:
-                        raise TimeoutError("original Harbor trial deadline reached")
+                    if deadline is not None:
+                        transport_timeout(15)
                     await self._status(root, context, timeout=transport_timeout(15))
                     try:
                         await asyncio.wait_for(asyncio.shield(waiter),
@@ -882,8 +1009,8 @@ class SciDiscoveryHarborAgent(BaseAgent):
                 artifact = None
             else:
                 artifact = confirmed_artifact(status, delivery)
-            if deadline is not None and time.time() >= deadline:
-                raise TimeoutError("original Harbor trial deadline reached before final export")
+            if deadline is not None:
+                transport_timeout(15)
             if artifact is None:
                 # Retain the original task files for Harbor's own verifier.
                 # A scientific finish supplies no candidate or success verdict.
@@ -891,23 +1018,34 @@ class SciDiscoveryHarborAgent(BaseAgent):
                 return
             if self.shape["bundle"]:
                 files = await _bundle_delivery_files(artifact, self.task_profile,
-                    self.private_root / "selected-files", timeout=transport_timeout(120, total_only=True))
+                    self.private_root / "selected-files", timeout=transport_timeout(120, total_only=True),
+                    boottime_deadline=None if started_boot is None else self._transport_cutoff)
+            else:
+                files = [(artifact, self.shape["artifact"])]
+            if self.shape["bundle"]:
                 parents = sorted({str(PurePosixPath(original).parent) for _, original in files})
                 await _command([*self.binding["docker_argv"], "exec", "--user", self.binding["user"],
                     self.binding["container_id"], "/bin/sh", "-c", 'mkdir -p -- "$@"',
                     "scid-delivery", *parents], timeout=transport_timeout(30))
-                for selected, original in files:
-                    await asyncio.wait_for(environment.upload_file(selected, original),
-                        transport_timeout(120, total_only=True))
-            else:
-                await asyncio.wait_for(environment.upload_file(artifact, self.shape["artifact"]),
+            for selected, original in files:
+                await asyncio.wait_for(environment.upload_file(selected, original),
                     transport_timeout(120, total_only=True))
+                if deadline is not None:
+                    transport_timeout(120)
             completed = True
+        try:
+            if started_boot is None:
+                await active()
+            else:
+                await _await_boottime(active(), self._transport_cutoff)
         finally:
             if not completed:
                 # Shield cleanup from the outer Harbor cancellation. Container
                 # removal and subsequent verifier lifecycle remain Harbor-owned.
-                cleanup = asyncio.create_task(self._cleanup(root, context))
+                cleaning = self._cleanup(root, context)
+                if started_boot is not None:
+                    cleaning = _await_boottime(cleaning, self._total_cutoff)
+                cleanup = asyncio.create_task(cleaning)
                 try:
                     await asyncio.shield(cleanup)
                 except asyncio.CancelledError:
@@ -917,16 +1055,20 @@ class SciDiscoveryHarborAgent(BaseAgent):
         host_error = None
         try:
             await self._stop_host()
+        except asyncio.CancelledError:
+            raise
         except BaseException as error:
             host_error = error
         try:
             await self._stop_recovery_owner(root)
+        except asyncio.CancelledError:
+            raise
         except BaseException as error:
             host_error=host_error or error
         try:
             await self._stop_container()
         finally:
-            if root.exists():
+            if not asyncio.current_task().cancelling() and root.exists():
                 try:
                     await self._status(root, context)
                 except Exception:

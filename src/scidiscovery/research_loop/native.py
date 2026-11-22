@@ -383,6 +383,8 @@ def wait_native(root: Path, step: int, *, _reentry_started=False, inventory=None
                     raise ValueError('Current inventory belongs to another task or attempt')
                 if refused is not None:
                     raise control_budget.NodeBudgetUnavailable(refused)
+                if control_budget.cleaned_wall_stop(inventory.policy, job, inventory.native_outcome):
+                    raise control_budget.NodeBudgetUnavailable('wall_limit')
                 decision = continuation.automatic_decision(root, step,inventory=inventory)
                 if decision['action'] in {'continue','retry'}:
                     raise continuation.AutomaticRecoveryRequired(decision,inventory=inventory)

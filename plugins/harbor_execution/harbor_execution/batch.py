@@ -53,7 +53,10 @@ def framework_configuration(document, case, config, template):
         if '__SCID_' + key + '__' in template:
             bindings[key] = value
     _, parsed = harbor_agent.render_configuration(template, bindings,
-        max_seconds=budget['max_seconds'], model_name=profile['model'])
+        max_seconds=budget['max_seconds'], model_name=profile['model'],
+        closeout_seconds=config.agent.kwargs['closeout_seconds'],
+        wall_deadline=dict(boot_id=harbor_agent.boot_id(), at_boottime=harbor_agent.boottime()
+            + budget['max_seconds'] - config.agent.kwargs['closeout_seconds']))
     expected_profile = {key: profile[key] for key in ('model', 'reasoning_effort', 'service_tier')}
     if (parsed.get('agent') != dict(backend='codex', launcher=['codex'], **expected_profile)
             or parsed.get('permissions') != profile['native_permissions']):
@@ -72,11 +75,14 @@ def framework_configuration(document, case, config, template):
             or normalized['native_options'] != profile['native_permissions']
             or permissions['requested'] != profile['native_permissions']
             or permissions['effective'] != profile['native_permissions']
-            or normalized['max_seconds'] != budget['max_seconds']
+            or normalized['max_seconds'] != budget['max_seconds'] - config.agent.kwargs['closeout_seconds']
             or normalized['max_tokens'] != budget['max_tokens']):
         raise ValueError('framework normalized profile, permissions or shared budget differs')
     return dict(profile=expected_profile, permissions=permissions,
         budget={key: normalized[key] for key in ('max_seconds', 'max_tokens', 'max_steps')},
+        runtime_total_seconds=budget['max_seconds'],
+        closeout_seconds=config.agent.kwargs['closeout_seconds'],
+        closeout_a_seconds=parsed['delivery']['closeout_a']['max_seconds'],
         node_targets=normalized.get('node_budget_policy'), resume_policy=normalized.get('resume_policy'),
         supervision_policy=normalized.get('supervision_policy'),
         worker_fragment_policy=normalized.get('worker_fragment_policy'),
@@ -163,13 +169,17 @@ def load_plan(path):
                     service_tier_config=profile['service_tier'], ephemeral=profile['ephemeral'],
                     reasoning_effort=profile['reasoning_effort'], command_mode='shell'))
         else:
+            from .harbor_agent import MAX_STATUS_BYTES, closeout_reservation
             template_path = case['config_template']
             if not Path(template_path).is_absolute() or template_path not in accepted_sources:
                 raise ValueError('framework template requires an exact absolute source pin')
+            if len(accepted_sources[template_path]) > MAX_STATUS_BYTES:
+                raise ValueError('configuration template exceeds its read bound')
             template = accepted_sources[template_path].decode('utf-8')
             agent = dict(import_path='harbor_execution.harbor_agent:SciDiscoveryHarborAgent',
                 kwargs=dict(config_template=template_path, config_template_text=template, task_profile=case['id'],
-                    scid_argv=scid_argv, max_seconds=budget['max_seconds'], poll_seconds=5))
+                    scid_argv=scid_argv, max_seconds=budget['max_seconds'], poll_seconds=5,
+                    closeout_seconds=closeout_reservation(budget['max_seconds'])))
         config = TrialConfig.model_validate(dict(task=dict(path=str(task_path)),
             trial_name=name, trials_dir=str(case_root / 'trials'),
             agent=dict(**agent, model_name=profile['model'], skip_model_parsing=True,
@@ -179,7 +189,8 @@ def load_plan(path):
         verifier_session = Trial._separate_verifier_session_id(SimpleNamespace(config=config), 'trial')
         if mode == 'framework':
             validate_launch_contract(config, task.model_dump(mode='json'), trial_name=name,
-                sessions=(name + '__env', verifier_session), research_seconds=budget['max_seconds'],
+                sessions=(name + '__env', verifier_session), research_seconds=contract['budget']['max_seconds'],
+                runtime_total_seconds=budget['max_seconds'],
                 harbor_seconds=config.agent.override_timeout_sec, verifier_seconds=task.verifier.timeout_sec)
         roles = {}
         for session, cfg, directory, image, sidecar in (

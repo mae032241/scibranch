@@ -30,7 +30,8 @@ def entry(monkeypatch):
             self.extra_env = dict(kwargs.get("extra_env") or {})
     sys.modules["harbor.agents.base"].BaseAgent = BaseAgent
     sys.modules["harbor.environments.docker.docker"].DockerEnvironment = type("DockerEnvironment", (), {})
-    spec = importlib.util.spec_from_file_location("_harbor_agent_mechanical_test", ENTRY)
+    monkeypatch.syspath_prepend(str(PLUGIN))
+    spec = importlib.util.spec_from_file_location("harbor_execution._harbor_agent_mechanical_test", ENTRY)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -95,6 +96,90 @@ def test_template_keeps_frozen_first_trial_profile_and_budget(entry, tmp_path):
             bindings, max_seconds=1800, model_name="gpt-6.1-sol")
     with pytest.raises(ValueError, match="same max_seconds"):
         entry.render_configuration(TEMPLATE.read_text(), bindings, max_seconds=5, model_name=None)
+
+
+def _split_template():
+    return '''version = 1
+stamp = 2026-11-22T10:20:30Z
+items = [{ label = "a", values = [1, 2] }]
+[budget]
+max_seconds = 5400
+max_tokens = 1000000
+[agent]
+model = "gpt-6.1-sol"
+reasoning_effort = "high"
+service_tier = "default"
+[permissions]
+workspace = "workspace-write"
+network = false
+web = "disabled"
+subagents = false
+[executor.config]
+executor = "harbor_execution:experiment"
+[delivery]
+cleanup_seconds = 15
+submit_seconds = 30
+confirm_seconds = 30
+[delivery.closeout_a]
+max_seconds = 1800
+max_observed_tokens = 300000
+'''
+
+
+def test_render_split_preserves_profile_and_roundtrips_original_toml(entry):
+    import tomllib
+
+    template = _split_template()
+    deadline = dict(boot_id='same-boot', at_boottime=5800.)
+    original = tomllib.loads(template)
+    text, parsed = entry.render_configuration(template, {}, max_seconds=5400,
+        model_name='gpt-6.1-sol', closeout_seconds=600, wall_deadline=deadline)
+    assert tomllib.loads(text) == parsed
+    assert parsed['budget']['max_seconds'] == 4800
+    assert parsed['budget']['wall_deadline'] == deadline
+    assert parsed['delivery']['closeout_a'] == dict(max_seconds=405., max_observed_tokens=300000)
+    for key in ('agent', 'permissions', 'stamp', 'items'):
+        assert parsed[key] == original[key]
+    assert entry.closeout_reservation(5400) == 600
+    assert entry.closeout_reservation(900) == 300
+    # Narrowing cannot make an unrelated original-budget mismatch acceptable.
+    with pytest.raises(ValueError, match='same max_seconds'):
+        entry.render_configuration(template, {}, max_seconds=6000,
+            model_name=None, closeout_seconds=600, wall_deadline=deadline)
+
+
+def test_render_rejects_reservation_that_cannot_fit_delivery_and_export(entry):
+    deadline = dict(boot_id='same-boot', at_boottime=5800.)
+    with pytest.raises(ValueError, match='cannot fit'):
+        entry.render_configuration(_split_template(), {}, max_seconds=5400,
+            model_name=None, closeout_seconds=150, wall_deadline=deadline)
+    _, parsed = entry.render_configuration(_split_template(), {}, max_seconds=5400,
+        model_name=None, closeout_seconds=600, wall_deadline=deadline, available_seconds=300)
+    assert parsed['delivery']['closeout_a']['max_seconds'] == 105
+
+
+@pytest.mark.parametrize('boot_now, expected', [(9., 0), (11., 124)])
+def test_host_supervisor_uses_boot_deadline_without_epoch_authority(entry, monkeypatch, tmp_path, boot_now, expected):
+    import importlib
+
+    runner = importlib.import_module('harbor_execution.host_runner')
+    monkeypatch.setattr(runner, '_subreaper', lambda: None)
+    monkeypatch.setattr(runner.signal, 'signal', lambda *args: None)
+    monkeypatch.setattr(runner, '_owned_descendants', lambda: [])
+    monkeypatch.setattr(runner, '_reap_adopted', lambda: None)
+    monkeypatch.setattr(runner.time, 'time', lambda: 1.e12)
+    monkeypatch.setattr(runner.time, 'clock_gettime', lambda clock: boot_now)
+    calls = []
+    def popen(argv, **kwargs):
+        calls.append(argv)
+        return types.SimpleNamespace(poll=lambda: 0)
+    monkeypatch.setattr(runner.subprocess, 'Popen', popen)
+    receipt = tmp_path / 'terminal.json'
+    result = runner.supervise(['original-cli'], None, receipt,
+        deadline_boottime=10., boot_id=entry.boot_id())
+    assert result == expected
+    assert calls == ([['original-cli']] if expected == 0 else [])
+    assert json.loads(receipt.read_text())['cleanup_confirmed'] is True
 
 
 @pytest.mark.parametrize("native_user", ["", "root:1000"])
@@ -236,6 +321,56 @@ def test_foreground_fake_framework_usage_and_exact_export(entry, monkeypatch, tm
         "sentinel": "configured-value", "home": os.environ.get("HOME"),
         "codex_home": os.environ.get("CODEX_HOME")}
     assert json.loads((agent.private_root / "host-terminal.json").read_text())["cleanup_confirmed"] is True
+
+
+@pytest.mark.process_e2e
+@pytest.mark.skipif(sys.platform != 'linux', reason='Linux boot clock contract')
+def test_split_wall_starts_before_download_and_ignores_epoch_jump(entry, monkeypatch, tmp_path):
+    agent, environment, events = _fake_agent(entry, monkeypatch, tmp_path)
+    agent.max_seconds = 5400
+    agent.closeout_seconds = 600
+    agent.config_template_text = TEMPLATE.read_text().replace('max_seconds = 1800', 'max_seconds = 5400')
+    initial = entry.boottime()
+    clock = [initial]
+    monkeypatch.setattr(entry, 'boottime', lambda: clock[0])
+    original_download = environment.download_file
+    async def download(*args):
+        await original_download(*args)
+        clock[0] += 120
+        monkeypatch.setattr(entry.time, 'time', lambda: 1.e12)
+    monkeypatch.setattr(environment, 'download_file', download)
+    asyncio.run(agent.run('same exact objective', environment, types.SimpleNamespace()))
+    parsed = json.loads((agent.private_root / 'instance/fake-config.json').read_text())
+    assert parsed['budget']['max_seconds'] == 4800
+    assert parsed['budget']['wall_deadline'] == dict(boot_id=entry.boot_id(), at_boottime=initial+4800)
+    assert agent._total_cutoff == initial+5400
+    assert events == [b'def predict(x): return x\n']
+
+
+def test_split_wall_cancels_blocked_transfer_after_boottime_jump(entry, monkeypatch, tmp_path):
+    agent, environment, events = _fake_agent(entry, monkeypatch, tmp_path)
+    agent.max_seconds = 5400
+    agent.closeout_seconds = 600
+    initial = entry.boottime()
+    clock = [initial]
+    monkeypatch.setattr(entry, 'boottime', lambda: clock[0])
+    async def download(*args):
+        events.append('download-started')
+        # Simulate a suspend that exhausts active wall while retaining the
+        # separately reserved cleanup time. The transfer never returns itself.
+        clock[0] = initial + 5400 - entry.CLEANUP_SECONDS + 1
+        try:
+            await asyncio.Event().wait()
+        finally:
+            events.append('download-cancelled')
+    monkeypatch.setattr(environment, 'download_file', download)
+    async def run():
+        with pytest.raises(TimeoutError, match='original Harbor trial deadline'):
+            await asyncio.wait_for(agent.run('original objective', environment,
+                types.SimpleNamespace()), timeout=1)
+    asyncio.run(run())
+    assert events == ['download-started', 'download-cancelled', 'container-stopped']
+    assert agent._runner is None
 
 
 @pytest.mark.process_e2e

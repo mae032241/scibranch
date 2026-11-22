@@ -164,7 +164,7 @@ def from_document(document, *, base):
         {'workspace', 'network', 'web', 'subagents'}, 'permissions')
     result['native_options'] = {**options, **permissions}
     budgets = _table(document.get('budget', {}),
-        {'max_tokens', 'max_seconds', 'max_steps', 'max_output_item_bytes',
+        {'max_tokens', 'max_seconds', 'max_steps', 'wall_deadline', 'max_output_item_bytes',
          'max_output_total_bytes', 'node_targets', 'role_shares', 'breadth', 'correction',
          'candidate_extra_slots', 'portfolio_review_after_cycles', 'storage'}, 'budget')
     for key in ('max_tokens', 'max_seconds', 'max_steps'):
@@ -172,6 +172,11 @@ def from_document(document, *, base):
             raise ValueError(f'budget.{key} is required')
         result[key] = (None if key in {'max_tokens', 'max_seconds'}
                        and budgets[key] == 'unlimited' else budgets[key])
+    if 'wall_deadline' in budgets:
+        if budgets['wall_deadline'] is None:
+            raise ValueError('budget.wall_deadline must be a boot-clock cutoff table')
+        from . import budget
+        result['wall_deadline'] = budget.wall_deadline_policy(budgets['wall_deadline'])
     for key in ('max_output_item_bytes', 'max_output_total_bytes', 'candidate_extra_slots'):
         # Preserve legacy byte fields for exact declaration roundtrips. They no
         # longer impose file-size quotas on scientific originals or outputs.
@@ -445,6 +450,8 @@ def to_document(root, settings=None):
     budgets = {key: ('unlimited' if value[key] is None else value[key])
                for key in ('max_tokens', 'max_seconds')}
     budgets['max_steps'] = value['max_steps']
+    if value.get('wall_deadline') is not None:
+        budgets['wall_deadline'] = copy.deepcopy(value['wall_deadline'])
     budgets.update({key: value[key] for key in ('max_output_item_bytes', 'max_output_total_bytes')
                     if value.get(key) is not None})
     if value.get('storage_policy') is not None:
@@ -510,6 +517,8 @@ def validate_update(root, document, *, base=None):
     for key in ('version', 'research', 'ui', 'project'):
         if document.get(key, baseline.get(key)) != baseline.get(key):
             raise ValueError(f'{key} is immutable for an existing research instance')
+    if document.get('budget', {}).get('wall_deadline') != baseline['budget'].get('wall_deadline'):
+        raise ValueError('wall_deadline is immutable for an existing research instance')
     candidate = copy.deepcopy(document)
     for key in ('version', 'research', 'ui', 'project'):
         if key in baseline:

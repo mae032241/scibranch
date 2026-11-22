@@ -819,3 +819,17 @@ def test_real_codex_post_tool_notice_preserves_tool_output_in_final_scientific_n
     assert c.read(record/'science-output.json')==final
     assert (home/'config.toml').read_text()==original_config
     assert observation['tokens']['input_tokens']+observation['tokens']['output_tokens']==24
+
+
+def test_opted_in_worker_shared_time_advice_saves_candidate_and_prepares_a(tmp_path):
+    value=published(role='W',dimension='time',target=False,shared_risk=True,wall_deadline=True)
+    alert=value['closeout_notices']['time']
+    assert alert==dict(cause='shared',text=notice.WORKER_SHARED_TIME_NEAR_TEXT)
+    assert 'candidate, evidence and gaps' in alert['text'] and 'A handoff' in alert['text']
+    assert len(alert['text'].encode())<=notice.MAX_NOTICE_BYTES
+    save(tmp_path,value)
+    output=notice.hook_output(tmp_path,0)
+    assert output==dict(hookSpecificOutput=dict(hookEventName='PostToolUse',additionalContext=alert['text']))
+    assert notice.hook_output(tmp_path,1) is None
+    assert notice.closeout_notice(dict(role='W'),{},dimension='time',target_reached=False,
+        shared_reached=False,shared_risk=True) is None

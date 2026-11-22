@@ -591,3 +591,24 @@ def test_ledger_tamper_is_rejected_and_status_is_read_only(clocked):
     # projection deliberately does not reopen every retired event.
     with pytest.raises(ValueError, match='identity'):
         budget.audit_events(root)
+
+
+@pytest.mark.parametrize('clocked',[dict(wall_deadline=dict(
+    boot_id=budget.clock_stamp()['boot_id'],at_boottime=cutoff)) for cutoff in (118.,150.)],indirect=True)
+def test_wall_deadline_charges_wait_and_bounds_both_snapshot_paths(clocked,monkeypatch):
+    root,now=clocked
+    frozen=contracts.settings(root)
+    assert frozen['time_budget_basis']=='active' and 'active_waiting_policy' not in frozen
+    transition(root,'advance');now[0]=103.;transition(root,'waiting');now[0]=110.
+    value=budget.snapshot(root)
+    assert value['advance_seconds']==3 and value['waiting_seconds']==7
+    assert value['consumed_seconds']==10 and value['waiting_consumes_budget'] is True
+    expected=min(10.,frozen['wall_deadline']['at_boottime']-now[0])
+    assert value['seconds_remaining']==expected and value['wall_deadline_bounded'] is True
+    audited,_=budget.audit_events(root)
+    assert budget._snapshot(root,frozen,audited)['seconds_remaining']==expected
+    transition(root,'paused');now[0]=frozen['wall_deadline']['at_boottime']+1.
+    assert budget.status_snapshot(root)['seconds_remaining']==0
+    stamp=budget.clock_stamp();stamp.update(boot_id='another-boot',at_boottime=1.)
+    monkeypatch.setattr(budget,'clock_stamp',lambda:dict(stamp))
+    assert budget.snapshot(root)['seconds_remaining']==0

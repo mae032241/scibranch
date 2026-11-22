@@ -385,9 +385,23 @@ def wait_and_wake(root,step):
         execution_wait_monitor.record_poll(root,step,states)
         # An uncertain original above ends this wait without any wake. Check
         # wake permission only for calls whose known state can justify it.
+        limits=budget.snapshot(root)
+        wall_bounded=limits.get('wall_deadline_bounded',False)
+        if wall_bounded and (root/'pause.request').exists():
+            raise ExecutionWaiting('paused_before_execution_wake')
+        remaining=limits['seconds_remaining']
+        if wall_bounded and budget_limits.reached(remaining):
+            reason='managed_execution_wait_deadline' if has_pending else 'managed_execution_terminal_wake_deadline'
+            call_id=next((call for call,state in states.items() if state in PENDING_EXECUTION_STATES),
+                Path(value['calls'][0]['accepted']['path']).parent.name)
+            _end_unresolved_wait(root,job,record,reason,states=states,
+                public_error=dict(call_id=call_id,code=reason,diagnostic=(
+                    'The research wall deadline ended this stopped W wait. Retain the exact original call and its unresolved result; never resubmit it.'
+                    if has_pending else
+                    'The research wall deadline prevents a W wake. Retain the verified original terminal observation for final assessment; do not replay or start new work.')))
+            return
         continuation.validate_wake_policy(root,step)
         if (root/'pause.request').exists():raise ExecutionWaiting('paused_before_execution_wake')
-        remaining=budget.snapshot(root)['seconds_remaining']
         if budget_limits.reached(remaining):
             raise ExecutionWaiting('managed_execution_wait_deadline' if has_pending else 'managed_execution_terminal_wake_deadline')
         if not has_pending:
