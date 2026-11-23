@@ -399,10 +399,11 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
                         'script in one shell call, then use the blocking experiment tool. ' if managed_tool is not None else
                         ' If the edits and validation are already clear, use one shell tool call to save the code/ '
                         'edits and validation script, then invoke exp run through the configured workflow. ')
-                prompt+=(f' The helper waits up to {int(CLIENT_WAIT_SECONDS)} seconds by default. With '
-                    '`--wait-seconds 0` it returns the receipt immediately. For poll_original use '
-                    '`exp query --call-id <original-call-id>`. Use output_preview from the same tool response '
-                    'when present before reading originals from output_dir.')
+                prompt+=(f' The helper waits up to {int(CLIENT_WAIT_SECONDS)} seconds by default. Use '
+                    '`--wait-seconds 0` only if the executor acknowledges submission before finishing. '
+                    'For poll_original use `exp query --call-id <original-call-id>`. If only the submission '
+                    'reference is available, use `exp resume --submission-ref <ref>`. Read output_preview '
+                    'when present before opening originals from output_dir.')
                 if backend_name=='codex' and managed_tool is None and not same_context:
                     prompt+=(' For Codex shell fallback use exec_command with yield_time_ms:30000 '
                         '(the supported outer maximum). In a compatible JavaScript tool wrapper, await the command '

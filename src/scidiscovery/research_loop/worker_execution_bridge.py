@@ -676,9 +676,11 @@ def _recover_submission(server,arguments):
         recovery=dict(submission_ref=reference,attempt=binding['attempt'],
             current_attempt_match=same_attempt,
             original_call_bound=original_bound,same_turn_wait=same_turn))
-    if same_turn and not complete:
+    queryable=(same_attempt and original_bound
+        and binding['configuration']['execution_interface'].get('capabilities',{}).get('query') is True)
+    if queryable and not complete:
         result['handoff']=dict(action='poll_original',reason='same_attempt_original_bound',
-            call_id=call_id,same_turn_wait=True,
+            call_id=call_id,**(dict(same_turn_wait=True) if same_turn else {}),
             instruction='This cached receipt does not establish the current execution state. '
                 'Query only this verified same-attempt original call to obtain a current observation; never resubmit.')
     if not same_attempt:
@@ -1325,14 +1327,16 @@ def _client_polling_handoff(handoff,*,same_turn_wait):
             and handoff.get('reason')=='host_wait_authorized')
 
 
-def client(directory, arguments, *, wait_seconds=None, same_turn_wait=False):
+def client(directory, arguments, *, wait_seconds=None, same_turn_wait=False, wait_facts=None):
     """Consume confirmed original calls within one bounded turn segment."""
     from scidiscovery.operations.execution import PENDING_EXECUTION_STATES
     from .managed_wait import _handoff_state
+    if wait_facts is not None:wait_facts.clear()
     started=time.monotonic()
-    # Legacy blocking executors retain their original first-RPC behavior. An
-    # explicit helper bound also bounds acquisition of its initial receipt.
-    # Zero disables experiment polling and keeps a separate short receipt RPC.
+    # Task-bound segments also bound the first RPC, including synchronous
+    # executors. A long operation may return only its original reference.
+    # Zero skips polling with a short receipt RPC; immediate return requires
+    # an executor that supplies an early submission receipt.
     first_wait=(CLIENT_WAIT_SECONDS if same_turn_wait else None) if wait_seconds is None else (CLIENT_RECEIPT_SECONDS if wait_seconds==0 else wait_seconds)
     first_deadline=None if first_wait is None else started+first_wait
     response=_client_rpc(directory,arguments,deadline=first_deadline)
@@ -1348,9 +1352,15 @@ def client(directory, arguments, *, wait_seconds=None, same_turn_wait=False):
     interval=1.;recovering=(arguments[:1]==['resume']
         and recovery.get('current_attempt_match') is True
         and recovery.get('original_call_bound') is True
-        and recovery.get('same_turn_wait') is True
-        and handoff.get('action')=='poll_original')
+        and (same_turn_wait or recovery.get('same_turn_wait') is True)
+        and _client_polling_handoff(handoff,same_turn_wait=same_turn_wait))
+    if arguments[:1]==['resume'] and recovery and not recovering:return response
     operation=arguments[0];wall_deadline=_research_wall_deadline(result)
+    def applied_wall(remaining):
+        # Carry only an actually applied same-boot observation to stdout. The
+        # renderer must not resample clocks or infer consumption from markers.
+        if wait_facts is not None and remaining is not None and remaining>0:
+            wait_facts['wall']=dict(call_id=call_id,research_wall_deadline=dict(wall_deadline))
     while time.monotonic()<deadline:
         result=response['result'];handoff=result.get('handoff',{})
         if handoff.get('action')=='consume_terminal':break
@@ -1378,6 +1388,7 @@ def client(directory, arguments, *, wait_seconds=None, same_turn_wait=False):
                     return _wall_closeout(response,call_id)
                 remaining=deadline-time.monotonic()
                 if remaining<=interval+CLIENT_RECEIPT_SECONDS:break
+                applied_wall(wall_remaining)
                 # No client, record-writer or Harbor dispatch lease survives
                 # this sleep, allowing another admitted call to use the slot.
                 time.sleep(interval)
@@ -1392,6 +1403,7 @@ def client(directory, arguments, *, wait_seconds=None, same_turn_wait=False):
         if deadline-now<CLIENT_RECEIPT_SECONDS:break
         rpc_deadline=(deadline if wall_remaining is None else
             min(deadline,now+wall_remaining-CLIENT_RECEIPT_SECONDS))
+        applied_wall(wall_remaining)
         terminal=response if operation=='collect' else None
         try:next_response=_client_rpc(directory,[operation,'--call-id',call_id],deadline=rpc_deadline)
         except _SubmissionSlotBusy as error:
@@ -1669,7 +1681,7 @@ def _stdout_routine_feedback(feedback, *, consumed_soft_target=False):
             or channel.get('status')=='unavailable' and channel.get('reason')=='not_preflighted'))
 
 
-def _stdout_result(response,directory,*,consume_wall=False):
+def _stdout_result(response,directory,*,wait_facts=None):
     """A disposable Worker display, after the exact client receipt is accepted."""
     result=json.loads(json.dumps(response['result'],ensure_ascii=False,allow_nan=False))
     result.pop('adapter_report_interpretation',None);result.pop('research_note_hint',None)
@@ -1685,19 +1697,20 @@ def _stdout_result(response,directory,*,consume_wall=False):
         # Retire ordinary advice only when this bounded helper has consumed an
         # exact same-boot wall cutoff. Invalid and unknown feedback stays visible.
         handoff=result.get('handoff');handoff=handoff if isinstance(handoff,dict) else {}
-        recovery=result.get('recovery');recovery=recovery if isinstance(recovery,dict) else {}
-        wall_consumed=(consume_wall and isinstance(result.get('call_id'),str)
-            and (handoff.get('same_turn_wait') is True or recovery.get('same_turn_wait') is True)
-            and _research_wall_remaining(_research_wall_deadline(result)) is not None)
+        cutoff=_research_wall_deadline(result)
+        wall_consumed=(isinstance(result.get('call_id'),str) and cutoff is not None
+            and isinstance(wait_facts,dict) and wait_facts.get('wall')==dict(
+                call_id=result['call_id'],research_wall_deadline=cutoff))
         feedback.pop('qualification',None)
         if isinstance(feedback.get('review'),dict):feedback['review'].pop('research_wall_deadline',None)
         success=(result.get('status') in {'collected','known_success'}
             and result.get('state',result.get('status'))=='known_success'
             and handoff.get('action')=='consume_terminal' and handoff.get('reason')=='original_terminal_verified')
-        routine_result=((result.get('status')=='running' or success)
+        routine_result=(response.get('code')==0 and (result.get('status')=='running'
+                and _client_polling_handoff(handoff,same_turn_wait=True) or success)
             and not any(key in result for key in ('diagnostic','public_error','execution_facts','scientific_result_status'))
             and (result.get('returncode') is None or type(result.get('returncode')) is int and result['returncode']==0))
-        if wall_consumed and _stdout_routine_feedback(feedback,
+        if wall_consumed and routine_result and _stdout_routine_feedback(feedback,
                 consumed_soft_target=routine_result):result.pop('feedback')
     handoff=result.get('handoff')
     if isinstance(handoff,dict):
@@ -1723,7 +1736,7 @@ def _stdout_result(response,directory,*,consume_wall=False):
 
 def main(argv=None):
     arguments=list(sys.argv[1:] if argv is None else argv)
-    scientific=[];consume_wall=False
+    scientific=[];wait_facts={}
     from . import experiments as e
     try:
         if len(arguments)<2 or arguments[0]!='--submission-directory':
@@ -1738,11 +1751,16 @@ def main(argv=None):
                 response=dict(code=0,result=dict(status='help',usage='exp resume [--submission-ref Snnn] [--wait-seconds 0..300]',
                     note='Recover the exact original submission response without replay. Without a reference, use the exact current submit.json slot; it is published before execution even if the helper dies before a reply.'))
             else:response=dict(code=0,result=e.cli_help(command))
-            response['result']['helper_wait']='Task-bound wait segments default to '+str(int(CLIENT_WAIT_SECONDS))+' seconds. Use --wait-seconds to set a limit up to '+str(int(MAX_CLIENT_WAIT_SECONDS))+' or pass 0 to skip polling. Follow the receipt: query by original call ID, recover by submission reference, or return control. Never repeat exp run to recover a reply.'
+            response['result']['helper_wait']=(
+                f'Task-bound wait segments default to {int(CLIENT_WAIT_SECONDS)} seconds, including the first RPC. '
+                f'Use --wait-seconds to set a limit up to {int(MAX_CLIENT_WAIT_SECONDS)}. '
+                f'Pass 0 to skip polling and wait up to {int(CLIENT_RECEIPT_SECONDS)} seconds for an early receipt. '
+                'Synchronous work may outlast the segment and still own the slot. Follow the receipt to query '
+                'by original call ID, recover by submission reference, or return control. Never repeat exp run.')
             if command is None:response['result']['helper_recovery']='exp resume [--submission-ref Snnn]'
         else:
-            response=client(arguments[1],scientific,wait_seconds=wait_seconds,same_turn_wait=same_turn_wait)
-            consume_wall=wait_seconds!=0
+            response=client(arguments[1],scientific,wait_seconds=wait_seconds,same_turn_wait=same_turn_wait,
+                wait_facts=wait_facts)
     except e.CallerError as error:response=dict(code=2,result=e.caller_feedback(error))
     except _SubmissionSlotBusy as error:
         response=_unknown(reason='original_submission_slot_blocked',note=str(error))
@@ -1762,7 +1780,7 @@ def main(argv=None):
             and not isinstance(response['result'].get('handoff'),dict)):
         from . import managed_wait
         response['result']['handoff']=managed_wait.handoff(None,response['result'],'run')
-    result=_stdout_result(response,arguments[1] if len(arguments)>1 else None,consume_wall=consume_wall)
+    result=_stdout_result(response,arguments[1] if len(arguments)>1 else None,wait_facts=wait_facts)
     print(json.dumps(result,ensure_ascii=False,allow_nan=False))
     return response['code']
 
