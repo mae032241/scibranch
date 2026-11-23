@@ -254,15 +254,19 @@ def consultation_return(requester_step, advice_step):
         +_W_EXPAND+_W_RESPONSE)
 
 
-def delivery_correction(step, request, instruction):
+def delivery_correction(step, request, instruction, *, include_request=True):
+    question=('Question: '+request['question']+' Requested criterion for this work: '+request['change_criterion']+'. '
+        if include_request else 'Use that A\'s exact decision_request in the task advice pane. ')
     return (f'The final A in inputs/parents/{step:03d}/conclusion.json asked for one bounded focused check before reassessment. '
-        'Question: '+request['question']+' Requested criterion for this work: '+request['change_criterion']+'. '
+        +question+
         'Address only this question. You choose the methods, within the authorisation that remains from the original task. '+instruction)
 
 
-def resume_research(step, request, instruction):
+def resume_research(step, request, instruction, *, include_request=True):
+    question=('Its unresolved question: '+request['question']+' Requested criterion for the next work: '+request['change_criterion']+'. '
+        if include_request else 'Use that A\'s exact decision_request in the task advice pane. ')
     return (_W_COMPACT_START+f'The final A in inputs/parents/{step:03d}/conclusion.json returned to ordinary research. '
-        'Its unresolved question: '+request['question']+' Requested criterion for the next work: '+request['change_criterion']+'. '
+        +question+
         'Use the original W question, evidence and counterevidence to choose your direction and methods; H/A/E consultations '
         'are available under the ordinary rules. You are not limited to one correction gap. '
         'You may request a fresh final assessment later; no candidate gains qualification from this return. '

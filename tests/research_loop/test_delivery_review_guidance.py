@@ -234,6 +234,76 @@ def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backen
     assert 'continue_w' not in schema['properties']['next_action']['enum']
 
 
+@pytest.mark.parametrize('backend_name',['codex','protocol'])
+@pytest.mark.parametrize('same_context',[False,True])
+def test_delivery_return_packet_binds_exact_request_and_current_correction(tmp_path,backend_name,same_context):
+    root=prepare(tmp_path,None,research_strategy_version=3)
+    finish(root,1,'W',[],stage_intent='decision')
+    reviewed(root,2,1,0)
+    finish(root,2,'A',[1],action='continue_w',text='Observation '*400,
+        limitations=['Retained fixture caveat'])
+    source=c.read(c.host_record(c.workspace(root,2))/'science-output.json')
+    job=c.build_job(root,3,'W',[1,2],
+        evidence_return=delivery_review.make('delivery_correction',2,1))
+    task=c.read(c.workspace(root,3)/'science-task.json')
+    advice=next(row for row in task['parents'] if row['conclusion']=='inputs/parents/002/conclusion.json')
+    assert job['worker_continuity_version']==2
+    assert advice['relation']=='consultation_advice'
+    assert advice['decision_request']==source['decision_request']
+    assert advice['next_action']==source['next_action']
+    assert advice['scientific_result_truncated'] is True
+    assert advice['limitations']==source['limitations']
+    assert advice['limitations_omitted_count']==0
+    binding=job['worker_continuation']
+    assert (binding['version'],binding['requester_step'],binding['advice_step'])==(1,1,2)
+    intent=dict(context_mode='same_context' if same_context else 'new_context',
+        worker_continuation=dict(version=1,requester_step=1,advice_step=2,
+            mode='resume_requested' if same_context else 'new_context',
+            fallback_reason=None if same_context else 'fixture_fresh'))
+    prompt,instruction,schema=native.render_scientific_request(job,task,intent,
+        backend_name=backend_name,instruction_transport='developer' if backend_name=='codex' else 'prompt',
+        resume_session_accepted=same_context,
+        execution_interface=dict(capabilities={},result_protocol='local-result-v1'),managed_command=['experiment'])
+    if same_context:
+        pane=json.loads(next(line.removeprefix('Consultation advice: ') for line in prompt.splitlines()
+            if line.startswith('Consultation advice: ')))
+        rules=json.loads(next(line.removeprefix('Current response rules; scope binds: ')
+            for line in (prompt+'\n'+instruction).splitlines()
+            if line.startswith('Current response rules; scope binds: ')))
+        assert 'stage_response' in rules
+    else:
+        brief=json.loads(next(line.removeprefix('Task: ') for line in prompt.splitlines()
+            if line.startswith('Task: ')))
+        pane=next(row for row in brief['parents'] if row.get('relation')=='consultation_advice')
+    assert pane['decision_request']==source['decision_request']
+    assert pane['conclusion']==advice['conclusion']
+    assert pane['artifacts']==advice['artifacts']
+    execution=json.loads(next(line.removeprefix('Execution: ') for line in prompt.splitlines()
+        if line.startswith('Execution: ')).split(' Refer to calls',1)[0])
+    assert execution['frozen_mechanisms']==[]
+    assert set(schema['properties']['stage_intent']['enum'])=={'continue','handoff','decision'}
+    assert schema['properties']['search_plan']==dict(type='null')
+
+
+def test_delivery_advice_fallback_preserves_long_request_from_loaded_exact_parent():
+    request=dict(decision='mechanism',question='Q'*2048,change_criterion='C'*4096)
+    parent=dict(step=2,role='A',research_strategy_version=3,
+        evidence_return=delivery_review.make('delivery_review',1,0))
+    ref=dict(path='inputs/parents/002/conclusion.json',size_bytes=1)
+    source=dict(facts=dict(job=parent),public=dict(scientific_result='Retained advice',
+        limitations=[],next_action='resume_research',decision_request=request),
+        member=dict(navigation=dict(path='002/index.json')))
+    job=dict(step=3,role='W',worker_continuity_version=2,research_strategy_version=3,
+        direct_refs=[ref],direct_entry_points=[dict(path='inputs/parents/002/artifacts/evidence.csv')])
+    view=c._parent_view(job,ref,source=source)
+    assert 'worker_continuation' not in job
+    assert view['decision_request']==request
+    assert view['evidence']==job['direct_entry_points']
+    assert view['relation']=='consultation_advice'
+    wrong=c._parent_view(dict(job,step=4),ref,source=source)
+    assert 'decision_request' not in wrong and 'relation' not in wrong
+
+
 @pytest.mark.parametrize('invalid_request,decision_kind',[
     (dict(question='Which retained observation changes readiness?',change_criterion='A supported gap changes acceptance'),'candidate'),
     (dict(decision='unknown',question='Which observation?',change_criterion='A supported gap'),'mechanism'),

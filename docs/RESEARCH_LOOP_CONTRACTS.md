@@ -315,17 +315,26 @@ ordinary A selecting the next research step. Context-rotation refusals request `
 serial job with `purpose=worker_consultation` and an exact W return binding. Its
 return creates a successor W job with the exact preceding W and advice originals. Newly created H consultations freeze `worker_consultation_action=wait`: H answers W and returns without dispatching work or inventing a plan. Previously frozen tasks retain their original schema. E returns with extraction-specific guidance to check exact sources, scope, units, missing evidence and limitations.
 Current jobs freeze
-`worker_continuity_version=1`: the selected
+`worker_continuity_version=2`. The selected
 Backend may resume the original native W session after validating its original
 workspace/home and the successor invocation. This is serial, not a nested call.
 Unsupported capability, changed profile/backend, inherited sources, unavailable
 shared home/session or required context rotation explicitly use a fresh context.
 An uncertain or failed requested resume never triggers a fresh replay. Only the
 verified native outcome reports same_session; planned resume is not success. Pi
-currently does not support `consultation_resume`, so H/A/E consultation returns
+currently does not support `consultation_resume`, so H/A/E consultation and
+pre-delivery returns
 explicitly use `new_context`. Same-logical-task fragment, repair and managed-execution
 wake can still append to the exact original Pi session under their own gates. Ordinary A consultation does not consume an
 assessment cycle, update main-line judgment, recommend a candidate or grant qualification.
+
+With version 2, a pre-delivery A returning `resume_research` or its one bounded
+`continue_w` can also resume the verified session of the exact reviewed W.
+An ambiguous or unavailable original uses a new context. The successor receives
+the exact request and a bounded excerpt of the accepted A advice, with links
+to the complete original and evidence. A bounded correction retains its
+current response choices and previously frozen eligible mechanisms, including
+when the original W session is reused. Earlier versions preserve their frozen routes.
 
 New preparations with `max_context_windows` additionally freeze
 `worker_fragment_policy.context_handoff_version=2` (public declaration:

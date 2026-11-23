@@ -15,10 +15,12 @@ class ResumeUnavailable(ValueError):
 
 
 def consultation_binding(root, job, *, parents):
-    """Bind ordinary advice to its exact W from the producer's parent facts."""
-    if (job.get('worker_continuity_version')!=1 or job.get('role')!='W'
+    """Bind advice to its exact W from the producer's loaded parent facts."""
+    version=job.get('worker_continuity_version')
+    if (version not in (1,2) or job.get('role')!='W'
             or any(job.get(key) for key in ('purpose','formal_review','final_only','final_report',
-                'engineering_repair','author_correction','correction_request','evidence_return'))
+                'engineering_repair','author_correction','correction_request'))
+            or version==1 and job.get('evidence_return')
             or job['step']-1 not in parents):
         return None
     advice=parents[job['step']-1]
@@ -26,22 +28,32 @@ def consultation_binding(root, job, *, parents):
     if (consultant.get('role') not in ({'H','A','E'} if job.get('advisory_scope_version')==1 else {'H','A'}) or consultant.get('formal_review')
             or any(consultant.get(key) for key in ('final_only','final_report',
                 'engineering_repair','author_correction','correction_request'))
-            or consultant.get('purpose') not in {None,'worker_consultation'}
-            or (consultant.get('evidence_return') or {}).get('kind') is not None):
+            or consultant.get('purpose') not in {None,'worker_consultation'}):
         return None
-    if consultant.get('role')=='E' and (consultant.get('advisory_scope_version')!=1
-            or consultant.get('purpose')!='worker_consultation'
-            or (consultant.get('evidence_return') or {}).get('role')!='W'):
-        return None
-    requester=(consultant.get('evidence_return') or {}).get('step')
-    if consultant.get('purpose')!='worker_consultation':
-        if consultant['role']!='A' or advice['payload'].get('next_action')!='continue_w':
+    from . import delivery_review
+    reviewed=delivery_review.binding(consultant) if version==2 else None
+    if reviewed is not None:
+        requester=_delivery_review_requester(job,advice,parents=parents,bound=reviewed)
+    else:
+        if (job.get('evidence_return')
+                or (consultant.get('evidence_return') or {}).get('kind') is not None):
             return None
-        workers=[step for step,facts in parents.items() if facts['job']['role']=='W'
-            and any(ref['path']==f'inputs/parents/{step:03d}/conclusion.json'
-                for ref in consultant.get('direct_refs',[]))]
-        requester=max(workers,default=None)
+        if consultant.get('role')=='E' and (consultant.get('advisory_scope_version')!=1
+                or consultant.get('purpose')!='worker_consultation'
+                or (consultant.get('evidence_return') or {}).get('role')!='W'):
+            return None
+        requester=(consultant.get('evidence_return') or {}).get('step')
+        if consultant.get('purpose')!='worker_consultation':
+            if consultant['role']!='A' or advice['payload'].get('next_action')!='continue_w':
+                return None
+            workers=[step for step,facts in parents.items() if facts['job']['role']=='W'
+                and any(ref['path']==f'inputs/parents/{step:03d}/conclusion.json'
+                    for ref in consultant.get('direct_refs',[]))]
+            requester=max(workers,default=None)
     if requester not in parents or parents[requester]['job']['role']!='W':
+        return None
+    if reviewed is not None and any(not any(ref['path']==f'inputs/parents/{step:03d}/conclusion.json'
+            for ref in job.get('direct_refs',[])) for step in (requester,consultant['step'])):
         return None
     source=parents[requester]
     return dict(version=1,requester_step=requester,advice_step=consultant['step'],
@@ -51,6 +63,32 @@ def consultation_binding(root, job, *, parents):
         advice_seal=dict(path=str(Path(advice['seal']['job_ref']['path']).parents[1]/
             'native-evidence'/f'{consultant["step"]:03d}'/'result-identity.json')),
         requester_native=dict(path=str(Path(source['seal']['raw_ref']['path']).parent/'native-intent.json')))
+
+
+def _delivery_review_requester(job, advice, *, parents, bound):
+    """Resolve pre-delivery returns without guessing an implicit A's W author."""
+    from . import delivery_review
+    consultant=advice['job']
+    action=advice['payload'].get('next_action')
+    if bound['kind']!='delivery_review' or action not in {'resume_research','continue_w'}:
+        return None
+    if action=='continue_w':
+        if (bound['corrections_used']!=0 or delivery_review.binding(job)!=delivery_review.make(
+                'delivery_correction',consultant['step'],1)):
+            return None
+    elif job.get('evidence_return') is not None:
+        return None
+    if bound['step'] not in parents:
+        return None
+    delivery_review.validate_parent(consultant,parents)
+    reviewed=parents[bound['step']]
+    if reviewed['job']['role']=='W':
+        return bound['step']
+    direct=[int(Path(ref['path']).parts[2]) for ref in reviewed['job'].get('direct_refs',[])]
+    if any(step not in parents for step in direct):
+        return None
+    workers=[step for step in direct if parents[step]['job']['role']=='W']
+    return workers[0] if len(workers)==1 else None
 
 
 def consultation_launch(root, job, *, settings, backend, profile):
@@ -63,7 +101,7 @@ def consultation_launch(root, job, *, settings, backend, profile):
     binding=job.get('worker_continuation')
     if binding is None:return {}
     source,advice=binding.get('requester_step'),binding.get('advice_step')
-    if (job.get('worker_continuity_version')!=1 or job.get('role')!='W'
+    if (job.get('worker_continuity_version') not in (1,2) or job.get('role')!='W'
             or type(source) is not int or type(advice) is not int or not 0<source<advice<job['step']
             or advice!=job['step']-1 or binding.get('version')!=1
             or any(not any(ref['path']==f'inputs/parents/{step:03d}/conclusion.json'
@@ -148,7 +186,7 @@ def consultation_intent(job, intent, *, settings, backend):
     binding=job.get('worker_continuation')
     public=intent.get('worker_continuation')
     if (not isinstance(binding,dict) or not isinstance(public,dict)
-            or job.get('worker_continuity_version')!=1 or job.get('role')!='W'
+            or job.get('worker_continuity_version') not in (1,2) or job.get('role')!='W'
             or public.get('version')!=1
             or any(public.get(key)!=binding.get(key) for key in ('requester_step','advice_step'))):
         raise ValueError('Accepted worker consultation plan changed')

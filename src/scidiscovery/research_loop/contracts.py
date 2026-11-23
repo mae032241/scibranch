@@ -639,11 +639,28 @@ def _parent_view(job, ref, *, source=None, limitation_bytes=1024):
             fields=(('summary',384),('scientific_result',1536))
         elif job['role']=='W' and view['role'] in {'H','A','E'}:
             advice_step=(job.get('worker_continuation') or {}).get('advice_step')
-            if type(advice_step) is int and ref['path']==f'inputs/parents/{advice_step:03d}/conclusion.json':
+            delivery_advice=False
+            if (job.get('worker_continuity_version')==2 and view['role']=='A'
+                    and ref['path']==f'inputs/parents/{job["step"]-1:03d}/conclusion.json'):
+                prior=delivery_review.binding(source['facts']['job'])
+                current=delivery_review.binding(job)
+                action=payload.get('next_action')
+                ordinary=not any(job.get(key) for key in ('purpose','formal_review','final_only',
+                    'final_report','engineering_repair','author_correction','correction_request'))
+                delivery_advice=(prior is not None and prior['kind']=='delivery_review' and ordinary
+                    and (action=='resume_research' and job.get('evidence_return') is None
+                        or action=='continue_w' and prior['corrections_used']==0 and current is not None
+                            and current['kind']=='delivery_correction' and current['step']==job['step']-1))
+            if (delivery_advice or type(advice_step) is int
+                    and ref['path']==f'inputs/parents/{advice_step:03d}/conclusion.json'):
                 view['relation']='consultation_advice'
-                fields=(('scientific_result',1536),)
+                capacity=3072 if delivery_advice else 1536
+                fields=(('scientific_result',capacity),)
                 if not isinstance(payload.get('scientific_result'),str) or not payload['scientific_result'].strip():
-                    fields=(('summary',1536),)
+                    fields=(('summary',capacity),)
+                if delivery_advice:
+                    view['next_action']=payload['next_action']
+                    view['decision_request']=copy.deepcopy(payload['decision_request'])
         for key,capacity in fields:
             text=payload.get(key)
             if isinstance(text,str):
@@ -2340,7 +2357,7 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
             job['worker_continuity_version']=retained['worker_continuity_version']
     else:
 
-        job['worker_continuity_version']=1
+        job['worker_continuity_version']=2
     advice = retained.get('role_guidance') if retained is not None else policy.get('role_guidance', {}).get(role)
     if advice is not None:
         job['role_guidance'] = advice

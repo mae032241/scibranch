@@ -303,7 +303,7 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
         author=None, final_return=False, wake_results=None, resume_session_accepted=None,
         managed_launcher=None, managed_tool=None, retained_instruction=None):
     """Pure rendering of the complete request; no later response-format appends."""
-    from . import budget_notice, contracts as c
+    from . import budget_notice, contracts as c, delivery_review
     ordinary_w=budget_notice.ordinary_worker(job,intent,author=bool(author),final_return=final_return)
     formal=bool(job.get('formal_review'))
     output_repair=intent.get('output_repair') is not None
@@ -311,6 +311,9 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
         (resume_session_accepted if resume_session_accepted is not None else
             intent.get('context_mode') in {'same_context','same_session'}
             or isinstance(intent.get('session'),dict)))
+    first_delivery_correction=(job.get('worker_continuity_version')==2 and job['role']=='W'
+        and delivery_review.scope(job)=='delivery_correction'
+        and (not same_context or intent.get('worker_continuation') and not intent.get('attempt')))
     brief=None if author or same_context else _direct_task_brief(job,task)
     schema=c.result_schema(job['role'],job.get('handoff_protocol',c.HANDOFF_PROTOCOL),
         'selection' in job,**c.response_options(job,author_closeout=bool(author)))
@@ -341,13 +344,19 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             # once in the instruction layer, including frozen-task append rules.
             replacements=rules
             additions={}
-        elif (codex_thread and same_context and intent.get('worker_continuation')
+        elif ((codex_thread or job.get('worker_continuity_version')==2)
+                and same_context and intent.get('worker_continuation')
                 and not intent.get('attempt') and not author):
             # W's previous thread has the original task. Supply the successor's
             # namespace and references even when its own task file has current rules.
             replacements.update(implementation_navigation=c.implementation_navigation(job))
             for key in ('mechanism_identity','role_contract'):
                 if key in rules:replacements[key]=rules[key]
+            if job.get('worker_continuity_version')==2:
+                # The resumed thread can still remember ordinary W rules.
+                # Bind the current restricted correction menu on its first turn.
+                replacements['stage_response']=rules['stage_response']
+                additions.pop('stage_response',None)
             if job.get('worker_fragment_policy'):
                 replacements['continuation_context']=job['worker_fragment_policy'].get('context')
         format_rule=('Current response rules; scope binds: '+json.dumps(replacements,ensure_ascii=False,separators=(',',':'))
@@ -406,6 +415,9 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
     if execution_interface is not None and not author and not output_repair:
         tool_binding=dict(command=managed_command,lifecycle=execution_interface['capabilities'],
             result_protocol=execution_interface['result_protocol'])
+        if first_delivery_correction:
+            tool_binding['frozen_mechanisms']=[dict(number=row['ordinal'],mechanism_ref=row['mechanism_ref'])
+                for row in ((job.get('search') or {}).get('breadth') or {}).get('mechanisms',[])]
         if managed_tool is not None:tool_binding['blocking_tool']=managed_tool
         if managed_launcher is not None:tool_binding['launcher']=str(managed_launcher)
         prompt+='\nExecution: '+json.dumps(tool_binding,ensure_ascii=False,separators=(',',':'))
@@ -421,7 +433,9 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
                 'The same arguments also work with the bound launcher.')
         if job['role']=='W':
             from . import delivery_review, experiment_client, worker_research
-            if not same_context and delivery_review.scope(job)=='delivery_correction':
+            if first_delivery_correction and not tool_binding['frozen_mechanisms']:
+                prompt+=' Use retained evidence only; this correction has no frozen mechanism for new execution.'
+            elif delivery_review.scope(job)=='delivery_correction' and (not same_context or first_delivery_correction):
                 prompt+=' Run with `exp run --script code/<entry> --mechanism N` using the frozen number.'
             elif not same_context and worker_research.applicable(job):
                 ref=f'w{job["step"]:03d}.baseline'

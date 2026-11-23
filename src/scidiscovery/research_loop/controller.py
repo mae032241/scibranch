@@ -1067,12 +1067,14 @@ def _route(root, step, role, result, job, current_h, current_w, *, audit_unavail
                     *[int(Path(ref['path']).parts[2]) for ref in job.get('direct_refs',[])])
                 if result['next_action']=='resume_research':
                     return Route(role='W',parents=parents,
-                        instruction=guidance.resume_research(step,result['decision_request'],instruction),
+                        instruction=guidance.resume_research(step,result['decision_request'],instruction,
+                            include_request=job.get('worker_continuity_version')!=2),
                         current_h=current_h,current_w=current_w)
                 if bound['corrections_used']!=0:
                     raise ValueError('Delivery correction allowance is consumed')
                 return Route(role='W',parents=parents,
-                    instruction=guidance.delivery_correction(step,result['decision_request'],instruction),
+                    instruction=guidance.delivery_correction(step,result['decision_request'],instruction,
+                        include_request=job.get('worker_continuity_version')!=2),
                     evidence_return=delivery_review.make('delivery_correction',step,1),
                     current_h=current_h,current_w=current_w)
             return Route(role=None,current_h=current_h,current_w=current_w)
@@ -1138,7 +1140,7 @@ def _route(root, step, role, result, job, current_h, current_w, *, audit_unavail
                 raise ValueError('W consultation requires its explicit decision-changing information question')
             return Route(role={'revise_h':'H','review':'A','extract':'E'}[intent],parents=_parents(current_h,step),
                 instruction=guidance.worker_consultation(step,instruction,question=consultation,intent=intent,
-                    same_session=job.get('worker_continuity_version')==1),
+                    same_session=job.get('worker_continuity_version') in (1,2)),
                 evidence_return=dict(role='W',step=step),current_h=current_h,current_w=current_w)
         if intent=='continue':
             return Route(role='A',parents=_parents(current_h,step),

@@ -50,8 +50,10 @@ def original(tmp_path):
     return root,job,settings,session,state
 
 
-def test_supported_backend_resumes_original_thread_with_validated_successor_workspace(tmp_path):
+@pytest.mark.parametrize('version',[1,2])
+def test_supported_backend_resumes_original_thread_with_validated_successor_workspace(tmp_path,version):
     root,job,settings,session,state=original(tmp_path)
+    job['worker_continuity_version']=version
     backend=backends.selected(settings)
     plan=continuation.consultation_launch(root,job,settings=settings,backend=backend,profile=PROFILE)
     assert plan['worker_continuation']['mode']=='resume_requested'
@@ -67,6 +69,142 @@ def test_supported_backend_resumes_original_thread_with_validated_successor_work
     assert observation['context_windows']['windows_started']==3
     assert observation['baseline_tokens']==state['cursor']['terminal_tokens']
     assert Path(session['path']).read_bytes()==b'opaque original native transcript\n'
+
+
+def _review_parents(root, *, reviewed=1, action='resume_research', a_origin=False):
+    def facts(step,role,**extra):
+        return dict(job=dict(step=step,role=role,research_strategy_version=3,**extra),
+            payload=dict(stage_intent='decision') if role=='W' else dict(next_action=action),
+            seal=dict(job_ref=dict(path=str(root/'jobs'/f'{step:03d}.json')),
+                raw_ref=dict(path=str(root/'native-evidence'/f'{step:03d}'/'science-output.json'))))
+    parents={1:facts(1,'W'),3:facts(3,'W')}
+    if a_origin:
+        parents[2]=facts(2,'A',direct_refs=[dict(path='inputs/parents/001/conclusion.json')])
+        parents[2]['payload']=dict(next_action='finish')
+        reviewed=2
+    parents[4]=facts(4,'A',evidence_return=dict(kind='delivery_review',step=reviewed,corrections_used=0),
+        direct_refs=[dict(path=f'inputs/parents/{step:03d}/conclusion.json') for step in (1,2,3) if step in parents])
+    job=dict(step=5,role='W',worker_continuity_version=2,research_strategy_version=3,
+        direct_refs=[dict(path=f'inputs/parents/{step:03d}/conclusion.json') for step in parents])
+    if action=='continue_w':
+        job['evidence_return']=dict(kind='delivery_correction',step=4,corrections_used=1)
+    return job,parents
+
+
+@pytest.mark.parametrize('action',['resume_research','continue_w'])
+@pytest.mark.parametrize('a_origin',[False,True])
+def test_v2_delivery_return_selects_exact_reviewed_worker_not_newer_parent(tmp_path,action,a_origin):
+    job,parents=_review_parents(tmp_path,action=action,a_origin=a_origin)
+    binding=continuation.consultation_binding(tmp_path,job,parents=parents)
+    assert binding['version']==1
+    assert (binding['requester_step'],binding['advice_step'])==(1,4)
+    assert binding['requester_job']==parents[1]['seal']['job_ref']
+    assert binding['advice_job']==parents[4]['seal']['job_ref']
+    assert binding['requester_native']==dict(path=str(tmp_path/'native-evidence/001/native-intent.json'))
+
+
+@pytest.mark.parametrize('version',[None,1])
+@pytest.mark.parametrize('action',['resume_research','continue_w'])
+def test_historical_delivery_returns_keep_no_consultation_binding(tmp_path,version,action):
+    job,parents=_review_parents(tmp_path,action=action)
+    if version is None:job.pop('worker_continuity_version')
+    else:job['worker_continuity_version']=version
+    assert continuation.consultation_binding(tmp_path,job,parents=parents) is None
+
+
+def test_v2_preserves_ordinary_advice_requester_selection_and_receipt(tmp_path):
+    job,parents=_review_parents(tmp_path)
+    parents[4]['job'].pop('evidence_return')
+    parents[4]['payload']['next_action']='continue_w'
+    job['worker_continuity_version']=1
+    historical=continuation.consultation_binding(tmp_path,job,parents=parents)
+    job['worker_continuity_version']=2
+    current=continuation.consultation_binding(tmp_path,job,parents=parents)
+    assert current==historical
+    assert (current['requester_step'],current['advice_step'])==(3,4)
+
+
+def test_v2_research_return_does_not_inherit_an_unrelated_return_scope(tmp_path):
+    job,parents=_review_parents(tmp_path)
+    job['evidence_return']=dict(role='W',step=1)
+    assert continuation.consultation_binding(tmp_path,job,parents=parents) is None
+
+
+@pytest.mark.parametrize('version',[None,1,2])
+@pytest.mark.parametrize('action',['resume_research','continue_w'])
+def test_delivery_route_inlines_request_only_for_historical_a(tmp_path,monkeypatch,version,action):
+    from scidiscovery.research_loop import controller,guidance
+    _,parents=_review_parents(tmp_path,action=action)
+    advisor=parents[4]['job']
+    if version is not None:advisor['worker_continuity_version']=version
+    request=dict(decision='candidate',question='exact-question',change_criterion='exact-criterion')
+    result=dict(next_action=action,decision_request=request,route_reason='exact-route')
+    calls=[]
+    function='resume_research' if action=='resume_research' else 'delivery_correction'
+    original=getattr(guidance,function)
+    def record(step,selected,instruction,*,include_request=True):
+        calls.append((step,selected,instruction,include_request))
+        return original(step,selected,instruction,include_request=include_request)
+    monkeypatch.setattr(guidance,function,record)
+    route=controller._route(tmp_path,4,'A',result,advisor,None,3)
+    assert route.role=='W'
+    assert calls==[(4,request,'exact-route',version!=2)]
+    assert route.evidence_return==(dict(kind='delivery_correction',step=4,corrections_used=1)
+        if action=='continue_w' else None)
+
+
+@pytest.mark.parametrize('action',['resume_research','continue_w'])
+def test_ambiguous_a_origin_return_uses_fresh_context_without_guessing(tmp_path,action):
+    job,parents=_review_parents(tmp_path,action=action,a_origin=True)
+    parents[2]['job']['direct_refs'].append(dict(path='inputs/parents/003/conclusion.json'))
+    assert continuation.consultation_binding(tmp_path,job,parents=parents) is None
+
+
+def test_a_origin_with_unloaded_direct_parent_does_not_guess_author(tmp_path):
+    job,parents=_review_parents(tmp_path,a_origin=True)
+    parents[2]['job']['direct_refs'].append(dict(path='inputs/parents/003/conclusion.json'))
+    parents.pop(3)
+    assert continuation.consultation_binding(tmp_path,job,parents=parents) is None
+
+
+@pytest.mark.parametrize('change',['missing_reviewed','foreign_direct_source','consumed_correction'])
+def test_v2_review_return_rejects_changed_review_scope(tmp_path,change):
+    job,parents=_review_parents(tmp_path,action='continue_w')
+    if change=='missing_reviewed':parents.pop(1)
+    if change=='foreign_direct_source':parents[4]['job']['direct_refs']=[dict(path='inputs/parents/003/conclusion.json')]
+    if change=='consumed_correction':parents[4]['job']['evidence_return']['corrections_used']=1
+    if change in {'missing_reviewed','consumed_correction'}:
+        assert continuation.consultation_binding(tmp_path,job,parents=parents) is None
+    else:
+        with pytest.raises(ValueError):continuation.consultation_binding(tmp_path,job,parents=parents)
+
+
+@pytest.mark.parametrize('action',['resume_research','continue_w'])
+def test_v2_delivery_return_uses_existing_launch_and_accepted_intent_owner(tmp_path,monkeypatch,action):
+    root,job,settings,session,state=original(tmp_path)
+    job['worker_continuity_version']=2
+    job['research_strategy_version']=3
+    if action=='continue_w':job['evidence_return']=dict(kind='delivery_correction',step=2,corrections_used=1)
+    parents={1:dict(job=dict(step=1,role='W',research_strategy_version=3),
+        payload=dict(stage_intent='decision'),seal=c.read(root/'native-evidence/001/result-identity.json')),
+        2:dict(job=dict(step=2,role='A',research_strategy_version=3,
+            evidence_return=dict(kind='delivery_review',step=1,corrections_used=0),
+            direct_refs=[dict(path='inputs/parents/001/conclusion.json')]),
+            payload=dict(next_action=action),seal=c.read(root/'native-evidence/002/result-identity.json'))}
+    job['worker_continuation']=continuation.consultation_binding(root,job,parents=parents)
+    backend=backends.selected(settings)
+    plan=continuation.consultation_launch(root,job,settings=settings,backend=backend,profile=PROFILE)
+    assert plan['worker_continuation']==dict(version=1,requester_step=1,advice_step=2,
+        mode='resume_requested',fallback_reason=None)
+    with monkeypatch.context() as accepted:
+        def forbidden(*args,**kwargs):raise AssertionError('Accepted intent reopened its source')
+        accepted.setattr(c,'read',forbidden)
+        consumed=continuation.consultation_intent(job,plan,settings=settings,backend=backend)
+    assert consumed['session']==session and consumed['worker_context_state']==state
+    path=root/'native-evidence/001/result-identity.json';seal=c.read(path)
+    seal['job_ref']=c.record_ref(root/'jobs/002.json');c.write(path,seal)
+    with pytest.raises(ValueError):
+        continuation.consultation_launch(root,job,settings=settings,backend=backend,profile=PROFILE)
 
 
 @pytest.mark.parametrize('change,reason',[

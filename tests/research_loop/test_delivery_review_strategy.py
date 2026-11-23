@@ -531,7 +531,9 @@ def test_resume_research_cold_route_runs_ordinary_w_consultation_and_new_final_a
             assert {source,first['evidence_return']['step']}<=set(parents)
             assert all(job.get(key)==first.get(key) for key in ('experiment_mode','execution_config_record'))
             task=c.read(c.workspace(root,step)/'science-task.json')
-            assert REQUEST['question'] in task['question'] and REQUEST['change_criterion'] in task['question']
+            advice=next(row for row in task['parents'] if row.get('relation')=='consultation_advice')
+            assert advice['decision_request']==REQUEST
+            assert advice['conclusion']==f'inputs/parents/{source:03d}/conclusion.json'
             schema=c.result_schema('W',**c.response_options(job))
             assert {'revise_h','review','extract'}<=set(schema['properties']['stage_intent']['enum'])
             assert schema['properties'].get('search_plan')!=dict(type='null')
