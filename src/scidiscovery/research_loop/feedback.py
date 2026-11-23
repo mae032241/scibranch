@@ -95,52 +95,75 @@ def budget_hint(work):
 
 
 def live(root, job):
-    """Reuse the frozen observer without sealing, archiving or taking the writer lock."""
+    """Read live feedback for the exact original job."""
     root = Path(root)
+    settings = c.settings(root)
+    return live_from_facts(root, job, settings=settings, facts=live_facts(root, job, settings=settings))
+
+
+def _unavailable(root, settings, result, error, operation):
+    from . import public_output
+    clean = public_output.cleaner(root, settings)
+    return dict(result, public_error=dict(code=type(error).__name__,
+        diagnostic=clean(f'{operation}: {type(error).__name__}: {error}', 2048)))
+
+
+def live_facts(root, job, *, settings):
+    """Capture the exact observer inputs while reading the current control snapshot."""
     advisory = budget_hint(c.workspace(root, job['step']))
     result = dict(version=VERSION, status='unavailable', calls=[], counts=None, omitted_count=None,
         coverage='unavailable', observed_at=None, budget=advisory,
         limitation='Budget notification capability is reported separately; advice is also available on explicit query. Unmanaged work is not covered.')
-    settings=c.settings(root)
     config = settings.get('history_observer')
-    def unavailable(error, operation):
-        from . import public_output
-        clean=public_output.cleaner(root,settings)
-        return dict(result,public_error=dict(code=type(error).__name__,
-            diagnostic=clean(f'{operation}: {type(error).__name__}: {error}',2048)))
     registered=job.get('experiment_interface_version')==1
     if job.get('live_feedback_version') != VERSION or (not registered and (config is None or config.get('contract_version') != 2)):
-        return result
+        return result, None
     chains = execution.records(root, job['step'])
     intent_path = chains[-1] / 'native-intent.json'
     if not intent_path.exists():
-        return result
+        return result, None
     task = c.record_ref(root / 'jobs' / f'{job["step"]:03d}.json')
     try:
         intent = c.read(c.regular(intent_path))
     except (json.JSONDecodeError, UnicodeDecodeError) as error:
-        return unavailable(error,'Original live-feedback intent could not be decoded')
+        return _unavailable(root, settings, result, error, 'Original live-feedback intent could not be decoded'), None
     except (OSError, ValueError, RecursionError) as error:
         raise history.ObserverIntegrityError('Live feedback original intent cannot be read') from error
     if not isinstance(intent, dict) or intent.get('task_ref') != task:
         raise history.ObserverIntegrityError('Live feedback original task identity changed')
-    keys = [execution.identity(root, job['step'], attempt) for attempt in range(len(chains))]
-    if not keys:
-        return result
+    keys = [execution.identity_from_chain(root, job['step'], chains, attempt) for attempt in range(len(chains))]
     scope = dict(step=job['step'], role=job['role'], job_ref=task,
         execution_keys=keys, mechanism_ref=None if (job.get('search') or {}).get('breadth') else ((job.get('search') or {}).get('focus') or {}).get('mechanism_ref'))
     request = dict(progress_version=VERSION, root=str(root), step=job['step'], scope=scope,
         config=config['config'] if not registered else None)
-    try:
-        if registered:
-            from . import experiments
+    frozen = None
+    if registered:
+        try:
             path=chains[-1]/'experiment-config.json'
-            if not path.exists():return result
+            if not path.exists():return result, None
             frozen=c.read(c.regular(path))
             bound=frozen['scope']
             if (bound['step']!=scope['step'] or bound['role']!=scope['role'] or bound['job_ref']!=task
                     or bound['execution_key'] not in keys or bound['mechanism_ref']!=scope['mechanism_ref']):
                 raise history.ObserverIntegrityError('Registered experiment observation escaped its frozen task')
+        except history.ObserverIntegrityError:
+            raise
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            return _unavailable(root, settings, result, error, 'Live execution feedback could not be observed'), None
+    return result, dict(request=request, config=config, registered=registered, frozen=frozen)
+
+
+def live_from_facts(root, job, *, settings, facts):
+    """Run the original observer outside the ledger lock."""
+    result, observer = facts
+    if observer is None:
+        return result
+    request, config = observer['request'], observer['config']
+    scope, registered = request['scope'], observer['registered']
+    try:
+        if registered:
+            from . import experiments
+            frozen = observer['frozen']
             try:
                 value=dict(experiments.progress(frozen),scope=scope)
                 result['review']=experiments.review_feedback(frozen)
@@ -205,7 +228,7 @@ def live(root, job):
     except history.ObserverIntegrityError:
         raise
     except (OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired) as error:
-        return unavailable(error,'Live execution feedback could not be observed')
+        return _unavailable(root, settings, result, error, 'Live execution feedback could not be observed')
     result.update(status='observed', **{key: value[key] for key in ('calls', 'counts', 'omitted_count', 'coverage', 'observed_at')})
     result['qualification'] = 'Completion metadata only; source/model integrity, audit and target suitability are not established.'
     return result

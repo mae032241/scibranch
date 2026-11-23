@@ -607,6 +607,7 @@ def definition(work, attempt, *, python=None):
         'review-reflection|review-direction|progress-time|progress-context|'
         'progress-context-unknown|progress-context-near|progress-context-90|investment')
     post_tool_command = (
+        f'if [ ! -e {hint_arg} ] && [ ! -L {hint_arg} ]; then exit 0; fi; '
         f'if [ -f {hint_arg} ] && [ ! -L {hint_arg} ] && [ -r {hint_arg} ] && '
         f'scid_budget_payload=$(head -c 4097 {hint_arg} 2>/dev/null); then '
         'case "$scid_budget_payload" in *\'"closeout_notices"\'*) ;; *) exit 0;; esac; '

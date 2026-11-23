@@ -557,6 +557,37 @@ def test_same_thread_historical_consultation_without_inline_advice_keeps_origina
     assert 'Consultation advice:' not in prompt
 
 
+@pytest.mark.parametrize('mode',['same_context','new_context'])
+@pytest.mark.parametrize('summary',[
+    pytest.param('Authored advice. '+'測'*550,id='authored'),
+    pytest.param('',id='empty'),pytest.param(' \n ',id='whitespace')])
+def test_blank_consultation_result_uses_authored_summary_or_exact_original(mode,summary):
+    original='inputs/parents/002/conclusion.json';ref=dict(path=original)
+    job=dict(role='W',step=3,handoff_protocol=c.HANDOFF_PROTOCOL,scientific_response_fields=[],
+        research_strategy_version=3,direct_refs=[ref],worker_continuation=dict(advice_step=2),
+        goal_text='Assess the retained evidence.',global_materials=[dict(path='inputs/global/objective.md')])
+    source=dict(public=dict(scientific_result=' \n ',summary=summary,limitations=['Unverified transfer.']),
+        facts=dict(job=dict(role='A')),member=dict(navigation=dict(path='nodes/fixture/002/index.json')))
+    advice=c._parent_view(job,ref,source=source)
+    task=dict(parents=[advice],**{'global':dict(objective=job['global_materials'][0]['path'])})
+    intent=dict(context_mode=mode,worker_continuation=dict(advice_step=2,
+        mode='resume_requested' if mode=='same_context' else 'new_context'))
+
+    prompt,_,_=native.render_scientific_request(job,task,intent,
+        backend_name='codex',instruction_transport='developer')
+
+    assert original in prompt
+    if summary.strip():
+        assert 'Unverified transfer.' in prompt
+        assert 'scientific_result' not in advice and advice['summary_truncated']
+        assert len(advice['summary'].encode())<=1536
+        assert prompt.count(advice['summary'])==1
+        assert f'Read the new advice in {original}.' not in prompt
+    else:
+        assert f'Read the new advice in {original}.' in prompt
+        assert 'Consultation advice:' not in prompt
+
+
 def test_runner_consumes_accepted_plan_without_reopening_source_originals(tmp_path,monkeypatch):
     root,job,settings,session,state=original(tmp_path)
     backend=backends.selected(settings)

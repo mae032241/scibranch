@@ -1,14 +1,18 @@
 """Bounded accepted budget reads and event/index/head crash recovery."""
+import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import threading
 
 import pytest
 
 from scidiscovery.research_loop import accepted_budget as accepted, atomic_files, budget
-from scidiscovery.research_loop import contracts as c, controller, native
+from scidiscovery.research_loop import cli, contracts as c, controller, instance_control, native
 
 
-def prepare(tmp_path):
+def prepare(tmp_path, *, started=True):
     public = tmp_path/'public'
     public.mkdir()
     objective = public/'objective.md'
@@ -20,9 +24,70 @@ def prepare(tmp_path):
     assert state['search_ref']['path'] == 'host-history/breadth-initial.json'
     assert c.read(root/state['search_ref']['path']) == state['search']
     assert 'breadth_snapshot' not in state.prefix
-    c.write(root/'host-started.json', budget.clock_stamp())
-    budget.transition(root, 'paused', 'fixture_start')
+    if started:
+        c.write(root/'host-started.json', budget.clock_stamp())
+        budget.transition(root, 'paused', 'fixture_start')
     return root
+
+
+def test_status_does_not_create_a_ledger_lock_on_a_prepared_instance(tmp_path):
+    root = prepare(tmp_path, started=False)
+    lock = root/'control-ledger.lock'
+    assert not lock.exists()
+    assert instance_control.status(root)['nodes'] == []
+    assert not lock.exists()
+
+
+def test_status_rejects_a_snapshot_crossing_first_ledger_publication(tmp_path, monkeypatch, capsys):
+    root = prepare(tmp_path, started=False)
+    read = instance_control._status_snapshot
+
+    def publish_after_read(*args, **kwargs):
+        snapshot = read(*args, **kwargs)
+        c.write(root/'host-started.json', budget.clock_stamp())
+        budget.transition(root, 'paused', 'fixture_first_publication')
+        return snapshot
+
+    with monkeypatch.context() as patch:
+        patch.setattr(instance_control, '_status_snapshot', publish_after_read)
+        assert cli.main(['status', '--root', str(root), '--no-live-feedback']) == 1
+        assert json.loads(capsys.readouterr().out)['code'] == 'status_busy'
+    assert instance_control.status(root)['budget']['ledger_events'] == 1
+
+
+@pytest.mark.process_e2e
+def test_status_cli_reports_busy_during_native_intent_publication(tmp_path, monkeypatch):
+    root = prepare(tmp_path)
+    c.build_job(root, 1, 'E', [])
+    record = c.host_record(c.workspace(root, 1))
+    intent = dict(task_ref=c.record_ref(root/'jobs/001.json'))
+    before = accepted.read(root)['seq']
+    install = accepted._install_indexes
+    src = str(Path(c.__file__).parents[2])
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, (src, os.environ.get('PYTHONPATH')))))
+
+    def status():
+        return subprocess.run([sys.executable, '-m', 'scidiscovery.research_loop.cli',
+            'status', '--root', str(root), '--no-live-feedback'],
+            env=env, capture_output=True, text=True, timeout=10)
+
+    def observe_during_publication(path, event):
+        install(path, event)
+        assert c.read(root/accepted.HEAD)['seq'] == before
+        assert c.read(record/'native-intent.json') == intent
+        result = status()
+        assert result.returncode == 1, result.stderr
+        value = json.loads(result.stdout)
+        assert (value['status'], value['code']) == ('error', 'status_busy')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(accepted, '_install_indexes', observe_during_publication)
+        accepted.accept_native(root, 1, record, intent)
+    result = status()
+    assert result.returncode == 0, result.stderr
+    value = json.loads(result.stdout)
+    assert value['budget']['ledger_events'] == before + 1
+    assert value['nodes'][0]['step'] == 1
 
 
 def test_cold_head_reads_no_accepted_ledger_prefix_and_remains_small(tmp_path, monkeypatch):

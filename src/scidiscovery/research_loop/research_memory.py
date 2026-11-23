@@ -120,7 +120,10 @@ def preview(science, *, memory, source):
     A stopped, unsealed output supplies its authored memory as written; that
     caller labels it once as unverified instead of binding its references.
     """
+    from .contracts import result_summary
     science=science or {};memory=memory or {}
+    summary=result_summary(science)
+    if 'summary' not in science and not summary:summary=None
     update_notice=''
     if memory.get('update_diagnostics'):
         update_notice='Memory update rejected. '+(
@@ -135,7 +138,7 @@ def preview(science, *, memory, source):
     return dict(source=copy.deepcopy(source),memory_source=copy.deepcopy(memory.get('source')),
         update_source=copy.deepcopy(memory.get('update_source')),
         update_diagnostics=copy.deepcopy(rows(memory,'update_diagnostics')),omitted_update_diagnostics=0,
-        scientific_summary=science.get('summary'),current_understanding=science.get('scientific_result'),
+        scientific_summary=summary,current_understanding=science.get('scientific_result'),
         limitations=copy.deepcopy(science.get('limitations',[])),
         question=memory.get('question') if isinstance(memory.get('question'),str) else None,
         next_step=copy.deepcopy(memory.get('next_step')) if _next_step(memory.get('next_step')) else None,

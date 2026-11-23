@@ -65,16 +65,23 @@ def test_quiet_published_status_skips_python_then_notice_runs_and_deduplicates(t
     assert (work / 'work/.budget-notice-token').is_file()
 
 
-@pytest.mark.parametrize('uncertain', ['missing', 'nonregular', 'symlink', 'read_error'])
+def test_missing_advisory_status_skips_python(tmp_path):
+    declared, marker = prepare(tmp_path)
+    assert run_hook(declared).stdout == ''
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize('uncertain', ['nonregular', 'symlink', 'dangling_symlink', 'read_error'])
 def test_uncertain_prefilter_runs_python(tmp_path, uncertain):
     declared, marker = prepare(tmp_path)
     path = tmp_path / 'work/budget-status.json'
     env = None
     if uncertain == 'nonregular':
         path.mkdir()
-    elif uncertain == 'symlink':
-        publish(tmp_path, indent=2)
-        path.rename(path.with_suffix('.original'))
+    elif uncertain in {'symlink', 'dangling_symlink'}:
+        if uncertain == 'symlink':
+            publish(tmp_path, indent=2)
+            path.rename(path.with_suffix('.original'))
         path.symlink_to(path.with_suffix('.original'))
     elif uncertain == 'read_error':
         publish(tmp_path, indent=2)

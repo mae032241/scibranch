@@ -701,7 +701,7 @@ def _ledger_writer_from_base(root, *, base, context=None):
     from . import instance_owner
     with instance_owner.lease(root):
         require_current_base(root, base=base)
-        fd = os.open(root / 'control-ledger.lock', os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+        fd = os.open(root / _LEDGER_LOCK, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
         try:
             if context is None:fcntl.flock(fd, fcntl.LOCK_EX)
             else:
@@ -713,6 +713,41 @@ def _ledger_writer_from_base(root, *, base, context=None):
             yield base
         finally:
             os.close(fd)
+
+
+_LEDGER_LOCK = 'control-ledger.lock'
+
+
+class LedgerReadBusy(RuntimeError):
+    code = 'status_busy'
+
+    def __init__(self):
+        super().__init__('Control ledger publication is in progress; retry status')
+
+
+@contextmanager
+def ledger_reader(root):
+    """Observe published controls without waiting for or creating a writer lock."""
+    path = root / _LEDGER_LOCK
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        # A prepared or cold instance may not have opened a writer yet.
+        # Once created, this lock stays in place for the life of the instance.
+        try:
+            yield
+        finally:
+            if path.exists() or path.is_symlink():
+                raise LedgerReadBusy() from None
+        return
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise LedgerReadBusy() from error
+        yield
+    finally:
+        os.close(fd)
 
 
 def _append(root, settings, events, parent, *, resource_origin=None, **fields):

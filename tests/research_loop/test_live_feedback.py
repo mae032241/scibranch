@@ -1,4 +1,5 @@
 """Read current managed receipts before W seals, without charging or granting work."""
+import fcntl
 import hashlib
 import json
 import os
@@ -384,6 +385,37 @@ def test_no_observer_is_explicitly_unavailable_not_zero_progress(tmp_path):
     value = feedback.live(root, job)
     assert value['status'] == value['coverage'] == 'unavailable' and value['counts'] is None
     assert value['budget']['inflight_usage_unknown'] is True
+
+
+def test_status_releases_publication_lock_before_calling_live_observer(tmp_path, monkeypatch):
+    from scidiscovery.research_loop import experiments
+    public = tmp_path/'public'
+    public.mkdir()
+    objective = public/'goal'
+    objective.write_text('Original public goal')
+    root = tmp_path/'instance'
+    controller.prepare(root, objective, public, ['never-launched'], max_tokens=1000, max_seconds=60,
+        max_steps=4, model='fixture', reasoning_effort='high', search_policy=None)
+    c.build_job(root, 1, 'W', [])
+    task = c.record_ref(root/'jobs/001.json')
+    record = c.host_record(c.workspace(root, 1))
+    accepted_budget.accept_native(root, 1, record, dict(task_ref=task))
+    path = c.workspace(root, 1)/'work/local-config.json'
+    experiments.configure(root, 1, 'local_execution:command', dict(run_argv=[sys.executable], max_seconds=10), path)
+    observed = []
+
+    def observe(config):
+        with (root/'control-ledger.lock').open('rb') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        observed.append(config['scope'])
+        counts = dict.fromkeys(('accepted', 'submitted', 'queued', 'running', 'cancelling',
+            'known_success', 'known_failed', 'not_submitted', 'unknown'), 0)
+        return dict(version=1, calls=[], omitted_count=0, coverage='complete', observed_at=123., counts=counts)
+
+    monkeypatch.setattr(experiments, 'progress', observe)
+    value = cli.status(root)['nodes'][0]['live_feedback']
+    assert value['status'] == 'observed', value
+    assert len(observed) == 1 and observed[0]['execution_key'] == task
 
 
 @pytest.mark.process_e2e

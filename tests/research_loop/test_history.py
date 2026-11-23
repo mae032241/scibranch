@@ -38,15 +38,20 @@ def test_worker_seals_without_summary_and_preserves_its_original_through_success
     from scidiscovery.research_loop import controller, instance_render, ui_view
 
     finding = 'Measured in the original sample. A second sample remains untested.'
-    job, work, record = finish(scene, 1, 'W', [], text=finding, summary=OMIT_SUMMARY)
+    limits = ['Only the original sample was measured.']
+    job, work, record = finish(scene, 1, 'W', [], text=finding, summary=OMIT_SUMMARY, limitations=limits)
     assert 'summary' not in c.read(record / 'science-result.schema.json')['required']
     original = (record / 'science-output.json').read_bytes()
     assert 'summary' not in json.loads(original)
     sealed = c.validate(work)
     assert 'summary' not in sealed and sealed['scientific_result'] == finding
-    assert controller._finish(scene, c.settings(scene), 'paused', 1, sealed)['summary'] == 'Measured in the original sample.'
+    report = controller._finish(scene, c.settings(scene), 'paused', 1, sealed)
+    assert report['summary'] == 'Measured in the original sample.'
     next_job = c.build_job(scene, 2, 'A', [1])
     assert next_job['direct_refs'][0]['size_bytes'] == len(original)
+    preview = c.read(c.workspace(scene, 2) / 'science-task.json')['lineage']['research_preview']
+    assert preview['scientific_summary'] == report['summary']
+    assert preview['limitations'] == limits
     view = history.rebuild(scene, 2)[0]['view']
     assert view['summary'] == 'Measured in the original sample.' and view['summary_omitted_chars'] == 0
     assert lineage.build(scene, 2)['nodes'][0]['summary'] == view['summary']

@@ -5,7 +5,8 @@ from types import SimpleNamespace
 import pytest
 
 from scidiscovery.research_loop import (accepted_budget, budget, configuration_updates,
-    backends, contracts as c, controller, execution, experiment_client, experiments, native)
+    backends, contracts as c, controller, execution, experiment_client, experiments, native,
+    native_app_server)
 from execution_fixtures import execution_registry
 
 
@@ -44,14 +45,62 @@ def test_historical_repairs_without_registration_do_not_infer_an_older_tool():
         legacy_argv=['codex','exec','-c','mcp_servers.scid_experiment={enabled=false,args=["--launcher"]}']) is None
 
 
-def test_codex_repair_registration_has_no_executable_launcher_or_shell_path():
-    backend=backends.Codex(dict(native_launcher_argv=['codex']))
-    args=backend.output_repair_experiment_tool(['codex','exec','-'])
-    import tomllib
-    config=tomllib.loads(args[args.index('-c')+1])
-    assert set(config)=={'mcp_servers'}
+@pytest.mark.parametrize('predecessor,expected',[
+    (dict(native_started=False),0),
+    (dict(native_started=True,thread_id='different'),0),
+    (dict(native_started=True),None),
+    (dict(native_started=None,thread_id='original'),None),
+    (dict(native_started=None,thread_id='different'),None),
+    (None,None),
+    (dict(native_started=True,thread_id='original',managed_experiment_tool=None),1),
+])
+def test_retained_thread_launch_crosses_only_proved_gaps(tmp_path,monkeypatch,predecessor,expected):
+    records=[tmp_path/'original',tmp_path/'predecessor']
+    records[0].mkdir()
+    (records[0]/'native-outcome.json').write_text('{}')
+    original=dict(native_started=True,native_backend='codex',thread_id='original',
+        codex_thread_instruction=0,managed_experiment_tool=dict(server='scid_experiment',tool='exp'))
+    loads=[]
+    def load(record):
+        loads.append(record)
+        assert record==records[0], 'The operation already owns its immediate predecessor outcome'
+        return original
+    monkeypatch.setattr(native,'native_outcome',load)
+    monkeypatch.setattr(execution,'record',lambda root,step,attempt:records[attempt])
+
+    retained=native._latest_started_thread_launch(tmp_path,1,2,dict(thread_id='original'),
+        prior_record=records[1],prior_outcome=predecessor)
+
+    assert (None if retained is None else retained[0])==expected
+    assert loads==([records[0]] if expected==0 else [])
+    if retained is not None:
+        assert retained[2] is (original if expected==0 else predecessor)
+        tool=dict(server='scid_experiment',tool='exp')
+        assert native._output_repair_tool(dict(role='W',experiment_mode='local',worker_view_version=1),
+            dict(thread_id='original'),tool,retained[2])==(tool if expected==0 else None)
+
+
+@pytest.mark.parametrize('declared_permissions',[False,True])
+def test_codex_repair_registration_has_no_executable_launcher_or_shell_path(tmp_path,declared_permissions):
+    options=dict(workspace='workspace-write',network=False,web='disabled',subagents=False) if declared_permissions else None
+    backend=backends.Codex(dict(native_launcher_argv=['codex'],native_options=options))
+    profile=dict(model='fixture')
+    launch=backend.launch(profile,tmp_path,tmp_path/'response',tmp_path/'schema','instructions')
+    args=backend.output_repair_experiment_tool(launch)
+    config=native_app_server.invocation(args)['config']
+    direct_only=dict(direct_only_tool_namespaces=['mcp__scid_experiment']) if declared_permissions else None
     server=config['mcp_servers']['scid_experiment']
     assert server['args'][-1]=='--output-repair' and '--launcher' not in server['args']
+    assert 'shell_environment_policy' not in config
+    assert server['tools']==dict(exp=dict(approval_mode='approve'))
+    normal=backend.experiment_tool_path(launch,'/task/work/.task-bin',launcher='/task/work/.task-bin/exp')
+    for registered in (normal,args):
+        resumed,_=backend.resume(registered,profile,tmp_path,tmp_path/'response',tmp_path/'schema',dict(thread_id='original'))
+        for argv in (registered,resumed):
+            invocation=native_app_server.invocation(argv)
+            assert invocation['config']['features'].get('code_mode')==direct_only
+            direct='features.code_mode.direct_only_tool_namespaces=["mcp__scid_experiment"]'
+            assert argv.count(direct)==invocation['command'].count(direct)==int(declared_permissions)
     assert backend.experiment_tool()==dict(server='scid_experiment',tool='exp')
     custom=backends.Codex(dict(native_launcher_argv=['custom-launcher']))
     assert custom.experiment_tool() is None

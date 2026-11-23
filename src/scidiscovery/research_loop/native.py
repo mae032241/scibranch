@@ -477,14 +477,15 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             if continuity['mode']=='resume_requested' else
             ' This is a new context; judge the advice in the current task.')
         advice_step=continuity.get('advice_step')
-        if same_context and type(advice_step) is int and 0<advice_step<job['step']:
+        if type(advice_step) is int and 0<advice_step<job['step']:
             path=f'inputs/parents/{advice_step:03d}/conclusion.json'
             advice=next((parent for parent in task.get('parents',[])
                 if parent.get('conclusion')==path and parent.get('relation')=='consultation_advice'
-                and isinstance(parent.get('scientific_result'),str)),None)
+                and any(isinstance(parent.get(key),str) and parent[key].strip()
+                    for key in ('scientific_result','summary'))),None)
             if advice is None:
                 prompt+=f' Read the new advice in {path}.'
-            else:
+            elif same_context:
                 # The new task already binds this public view. Append it to
                 # the resumed user turn; a fresh turn gets it in Task above.
                 public={key:value for key,value in advice.items() if key!='history_alias'}
@@ -792,6 +793,25 @@ def _resume_session_preflight(root, job, record, intent, settings, validate, *, 
         raise
 
 
+def _latest_started_thread_launch(root, step, attempt, session, *, prior_record, prior_outcome):
+    """Acquire one exact preceding launch; uncertainty blocks older metadata."""
+    for number in range(attempt-1,-1,-1):
+        source=prior_record if number==attempt-1 else execution.record(root,step,number)
+        outcome=(prior_outcome if source==prior_record else
+            native_outcome(source) if (source/'native-outcome.json').exists() else None)
+        if outcome is None or type(outcome.get('native_started')) is not bool:
+            break
+        if outcome.get('native_started') is False:
+            continue
+        thread=outcome.get('thread_id')
+        if isinstance(thread,str) and thread and thread!=session['thread_id']:
+            continue
+        if thread!=session['thread_id']:
+            break
+        return number,source,outcome
+    return None
+
+
 def _output_repair_tool(job, session, tool, outcome, *, legacy_argv=None):
     """Keep only the managed tool that this exact retained thread received."""
     if (session is None or tool is None or job.get('role') != 'W'
@@ -957,13 +977,14 @@ def run_native(root: Path, step: int, attempt=0):
     instruction_source=None
     retained_instruction=None
     retained_argv=None
+    retained_launch=(_latest_started_thread_launch(root,step,attempt,resume_session,
+        prior_record=prior_record,prior_outcome=prior_outcome)
+        if resume_session is not None and backend.name=='codex' and attempt else None)
     if (resume_session is not None and backend.name=='codex' and backend.instruction_transport=='developer'
-            and prior_outcome is not None and prior_outcome.get('native_started') is True
-            and prior_outcome.get('native_backend')=='codex'
-            and prior_outcome.get('thread_id')==resume_session['thread_id']):
+            and retained_launch is not None and retained_launch[2].get('native_backend')=='codex'):
         # New ordinary launches reconstruct their stable role from the frozen
         # job. Old managed launches retained the exact -c values in preparation.
-        source=prior_outcome.get('codex_thread_instruction',attempt-1)
+        source=retained_launch[2].get('codex_thread_instruction',retained_launch[0])
         if source=='author' and is_author:retained_instruction=AUTHOR_INSTRUCTION+'\n'+CODEX_TURN_SCOPE
         elif type(source) is int and 0<=source<attempt and not is_author:
             snapshot=execution.record(root,step,source)/'native-execution-permissions.json'
@@ -976,31 +997,19 @@ def run_native(root: Path, step: int, attempt=0):
                     if len(values)==1:
                         try:retained_instruction=json.loads(values[0])
                         except ValueError:pass
-    if output_repair and resume_session is not None and backend.experiment_tool() is not None:
+    if output_repair and retained_launch is not None and backend.experiment_tool() is not None:
         # Acquire only the most recent actual launch on this verified thread.
         # A prior repair without registration must not borrow an older tool.
-        for source in reversed(execution.records(root,step)[:attempt]):
-            if source == prior_record:
-                source_outcome=prior_outcome
-            else:
-                source_outcome=native_outcome(source) if (source/'native-outcome.json').exists() else None
-            # A launch with no outcome may already have changed this thread's
-            # tool inventory. Only skip a positively unstarted attempt.
-            if source_outcome is None or type(source_outcome.get('native_started')) is not bool:
-                break
-            if (not source_outcome['native_started']
-                    or source_outcome.get('thread_id') != resume_session['thread_id']):
-                continue
-            legacy_argv=None
-            snapshot=source/'native-execution-permissions.json'
-            if 'managed_experiment_tool' not in source_outcome:
-                if instruction_source is not None and source==execution.record(root,step,instruction_source):
-                    legacy_argv=retained_argv
-                elif snapshot.exists():
-                    legacy_argv=read(_contracts.regular(snapshot)).get('native_argv')
-            repair_tool=_output_repair_tool(job,resume_session,backend.experiment_tool(),
-                source_outcome,legacy_argv=legacy_argv)
-            break
+        number,source,source_outcome=retained_launch
+        legacy_argv=None
+        snapshot=source/'native-execution-permissions.json'
+        if 'managed_experiment_tool' not in source_outcome:
+            if instruction_source==number:
+                legacy_argv=retained_argv
+            elif snapshot.exists():
+                legacy_argv=read(_contracts.regular(snapshot)).get('native_argv')
+        repair_tool=_output_repair_tool(job,resume_session,backend.experiment_tool(),
+            source_outcome,legacy_argv=legacy_argv)
     (work / 'artifacts').mkdir(exist_ok=True)
     (work / 'work').mkdir(exist_ok=True)
     budget = usage(root)

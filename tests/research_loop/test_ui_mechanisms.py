@@ -131,6 +131,32 @@ def test_local_author_summary_is_not_a_completed_experiment(action):
     assert event['sources'] == [1]
 
 
+@pytest.mark.parametrize('action', ['improve', 'repair', 'validate'])
+def test_local_author_optional_summary_quotes_understanding_without_inventing_execution(action):
+    payload=dict(scientific_result='The initialization effect remains conditional. Additional authored analysis.',
+        mechanism_findings=None)
+    reader=Reader({1:h(commitment()),2:node('W',payload,
+        observation=dict(candidates=[],managed_calls=[]),search=dict(
+            focus=dict(mechanism_ref='h001.m1',action=action),breadth=dict(mechanisms=[dict(
+                mechanism_ref='h001.m1',label='Alpha',minimal_test='Prediction',source_step=1,source_role='H')])))})
+    original=deepcopy(reader.nodes)
+    value=trail.project(reader,[1,2],clean)
+    event=value['mechanisms'][0]['events'][-1]
+    assert event['text']=='The initialization effect remains conditional.'
+    assert event['calls'] is None and event['sources']==[1] and not value['unbound']
+    assert reader.nodes==original
+    rendered=trail.render(value)
+    assert event['text'] in rendered and 'Additional authored analysis.' not in rendered
+
+
+@pytest.mark.parametrize('summary',['','   ',None])
+def test_local_author_explicit_blank_summary_has_no_display_text(summary):
+    value=trail.project(Reader({1:h(commitment()),2:node('W',dict(summary=summary,
+        scientific_result='Full authored understanding.'),observation=dict(managed_calls=[],candidates=[]),
+        search=dict(focus=dict(mechanism_ref='h001.m1',action='improve')))}),[1,2],clean)
+    assert value['mechanisms'][0]['events'][-1]['text'] is None
+
+
 def test_revision_preserves_h_history_without_adopting_previous_a_advice():
     revised = dict(label='Revised Alpha', minimal_test='A new discriminator.', existing_ref='h001.m1')
     value = trail.project(Reader({1: h(commitment()), 2: a('screened', 'For the earlier question.'),

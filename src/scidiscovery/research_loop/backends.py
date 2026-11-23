@@ -24,6 +24,8 @@ from .native_usage import BasicObservation, SessionUsage, tokens, transport_diag
 
 DEFAULT_BACKEND = 'codex'
 
+_CODEX_EXPERIMENT_DIRECT_ONLY = 'features.code_mode.direct_only_tool_namespaces=["mcp__scid_experiment"]'
+
 JSON_RESPONSE_INSTRUCTION = 'Return only one JSON object as your final response, with no Markdown fences or surrounding prose.'
 
 
@@ -955,7 +957,12 @@ class Codex(Backend):
             # numbers; these are fixed transport bounds, not native grants.
             definition=_toml(server)[:-1]+', startup_timeout_sec=10.0, tool_timeout_sec=360}'
             position=len(self.launcher)+1
-            return [*args[:position],'-c','mcp_servers.scid_experiment='+definition,*args[position:]]
+            configs=['-c','mcp_servers.scid_experiment='+definition]
+            if self.app_server_transport:
+                # Prepared Codex sessions own their tool routing. Expose the
+                # blocking tool directly even in Code Mode.
+                configs.extend(['-c',_CODEX_EXPERIMENT_DIRECT_ONLY])
+            return [*args[:position],*configs,*args[position:]]
         return args
 
     def output_repair_experiment_tool(self, args):

@@ -141,6 +141,37 @@ def test_compact_preview_keeps_short_summary_with_all_limits_and_whole_counterev
     assert full['limitations']==original['limitations']
 
 
+def test_preview_derives_optional_summary_with_limits_for_short_successor_and_checkpoint():
+    science=dict(scientific_result='The initialization effect remains conditional. '+
+        'Further analysis of the retained observations. '*300,
+        limitations=['Only zero initialization was observed', 'No independent sample'])
+    before=copy.deepcopy(science)
+    preview=research_memory.preview(science,memory={},source={'science':'science-output.json'})
+    assert preview['scientific_summary']=='The initialization effect remains conditional.'
+    assert preview['current_understanding']==science['scientific_result']
+    assert preview['limitations']==science['limitations']
+    short=c._short_research_preview(preview)
+    assert short['scientific_summary']==preview['scientific_summary']
+    assert short['limitations']==science['limitations']
+    assert short['current_understanding'] is None and short['omitted_understanding']==1
+    retained=dict(preview,scientific_summary=None)
+    assert c._short_research_preview(retained)==short
+    assert retained['scientific_summary'] is None
+    checkpoint=research_memory.fit_preview(preview,max_bytes=4096)
+    assert checkpoint['scientific_summary']==preview['scientific_summary']
+    assert checkpoint['limitations']==science['limitations']
+    assert science==before
+
+
+@pytest.mark.parametrize('summary',['','   ',None])
+def test_preview_preserves_explicit_blank_summary(summary):
+    science=dict(summary=summary,scientific_result='The authored understanding remains available.',limitations=['A limit'])
+    preview=research_memory.preview(science,memory={},source={})
+    assert preview['scientific_summary']==summary
+    assert preview['current_understanding']==science['scientific_result']
+    assert preview['limitations']==science['limitations']
+
+
 def test_unknown_candidate_or_reference_stays_in_original_without_becoming_memory():
     value=selected_memory();before=copy.deepcopy(value)
     result=research_memory.project(value,candidates={},references={},source=dict(original='science.json'))

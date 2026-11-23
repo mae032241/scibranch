@@ -1094,6 +1094,8 @@ scid-research continue --root /absolute/path/new-instance
 本地持久 runner 在前台控制器退出后继续运行已接受的原生节点，并记录日志、用量和终态。
 再次 `run` 按任务引用、系统启动标识及进程启动身份核对同一 runner，并等待原完成通知，再封存和路由。
 `status` 区分 `prepared / running / native_not_submitted / native_outcome_unsealed / seal_present_unverified / unknown`；
+账本正在发布时，`status` 以退出码 1 和 JSON 错误码 `status_busy` 返回，调用方可重试查询。
+Harbor 轮询遇到该错误码时保留上一次状态，按原间隔继续监控。
 封存存在仍需 `run` 验证。原生成功但封存失败只重试封存；执行身份丢失、失败或缺量仍不自动重放。
 实际模型提交前再查预算；已确证未提交时记录 `native_not_submitted` 和零用量。
 控制层保留该节点及原意图；预算修订或重试不自动删除这些记录。普通 reentry 或 automatic recovery 已接受意图、尚无任何执行回执时，恢复沿用同一 attempt；已有执行回执则核对原调用，不另起替代调用。
@@ -1484,8 +1486,10 @@ owner 报告的错误，会在回执 `diagnostic` 中给出唯一 `reference`、
 也不改变原错误分类、accepted/unknown、原调用身份或核对要求。直接 CLI 没有桥接诊断 owner
 时不声称存在可读诊断；未实际捕获的异常也不会由返回字符串重造堆栈。诊断只供排错，不作为
 实验、作者科学证据或资格判断；客户端保留宿主 `handoff`。
-当前任务绑定的 `exp` 默认在一次工具调用内有界等待。标准 Codex 使用阻塞 MCP，Pi 通过原生阻塞
-shell 运行同一入口。助手使用已核验的查询路由等候原调用，默认等待窗口为 180 秒，可用
+当前任务绑定的 `exp` 默认在一次工具调用内有界等待。使用框架冻结原生权限的标准 Codex 将
+`scid_experiment.exp` 注册为模型直接调用的阻塞 MCP 工具，包括开启 Code Mode 时。
+Pi 通过原生阻塞 shell 运行同一入口。
+工具通过已核验的查询路由等候原调用，默认等待窗口为 180 秒，可用
 `--wait-seconds` 设为 0 到 300 秒。设为 0 时最多等 5 秒取得首个回执，供支持提前确认提交的执行器并发派发。
 同步执行器若超过等待窗口，原实验继续运行并占用提交槽，工具返回可恢复的提交编号。
 窗口耗尽时保留原回执。`action=return_control` 表示原调用可查且已冻结唤醒能力，W 正常交回当前科学 JSON。

@@ -625,6 +625,17 @@ def _controller_process(operation):
     return process
 
 
+class _HostCommandError(RuntimeError):
+    """Retain bounded diagnostics without placing private output in exceptions."""
+    def __init__(self, returncode, stdout, stderr):
+        super().__init__(f"bounded host transport failed (exit code {returncode})")
+        self.returncode, self.stdout, self.stderr = returncode, stdout, stderr
+
+
+class _StatusBusy(RuntimeError):
+    """A status snapshot could not acquire its existing publication lock."""
+
+
 async def _command(argv, *, timeout=30, output=None, env=None):
     """Bound transport processes. Scientific host work has its own supervisor."""
     if output is not None:
@@ -661,8 +672,9 @@ async def _command(argv, *, timeout=30, output=None, env=None):
             os.killpg(process.pid, signal.SIGKILL)
             await process.wait()
         raise
-    if process.returncode or len(stdout) > MAX_STATUS_BYTES or len(stderr) > MAX_STATUS_BYTES:
-        raise RuntimeError("bounded host transport failed")
+    if process.returncode:
+        raise _HostCommandError(process.returncode, stdout.decode(errors="replace"),
+            stderr.decode(errors="replace"))
     return stdout.decode()
 
 
@@ -782,8 +794,22 @@ class SciDiscoveryHarborAgent(BaseAgent):
         self.binding = await bind_main_container(environment, self.private_root, self.task_profile)
 
     async def _status(self, root, context, timeout=15):
-        original = await _command([*self.scid_argv, "status", "--root", str(root),'--no-live-feedback'],
-            timeout=timeout, env=self._host_env)
+        try:
+            original = await _command([*self.scid_argv, "status", "--root", str(root),'--no-live-feedback'],
+                timeout=timeout, env=self._host_env)
+        except _HostCommandError as error:
+            try:
+                response = json.loads(error.stdout)
+            except (ValueError, TypeError):
+                response = None
+            if (error.returncode == 1 and isinstance(response, dict)
+                    and response.get("status") == "error" and response.get("code") == "status_busy"):
+                raise _StatusBusy("status snapshot is busy with accepted publication") from None
+            diagnostic = self.private_root / "status-command-error.json"
+            diagnostic.write_text(json.dumps(dict(returncode=error.returncode,
+                stdout=error.stdout, stderr=error.stderr), allow_nan=False))
+            raise RuntimeError(f"host status command failed (exit code {error.returncode}); "
+                f"see private diagnostic {diagnostic}") from error
         status = json.loads(original)
         temporary = self.private_root / "final-status.json.part"
         temporary.write_text(original)
@@ -824,7 +850,13 @@ class SciDiscoveryHarborAgent(BaseAgent):
         while True:
             left=remaining()
             if left <= 0:raise TimeoutError('original Harbor trial deadline reached during technical pause')
-            status=await observe(self._status(root,context,timeout=min(15.,left)))
+            try:
+                status=await observe(self._status(root,context,timeout=min(15.,left)))
+            except _StatusBusy:
+                left=remaining()
+                if left <= 0:raise TimeoutError('original Harbor trial deadline reached during technical pause')
+                await observe(asyncio.sleep(min(self.poll_seconds,left)))
+                continue
             if status.get('instance') != instance or status.get('goal_id') != goal:
                 raise ValueError('technical recovery changed the original research identity')
             left=remaining()
@@ -1049,7 +1081,10 @@ class SciDiscoveryHarborAgent(BaseAgent):
                 while self._runner.returncode is None:
                     if deadline is not None:
                         transport_timeout(15)
-                    await self._status(root, context, timeout=transport_timeout(15))
+                    try:
+                        await self._status(root, context, timeout=transport_timeout(15))
+                    except _StatusBusy:
+                        pass  # Keep the previous snapshot and the original polling cadence.
                     try:
                         await asyncio.wait_for(asyncio.shield(waiter),
                             transport_timeout(self.poll_seconds))

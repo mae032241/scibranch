@@ -12,7 +12,17 @@ def status(root: Path, *, after=0, limit=None, live_feedback=True):
     protocol.require_settings_format(settings)
     if type(after) is not int or after < 0 or (limit is not None and (type(limit) is not int or limit <= 0)):
         raise ValueError('Exact positive node page and continuation required')
+    with budget.ledger_reader(root):
+        snapshot, live = _status_snapshot(root, settings, after=after, limit=limit, live_feedback=live_feedback)
+    for node, job, facts in live:
+        node['live_feedback'] = feedback.live_from_facts(root, job, settings=settings, facts=facts)
+    return snapshot
+
+
+def _status_snapshot(root, settings, *, after, limit, live_feedback):
+    from . import protocol
     nodes = []
+    live = []
     from . import fork_runtime, originals
     local = fork_runtime.local_steps(root)
     inherited = {}
@@ -63,7 +73,7 @@ def status(root: Path, *, after=0, limit=None, live_feedback=True):
             stopped=continuation.technical_stop(root,job,record,outcome)
             if stopped is not None:node.update(technical_stop=stopped,stage=stopped['stage'])
         if live_feedback and job.get('live_feedback_version') == 1 and state != 'seal_present_unverified':
-            node['live_feedback'] = feedback.live(root, job)
+            live.append((node, job, feedback.live_facts(root, job, settings=settings)))
         nodes.append(node)
     page = {}
     if limit is not None:
@@ -73,7 +83,7 @@ def status(root: Path, *, after=0, limit=None, live_feedback=True):
     closeout = budget.closeout_state(root)
     from . import delivery
     technical=(nodes[-1].get('technical_stop') if nodes else None)
-    return dict(instance=str(root), goal_id=settings['goal_id'], objective=settings['objective'],
+    snapshot = dict(instance=str(root), goal_id=settings['goal_id'], objective=settings['objective'],
                 **(dict(technical_stop=technical,stage=technical['stage'],
                     pending_step=technical['pending_step'],pending_role=technical['pending_role'],
                     repair_scope=technical['repair_scope'],supported_actions=technical['supported_actions']) if technical else {}),
@@ -85,6 +95,7 @@ def status(root: Path, *, after=0, limit=None, live_feedback=True):
                 used_steps=budget.used_steps(root),
                 **(dict(fork=dict(inherited_costs=fork_sources.validate_manifest(root).get('inherited_costs',
                     dict(status='unknown', reason='Exact cut costs are not reconstructed')))) if inherited or fork_runtime.is_fork(root) else {}), **page)
+    return snapshot, live
 
 
 @owner_effect

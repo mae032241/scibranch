@@ -149,6 +149,7 @@ def project(reader, steps, clean, *, live_executions=None, partial=False):
             # A screen dispatch alone supplies no completed mechanism evidence.
             focus = search.get('focus') or {}
             local = focus.get('mechanism_ref') if focus.get('action') in {'improve', 'repair', 'validate'} else None
+            summary = c.result_summary(payload)
             if local:
                 refs.add(local)
             if not refs and not authored_refs:
@@ -164,7 +165,7 @@ def project(reader, steps, clean, *, live_executions=None, partial=False):
                 authors={(row.get('source_step'),row.get('source_role')) for row in bindings
                     if type(row.get('source_step')) is int and row['source_step']>0}
                 mechanism(ref)['events'].append(dict(step=step, role='W', findings=findings.get(ref, []),
-                    text=clean(payload['summary'], 1200) if local == ref and payload.get('summary') else None,
+                    text=clean(summary, 1200) if local == ref and isinstance(summary, str) and summary.strip() else None,
                     calls=counts, sources=sorted({source for source,_ in authors}),
                     source_authors=[dict(source_step=source,source_role=author if author in {'H','W'} else None)
                         for source,author in sorted(authors,key=lambda row:(row[0],str(row[1])))],

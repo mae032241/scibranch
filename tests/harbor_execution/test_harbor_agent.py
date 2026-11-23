@@ -449,6 +449,91 @@ def test_foreground_fake_framework_usage_and_exact_export(entry, monkeypatch, tm
 
 
 @pytest.mark.process_e2e
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux subreaper contract")
+def test_busy_progress_poll_keeps_snapshot_and_continues_original_run(entry, monkeypatch, tmp_path):
+    agent, environment, events = _fake_agent(entry, monkeypatch, tmp_path)
+    cli = Path(agent.scid_argv[-1])
+    cli.write_text(FAKE_CLI.replace("if verb == 'status':", """if verb == 'status':
+    counter=root/'status-count'
+    count=int(counter.read_text())+1 if counter.exists() else 1
+    counter.write_text(str(count))
+    if count == 2:
+        print(json.dumps({'status':'error','code':'status_busy','error':'publication in progress'}))
+        raise SystemExit(1)
+    if count >= 3:
+        (root/'progress-observed').touch()
+""").replace("time.sleep(.1)", """while not (root/'progress-observed').exists():
+            time.sleep(.01)
+        time.sleep(.1)"""))
+    context = types.SimpleNamespace()
+    original_status = agent._status
+    busy_at = []
+    next_poll_at = []
+
+    async def status(*args, **kwargs):
+        if busy_at and not next_poll_at:
+            next_poll_at.append(time.monotonic())
+        try:
+            return await original_status(*args, **kwargs)
+        except entry._StatusBusy:
+            busy_at.append(time.monotonic())
+            retained = json.loads((agent.private_root/'final-status.json').read_text())
+            assert retained['usage']['input_tokens'] == context.n_input_tokens == 20
+            raise
+
+    monkeypatch.setattr(agent, '_status', status)
+    asyncio.run(agent.run('original task instruction', environment, context))
+    assert len(busy_at) == len(next_poll_at) == 1
+    assert next_poll_at[0] - busy_at[0] >= agent.poll_seconds * .8
+    assert events == [b'def predict(x): return x\n']
+    assert context.n_input_tokens == 100
+    assert json.loads((agent.private_root/'host-terminal.json').read_text())['returncode'] == 0
+    assert not (agent.private_root/'status-command-error.json').exists()
+
+
+@pytest.mark.parametrize('returncode,response', [
+    (1, dict(status='error', code='ledger_integrity_error')),
+    (2, dict(status='error', code='status_busy')),
+    (1, dict(status='ok', code='status_busy')),
+    (1, 'unstructured failure'),
+])
+def test_status_busy_requires_exact_cli_error_and_keeps_private_failure_diagnostic(
+        entry, monkeypatch, tmp_path, returncode, response):
+    agent = entry.SciDiscoveryHarborAgent(logs_dir=tmp_path/'logs', config_template=TEMPLATE)
+    original = json.dumps(response) if isinstance(response, dict) else response
+    private_detail = 'exact private subprocess diagnostic'
+
+    async def command(*args, **kwargs):
+        raise entry._HostCommandError(returncode, original, private_detail)
+
+    monkeypatch.setattr(entry, '_command', command)
+    with pytest.raises(RuntimeError, match='host status command failed') as caught:
+        asyncio.run(agent._status(tmp_path/'instance', types.SimpleNamespace()))
+    assert not isinstance(caught.value, entry._StatusBusy)
+    assert private_detail not in str(caught.value)
+    diagnostic = agent.private_root/'status-command-error.json'
+    assert str(diagnostic) in str(caught.value)
+    assert json.loads(diagnostic.read_text()) == dict(returncode=returncode,
+        stdout=original, stderr=private_detail)
+
+
+def test_final_status_read_does_not_accept_busy_as_completion(entry, monkeypatch, tmp_path):
+    agent = entry.SciDiscoveryHarborAgent(logs_dir=tmp_path/'logs', config_template=TEMPLATE)
+    retained = agent.private_root/'final-status.json'
+    retained.write_text('{"usage":{"input_tokens":20}}')
+    context = types.SimpleNamespace(n_input_tokens=20)
+
+    async def command(*args, **kwargs):
+        raise entry._HostCommandError(1, json.dumps(dict(status='error', code='status_busy')), '')
+
+    monkeypatch.setattr(entry, '_command', command)
+    with pytest.raises(entry._StatusBusy):
+        asyncio.run(agent._status(tmp_path/'instance', context))
+    assert retained.read_text() == '{"usage":{"input_tokens":20}}'
+    assert context.n_input_tokens == 20
+
+
+@pytest.mark.process_e2e
 @pytest.mark.skipif(sys.platform != 'linux', reason='Linux boot clock contract')
 def test_split_wall_starts_before_download_and_ignores_epoch_jump(entry, monkeypatch, tmp_path):
     agent, environment, events = _fake_agent(entry, monkeypatch, tmp_path)
@@ -680,6 +765,39 @@ def test_technical_hold_retains_original_deadline_without_an_explicit_repair(ent
     with pytest.raises(TimeoutError,match='original Harbor trial deadline'):
         asyncio.run(agent._wait_technical_recovery(root,types.SimpleNamespace(),
             deadline=time.time()+5,monotonic_deadline=time.monotonic()+.02,initial_status=initial))
+
+
+def test_busy_technical_hold_poll_keeps_original_deadline_and_poll_interval(entry, monkeypatch, tmp_path):
+    agent = entry.SciDiscoveryHarborAgent(logs_dir=tmp_path/'logs', config_template=TEMPLATE,
+        max_seconds=5, poll_seconds=.05)
+    root = agent.private_root/'instance'
+    root.mkdir()
+    initial = _technical_status(root)
+    polls = []
+    clock = [0.]
+    original_sleep = asyncio.sleep
+    monkeypatch.setattr(agent, '_remaining_wall', lambda *args: .12-clock[0])
+
+    async def sleep(seconds):
+        clock[0] += seconds
+        await original_sleep(0)
+
+    async def status(*args, **kwargs):
+        polls.append(clock[0])
+        raise entry._StatusBusy('publication in progress')
+
+    async def operations(*args, **kwargs):
+        pytest.fail('busy status must not pair stale status with operation observations')
+
+    monkeypatch.setattr(agent, '_status', status)
+    monkeypatch.setattr(agent, '_operations', operations)
+    monkeypatch.setattr(entry.asyncio, 'sleep', sleep)
+    with pytest.raises(TimeoutError, match='original Harbor trial deadline'):
+        asyncio.run(agent._wait_technical_recovery(root, types.SimpleNamespace(),
+            deadline=time.time()+5, monotonic_deadline=time.monotonic()+.12, initial_status=initial))
+    assert polls == [0., .05, .1]
+    assert clock[0] == .12
+    assert agent._technical_hold_binding['technical_stop'] == initial['technical_stop']
 
 
 def test_technical_hold_stops_a_blocked_status_read_before_export_window(entry, monkeypatch, tmp_path):

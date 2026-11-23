@@ -638,6 +638,8 @@ def _parent_view(job, ref, *, source=None, limitation_bytes=1024):
             if type(advice_step) is int and ref['path']==f'inputs/parents/{advice_step:03d}/conclusion.json':
                 view['relation']='consultation_advice'
                 fields=(('scientific_result',1536),)
+                if not isinstance(payload.get('scientific_result'),str) or not payload['scientific_result'].strip():
+                    fields=(('summary',1536),)
         for key,capacity in fields:
             text=payload.get(key)
             if isinstance(text,str):
@@ -1056,6 +1058,8 @@ def _short_research_preview(preview):
         value.setdefault(key,[])
     for key in ('summary','understanding','limitations','question','next_step','candidates','clues'):
         value.setdefault('omitted_'+key,0)
+    if value.get('scientific_summary') is None and not value['omitted_summary']:
+        value['scientific_summary']=first_sentence(value.get('current_understanding'),limit=None)
     selected=[row for row in research_memory.preview_rows(value)
         if row[0] in {'question','summary','next_step','diagnostic','update_diagnostic'}]
     return research_memory.fit_preview(research_memory.with_preview_rows(value,selected),max_bytes=2048)
