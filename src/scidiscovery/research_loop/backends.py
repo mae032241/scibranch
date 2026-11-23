@@ -1817,13 +1817,19 @@ def _codex_notice_launch(backend, args, work, attempt, env, view_facts, context,
                     timeout=min(15,context.remaining_seconds()))
         inventories=[probe(invocation) for invocation in ((candidate,) if owned_config else (args,candidate))]
         try:
-            before=None if owned_config else inventories[0]
-            if owned_config and any(hook['enabled'] and hook['isManaged'] and hook['trustStatus']=='managed'
-                    for hook in budget_notice.inventory(inventories[-1],work).values()):
-                # System-managed hooks survive the empty user-config overlay.
-                # Qualify their unchanged baseline only when they are present.
-                before=probe(args)
-                inventories.insert(0,before)
+            managed_baseline=owned_config and any(hook['enabled'] and hook['isManaged'] and hook['trustStatus']=='managed'
+                for hook in budget_notice.inventory(inventories[-1],work).values())
+        except ValueError as error:
+            channel['reason']='hook_trust_unqualified'
+            report(error)
+            return shared_input_views.wrap_from_facts(view_facts,args),channel
+        before=None if owned_config else inventories[0]
+        if managed_baseline:
+            # System-managed hooks survive the empty user-config overlay.
+            # Acquisition failures remain distinct from rejected trust facts.
+            before=probe(args)
+            inventories.insert(0,before)
+        try:
             budget_notice.validate_hook_trust(before,inventories[-1],declared,work,owned_config=owned_config)
         except ValueError as error:
             channel['reason']='hook_trust_unqualified'

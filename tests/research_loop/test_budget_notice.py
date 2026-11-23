@@ -490,8 +490,9 @@ def test_hook_preflight_omits_large_input_mounts_and_keeps_full_final_view(tmp_p
     monkeypatch.setattr(notice,'list_hooks',list_hooks)
     fallback=extra_hook=='managed'
     remaining=iter([20,9,4] if fallback else [20,9])
+    diagnostics=[]
     result,channel=backend.prepare_launch(args,tmp_path,2,dict(CODEX_HOME=str(home)),facts,
-        SimpleNamespace(remaining_seconds=lambda:next(remaining)))
+        SimpleNamespace(remaining_seconds=lambda:next(remaining)),diagnostic=diagnostics.append)
     assert timeouts==([15,9] if fallback else [15])
     assert len(inventories)==(2 if fallback else 1)
     assert [complete for complete,_ in wraps]==([False,False,True] if fallback else [False,True])
@@ -516,6 +517,7 @@ def test_hook_preflight_omits_large_input_mounts_and_keeps_full_final_view(tmp_p
     final_argv=result[result.command_index+1:]
     if extra_hook in (None,'managed','managed_disabled') and mutation is None:
         assert channel==dict(status='available',mechanism='codex_post_tool_use')
+        assert diagnostics==[]
         assert '--dangerously-bypass-hook-trust' in final_argv
         assert has_control(result,'--ro-bind',str(empty),str(config))
         assert final_argv[0]==sys.executable and final_argv[2]=='--'
@@ -524,12 +526,58 @@ def test_hook_preflight_omits_large_input_mounts_and_keeps_full_final_view(tmp_p
         assert any(item.startswith('mcp_servers.scid_experiment=') for item in model_argv)
     else:
         assert channel==dict(status='unavailable',reason='hook_trust_unqualified')
+        assert len(diagnostics)==1 and diagnostics[0].startswith(b'Budget notice preflight: ValueError: ')
         assert final_argv==original
         assert not has_control(result,'--ro-bind',str(empty),str(config))
     assert (thread in final_argv)==resumed
     assert args==original and facts['mounts']['input_mappings']==input_mappings
     assert str(config) not in facts['mounts']['mappings']
     assert config.read_text()=='Original native config'
+
+
+@pytest.mark.parametrize('failed_probe',[1,2])
+@pytest.mark.parametrize('failure',[
+    ValueError('Native hook inventory RPC error: {"code":-32603}'),
+    ValueError('Native hook inventory timed out or ended early; stderr=fixture'),
+    ValueError('Native hook inventory exceeded its byte bound'),
+    OSError('Native hook inventory process unavailable'),
+    backends.subprocess.TimeoutExpired('fixture inventory',1),
+])
+def test_hook_probe_failures_remain_unavailable_at_candidate_and_managed_baseline(tmp_path,monkeypatch,failed_probe,failure):
+    from types import SimpleNamespace
+    from scidiscovery.research_loop import shared_input_views
+    backend=backends.selected(backends.configuration('codex',['codex'],{}))
+    args=backend.launch(dict(model='fixture'),tmp_path,tmp_path/'out',tmp_path/'schema','Original rules')
+    original=list(args)
+    save(tmp_path,published(target=False))
+    notice.stage_helper(tmp_path)
+    calls=[]
+    def list_hooks(argv,work,env,*,timeout,**kwargs):
+        calls.append(list(argv))
+        assert '--dangerously-bypass-hook-trust' not in argv
+        assert any(item.startswith('hooks.') for item in argv) is (len(calls)==1)
+        if len(calls)==failed_probe:
+            raise failure
+        value=hook_metadata(tmp_path,declared=notice.definition(tmp_path,0))
+        value['data'][0]['hooks'].append(dict(key='admin',currentHash='sha256:'+'2'*64,
+            enabled=True,isManaged=True,trustStatus='managed'))
+        return value
+    monkeypatch.setattr(notice,'list_hooks',list_hooks)
+    wraps=[]
+    def wrapped(facts,argv,*,include_inputs=True):
+        wraps.append(include_inputs)
+        return list(argv)
+    monkeypatch.setattr(shared_input_views,'wrap_from_facts',wrapped)
+    monkeypatch.setattr(backends.subprocess,'run',lambda *args,**kwargs:pytest.fail('No helper probe child'))
+    remaining=iter([15,9])
+    diagnostics=[]
+    result,channel=backend.prepare_launch(args,tmp_path,0,dict(CODEX_HOME=str(tmp_path/'home')),
+        dict(mounts=dict(mappings={}),worker_policy=None),SimpleNamespace(remaining_seconds=lambda:next(remaining)),
+        diagnostic=diagnostics.append)
+    assert result==args==original and '--dangerously-bypass-hook-trust' not in result
+    assert channel==dict(status='unavailable',reason='hook_preflight_unavailable')
+    assert len(calls)==failed_probe and wraps==[False]*failed_probe+[True]
+    assert diagnostics==[b'Budget notice preflight: '+(type(failure).__name__+': '+str(failure)).encode()+b'\n']
 
 
 @pytest.mark.parametrize('kind',['missing','replaced','writable','symlink','missing_hint'])
