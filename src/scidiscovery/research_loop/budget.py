@@ -2911,12 +2911,17 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
     fragment_enabled=checkpoint.enabled_for_policy(job,settings=settings)
     context_max=(settings.get('worker_fragment_policy') or {}).get('max_context_windows') if fragment_enabled else None
     targets=review['targets'];duration=review['duration']
+    author=author_closeout.author_intent(intent)
+    final_return=facts['final_return']
+    ordinary_w=budget_notice.ordinary_worker(job,intent,author=author,final_return=final_return is not None)
+    if ordinary_w:
+        # Admission deliberately ignores W's soft targets. Advice retains the
+        # original accepted anchor without changing that execution boundary.
+        targets=(intent.get('budget_slice') or {}).get('limits')
     prior=intent.get('budget_slice',{}).get('previous_tokens',0)
     known=prior+meter['input_tokens']+meter['output_tokens']
     consumed=known  # Retain prior/current reported counters even when coverage is unknown.
     node_seconds=max(0.,targets['max_seconds']-duration) if targets else None
-    author=author_closeout.author_intent(intent)
-    final_return=facts['final_return']
     boundary='node_slice' if targets else 'shared_only'
     if author:
         # The caller already verified this exact permit before native launch.
@@ -2938,7 +2943,6 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
     shared_seconds=limits['seconds_remaining']
     ordinary=not (delivery_review.scope(job) is not None or author or final_return is not None or job.get('formal_review') or closeout
         or job.get('final_report') or job.get('final_only') or intent.get('output_repair') or intent.get('work_repair'))
-    ordinary_w=budget_notice.ordinary_worker(job,intent,author=author,final_return=final_return is not None)
     wall_worker=ordinary_w and settings.get('wall_deadline') is not None
     followup_tokens={}
     if ordinary:
@@ -2961,7 +2965,7 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
         input_accounting='input_includes_cached_input_once; observed_total=input+output',
         inflight_usage_unknown=True,reporting_delay_unmeasured=True,per_request_admission='unavailable',
         final_response_allowance='not_guaranteed',current_work_boundary=boundary,
-        target_kind='context_window_only' if ordinary_w else 'unavailable' if targets is None else 'soft_target',
+        target_kind='soft_target' if targets is not None else 'context_window_only' if ordinary_w else 'unavailable',
         unknown_usage=not observed or bool(shared.get('unknown_steps')),
         shared_remaining_basis='configured_ceiling_minus_reported_usage',
         shared_observed_tokens_remaining_upper_bound=remaining,shared_active_seconds_remaining=shared_seconds,

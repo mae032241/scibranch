@@ -44,7 +44,6 @@ WORKER_SHARED_TIME_NEAR_TEXT = ('Shared time <=10% remaining. The host stops thi
     'Save candidate, evidence and gaps for A handoff. Return scientific JSON before cutoff. Never replay unknown calls.')
 HELPER = '.scid-budget-notice.py'
 EMPTY_CONFIG = '.scid-budget-notice-empty-config.toml'
-VISIBLE = 'scid-budget-hook-visible-v1'
 METADATA = '.native-metadata-'
 UNAVAILABLE_REASONS = {'not_preflighted', 'unsupported_backend', 'undeclared_native_permissions',
     'unsupported_namespace', 'hook_preflight_unavailable', 'hook_trust_unqualified', 'helper_unavailable'}
@@ -80,9 +79,8 @@ def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, t
     author = author or intent.get('continuation_kind') == 'author_closeout' or intent.get('author_closeout') is not None
     ordinary_w = ordinary_worker(job, intent, author=author, final_return=final_return)
     if ordinary_w:
-        # Accepted node anchors remain accounting facts. W's cumulative token
-        # reminder is independent of node targets and suggested follow-up work.
-        target_reached = target_near = False
+        # Node targets remain advice, without changing execution permission.
+        # Shared reminders do not reserve suggested follow-up work.
         shared_risk = shared_risk and (dimension == 'token' or wall_deadline)
         followup_tokens = None
     # Global exhaustion changes ordinary A's advice, not this dimension's trigger.
@@ -158,8 +156,8 @@ def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, t
     elif (job['role'] == 'W' and not (job.get('purpose') == 'closeout'
             or job.get('final_report') or job.get('final_only'))
             and not (shared_reached or shared_risk or shared_expired or shared_exhausted)):
-        text = (risk+' W: retain progress/best/residuals; continue useful work until safe handoff is due. '
-            'Soft token targets alone do not require A; permissions hold; unknown usage != 0.')
+        text = (risk+' W: compare retained progress with this soft target and shared balance. '
+            'Choose useful next work; no forced handoff/delivery. Permissions hold; unknown usage != 0.')
     elif followup_tokens:
         roles = '+'.join(followup_tokens)
         text = (risk+f' Wrap up for suggested {roles} token targets. '
@@ -554,13 +552,21 @@ def deliver_metadata(path, nonce, event, *, timeout=5):
 def definition(work, attempt, *, python=None):
     command = shlex.join([python or sys.executable, str(Path(work) / 'work' / HELPER),
         '--work', str(work), '--attempt', str(attempt)])
+    hint = Path(work) / 'work/budget-status.json'
+    hint_arg = shlex.quote(str(hint) if hint.is_absolute() else './' + str(hint))
+    # The atomic publisher omits this key when there is no advice. Bound
+    # the shell read like read_hint; uncertain reads keep Python validation.
+    post_tool_command = (
+        f'if [ -f {hint_arg} ] && [ ! -L {hint_arg} ] && [ -r {hint_arg} ] && '
+        f'scid_budget_payload=$(head -c 4097 {hint_arg} 2>/dev/null); then '
+        'case "$scid_budget_payload" in *\'"closeout_notices"\'*) ;; *) exit 0;; esac; fi; exec ' + command)
     def handler(argv, *, additional_context=False):
         hook = dict(type='command', command=argv, timeout=5, **{'async': False})
         # Metadata-only events cannot emit context; Codex warns even for zero.
         if additional_context:
             hook['additionalContextLimit'] = 0
         return [dict(hooks=[hook])]
-    return dict(PostToolUse=handler(command, additional_context=True), PostModelRequest=handler(command + ' --metadata'),
+    return dict(PostToolUse=handler(post_tool_command, additional_context=True), PostModelRequest=handler(command + ' --metadata'),
         PostCompact=handler(command + ' --metadata'))
 
 
@@ -614,11 +620,12 @@ def inventory(value, work):
 
 
 def validate_hook_trust(before, after, declared, work):
-    """Only our entire hook may need the invocation-local trust bypass."""
-    original, candidate = inventory(before, work), inventory(after, work)
+    """Qualify owned config once, or preserve inherited hooks before and after."""
+    original = {} if before is None else inventory(before, work)
+    candidate = inventory(after, work)
     if any(candidate.get(key) != hook for key, hook in original.items()):
         raise ValueError('Existing native hooks changed')
-    added = [hook for key, hook in candidate.items() if key not in original]
+    added = [hook for key, hook in candidate.items() if key not in original and (before is not None or hook['enabled'])]
     expected = dict(PostToolUse=('post_tool_use', 'postToolUse'),
         PostModelRequest=('post_model_request', 'postModelRequest'), PostCompact=('post_compact', 'postCompact'))
     if len(added) != len(declared) or set(declared) != set(expected):
@@ -630,7 +637,15 @@ def validate_hook_trust(before, after, declared, work):
             raise ValueError('Internal metadata hook is absent or duplicated')
         own = matches[0]
         handler = declared[name][0]['hooks'][0]
-        if (own.get('source') != 'sessionFlags' or own.get('sourcePath') != '/<session-flags>/config.toml'
+        required = {'key', 'currentHash', 'displayOrder', 'enabled', 'source', 'sourcePath',
+            'isManaged', 'trustStatus', 'eventName', 'matcher', 'handlerType', 'command',
+            'async', 'timeoutSec', 'additionalContextLimit'}
+        optional = {'statusMessage', 'pluginId', 'environmentId'}
+        if ((before is None and (not required <= set(own) or set(own) - required - optional
+                    or type(own['displayOrder']) is not int or own['displayOrder'] < 0
+                    or type(own.get('timeoutSec')) is not int
+                    or type(own.get('additionalContextLimit')) is not type(handler.get('additionalContextLimit'))))
+                or own.get('source') != 'sessionFlags' or own.get('sourcePath') != '/<session-flags>/config.toml'
                 or not re.fullmatch(r'/<session-flags>/config\.toml:' + key_name + r':[0-9]+:[0-9]+', own['key'])
                 or own.get('matcher') is not None or own['enabled'] is not True or own['isManaged'] is not False
                 or own['trustStatus'] not in {'untrusted', 'trusted'}
@@ -644,6 +659,8 @@ def validate_hook_trust(before, after, declared, work):
     for key, hook in candidate.items():
         if key in own_keys or not hook['enabled']:
             continue
+        if before is None:
+            raise ValueError('Another enabled hook is present in framework-owned config')
         if hook['trustStatus'] != 'trusted' and not (hook['trustStatus'] == 'managed' and hook['isManaged']):
             raise ValueError('Another enabled hook is not already trusted or managed')
     return True
@@ -721,19 +738,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--work', type=Path, required=True)
     parser.add_argument('--attempt', type=int, required=True)
-    parser.add_argument('--check', action='store_true')
     parser.add_argument('--metadata', action='store_true')
     parser.add_argument('--delivery-path', type=Path)
     parser.add_argument('--nonce')
     args = parser.parse_args(argv)
     if not args.work.is_absolute() or not 0 <= args.attempt <= 1_000_000:
-        return 0
-    if args.check:
-        # No scientific/control record reads and no side effects in qualification.
-        if (not Path(__file__).is_symlink() and Path(__file__).is_file()
-                and not stat.S_IMODE(Path(__file__).stat().st_mode) & 0o222
-                and (args.work / 'work/budget-status.json').is_file()):
-            print(VISIBLE)
         return 0
     if args.delivery_path is not None:
         try:

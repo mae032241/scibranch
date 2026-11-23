@@ -15,10 +15,12 @@ import sys
 import tempfile
 
 DYNAMIC_ROOTS = ('retained-experiments', 'execution-results', 'retained-implementations')
+EXPERIMENT_BIN = Path('work/.task-bin')
 # Launch capability bounds, independent of optional storage quotas. No bytes are read.
 ALIAS_MAX_ENTRIES = 100_000
 ALIAS_SECONDS = 15
 _CAPABILITIES = set()
+_CAPABILITY_SCOPE = None
 _UNLOADED_AUTHOR = object()
 
 
@@ -97,6 +99,34 @@ def _exact(path):
     if not path.is_absolute() or path.resolve() != path or any(p.is_symlink() for p in (path, *path.parents)):
         raise _unsupported('an exact ordinary path changed')
     return path
+
+
+def prepare_experiment_launcher(work, command):
+    """Publish the current task's thin executable; existing bridge owns admission."""
+    import shlex
+    from .worker_execution_bridge import SUBMISSION_DIRECTORY
+    work=_exact(work)
+    expected=[sys.executable,'-m','scidiscovery.research_loop.worker_execution_bridge',
+        '--submission-directory',str(work/SUBMISSION_DIRECTORY)]
+    if command not in (expected,[*expected,'--same-turn-wait']):
+        raise ValueError('Experiment launcher requires its exact task-bound bridge command')
+    directory=_exact(work/EXPERIMENT_BIN)
+    directory.mkdir(mode=0o700,exist_ok=True)
+    if not stat.S_ISDIR(directory.lstat().st_mode):
+        raise _unsupported('experiment launcher directory is not ordinary')
+    target=_exact(directory/'exp')
+    if target.exists() and not stat.S_ISREG(target.lstat().st_mode):
+        raise _unsupported('experiment launcher is not ordinary')
+    content=('#!/bin/sh\nexec '+shlex.join(command)+' "$@"\n').encode('utf-8')
+    descriptor,temporary=tempfile.mkstemp(prefix='.exp-',dir=directory)
+    try:
+        with os.fdopen(descriptor,'wb') as stream:
+            stream.write(content);stream.flush();os.fsync(stream.fileno())
+            os.fchmod(stream.fileno(),0o555)
+        os.replace(temporary,target)
+    finally:
+        if os.path.exists(temporary):os.unlink(temporary)
+    return target
 
 
 def _identity(path):
@@ -820,6 +850,12 @@ def _load_mount_facts(root, job, work, *, target_work=None, mounts=(), private=F
     mappings = {}
     for name in DYNAMIC_ROOTS:
         mappings[str(target / 'work' / name)] = work / 'work' / name
+    launcher=sources['native'].get('experiment_launcher')
+    if launcher is not None:
+        launcher=_exact(launcher)
+        if launcher!=work/EXPERIMENT_BIN/'exp' or not stat.S_ISREG(launcher.lstat().st_mode):
+            raise _unsupported('experiment launcher belongs to another task')
+        mappings[str(target/EXPERIMENT_BIN)]=launcher.parent
     skill_mounts = []
     if include_skills:
         from . import skill_supply
@@ -1118,6 +1154,61 @@ def _probe(program, generation, timeout):
     return program
 
 
+@contextmanager
+def capability_scope(descriptor):
+    """Use an inherited anonymous proof slot only for this runner's lifetime.
+
+    Nothing is preflighted here. The first real launch still proves capability
+    within its existing deadline, then later sibling runners may reuse it.
+    """
+    global _CAPABILITY_SCOPE
+    previous = _CAPABILITY_SCOPE
+    try:
+        _CAPABILITY_SCOPE = None
+        if descriptor is not None:
+            try:
+                os.set_inheritable(descriptor, False)
+                owner = os.getppid()
+                start = Path(f'/proc/{owner}/stat').read_text().rsplit(')', 1)[1].split()[19]
+                _CAPABILITY_SCOPE = (descriptor, owner, start)
+            except (OSError, IndexError, ValueError):pass
+        yield
+    finally:
+        _CAPABILITY_SCOPE = previous
+        if descriptor is not None:
+            try:os.close(descriptor)
+            except OSError:pass
+
+
+def _capability_key(program):
+    """Fresh execution context; missing identity disables reuse, not probing."""
+    try:
+        def generation(path):
+            path = Path(path).resolve(strict=True)
+            info = path.stat()
+            return (str(path), info.st_dev, info.st_ino, info.st_mode,
+                info.st_uid, info.st_gid, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
+        def optional(path):
+            try:return Path(path).read_text().strip()
+            except OSError as error:return ('unavailable', error.errno)
+        fields = ('Uid:', 'Gid:', 'CapInh:', 'CapPrm:', 'CapEff:', 'CapBnd:',
+            'CapAmb:', 'NoNewPrivs:', 'Seccomp:', 'Seccomp_filters:')
+        status = tuple(line for line in Path('/proc/self/status').read_text().splitlines()
+            if line.startswith(fields))
+        owner = _CAPABILITY_SCOPE[1:] if _CAPABILITY_SCOPE is not None else (os.getpid(),)
+        facts = (owner, Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+            os.getresuid(), os.getresgid(), os.getgroups(), status,
+            tuple(os.readlink(f'/proc/self/ns/{name}') for name in ('user', 'mnt', 'pid')),
+            optional('/proc/self/attr/current'),
+            tuple(optional(path) for path in ('/proc/sys/user/max_user_namespaces',
+                '/proc/sys/kernel/unprivileged_userns_clone',
+                '/proc/sys/kernel/apparmor_restrict_unprivileged_userns')),
+            generation(program), generation(sys.executable))
+        return json.dumps(facts, separators=(',', ':')).encode()
+    except (OSError, ValueError):
+        return None
+
+
 def ensure_capability(*, context=None):
     """Actually exercise the kernel mount capability before a model submission."""
     if sys.platform != 'linux':
@@ -1125,12 +1216,24 @@ def ensure_capability(*, context=None):
     program = shutil.which('bwrap')
     if program is None:
         raise _unsupported('bwrap is unavailable')
-    program = str(Path(program).resolve(strict=True)); info = Path(program).stat()
+    program = str(Path(program).resolve(strict=True))
     timeout = min(10, context.remaining_seconds()) if context is not None else 10
-    key=(program,info.st_dev,info.st_ino,info.st_mtime_ns,info.st_size)
-    if key not in _CAPABILITIES:
-        _probe(program,key[1:],timeout)
-        _CAPABILITIES.add(key)
+    key = _capability_key(program)
+    reusable = key is not None and key in _CAPABILITIES
+    if key is not None and not reusable and _CAPABILITY_SCOPE is not None:
+        try:reusable = os.pread(_CAPABILITY_SCOPE[0], 16385, 0) == key
+        except OSError:pass
+    if not reusable:
+        timeout = min(10, context.remaining_seconds()) if context is not None else 10
+        _probe(program,key,timeout)
+        # Do not retain success across a context/binary change during the probe.
+        if key is not None and key == _capability_key(program):
+            _CAPABILITIES.add(key)
+            if _CAPABILITY_SCOPE is not None and len(key) <= 16384:
+                try:
+                    if os.pwrite(_CAPABILITY_SCOPE[0], key, 0) == len(key):
+                        os.ftruncate(_CAPABILITY_SCOPE[0], len(key))
+                except OSError:pass
     if context is not None:context.remaining_seconds()
     return program
 

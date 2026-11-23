@@ -226,10 +226,16 @@ def test_elapsed_time_without_current_context_never_requests_worker_handoff(obse
 
 @pytest.mark.parametrize('dimension',['token','time'])
 @pytest.mark.parametrize('risk',[dict(target_reached=True),dict(target_near=True)])
-def test_ordinary_worker_has_no_time_or_token_soft_target_notice(dimension,risk):
+def test_ordinary_worker_soft_target_notice_is_advisory_without_requiring_handoff(tmp_path,dimension,risk):
     facts=dict(target_reached=False,shared_reached=False,followup_tokens=dict(A=40))
     facts.update(risk)
-    assert notice.closeout_notice(dict(role='W'),{},dimension=dimension,**facts) is None
+    alert=notice.closeout_notice(dict(role='W'),{},dimension=dimension,**facts)
+    assert alert['cause']=='node' and len(alert['text'].encode())<=notice.MAX_NOTICE_BYTES
+    value=published(role='W',dimension=dimension,target=False,near=True)
+    assert alert==value['closeout_notices'][dimension]
+    save(tmp_path,value)
+    assert notice.hook_output(tmp_path,0)['hookSpecificOutput']['additionalContext']==alert['text']
+    assert notice.hook_output(tmp_path,1) is None
 
 
 def test_ordinary_worker_shared_token_near_notice_keeps_work_and_context_handoff_separate(tmp_path):
@@ -292,12 +298,14 @@ def test_untrusted_internal_hook_qualifies_only_when_all_other_hooks_are_preserv
 
 @pytest.mark.parametrize('mutation',[
     dict(command='another command'),dict(timeoutSec=60),dict(additionalContextLimit=2500),
-    dict(eventName='preToolUse'),dict(matcher='Bash'),dict(enabled=False),dict(**{'async':True})])
+    dict(eventName='preToolUse'),dict(matcher='Bash'),dict(enabled=False),dict(**{'async':True}),
+    dict(source='userConfig'),dict(sourcePath='/other/config.toml'),dict(isManaged=True),
+    dict(additionalContextLimit=False),dict(displayOrder=True),dict(unknownField=None)])
 def test_internal_hook_whole_definition_must_match(tmp_path,mutation):
     declared=notice.definition(tmp_path,0)
     candidate=hook_metadata(tmp_path,declared=declared)
     candidate['data'][0]['hooks'][0].update(mutation)
-    with pytest.raises(ValueError):notice.validate_hook_trust(hook_metadata(tmp_path),candidate,declared,tmp_path)
+    with pytest.raises(ValueError):notice.validate_hook_trust(None,candidate,declared,tmp_path)
 
 
 def test_warning_alone_qualifies_exact_hooks_but_duplicate_does_not(tmp_path):
@@ -387,8 +395,8 @@ def test_hook_flags_preserve_resume_model_in_ordinary_and_resumed_exec(tmp_path,
 
 
 @pytest.mark.parametrize('resumed',[False,True])
-@pytest.mark.parametrize('trusted',[False,True])
-def test_hook_preflight_omits_large_input_mounts_and_keeps_full_final_view(tmp_path,monkeypatch,resumed,trusted):
+@pytest.mark.parametrize('extra_hook',[None,'trusted','managed','untrusted'])
+def test_hook_preflight_omits_large_input_mounts_and_keeps_full_final_view(tmp_path,monkeypatch,resumed,extra_hook):
     from types import SimpleNamespace
     from scidiscovery.research_loop import shared_input_views
     backend=backends.selected(backends.configuration('codex',['codex'],{}))
@@ -401,7 +409,9 @@ def test_hook_preflight_omits_large_input_mounts_and_keeps_full_final_view(tmp_p
     home=tmp_path/'native-home';home.mkdir()
     config=home/'config.toml';config.write_text('Original native config')
     work=tmp_path/'work';work.mkdir()
-    empty=work/notice.EMPTY_CONFIG;empty.write_bytes(b'')
+    notice.stage_helper(tmp_path)
+    save(tmp_path,published(target=False))
+    empty=work/notice.EMPTY_CONFIG
     inputs=tmp_path/'inputs'
     input_mappings=[(inputs/'materials'/str(index)/'evidence.json',tmp_path/'originals'/str(index))
         for index in range(512)]
@@ -422,27 +432,23 @@ def test_hook_preflight_omits_large_input_mounts_and_keeps_full_final_view(tmp_p
         return result
     monkeypatch.setattr(shared_input_views,'wrap_from_facts',wrapped)
     timeouts=[]
-    def visible(argv,*,timeout,**kwargs):
-        timeouts.append(timeout)
-        assert argv[-1]=='--check'
-        return SimpleNamespace(returncode=0,stdout=notice.VISIBLE.encode()+b'\n')
-    monkeypatch.setattr(backends.subprocess,'run',visible)
+    monkeypatch.setattr(backends.subprocess,'run',lambda *args,**kwargs:pytest.fail('No helper probe child'))
     inventories=[]
     def list_hooks(argv,work,env,*,timeout,**kwargs):
         timeouts.append(timeout)
         assert argv[-2:]==['app-server','--stdio']
         assert '--dangerously-bypass-hook-trust' not in argv
-        declared=notice.definition(tmp_path,2) if inventories else None
-        value=hook_metadata(tmp_path,declared=declared)
-        value['data'][0]['hooks'].append(dict(key='admin',currentHash='sha256:'+'2'*64,
-            enabled=True,isManaged=False,trustStatus='trusted' if trusted else 'untrusted'))
+        value=hook_metadata(tmp_path,declared=notice.definition(tmp_path,2))
+        if extra_hook is not None:
+            value['data'][0]['hooks'].append(dict(key='admin',currentHash='sha256:'+'2'*64,
+                enabled=True,isManaged=extra_hook=='managed',trustStatus=extra_hook))
         inventories.append(value)
         return value
     monkeypatch.setattr(notice,'list_hooks',list_hooks)
-    remaining=iter([20,9,4,3])
+    remaining=iter([20,9])
     result,channel=native._budget_notice_launch(backend,args,tmp_path,2,dict(CODEX_HOME=str(home)),facts,
         SimpleNamespace(remaining_seconds=lambda:next(remaining)))
-    assert timeouts==[15,9,4] and [complete for complete,_ in wraps]==[False,False,False,True]
+    assert timeouts==[15] and len(inventories)==1 and [complete for complete,_ in wraps]==[False,True]
     def has_control(command,*control):
         controls=command[:command.command_index]
         return any(controls[index:index+len(control)]==list(control) for index in range(len(controls)))
@@ -453,16 +459,16 @@ def test_hook_preflight_omits_large_input_mounts_and_keeps_full_final_view(tmp_p
         assert has_control(command,'--ro-bind',str(source),str(project_alias))
         assert has_control(command,'--ro-bind',str(project),str(project))
         assert has_control(command,'--ro-bind',str(holder),str(holder))
-    for _,command in wraps[:3]:
+    for _,command in wraps[:1]:
         assert '--dir' not in command
         assert all(str(destination) not in command and str(original) not in command
             for destination,original in input_mappings)
-    for _,command in wraps[1:3]:
+    for _,command in wraps[:1]:
         assert has_control(command,'--ro-bind',str(empty),str(config))
     assert all(has_control(result,'--ro-bind',str(original),str(destination))
         for destination,original in input_mappings)
     final_argv=result[result.command_index+1:]
-    if trusted:
+    if extra_hook is None:
         assert channel==dict(status='available',mechanism='codex_post_tool_use')
         assert '--dangerously-bypass-hook-trust' in final_argv
         assert has_control(result,'--ro-bind',str(empty),str(config))
@@ -477,69 +483,47 @@ def test_hook_preflight_omits_large_input_mounts_and_keeps_full_final_view(tmp_p
     assert config.read_text()=='Original native config'
 
 
-@pytest.mark.parametrize('remaining,probe_results,reason',[
-    (16.25,('timeout','visible'),None),
-    (16.25,('timeout','timeout'),'hook_preflight_unavailable'),
-    (15,('timeout',),'hook_preflight_unavailable'),
-    (16.25,('nonzero',),'helper_unavailable'),
-])
-def test_visibility_probe_retries_only_timeout_with_remaining_budget(tmp_path,monkeypatch,remaining,probe_results,reason):
+@pytest.mark.parametrize('kind',['missing','replaced','writable','symlink','missing_hint'])
+def test_unavailable_published_helper_never_enters_hook_inventory(tmp_path,monkeypatch,kind):
     from types import SimpleNamespace
     from scidiscovery.research_loop import shared_input_views
     backend=backends.selected(backends.configuration('codex',['codex'],{}))
     args=backend.launch(dict(model='fixture'),tmp_path,tmp_path/'out',tmp_path/'schema','Original rules')
-    expected_probe=[sys.executable,str(tmp_path/'work'/notice.HELPER),'--work',str(tmp_path),'--attempt','4','--check']
-    control_args=['--chdir',str(tmp_path)]
-    def wrap(facts,argv,*,include_inputs=True):
-        if argv==expected_probe:
-            return shared_input_views._BwrapCommand(['bwrap',*control_args,*argv],command_index=3)
-        return list(argv)
-    monkeypatch.setattr(shared_input_views,'wrap_from_facts',wrap)
-    def remaining_seconds():
-        if remaining<=0:raise TimeoutError()
-        return remaining
-    timeouts=[]
-    def probe(argv,*,timeout,pass_fds,**kwargs):
-        nonlocal remaining
-        descriptor,=pass_fds
-        assert argv==['bwrap','--args',str(descriptor),*expected_probe]
-        assert os.read(descriptor,4096)==b'\0'.join(map(os.fsencode,control_args))+b'\0'
-        result=probe_results[len(timeouts)]
-        timeouts.append(timeout)
-        if result=='timeout':
-            remaining-=timeout
-            raise backends.subprocess.TimeoutExpired(argv,timeout)
-        return SimpleNamespace(returncode=int(result=='nonzero'),stdout=notice.VISIBLE.encode()+b'\n')
-    monkeypatch.setattr(backends.subprocess,'run',probe)
-    inventories=[]
-    def list_hooks(*args,**kwargs):
-        declared=notice.definition(tmp_path,4) if inventories else None
-        inventories.append(declared)
-        return hook_metadata(tmp_path,declared=declared)
-    monkeypatch.setattr(notice,'list_hooks',list_hooks)
+    save(tmp_path,published(target=False))
+    helper=notice.stage_helper(tmp_path)
+    if kind=='missing':helper.unlink()
+    elif kind=='missing_hint':(tmp_path/'work/budget-status.json').unlink()
+    elif kind=='writable':helper.chmod(0o600)
+    else:
+        original=helper.read_bytes()
+        helper.unlink()
+        if kind=='symlink':helper.symlink_to(Path(notice.__file__))
+        else:
+            helper.write_bytes(b'#'+original[1:])
+            helper.chmod(0o400)
+    monkeypatch.setattr(shared_input_views,'wrap_from_facts',lambda facts,argv,*,include_inputs=True:list(argv))
+    monkeypatch.setattr(backends.subprocess,'run',lambda *args,**kwargs:pytest.fail('No helper probe child'))
+    monkeypatch.setattr(notice,'list_hooks',lambda *args,**kwargs:pytest.fail('Unavailable helper must not enter RPC'))
     diagnostics=[]
     result,channel=native._budget_notice_launch(backend,args,tmp_path,4,dict(CODEX_HOME=str(tmp_path/'home')),
-        dict(mounts=dict(mappings={}),worker_policy=None),SimpleNamespace(remaining_seconds=remaining_seconds),
+        dict(mounts=dict(mappings={}),worker_policy=None),SimpleNamespace(remaining_seconds=lambda:5),
         diagnostic=diagnostics.append)
-    assert timeouts==[15,1.25][:len(probe_results)]
-    if reason is None:
-        assert channel==dict(status='available',mechanism='codex_post_tool_use')
-        assert len(inventories)==2 and '--dangerously-bypass-hook-trust' in result
-    else:
-        assert channel==dict(status='unavailable',reason=reason)
-        assert not inventories and result==args
-        if probe_results==('timeout','timeout'):
-            assert len(diagnostics)==1
+    assert result==args and '--dangerously-bypass-hook-trust' not in result
+    assert channel==dict(status='unavailable',reason='helper_unavailable')
+    assert len(diagnostics)==1
 
 
-def test_untrusted_admin_hook_preflight_keeps_original_invocation_runnable_without_bypass(tmp_path,monkeypatch):
+@pytest.mark.parametrize('trusted',[False,True])
+def test_inherited_admin_hook_preflight_preserves_before_after_trust_contract(tmp_path,monkeypatch,trusted):
     from types import SimpleNamespace
     from scidiscovery.research_loop import shared_input_views
     backend=backends.selected(backends.configuration('codex',['codex'],{}))
     args=backend.launch(dict(model='fixture'),tmp_path,tmp_path/'out',tmp_path/'schema','Original rules')
+    args.remove('--ignore-user-config')
     declared=notice.definition(tmp_path,0)
     before=hook_metadata(tmp_path);after=hook_metadata(tmp_path,declared=declared)
-    admin=dict(key='admin',currentHash='sha256:'+'2'*64,enabled=True,isManaged=False,trustStatus='untrusted')
+    admin=dict(key='admin',currentHash='sha256:'+'2'*64,enabled=True,isManaged=False,
+        trustStatus='trusted' if trusted else 'untrusted')
     before['data'][0]['hooks'].append(copy.deepcopy(admin));after['data'][0]['hooks'].append(copy.deepcopy(admin))
     observations=iter([before,after])
     monkeypatch.setattr(notice,'list_hooks',lambda *args,**kwargs:next(observations))
@@ -548,19 +532,25 @@ def test_untrusted_admin_hook_preflight_keeps_original_invocation_runnable_witho
         views.append(dict(facts['mounts']['mappings']))
         return list(argv)
     monkeypatch.setattr(shared_input_views,'wrap_from_facts',wrapped)
-    monkeypatch.setattr(native.subprocess,'run',lambda *args,**kwargs:SimpleNamespace(returncode=0,stdout=notice.VISIBLE.encode()+b'\n'))
+    monkeypatch.setattr(native.subprocess,'run',lambda *args,**kwargs:pytest.fail('No helper probe child'))
     facts=dict(mounts=dict(mappings={}),worker_policy=None)
     home=tmp_path/'native-home';home.mkdir();config=home/'config.toml';config.write_text('original user config')
     (tmp_path/'work').mkdir();notice.stage_helper(tmp_path)
+    save(tmp_path,published(target=False))
     assert (tmp_path/'work'/notice.EMPTY_CONFIG).read_bytes()==b''
     original=copy.deepcopy(args)
     result,channel=native._budget_notice_launch(backend,args,tmp_path,0,dict(CODEX_HOME=str(home)),facts,SimpleNamespace(remaining_seconds=lambda:5))
-    assert result==original and args==original
-    assert channel==dict(status='unavailable',reason='hook_trust_unqualified')
-    assert '--dangerously-bypass-hook-trust' not in result
+    assert args==original
+    if trusted:
+        assert channel==dict(status='available',mechanism='codex_post_tool_use')
+        assert '--dangerously-bypass-hook-trust' in result
+    else:
+        assert result==original
+        assert channel==dict(status='unavailable',reason='hook_trust_unqualified')
+        assert '--dangerously-bypass-hook-trust' not in result
     assert before['data'][0]['hooks']==[admin]
-    assert all(view[str(config)]==tmp_path/'work'/notice.EMPTY_CONFIG for view in views[1:3])
-    assert str(config) not in facts['mounts']['mappings'] and str(config) not in views[-1]
+    assert len(views)==3 and all(str(config) not in view for view in views)
+    assert str(config) not in facts['mounts']['mappings']
     assert config.read_text()=='original user config'
 
 
@@ -575,7 +565,8 @@ def test_nonordinary_native_config_leaves_scientific_argv_unchanged(tmp_path,mon
     if kind=='symlink':config.symlink_to(original)
     else:config.mkdir()
     monkeypatch.setattr(shared_input_views,'wrap_from_facts',lambda facts,argv,*,include_inputs=True:list(argv))
-    monkeypatch.setattr(native.subprocess,'run',lambda *args,**kwargs:SimpleNamespace(returncode=0,stdout=notice.VISIBLE.encode()+b'\n'))
+    save(tmp_path,published(target=False));notice.stage_helper(tmp_path)
+    monkeypatch.setattr(native.subprocess,'run',lambda *args,**kwargs:pytest.fail('No helper probe child'))
     monkeypatch.setattr(notice,'list_hooks',lambda *args,**kwargs:pytest.fail('Nonordinary config must not enter metadata RPC'))
     facts=dict(mounts=dict(mappings={}),worker_policy=None);diagnostics=[]
     result,channel=native._budget_notice_launch(backend,args,tmp_path,0,dict(CODEX_HOME=str(home)),facts,

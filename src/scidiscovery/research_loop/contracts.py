@@ -373,12 +373,14 @@ def result_schema(role: str,protocol=CURRENT,comparison=False,*,formal_review=Fa
         if final_only:choices=(['deliver','finish'] if final_delivery else ['finish']) if final_decline else ['deliver'] if final_delivery else ['finish']
         elif delivery_review is not None:choices=['deliver','finish','resume_research']+(['continue_w'] if delivery_review==0 else [])
         properties.update(next_action=dict(type='string',enum=choices),route_reason=dict(type='string'))
+        if role=='A' and 'deliver' in choices:
+            properties['candidate_recommendation']=dict(type=['string','null'])
     if role=='W':
         properties['stage_intent']=dict(type='string',enum=['continue','handoff','decision'] if delivery_correction else ['continue','handoff','revise_h','review',*(['extract'] if worker_evidence_consultation else []),'decision'])
         if delivery_correction:properties['search_plan']=dict(type='null')
         if worker_evidence_consultation:
             properties['consultation_question']=dict(type=['string','null'])
-    required=[key for key in properties if key!='consultation_question' and not (delivery_correction and key=='search_plan')]
+    required=[key for key in properties if key not in {'consultation_question','candidate_recommendation'} and not (delivery_correction and key=='search_plan')]
     return dict(type='object',properties=properties,required=required,additionalProperties=True)
 
 
@@ -399,7 +401,7 @@ def response_instructions(job):
         fields['implementation_reuse']=('The requesting W input materials and implementation selection carry forward unchanged. '
             'Consultation implementation_selection is retained as authored text only; it cannot clear or replace those inputs.')
     if job['role']=='A' and job.get('purpose')!='worker_consultation':
-        fields['delivery_selection']=('To deliver, give candidate_recommendation and your rationale, and state any gaps in '
+        fields['delivery_selection']=('To deliver, give candidate_recommendation as one exact existing candidate ID string and your rationale, and state any gaps in '
             'outputs or receipts; a delivery with stated gaps is acceptable.')
         if job.get('purpose')=='closeout':
             fields['closeout_response']=('This is the final step: choose one of the action options. No new work or audit is possible.'
@@ -438,7 +440,7 @@ def response_instructions(job):
             fields['mechanism_identity']=worker_research.identity_instructions(job)
     scoped=delivery_review.binding(job)
     if scoped is not None and scoped['kind']=='delivery_review':
-        fields['delivery_selection']=('deliver accepts one exact existing candidate: give candidate_recommendation and your rationale. '
+        fields['delivery_selection']=('deliver accepts one exact existing candidate: give candidate_recommendation as its ID string and your rationale. '
             'finish declines every candidate: give no recommendation and state the limits truthfully. '
             'When worthwhile material work remains within the original remaining budget and permissions, prefer resume_research. '
             'Use it for broader or iterative investigation, a new mechanism, or consultation, even for one material gap. '
@@ -511,6 +513,12 @@ def science_payload(path: Path, role: str, protocol=CURRENT, comparison=False,*,
         final_decline=final_decline,delivery_review=delivery_review,delivery_correction=delivery_correction,
         worker_consultation_question=worker_consultation_question,advisory_assessment=advisory_assessment,
         worker_evidence_consultation=worker_evidence_consultation,worker_consultation_wait=worker_consultation_wait)
+    if (isinstance(value,dict) and 'deliver' in schema['properties'].get('next_action',{}).get('enum',[])
+            and (final_only and final_delivery or delivery_review is not None)
+            and value.get('next_action')=='deliver' and (not isinstance(value.get('candidate_recommendation'),str)
+                or not value['candidate_recommendation'].strip())):
+        raise OutputRepairRequired('candidate_recommendation_missing',
+            'FINAL delivery requires an explicit existing candidate_recommendation. Keep the same task and retained evidence; do not run new work.')
     try:
         jsonschema.Draft202012Validator(schema).validate(value)
     except jsonschema.ValidationError as error:
@@ -522,10 +530,6 @@ def science_payload(path: Path, role: str, protocol=CURRENT, comparison=False,*,
         elif error.validator=='enum':detail='expected one of '+', '.join(map(str,error.validator_value))
         else:detail='must satisfy '+str(error.validator)
         raise OutputRepairRequired('invalid_fields', 'Correct '+location+': '+detail+'. Return corrected JSON; do not repeat experiments.') from error
-    if (final_only and final_delivery or delivery_review is not None) and value.get('next_action')=='deliver' and (not isinstance(value.get('candidate_recommendation'),str)
-            or not value['candidate_recommendation'].strip()):
-        raise OutputRepairRequired('candidate_recommendation_missing',
-            'FINAL delivery requires an explicit existing candidate_recommendation. Keep the same task and retained evidence; do not run new work.')
     if worker_consultation_question and role=='W' and value.get('stage_intent') in {'revise_h','review','extract'}:
         question=value.get('consultation_question')
         if not isinstance(question,str) or not question.strip():
@@ -1020,6 +1024,8 @@ def _compact_model_view(value):
     result={}
     for key,item in value.items():
         item=_compact_model_view(item)
+        if key=='status_counts' and isinstance(item,dict):
+            item={status:count for status,count in item.items() if type(count) is not int or count!=0}
         if item==[] or item=={}:continue
         if type(item) is int and item==0 and (key=='count' or key.endswith('_count') or key.startswith('omitted_')):
             continue
@@ -2030,10 +2036,26 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
     from . import storage_policy as storage
     input_inventory=storage.Inventory(policy.get('storage_policy'),
         context=storage.Deadline(65 if policy['max_seconds'] is None else policy['max_seconds']))
+    update_texts=[]
+    inline_remaining=min(4096,max(0,24*1024-len(policy['objective'].encode('utf-8'))))
     for item in globals_:
-        input_inventory.entry();input_inventory.file((root/item['source']).stat().st_size)
+        size=(root/item['source']).stat().st_size
+        input_inventory.entry();input_inventory.file(size)
         from . import originals
-        originals.resolve_root_ref(root, dict(item, path=item['source']))
+        source=originals.resolve_root_ref(root, dict(item, path=item['source']))
+        if (review_binding is None and item['path'].startswith('inputs/global/updates/')
+                and item['path'].endswith('.md') and size<=inline_remaining):
+            # This owner already accepted the exact frozen material above.
+            # Freeze its small public text once; renderers use this value only.
+            try:
+                with source.open('rb') as stream:raw=stream.read(size+1)
+                text=raw.decode('utf-8')
+            except (OSError,UnicodeError):continue
+            if len(raw)!=size:continue
+            entry=dict(path=item['path'],text=text)
+            cost=len(json.dumps(entry,ensure_ascii=False).encode('utf-8'))+2
+            if cost>inline_remaining:continue
+            update_texts.append(entry);inline_remaining-=cost
     refs, materials, entry_points, selected = [], [], [], []
     parent_sources=[]
     parent_facts,parent_members,parent_views,material_paths={},{},{},{}
@@ -2110,6 +2132,7 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
                instruction=instruction, direct_refs=refs, direct_materials=materials, direct_entry_points=entry_points, global_materials=globals_,
                evidence_return=evidence_return, **(dict(selected_inputs=selected) if selected else {}),
                handoff_protocol=protocol, worker_view_version=1, lineage_projection_version=1)
+    if update_texts:job['global_update_texts']=update_texts
     if retained is None or retained.get('managed_output_view')==1:
         job['managed_output_view']=1
     if consultation:

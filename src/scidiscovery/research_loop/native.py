@@ -71,6 +71,18 @@ def _direct_task_brief(job, task):
     # a guessed path. Oversized originals remain whole at the assigned locator.
     if len(goal.encode('utf-8'))<=MAX_INLINE_GOAL_BYTES:
         brief['objective_text']=goal
+        remaining=MAX_INLINE_GOAL_BYTES-len(goal.encode('utf-8'))
+        assigned={row['path'] for row in materials[1:] if isinstance(row,dict) and isinstance(row.get('path'),str)}
+        updates=task.get('global',{}).get('updates') or []
+        frozen=[];used=0
+        for row in job.get('global_update_texts') or []:
+            if (not isinstance(row,dict) or row.get('path') not in assigned
+                    or row.get('path') not in updates or not isinstance(row.get('text'),str)):continue
+            entry=dict(path=row['path'],text=row['text'])
+            size=len(json.dumps(entry,ensure_ascii=False).encode('utf-8'))+2
+            if size>min(4096-used,remaining):continue
+            frozen.append(entry);used+=size;remaining-=size
+        if frozen:brief['global_update_texts']=frozen
     else:
         brief['objective_original']=dict(path=objective,size_bytes=len(goal.encode('utf-8')),
             instruction='Read this complete assigned objective before work; all requirements apply.')
@@ -226,12 +238,16 @@ class _OperatorInterrupt(RuntimeError):
 
 def render_scientific_request(job, task, intent, *, backend_name, instruction_transport,
         budget_status=None, remaining=None, execution_interface=None, managed_command=None,
-        author=None, final_return=False, wake_results=None):
+        author=None, final_return=False, wake_results=None, resume_session_accepted=None,
+        managed_launcher=None, managed_tool=None):
     """Pure rendering of the complete request; no later response-format appends."""
     from . import budget_notice, contracts as c
     ordinary_w=budget_notice.ordinary_worker(job,intent,author=bool(author),final_return=final_return)
     formal=bool(job.get('formal_review'))
-    same_context=intent.get('context_mode')=='same_context'
+    same_context=(intent.get('context_mode')!='new_context' and
+        (resume_session_accepted if resume_session_accepted is not None else
+            intent.get('context_mode') in {'same_context','same_session'}
+            or isinstance(intent.get('session'),dict)))
     brief=None if author or same_context else _direct_task_brief(job,task)
     schema=c.result_schema(job['role'],job.get('handoff_protocol',c.HANDOFF_PROTOCOL),
         'selection' in job,**c.response_options(job))
@@ -283,8 +299,7 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
                 'Reaching the reference token, time or step ceilings does not cancel this return, but the original call limits, '
                 'permissions and delivery qualification still apply.')
         else:
-            prompt+=(' The original limits and permissions apply.' if ordinary_w else
-                ' Budget targets are advisory; the limits and permissions are binding.')
+            prompt+=' Budget targets are advisory. The original limits and permissions apply.'
             if (job['role'] in {'A','H','W'} and not author
                     and not intent.get('output_repair') and not intent.get('work_repair')
                     and purpose(job) not in {'closeout','worker_consultation','delivery_review','delivery_correction'} and not job.get('final_report') and not job.get('final_only')):
@@ -310,10 +325,23 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             prompt+=' A null balance means that dimension is unlimited.'
         prompt+='\n'+json.dumps(budget_status,ensure_ascii=False,separators=(',',':'))
     if execution_interface is not None and not author:
-        prompt+='\nExecution: '+json.dumps(dict(command=managed_command,
-            lifecycle=execution_interface['capabilities'],result_protocol=execution_interface['result_protocol']),
-            ensure_ascii=False,separators=(',',':'))
+        tool_binding=dict(command=managed_command,lifecycle=execution_interface['capabilities'],
+            result_protocol=execution_interface['result_protocol'])
+        if managed_tool is not None:tool_binding['blocking_tool']=managed_tool
+        prompt+='\nExecution: '+json.dumps(tool_binding,ensure_ascii=False,separators=(',',':'))
         prompt+=' Refer to calls by their exact IDs. Capture freezes code/ and retains outputs and logs.'
+        if managed_launcher is not None:
+            import shlex
+            prompt+=(' `exp` is the task-bound executable on PATH. If a login shell resets PATH, use '
+                +shlex.quote(str(managed_launcher))+' with the same arguments. '
+                'Write new scripts under task-root code/, then pass code/<entry>; paths are relative to the task, '
+                'including when the shell changes directory.')
+        if managed_tool is not None:
+            prompt+=(' Use the bound blocking tool for experiments. Pass arguments as a string array starting with the command, e.g. '
+                '["run","--script","code/check.py","--research","work/research.json"]. '
+                'One call waits for the same bounded helper segment and returns the original receipt; '
+                'it has the same permissions and recovery rules. Use the exact exposed tool name. '
+                'Never replay run to recover an uncertain response.')
         if job['role']=='W':
             from . import delivery_review, experiment_client, worker_research
             if delivery_review.scope(job)=='delivery_correction':
@@ -331,13 +359,23 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
                     +'; declarations need not be repeated.')
             if experiment_client.supports_same_turn_wait(execution_interface):
                 from .worker_execution_bridge import CLIENT_WAIT_SECONDS
-                prompt+=(' If the edits and validation are already clear, use one shell tool call to save the code/ '
-                    'edits and validation script, then invoke exp run through the configured workflow. '
+                prompt+=(' If the edits and validation are already clear, save the code/ edits and validation '
+                    'script in one shell call, then use the blocking experiment tool. ' if managed_tool is not None else
+                    ' If the edits and validation are already clear, use one shell tool call to save the code/ '
+                    'edits and validation script, then invoke exp run through the configured workflow. ')
+                prompt+=(' '
                     'Combine related quick checks under the same entry point. '
                     f'The helper waits up to {int(CLIENT_WAIT_SECONDS)} seconds by default. With '
                     '`--wait-seconds 0` it returns the receipt immediately. For poll_original use '
                     '`exp query --call-id <original-call-id>`. Use output_preview from the same tool response '
                     'when present before reading originals from output_dir.')
+                if backend_name=='codex':
+                    prompt+=(' For Codex shell fallback use exec_command with yield_time_ms:30000 '
+                        '(the supported outer maximum). In a compatible JavaScript tool wrapper, await the command '
+                        'and at most five write_stdin resumes with yield_time_ms:30000 in that same outer call, '
+                        'using only its returned original session_id while it remains running. Set the wrapper\'s '
+                        'own supported wait long enough; if it yields, resume its original cell. Never repeat exp run '
+                        'to recover a pending response.')
         prompt+=' Use capabilities or describe when you need an option or error explained.'
     if job['role']=='W' and not author and ('managed_execution_wait' in job or execution_interface is not None or intent.get('execution_wake')):
         prompt+=(' In an execution result, handoff.action finalize_response means return your final JSON now, and '
@@ -811,7 +849,8 @@ def run_native(root: Path, step: int, attempt=0):
         shared_observed_tokens_remaining=budget_limits.remaining(limits['max_tokens'],budget.get('accounted_tokens',budget['observed_tokens'])))
     from . import budget_notice
     ordinary_w=budget_notice.ordinary_worker(job,intent,author=is_author,final_return=final_return is not None)
-    if intent.get('budget_slice') and not ordinary_w:status['node_budget']=intent['budget_slice']['limits']
+    if intent.get('budget_slice') and (not ordinary_w or resume_session is None):
+        status['node_budget']=intent['budget_slice']['limits']
     remaining=None
     if attempt:
         remaining=dict(previous_consumed_observed_tokens=intent['budget_slice']['previous_tokens'])
@@ -819,14 +858,20 @@ def run_native(root: Path, step: int, attempt=0):
             remaining.update(remaining_observed_tokens=max(0,intent['budget_slice']['limits']['max_observed_tokens']-intent['budget_slice']['previous_tokens']),
                 remaining_active_seconds=max(0.,intent['budget_slice']['limits']['max_seconds']-control_budget._node_duration(root,job,intent,limits)),
                 mode='soft_targets')
-    command=None;interface=None
+    command=None;interface=None;managed_launcher=None;managed_tool=None
     if experiment_config is not None:
         interface=experiment_config['execution_interface']
         if job.get('worker_view_version')==1:
             from .worker_execution_bridge import SUBMISSION_DIRECTORY
-            command=[sys.executable,'-m','scidiscovery.research_loop.worker_execution_bridge','--submission-directory',SUBMISSION_DIRECTORY]
+            command=[sys.executable,'-m','scidiscovery.research_loop.worker_execution_bridge','--submission-directory',str(work/SUBMISSION_DIRECTORY)]
             from .experiment_client import supports_same_turn_wait
-            if supports_same_turn_wait(interface):command.append('--same-turn-wait')
+            same_turn_wait=supports_same_turn_wait(interface)
+            if same_turn_wait:command.append('--same-turn-wait')
+            if job['role']=='W' and not is_author:
+                managed_launcher=shared_input_views.prepare_experiment_launcher(work,command)
+                native_facts=dict(native_facts,experiment_launcher=managed_launcher)
+                command=['exp']
+                if same_turn_wait:managed_tool=backend.experiment_tool()
         else:command=[sys.executable,'-m','scidiscovery.research_loop.experiments','--config','work/experiment-config.json']
     wake_results=None
     if intent.get('execution_wake'):
@@ -869,16 +914,25 @@ def run_native(root: Path, step: int, attempt=0):
     prompt,role_instruction,response_schema=render_scientific_request(job,task,intent,backend_name=backend.name,
         instruction_transport=backend.instruction_transport,budget_status=status,remaining=remaining,
         execution_interface=interface,managed_command=command,
-        author=author,final_return=final_return is not None,wake_results=wake_results)
+        author=author,final_return=final_return is not None,wake_results=wake_results,
+        resume_session_accepted=resume_session is not None,managed_launcher=managed_launcher,
+        managed_tool=managed_tool)
     home = execution.home(root, step, attempt)
     home.mkdir(parents=True, exist_ok=True)
     backend.bind_attempt(home,work,resume_session)
     args=backend.launch(profile,work,pending,schema_path,role_instruction)
+    tool_path=None
+    if managed_launcher is not None:
+        tool_path=str(managed_launcher.parent)+os.pathsep+os.environ.get('PATH','/usr/bin:/bin')
+        args=backend.experiment_tool_path(args,tool_path,
+            launcher=managed_launcher if managed_tool is not None else None)
     if resume_session is not None:
         args,resume_position=backend.resume(args,profile,work,pending,schema_path,resume_session)
     env = {**os.environ, 'THIN_HWA_ROLE': job['role'], 'THIN_HWA_WORKSPACE': str(work),
            'THIN_HWA_NATIVE_HOME': str(home), 'THIN_HWA_JOB_MANIFEST': str(job_path)}
     backend.apply_home(env,home,isolated=settings.get('resume_policy') is not None)
+    if managed_launcher is not None:
+        env['PATH']=tool_path
     meter_home=backend.actual_home(env,work,home,isolated=settings.get('resume_policy') is not None)
     process = None
     progress_observation = progress_summary = None

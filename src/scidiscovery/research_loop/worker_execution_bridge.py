@@ -1502,12 +1502,12 @@ def _preview_kind(name):
 
 def _output_previews(outputs,read,render,*,failed=False,max_bytes=1500):
     """Shared, serialized-byte-bounded handoff of verified public text slices."""
-    previews=[];remaining=min(2200,max(0,max_bytes))-2;attempts=0
+    candidates=[];previews=[];remaining=min(2200,max(0,max_bytes))-2;attempts=0
     order=({'stderr':0,'result':1,'stdout':2,'text':3} if failed else
         {'result':0,'stderr':1,'stdout':2,'text':3})
     for item in sorted(outputs,key=lambda item:order[_preview_kind(item['name'])]):
         name=item['name'];kind=_preview_kind(name)
-        if len(previews)>=3 or attempts>=6 or remaining<100:break
+        if len(candidates)>=3 or attempts>=6 or remaining<100:break
         if (len(name.encode('utf-8'))>512 or len(Path(name).parts)>16
                 or kind=='text' and (not name.endswith(('.txt','.log'))
                     or item.get('media_type') not in {None,'text/plain','application/json'})):continue
@@ -1517,11 +1517,20 @@ def _output_previews(outputs,read,render,*,failed=False,max_bytes=1500):
         if observed is None:continue
         text,truncated=observed;preview=render(item,text,truncated)
         size=len(_encoded(preview))+1
-        while size>remaining and text:
+        candidates.append((item,text,truncated,tail,size))
+    for index,(item,text,truncated,tail,size) in enumerate(candidates):
+        # Reserve serialized space for each other useful result/log. Short
+        # logs consume only their actual size; a large result cannot starve
+        # the final error or stdout summary of its own bounded excerpt.
+        share=min(320,remaining//(len(candidates)-index))
+        reserved=sum(min(candidate[4],share) for candidate in candidates[index+1:])
+        available=max(0,remaining-reserved)
+        preview=render(item,text,truncated)
+        while size>available and text:
             length=len(text)*3//4
             text=text[-length:] if tail and length else text[:length]
             preview=render(item,text,True);size=len(_encoded(preview))+1
-        if not text or size>remaining:continue
+        if not text or size>available:continue
         previews.append(preview);remaining-=size
     return previews
 
@@ -1530,7 +1539,7 @@ def _stdout_preview(work,output_dir,outputs,*,failed=False,max_bytes=1500):
     """Result prefixes and log tails, using the shared legal-text rule."""
     return _output_previews(outputs,
         lambda item,limit,tail:_read_preview(work,Path(output_dir)/item['name'],item['size_bytes'],limit,tail=tail),
-        lambda item,text,truncated:dict(path=(Path(output_dir)/item['name']).as_posix(),text=text,truncated=truncated),
+        lambda item,text,truncated:dict(name=item['name'],text=text,truncated=truncated),
         failed=failed,max_bytes=max_bytes)
 
 
@@ -1561,21 +1570,43 @@ def _stdout_execution_facts(result):
             or facts.get('coverage')!='accepted_scope' or facts.get('observed_calls')!=1
             or facts.get('additional_calls')!=0 or facts.get('omitted_rows')!=0
             or not isinstance(facts.get('calls'),list) or len(facts['calls'])!=1):return
+    if set(facts)-{'version','scope','coverage','counts_are','observed_calls','status_counts',
+            'unresolved_calls','additional_calls','omitted_rows','calls','unresolved_shown',
+            'unresolved_omitted','unresolved_id_access'}:return
+    if facts.get('counts_are','exact_within_accepted_scope')!='exact_within_accepted_scope':return
     row=facts['calls'][0]
     if not isinstance(row,dict) or row.get('call_id')!=result.get('call_id'):return
     if ('diagnostic' in facts or set(row)-{'call_id','status','observation_basis','scientific_result',
             'native_attempt','native_state','selected_code','public_error','returncode','navigation',
-            'navigation_availability','result_access'}):return
-    for key in ('native_state','returncode'):
+            'navigation_availability','result_access','navigation_omitted_count'}):return
+    counts=facts.get('status_counts')
+    if counts is not None and (not isinstance(counts,dict)
+            or any(type(count) is not int or count!=(1 if key==row.get('status') else 0)
+                for key,count in counts.items())
+            or counts.get(row.get('status'))!=1):return
+    omitted=row.get('navigation_omitted_count',0)
+    if type(omitted) is not int or omitted<0:return
+    code=row.get('selected_code')
+    if isinstance(code,dict) and (set(code)-{'commit','entry','scope'}
+            or code.get('scope','accepted selected code only')!='accepted selected code only'):return
+    for key in ('native_state','returncode','native_attempt','observation_basis'):
         if key in row and key in result and row[key]!=result[key]:return
     if (isinstance(row.get('selected_code'),dict) and 'code_commit' in result
             and row['selected_code'].get('commit')!=result['code_commit']):return
+    if (isinstance(code,dict) and 'code_entry' in result and code.get('entry')!=result['code_entry']
+            or omitted and 'output_navigation_omitted_count' in result
+                and result['output_navigation_omitted_count']!=omitted
+            or row.get('scientific_result') in {'missing','invalid','unavailable'}
+                and 'scientific_result_status' in result
+                and result['scientific_result_status']!=row['scientific_result']):return
     from .managed_wait import _handoff_state
     status=row.get('status')
     handoff=result.get('handoff');handoff=handoff if isinstance(handoff,dict) else {}
     terminal=(result.get('status')=='collected'
         and handoff.get('action')=='consume_terminal'
         and status in {'known_success','known_failed'})
+    if terminal and (facts.get('unresolved_calls',0)!=0
+            or facts.get('unresolved_shown',0)!=0 or facts.get('unresolved_omitted',0)!=0):return
     if (status=='unknown' or not terminal
             and _handoff_state(result.get('state',result.get('status')))!=status):return
     navigation=row.get('navigation',{})
@@ -1592,8 +1623,9 @@ def _stdout_execution_facts(result):
         result.setdefault('public_error',row['public_error'])
         if 'returncode' in row['public_error']:result.setdefault('returncode',row['public_error']['returncode'])
     if terminal:result.setdefault('state',status)
-    for key in ('native_state','returncode'):
+    for key in ('native_state','returncode','native_attempt','observation_basis'):
         if key in row:result.setdefault(key,row[key])
+    if omitted:result.setdefault('output_navigation_omitted_count',omitted)
     if isinstance(row.get('selected_code'),dict):
         commit=row['selected_code'].get('commit')
         if isinstance(commit,str):result.setdefault('code_commit',commit)
@@ -1628,7 +1660,9 @@ def _stdout_result(response,directory,*,consume_wall=False):
     result=json.loads(json.dumps(response['result'],ensure_ascii=False,allow_nan=False))
     result.pop('adapter_report_interpretation',None);result.pop('research_note_hint',None)
     if result.get('status')=='research_note_recorded':result.pop('interpretation',None)
-    if result.get('engineering_check')==dict(status='not_run',note='original_call_has_no_bound_engineering_check'):
+    if result.get('engineering_check') in (
+            dict(status='not_run',note='original_call_has_no_bound_engineering_check'),
+            dict(status='unsupported',note='optional_isolated_replay_not_declared')):
         result.pop('engineering_check')
     feedback=result.get('feedback')
     if isinstance(feedback,dict):

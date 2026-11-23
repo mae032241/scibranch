@@ -376,6 +376,45 @@ def test_exhausted_original_budget_never_reopens_correction_w(tmp_path,monkeypat
     assert not (root/'jobs/005.json').exists()
 
 
+@pytest.mark.parametrize('seconds,blocked',[(58.6,True),(60.,False),(120.,False)])
+def test_fresh_delivery_correction_requires_its_scoped_wall_start_window(tmp_path,monkeypatch,seconds,blocked):
+    settings=dict(research_strategy_version=3,wall_deadline=dict(boot_id='fixture',at_boottime=999.))
+    limits=dict(seconds_remaining=seconds,max_tokens=1000,wall_deadline_bounded=True)
+    monkeypatch.setattr(budget,'snapshot',lambda root,settings:limits)
+    monkeypatch.setattr(native,'usage',lambda root:dict(observed_tokens=0))
+    binding=delivery_review.make('delivery_correction',3,1)
+    reason=controller._launch_limit(tmp_path,settings,role='W',evidence_return=binding)
+    assert reason==('delivery_correction_window_unavailable' if blocked else None)
+    # Ordinary research, other roles, legacy active budgets and collection of
+    # an already accepted turn keep the original launch-budget semantics.
+    assert controller._launch_limit(tmp_path,settings,role='W') is None
+    assert controller._launch_limit(tmp_path,settings,role='A',evidence_return=binding) is None
+    limits['wall_deadline_bounded']=False
+    assert controller._launch_limit(tmp_path,settings,role='W',evidence_return=binding) is None
+    limits['wall_deadline_bounded']=True
+    assert controller._launch_limit(tmp_path,dict(settings,research_strategy_version=2),role='W',evidence_return=binding) is None
+    assert controller._launch_limit(tmp_path,settings) is None
+
+
+def test_near_wall_deadline_correction_routes_to_protected_final_before_creating_w(tmp_path,monkeypatch):
+    root=current_instance(tmp_path);chain(root)
+    first=review(root);publish(root,first,action='continue_w',request=copy.deepcopy(REQUEST))
+    snapshot=budget.snapshot
+    def remaining(root,settings=None):
+        return dict(snapshot(root,settings),seconds_remaining=58.6,wall_deadline_bounded=True)
+    calls=[]
+    def final_call(root,step,**kwargs):
+        job=c.read_job(root/'jobs'/f'{step:03d}.json')
+        assert job['role']=='A' and job['final_only']
+        calls.append(step);publish(root,job,action='finish')
+    monkeypatch.setattr(budget,'snapshot',remaining)
+    monkeypatch.setattr(controller,'_native_call',final_call)
+    result=controller.run(root)
+    assert result['status']=='final_a_completed',result
+    assert calls==[4] and c.read(root/'jobs/004.json')['role']=='A'
+    assert not (root/'jobs/005.json').exists()
+
+
 @pytest.mark.parametrize('used',[0,1])
 def test_resume_research_cold_route_runs_ordinary_w_consultation_and_new_final_a(tmp_path,monkeypatch,used):
     root=current_instance(tmp_path);chain(root)

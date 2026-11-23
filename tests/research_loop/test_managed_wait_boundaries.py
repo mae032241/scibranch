@@ -79,6 +79,26 @@ def test_wake_preview_keeps_error_tail_when_serialized_budget_is_small(tmp_path)
     assert len(json.dumps(summary,ensure_ascii=False,separators=(',',':')).encode())<=700
 
 
+@pytest.mark.parametrize('status',['known_success','known_failed'])
+def test_wake_large_result_preserves_both_log_summaries_with_shared_byte_bound(tmp_path,status):
+    texts={'result.json':'{"score":0.8,"details":"'+'r'*9000+'"}',
+        'stderr.txt':'\\"研究'*3000+'\nFINAL STDERR\n',
+        'stdout.txt':'\\"研究'*3000+'\nFINAL STDOUT\n'}
+    descriptors=[]
+    for name,text in texts.items():
+        path=tmp_path/name;path.write_text(text)
+        descriptors.append(SimpleNamespace(name=name,local_path=str(path),size_bytes=len(text.encode()),
+            media_type='application/octet-stream'))
+    summary=managed_wait._wake_preview(tmp_path,'work/execution-results/exact-call',status,{},descriptors)
+    previews=summary['preview']
+    assert previews['result.json']['text'].startswith('{"score":0.8')
+    assert previews['stderr.txt']['text'].endswith('FINAL STDERR\n')
+    assert previews['stdout.txt']['text'].endswith('FINAL STDOUT\n')
+    assert next(iter(previews))==('stderr.txt' if status=='known_failed' else 'result.json')
+    assert len(json.dumps(previews,ensure_ascii=False).encode())<=1500
+    assert all((tmp_path/name).read_text()==text for name,text in texts.items())
+
+
 def waiting(tmp_path, monkeypatch, *, state, seconds):
     job = dict(step=1, role='W')
     c.write(tmp_path / 'jobs/001.json', job)

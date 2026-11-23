@@ -1042,10 +1042,97 @@ def test_public_preview_bounds_large_malformed_logs_and_retains_fallback_path(tm
     path.write_bytes(b'{malformed '+b'x'*100_000);item['size_bytes']=path.stat().st_size
     shown=bridge._stdout_result(response,directory)
     preview=shown['output_preview'][0]
-    assert preview['path']==shown['output_dir']+'/result.json'
+    assert preview['name']=='result.json'
     assert preview['text'].startswith('{malformed ') and preview['truncated'] is True
     assert len(bridge._encoded(shown))<2500
     assert path.stat().st_size==100_011
+
+
+@pytest.mark.parametrize('failed',[False,True])
+def test_large_result_reserves_serialized_space_for_both_log_tails(tmp_path,failed):
+    directory,response=display_receipt(tmp_path)
+    if failed:
+        response['result']['execution_facts']['calls'][0].update(
+            status='known_failed',native_state='failed',returncode=7)
+    texts=['{"metrics":{"score":0.8},"detail":"'+'r'*9000+'"}',
+        '\\"研究'*3000+'\nFINAL STDERR\n','\\"研究'*3000+'\nFINAL STDOUT\n']
+    originals={}
+    for item,text in zip(response['result']['outputs'],texts):
+        path=Path(item['path']);path.write_text(text);item['size_bytes']=len(text.encode())
+        originals[path]=path.read_bytes()
+    before=json.loads(json.dumps(response))
+    shown=bridge._stdout_result(response,directory)
+    previews={item['name']:item for item in shown['output_preview']}
+    assert set(previews)=={'result.json','execution-logs/stderr.txt','execution-logs/stdout.txt'}
+    assert previews['result.json']['text'].startswith('{"metrics":{"score":0.8}')
+    assert previews['execution-logs/stderr.txt']['text'].endswith('FINAL STDERR\n')
+    assert previews['execution-logs/stdout.txt']['text'].endswith('FINAL STDOUT\n')
+    assert shown['output_preview'][0]['name']==('execution-logs/stderr.txt' if failed else 'result.json')
+    assert len(bridge._encoded(shown['output_preview']))<=1500
+    assert response==before and all(path.read_bytes()==raw for path,raw in originals.items())
+
+
+@pytest.mark.parametrize('extra',[{},dict(binding='accepted-original'),dict(public_error=dict(code='unsupported'))])
+def test_stdout_suppresses_only_exact_optional_unbound_unsupported_engineering(tmp_path,extra):
+    directory,response=display_receipt(tmp_path)
+    check=dict(status='unsupported',note='optional_isolated_replay_not_declared',**extra)
+    response['result']['engineering_check']=check
+    shown=bridge._stdout_result(response,directory)
+    assert ('engineering_check' not in shown)==(not extra)
+    assert response['result']['engineering_check']==check
+
+
+@pytest.mark.parametrize('evidence',[None,'unknown','diagnostic','validation'])
+def test_stdout_keeps_omitted_only_fact_envelope_with_unrecoverable_evidence(tmp_path,evidence):
+    directory,response=display_receipt(tmp_path)
+    facts=response['result']['execution_facts']
+    facts.update(calls=[],omitted_rows=1,status_counts=dict(known_success=1,unknown=0))
+    if evidence=='unknown':facts['status_counts']=dict(known_success=0,unknown=1)
+    elif evidence=='diagnostic':facts['diagnostic']=dict(code='original_result_invalid')
+    elif evidence=='validation':facts['validation_error']='Original metric schema mismatch'
+    shown=bridge._stdout_result(response,directory)
+    assert shown['execution_facts']==facts
+
+
+@pytest.mark.parametrize('conflict',['counts','code_entry','validity','extra_fact'])
+def test_stdout_keeps_fact_view_when_machine_evidence_cannot_be_deduplicated(tmp_path,conflict):
+    directory,response=display_receipt(tmp_path)
+    result=response['result'];facts=result['execution_facts'];row=facts['calls'][0]
+    if conflict=='counts':facts['status_counts']=dict(known_success=0,unknown=1)
+    elif conflict=='code_entry':
+        row['selected_code']['entry']='code/original.py';result['code_entry']='code/other.py'
+    elif conflict=='validity':
+        row['scientific_result']='invalid';result['scientific_result_status']='missing'
+    else:facts['validation_error']='Original metric schema mismatch'
+    shown=bridge._stdout_result(response,directory)
+    assert shown['execution_facts']==facts
+
+
+def test_fat_single_call_navigation_deduplicates_after_producer_preserves_failure(tmp_path):
+    from scidiscovery.research_loop import execution_facts
+    directory,response=display_receipt(tmp_path)
+    result=response['result'];prefix='work/retained-experiments/call-A/outputs'
+    output_root=Path(result['outputs'][0]['path']).parent
+    for index in range(27):
+        name=f'artifact-{index:02d}-'+'x'*140+'.npz'
+        result['outputs'].append(dict(name=name,path=str(output_root/name),size_bytes=1024,
+            media_type='application/octet-stream',retention='retained_original'))
+    error=dict(code='solver_failed',diagnostic='Original scientific result is invalid',returncode=7)
+    fact=dict(call_id='call-A',status='known_failed',observation_basis='accepted_terminal',
+        scientific_result='invalid',native_attempt=2,native_state='failed',
+        selected_code=dict(commit='a'*40,entry='code/original.py'),public_error=error)
+    result['execution_facts']=execution_facts.render(facts=[fact],
+        scope=dict(kind='single_call',node='current'),coverage='accepted_scope',
+        public_refs={'call-A':dict(result=[prefix+'/'+item['name'] for item in result['outputs']])})
+    count=result['execution_facts']['calls'][0]['navigation_omitted_count']
+    original=json.loads(json.dumps(response))
+    shown=bridge._stdout_result(response,directory)
+    assert 'execution_facts' not in shown
+    assert shown['state']=='known_failed' and shown['public_error']==error and shown['returncode']==7
+    assert shown['native_attempt']==2 and shown['observation_basis']=='accepted_terminal'
+    assert shown['scientific_result_status']=='invalid' and shown['code_entry']=='code/original.py'
+    assert shown['output_navigation_omitted_count']==count
+    assert response==original
 
 
 def test_public_preview_can_read_bounded_tail_without_changing_original(tmp_path):
@@ -1152,7 +1239,7 @@ def test_failed_stdout_preview_retains_final_error_after_serialized_truncation(t
     path.write_bytes(data);item.update(size_bytes=len(data),media_type='application/octet-stream')
     shown=bridge._stdout_result(response,directory)
     preview=shown['output_preview'][0]
-    assert preview['path'].endswith('/execution-logs/stderr.txt')
+    assert preview['name']=='execution-logs/stderr.txt'
     assert preview['text'].endswith('FINAL SOLVER ERROR\n') and preview['truncated'] is True
     assert len(bridge._encoded(shown['output_preview']))<=1500
     assert shown['returncode']==7 and path.read_bytes()==data
@@ -1166,7 +1253,7 @@ def test_stdout_precedes_ordinary_text_and_generic_media_binary_is_rejected(tmp_
         media_type='application/octet-stream' if name!='ordinary.txt' else 'text/plain')
         for name in ['ordinary.txt','result.json','stdout.txt']]
     previews=bridge._stdout_preview(tmp_path,'.',outputs)
-    assert [Path(item['path']).name for item in previews]==['stdout.txt','ordinary.txt']
+    assert [item['name'] for item in previews]==['stdout.txt','ordinary.txt']
 
 
 def test_legal_utf8_preview_handles_bounded_character_edges_and_rejects_bad_bytes(tmp_path):

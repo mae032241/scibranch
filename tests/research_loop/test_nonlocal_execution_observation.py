@@ -98,8 +98,8 @@ def test_remote_cli_terminal_collect_and_seal_exact_originals(tmp_path,remote_re
     assert len({row['call_id'] for row in facts['managed_calls']})==2
     outputs=[row['outputs'][0] for row in facts['managed_calls']]
     assert len(seal['materials'])==2
-    assert {row['path'].split('/artifacts/',1)[1] for row in seal['materials']}=={
-        'experiments/'+row['call_id']+'/artifacts/original' for row in facts['managed_calls']}
+    assert {row['path'] for row in seal['materials']}=={
+        'inputs/parents/002/experiments/'+row['call_id']+'/outputs/original' for row in facts['managed_calls']}
     assert {str(root/row['snapshot']) for row in outputs}=={row['source'] for row in seal['materials']}
     for row in facts['managed_calls']:
         assert row['terminal'] is None and row['observation']['retention']=='archived'
@@ -155,6 +155,49 @@ def test_remote_unknown_is_preserved_without_replay_or_worker_qualification(tmp_
     assert all((directory/name).read_bytes()==raw for name,raw in originals.items())
     accepted=c.read(directory/'accepted.json');completed=c.read(directory/'completed.json')
     assert not worker_delivery._candidate(root,accepted,completed,None)
+
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize('name',['-12_stable.npz','_summary.json','sub/-case+1.txt'])
+def test_remote_collect_preserves_relative_output_names_and_exact_sources(tmp_path,remote_registry,monkeypatch,name):
+    root,job,config,cli=case(tmp_path,monkeypatch,extra=dict(collect_name=name))
+    result=run(root,cli,'1')
+    collected=cli('collect','--call-id',result['call_id'])
+    assert collected['status']=='collected'
+    output,=collected['outputs']
+    assert output['name']==name
+    assert Path(output['path']).read_bytes()==b'opaque remote package; never interpreted as local Python'
+    directory=e.Records(config).directory(result['call_id'])
+    observation=c.read(directory/'execution-observation.json')
+    assert e.verify_observation(observation,lambda item:Path(item['path']),interface=config['execution_interface'])=='known_success'
+    descriptor,=e.scientific_outputs(config,observation)
+    assert descriptor.name==name and descriptor.local_path==output['path']
+    saved={path:path.read_bytes() for path in [directory/'accepted.json',directory/'completed.json',directory/'execution-observation.json']}
+    finish(root,2,'W',[1],preserve_native_intent=True,mechanism_findings=[
+        dict(mechanism='w002.m1',basis='observed',finding='Original output name and bytes retained; scientific adequacy remains for A.')])
+    seal=c.read(execution.record(root,2)/'result-identity.json')
+    facts=c.read(root/seal['observations']['path'])
+    retained,=facts['managed_calls'][0]['outputs']
+    assert retained['name']==name
+    assert (root/retained['snapshot']).read_bytes()==Path(output['path']).read_bytes()
+    c.validate(c.workspace(root,2))
+    assert all(path.read_bytes()==data for path,data in saved.items())
+
+
+@pytest.mark.parametrize('name',[
+    '', '/absolute.txt', '../escape', 'sub/../escape', './same', 'sub/./same',
+    'sub//empty', 'sub/', 'back\\slash', 'C:/absolute.txt', 'C:relative.txt',
+    'line\nbreak', 'null\x00byte', 'delete\x7fbyte', 'control\x85byte', 'x'*257,
+])
+def test_output_descriptor_rejects_noncanonical_relative_names(name):
+    from pydantic import ValidationError
+    with pytest.raises(ValidationError):
+        e.LocalFileDescriptor(name=name,local_path='/original',size_bytes=0,media_type='application/octet-stream')
+
+
+def test_output_descriptor_preserves_existing_name_length_limit():
+    descriptor=e.LocalFileDescriptor(name='-'+'x'*255,local_path='/original',size_bytes=0,media_type='application/octet-stream')
+    assert len(descriptor.name)==256
 
 
 

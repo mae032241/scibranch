@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 
 import pytest
@@ -46,6 +47,72 @@ def mount_triples(arguments):
 def require_mounts():
     try:views.ensure_capability()
     except UnsupportedExecution as error:pytest.skip(str(error))
+
+
+@pytest.mark.parametrize('same_turn',[False,True])
+def test_task_launcher_executes_real_bridge_help_with_clear_environment_and_changed_cwd(tmp_path,same_turn):
+    import shlex
+    work=tmp_path/'task with spaces';(work/'work').mkdir(parents=True)
+    prefix=[sys.executable,'-m','scidiscovery.research_loop.worker_execution_bridge',
+        '--submission-directory',str(work/'work/experiment')]
+    if same_turn:prefix.append('--same-turn-wait')
+    launcher=views.prepare_experiment_launcher(work,prefix)
+    assert launcher==work/views.EXPERIMENT_BIN/'exp'
+    assert shlex.split(launcher.read_text().splitlines()[1])[1:-1]==prefix
+    environment=dict(PATH=str(launcher.parent)+':/usr/bin:/bin',
+        PYTHONPATH=str(Path(c.__file__).parents[2]))
+    for argv in (['/bin/sh','-c','exp help run'],[str(launcher),'run','--help']):
+        result=subprocess.run(argv,cwd=tmp_path,env=environment,capture_output=True,text=True,timeout=10)
+        assert result.returncode==0,result.stderr+result.stdout
+        value=json.loads(result.stdout)
+        assert value.get('status')!='caller_error'
+        assert 'run' in json.dumps(value)
+    # An absolute invocation remains usable when a login shell resets PATH.
+    result=subprocess.run(['/bin/bash','--noprofile','--norc','-lc',shlex.quote(str(launcher))+' help'],
+        cwd=tmp_path,env=dict(environment,PATH='/usr/bin:/bin'),capture_output=True,text=True,timeout=10)
+    assert result.returncode==0,result.stderr+result.stdout
+
+
+def test_task_launcher_joins_existing_readonly_view_and_protects_its_directory(layout):
+    root,work,*_=layout
+    launcher=views.prepare_experiment_launcher(work,[sys.executable,'-m',
+        'scidiscovery.research_loop.worker_execution_bridge','--submission-directory',str(work/'work/experiment')])
+    job=dict(history_job(root),role='W',worker_view_version=1)
+    native=dict(record=root/'native-evidence/001',intent=dict(task_ref=dict(path=str(root/'jobs/001.json'))),
+        experiment_launcher=launcher)
+    sources=views.load_source_facts(root,job,work,native=native)
+    facts=views.load_mount_facts(root,job,work,source_facts=sources,private=True)
+    assert ('--ro-bind',str(launcher.parent),str(launcher.parent)) in mount_triples(
+        views.mount_arguments_from_facts(facts))
+
+
+@pytest.mark.process_e2e
+def test_real_task_launcher_stays_readonly_and_runs_from_tool_path(layout):
+    require_mounts()
+    root,work,*_=layout
+    launcher=views.prepare_experiment_launcher(work,[sys.executable,'-m',
+        'scidiscovery.research_loop.worker_execution_bridge','--submission-directory',str(work/'work/experiment')])
+    job=dict(history_job(root),role='W',worker_view_version=1)
+    native=dict(record=root/'native-evidence/001',intent=dict(task_ref=dict(path=str(root/'jobs/001.json'))),
+        experiment_launcher=launcher)
+    sources=views.load_source_facts(root,job,work,native=native)
+    facts=views.load_wrap_facts(root,job,work,source_facts=sources)
+    code='''import json,os,pathlib,subprocess,sys
+p=pathlib.Path(sys.argv[1])
+for action in (lambda:p.chmod(0o700),lambda:p.write_text('changed'),lambda:p.unlink(),
+               lambda:p.parent.rename(p.parent.with_name('moved'))):
+ try:action()
+ except OSError:pass
+ else:raise AssertionError('Task launcher was writable')
+result=subprocess.run(['/bin/sh','-c','exp help'],capture_output=True,text=True,timeout=10)
+assert result.returncode==0,(result.stdout,result.stderr)
+assert json.loads(result.stdout).get('status')!='caller_error'
+'''
+    command=views.wrap_from_facts(facts,[sys.executable,'-c',code,str(launcher)])
+    environment=dict(os.environ,PATH=str(launcher.parent)+':/usr/bin:/bin',
+        PYTHONPATH=str(Path(c.__file__).parents[2]))
+    result=subprocess.run(command,cwd=work,env=environment,capture_output=True,text=True,timeout=15)
+    assert result.returncode==0,result.stderr+result.stdout
 
 
 @pytest.mark.parametrize('include_inputs',[True,False])
@@ -622,3 +689,82 @@ def test_git_wrapper_refuses_nonordinary_holder_or_ancestors_before_data_mounts(
     with pytest.raises(UnsupportedExecution):views.wrap(root,{},root/'project/nodes/001',['native'])
     if kind=='file':assert target.read_text()=='ordinary fixture file'
     elif kind=='symlink':assert target.is_symlink() and not (ordinary/'code-versions').exists()
+
+
+@pytest.mark.process_e2e
+def test_sibling_runtime_runners_reuse_only_successful_anonymous_capability_proof(monkeypatch):
+    """Exercise the real runner bootstrap seam without a native/model launch."""
+    from scidiscovery.research_loop import runtime
+    if sys.platform!='linux':pytest.skip('Linux execution-context proof unavailable')
+    monkeypatch.setattr(runtime,'_CAPABILITY_CHANNEL',None)
+    descriptor=runtime._capability_channel()
+    assert descriptor is not None and runtime._capability_channel()==descriptor
+    code='''import os,sys
+from scidiscovery.research_loop import runtime,shared_input_views as views
+descriptor=int(sys.argv[1])
+views.shutil.which=lambda name:sys.executable
+def probe(*args):print('probe',flush=True)
+views._probe=probe
+def run(*args):
+    assert not os.get_inheritable(descriptor)
+    views.ensure_capability()
+runtime._run=run
+sys.argv=['runtime','runner','/unused','1','0',str(descriptor)]
+runtime._main()
+try:os.fstat(descriptor)
+except OSError:pass
+else:raise AssertionError('Runner retained its proof descriptor')
+'''
+    try:
+        results=[subprocess.run([sys.executable,'-c',code,str(descriptor)],
+            env=dict(os.environ,PYTHONPATH=str(Path(c.__file__).parents[2])),
+            pass_fds=(descriptor,),capture_output=True,text=True,timeout=10) for _ in range(2)]
+        assert [(result.returncode,result.stdout) for result in results]==[(0,'probe\n'),(0,'')], [
+            result.stderr for result in results]
+    finally:runtime._CAPABILITY_CHANNEL[1].close()
+
+
+def test_capability_proof_rechecks_changed_context_and_never_reuses_failure(monkeypatch):
+    if sys.platform!='linux':pytest.skip('Linux execution-context proof unavailable')
+    probes=[];current=[b'first-context'];fail=[True]
+    monkeypatch.setattr(views,'_CAPABILITIES',set())
+    monkeypatch.setattr(views.shutil,'which',lambda name:sys.executable)
+    monkeypatch.setattr(views,'_capability_key',lambda program:current[0])
+    def probe(*args):
+        probes.append(current[0])
+        if fail[0]:raise UnsupportedExecution('probe failed')
+    monkeypatch.setattr(views,'_probe',probe)
+    with tempfile.TemporaryFile() as proof:
+        descriptor=proof.fileno()
+        with views.capability_scope(os.dup(descriptor)):
+            with pytest.raises(UnsupportedExecution,match='probe failed'):views.ensure_capability()
+            assert os.fstat(descriptor).st_size==0
+            fail[0]=False
+            views.ensure_capability()
+        views._CAPABILITIES.clear()
+        with views.capability_scope(os.dup(descriptor)):
+            views.ensure_capability()
+            current[0]=b'changed-context'
+            views.ensure_capability()
+        assert probes==[b'first-context',b'first-context',b'changed-context']
+
+
+def test_capability_identity_changes_for_credentials_namespace_and_python_generation(tmp_path,monkeypatch):
+    if sys.platform!='linux':pytest.skip('Linux execution-context proof unavailable')
+    program=tmp_path/'bwrap';program.write_text('first bwrap generation')
+    python=tmp_path/'python';python.write_text('first generation')
+    monkeypatch.setattr(views.sys,'executable',str(python))
+    original=views._capability_key(program)
+    assert original is not None
+    with monkeypatch.context() as context:
+        context.setattr(views.os,'getresuid',lambda:(123,456,789))
+        assert views._capability_key(program)!=original
+    readlink=os.readlink
+    with monkeypatch.context() as context:
+        context.setattr(views.os,'readlink',lambda path:readlink(path)+'-changed' if str(path).startswith('/proc/self/ns/') else readlink(path))
+        assert views._capability_key(program)!=original
+    python.write_text('second Python generation')
+    changed=views._capability_key(program)
+    assert changed!=original
+    program.write_text('second bwrap generation')
+    assert views._capability_key(program)!=changed

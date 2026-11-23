@@ -276,16 +276,22 @@ def test_followup_risk_uses_existing_role_suggestions_without_reserving_them(adv
 
 
 @pytest.mark.parametrize('shared_seconds',[100.,11.999])
-def test_ordinary_worker_ignores_legacy_soft_targets_and_shared_time_risk(advice,shared_seconds):
-    root,_,intent,limits,shared,_,publish=advice(role='W')
+def test_ordinary_worker_soft_targets_are_visible_without_new_admission_stop(advice,shared_seconds):
+    root,job,intent,limits,shared,_,publish=advice(role='W')
     original=json.dumps(intent,sort_keys=True)
     limits['advance_seconds']=intent['budget_slice']['advance_seconds']+3000
     limits['seconds_remaining']=shared_seconds
     shared.update(observed_tokens=885,accounted_tokens=885)
-    hint=publish(dict(input_tokens=200,cached_input_tokens=0,output_tokens=1))
-    assert hint['targets'] is None and hint['target_kind']=='context_window_only'
-    assert hint['current_work_boundary']=='shared_only' and hint['target_state']=='within'
-    assert 'closeout_notices' not in hint
+    meter=dict(input_tokens=200,cached_input_tokens=0,output_tokens=1)
+    hint=publish(meter)
+    assert hint['targets']==intent['budget_slice']['limits'] and hint['target_kind']=='soft_target'
+    assert hint['current_work_boundary']=='node_slice' and hint['target_state']=='reached'
+    assert set(hint['closeout_notices'])=={'token','time'}
+    assert all(notice['cause']=='node' for notice in hint['closeout_notices'].values())
+    assert hint['active_seconds']==3000 and hint['observed_tokens_lower_bound']==201
+    assert hint['current_work_active_seconds_available']==shared_seconds
+    assert budget_notice.published_notices(hint)==hint['closeout_notices']
+    assert budget.stop_node(root,job,intent,limits,meter) is None
     review=c.read(root/'host-runtime/experiment-control/001/review.json')
     assert review['pending'] is False and review['reason'] is None
     assert review['targets'] is None
@@ -296,8 +302,8 @@ def test_ordinary_worker_ignores_legacy_soft_targets_and_shared_time_risk(advice
 def test_ordinary_worker_global_token_reminder_uses_cumulative_configured_total(advice,charged,alert):
     root,_,_,_,shared,_,publish=advice(role='W')
     shared.update(observed_tokens=charged,accounted_tokens=charged)
-    hint=publish(dict(input_tokens=200,cached_input_tokens=190,output_tokens=1))
-    assert hint['targets'] is None and hint['target_state']=='within'
+    hint=publish(dict(input_tokens=20,cached_input_tokens=19,output_tokens=1))
+    assert hint['targets'] is not None and hint['target_kind']=='soft_target' and hint['target_state']=='within'
     assert hint['shared_observed_tokens_remaining_upper_bound']==1000-charged
     assert ('closeout_notices' in hint) is alert
     if alert:
@@ -321,7 +327,7 @@ def test_ordinary_worker_global_token_reminder_keeps_unknown_usage_as_lower_boun
 def test_ordinary_worker_unlimited_global_tokens_have_no_near_total_notice(advice):
     _,_,_,_,shared,_,publish=advice(role='W',max_tokens=None)
     shared.update(observed_tokens=10000,accounted_tokens=10000)
-    hint=publish(dict(input_tokens=200,cached_input_tokens=0,output_tokens=1))
+    hint=publish(dict(input_tokens=20,cached_input_tokens=0,output_tokens=1))
     assert hint['shared_observed_tokens_remaining_upper_bound'] is None
     assert 'closeout_notices' not in hint
 
@@ -348,10 +354,10 @@ def test_ordinary_worker_hint_uses_context_occupancy_after_legacy_targets(advice
             current_window=True,observed_at=123.))
     hint=publish(dict(input_tokens=200,cached_input_tokens=0,output_tokens=1),
         context_observation=observation)
-    assert hint['targets'] is None and hint['target_kind']=='context_window_only'
-    assert hint['target_state']==state
+    assert hint['targets']==intent['budget_slice']['limits'] and hint['target_kind']=='soft_target'
+    assert hint['target_state']=='reached'  # Soft target advice is independent of context handoff.
     assert hint['observed_tokens_lower_bound']==201 and hint['active_seconds']==3000
-    assert set(hint.get('closeout_notices',{}))==({'progress'} if state!='within' else set())
+    assert set(hint.get('closeout_notices',{}))==({'time','token','progress'} if state!='within' else {'time','token'})
     if state!='within':
         assert hint['closeout_notices']['progress']['text']==(
             budget_notice.WORKER_CONTEXT_90_TEXT if state=='near' else budget_notice.WORKER_CONTEXT_TEXT)
@@ -524,11 +530,10 @@ def test_soft_native_stdin_has_budget_advice_and_prelaunch_hint(tmp_path,role):
     assert ordinary['observed_tokens_remaining_upper_bound']==100_000-previous['accounted_tokens']-reserve['tokens']
     assert 0<ordinary['active_seconds_available']<=120-reserve['seconds']
     assert shared['shared_observed_tokens_remaining']==ordinary['observed_tokens_remaining_upper_bound']
+    assert shared['node_budget']==c.read(execution.origin(root,step)/'native-intent.json')['budget_slice']['limits']
     if role=='W':
-        assert 'node_budget' not in shared
-        assert local['targets'] is None and local['target_kind']=='context_window_only'
-    else:
-        assert shared['node_budget']==c.read(execution.origin(root,step)/'native-intent.json')['budget_slice']['limits']
+        assert local['targets']==shared['node_budget']
+        assert local['target_kind']=='soft_target'
     assert local['shared_observed_tokens_remaining_upper_bound']==ordinary['observed_tokens_remaining_upper_bound']
     assert local['per_request_admission']=='unavailable' and local['final_response_allowance']=='not_guaranteed'
     assert local['inflight_usage_unknown'] and local['reporting_delay_unmeasured']

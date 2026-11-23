@@ -48,6 +48,105 @@ def test_first_request_refuses_unassigned_goal_and_keeps_frozen_task_fallback():
     assert 'Read science-task.json' in prompt
 
 
+@pytest.mark.parametrize('kind,context_mode,repair',[
+    ('repair',None,'output_repair'),('repair',None,'work_repair'),
+    ('execution_wake','same_session',None),('automatic_recovery','same_session',None),
+    ('fragment','same_context',None),
+])
+def test_real_same_session_intents_render_only_continuation_deltas(kind,context_mode,repair):
+    from scidiscovery.research_loop import native
+    job=dict(role='W',step=1,goal_text='Exact original objective.',
+        global_materials=[dict(path='inputs/global/objective.md')])
+    task=dict(c.response_instructions(job))
+    task['global']=dict(objective='inputs/global/objective.md')
+    intent=dict(continuation_kind=kind,session=dict(thread_id='original-session'))
+    if context_mode is not None:intent['context_mode']=context_mode
+    if repair:intent[repair]=dict(code='retained_gap',diagnostic='Repair only this retained gap.')
+    if kind=='execution_wake':intent['execution_wake']=dict(reason='original_results_available')
+    prompt,_,_=native.render_scientific_request(job,task,intent,
+        backend_name='codex',instruction_transport='prompt')
+    assert job['goal_text'] not in prompt and '\nTask: ' not in prompt
+    if repair:assert intent[repair]['diagnostic'] in prompt
+    if kind=='execution_wake':assert 'work/execution-results.json' in prompt
+
+
+@pytest.mark.parametrize('context_mode,accepted,expected',[
+    ('same_session',True,False),(None,True,False),
+    ('same_session',False,True),('new_context',True,True),
+])
+def test_actual_accepted_resume_decision_drives_task_rendering(context_mode,accepted,expected):
+    from scidiscovery.research_loop import native
+    job=dict(role='W',step=1,goal_text='Retained objective',
+        global_materials=[dict(path='inputs/global/objective.md')])
+    task=dict(c.response_instructions(job))
+    task['global']=dict(objective='inputs/global/objective.md')
+    intent=dict(session=dict(thread_id='source'),context_mode=context_mode)
+    prompt,_,_=native.render_scientific_request(job,task,intent,backend_name='codex',
+        instruction_transport='prompt',resume_session_accepted=accepted)
+    assert ('\nTask: ' in prompt)==expected
+
+
+@pytest.mark.parametrize('backend_name',['codex','pi'])
+@pytest.mark.parametrize('same_turn',[False,True])
+def test_execution_guidance_binds_real_launcher_and_supported_blocking_tool(backend_name,same_turn):
+    import json
+    from pathlib import Path
+    from scidiscovery.research_loop import experiment_client,native
+    capabilities=[]
+    if same_turn:
+        item=experiment_client.same_turn_wait_capability()
+        capabilities=[dict(key=item.key,kind=item.kind,schema_id=item.schema_id,
+            payload_schema_version=item.payload_schema_version,media_type=item.media_type,
+            public_summary=dict(item.public_summary),size_bytes=len(item.content))]
+    interface=dict(capabilities={},public_capabilities=capabilities,result_protocol='local-result-v1')
+    job=dict(role='W',step=1,research_strategy_version=3,worker_view_version=1)
+    tool=dict(server='scid_experiment',tool='exp') if backend_name=='codex' and same_turn else None
+    prompt,_,_=native.render_scientific_request(job,{}, {},backend_name=backend_name,
+        instruction_transport='prompt',execution_interface=interface,managed_command=['exp'],
+        managed_launcher=Path('/task/work/.task-bin/exp'),
+        managed_tool=tool)
+    facts,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
+    assert facts['command']==['exp'] and facts.get('blocking_tool')==tool
+
+
+def test_codex_tool_path_is_retained_in_actual_launch_and_resume_argv(tmp_path):
+    import tomllib
+    backend=backends.Codex(dict(native_launcher_argv=['codex'],native_options=None))
+    profile=dict(model='fixture',reasoning_effort='high',service_tier='default')
+    path='/task/work/.task-bin:/usr/bin:/bin'
+    argv=backend.launch(profile,tmp_path,tmp_path/'pending',tmp_path/'schema','instruction')
+    launcher=tmp_path/'work/.task-bin/exp'
+    assert not any(item.startswith('mcp_servers.scid_experiment=') for item in backend.experiment_tool_path(argv,path))
+    bound=backend.experiment_tool_path(argv,path,launcher=launcher)
+    resumed,_=backend.resume(bound,profile,tmp_path,tmp_path/'pending',tmp_path/'schema',dict(thread_id='original'))
+    for command in (bound,resumed):
+        config='shell_environment_policy.set.PATH="'+path+'"'
+        assert command[command.index(config)-1]=='-c'
+        assert command[command.index('--sandbox')+1]=='workspace-write'
+        definition=next(item for item in command if item.startswith('mcp_servers.scid_experiment='))
+        server=tomllib.loads(definition)['mcp_servers']['scid_experiment']
+        assert server['args']==['-m','scidiscovery.research_loop.experiment_tool','--launcher',str(launcher)]
+        assert server['startup_timeout_sec']==10 and server['tool_timeout_sec']==360
+    assert backend.experiment_tool()==dict(server='scid_experiment',tool='exp')
+    assert backends.Protocol(dict(native_launcher_argv=['fixture'])).experiment_tool_path(argv,path)==argv
+
+
+def test_declared_codex_launch_disables_ambient_apps_and_plugins_without_changing_native_grants(tmp_path):
+    import tomllib
+    options=dict(workspace='read-only',network=False,web='disabled',subagents=False)
+    backend=backends.Codex(dict(native_launcher_argv=['codex'],native_options=options))
+    argv=backend.launch(dict(model='fixture'),tmp_path,tmp_path/'pending',tmp_path/'schema','instruction')
+    overrides=[tomllib.loads(item) for index,item in enumerate(argv) if index and argv[index-1]=='-c']
+    assert {key:value for entry in overrides for key,value in entry.get('features',{}).items()
+        if key in {'apps','plugins'}}==dict(apps=False,plugins=False)
+    assert any(entry.get('mcp_servers',{}).get('scidiscovery',{}).get('enabled') is False for entry in overrides)
+    assert '--ignore-user-config' in argv
+    assert argv[argv.index('--sandbox')+1]=='read-only'
+    inherited=backends.Codex(dict(native_launcher_argv=['codex'],native_options=None))
+    original=inherited.launch(dict(model='fixture'),tmp_path,tmp_path/'pending',tmp_path/'schema','instruction')
+    assert 'features.apps=false' not in original and 'features.plugins=false' not in original
+
+
 def test_model_handoff_preview_keeps_short_claim_and_exact_original_without_full_memory():
     from scidiscovery.research_loop import research_memory
     source=dict(source_step=1,source_role='W',original='inputs/parents/001/scientific-original.json')

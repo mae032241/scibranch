@@ -1,9 +1,27 @@
 """Domain-neutral retained execution admission and file descriptor schemas."""
 from __future__ import annotations
+from pathlib import PureWindowsPath
 from typing import Annotated, Literal, Any
-from pydantic import Field
+import unicodedata
+from pydantic import AfterValidator, Field
 from .artifact import MediaType
-from .common import Identifier, SchemaModel, Sha256
+from .common import SchemaModel, Sha256
+
+
+def _relative_file_name(value: str) -> str:
+    """Keep an output's exact relative spelling without allowing path aliases."""
+    if (value.startswith('/') or PureWindowsPath(value).drive or '\\' in value
+            or any(unicodedata.category(char) == 'Cc' for char in value)
+            or any(part in {'', '.', '..'} for part in value.split('/'))):
+        raise ValueError('Output name must be an exact relative file path')
+    return value
+
+
+RelativeFileName = Annotated[
+    str,
+    Field(min_length=1, max_length=256),
+    AfterValidator(_relative_file_name),
+]
 
 class ExecutionAdmission(SchemaModel):
     """Domain adapter judgment over administrator configuration and exact budget."""
@@ -21,7 +39,7 @@ class ExecutionAdmission(SchemaModel):
 
 
 class LocalFileDescriptor(SchemaModel):
-    name: Identifier
+    name: RelativeFileName
     local_path: Annotated[str, Field(min_length=1, max_length=4096)]
     size_bytes: Annotated[int, Field(ge=0, le=2**50)]
     media_type: MediaType

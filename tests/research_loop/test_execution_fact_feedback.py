@@ -33,6 +33,31 @@ def _fact(result):
     return view['calls'][0]
 
 
+@pytest.mark.parametrize('status',['known_success','known_failed'])
+def test_large_single_terminal_navigation_keeps_exact_machine_fact_and_error(status):
+    error=dict(code='solver_failed',diagnostic='Original validation failed',returncode=7)
+    fact=dict(call_id='call-A',status=status,observation_basis='accepted_terminal',
+        scientific_result='invalid' if status=='known_failed' else 'available',
+        native_attempt=3,native_state='failed' if status=='known_failed' else 'succeeded',
+        selected_code=dict(commit='a'*40,entry='code/original.py'))
+    if status=='known_failed':fact['public_error']=error
+    aliases=['work/retained-experiments/call-A/outputs/'+f'artifact-{index:02d}-'+'x'*140+'.npz'
+        for index in range(27)]
+    original=deepcopy(fact)
+    view=execution_facts.render(facts=[fact],scope=dict(kind='single_call',node='current'),
+        public_refs={'call-A':dict(result=aliases)},coverage='accepted_scope')
+    row,=view['calls']
+    assert view['omitted_rows']==0 and view['observed_calls']==1
+    for key in ('call_id','status','observation_basis','scientific_result','native_attempt','native_state'):
+        assert row[key]==fact[key]
+    assert row['selected_code']['commit']=='a'*40 and row['selected_code']['entry']=='code/original.py'
+    if status=='known_failed':assert row['public_error']==error
+    assert row['navigation_omitted_count']+len(row['navigation']['result'])==27
+    assert row['navigation']['result']==aliases[:len(row['navigation']['result'])]
+    assert len(execution_facts.serialized_bytes(view))<=execution_facts.MAX_BYTES
+    assert fact==original
+
+
 def test_local_bridge_distinguishes_current_query_from_frozen_collection(
         live_fragment,live_terminal_code,monkeypatch):
     root,job,record=live_fragment;row=live_terminal_code()

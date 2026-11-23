@@ -54,6 +54,7 @@ ADVISORY_WORKER_FIRST = {
         'by its returned retained path in evidence[].ref. If the receipt gives output_dir, join it with the output name. '
         'The framework carries those originals to successors. Follow the task\'s delivery format. Other work/ '
         'paths are local scratch.\n'
+        'When editing a copy of sealed source, use cp --no-preserve=mode or chmod u+w on the working copy.\n'
         'Continue research from the retained result. When '
         'handing off, consulting or concluding, save the key findings and conditions limiting negative results in '
         'research_memory in your response. Optional exp note can preserve a key judgment early during a long session.\n'

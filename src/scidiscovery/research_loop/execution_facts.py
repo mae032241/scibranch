@@ -70,6 +70,24 @@ def compact_rows(rows):
 
 def fit_view(value, *, max_bytes=MAX_BYTES):
     rows=value['calls']
+    if (value.get('scope',{}).get('kind')=='single_call'
+            and value.get('coverage')=='accepted_scope' and value.get('observed_calls')==1
+            and value.get('additional_calls')==0 and len(rows)==1
+            and rows[0].get('observation_basis')=='accepted_terminal'
+            and rows[0].get('status') in {'known_success','known_failed'}):
+        # Repeated output aliases must not evict the only verified machine
+        # fact. Keep identity, result validity, selected code and cause;
+        # navigation alone can be incomplete in this disposable view.
+        row=dict(rows[0]);navigation=dict(row.get('navigation',{}))
+        aliases=list(navigation.get('result',[]));omitted=0
+        while aliases and len(serialized_bytes(with_rows(value,[row])))>max_bytes:
+            aliases.pop();omitted+=1
+            if aliases:navigation['result']=list(aliases)
+            else:navigation.pop('result',None)
+            row.update(navigation=dict(navigation),navigation_omitted_count=omitted,
+                navigation_availability='public_locator' if navigation else 'unavailable',
+                result_access='directly_readable' if aliases else 'not_directly_readable')
+        if omitted:rows=[row];value=dict(value,calls=rows)
     if len(serialized_bytes(with_rows(value,rows)))>max_bytes:rows=compact_rows(rows)
     base=dict(value,calls=rows)
     while len(serialized_bytes(with_rows(base,[])))>max_bytes and base.get('navigation'):

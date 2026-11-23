@@ -14,9 +14,30 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 from . import budget, contracts, execution
+
+_CAPABILITY_CHANNEL = None
+
+
+def _capability_channel():
+    """One anonymous, optional proof slot owned by this launch supervisor."""
+    global _CAPABILITY_CHANNEL
+    owner=os.getpid()
+    if _CAPABILITY_CHANNEL is not None and _CAPABILITY_CHANNEL[0] == owner:
+        return _CAPABILITY_CHANNEL[1].fileno()
+    if _CAPABILITY_CHANNEL is not None:
+        try:_CAPABILITY_CHANNEL[1].close()
+        except OSError:pass
+        _CAPABILITY_CHANNEL=None
+    try:
+        proof = tempfile.TemporaryFile()
+    except OSError:
+        return None
+    _CAPABILITY_CHANNEL = (owner, proof)
+    return proof.fileno()
 
 
 def process_identity(pid, task_ref):
@@ -295,11 +316,14 @@ def _spawn(root, step, mode, attempt=0):
     record = execution.record(root, step, attempt)
     bootstrap = ('import runpy,sys;sys.path.insert(0,sys.argv.pop(1));'
                  'runpy.run_module("scidiscovery.research_loop.runtime",run_name="__main__")')
+    descriptor = _capability_channel() if mode == 'runner' else None
+    tail = [str(descriptor)] if descriptor is not None else []
     with (record / f'{mode}.stderr').open('ab') as err:
         return subprocess.Popen([sys.executable, '-c', bootstrap,
-            str(Path(__file__).resolve().parents[2]), mode, str(root), str(step), str(attempt)],
+            str(Path(__file__).resolve().parents[2]), mode, str(root), str(step), str(attempt), *tail],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err,
-            start_new_session=True, close_fds=True)
+            start_new_session=True, close_fds=True,
+            pass_fds=(descriptor,) if descriptor is not None else ())
 
 
 def start(root, step, attempt=0):
@@ -466,7 +490,9 @@ def _main():
     if mode == 'watchdog':
         _watch(root, step, int(tail[0]) if tail else 0)
     elif mode == 'runner':
-        _run(root, step, int(tail[0]) if tail else 0)
+        from . import shared_input_views
+        with shared_input_views.capability_scope(int(tail[1]) if len(tail) > 1 else None):
+            _run(root, step, int(tail[0]) if tail else 0)
     else:
         raise ValueError('Unknown local runtime mode')
 

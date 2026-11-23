@@ -42,11 +42,52 @@ def test_current_scientific_contract_requires_only_transport_fields(role, option
         expected={'summary','scientific_result','limitations'}
         if role in {'H','A'}:expected|={'next_action','route_reason'}
         if role=='W':expected.add('stage_intent')
-        assert set(schema['required'])==set(schema['properties'])==expected
+        assert set(schema['required'])==expected
+        optional={'candidate_recommendation'} if role=='A' and 'deliver' in schema['properties']['next_action']['enum'] else set()
+        assert set(schema['properties'])==expected|optional
         assert schema['additionalProperties'] is True
     if role not in {'H', 'A'}:
         with pytest.raises(protocol.UnsupportedProtocol, match='Scientific result schema'):
             c.result_schema(role, 3)
+
+
+@pytest.mark.parametrize(('role','options'),[
+    ('H',{}),('W',{}),('E',{}),('A',{}),('A',dict(review_enabled=True)),
+    ('A',dict(advisory_assessment=True)),('A',dict(final_only=True)),
+    ('A',dict(final_only=True,final_delivery=True)),
+    ('A',dict(final_only=True,final_delivery=True,final_decline=True)),
+    ('A',dict(delivery_review=0)),('A',dict(delivery_review=1)),
+    ('A',dict(formal_review=True)),
+])
+def test_candidate_recommendation_declared_only_for_delivery_capable_assessment(role,options):
+    schema=c.result_schema(role,**options)
+    enabled=role=='A' and 'deliver' in schema['properties'].get('next_action',{}).get('enum',[])
+    assert ('candidate_recommendation' in schema['properties'])==enabled
+    assert 'candidate_recommendation' not in schema['required']
+    assert 'candidate_nominations' not in schema['properties']
+    if enabled:assert schema['properties']['candidate_recommendation']==dict(type=['string','null'])
+
+
+@pytest.mark.parametrize('options',[{},dict(final_only=True,final_delivery=True),dict(delivery_review=0),dict(delivery_review=1)])
+def test_delivery_schema_accepts_exact_candidate_string_and_repairs_candidate_object(tmp_path,options):
+    raw=tmp_path/'science-output.json'
+    payload=dict(summary='Final',scientific_result='Retained evidence',limitations=[],
+        next_action='deliver',route_reason='Select the retained candidate',candidate_recommendation='w001.c1')
+    c.write(raw,payload)
+    assert c.science_payload(raw,'A',**options)==payload
+    c.write(raw,dict(payload,candidate_recommendation=dict(candidate_id='w001.c1',reason='Chosen')))
+    with pytest.raises(OutputRepairRequired):c.science_payload(raw,'A',**options)
+
+
+@pytest.mark.parametrize('choice',[None,'w001.c1'])
+def test_ordinary_assessment_optional_candidate_does_not_change_required_fields(tmp_path,choice):
+    raw=tmp_path/'science-output.json'
+    payload=dict(summary='Review',scientific_result='Retained evidence',limitations=[],
+        next_action='continue_w',route_reason='One bounded gap remains')
+    c.write(raw,payload)
+    assert c.science_payload(raw,'A')==payload
+    c.write(raw,dict(payload,candidate_recommendation=choice))
+    assert c.science_payload(raw,'A')['candidate_recommendation']==choice
 
 
 def test_base_payload_retains_extra_scientific_content_without_nested_schema(tmp_path):

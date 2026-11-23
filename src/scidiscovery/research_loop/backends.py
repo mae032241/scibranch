@@ -36,6 +36,14 @@ class Backend(ABC):
     Rendering and retained authorship methods are stateless class-dispatched
     hooks; invocation state remains on the instance methods.
     """
+    def experiment_tool_path(self, args, path, *, launcher=None):
+        """Providers normally pass the launch owner's environment to tools."""
+        return args
+
+    def experiment_tool(self):
+        """Optional blocking transport; it adds no scientific operation."""
+        return None
+
     def subagent_capability(self):
         """Optional native capability; older providers remain unsupported."""
         return dict(status='unsupported', reason='native_subagents_unsupported')
@@ -911,10 +919,33 @@ class Codex(Backend):
                 sandbox = dict(writable_roots=[], exclude_tmpdir_env_var=False, exclude_slash_tmp=False)
                 sandbox.update(self.options.get('sandbox_workspace_write',{}))
                 sandbox['network_access'] = self.options['network']
+                # Native builds may supply this retired server independently
+                # of user configuration and the Apps/plugin feature gates.
+                retired_server=_toml(dict(command='/bin/false',enabled=False))
                 extra.extend(['--ignore-user-config','-c','web_search='+json.dumps(self.options['web']),
-                              '-c','sandbox_workspace_write='+_toml(sandbox)])
+                              '-c','sandbox_workspace_write='+_toml(sandbox),
+                              '-c','features.apps=false','-c','features.plugins=false',
+                              '-c','mcp_servers.scidiscovery='+retired_server])
             args[-1:-1] = extra
         return args
+
+    def experiment_tool_path(self, args, path, *, launcher=None):
+        # Codex filters child-shell environment separately from app-server's
+        # environment. Bind only PATH; the declared access policy is unchanged.
+        if not self.standard and self.options is None:return args
+        position=len(self.launcher)+1
+        extra=['-c','shell_environment_policy.set.PATH='+json.dumps(path)]
+        if launcher is not None and self.standard:
+            server=dict(command=sys.executable,args=['-m','scidiscovery.research_loop.experiment_tool',
+                '--launcher',str(launcher)],env={'PYTHONPATH':str(Path(__file__).resolve().parents[2])})
+            # The common native permission encoder intentionally accepts no
+            # numbers; these are fixed transport bounds, not native grants.
+            definition=_toml(server)[:-1]+', startup_timeout_sec=10.0, tool_timeout_sec=360}'
+            extra.extend(['-c','mcp_servers.scid_experiment='+definition])
+        return [*args[:position],*extra,*args[position:]]
+
+    def experiment_tool(self):
+        return dict(server='scid_experiment',tool='exp') if self.standard else None
 
     def resume(self, args, profile, work, pending, schema, session):
         configs = [item for index,item in enumerate(args) if index>len(self.launcher) and args[index-1]=='-c']
@@ -1741,27 +1772,28 @@ def _codex_notice_launch(backend, args, work, attempt, env, view_facts, context,
             diagnostic(b'Budget notice preflight: '+message+b'\n')
     try:
         helper=Path(work)/'work'/budget_notice.HELPER
-        view_facts['mounts']['mappings'][str(helper)]=helper
-        check=shared_input_views.wrap_from_facts(dict(view_facts,worker_policy=None),[sys.executable,str(helper),
-            '--work',str(work),'--attempt',str(attempt),'--check'],include_inputs=False)
-        for probe_index in range(2):
-            with shared_input_views.popen_arguments(check) as (argv,pass_fds):
-                timeout=min(15,context.remaining_seconds())
-                try:
-                    visible=subprocess.run(argv,cwd=work,env=env,stdin=subprocess.DEVNULL,
-                        stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,pass_fds=pass_fds,timeout=timeout)
-                    break
-                except subprocess.TimeoutExpired:
-                    if probe_index:raise
-        if visible.returncode or visible.stdout!=budget_notice.VISIBLE.encode()+b'\n':
+        try:
+            helper_info=helper.lstat()
+            with Path(budget_notice.__file__).open('rb') as stream:
+                source=stream.read(131073)
+            if (len(source)>131072 or not stat.S_ISREG(helper_info.st_mode) or stat.S_IMODE(helper_info.st_mode)&0o222
+                    or helper_info.st_size!=len(source)
+                    or not stat.S_ISREG((Path(work)/'work/budget-status.json').lstat().st_mode)):
+                raise ValueError('Published budget helper or hint is unavailable')
+            with helper.open('rb') as stream:
+                if stream.read(len(source)+1)!=source:
+                    raise ValueError('Published budget helper was replaced')
+        except (OSError,ValueError) as error:
             channel['reason']='helper_unavailable'
-            report(ValueError('Helper visibility check failed; returncode='+str(visible.returncode)))
+            report(error)
             return shared_input_views.wrap_from_facts(view_facts,args),channel
+        view_facts['mounts']['mappings'][str(helper)]=helper
         declared=budget_notice.definition(work,attempt)
         candidate=backend.budget_hook_args(args,declared)
         metadata_facts=dict(view_facts,mounts=dict(view_facts['mounts'],
             mappings=dict(view_facts['mounts']['mappings'])))
-        if '--ignore-user-config' in args:
+        owned_config='--ignore-user-config' in args
+        if owned_config:
             native_home=Path(env.get('CODEX_HOME',str(Path.home()/'.codex')))
             if not native_home.is_absolute():native_home=Path(work)/native_home
             native_config=native_home/'config.toml'
@@ -1775,13 +1807,13 @@ def _codex_notice_launch(backend, args, work, attempt, env, view_facts, context,
             if config_info is not None:
                 metadata_facts['mounts']['mappings'][str(native_config)]=Path(work)/'work'/budget_notice.EMPTY_CONFIG
         inventories=[]
-        for invocation in (args,candidate):
+        for invocation in ((candidate,) if owned_config else (args,candidate)):
             metadata=shared_input_views.wrap_from_facts(metadata_facts,
                 backend.hook_inventory_args(invocation,work),include_inputs=False)
             with shared_input_views.popen_arguments(metadata) as (argv,pass_fds):
                 inventories.append(budget_notice.list_hooks(argv,work,env,pass_fds=pass_fds,
                     timeout=min(15,context.remaining_seconds())))
-        try:budget_notice.validate_hook_trust(*inventories,declared,work)
+        try:budget_notice.validate_hook_trust(None if owned_config else inventories[0],inventories[-1],declared,work)
         except ValueError as error:
             channel['reason']='hook_trust_unqualified'
             report(error)

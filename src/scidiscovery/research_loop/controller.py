@@ -21,6 +21,10 @@ from . import managed_wait, configuration_updates, handoff_state, budget_limits,
 
 _DEFAULT_ROLE_GUIDANCE = object()
 _DEFAULT_SUPERVISION_POLICY = object()
+# Measured sub-minute cold corrections exhausted the research wall before a
+# usable return. This launch floor applies only to a new delivery correction;
+# it neither grants a full operation window nor limits an accepted W turn.
+MIN_FRESH_DELIVERY_CORRECTION_SECONDS = 60.
 
 
 def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str], *,
@@ -850,7 +854,7 @@ def _parents(*steps):
     return list(dict.fromkeys(step for step in steps if step is not None))
 
 
-def _launch_limit(root, settings):
+def _launch_limit(root, settings, *, role=None, evidence_return=None):
     limits = budget.snapshot(root, settings)
     if budget_limits.reached(limits['seconds_remaining']):
         return "wall_limit"
@@ -858,6 +862,11 @@ def _launch_limit(root, settings):
     if budget_limits.reached(budget_limits.remaining(limits['max_tokens'],
             observed.get('accounted_tokens',observed['observed_tokens']))):
         return "token_limit"
+    if (settings.get('research_strategy_version')==3 and limits.get('wall_deadline_bounded') is True
+            and role=='W' and (evidence_return or {}).get('kind')=='delivery_correction'
+            and limits['seconds_remaining'] is not None
+            and limits['seconds_remaining']<MIN_FRESH_DELIVERY_CORRECTION_SECONDS):
+        return 'delivery_correction_window_unavailable'
     return None
 
 
@@ -1704,7 +1713,7 @@ def _run(root, *, continue_wait=None):
             if reserve_stop:
                 return start_final(completed, step, role, reserve_stop)
             budget.transition(root, 'advance', 'controller_launch_boundary')
-            limit = _launch_limit(root, settings)
+            limit = _launch_limit(root, settings,role=role,evidence_return=evidence_return)
             if limit:
                 return start_final(completed, step, role, limit)
             node_limit = budget.node_admission(root, dict(step=step, role=role))
@@ -1736,7 +1745,7 @@ def _run(root, *, continue_wait=None):
             # Job creation is reversible; check again at the actual launch boundary.
             if (root / "pause.request").exists():
                 return _finish(root, settings, "paused", completed, last, next_role=role)
-            limit = _launch_limit(root, settings)
+            limit = _launch_limit(root, settings,role=role,evidence_return=evidence_return)
             if limit:
                 return start_final(completed, step, role, limit)
             try:

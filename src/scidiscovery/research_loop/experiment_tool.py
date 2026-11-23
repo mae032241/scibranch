@@ -1,0 +1,103 @@
+"""Task-local stdio tool for the existing managed experiment launcher."""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import stat
+import subprocess
+import sys
+
+from .worker_execution_bridge import MAX_BYTES, MAX_CLIENT_WAIT_SECONDS
+
+
+MAX_FRAME_BYTES = 64 * 1024
+MAX_ARGUMENTS = 128
+TOOL = dict(
+    name='exp',
+    description=('Invoke the current task’s managed experiment command. Pass argument tokens after exp. '
+        'The call waits for its bounded receipt. Use query or resume for the original handle.'),
+    inputSchema=dict(
+        type='object',
+        properties=dict(arguments=dict(type='array', items=dict(type='string'), maxItems=MAX_ARGUMENTS)),
+        required=['arguments'],
+        additionalProperties=False,
+    ),
+)
+PROTOCOLS = {'2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'}
+
+
+def _text(value, *, error=False):
+    return dict(content=[dict(type='text', text=value)], isError=error)
+
+
+def _call(launcher, params):
+    arguments = params.get('arguments')
+    if (params.get('name') != TOOL['name'] or not isinstance(arguments, dict)
+            or set(arguments) != {'arguments'} or not isinstance(arguments['arguments'], list)
+            or len(arguments['arguments']) > MAX_ARGUMENTS
+            or any(not isinstance(arg, str) or '\x00' in arg for arg in arguments['arguments'])):
+        return _text('Pass the argument tokens after exp as an array of strings.', error=True)
+    try:
+        completed = subprocess.run(
+            [str(launcher), *arguments['arguments']], cwd=launcher.parents[2],
+            stdin=subprocess.DEVNULL, capture_output=True, check=False,
+            timeout=MAX_CLIENT_WAIT_SECONDS + 30,
+        )
+        if len(completed.stdout) > MAX_BYTES:
+            raise ValueError('Receipt exceeds bound')
+        receipt = json.loads(completed.stdout)
+        if not isinstance(receipt, dict):
+            raise ValueError('Receipt is missing')
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return _text('Experiment receipt unavailable. Recover the original submission with exp resume.', error=True)
+    return _text(completed.stdout.decode('utf-8').rstrip('\n'))
+
+
+def serve(launcher, requests, responses):
+    """Reply on the same tool request after the bound client returns."""
+    for raw in iter(lambda: requests.readline(MAX_FRAME_BYTES + 1), b''):
+        if len(raw) > MAX_FRAME_BYTES:
+            return
+        try:
+            request = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(request, dict) or type(request.get('id')) not in (int,str):
+            continue
+        reply = dict(jsonrpc='2.0', id=request['id'])
+        method = request.get('method')
+        params = request.get('params')
+        params = params if isinstance(params, dict) else {}
+        if method == 'initialize':
+            version = params.get('protocolVersion')
+            version = version if isinstance(version, str) and version in PROTOCOLS else '2024-11-05'
+            reply['result'] = dict(protocolVersion=version, capabilities=dict(tools={}),
+                serverInfo=dict(name='scid_experiment', version='1'))
+        elif method == 'ping':
+            reply['result'] = {}
+        elif method == 'tools/list':
+            reply['result'] = dict(tools=[TOOL])
+        elif method == 'tools/call':
+            reply['result'] = _call(launcher, params)
+        else:
+            reply['error'] = dict(code=-32601, message='Unknown method')
+        responses.write((json.dumps(reply, ensure_ascii=True, allow_nan=False) + '\n').encode())
+        responses.flush()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--launcher', type=Path, required=True)
+    launcher = parser.parse_args().launcher
+    if (not launcher.is_absolute() or launcher.resolve() != launcher
+            or launcher.parts[-3:] != ('work', '.task-bin', 'exp')):
+        parser.error('expected the exact task experiment launcher')
+    mode = launcher.stat().st_mode
+    if not stat.S_ISREG(mode) or mode & 0o222 or not mode & stat.S_IXUSR:
+        parser.error('expected a read-only executable launcher')
+    serve(launcher, sys.stdin.buffer, sys.stdout.buffer)
+
+
+if __name__ == '__main__':
+    main()

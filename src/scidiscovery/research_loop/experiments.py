@@ -23,6 +23,8 @@ import traceback
 import uuid
 from functools import wraps
 
+from pydantic import ValidationError
+
 from . import breadth, configuration_updates
 from . import instance_owner
 
@@ -2016,6 +2018,13 @@ def collection_operation_seconds(config):
     return config.get('collection_seconds',config['max_seconds'])
 
 
+def _collect_descriptors(adapter, call_id):
+    try:
+        return adapter.collect_original(call_id)
+    except ValidationError as error:
+        raise IntegrityError('Original collection produced an invalid file descriptor') from error
+
+
 @_configuration_effect
 def reconcile_saved_observation(config, adapter, call_id, *, operation_context=None):
     """Verify saved terminal controls and reconcile accounting and export cleanup.
@@ -2095,7 +2104,7 @@ def record_observation(config, adapter, call_id, *, collected=None, operation_co
     proofs=[retain(item) for item in proofs]
     outputs=[];names=set()
     if lifecycle_capabilities(adapter).collect:
-        descriptors=adapter.collect_original(call_id) if collected is None else collected
+        descriptors=_collect_descriptors(adapter,call_id) if collected is None else collected
         for descriptor in descriptors:
             inventory.entry();inventory.file(descriptor.size_bytes)
             name=Path(descriptor.name)
@@ -2935,7 +2944,7 @@ def main(argv=None):
                     records.bind_external(args.call_id,*found)
                     result=adapter.status_details(args.call_id)
             elif args.command=='collect':
-                descriptors=adapter.collect_original(args.call_id)
+                descriptors=_collect_descriptors(adapter,args.call_id)
                 storage.check(operation_context)
                 result=dict(status='collected',outputs=[item.model_dump(mode='json') for item in descriptors])
             else:result=dict(status=adapter.cancel_original(args.call_id))
