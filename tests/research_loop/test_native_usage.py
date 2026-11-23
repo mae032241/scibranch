@@ -105,6 +105,25 @@ def test_missing_token_dimension_remains_unknown_without_cached_input_guess(tmp_
     assert observed['tokens'] == dict(input_tokens=0, cached_input_tokens=0, output_tokens=0)
 
 
+@pytest.mark.parametrize('failed_usage', [None, dict(input_tokens=3, cached_input_tokens=1, output_tokens=2)])
+def test_completed_turn_requires_reported_usage_for_failed_requests(tmp_path, failed_usage):
+    reader, _, work, path, _ = metadata(tmp_path)
+    report(work, path)
+    report(work, path, status='failed', token_usage=failed_usage)
+    report(work, path)
+
+    lower_bound = dict(input_tokens=200, cached_input_tokens=160, output_tokens=10)
+    if failed_usage is not None:
+        lower_bound = {key: value + failed_usage[key] for key, value in lower_bound.items()}
+    observed = reader.poll()
+    assert observed['calls'] == dict(completed=2, failed=1, cancelled=0)
+    assert observed['tokens'] == lower_bound
+    backend = backends.Codex(dict(native_launcher_argv=['codex']))
+    terminal = backend.terminal_usage(dict(completed=True, native_terminal=True), reader)
+    assert terminal == (lower_bound if failed_usage is not None else None)
+    assert observed['coverage'] == ('live' if failed_usage is not None else 'unknown')
+
+
 def test_compact_receipt_regression_and_attempt_reuse_are_rejected(tmp_path):
     reader, _, work, path, receipt = metadata(tmp_path)
     report(work, path, kind='PostCompact')
