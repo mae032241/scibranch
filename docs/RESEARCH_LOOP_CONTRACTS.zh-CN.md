@@ -603,7 +603,17 @@ W 合同说明冻结的唤醒权限及 pending 时正常交回方式，但不强
 reconcile 再消费；unknown 或不可用事实须核对或明确报告障碍，不能盲轮询。
 这是交接合同，不强制任意模型交回，也不增加执行权限。新任务冻结这段交接说明，旧任务和调用原件不改。
 
-冻结执行接口的 `same_turn_wait`／`scidiscovery.same-turn-wait.v1` 能力启用 Harbor helper 的同轮等待。每个短 RPC 都在下一次有界等待前释放锁。默认每段 180 秒，`--wait-seconds` 接受 0–300，零值只返回可恢复回执。分段结束仍 pending 且宿主返回 `poll_original` 时，在同一 W 轮次用 `exp query --call-id` 续查。helper 按同 boot 核验的研究截止限制休眠和后续 RPC，并留出返回回执的时间。到达强制复核边界，或剩余时间已不够再查询时，W 返回科学 JSON 并保留原调用和最近观测状态。软目标和预留线继续为已接受工作提供建议。提交响应中断时，`exp resume --submission-ref Snnn` 恢复该次原响应。省略引用时选择准确当前槽。已完成的回执（含研究笔记）直接返回。后续自动 RPC 未能获取槽位时，helper 保留上一份回执，已知的阻塞提交另列。新请求在发布前没有提交引用。终态原件经收集和核验后才能 `consume_terminal`。
+任务绑定的 `exp` 在一次 W 工具调用内等待并续查已核验的原调用。冻结执行接口的
+`same_turn_wait`／`scidiscovery.same-turn-wait.v1` 能力让 Harbor 在实验完成前发布可恢复回执。
+每次短查询都在休眠前释放锁。每段默认 180 秒，包含首次 RPC，可用 `--wait-seconds` 设为 0–300。
+设为 0 时跳过轮询，最多等 5 秒取得首次回执，适用于可提前确认提交的执行器。同步操作若超过等待
+窗口，会继续占用原槽，直到发布回执。用 `exp resume` 恢复原提交编号。宿主返回 `poll_original` 时，
+用 `exp query --call-id` 续查。helper 按同 boot 核验的研究截止限制休眠和后续 RPC，并留出返回回执的时间。
+到达强制复核边界，或剩余时间已不够再查询时，W 返回科学 JSON 并保留原调用和最近观测状态。
+软目标和预留线继续为已接受工作提供建议。提交响应中断时，`exp resume --submission-ref Snnn`
+恢复该次原响应。省略引用时选择准确当前槽。已完成的回执（含研究笔记）直接返回。
+后续自动 RPC 未能获取槽位时，helper 保留上一份回执，已知的阻塞提交另列。
+新请求在发布前没有提交引用。终态原件经收集和核验后才能 `consume_terminal`。
 Worker CLI 可用一个相对 `output_dir` 集中列出已核验的留存产物，并附上限长的结果或日志 `output_preview`。宿主唤醒 W 时，可把已核验的结果摘要附在新回合里，完整结果仍通过 `work/execution-results.json` 读取。宿主保留原始回执和留存文件身份。
 新任务在 `inputs/parents/<step>/experiments/<call_id>/outputs/` 读取历史受管输出。已发布的节点产物和实验输出可按已分配的输入整目录只读挂载。原件继续由准确任务绑定解析，旧任务沿用已冻结的路径。
 

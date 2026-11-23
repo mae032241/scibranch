@@ -1317,12 +1317,16 @@ facts require reconciliation or an explicit obstacle instead of blind polling.
 This is a Worker handoff contract, not a forced scheduler or an added execution grant. New tasks freeze the
 handoff explanation literally; existing task and call originals remain unchanged.
 
-The exact frozen `same_turn_wait` / `scidiscovery.same-turn-wait.v1` execution
-capability enables the Harbor helper to poll in the same W turn. Each short RPC
-releases its locks before the next bounded wait. Segments default to 180 seconds
-and accept `--wait-seconds 0..300`. Zero returns the recoverable receipt without
-polling. A pending segment continues with `exp query --call-id` in the same W
-turn while the host returns `poll_original`. The helper bounds its waits and
+The task-bound `exp` helper waits and queries verified originals in one W tool
+call. The frozen `same_turn_wait` / `scidiscovery.same-turn-wait.v1` capability
+lets Harbor publish a recoverable receipt before execution finishes. Each short
+query releases its locks before the next sleep. A segment includes the first
+RPC, defaults to 180 seconds, and accepts `--wait-seconds 0..300`. Zero skips
+polling and waits up to five seconds for the initial receipt. Use it with an
+executor that acknowledges submission early. If a synchronous operation
+outlasts the segment, it keeps the original slot until it responds. Recover
+that submission reference with `exp resume`. While the host returns
+`poll_original`, continue with `exp query --call-id`. The helper bounds its waits and
 follow-up RPCs by the verified same-boot research cutoff, leaving time to
 return the current receipt. At an enforced review boundary or when the next
 poll would run into that cutoff, W returns its scientific JSON with the

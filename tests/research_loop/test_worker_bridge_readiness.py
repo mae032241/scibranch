@@ -1340,7 +1340,7 @@ def applied_display_wall():
 @pytest.mark.parametrize('adapter_wait',[False,True])
 @pytest.mark.parametrize('case',['polled_running','polled_terminal','initial_terminal','zero','abort',
     'wrong_boot','unknown','changed_cutoff','finalize'])
-def test_main_folds_feedback_only_after_applying_exact_in_loop_wall(
+def test_main_folds_feedback_for_terminal_or_applied_exact_in_loop_wall(
         monkeypatch,tmp_path,capsys,adapter_wait,case):
     from scidiscovery.research_loop import budget
     clock=dict(now=100.);calls=[];stamps=[]
@@ -1373,11 +1373,50 @@ def test_main_folds_feedback_only_after_applying_exact_in_loop_wall(
     assert bridge.main(['--submission-directory',str(tmp_path),'--same-turn-wait',
         'query','--call-id','call-A','--wait-seconds','0' if case=='zero' else '20'])==0
     shown=json.loads(capsys.readouterr().out)
-    assert ('feedback' not in shown)==(case in {'polled_running','polled_terminal'})
+    assert ('feedback' not in shown)==(case in {'polled_running','polled_terminal','initial_terminal'})
     assert len(calls)==(1 if case in {'initial_terminal','zero','abort'} else 2)
     if case in {'initial_terminal','zero','abort'}:assert not stamps
     else:assert stamps
     assert 'research_wall_deadline' not in shown.get('feedback',{}).get('review',{})
+
+
+@pytest.mark.parametrize('status',['known_success','collected'])
+@pytest.mark.parametrize('case',['ordinary','no_wall','canonical_review','requested','enforced_review',
+    'unknown_review','notice','unknown_field','error','diagnostic','related_diagnostics','public_error',
+    'returncode','failed','unknown','status_conflict','wrong_call','wrong_action','wrong_reason','invalid_result'])
+def test_initial_terminal_folds_only_ordinary_verified_success_feedback(monkeypatch,tmp_path,status,case):
+    from scidiscovery.research_loop import budget
+
+    feedback=ordinary_display_feedback()
+    result=dict(status=status,state='known_success',call_id='call-A',feedback=feedback,
+        handoff=dict(action='consume_terminal',reason='original_terminal_verified'))
+    response=dict(code=0,result=result)
+    if case=='no_wall':feedback['review'].pop('research_wall_deadline')
+    elif case=='canonical_review':feedback['review']['enforced']=True
+    elif case=='requested':feedback['review'].update(requested=True,enforced=False,reason='review_requested')
+    elif case=='enforced_review':feedback['review'].update(requested=True,enforced=True,reason='review_deadline_reached')
+    elif case=='unknown_review':feedback['review']['enforced']=None
+    elif case=='notice':feedback['budget']['closeout_notices']=dict(shared=dict(text='Retain warning'))
+    elif case=='unknown_field':feedback['review']['new_field']='Retain unknown advice'
+    elif case=='error':response['code']=2
+    elif case=='diagnostic':result['diagnostic']=dict(path='work/experiment/diagnostics/D1.json')
+    elif case=='related_diagnostics':result['related_diagnostics']=[dict(path='work/experiment/diagnostics/D1.json')]
+    elif case=='public_error':result['public_error']=dict(code='solver_failed',diagnostic='Retain original error')
+    elif case=='returncode':result['returncode']=7
+    elif case=='failed':result['state']='known_failed'
+    elif case=='unknown':result['state']='unknown'
+    elif case=='status_conflict':result['status']='running'
+    elif case=='wrong_call':result['handoff']['call_id']='call-B'
+    elif case=='wrong_action':result['handoff']['action']='reconcile_or_stop'
+    elif case=='wrong_reason':result['handoff']['reason']='original_terminal_unverified'
+    elif case=='invalid_result':result['scientific_result_status']='invalid'
+    original=json.loads(json.dumps(response))
+    monkeypatch.setattr(budget,'clock_stamp',forbidden)
+    shown=bridge._stdout_result(response,tmp_path)
+    assert ('feedback' not in shown)==(case in {'ordinary','no_wall','canonical_review'})
+    for key in ('diagnostic','related_diagnostics','public_error','scientific_result_status'):
+        if key in result:assert shown[key]==result[key]
+    assert response==original
 
 
 @pytest.mark.parametrize('case',['ordinary','no_wall','wrong_boot','requested','unknown_review','notice','unknown_field',
@@ -1468,6 +1507,36 @@ def test_worker_helper_help_uses_default_wait_constant(monkeypatch,tmp_path,caps
     assert bridge.main(['--submission-directory',str(tmp_path),'help','query'])==0
     shown=json.loads(capsys.readouterr().out)
     assert 'default to 180 seconds' in shown['helper_wait']
+
+
+@pytest.mark.parametrize('failed',[False,True])
+def test_short_preview_preserves_ordinary_data_path_with_actual_receipt_space(tmp_path,failed):
+    directory,response=display_receipt(tmp_path)
+    result=response['result'];feedback=ordinary_display_feedback();result['feedback']=feedback
+    if failed:
+        result['execution_facts']['calls'][0].update(status='known_failed',native_state='failed',returncode=7)
+        feedback['budget']['closeout_notices']=dict(shared=dict(text='Retain visible budget warning. '*28))
+    else:
+        result['status']='known_success'
+        feedback['review']['enforced']=True
+    originals={}
+    for item,text in zip(result['outputs'],['{"value":1}','short stderr\n','short stdout\n']):
+        path=Path(item['path']);path.write_text(text);item['size_bytes']=len(text.encode())
+        originals[path]=path.read_bytes()
+    name='data/observed-structure.bin';path=Path(result['outputs'][0]['path']).parent/name
+    result['outputs'].append(dict(name=name,path=str(path),size_bytes=1024,
+        media_type='application/octet-stream',retention='retained_original'))
+    original=json.loads(json.dumps(response))
+    shown=bridge._stdout_result(response,directory)
+    assert [item['name'] for item in shown['outputs']]==[item['name'] for item in result['outputs']]
+    assert 'outputs_omitted_count' not in shown
+    assert {item['name'] for item in shown['output_preview']}=={
+        'result.json','execution-logs/stderr.txt','execution-logs/stdout.txt'}
+    assert ('feedback' in shown)==failed
+    if failed:assert shown['feedback']['budget']['closeout_notices']==feedback['budget']['closeout_notices']
+    target=2500+(bridge.FAILED_OUTPUT_PREVIEW_BYTES-bridge.OUTPUT_PREVIEW_BYTES if failed else 0)
+    assert len(bridge._encoded(shown))<=target
+    assert response==original and all(path.read_bytes()==raw for path,raw in originals.items())
 
 
 def test_long_output_list_reserves_complete_generic_media_result_preview(tmp_path):

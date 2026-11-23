@@ -1566,23 +1566,25 @@ def _stdout_preview(work,output_dir,outputs,*,failed=False,max_bytes=OUTPUT_PREV
         failed=failed,max_bytes=max_bytes)
 
 
-def _stdout_output_space(result,*,preview_bytes=OUTPUT_PREVIEW_BYTES):
-    """Reserve result/log space before a long list can consume the receipt."""
-    outputs=result['outputs'];available=2500-preview_bytes-32
-    if len(_encoded(result))<=available:return
-    important=[item for item in outputs if _preview_kind(item['name'])!='text']
-    ordinary=[item for item in outputs if _preview_kind(item['name'])=='text']
+def _stdout_output_space(result,*,max_bytes=2500):
+    """Trim optional listing entries against the complete serialized receipt."""
+    outputs=result['outputs']
+    if len(_encoded(result))<=max_bytes:return
+    preview_names={item['name'] for item in result.get('output_preview',[])}
+    important=[item for item in outputs
+        if _preview_kind(item['name'])!='text' or item['name'] in preview_names]
+    ordinary=[item for item in outputs
+        if _preview_kind(item['name'])=='text' and item['name'] not in preview_names]
     if not ordinary:return
     result['outputs']=important
     result['outputs_omitted_count']=len(ordinary)
-    remaining=available-len(_encoded(result))
     for item in ordinary:
-        size=len(_encoded(item))+1
-        if remaining<size:break
         important.append(item)
         result['outputs_omitted_count']-=1
-        remaining-=size
-    if result['outputs_omitted_count']==0:result.pop('outputs_omitted_count')
+        if result['outputs_omitted_count']==0:result.pop('outputs_omitted_count')
+        if len(_encoded(result))>max_bytes:
+            important.pop()
+            result['outputs_omitted_count']=result.get('outputs_omitted_count',0)+1
 
 
 def _stdout_execution_facts(result):
@@ -1696,23 +1698,26 @@ def _stdout_result(response,directory,*,wait_facts=None):
     _stdout_execution_facts(result)
     feedback=result.get('feedback')
     if isinstance(feedback,dict):
-        # Retire ordinary advice only when this bounded helper has consumed an
-        # exact same-boot wall cutoff. Invalid and unknown feedback stays visible.
+        # Pending calls require an actually consumed same-boot wall cutoff.
+        # Verified successful terminal receipts need no further polling proof.
         handoff=result.get('handoff');handoff=handoff if isinstance(handoff,dict) else {}
         cutoff=_research_wall_deadline(result)
-        wall_consumed=(isinstance(result.get('call_id'),str) and cutoff is not None
+        call_id=result.get('call_id')
+        wall_consumed=(isinstance(call_id,str) and cutoff is not None
             and isinstance(wait_facts,dict) and wait_facts.get('wall')==dict(
-                call_id=result['call_id'],research_wall_deadline=cutoff))
+                call_id=call_id,research_wall_deadline=cutoff))
         feedback.pop('qualification',None)
         if isinstance(feedback.get('review'),dict):feedback['review'].pop('research_wall_deadline',None)
-        success=(result.get('status') in {'collected','known_success'}
+        success=(isinstance(call_id,str) and handoff.get('call_id',call_id)==call_id
+            and result.get('status') in {'collected','known_success'}
             and result.get('state',result.get('status'))=='known_success'
             and handoff.get('action')=='consume_terminal' and handoff.get('reason')=='original_terminal_verified')
         routine_result=(response.get('code')==0 and (result.get('status')=='running'
                 and _client_polling_handoff(handoff,same_turn_wait=True) or success)
-            and not any(key in result for key in ('diagnostic','public_error','execution_facts','scientific_result_status'))
+            and not any(key in result for key in ('diagnostic','related_diagnostics','public_error',
+                'execution_facts','scientific_result_status'))
             and (result.get('returncode') is None or type(result.get('returncode')) is int and result['returncode']==0))
-        if wall_consumed and routine_result and _stdout_routine_feedback(feedback,
+        if (success or wall_consumed) and routine_result and _stdout_routine_feedback(feedback,
                 consumed_soft_target=routine_result):result.pop('feedback')
     handoff=result.get('handoff')
     if isinstance(handoff,dict):
@@ -1731,10 +1736,10 @@ def _stdout_result(response,directory,*,wait_facts=None):
             failed=(result.get('state',result.get('status'))=='known_failed'
                 or type(returncode) is int and returncode!=0)
             preview_bytes=FAILED_OUTPUT_PREVIEW_BYTES if failed else OUTPUT_PREVIEW_BYTES
-            _stdout_output_space(result,preview_bytes=preview_bytes)
             previews=_stdout_preview(work,result['output_dir'],outputs,
                 failed=failed,max_bytes=preview_bytes)
             if previews:result['output_preview']=previews
+            _stdout_output_space(result,max_bytes=2500+preview_bytes-OUTPUT_PREVIEW_BYTES)
     return result
 
 
