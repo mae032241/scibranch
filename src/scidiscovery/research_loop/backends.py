@@ -1809,14 +1809,22 @@ def _codex_notice_launch(backend, args, work, attempt, env, view_facts, context,
                 return shared_input_views.wrap_from_facts(view_facts,args),channel
             if config_info is not None:
                 metadata_facts['mounts']['mappings'][str(native_config)]=Path(work)/'work'/budget_notice.EMPTY_CONFIG
-        inventories=[]
-        for invocation in ((candidate,) if owned_config else (args,candidate)):
+        def probe(invocation):
             metadata=shared_input_views.wrap_from_facts(metadata_facts,
                 backend.hook_inventory_args(invocation,work),include_inputs=False)
             with shared_input_views.popen_arguments(metadata) as (argv,pass_fds):
-                inventories.append(budget_notice.list_hooks(argv,work,env,pass_fds=pass_fds,
-                    timeout=min(15,context.remaining_seconds())))
-        try:budget_notice.validate_hook_trust(None if owned_config else inventories[0],inventories[-1],declared,work)
+                return budget_notice.list_hooks(argv,work,env,pass_fds=pass_fds,
+                    timeout=min(15,context.remaining_seconds()))
+        inventories=[probe(invocation) for invocation in ((candidate,) if owned_config else (args,candidate))]
+        try:
+            before=None if owned_config else inventories[0]
+            if owned_config and any(hook['enabled'] and hook['isManaged'] and hook['trustStatus']=='managed'
+                    for hook in budget_notice.inventory(inventories[-1],work).values()):
+                # System-managed hooks survive the empty user-config overlay.
+                # Qualify their unchanged baseline only when they are present.
+                before=probe(args)
+                inventories.insert(0,before)
+            budget_notice.validate_hook_trust(before,inventories[-1],declared,work,owned_config=owned_config)
         except ValueError as error:
             channel['reason']='hook_trust_unqualified'
             report(error)

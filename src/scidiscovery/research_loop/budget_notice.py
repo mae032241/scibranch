@@ -677,8 +677,9 @@ def inventory(value, work):
     return hooks
 
 
-def validate_hook_trust(before, after, declared, work):
-    """Qualify owned config once, or preserve inherited hooks before and after."""
+def validate_hook_trust(before, after, declared, work, *, owned_config=False):
+    """Qualify owned hooks strictly, or preserve inherited native hook trust."""
+    owned_config = owned_config or before is None
     original = {} if before is None else inventory(before, work)
     candidate = inventory(after, work)
     if any(candidate.get(key) != hook for key, hook in original.items()):
@@ -699,7 +700,7 @@ def validate_hook_trust(before, after, declared, work):
             'isManaged', 'trustStatus', 'eventName', 'matcher', 'handlerType', 'command',
             'async', 'timeoutSec', 'additionalContextLimit'}
         optional = {'statusMessage', 'pluginId', 'environmentId'}
-        if ((before is None and (not required <= set(own) or set(own) - required - optional
+        if ((owned_config and (not required <= set(own) or set(own) - required - optional
                     or type(own['displayOrder']) is not int or own['displayOrder'] < 0
                     or type(own.get('timeoutSec')) is not int
                     or type(own.get('additionalContextLimit')) is not type(handler.get('additionalContextLimit'))))
@@ -717,7 +718,7 @@ def validate_hook_trust(before, after, declared, work):
     for key, hook in candidate.items():
         if key in own_keys or not hook['enabled']:
             continue
-        if before is None:
+        if owned_config and not (key in original and hook['isManaged'] and hook['trustStatus'] == 'managed'):
             raise ValueError('Another enabled hook is present in framework-owned config')
         if hook['trustStatus'] != 'trusted' and not (hook['trustStatus'] == 'managed' and hook['isManaged']):
             raise ValueError('Another enabled hook is not already trusted or managed')

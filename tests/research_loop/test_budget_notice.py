@@ -406,13 +406,21 @@ def test_hook_flags_preserve_resume_model_in_ordinary_and_resumed_exec(tmp_path,
 
 
 @pytest.mark.parametrize('resumed',[False,True])
-@pytest.mark.parametrize('extra_hook',[None,'trusted','managed','untrusted'])
-def test_hook_preflight_omits_large_input_mounts_and_keeps_full_final_view(tmp_path,monkeypatch,resumed,extra_hook):
+@pytest.mark.parametrize('extra_hook,mutation',[
+    (None,None),('trusted',None),('managed',None),('untrusted',None),('managed_disabled',None),
+    ('managed_untrusted',None),('managed_modified',None),
+    ('managed','changed'),('managed','removed'),('managed','extra_trusted'),
+    ('managed','extra_untrusted'),('managed','extra_modified'),('managed','extra_managed'),
+    ('managed','baseline_trusted'),('managed','internal_unknown'),('managed','internal_missing'),
+    ('managed','internal_display_order'),('managed','internal_timeout'),
+    ('managed','internal_context_limit'),('managed','internal_source')])
+def test_hook_preflight_omits_large_input_mounts_and_keeps_full_final_view(tmp_path,monkeypatch,resumed,extra_hook,mutation):
     from types import SimpleNamespace
     from scidiscovery.research_loop import shared_input_views
     backend=backends.selected(backends.configuration('codex',['codex'],{}))
     profile=dict(model='fixture')
     args=backend.launch(profile,tmp_path,tmp_path/'out',tmp_path/'schema','Original rules')
+    args=backend.experiment_tool_path(args,'/task/bin:/usr/bin',launcher=tmp_path/'work/.task-bin/exp')
     thread='11111111-2222-4333-8444-555555555555'
     if resumed:
         args,_=backend.resume(args,profile,tmp_path,tmp_path/'out',tmp_path/'schema',dict(thread_id=thread))
@@ -449,17 +457,44 @@ def test_hook_preflight_omits_large_input_mounts_and_keeps_full_final_view(tmp_p
         timeouts.append(timeout)
         assert argv[-2:]==['app-server','--stdio']
         assert '--dangerously-bypass-hook-trust' not in argv
-        value=hook_metadata(tmp_path,declared=notice.definition(tmp_path,2))
+        assert 'model="fixture"' in argv
+        assert not any(item.startswith('mcp_servers.scid_experiment=') for item in argv)
+        baseline=bool(inventories)
+        assert any(item.startswith('hooks.') for item in argv) is not baseline
+        value=hook_metadata(tmp_path,declared=None if baseline else notice.definition(tmp_path,2))
         if extra_hook is not None:
             value['data'][0]['hooks'].append(dict(key='admin',currentHash='sha256:'+'2'*64,
-                enabled=True,isManaged=extra_hook=='managed',trustStatus=extra_hook))
+                enabled=extra_hook!='managed_disabled',isManaged=extra_hook.startswith('managed'),
+                trustStatus={'managed_disabled':'managed','managed_untrusted':'untrusted',
+                    'managed_modified':'modified'}.get(extra_hook,extra_hook)))
+        hooks=value['data'][0]['hooks']
+        if baseline:
+            if mutation=='changed':hooks[-1]['currentHash']='sha256:'+'3'*64
+            elif mutation=='removed':hooks.pop()
+        elif mutation is not None:
+            if mutation.startswith('extra_'):
+                status=mutation.removeprefix('extra_')
+                hooks.append(dict(key='extra',currentHash='sha256:'+'3'*64,enabled=True,
+                    isManaged=status=='managed',trustStatus=status))
+            elif mutation=='internal_unknown':hooks[0]['unknownField']=None
+            elif mutation=='internal_missing':hooks[0].pop('displayOrder')
+            elif mutation=='internal_display_order':hooks[0]['displayOrder']=True
+            elif mutation=='internal_timeout':hooks[0]['timeoutSec']=True
+            elif mutation=='internal_context_limit':hooks[0]['additionalContextLimit']=False
+            elif mutation=='internal_source':hooks[0]['source']='userConfig'
+        if mutation=='baseline_trusted':
+            hooks.append(dict(key='extra',currentHash='sha256:'+'3'*64,enabled=True,
+                isManaged=False,trustStatus='trusted'))
         inventories.append(value)
         return value
     monkeypatch.setattr(notice,'list_hooks',list_hooks)
-    remaining=iter([20,9])
-    result,channel=native._budget_notice_launch(backend,args,tmp_path,2,dict(CODEX_HOME=str(home)),facts,
+    fallback=extra_hook=='managed'
+    remaining=iter([20,9,4] if fallback else [20,9])
+    result,channel=backend.prepare_launch(args,tmp_path,2,dict(CODEX_HOME=str(home)),facts,
         SimpleNamespace(remaining_seconds=lambda:next(remaining)))
-    assert timeouts==[15] and len(inventories)==1 and [complete for complete,_ in wraps]==[False,True]
+    assert timeouts==([15,9] if fallback else [15])
+    assert len(inventories)==(2 if fallback else 1)
+    assert [complete for complete,_ in wraps]==([False,False,True] if fallback else [False,True])
     def has_control(command,*control):
         controls=command[:command.command_index]
         return any(controls[index:index+len(control)]==list(control) for index in range(len(controls)))
@@ -470,20 +505,23 @@ def test_hook_preflight_omits_large_input_mounts_and_keeps_full_final_view(tmp_p
         assert has_control(command,'--ro-bind',str(source),str(project_alias))
         assert has_control(command,'--ro-bind',str(project),str(project))
         assert has_control(command,'--ro-bind',str(holder),str(holder))
-    for _,command in wraps[:1]:
+    for _,command in wraps[:-1]:
         assert '--dir' not in command
         assert all(str(destination) not in command and str(original) not in command
             for destination,original in input_mappings)
-    for _,command in wraps[:1]:
+    for _,command in wraps[:-1]:
         assert has_control(command,'--ro-bind',str(empty),str(config))
     assert all(has_control(result,'--ro-bind',str(original),str(destination))
         for destination,original in input_mappings)
     final_argv=result[result.command_index+1:]
-    if extra_hook is None:
+    if extra_hook in (None,'managed','managed_disabled') and mutation is None:
         assert channel==dict(status='available',mechanism='codex_post_tool_use')
         assert '--dangerously-bypass-hook-trust' in final_argv
         assert has_control(result,'--ro-bind',str(empty),str(config))
         assert final_argv[0]==sys.executable and final_argv[2]=='--'
+        model_argv=final_argv[3:]
+        assert model_argv[model_argv.index('--model')+1]=='fixture'
+        assert any(item.startswith('mcp_servers.scid_experiment=') for item in model_argv)
     else:
         assert channel==dict(status='unavailable',reason='hook_trust_unqualified')
         assert final_argv==original
