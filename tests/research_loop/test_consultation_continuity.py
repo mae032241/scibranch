@@ -514,6 +514,49 @@ def test_prompt_distinguishes_requested_resume_and_explicit_fallback(tmp_path):
         assert text in prompt
 
 
+@pytest.mark.parametrize('role',['H','A','E'])
+@pytest.mark.parametrize('mode',['resume_requested','new_context'])
+def test_w_receives_only_bound_public_advice_once_with_originals_and_omissions(role,mode):
+    original='inputs/parents/002/conclusion.json'
+    ref=dict(path=original)
+    other=dict(path='inputs/parents/001/conclusion.json')
+    artifact='inputs/parents/002/artifacts/observation.csv'
+    evidence=dict(label='Measurement',path=artifact)
+    job=dict(role='W',step=3,handoff_protocol=c.HANDOFF_PROTOCOL,scientific_response_fields=[],
+        research_strategy_version=3,direct_refs=[other,ref],direct_entry_points=[evidence],
+        worker_continuation=dict(advice_step=2),goal_text='Test the retained observation.',
+        global_materials=[dict(path='inputs/global/objective.md')])
+    result='Advisor observed a partial trend. '+'測'*550
+    source=dict(public=dict(scientific_result=result,limitations=['Long caveat '*100,'Small sample.']),
+        facts=dict(job=dict(role=role),payload=dict(scientific_result='Private original bytes')),
+        member=dict(navigation=dict(path='nodes/fixture/002/index.json')))
+    advice=c._parent_view(job,ref,source=source,limitation_bytes=512)
+    unrelated=c._parent_view(job,other,source=source,limitation_bytes=512)
+    assert 'scientific_result' not in unrelated and 'relation' not in unrelated
+    assert advice['scientific_result_truncated'] and 1533<=len(advice['scientific_result'].encode())<=1536
+    assert advice['limitations']==['Small sample.'] and advice['limitations_omitted_count']==1
+    task=dict(parents=[advice],**{'global':dict(objective=job['global_materials'][0]['path'])})
+    intent=dict(context_mode='same_context' if mode=='resume_requested' else 'new_context',
+        worker_continuation=dict(version=1,requester_step=1,advice_step=2,mode=mode))
+    prompt,instruction,_=native.render_scientific_request(job,task,intent,
+        backend_name='codex',instruction_transport='developer')
+    assert prompt.count(advice['scientific_result'])==1 and advice['scientific_result'] not in instruction
+    assert prompt.count(artifact)==1 and 'Small sample.' in prompt and original in prompt
+    assert '"scientific_result_truncated":true' in prompt and '"limitations_omitted_count":1' in prompt
+    assert 'Read the new advice' not in prompt and 'Private original bytes' not in prompt
+
+
+def test_same_thread_historical_consultation_without_inline_advice_keeps_original():
+    job=dict(role='W',step=3,handoff_protocol=c.HANDOFF_PROTOCOL,scientific_response_fields=[])
+    original='inputs/parents/002/conclusion.json'
+    task=dict(parents=[dict(conclusion=original,role='A')])
+    intent=dict(context_mode='same_context',worker_continuation=dict(mode='resume_requested',advice_step=2))
+    prompt,_,_=native.render_scientific_request(job,task,intent,backend_name='protocol',
+        instruction_transport='prompt')
+    assert f'Read the new advice in {original}.' in prompt
+    assert 'Consultation advice:' not in prompt
+
+
 def test_runner_consumes_accepted_plan_without_reopening_source_originals(tmp_path,monkeypatch):
     root,job,settings,session,state=original(tmp_path)
     backend=backends.selected(settings)

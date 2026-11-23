@@ -473,12 +473,23 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
                 +json.dumps(wake_results,ensure_ascii=False,separators=(',',':'))+'\n')
     if intent.get('worker_continuation'):
         continuity=intent['worker_continuation']
-        prompt+=(' This continues the same W session; use the current task, advice and permissions.'
+        prompt+=(' This continues the same W session; judge the advice within the current task and permissions.'
             if continuity['mode']=='resume_requested' else
-            ' This is a new context; W\'s question and evidence are retained in the task.')
+            ' This is a new context; judge the advice in the current task.')
         advice_step=continuity.get('advice_step')
         if same_context and type(advice_step) is int and 0<advice_step<job['step']:
-            prompt+=f' Read the new advice in inputs/parents/{advice_step:03d}/conclusion.json.'
+            path=f'inputs/parents/{advice_step:03d}/conclusion.json'
+            advice=next((parent for parent in task.get('parents',[])
+                if parent.get('conclusion')==path and parent.get('relation')=='consultation_advice'
+                and isinstance(parent.get('scientific_result'),str)),None)
+            if advice is None:
+                prompt+=f' Read the new advice in {path}.'
+            else:
+                # The new task already binds this public view. Append it to
+                # the resumed user turn; a fresh turn gets it in Task above.
+                public={key:value for key,value in advice.items() if key!='history_alias'}
+                prompt+='\nConsultation advice: '+json.dumps(c._compact_model_view(public),
+                    ensure_ascii=False,separators=(',',':'))+'\n'
         # Repair instructions already prohibit rerun/resubmit or unknown-call
         # replay; ordinary continuation still needs its explicit prohibition.
         if not intent.get('output_repair') and not intent.get('work_repair'):

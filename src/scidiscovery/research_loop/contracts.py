@@ -630,14 +630,19 @@ def _parent_view(job, ref, *, source=None, limitation_bytes=1024):
         if ref not in job.get('direct_refs',[]):raise ValueError('Parent view has no exact task binding')
         payload=source['public']
         view['role']=source['facts']['job']['role']
+        fields=()
         if view['role']=='W' and job['role']=='A':
-            # The producer already accepted this scientific view. A receives the
-            # author's core claim alongside evidence links, without rereading it.
-            for key,capacity in (('summary',384),('scientific_result',1536)):
-                text=payload.get(key)
-                if isinstance(text,str):
-                    view[key]=text.encode()[:capacity].decode('utf-8',errors='ignore')
-                    if view[key]!=text:view[key+'_truncated']=True
+            fields=(('summary',384),('scientific_result',1536))
+        elif job['role']=='W' and view['role'] in {'H','A','E'}:
+            advice_step=(job.get('worker_continuation') or {}).get('advice_step')
+            if type(advice_step) is int and ref['path']==f'inputs/parents/{advice_step:03d}/conclusion.json':
+                view['relation']='consultation_advice'
+                fields=(('scientific_result',1536),)
+        for key,capacity in fields:
+            text=payload.get(key)
+            if isinstance(text,str):
+                view[key]=text.encode()[:capacity].decode('utf-8',errors='ignore')
+                if view[key]!=text:view[key+'_truncated']=True
         view['limitations'],view['limitations_omitted_count']=_whole_limitations(payload['limitations'],byte_limit=limitation_bytes)
         member=source['member']
         view['history_alias']='inputs/history/'+str(Path(member['navigation']['path']).parent/'science.json')

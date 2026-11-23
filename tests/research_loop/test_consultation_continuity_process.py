@@ -12,7 +12,7 @@ import sys
 
 import pytest
 
-from scidiscovery.research_loop import backends, budget_notice, continuation, contracts as c
+from scidiscovery.research_loop import backends, budget_notice, continuation, contracts as c, native
 from test_consultation_continuity import PROFILE, original
 from test_native_app_server import started
 
@@ -57,14 +57,15 @@ else:
 
 
 def invoke(backend, profile, work, home, *, thread, turn, tokens, compactions,
-           session=None, context_state=None, reported_cwd=None):
+           session=None, context_state=None, reported_cwd=None,
+           prompt='Current task and independent advice',instruction='Current consultation role instructions'):
     """Submit once through the actual adapter, and consume its public events."""
     (work/'work').mkdir(parents=True)
     schema=work/'schema.json';schema.write_text('{}')
     pending=work/'pending.json'
     meter=backend.meter(home,work,session=session,context_state=context_state)
     backend.configure_observation(meter,work,0,thread,dict(status='available'),required=True)
-    args=backend.launch(profile,work,pending,schema,'Current consultation role instructions')
+    args=backend.launch(profile,work,pending,schema,instruction)
     if session is not None:
         args,_=backend.resume(args,profile,work,pending,schema,session)
     # Reuse the app-server fixture's effective launch receipt. The parent later
@@ -82,7 +83,7 @@ def invoke(backend, profile, work, home, *, thread, turn, tokens, compactions,
     process=subprocess.Popen(backend.transport_args(args),cwd=work,env=environment,
         stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
     try:
-        output,errors=process.communicate(backend.request('Current task and independent advice',
+        output,errors=process.communicate(backend.request(prompt,
             response_schema={}),timeout=8)
     finally:
         try:os.killpg(process.pid,signal.SIGTERM)
@@ -127,9 +128,16 @@ def test_consultation_successor_resumes_only_requester_with_current_workspace(tm
     assert consumed['session']==session and consumed['worker_context_state']==state
     assert consumed['worker_continuation']['mode']=='resume_requested'
     delta=dict(input_tokens=7,cached_input_tokens=2,output_tokens=3)
+    observation_text='The fitted residual grows past the second measurement.'
+    task=dict(parents=[dict(role='A',relation='consultation_advice',
+        conclusion='inputs/parents/002/conclusion.json',scientific_result=observation_text,
+        limitations=['Only two samples.'])])
+    prompt,instruction,_=native.render_scientific_request(dict(job,scientific_response_fields=[],
+        handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3),task,plan,
+        backend_name=backend.name,instruction_transport=backend.instruction_transport)
     result=invoke(backend,PROFILE,work,home,thread=session['thread_id'],turn='successor-turn',
         tokens=delta,compactions=1,session=consumed['session'],context_state=consumed['worker_context_state'],
-        reported_cwd=source if reply=='source-workspace' else None)
+        reported_cwd=source if reply=='source-workspace' else None,prompt=prompt,instruction=instruction)
     methods=[row['method'] for row in result['requests']]
     assert methods[:3]==['initialize','initialized','thread/resume']
     request=result['requests'][2]['params']
@@ -137,7 +145,7 @@ def test_consultation_successor_resumes_only_requester_with_current_workspace(tm
     assert request['cwd']==str(work) and request['model']==PROFILE['model']
     assert request['sandbox']=='workspace-write' and request['approvalPolicy']=='never'
     assert request['serviceTier']==PROFILE['service_tier']
-    assert request['developerInstructions']=='Current consultation role instructions'
+    assert request['developerInstructions']==instruction and observation_text not in instruction
     assert result['launch']['cwd']==str(work) and result['launch']['home']==str(home)
     assert result['launch']['argv'][0:2]==['-C',str(work)]
     assert 'sandbox_workspace_write={"writable_roots"=[],"exclude_tmpdir_env_var"=false,"exclude_slash_tmp"=false,"network_access"=false}' in result['launch']['argv']
@@ -159,6 +167,9 @@ def test_consultation_successor_resumes_only_requester_with_current_workspace(tm
         assert result['code']==0,result['errors']
         assert methods==['initialize','initialized','thread/resume','turn/start']
         turn_request=result['requests'][3]['params']
+        turn_text=''.join(item['text'] for item in turn_request['input'] if item['type']=='text')
+        assert turn_text.count(observation_text)==1 and 'Only two samples.' in turn_text
+        assert 'inputs/parents/002/conclusion.json' in turn_text
         assert turn_request['threadId']=='original-worker'
         assert turn_request['effort']==PROFILE['reasoning_effort']
         assert turn_request['model']==PROFILE['model'] and turn_request['serviceTier']==PROFILE['service_tier']
