@@ -194,6 +194,10 @@ _REQUEST_ERRORS = {
 def present(error, root, *, context='', settings=None, record_diagnostic=False, reference=''):
     href = {'configuration': '/new', 'load-config': '/new', 'open': '/instances', 'budget': '/#budget',
         'translation': '/reading', 'control': '/operations'}.get(context, '/')
+    from .budget import LedgerReadBusy
+    if isinstance(error, LedgerReadBusy):
+        return Problem(503, '研究状态正在更新', '当前保存状态正在发布，本次读取尚未完成。',
+            '稍后重试读取状态。', href=href, code='status_busy')
     if isinstance(error, BrowserAccessDenied):
         return Problem(403, '浏览会话已失效或入口无效', '未能验证本次本地浏览会话。',
             '回到启动工作台的终端，打开本次输出的 management_url 完整链接，并允许本地 Cookie。', code='browser_session_invalid')

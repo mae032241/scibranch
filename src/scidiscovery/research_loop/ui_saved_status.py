@@ -83,6 +83,11 @@ def attempts(root, step):
 
 
 def used_steps(root, numbers=None, events=None):
+    with budget.ledger_reader(root):
+        return _used_steps(root, numbers, events)
+
+
+def _used_steps(root, numbers=None, events=None):
     from . import fork_runtime
     if fork_runtime.is_fork(root):
         return budget.used_steps(root)
@@ -97,7 +102,14 @@ def used_steps(root, numbers=None, events=None):
 
 def final_return(root, events=None):
     """Select a return belonging to the saved active FINAL cycle only."""
-    events = events if events is not None else [c.read(path) for path in sorted((root / 'control-ledger').glob('*.json'))]
+    if events is not None:
+        return _final_return(events)
+    with budget.ledger_reader(root):
+        events = [c.read(path) for path in sorted((root / 'control-ledger').glob('*.json'))]
+        return _final_return(events)
+
+
+def _final_return(events):
     active = None
     for event in events:
         if event['kind'] == 'closeout_begin':
@@ -524,8 +536,13 @@ def _correction(root):
 
 
 def closeout(root, events=None, numbers=None):
-    events = events if events is not None else [c.read(path) for path in sorted((root / 'control-ledger').glob('*.json'))]
-    numbers = steps(root) if numbers is None else numbers
+    with budget.ledger_reader(root):
+        events = events if events is not None else [c.read(path) for path in sorted((root / 'control-ledger').glob('*.json'))]
+        numbers = steps(root) if numbers is None else numbers
+        return _closeout(root, events, numbers)
+
+
+def _closeout(root, events, numbers, *, used=None):
     begin, actions, outcomes = None, [], {}
     for event in events:
         if event['kind'] == 'closeout_begin':
@@ -551,7 +568,7 @@ def closeout(root, events=None, numbers=None):
         last['action_kind'] == 'submit' and outcome.get('status') == 'confirmed')
     completed = [step for step in numbers if step >= begin['first_step']
         and (root / 'native-evidence' / f'{step:03d}' / 'result-identity.json').exists()]
-    final = final_return(root, events)
+    final = _final_return(events)
     final_steps = {final['step']} if final is not None else set()
     status = 'final_a_completed' if any(step in final_steps for step in completed) else 'closeout_pending'
     if begin['mode'] == 'export_only':
@@ -563,7 +580,7 @@ def closeout(root, events=None, numbers=None):
             else 'delivery_' + outcome.get('status', 'unknown'))
     value = dict(status=status, last_confirmed=confirmed[-1] if confirmed else None,
         current_actual='unknown' if unresolved or pending else (confirmed[-1] if confirmed else None),
-        goal_completion='not_asserted', used_steps=used_steps(root, numbers, events), source_cutoff=begin['source_cutoff'],
+        goal_completion='not_asserted', used_steps=_used_steps(root, numbers, events) if used is None else used, source_cutoff=begin['source_cutoff'],
         mode=begin['mode'], authorization_step=begin.get('authorization_step'))
     # The active accepted cycle owns the scientific source.  A direct delivery
     # keeps its ordinary A author; it does not create a FINAL job at first_step.
@@ -585,11 +602,12 @@ def closeout(root, events=None, numbers=None):
 
 def result(root):
     """Load one saved result selection without rebuilding scientific history."""
-    events = [c.read(path) for path in sorted((root / 'control-ledger').glob('*.json'))]
-    numbers = visible_steps(root)
-    closeout_value = closeout(root, events, numbers)
-    return dict(closeout=closeout_value, result_step=(closeout_value or {}).get('result_step'),
-        latest_step=max(numbers, default=0))
+    with budget.ledger_reader(root):
+        events = [c.read(path) for path in sorted((root / 'control-ledger').glob('*.json'))]
+        numbers = visible_steps(root)
+        closeout_value = _closeout(root, events, numbers)
+        return dict(closeout=closeout_value, result_step=(closeout_value or {}).get('result_step'),
+            latest_step=max(numbers, default=0))
 
 
 
@@ -680,11 +698,16 @@ def portfolio_metrics_from_head(head, usage_value, budget_value):
 
 def portfolio_metrics(root, numbers, usage_value, budget_value, *, memo=None):
     """Load the current saved head once; historical steps are not a UI input."""
-    try:
-        head = _saved_read(root / 'host-history/accepted-budget/head.json', memo)
-    except (OSError, ValueError, UnicodeError):
-        head = None
+    with budget.ledger_reader(root):
+        head = _portfolio_head(root, memo)
     return portfolio_metrics_from_head(head, usage_value, budget_value)
+
+
+def _portfolio_head(root, memo):
+    try:
+        return _saved_read(root / 'host-history/accepted-budget/head.json', memo)
+    except (OSError, ValueError, UnicodeError):
+        return None
 
 def status(root, *, after=0, limit=None, memo=None, wait_sources=None):
     settings = display.settings(root)
@@ -694,30 +717,37 @@ def status(root, *, after=0, limit=None, memo=None, wait_sources=None):
 
 def status_from_settings(root, *, settings, after=0, limit=None, memo=None, wait_sources=None):
     """Read saved status using settings already acquired by the operation owner."""
-    numbers = steps(root)
-    paths = sorted((root / 'control-ledger').glob('*.json'))
-    events = [_saved_read(path, memo if index < len(paths) - 1 else None) for index, path in enumerate(paths)]
-    from . import fork_runtime, fork_sources, originals
-    manifest = fork_sources.validate_manifest(root) if fork_runtime.is_fork(root) else None
-    inherited = {row['step']: row for row in manifest['prefix_entries']} if manifest else {}
-    visible = sorted(set(numbers) | set(inherited))
-    selected = [step for step in visible if step > after]
-    if limit is not None:
-        selected = selected[:limit]
-    jobs={step:c.read(root/'jobs'/f'{step:03d}.json') for step in selected if step in numbers}
+    # Only the local control selection must share the publication boundary.
+    # Native diagnostics and execution observations remain independently live.
+    with budget.ledger_reader(root):
+        numbers = steps(root)
+        paths = sorted((root / 'control-ledger').glob('*.json'))
+        events = [_saved_read(path, memo if index < len(paths) - 1 else None) for index, path in enumerate(paths)]
+        from . import fork_runtime, fork_sources, originals
+        manifest = fork_sources.validate_manifest(root) if fork_runtime.is_fork(root) else None
+        inherited = {row['step']: row for row in manifest['prefix_entries']} if manifest else {}
+        visible = sorted(set(numbers) | set(inherited))
+        selected = [step for step in visible if step > after]
+        if limit is not None:
+            selected = selected[:limit]
+        jobs = {step: c.read(root / 'jobs' / f'{step:03d}.json') for step in selected if step in numbers}
+        used = _used_steps(root, numbers, events)
+        closeout_value = _closeout(root, events, numbers, used=used)
+        budget_value = _budget(root, settings, events)
+        head = _portfolio_head(root, memo)
+        paused = (root / 'pause.request').exists()
     nodes = [_node(root, step, jobs[step], memo, wait_sources=wait_sources) if step in numbers else
         dict(step=step, role=originals.source_job(originals.node(root, step))['role'],
              state='seal_present_unverified', inherited=True) for step in selected]
     last = selected[-1] if selected else after
-    usage_value=_usage(root,numbers,memo);budget_value=_budget(root,settings,events)
+    usage_value = _usage(root, numbers, memo)
     executions=_live_executions(root,jobs.get(numbers[-1]) if numbers else None)
-    closeout_value = closeout(root, events, numbers)
-    return dict(portfolio_metrics=portfolio_metrics(root,numbers,usage_value,budget_value,memo=memo),instance=str(root), goal_id=settings['goal_id'], objective=settings['objective'],
-        paused=(root / 'pause.request').exists(), nodes=nodes, usage=usage_value,live_executions=executions,
+    return dict(portfolio_metrics=portfolio_metrics_from_head(head, usage_value, budget_value),instance=str(root), goal_id=settings['goal_id'], objective=settings['objective'],
+        paused=paused, nodes=nodes, usage=usage_value,live_executions=executions,
         budget=budget_value, correction=_correction(root), closeout=closeout_value,
         result_step=(closeout_value or {}).get('result_step'),
         closeout_preparation=None, goal_completion='not_asserted', after=after,
-        used_steps=used_steps(root, numbers, events),
+        used_steps=used,
         **(dict(fork=dict(inherited_costs=manifest.get('inherited_costs',
             dict(status='unknown', reason='Exact cut costs are not reconstructed')))) if manifest else {}),
         next_after=last if any(step > last for step in visible) else None)

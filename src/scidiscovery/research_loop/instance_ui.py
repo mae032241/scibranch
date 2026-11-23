@@ -339,8 +339,12 @@ class InstanceUI:
 
     def _failure(self, error):
         problem = self._problem(error)
-        return dict(error=dict(kind=problem.title, message=problem.cause + ' ' + problem.hint
+        value = dict(error=dict(kind=problem.title, message=problem.cause + ' ' + problem.hint
             + (' 错误编号：' + problem.reference if problem.reference else '')))
+        from .budget import LedgerReadBusy
+        if isinstance(error, LedgerReadBusy):
+            value['error'].update(status=problem.status, code=problem.code, retryable=True)
+        return value
 
     def _guarded(self, function, *args, clean=None, **options):
         try:

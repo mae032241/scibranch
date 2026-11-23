@@ -534,6 +534,59 @@ def test_final_status_read_does_not_accept_busy_as_completion(entry, monkeypatch
 
 
 @pytest.mark.process_e2e
+@pytest.mark.skipif(sys.platform != 'linux', reason='Linux subreaper contract')
+@pytest.mark.parametrize('outcome, expected_reads', [('fresh', 2), ('busy', 3), ('error', 1)])
+def test_final_status_retries_only_busy_and_requires_fresh_delivery(
+        entry, monkeypatch, tmp_path, outcome, expected_reads):
+    agent, environment, events = _fake_agent(entry, monkeypatch, tmp_path)
+    context = types.SimpleNamespace()
+    progress = dict(usage=dict(input_tokens=20, cached_input_tokens=10, output_tokens=5))
+    original_command = entry._command
+    original_cleanup = agent._cleanup
+    progress_reads, final_reads = [], []
+    cleaning = False
+
+    async def command(argv, **kwargs):
+        if argv[:len(agent.scid_argv)+1] == [*agent.scid_argv, 'status'] and not cleaning:
+            if agent._runner.returncode is None:
+                progress_reads.append(kwargs['timeout'])
+                return json.dumps(progress)
+            final_reads.append(kwargs['timeout'])
+            if outcome != 'fresh' or len(final_reads) == 1:
+                retained = json.loads((agent.private_root/'final-status.json').read_text())
+                assert retained == progress
+                assert context.n_input_tokens == 20
+                code = 'ledger_integrity_error' if outcome == 'error' else 'status_busy'
+                raise entry._HostCommandError(1, json.dumps(dict(status='error', code=code)), '')
+        return await original_command(argv, **kwargs)
+
+    async def cleanup(*args):
+        nonlocal cleaning
+        cleaning = True
+        await original_cleanup(*args)
+
+    monkeypatch.setattr(entry, '_command', command)
+    monkeypatch.setattr(agent, '_cleanup', cleanup)
+    if outcome == 'fresh':
+        asyncio.run(agent.run('original task instruction', environment, context))
+        assert events == [b'def predict(x): return x\n']
+        assert context.n_input_tokens == 100
+        retained = json.loads((agent.private_root/'final-status.json').read_text())
+        assert retained['closeout']['status'] == 'delivery_confirmed'
+    else:
+        expected_error = entry._StatusBusy if outcome == 'busy' else RuntimeError
+        with pytest.raises(expected_error) as caught:
+            asyncio.run(agent.run('original task instruction', environment, context))
+        assert isinstance(caught.value, entry._StatusBusy) is (outcome == 'busy')
+        assert events == ['container-stopped']
+    assert progress_reads
+    assert len(final_reads) == expected_reads
+    assert all(0 < seconds <= 15 for seconds in final_reads)
+    assert final_reads == sorted(final_reads, reverse=True)
+    assert (agent.private_root/'status-command-error.json').exists() is (outcome == 'error')
+
+
+@pytest.mark.process_e2e
 @pytest.mark.skipif(sys.platform != 'linux', reason='Linux boot clock contract')
 def test_split_wall_starts_before_download_and_ignores_epoch_jump(entry, monkeypatch, tmp_path):
     agent, environment, events = _fake_agent(entry, monkeypatch, tmp_path)

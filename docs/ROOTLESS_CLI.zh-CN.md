@@ -1096,6 +1096,8 @@ scid-research continue --root /absolute/path/new-instance
 `status` 区分 `prepared / running / native_not_submitted / native_outcome_unsealed / seal_present_unverified / unknown`；
 账本正在发布时，`status` 以退出码 1 和 JSON 错误码 `status_busy` 返回，调用方可重试查询。
 Harbor 轮询遇到该错误码时保留上一次状态，按原间隔继续监控。
+Harbor 清理后的最后一次查询遇到该错误时，在原时限内最多查询三次。只有新读到的状态可用于确认交付。
+工作台读取账本和已接受状态时也使用同一读取边界。发布期间页面提示稍后重试，直接状态错误返回 `503` 和 `status_busy`。
 封存存在仍需 `run` 验证。原生成功但封存失败只重试封存；执行身份丢失、失败或缺量仍不自动重放。
 实际模型提交前再查预算；已确证未提交时记录 `native_not_submitted` 和零用量。
 控制层保留该节点及原意图；预算修订或重试不自动删除这些记录。普通 reentry 或 automatic recovery 已接受意图、尚无任何执行回执时，恢复沿用同一 attempt；已有执行回执则核对原调用，不另起替代调用。

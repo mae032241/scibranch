@@ -2770,3 +2770,80 @@ def test_saved_wait_single_producer_keeps_private_paths_out_of_status(tmp_path, 
     assert reads == [record] and set(sources) == {1}
     execution_wait_monitor.observe_acquired(root, 1, sources[1])
     assert reads == [record] and str(call / 'accepted.json') not in json.dumps(view)
+
+
+@pytest.mark.parametrize('operation', ['status', 'status_from_settings', 'closeout', 'result',
+    'used_steps', 'final_return', 'portfolio_metrics'])
+def test_saved_control_readers_report_busy_before_reading_partial_publication(tmp_path, monkeypatch, operation):
+    from scidiscovery.research_loop import budget, contracts as c, ui_saved_status as saved
+    root, key = prepare(tmp_path, enabled=False)
+    c.build_job(root, 1, 'H', [])
+    settings = c.read(root / 'settings.json')
+    readers = dict(status=lambda: saved.status(root),
+        status_from_settings=lambda: saved.status_from_settings(root, settings=settings),
+        closeout=lambda: saved.closeout(root), result=lambda: saved.result(root),
+        used_steps=lambda: saved.used_steps(root), final_return=lambda: saved.final_return(root),
+        portfolio_metrics=lambda: saved.portfolio_metrics(root, [1], {}, {}))
+    original_read = c.read
+    def read(path):
+        assert path.parent != root / 'control-ledger'
+        assert path != root / 'host-history/accepted-budget/head.json'
+        return original_read(path)
+    monkeypatch.setattr(c, 'read', read)
+    with budget._ledger_writer(root):
+        with pytest.raises(budget.LedgerReadBusy):
+            readers[operation]()
+    monkeypatch.setattr(c, 'read', original_read)
+    readers[operation]()
+
+
+def test_saved_status_uses_one_control_pass_and_releases_before_live_observation(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from scidiscovery.research_loop import budget, contracts as c, ui_saved_status as saved
+    root, key = prepare(tmp_path, enabled=False)
+    c.build_job(root, 1, 'H', [])
+    budget.amend(root, max_tokens=54321, max_seconds=7654, max_steps=9,
+        authorization_note='Keep the exact saved display ceilings',
+        authorization_statement='Allow nine research nodes')
+    paths = sorted((root / 'control-ledger').glob('*.json'))
+    originals = {path: path.read_bytes() for path in paths}
+    reads, gates = [], []
+    original_read, original_reader = c.read, budget.ledger_reader
+    def read(path):
+        if path in paths or path == root / 'host-history/accepted-budget/head.json':
+            reads.append(path)
+        return original_read(path)
+    @contextmanager
+    def reader(selected):
+        gates.append(selected)
+        with original_reader(selected):
+            yield
+    def live(selected, job):
+        # Live diagnostics may advance independently after the saved control cut.
+        with budget._ledger_writer(selected):
+            return dict(coverage='observed', calls=[], counts={})
+    monkeypatch.setattr(c, 'read', read)
+    monkeypatch.setattr(budget, 'ledger_reader', reader)
+    monkeypatch.setattr(saved, '_live_executions', live)
+    snapshot = saved.status(root)
+    assert gates == [root]
+    assert all(reads.count(path) == 1 for path in paths)
+    assert reads.count(root / 'host-history/accepted-budget/head.json') <= 1
+    assert snapshot['budget']['max_tokens'] == 54321 and snapshot['budget']['max_steps'] == 9
+    assert snapshot['budget']['ledger_events'] == len(paths) and snapshot['used_steps'] == 1
+    assert snapshot['live_executions']['coverage'] == 'observed'
+    assert all(path.read_bytes() == value for path, value in originals.items())
+
+
+def test_ledger_busy_is_retryable_ui_failure_without_private_diagnostic(tmp_path):
+    import json
+    from scidiscovery.research_loop import budget
+    root, key = prepare(tmp_path, enabled=False)
+    ui = InstanceUI(root, secret_file=key)
+    error = budget.LedgerReadBusy()
+    failure = ui._failure(error)['error']
+    assert failure['status'] == 503 and failure['code'] == 'status_busy' and failure['retryable'] is True
+    status, body, headers = ui._error_response(error, '/api/status', json_response=True, record=True)
+    assert status == 503 and json.loads(body)['error']['code'] == 'status_busy'
+    assert not (root / '.scid-ui/errors').exists()
+    ui.translation.close()
