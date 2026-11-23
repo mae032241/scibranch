@@ -113,7 +113,23 @@ if config.get('output_repair_probe') and role=='W':
  else:
   assert retained_config.read_bytes()==original_config.read_bytes()
   assert '\nExecution: ' not in prompt
-  assert not has_experiment_tool
+  assert has_experiment_tool is transport_resume
+  if has_experiment_tool:
+   from scidiscovery.research_loop import experiment_tool
+   server=wire_config['mcp_servers']['scid_experiment'] if app_server else None
+   if server is None:
+    import tomllib
+    server=tomllib.loads(next(arg for arg in args if arg.startswith('mcp_servers.scid_experiment=')))['mcp_servers']['scid_experiment']
+   assert '--output-repair' in server['args'] and '--launcher' not in server['args']
+   messages=[dict(jsonrpc='2.0',id=1,method='tools/list'),dict(jsonrpc='2.0',id=2,
+    method='tools/call',params=dict(name='exp',arguments=dict(arguments=['run','--script','code/must-not-run.py'])))]
+   import subprocess
+   reply=subprocess.run([server['command'],*server['args']],input=''.join(json.dumps(row)+'\n' for row in messages),
+    capture_output=True,text=True,check=True,timeout=10,env=dict(os.environ,**server.get('env',{})))
+   rows=[json.loads(line) for line in reply.stdout.splitlines()]
+   assert rows[0]['result']['tools']==[experiment_tool.TOOL]
+   receipt=json.loads(rows[1]['result']['content'][0]['text'])
+   assert receipt['status']=='known_not_started' and receipt['reason']=='output_repair_only'
   (work/'work/output-repair-retained.json').write_text(json.dumps(dict(
    config=json.loads(retained_config.read_text()),
    original_output=(work/'work/completed-observation').read_text())))
@@ -280,7 +296,7 @@ elif role=='W':
     elif config['fault']=='completed-caller-blocked':
      payload['mechanism_findings'].append(dict(mechanism='h001.m2',basis='blocked',finding='The command options were refused before this required observation started.'))
     else:payload['stage_intent']='decision'
- if config.get('output_repair_probe') and not completed_work and not resume and not config['fault'].startswith('nomination-layout'):payload.pop('summary')
+ if config.get('output_repair_probe') and not completed_work and not resume and not config['fault'].startswith('nomination-layout'):payload.pop('stage_intent')
 else:
  assert role=='A'
  payload.update(next_action='finish',route_reason='The measured scientific objective remains unresolved.',
@@ -512,7 +528,7 @@ def test_default_cli_automatic_work_repair_uses_existing_allowance_and_seals(tmp
     assert {path:path.read_bytes() for path in configuration}==configuration
 
 
-def test_output_repair_retains_original_client_and_outputs_without_execution_attachment(
+def test_output_repair_retains_original_tool_and_outputs_without_execution_attachment(
         tmp_path,execution_registry):
     root,_,env=prepare_cli(tmp_path,fault='missing',output_repair_probe=True)
     result=cli(root,'run',env=env)
@@ -522,6 +538,8 @@ def test_output_repair_retains_original_client_and_outputs_without_execution_att
     assert not experiment_client.supports_same_turn_wait(c.read(chain[0]/'experiment-config.json')['execution_interface'])
     assert 'output_repair' in c.read(chain[1]/'native-intent.json')
     assert not (chain[1]/'experiment-config.json').exists()
+    assert not (chain[1]/'native-execution-permissions.json').exists()
+    assert c.native_outcome(chain[1])['managed_experiment_tool']==c.native_outcome(chain[0])['managed_experiment_tool']
     retained=c.read(work/'work/output-repair-retained.json')
     assert retained['original_output']=='one retained observation'
     assert retained['config']==c.read(work/'work/original-experiment-config.json')

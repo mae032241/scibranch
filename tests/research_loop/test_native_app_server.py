@@ -674,6 +674,27 @@ def test_exec_argv_translation_preserves_frozen_native_configs(tmp_path):
     with pytest.raises(ValueError,match='Unsupported'):rpc.invocation([*argv[:-1],'--unknown',argv[-1]])
 
 
+@pytest.mark.parametrize('repair',[False,True])
+def test_experiment_approval_is_scoped_to_the_registered_tool(tmp_path,repair):
+    backend=backends.Codex(dict(native_launcher_argv=['codex'],native_options=dict(
+        workspace='workspace-write',network=False,web='disabled',subagents=False)))
+    args=backend.launch(dict(model='fixture'),tmp_path,tmp_path/'result',tmp_path/'schema','Frozen role')
+    args=(backend.output_repair_experiment_tool(args) if repair else
+        backend.experiment_tool_path(args,'/task/bin',launcher='/task/bin/exp'))
+    d=rpc.invocation(args)
+    server=d['config']['mcp_servers']['scid_experiment']
+    assert server['tools']==dict(exp=dict(approval_mode='approve'))
+    assert '--output-repair' in server['args'] if repair else '--launcher' in server['args']
+    assert d['config']['approval_policy']=='never'
+    assert rpc.Transport(d,emit=None,send=None)._thread_params()['approvalPolicy']=='never'
+
+    args[2:2]=['-c','mcp_servers.scid_experiment.tools.exp.approval_mode="approve"',
+        '-c','mcp_servers.scid_experiment_extra.enabled=false']
+    metadata=backend.hook_inventory_args(args,tmp_path)
+    assert all(not value.startswith(('mcp_servers.scid_experiment=','mcp_servers.scid_experiment.')) for value in metadata)
+    assert 'mcp_servers.scid_experiment_extra.enabled=false' in metadata and 'approval_policy="never"' in metadata
+
+
 @pytest.mark.parametrize('resumed',[None,'original-thread'])
 @pytest.mark.parametrize('qualified',[False,True])
 def test_only_qualified_hook_bypass_is_forwarded_to_native_thread_config(tmp_path,resumed,qualified):
@@ -684,6 +705,60 @@ def test_only_qualified_hook_bypass_is_forwarded_to_native_thread_config(tmp_pat
     else:assert 'config' not in params
     assert params.get('threadId')==resumed
     if resumed:assert params['excludeTurns'] is True
+
+
+@pytest.mark.parametrize('route,delta',[
+    ('output_repair','repair-scope'),('work_repair','repair-scope'),
+    ('execution_wake','wake-receipt'),('automatic_recovery','previous_consumed_observed_tokens'),
+    ('operator_resume','Operator explicitly continued'),('fragment','follow stage_response'),
+    ('worker_continuation','inputs/parents/002/conclusion.json'),('author_closeout','Author-only closeout')])
+def test_codex_same_thread_role_bytes_and_current_turn_scope(tmp_path,route,delta):
+    from scidiscovery.research_loop import contracts as c,native
+    backend=backends.Codex(dict(native_launcher_argv=['codex'],native_options=dict(
+        workspace='workspace-write',network=False,web='disabled',subagents=False)))
+    def requests(step,intent,**context):
+        work=tmp_path/f'{step:03d}'
+        job=dict(role='W',step=step,advisory_scope_version=1,research_strategy_version=3,optional_worker_summary=True,
+            native_role_instruction='Frozen W role',goal_text='Assigned objective',
+            global_materials=[dict(path='inputs/global/goal.md')],history=dict(view=dict(
+                implementation_options=[dict(id=f'I{step:03d}')])))
+        task=dict(c.response_instructions(job),**{'global':dict(objective='inputs/global/goal.md')})
+        prompt,instruction,schema=native.render_scientific_request(job,task,intent,backend_name='codex',
+            instruction_transport=backend.instruction_transport,**context)
+        schema_path=tmp_path/'schema.json'
+        schema_path.write_text(json.dumps(schema))
+        args=backend.launch(dict(model='fixture'),work,work/'result',schema_path,instruction)
+        if intent:args,_=backend.resume(args,dict(model='fixture'),work,work/'result',schema_path,dict(thread_id='thread-one'))
+        declaration=rpc.invocation(args)
+        assert declaration['config']['developer_instructions']==instruction
+        assert declaration['command'].count('developer_instructions='+json.dumps(instruction))==1
+        sent=[]
+        transport=rpc.Transport(declaration,emit=lambda event:None,send=sent.append)
+        transport.receive(dict(id=1,result={}),prompt)
+        transport.receive(started(declaration),prompt)
+        _,thread,turn=sent
+        assert thread['method']==('thread/resume' if intent else 'thread/start')
+        assert thread['params']['cwd']==str(work) and thread['params']['approvalPolicy']=='never'
+        assert thread['params']['developerInstructions']==instruction
+        assert turn['method']=='turn/start' and turn['params']['input']==[dict(type='text',text=prompt)]
+        return instruction,prompt
+
+    original,first=requests(1,{})
+    assert 'w001.' in first and 'I001' in first and 'research_memory' in first
+    assert 'w001.' not in original and 'I001' not in original
+    intent=dict(context_mode='same_context',continuation_kind=route)
+    context={}
+    if route in ('output_repair','work_repair'):intent[route]=dict(code='layout',diagnostic=delta)
+    if route=='execution_wake':intent[route]=dict(call_id='original');context['wake_results']=dict(id=delta)
+    if route=='automatic_recovery':context['remaining']=dict(previous_consumed_observed_tokens=123)
+    if route=='worker_continuation':intent[route]=dict(mode='resume_requested',requester_step=1,advice_step=2)
+    if route=='author_closeout':context['author']=dict(facts='work/author-facts.json',limits={})
+    resumed,prompt=requests(3 if route=='worker_continuation' else 1,intent,**context)
+    assert resumed==original and delta in prompt
+    assert 'Assigned objective' not in prompt and 'Frozen W role' not in prompt and 'research_memory' not in prompt
+    if route=='worker_continuation':
+        assert 'w003.' in prompt and 'I003' in prompt and 'w001.' not in prompt and 'I001' not in prompt
+    if route=='author_closeout':assert 'stage_intent:decision' in prompt and 'stage_intent:continue' not in prompt
 
 
 def terminal_receipt(text):

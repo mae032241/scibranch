@@ -1552,8 +1552,9 @@ def load_records_from_source_facts(root, sources, *, source_facts, write_cache=T
         paths = list(dict.fromkeys([*preferred, *ordered]))
         entries = [dict(path=handle(ordered[name])) for name in paths if len(handle(ordered[name])) <= 512][:16]
         limitations = payload['limitations']
-        view = dict(step=step, role=job['role'], summary=payload['summary'][:512],
-            summary_omitted_chars=max(0, len(payload['summary']) - 512),
+        summary = c.result_summary(payload)
+        view = dict(step=step, role=job['role'], summary=summary[:512],
+            summary_omitted_chars=max(0, len(summary) - 512),
             limitations=[value[:256] for value in limitations[:4]],
             limitations_omitted_count=max(0, len(limitations) - 4),
             limitations_omitted_chars=sum(max(0, len(value) - 256) for value in limitations[:4]),

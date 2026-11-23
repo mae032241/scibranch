@@ -887,7 +887,7 @@ def _finish(root, settings, status, completed, last, *, reason=None, next_role=N
         result['current_actual'] = 'unknown' if state['unresolved_operations'] or pending else confirmed[-1] if confirmed else None
     if last is not None:
         result.update(role=last["role"], scientific_route=last.get("next_action", ""),
-            route_reason=last.get("route_reason", ""), summary=last["summary"],
+            route_reason=last.get("route_reason", ""), summary=contracts.result_summary(last),
             limitations=last["limitations"],
             scientific_output_path=str(execution.raw(root, completed)))
         control = contracts.read(_record(root, completed) / 'result-identity.json').get('control_outcome')

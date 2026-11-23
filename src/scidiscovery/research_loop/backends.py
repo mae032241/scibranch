@@ -44,6 +44,10 @@ class Backend(ABC):
         """Optional blocking transport; it adds no scientific operation."""
         return None
 
+    def output_repair_experiment_tool(self, args):
+        """Retain an original tool's metadata without an execution client."""
+        return args
+
     def subagent_capability(self):
         """Optional native capability; older providers remain unsupported."""
         return dict(status='unsupported', reason='native_subagents_unsupported')
@@ -935,16 +939,27 @@ class Codex(Backend):
         if not self.standard and self.options is None:return args
         position=len(self.launcher)+1
         extra=['-c','shell_environment_policy.set.PATH='+json.dumps(path)]
-        if launcher is not None and self.standard:
+        if launcher is not None:
+            args=self._experiment_tool_registration(args, launcher=launcher)
+        return [*args[:position],*extra,*args[position:]]
+
+    def _experiment_tool_registration(self, args, *, launcher=None, output_repair=False):
+        if self.standard:
             from . import shared_input_views
             command=shared_input_views.experiment_python_command('scidiscovery.research_loop.experiment_tool')
-            server=dict(command=command[0],args=[*command[1:],'--launcher',str(launcher)],
-                env=shared_input_views.experiment_python_environment())
+            mode=['--output-repair'] if output_repair else ['--launcher',str(launcher)]
+            server=dict(command=command[0],args=[*command[1:],*mode],
+                env=shared_input_views.experiment_python_environment(),
+                tools=dict(exp=dict(approval_mode='approve')))
             # The common native permission encoder intentionally accepts no
             # numbers; these are fixed transport bounds, not native grants.
             definition=_toml(server)[:-1]+', startup_timeout_sec=10.0, tool_timeout_sec=360}'
-            extra.extend(['-c','mcp_servers.scid_experiment='+definition])
-        return [*args[:position],*extra,*args[position:]]
+            position=len(self.launcher)+1
+            return [*args[:position],'-c','mcp_servers.scid_experiment='+definition,*args[position:]]
+        return args
+
+    def output_repair_experiment_tool(self, args):
+        return self._experiment_tool_registration(args, output_repair=True)
 
     def experiment_tool(self):
         return dict(server='scid_experiment',tool='exp') if self.standard else None
@@ -1004,7 +1019,10 @@ class Codex(Backend):
             raise ValueError('Native hook inventory requires declared standard Codex')
         configs=[]
         for index,item in enumerate(args[:-1]):
-            if item=='-c' and not args[index+1].startswith('mcp_servers.scid_experiment='):
+            if item=='-c':
+                assignment=args[index+1].split('=',1)[0].strip()
+                if assignment=='mcp_servers.scid_experiment' or assignment.startswith('mcp_servers.scid_experiment.'):
+                    continue
                 configs.extend(['-c',args[index+1]])
         for flag,key in (('--sandbox','sandbox_mode'),('--model','model')):
             if flag in args:configs.extend(['-c',key+'='+json.dumps(args[args.index(flag)+1])])
@@ -1427,11 +1445,15 @@ class Codex(Backend):
         return profile
     @staticmethod
     def response_guidance(schema):
-        properties=schema['properties']
-        fields=[name for name,rule in properties.items() if rule.get('type')=='string' and 'enum' not in rule]
-        menu=['/'.join(fields)+':text','limitations:text[]']
-        menu.extend(name+':'+ '|'.join(rule['enum']) for name,rule in properties.items() if 'enum' in rule)
-        return '\nRequired: '+'; '.join(menu)
+        required=set(schema['required'])
+        groups={'Required':[],'Optional':[]}
+        for name,rule in schema['properties'].items():
+            kind=rule['type']
+            if 'enum' in rule:shape='|'.join(rule['enum'])
+            elif kind=='array':shape=rule['items']['type'].replace('string','text')+'[]'
+            else:shape='|'.join(kind if isinstance(kind,list) else [kind]).replace('string','text')
+            groups['Required' if name in required else 'Optional'].append(name+':'+shape)
+        return ''.join('\n'+label+': '+'; '.join(fields) for label,fields in groups.items() if fields)
     @staticmethod
     def compose_instructions(prompt,instruction,transport):
         return instruction+'\n'+prompt if transport=='prompt' else prompt

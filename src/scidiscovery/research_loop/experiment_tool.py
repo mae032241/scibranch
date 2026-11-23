@@ -41,7 +41,10 @@ def _unknown_receipt(reason, **facts):
         'Reconcile only a known original submission reference. Never replay an uncertain run.', **facts)
 
 
-def _call(launcher, params):
+def _call(launcher, params, *, output_repair=False):
+    if output_repair:
+        return _client_error('known_not_started', 'output_repair_only',
+            'Output repair permits original results only; no experiment client was started.')
     arguments = params.get('arguments')
     if (params.get('name') != TOOL['name'] or not isinstance(arguments, dict)
             or set(arguments) != {'arguments'} or not isinstance(arguments['arguments'], list)
@@ -80,7 +83,7 @@ def _call(launcher, params):
         **(dict(stderr_type=error_type) if error_type else dict(stderr_present=bool(stderr))))
 
 
-def serve(launcher, requests, responses):
+def serve(launcher, requests, responses, *, output_repair=False):
     """Reply on the same tool request after the bound client returns."""
     for raw in iter(lambda: requests.readline(MAX_FRAME_BYTES + 1), b''):
         if len(raw) > MAX_FRAME_BYTES:
@@ -105,7 +108,7 @@ def serve(launcher, requests, responses):
         elif method == 'tools/list':
             reply['result'] = dict(tools=[TOOL])
         elif method == 'tools/call':
-            reply['result'] = _call(launcher, params)
+            reply['result'] = _call(launcher, params, output_repair=output_repair)
         else:
             reply['error'] = dict(code=-32601, message='Unknown method')
         responses.write((json.dumps(reply, ensure_ascii=True, allow_nan=False) + '\n').encode())
@@ -114,8 +117,14 @@ def serve(launcher, requests, responses):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--launcher', type=Path, required=True)
-    launcher = parser.parse_args().launcher
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--launcher', type=Path)
+    mode.add_argument('--output-repair', action='store_true')
+    options = parser.parse_args()
+    if options.output_repair:
+        serve(None, sys.stdin.buffer, sys.stdout.buffer, output_repair=True)
+        return
+    launcher = options.launcher
     if (not launcher.is_absolute() or launcher.resolve() != launcher
             or launcher.parts[-3:] != ('work', '.task-bin', 'exp')):
         parser.error('expected the exact task experiment launcher')

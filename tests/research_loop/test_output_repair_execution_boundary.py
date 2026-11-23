@@ -5,8 +5,57 @@ from types import SimpleNamespace
 import pytest
 
 from scidiscovery.research_loop import (accepted_budget, budget, configuration_updates,
-    contracts as c, controller, execution, experiment_client, experiments)
+    backends, contracts as c, controller, execution, experiment_client, experiments, native)
 from execution_fixtures import execution_registry
+
+
+@pytest.mark.parametrize('changed_job,session,tool,legacy_registration,changed_outcome,expected',[
+    ({},dict(thread_id='original'),True,True,{},True),
+    ({},dict(thread_id='original'),True,False,dict(managed_experiment_tool=dict(server='scid_experiment',tool='exp')),True),
+    ({},dict(thread_id='original'),True,True,dict(managed_experiment_tool=None),False),
+    ({},dict(thread_id='fresh'),True,True,{},False),
+    ({},None,True,True,{},False),
+    ({},dict(thread_id='original'),False,True,{},False),
+    (dict(role='A'),dict(thread_id='original'),True,True,{},False),
+    (dict(experiment_mode='external'),dict(thread_id='original'),True,True,{},False),
+    (dict(worker_view_version=0),dict(thread_id='original'),True,True,{},False),
+    ({},dict(thread_id='original'),True,False,{},False),
+    ({},dict(thread_id='original'),True,True,dict(native_started=False),False),
+    ({},dict(thread_id='original'),True,True,dict(native_backend='protocol'),False),
+])
+def test_output_repair_tool_requires_original_same_thread_registration(
+        changed_job,session,tool,legacy_registration,changed_outcome,expected):
+    identity=dict(server='scid_experiment',tool='exp')
+    job=dict(dict(role='W',experiment_mode='local',worker_view_version=1),**changed_job)
+    outcome=dict(dict(native_started=True,native_backend='codex',thread_id='original'),**changed_outcome)
+    backend=backends.Codex(dict(native_launcher_argv=['codex']))
+    argv=(backend.experiment_tool_path(['codex','exec','-'],'/task/work/.task-bin',
+        launcher='/task/work/.task-bin/exp') if legacy_registration else None)
+    assert native._output_repair_tool(job,session,identity if tool else None,
+        outcome,legacy_argv=argv)==(identity if expected else None)
+
+
+def test_historical_repairs_without_registration_do_not_infer_an_older_tool():
+    job=dict(role='W',experiment_mode='local',worker_view_version=1)
+    identity=dict(server='scid_experiment',tool='exp')
+    outcome=dict(native_started=True,native_backend='codex',thread_id='original')
+    assert native._output_repair_tool(job,dict(thread_id='original'),identity,outcome) is None
+    assert native._output_repair_tool(job,dict(thread_id='original'),identity,outcome,
+        legacy_argv=['codex','exec','-c','mcp_servers.scid_experiment={enabled=false,args=["--launcher"]}']) is None
+
+
+def test_codex_repair_registration_has_no_executable_launcher_or_shell_path():
+    backend=backends.Codex(dict(native_launcher_argv=['codex']))
+    args=backend.output_repair_experiment_tool(['codex','exec','-'])
+    import tomllib
+    config=tomllib.loads(args[args.index('-c')+1])
+    assert set(config)=={'mcp_servers'}
+    server=config['mcp_servers']['scid_experiment']
+    assert server['args'][-1]=='--output-repair' and '--launcher' not in server['args']
+    assert backend.experiment_tool()==dict(server='scid_experiment',tool='exp')
+    custom=backends.Codex(dict(native_launcher_argv=['custom-launcher']))
+    assert custom.experiment_tool() is None
+    assert custom.output_repair_experiment_tool(['custom-launcher','exec','-'])==['custom-launcher','exec','-']
 
 
 def accepted_attempts(tmp_path, monkeypatch, continuations, *, output_only=True, automatic=None):

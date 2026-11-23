@@ -1,4 +1,5 @@
 import json
+from io import BytesIO
 import subprocess
 import sys
 import time
@@ -8,6 +9,40 @@ import pytest
 
 from scidiscovery.research_loop import experiment_tool, shared_input_views
 from scidiscovery.research_loop import worker_execution_bridge as bridge
+
+
+def test_output_repair_lists_identical_tool_and_refuses_calls_without_client(monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail('Output repair cannot start an experiment client')
+    monkeypatch.setattr(experiment_tool.subprocess,'Popen',forbidden)
+    messages=[dict(jsonrpc='2.0',id=1,method='tools/list')]
+    messages.extend(dict(jsonrpc='2.0',id=index,method='tools/call',
+        params=dict(name='exp',arguments=dict(arguments=arguments)))
+        for index,arguments in enumerate((['run'],['compile'],['query','--call-id','original']),2))
+    messages.append(dict(jsonrpc='2.0',id=5,method='tools/call',params={}))
+    encoded=b''.join((json.dumps(row)+'\n').encode() for row in messages)
+    active=BytesIO();repair=BytesIO()
+    experiment_tool.serve(None,BytesIO((json.dumps(messages[0])+'\n').encode()),active)
+    experiment_tool.serve(None,BytesIO(encoded),repair,output_repair=True)
+    replies=[json.loads(row) for row in repair.getvalue().splitlines()]
+    assert replies[0]==json.loads(active.getvalue())
+    assert replies[0]['result']['tools']==[experiment_tool.TOOL]
+    bodies=[json.loads(row['result']['content'][0]['text']) for row in replies[1:]]
+    assert all(row['result']['isError'] for row in replies[1:])
+    assert bodies==[dict(status='known_not_started',reason='output_repair_only',
+        note='Output repair permits original results only; no experiment client was started.')]*4
+
+
+@pytest.mark.process_e2e
+def test_output_repair_stdio_needs_no_launcher(tmp_path):
+    messages=[dict(jsonrpc='2.0',id=1,method='tools/list'),dict(jsonrpc='2.0',id=2,
+        method='tools/call',params=dict(name='exp',arguments=dict(arguments=['run'])))]
+    completed=subprocess.run([sys.executable,'-m','scidiscovery.research_loop.experiment_tool','--output-repair'],
+        cwd=tmp_path,input=''.join(json.dumps(row)+'\n' for row in messages),
+        text=True,capture_output=True,check=True,timeout=5)
+    replies=[json.loads(row) for row in completed.stdout.splitlines()]
+    assert replies[0]['result']['tools']==[experiment_tool.TOOL]
+    assert json.loads(replies[1]['result']['content'][0]['text'])['status']=='known_not_started'
 
 
 @pytest.mark.process_e2e

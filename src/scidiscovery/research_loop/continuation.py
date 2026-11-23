@@ -2001,7 +2001,7 @@ def seal_or_repair(root, step, *, inventory):
             raise
 
 
-def output_request(root, step, record, *, inventory, source_attempt=None, verify_task=True):
+def output_request(root, step, record, *, inventory, source_attempt=None, verify_task=True, author_closeout=False):
     """Recompute a repair binding from verified original final-response bytes."""
     if verify_task:
         job = validate_task(root, step,inventory=inventory)
@@ -2024,14 +2024,18 @@ def output_request(root, step, record, *, inventory, source_attempt=None, verify
     else:
         if c.file_ref(c.regular(raw, limit=None)) != outcome.get('raw_ref'):
             raise ValueError('Original final output changed before repair')
-        if inventory is not None and inventory.output_error is not None:
+        if inventory is not None and inventory.record==record and inventory.output_error is not None:
             error=inventory.output_error
             return dict(**error.request(),source_attempt=source_attempt,
                 outcome_ref=c.record_ref(record/'native-outcome.json'),raw_ref=outcome.get('raw_ref'))
         try:
-            science=c.science_payload(raw, job['role'], job.get('handoff_protocol', 1), 'selection' in job,**c.response_options(job))
-            from . import candidate_refs
-            science=candidate_refs.control_payload(job,science,root=root,inventory=inventory)
+            if inventory is not None and inventory.record==record:
+                science=inventory.payload
+            else:
+                from . import candidate_refs
+                options=c.response_options(job,author_closeout=author_closeout)
+                science=c.science_payload(raw,job['role'],job.get('handoff_protocol',1),'selection' in job,**options)
+                science=candidate_refs.control_payload(job,science,root=root,inventory=inventory)
             from . import formal_review
             formal_review.validate_choice(root,job,science,inventory=inventory)
             from . import semantic
@@ -2177,7 +2181,8 @@ def validate_repair(root, step, intent, *, prior_record=None, prior_intents=None
         raise ValueError('Repair cannot acquire author closeout scope')
     expected = _accepted_repair_request(root, step, intent, prior)
     if expected is None:
-        expected = output_request(root, step, prior, inventory=inventory, source_attempt=attempt - 1, verify_task=verify_task)
+        expected = output_request(root, step, prior, inventory=inventory, source_attempt=attempt - 1,
+            verify_task=verify_task,author_closeout=author_closeout.author_intent(prior_intent))
     if request != expected:
         raise ValueError('Accepted output repair differs from its original response failure')
     if intent.get('context_mode') == 'new_context':
@@ -2609,9 +2614,10 @@ def start(root, step, *, inventory=None, expected_attempt=None, after_interrupt=
             if checkpoint.enabled(root, job):
                 if outcome.get('output_status') == 'missing':
                     raise OutputRepairRequired('missing_output', 'Return the missing scientific summary without rerunning completed work.')
-                science=c.science_payload(last/'science-output.json','W',job.get('handoff_protocol',1),**c.response_options(job))
-                from . import candidate_refs, worker_delivery, candidate_nominations
-                science=candidate_refs.control_payload(job,science,root=root,inventory=inventory)
+                if inventory.output_error is not None:
+                    raise inventory.output_error
+                science=inventory.payload
+                from . import worker_delivery, candidate_nominations
                 if science['stage_intent']!='continue' or (last/'stage-end.json').exists():
                     worker_delivery.require_delivery(root,job,science,last,inventory=inventory)
                     candidate_nominations.require(root,job,science,inventory=inventory)

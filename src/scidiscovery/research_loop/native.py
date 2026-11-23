@@ -38,6 +38,13 @@ WORK_REPAIR_INSTRUCTION = ('Fill the assigned gaps listed below, within the orig
     'Reuse existing results, do not rerun a call whose outcome is unknown, and keep the recorded obstacles and limitations: ')
 FRAGMENT_INSTRUCTION = 'Read work/science-resume.json, then follow stage_response.'
 NEW_CONTEXT_INSTRUCTION = 'Read work/science-resume.json first: the stopped attempt\'s frozen brief.'
+CODEX_TURN_SCOPE = ('The host turn supplies the current task, IDs, response rules and limits. '
+    'Consult science-task.json if a task rule is missing. '
+    'The current turn\'s narrower scope takes precedence: output repair fixes only the response; '
+    'author closeout uses completed originals only. Neither permits new experiments.')
+AUTHOR_INSTRUCTION = ('Close out the retained scientific work from completed original evidence. '
+    'Report findings, missing evidence and limitations truthfully. Preserve the original native '
+    'permissions and declared write scope; the closeout restrictions below remain binding.')
 OPERATOR_INTERRUPT_VERSION = 1
 MAX_INLINE_GOAL_BYTES = 24 * 1024
 
@@ -273,10 +280,28 @@ class _OperatorInterrupt(RuntimeError):
     pass
 
 
+def _legacy_thread_instruction(text, role, rules, delta, schema):
+    """Recognize only a compatible old same-job rule block and field menu."""
+    if not isinstance(text,str) or not text.startswith(role+'\n'):return False
+    body,separator,menu=text[len(role)+1:].rpartition('\nRequired: ')
+    if not separator:return False
+    full='Current response rules; scope binds: '+json.dumps(rules,ensure_ascii=False,separators=(',',':'))
+    if body not in (full,delta):return False
+    # Older menus grouped text fields with slashes. Match every field, type
+    # and action against the current schema before reusing those exact bytes.
+    expanded=[]
+    for field in menu.split('; '):
+        names,colon,shape=field.partition(':')
+        if not colon:return False
+        expanded.extend(name+':'+shape for name in names.split('/'))
+    required=backends.Codex.response_guidance(schema).splitlines()[1].removeprefix('Required: ')
+    return sorted(expanded)==sorted(required.split('; '))
+
+
 def render_scientific_request(job, task, intent, *, backend_name, instruction_transport,
         budget_status=None, remaining=None, execution_interface=None, managed_command=None,
         author=None, final_return=False, wake_results=None, resume_session_accepted=None,
-        managed_launcher=None, managed_tool=None):
+        managed_launcher=None, managed_tool=None, retained_instruction=None):
     """Pure rendering of the complete request; no later response-format appends."""
     from . import budget_notice, contracts as c
     ordinary_w=budget_notice.ordinary_worker(job,intent,author=bool(author),final_return=final_return)
@@ -288,18 +313,18 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             or isinstance(intent.get('session'),dict)))
     brief=None if author or same_context else _direct_task_brief(job,task)
     schema=c.result_schema(job['role'],job.get('handoff_protocol',c.HANDOFF_PROTOCOL),
-        'selection' in job,**c.response_options(job))
+        'selection' in job,**c.response_options(job,author_closeout=bool(author)))
     instruction=job.get('native_role_instruction',ROLE_INSTRUCTIONS[job['role']])
+    codex_thread=backend_name=='codex' and instruction_transport=='developer'
     if author:
         if 'stage_intent' in schema['properties']:
             schema['properties']['stage_intent']['enum']=['decision']
-        instruction=('Close out the retained scientific work from completed original evidence. '
-            'Report findings, missing evidence and limitations truthfully. Preserve the original native '
-            'permissions and declared write scope; the closeout restrictions below remain binding.')
+        if not (codex_thread and same_context):instruction=AUTHOR_INSTRUCTION
     if formal:
         instruction=task['review_instruction']
         contract=job.get('role_purpose_instruction',role_contract(job))
         if task.get('role_contract')!=contract:instruction+='\n'+contract
+        if codex_thread:instruction+='\n'+CODEX_TURN_SCOPE
         prompt=('Read science-task.json and exact reviewed inputs. Assess evidence independently before requester explanations. '
             'Do not edit the subject. Return one JSON object with the four final_response verdict/findings fields. '
             'A pass grants no execution permission; reading is not blinded or isolated.')
@@ -316,13 +341,28 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             # once in the instruction layer, including frozen-task append rules.
             replacements=rules
             additions={}
+        elif (codex_thread and same_context and intent.get('worker_continuation')
+                and not intent.get('attempt') and not author):
+            # W's previous thread has the original task. Supply the successor's
+            # namespace and references even when its own task file has current rules.
+            replacements.update(implementation_navigation=c.implementation_navigation(job))
+            for key in ('mechanism_identity','role_contract'):
+                if key in rules:replacements[key]=rules[key]
+            if job.get('worker_fragment_policy'):
+                replacements['continuation_context']=job['worker_fragment_policy'].get('context')
         format_rule=('Current response rules; scope binds: '+json.dumps(replacements,ensure_ascii=False,separators=(',',':'))
             if replacements else '')
         if additions:
             format_rule+='\nAppend task rules:\n'+'\n'.join(key+': '+value for key,value in additions.items())
+        if codex_thread:
+            if (same_context and not intent.get('worker_continuation') and (
+                    author and retained_instruction==AUTHOR_INSTRUCTION+'\n'+CODEX_TURN_SCOPE
+                    or not author and _legacy_thread_instruction(retained_instruction,instruction,rules,format_rule,schema))):
+                instruction=retained_instruction
+            else:instruction+='\n'+CODEX_TURN_SCOPE
         format_rule+=backends.renderer(backend_name).response_guidance(schema)
-        # The same developer layer follows the complete frozen scientific literal.
-        instruction+='\n'+format_rule
+        if not codex_thread:
+            instruction+='\n'+format_rule
         entry=('Use the author-closeout facts below. ' if author else
             'Continue from the existing task and the updates below. ' if same_context else
             'Work from the task below; open linked originals when a decision needs them. '
@@ -332,6 +372,7 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             'and you may write only to the declared directories. work/budget-status.json shows budget use: it can be '
             'stale or partial, an unknown value does not mean zero, input tokens already include cached tokens, '
             'and it grants nothing.')
+        if codex_thread:prompt+=format_rule if format_rule.startswith('\n') else '\n'+format_rule
         if final_return:
             prompt+=(' This is the protected final return: conclude now, without starting a new role, audit or experiment. '
                 'Reaching the reference token, time or step ceilings does not cancel this return, but the original call limits, '
@@ -740,6 +781,34 @@ def _resume_session_preflight(root, job, record, intent, settings, validate, *, 
         raise
 
 
+def _output_repair_tool(job, session, tool, outcome, *, legacy_argv=None):
+    """Keep only the managed tool that this exact retained thread received."""
+    if (session is None or tool is None or job.get('role') != 'W'
+            or job.get('experiment_mode') != 'local' or job.get('worker_view_version') != 1):
+        return None
+    if (outcome.get('native_started') is not True or outcome.get('native_backend') != 'codex'
+            or outcome.get('thread_id') != session.get('thread_id')):
+        return None
+    if 'managed_experiment_tool' in outcome:
+        return tool if outcome['managed_experiment_tool'] == tool else None
+    # Legacy managed preparation retained the exact argv. Older launch
+    # conditions alone cannot prove that this invocation had the MCP tool.
+    if isinstance(legacy_argv,list):
+        import tomllib
+        for index,argument in enumerate(legacy_argv):
+            if (index == 0 or legacy_argv[index-1] != '-c' or not isinstance(argument,str)
+                    or not argument.startswith('mcp_servers.scid_experiment=')):
+                continue
+            try:
+                server=tomllib.loads(argument)['mcp_servers']['scid_experiment']
+            except (ValueError,KeyError,TypeError):
+                return None
+            if (isinstance(server,dict) and server.get('enabled') is not False
+                    and isinstance(server.get('args'),list) and '--launcher' in server['args']):
+                return tool
+    return None
+
+
 def run_native(root: Path, step: int, attempt=0):
     from .protocol import require_current
     require_current(root)
@@ -873,6 +942,54 @@ def run_native(root: Path, step: int, attempt=0):
         from . import continuation
         _resume_session_preflight(root,job,record,intent,settings,
             lambda: continuation.validate_repair(root, step, intent))
+    repair_tool=None
+    instruction_source=None
+    retained_instruction=None
+    retained_argv=None
+    if (resume_session is not None and backend.name=='codex' and backend.instruction_transport=='developer'
+            and prior_outcome is not None and prior_outcome.get('native_started') is True
+            and prior_outcome.get('native_backend')=='codex'
+            and prior_outcome.get('thread_id')==resume_session['thread_id']):
+        # New ordinary launches reconstruct their stable role from the frozen
+        # job. Old managed launches retained the exact -c values in preparation.
+        source=prior_outcome.get('codex_thread_instruction',attempt-1)
+        if source=='author' and is_author:retained_instruction=AUTHOR_INSTRUCTION+'\n'+CODEX_TURN_SCOPE
+        elif type(source) is int and 0<=source<attempt and not is_author:
+            snapshot=execution.record(root,step,source)/'native-execution-permissions.json'
+            if snapshot.exists():
+                retained_argv=read(_contracts.regular(snapshot)).get('native_argv')
+                instruction_source=source
+                if isinstance(retained_argv,list):
+                    values=[item.partition('=')[2] for flag,item in zip(retained_argv,retained_argv[1:])
+                        if flag=='-c' and isinstance(item,str) and item.startswith('developer_instructions=')]
+                    if len(values)==1:
+                        try:retained_instruction=json.loads(values[0])
+                        except ValueError:pass
+    if output_repair and resume_session is not None and backend.experiment_tool() is not None:
+        # Acquire only the most recent actual launch on this verified thread.
+        # A prior repair without registration must not borrow an older tool.
+        for source in reversed(execution.records(root,step)[:attempt]):
+            if source == prior_record:
+                source_outcome=prior_outcome
+            else:
+                source_outcome=native_outcome(source) if (source/'native-outcome.json').exists() else None
+            # A launch with no outcome may already have changed this thread's
+            # tool inventory. Only skip a positively unstarted attempt.
+            if source_outcome is None or type(source_outcome.get('native_started')) is not bool:
+                break
+            if (not source_outcome['native_started']
+                    or source_outcome.get('thread_id') != resume_session['thread_id']):
+                continue
+            legacy_argv=None
+            snapshot=source/'native-execution-permissions.json'
+            if 'managed_experiment_tool' not in source_outcome:
+                if instruction_source is not None and source==execution.record(root,step,instruction_source):
+                    legacy_argv=retained_argv
+                elif snapshot.exists():
+                    legacy_argv=read(_contracts.regular(snapshot)).get('native_argv')
+            repair_tool=_output_repair_tool(job,resume_session,backend.experiment_tool(),
+                source_outcome,legacy_argv=legacy_argv)
+            break
     (work / 'artifacts').mkdir(exist_ok=True)
     (work / 'work').mkdir(exist_ok=True)
     budget = usage(root)
@@ -953,7 +1070,7 @@ def run_native(root: Path, step: int, attempt=0):
         execution_interface=interface,managed_command=command,
         author=author,final_return=final_return is not None,wake_results=wake_results,
         resume_session_accepted=resume_session is not None,managed_launcher=managed_launcher,
-        managed_tool=managed_tool)
+        managed_tool=managed_tool,retained_instruction=retained_instruction)
     home = execution.home(root, step, attempt)
     home.mkdir(parents=True, exist_ok=True)
     backend.bind_attempt(home,work,resume_session)
@@ -965,6 +1082,8 @@ def run_native(root: Path, step: int, attempt=0):
         tool_path=str(managed_launcher.parent)+os.pathsep+os.environ.get('PATH','/usr/bin:/bin')
         args=backend.experiment_tool_path(args,_experiment_child_path(managed_launcher),
             launcher=managed_launcher if managed_tool is not None else None)
+    elif repair_tool is not None:
+        args=backend.output_repair_experiment_tool(args)
     if resume_session is not None:
         args,resume_position=backend.resume(args,profile,work,pending,schema_path,resume_session)
     env = {**os.environ, 'THIN_HWA_ROLE': job['role'], 'THIN_HWA_WORKSPACE': str(work),
@@ -1506,6 +1625,7 @@ def run_native(root: Path, step: int, attempt=0):
           native_format_rejected=bool(format_candidate and format_rejected),
           native_identity=invocation_identity,
           native_backend=backend.name,
+          managed_experiment_tool=managed_tool if managed_launcher is not None else repair_tool,
           native_schema_transport=backend.active_schema_transport,
           native_permissions=backend.permissions(settings),
           budget_notification=notice_channel,
@@ -1513,6 +1633,12 @@ def run_native(root: Path, step: int, attempt=0):
           limitation='Observed token metadata only; running requests and reporting delay are unmeasured.')
     if progress_summary is not None:
         outcome['native_progress'] = progress_summary
+    if backend.name=='codex' and backend.instruction_transport=='developer':
+        # A legacy source is an attempt number in this job's private records.
+        # Never copy a developer instruction into the outcome or public views.
+        outcome['codex_thread_instruction']=(instruction_source if instruction_source is not None
+            and role_instruction==retained_instruction else 'author'
+            if role_instruction==AUTHOR_INSTRUCTION+'\n'+CODEX_TURN_SCOPE else 'role')
     if (record / 'native.jsonl').exists():
         from .native_usage import stream_binding
         outcome['native_stream'] = stream_binding(record / 'native.jsonl')

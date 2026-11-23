@@ -156,7 +156,7 @@ def build_from_source_facts(root, before_step, *, sources, source_facts, search_
     for job,payload,seal,_ in sources:
         step=job['step'];owner=source_facts[step]['owner']
         nodes.append(dict(step=step,role=job['role'],parents=[int(Path(r['path']).parts[2]) for r in job['direct_refs']],
-                          source_ref=seal['raw_ref'],summary=payload['summary'],limitations=payload['limitations']))
+                          source_ref=seal['raw_ref'],summary=c.result_summary(payload),limitations=payload['limitations']))
         for selected in material_references.selected_materials(seal.get('selected_inputs',[]), sources=source_facts):
             edges.append(dict(kind='reuse',subject=dict(node=step),target=dict(node=selected['origin_step'],material=selected['material']),scope='declared_handoff_not_proven_read'))
         receipt=seal.get('observations')
@@ -255,7 +255,7 @@ def _clip(text, capacity):
 
 def authored_excerpt(payload):
     """Bound original authored text in bytes and expose every omitted part."""
-    summary=payload['summary'];limitations=payload.get('limitations',[])
+    summary=c.result_summary(payload);limitations=payload.get('limitations',[])
     return dict(summary=_clip(summary,384),summary_truncated=len(summary.encode())>384,
         limitations=[_clip(text,160) for text in limitations[:2]],
         limitations_truncated=any(len(text.encode())>160 for text in limitations[:2]),

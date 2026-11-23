@@ -411,7 +411,9 @@ def result_body(step, job, payload, seal, *, clean=None):
     body+='<p class="note">已记录的阶段 '+str(step)+' · '+escape(job['role'])+'. 记录完成不等于科学结论已获认可。</p>'
     comparison=((job.get('history') or {}).get('view') or {}).get('candidates')
     comparison=comparison if isinstance(comparison,dict) else {}
-    body+='<section><h2>研究发现</h2>'+excerpt(payload.get('summary','原文未提供'),512)
+    from .contracts import result_summary
+    summary=result_summary(payload) if job['role']=='W' else payload.get('summary','原文未提供')
+    body+='<section><h2>研究发现</h2>'+excerpt(summary,512)
     body+=excerpt(payload.get('scientific_result',payload.get('summary','原文未提供')),4096)+'</section>'
     body+='<div class="cards"><section><h2>候选方案的已有观察</h2><p class="note">以下是本阶段开始时已有的观察，后续证据未计入。指标需要结合完整结论判断。</p>'
     facts=comparison.get('candidate_facts') or []

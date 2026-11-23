@@ -90,6 +90,45 @@ def test_ordinary_assessment_optional_candidate_does_not_change_required_fields(
     assert c.science_payload(raw,'A')['candidate_recommendation']==choice
 
 
+def test_optional_worker_summary_keeps_scope_and_repairs_empty_science(tmp_path):
+    raw=tmp_path/'science-output.json'
+    current=dict(role='W',optional_worker_summary=True,advisory_scope_version=1)
+    options=c.response_options(current)
+    schema=c.result_schema('W',**options)
+    assert set(schema['required'])=={'scientific_result','limitations','stage_intent'}
+    assert schema['properties']['summary']==dict(type='string')
+    original=dict(scientific_result='  \n',limitations=[],stage_intent='decision')
+    c.write(raw,original)
+    with pytest.raises(OutputRepairRequired,match='scientific_result.*nonblank'):
+        c.science_payload(raw,'W',**options)
+    assert c.read(raw)==original
+    import json
+    raw.write_text(json.dumps(dict(original,scientific_result=chr(0xd800))))
+    with pytest.raises(OutputRepairRequired,match='scientific_result.*UTF-8'):
+        c.science_payload(raw,'W',**options)
+    repaired=dict(original,scientific_result='The two observations agree. Uncertainty remains.')
+    c.write(raw,repaired)
+    assert c.science_payload(raw,'W',**options)==repaired
+    for strict in (c.response_options(dict(role='W',advisory_scope_version=1)),
+                   c.response_options(current,author_closeout=True),dict(delivery_correction=True)):
+        assert 'summary' in c.result_schema('W',**strict)['required']
+        with pytest.raises(OutputRepairRequired,match='missing required field summary'):
+            c.science_payload(raw,'W',**strict)
+
+
+def test_author_closeout_repair_keeps_required_summary_on_an_ordinary_worker_job(tmp_path):
+    from scidiscovery.research_loop import continuation
+    job=dict(role='W',step=1,handoff_protocol=c.HANDOFF_PROTOCOL,optional_worker_summary=True,material_refs=[])
+    record=c.host_record(c.workspace(tmp_path,1))/'continuations/001'
+    c.write(tmp_path/'jobs/001.json',job)
+    raw=record/'science-output.json'
+    c.write(raw,dict(scientific_result='Retained finding.',limitations=[],stage_intent='decision'))
+    c.write(record/'native-outcome.json',dict(returncode=0,stop_reason=None,usage=dict(unknown_steps=[]),raw_ref=c.file_ref(raw)))
+    repair=continuation.output_request(tmp_path,1,record,inventory=None,source_attempt=1,
+        verify_task=False,author_closeout=True)
+    assert repair['code']=='invalid_fields' and 'missing required field summary' in repair['diagnostic']
+
+
 def test_base_payload_retains_extra_scientific_content_without_nested_schema(tmp_path):
     raw=tmp_path/'science-output.json'
     payload=dict(summary='Bounded result',scientific_result='Evidence remains incomplete',limitations=[],
@@ -308,6 +347,7 @@ def test_full_renderer_special_suffixes_fit_same_contract(tmp_path,backend_name,
         portfolio_context={},final_coverage_mechanisms=[dict(mechanism_ref='h001.m1')],
         scientific_response_fields=['portfolio_review','final_coverage'])
     else:
+        job['optional_worker_summary']=True
         job['managed_execution_wait']={}
         job['worker_fragment_policy']=dict(context='same_session')
         job['scientific_work_unit']=max(guidance.WORK_UNITS.values(),key=lambda value:len(value.encode()))
@@ -333,6 +373,7 @@ def test_full_renderer_special_suffixes_fit_same_contract(tmp_path,backend_name,
     size+=notice_context_bytes(job,intent,backend,
         author=dict(facts='work/author-closeout-science.json',limits={}) if scope=='author_closeout' else None,
         final_return=scope=='protected_final')
+    if role=='W':assert ('summary' in projection['required'])==(scope=='author_closeout')
     if scope=='wake':
         delivered=instruction+'\n'+prompt if backend.instruction_transport=='developer' else prompt
         assert delivered.count(job['native_role_instruction'])==1

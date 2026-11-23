@@ -61,12 +61,16 @@ class IncompleteNativeTurnError(ValueError):
         self.outcome = outcome
 
 
-def implementation_guidance(job):
+def implementation_navigation(job):
     """Bounded navigation over this task's already frozen public options."""
     options=job.get('history',{}).get('view',{}).get('implementation_options',[])
     ids=[row['id'] for row in options[:4]]
     return ('ID preview: '+', '.join(ids)+'. More: lineage.implementation_options / lineage.indexes; '
-        'follow index/next_page (preview may omit IDs). '+IMPLEMENTATION_REUSE)
+        'follow index/next_page (preview may omit IDs).')
+
+
+def implementation_guidance(job):
+    return implementation_navigation(job)+' '+IMPLEMENTATION_REUSE
 
 
 def read(path: Path):
@@ -269,12 +273,13 @@ def actions(role,protocol=CURRENT,*,audit_enabled=True,review_enabled=False):
     return (*choices, 'formal_review') if role=='A' and review_enabled else choices
 
 
-def response_options(job):
+def response_options(job, *, author_closeout=False):
     return dict(formal_review=bool(job.get('formal_review')), review_enabled=not guidance.advisory_assessment(job) and job.get('purpose')!='worker_consultation' and job.get('formal_review_version')==1 and job.get('formal_review_choices',{}).get('launcher_supported',True),
         final_only=job.get('final_only',False), final_delivery=bool((job.get('delivery_sources') or {}).get('items')),
         auxiliary_fields=job.get('scientific_response_fields'),
         final_decline=bool(job.get('final_only')),
         worker_consultation_question=True,
+        optional_worker_summary=job.get('optional_worker_summary') is True and not author_closeout,
         advisory_assessment=guidance.advisory_assessment(job),
         worker_consultation_wait=(job.get('purpose')=='worker_consultation' and job['role']=='H'
             and job.get('worker_consultation_action')=='wait'),
@@ -356,7 +361,7 @@ def supervision_binding(value, *, step, research_strategy_version=None, supervis
         adaptive_cutoff=dict(value['adaptive_cutoff']),budget_scope=copy.deepcopy(value['budget_scope']))
 
 
-def result_schema(role: str,protocol=CURRENT,comparison=False,*,formal_review=False,review_enabled=False,final_only=False,final_delivery=False,auxiliary_fields=None,final_decline=False,delivery_review=None,delivery_correction=False,worker_consultation_question=False,advisory_assessment=False,worker_evidence_consultation=False,worker_consultation_wait=False):
+def result_schema(role: str,protocol=CURRENT,comparison=False,*,formal_review=False,review_enabled=False,final_only=False,final_delivery=False,auxiliary_fields=None,final_decline=False,delivery_review=None,delivery_correction=False,worker_consultation_question=False,advisory_assessment=False,worker_evidence_consultation=False,worker_consultation_wait=False,optional_worker_summary=False):
     """Required transport fields only; authored scientific content stays open."""
     from .protocol import _current
     _current(protocol,'Scientific result schema')
@@ -380,7 +385,12 @@ def result_schema(role: str,protocol=CURRENT,comparison=False,*,formal_review=Fa
         if delivery_correction:properties['search_plan']=dict(type='null')
         if worker_evidence_consultation:
             properties['consultation_question']=dict(type=['string','null'])
-    required=[key for key in properties if key not in {'consultation_question','candidate_recommendation'} and not (delivery_correction and key=='search_plan')]
+    optional={'consultation_question','candidate_recommendation'}
+    if role=='W' and optional_worker_summary:
+        optional.add('summary')
+        properties['scientific_result']['pattern']=r'\S'
+    if delivery_correction:optional.add('search_plan')
+    required=[key for key in properties if key not in optional]
     return dict(type='object',properties=properties,required=required,additionalProperties=True)
 
 
@@ -507,7 +517,7 @@ def scientific_diagnostics(job, payload):
         if payload.get(field) is not None and scientific_field(job,payload,field) is None]
 
 
-def science_payload(path: Path, role: str, protocol=CURRENT, comparison=False,*,formal_review=False,review_enabled=False,final_only=False,final_delivery=False,auxiliary_fields=None,final_decline=False,delivery_review=None,delivery_correction=False,worker_consultation_question=False,advisory_assessment=False,worker_evidence_consultation=False,worker_consultation_wait=False):
+def science_payload(path: Path, role: str, protocol=CURRENT, comparison=False,*,formal_review=False,review_enabled=False,final_only=False,final_delivery=False,auxiliary_fields=None,final_decline=False,delivery_review=None,delivery_correction=False,worker_consultation_question=False,advisory_assessment=False,worker_evidence_consultation=False,worker_consultation_wait=False,optional_worker_summary=False):
     import jsonschema
     from .output_repair import OutputRepairRequired
     original = regular(path)
@@ -519,7 +529,8 @@ def science_payload(path: Path, role: str, protocol=CURRENT, comparison=False,*,
         final_only=final_only,final_delivery=final_delivery,auxiliary_fields=auxiliary_fields,
         final_decline=final_decline,delivery_review=delivery_review,delivery_correction=delivery_correction,
         worker_consultation_question=worker_consultation_question,advisory_assessment=advisory_assessment,
-        worker_evidence_consultation=worker_evidence_consultation,worker_consultation_wait=worker_consultation_wait)
+        worker_evidence_consultation=worker_evidence_consultation,worker_consultation_wait=worker_consultation_wait,
+        optional_worker_summary=optional_worker_summary)
     if (isinstance(value,dict) and 'deliver' in schema['properties'].get('next_action',{}).get('enum',[])
             and (final_only and final_delivery or delivery_review is not None)
             and value.get('next_action')=='deliver' and (not isinstance(value.get('candidate_recommendation'),str)
@@ -534,9 +545,12 @@ def science_payload(path: Path, role: str, protocol=CURRENT, comparison=False,*,
             missing=[key for key in error.validator_value if key not in error.instance]
             detail='missing required field '+', '.join(missing)
         elif error.validator=='type':detail='expected '+str(error.validator_value)
+        elif error.validator=='pattern' and location=='scientific_result':detail='expected nonblank scientific text'
         elif error.validator=='enum':detail='expected one of '+', '.join(map(str,error.validator_value))
         else:detail='must satisfy '+str(error.validator)
         raise OutputRepairRequired('invalid_fields', 'Correct '+location+': '+detail+'. Return corrected JSON; do not repeat experiments.') from error
+    if role=='W' and optional_worker_summary and 'summary' not in value and not json_field_representable('scientific_result',value['scientific_result']):
+        raise OutputRepairRequired('invalid_fields','Correct scientific_result: return UTF-8 scientific text for the missing summary excerpt. Preserve the original findings; do not repeat experiments.')
     if worker_consultation_question and role=='W' and value.get('stage_intent') in {'revise_h','review','extract'}:
         question=value.get('consultation_question')
         if not isinstance(question,str) or not question.strip():
@@ -570,6 +584,24 @@ def scientific_projection(value, original):
         projected[key]=dict(kind='scientific_projection',original=original,
             diagnostics=omitted[:MAX_UNRESOLVED_LINKS],omitted_count=max(0,len(omitted)-MAX_UNRESOLVED_LINKS))
     return projected
+
+
+def first_sentence(text, limit=240):
+    if not isinstance(text, str):
+        return None
+    text = text.strip()
+    if not text:
+        return None
+    match = re.search(r'(?<=[.!?])\s|(?<=[。！？])|\n', text)
+    sentence = text[:match.start()].strip() if match else text
+    return sentence if limit is None or len(sentence) <= limit else sentence[:limit - 1].rstrip() + '…'
+
+
+def result_summary(payload):
+    """Preserve an authored summary, or quote the first sentence for a derived view."""
+    if 'summary' in payload:
+        return payload['summary']
+    return first_sentence(payload.get('scientific_result'), limit=None) or ''
 
 
 def result_projection(job, payload):
@@ -1485,8 +1517,9 @@ def accept_current_inventory(root: Path, step: int):
     authored=None
     try:
         from . import candidate_refs
+        from . import author_closeout
         authored=science_payload(raw,job['role'],job['handoff_protocol'],
-            'selection' in job,**response_options(job))
+            'selection' in job,**response_options(job,author_closeout=author_closeout.author_intent(intent)))
         payload=candidate_refs.control_payload(job,authored,root=root,inventory=inventory)
         inventory.payload=payload
         inventory.selected_inputs=_accept_selected_inputs(workspace(root,step),payload,job,inventory.selection_diagnostics,
@@ -2416,6 +2449,10 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
         from . import managed_wait
         job['managed_execution_wait'] = managed_wait.capability(root,job)
     from . import user_guidance
+    # Keep the exact schema of previously frozen W jobs, including their repair attempts.
+    if role=='W' and (retained.get('optional_worker_summary') is True if retained is not None
+            else response_options(job)['worker_evidence_consultation']):
+        job['optional_worker_summary']=True
     if retained is None:
         job['role_purpose_instruction']=guidance.role_contract(job)
     elif 'role_purpose_instruction' in retained:
@@ -2461,7 +2498,7 @@ def _final_a_seal(native_record, outcome):
                 usage_ref=record_ref(regular(native_record / 'usage.json')) if (native_record / 'usage.json').exists() else None)
 
 
-def _sealed_science(job, seal, raw, result, *, root=None, source=None):
+def _sealed_science(job, seal, raw, result, *, intent, root=None, source=None):
     """Shared immutable science checks; no current control or authority reads."""
     from . import candidate_refs
     if regular(raw).stat().st_size != seal['raw_ref']['size_bytes'] or regular(result).stat().st_size != seal['result_ref']['size_bytes']:
@@ -2470,8 +2507,10 @@ def _sealed_science(job, seal, raw, result, *, root=None, source=None):
         from . import experiments
         if experiments.proof(raw)['file_stat']!=seal['raw_ref']['file_stat']:
             raise ValueError('Sealed scientific original changed')
+    from . import author_closeout
+    options=response_options(job,author_closeout=author_closeout.author_intent(intent))
     payload = candidate_refs.control_payload(job, science_payload(raw, job['role'],
-        job['handoff_protocol'], 'selection' in job, **response_options(job)), root=root, source=source)
+        job['handoff_protocol'], 'selection' in job, **options), root=root, source=source)
     if read(result) != result_projection(job, payload):
         raise ValueError('Result envelope differs from author science')
     return payload
@@ -2530,7 +2569,7 @@ def validate_original(source, *, _active=None, _memo=None, controls_only=False):
             or not isinstance(raw_ref,dict)
             or raw_ref != {key:seal['raw_ref'][key] for key in ('path','size_bytes')}):
         raise ValueError('Source terminal lost its exact original task/output')
-    payload = read(result) if controls_only else _sealed_science(job,seal,raw,result,source=source)
+    payload = read(result) if controls_only else _sealed_science(job,seal,raw,result,intent=intent,source=source)
     if ('relayed_material_refs' in seal and seal['relayed_material_refs'] !=
             _relayed_materials(job, payload, seal.get('selected_inputs', []))):
         raise ValueError('Relayed material receipts changed')
@@ -2607,7 +2646,7 @@ def validate(work: Path):
     if (conclusion.exists() or conclusion.is_symlink()) and regular(conclusion).stat().st_size!=seal['raw_ref']['size_bytes']:
         raise ValueError('Saved scientific conclusion projection changed')
     from . import candidate_refs
-    payload = _sealed_science(job, seal, raw, result, root=root)
+    payload = _sealed_science(job, seal, raw, result, intent=intent, root=root)
     # The sealed interpretation belongs to this exact accepted attempt. New
     # optional-field readers cannot reinterpret already sealed scientific work.
     if not isinstance(seal.get('control_outcome'),dict):

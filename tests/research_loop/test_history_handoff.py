@@ -30,6 +30,7 @@ DEFAULT_ACTION = object()
 DEFAULT_CONSULTATION = object()
 AUTO_PORTFOLIO = object()
 OMIT_PORTFOLIO = object()
+OMIT_SUMMARY = object()
 AUTO_COVERAGE = object()
 OMIT_COVERAGE = object()
 
@@ -95,6 +96,7 @@ def finish(root, step, role, parents, text='A bounded scientific finding', actio
     work = contracts.workspace(root, step)
     record = contracts.host_record(work)
     payload = dict(summary=summary, scientific_result=text, limitations=limitations if limitations is not None else ['Fixture only'])
+    if summary is OMIT_SUMMARY:payload.pop('summary')
     payload['implementation_selection'] = selection
     if role == 'A' or recommendation is not None:
         payload['candidate_recommendation'] = recommendation

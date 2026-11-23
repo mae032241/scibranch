@@ -77,7 +77,10 @@ raw per-line and whole-session byte quotas, but parsing a complete JSON value st
 uses memory proportional to that value. This does not promise bounded total RAM.
 
 Ordinary scientific responses require only summary, scientific_result and limitations,
-plus H/A next_action and route_reason or W stage_intent. Under v3, W's `revise_h`
+plus H/A next_action and route_reason or W stage_intent. Newly prepared ordinary W
+tasks allow an omitted summary and require a nonblank scientific_result. Views
+may use its first sentence for display. The original scientific response is
+preserved as authored. Under v3, W's `revise_h`
 and `review` also require a concrete nonblank `consultation_question`. Standard Codex requests JSON
 in the prompt; local validation checks required fields and the explicit control choices
 actually consumed. Output repair names the exact role, JSON path and expected

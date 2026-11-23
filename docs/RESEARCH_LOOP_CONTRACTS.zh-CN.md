@@ -50,7 +50,9 @@ Codex、显式 protocol 和实验性 Pi 实现同一完整 `Backend` 类，不�
 RPC／session 按块读取，原始单行与整 session 无固定字节配额；完整 JSON 值解析的内存仍与该值
 大小成比例，不能据此承诺总内存有界。
 
-普通科学回答只必填 summary、scientific_result、limitations，H/A 另填 next_action、
+普通科学回答只必填 summary、scientific_result、limitations。新准备的普通 W 任务可以省略
+summary，scientific_result 须含非空白文字。展示可取其首句，科学回答原件保持作者写入的内容。
+H/A 另填 next_action、
 route_reason，W 另填 stage_intent。标准 Codex 以简短提示要求 JSON，本地核必填字段和
 实际消费的控制选择；补填诊断指出准确角色、JSON 路径及预期形状，保留无关科学内容。
 其余科学内容开放，不套可选字段嵌套 Schema。正式独审保持独立的

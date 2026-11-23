@@ -18,6 +18,7 @@ import time
 
 from . import contracts as c, instance_display as display
 from . import native_usage, public_output, ui_semantics
+from .contracts import first_sentence
 
 ROLE_LABELS = {'H': 'H · 假设', 'W': 'W · 实验', 'A': 'A · 综合评估', 'E': 'E · 证据'}
 ROLE_VERBS = {'H': 'H 正在提出假设', 'W': 'W 正在实验', 'A': 'A 正在综合评估', 'E': 'E 正在整理证据'}
@@ -124,17 +125,6 @@ def fmt_metric(value):
     if 'e' in text or 'E' in text or len(text.partition('.')[2]) > 4:
         text = f'{value:.4f}'.rstrip('0').rstrip('.')
     return text
-
-
-def first_sentence(text, limit=240):
-    if not isinstance(text, str):
-        return None
-    text = text.strip()
-    if not text:
-        return None
-    match = re.search(r'(?<=[.!?])\s|(?<=[。！？])(?=\S)|\n', text)
-    sentence = text[:match.start()].strip() if match else text
-    return sentence if len(sentence) <= limit else sentence[:limit - 1].rstrip() + '…'
 
 
 def objective_title(text, fallback):
@@ -1432,7 +1422,7 @@ def candidate_projection(root, before_step, *, job=None, reader=None, history_on
             recommendation=payload.get('candidate_recommendation') if ui_semantics.assessment(source) and payload.get('next_action') != 'audit' else None,
             purpose=source.get('purpose'), formal_review=source.get('formal_review'),
             assessment_author=ui_semantics.assessment(source),
-            view=dict(h_scope=current_h, summary=payload.get('summary', ''),
+            view=dict(h_scope=current_h, summary=c.result_summary(payload),
                 conclusion_pages=[f'inputs/history/nodes/{step:03d}/0001.json']))
         if 'candidate_nominations' in payload:
             record['candidate_nominations'] = payload['candidate_nominations']
