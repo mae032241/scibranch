@@ -13,7 +13,7 @@ from execution_fixtures import execution_registry  # noqa: F401  (autouse local_
 def advice(tmp_path, monkeypatch):
     def make(*, node=True, delivery=False, node_tokens=100, role='H',
             role_targets=None, thinking_target=None, max_tokens=1000, max_seconds=120,
-            fragment_policy=None, wall=False):
+            fragment_policy=None, wall=False, default_search=False):
         public=tmp_path/'public';public.mkdir();objective=public/'objective.md';objective.write_text('Bounded scientific question.')
         root=tmp_path/'instance'
         reserve=(dict(closeout_a=dict(max_observed_tokens=10,max_seconds=1),inflight_tokens=5,
@@ -30,7 +30,8 @@ def advice(tmp_path, monkeypatch):
             executable.chmod(0o700)
             launcher=[str(executable)]
         controller.prepare(root,objective,public,launcher,max_tokens=max_tokens,max_seconds=max_seconds,max_steps=6,
-            model='fixture',reasoning_effort='high',search_policy=None,node_budget_mode='soft',
+            model='fixture',reasoning_effort='high',node_budget_mode='soft',
+            **({} if default_search else dict(search_policy=None)),
             wall_deadline=(dict(boot_id=budget.clock_stamp()['boot_id'],
                 at_boottime=budget.clock_stamp()['at_boottime']+120.) if wall else None),
             node_budget_policy=(role_targets or policy(tokens=node_tokens,seconds=30)) if node else None,delivery_policy=reserve,
@@ -71,6 +72,22 @@ def advice(tmp_path, monkeypatch):
             return c.read(path)
         return root,job,intent,limits,shared,publications,publish
     return make
+
+
+def test_explicit_worker_targets_are_frozen_consistently_in_advice(advice):
+    targets={role:dict(max_seconds=5400,max_observed_tokens=5_000_000) for role in 'HWAE'}
+    root,job,intent,limits,_,_,publish=advice(role='W',role_targets=targets,
+        default_search=True,max_tokens=10_000_000,max_seconds=10_800)
+    limits['advance_seconds']=intent['budget_slice']['advance_seconds']+1000
+    limits['seconds_remaining']=9000.
+    hint=publish(dict(input_tokens=2_500_000,cached_input_tokens=0,output_tokens=0))
+    assert job['search']['limits']['max_w_seconds']==5400
+    assert job['search']['limits']['max_w_observed_tokens']==5_000_000
+    assert budget.node_limits(root,job)==intent['budget_slice']['limits']==hint['targets']==targets['W']
+    assert hint['target_state']=='within'
+    assert 'notice_keys' not in hint and 'closeout_notices' not in hint
+    review=c.read(root/'host-runtime/experiment-control/001/review.json')
+    assert review['targets'] is None and review['pending'] is False
 
 
 @pytest.mark.parametrize('charged,expected',[(100,900),(950,50)])

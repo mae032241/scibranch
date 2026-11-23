@@ -16,6 +16,7 @@ from .output_repair import OutputRepairRequired
 VERSION = 1
 MAX_BYTES = 64_000
 MAX_BRIEF_BYTES = 16384
+NEW_BRIEF_BYTES = 8192
 MAX_MATERIALS = 128
 NATIVE_ORIGINALS = ('native-intent.json', 'native-outcome.json', 'usage.json',
                     'science-output.json', 'experiment-config.json', 'work-evidence.json')
@@ -293,9 +294,8 @@ def _make_brief(job, value, *, science, execution_view,research_note_view=None):
                   omitted_files=value['omitted_materials'], truncated=False,
                   material_status=value['material_status'],
                   missing_native_originals=value['missing_native_originals'],
-                  original_access='Read sealed parents and lineage originals through science-task.json. The stopped fragment\'s full output is not mounted. This brief carries its authored rows whole and counts every row it leaves out.',
-                  interpretation='Current understanding and limitations are authored claims, not independently verified observations. Unstated questions remain unknown.',
-                  scope='Fragment preview; original task and permissions remain binding. No restart or scientific qualification is granted.')
+                  original_access='science-task.json retains sealed parents and lineage originals; the stopped output is not mounted.',
+                  scope='Unsealed fragment preview; original task and permissions remain binding.')
     if (isinstance(research_note_view,dict) and isinstance(research_note_view.get('notes'),list)
             and type(research_note_view.get('omitted_rows')) is int):
         try:
@@ -308,23 +308,27 @@ def _make_brief(job, value, *, science, execution_view,research_note_view=None):
     memory=(science or {}).get('research_memory')
     preview=research_memory.preview(science,memory=memory if isinstance(memory,dict) else None,
         source=dict(source_step=job['step'],source_role=job['role'],attempt=value['binding']['attempt'],
-            task='science-task.json',original_access='The stopped fragment\'s full output is not mounted.'))
+            task='science-task.json'))
     if isinstance(memory,dict):
-        preview['memory_scope']=('This research memory comes from an output that was never sealed. Its candidates, '
-            'clues and evidence references are as W wrote them and were not verified by the publisher.')
+        preview['memory_scope']='Unsealed W memory; candidate, clue and evidence references are unverified.'
     if science is not None:result['stage_intent']=science['stage_intent']
     plan=job.get('history',{}).get('view',{}).get('mechanisms',{}).get('unfinished_plan')
     if plan is not None and isinstance(plan.get('index'),str) and len(plan['index'].encode())<=512:
         result['unfinished_mechanisms']=dict(count=plan['remaining_count'],index=plan['index'],
-            interpretation='Original unconsumed opportunities, not proof of scientifically untested mechanisms. Read the index for all entries.')
-    files=[dict(name=row['name'],name_truncated=False,retention=row['original']['retention'])
-        for row in value['materials']]
+            interpretation='Unconsumed opportunities; scientific test coverage remains unknown. Read the index for all entries.')
+    files=[]
+    for row in value['materials']:
+        parts=row['name'].split('/',3)
+        if (len(parts)==4 and parts[0]=='experiments' and parts[2]=='artifacts'
+                and parts[3] in {'result.json','execution-logs/stdout.txt','execution-logs/stderr.txt'}):
+            continue
+        files.append(dict(name=row['name'],name_truncated=False,retention=row['original']['retention']))
     # Select against the complete written packet. Scientific claims are atomic;
     # an excerpt cannot shed its scope or limitations to make room for itself.
     view=result['execution_facts']
     notes=result.get('research_notes')
     calls=view.get('calls',[])
-    if len(_bytes(dict(result,**preview)))>MAX_BRIEF_BYTES:
+    if len(_bytes(dict(result,**preview)))>NEW_BRIEF_BYTES:
         calls=execution_facts.compact_rows(calls)
         view=dict(view,calls=calls)
     note_rows=notes.get('notes',[]) if isinstance(notes,dict) else []
@@ -340,29 +344,36 @@ def _make_brief(job, value, *, science, execution_view,research_note_view=None):
         packet.update(research_memory.with_preview_rows(preview,
             [row for kind,row in selected if kind=='claims']))
         packet['direct_files']=[row for kind,row in selected if kind=='files']
-        packet['omitted_files']=value['omitted_materials']+len(files)-len(packet['direct_files'])
-        packet['truncated']=result['truncated'] or len(selected)<len(candidates)
+        packet['omitted_files']=value['omitted_materials']+len(value['materials'])-len(packet['direct_files'])
+        packet['truncated']=result['truncated'] or len(selected)<len(candidates) or packet['omitted_files']>0
         return packet
-    if len(_bytes(build([]))) > MAX_BRIEF_BYTES:
+    if len(_bytes(build([]))) > NEW_BRIEF_BYTES:
         result.pop('unfinished_mechanisms',None)
-    if len(_bytes(build([]))) > MAX_BRIEF_BYTES:
+    if len(_bytes(build([]))) > NEW_BRIEF_BYTES:
         result=dict(version=1,task='science-task.json',science_status=value['science']['status'],
+            material_status=value['material_status'],missing_native_originals=value['missing_native_originals'],
+            scope='Unsealed fragment preview; original task and permissions remain binding.',
             omitted_files=len(value['materials'])+value['omitted_materials'],
             omitted_limitations=len(science['limitations']) if science is not None else None,
             truncated=True,interpretation='Author claims and execution facts do not grant scientific qualification or execution permission.')
     for envelope in (notes,view):
         if not isinstance(envelope,dict):continue
         for field in ('unavailable_notes','navigation'):
-            while len(_bytes(build([])))>MAX_BRIEF_BYTES and envelope.get(field):
+            while len(_bytes(build([])))>NEW_BRIEF_BYTES and envelope.get(field):
                 envelope[field]=envelope[field][:-1]
     unresolved=execution_facts.PENDING_EXECUTION_STATES|{'unknown'}
     order=execution_facts.priority_indices(calls)
-    priority=([index for index in order if calls[index]['status'] in unresolved]
+    unresolved_indices=[index for index in order if calls[index]['status'] in unresolved]
+    # The preferred new envelope must not crowd out original-call identity or
+    # reconciliation. Saved envelopes keep the older read-acceptance bound.
+    required=build([candidates[index] for index in unresolved_indices])
+    max_bytes=min(MAX_BRIEF_BYTES,max(NEW_BRIEF_BYTES,len(_bytes(required))))
+    priority=(unresolved_indices
         +list(range(len(calls),len(calls)+len(claims)))
+        +list(range(len(calls)+len(claims)+len(note_rows),len(candidates)))
         +[len(calls)+len(claims)+index for index in execution_facts.head_tail_indices(len(note_rows))]
-        +[index for index in order if calls[index]['status'] not in unresolved]
-        +list(range(len(calls)+len(claims)+len(note_rows),len(candidates))))
-    return execution_facts.fit_rows(candidates,priority=priority,build=build,max_bytes=MAX_BRIEF_BYTES)
+        +[index for index in order if calls[index]['status'] not in unresolved])
+    return execution_facts.fit_rows(candidates,priority=priority,build=build,max_bytes=max_bytes)
 
 
 

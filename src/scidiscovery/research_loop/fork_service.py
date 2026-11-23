@@ -403,8 +403,13 @@ def _prepare(plan, request, transaction, *, _on_created=None):
     options['launcher'] = copy.deepcopy(selected_settings['native_launcher_argv'])
     # Editing declarations omit disabled options and literal role guidance.
     # Restore those exact values after the ordinary defaults have been applied.
-    for field in ('search_policy', 'role_guidance', 'storage_policy', 'worker_fragment_policy'):
+    for field in ('search_policy', 'node_budget_policy', 'role_guidance', 'storage_policy', 'worker_fragment_policy'):
         options[field] = copy.deepcopy(selected_settings.get(field))
+    for field in ('search_policy_origin', 'node_budget_policy_origin'):
+        if field in selected_settings:
+            options[field] = selected_settings[field]
+        else:
+            options.pop(field, None)
     if selected_settings.get('delivery_policy') is not None:
         # Keep declared invocation spellings while rebuilding (and checking)
         # the frozen launcher/input proofs through the ordinary policy validator.

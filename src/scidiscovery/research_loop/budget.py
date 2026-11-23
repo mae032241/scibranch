@@ -1404,8 +1404,12 @@ def node_limits(root, job, *, settings=None):
     elif job['role'] in ('H', 'A') and settings.get('role_budget_policy') is not None:
         limits['max_observed_tokens'] = min(limits['max_observed_tokens'], settings['role_budget_policy']['thinking_node_target_tokens'])
     if job['role'] == 'W' and settings.get('search_policy') is not None:
-        limits['max_seconds'] = min(limits['max_seconds'], settings['search_policy']['max_w_seconds'])
-        limits['max_observed_tokens'] = min(limits['max_observed_tokens'], settings['search_policy']['max_w_observed_tokens'])
+        from . import search
+        # Retained jobs own their original slice; only a new binding projects
+        # declared defaults and explicit node-target precedence.
+        worker = ((job.get('search') or {}).get('limits') or search.effective_policy(settings))
+        limits['max_seconds'] = min(limits['max_seconds'], worker['max_w_seconds'])
+        limits['max_observed_tokens'] = min(limits['max_observed_tokens'], worker['max_w_observed_tokens'])
     return limits
 
 
@@ -2945,14 +2949,10 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
     direction_review=review['direction_review']
     fragment_enabled=checkpoint.enabled_for_policy(job,settings=settings)
     context_max=(settings.get('worker_fragment_policy') or {}).get('max_context_windows') if fragment_enabled else None
-    targets=review['targets'];duration=review['duration']
+    targets=review['advice_targets'];duration=review['duration']
     author=author_closeout.author_intent(intent)
     final_return=facts['final_return']
     ordinary_w=budget_notice.ordinary_worker(job,intent,author=author,final_return=final_return is not None)
-    if ordinary_w:
-        # Admission deliberately ignores W's soft targets. Advice retains the
-        # original accepted anchor without changing that execution boundary.
-        targets=(intent.get('budget_slice') or {}).get('limits')
     prior=intent.get('budget_slice',{}).get('previous_tokens',0)
     known=prior+meter['input_tokens']+meter['output_tokens']
     consumed=known  # Retain prior/current reported counters even when coverage is unknown.
@@ -3009,16 +3009,11 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
         reserve_scope='external_closeout_floor' if closeout else 'minimal_closeout_reserve',
         current_work_observed_tokens_remaining_upper_bound=available_tokens,
         current_work_active_seconds_available=available_seconds,
-        instruction='Use the reported target, reserve and shared-balance state for this accepted work. Unknown coverage is not zero usage; reported consumption is a lower bound, and remaining upper bounds are not grants or request/billing caps. Shared ceilings are checked before the next node, without terminating this accepted node for a soft target. Original finite external-call and resource limits still apply.')
+        instruction='Targets and reserve are advisory; they do not end accepted work. Unknown usage is not zero; remaining upper bounds grant no budget. Shared admission and original call/resource limits hold.')
     if ordinary_w:
-        hint['instruction'] = ('Continue useful work within original permissions; retain progress/best/residuals. '
-            'Native context handoff uses observed capacity; missing occupancy remains unknown. '
-            'Reconcile original in-flight work; never replay unknown calls. '
-            'Independent reflection and direction supervision follow ledger/control due state. '
-            'At exhausted shared budgets, finish bounded actions and return scientific JSON. '
-            'Unknown usage!=0; remaining upper bounds are advice, not grants or billing/request caps. '
-            'Notice: delivered at the next local tool boundary. '
-            'Original finite external-call and resource limits still apply.')
+        hint['instruction'] = ('Retain progress/best/residuals; reconcile originals and never replay unknown calls. '
+            'Soft targets grant no budget; unknown usage is not zero. At shared exhaustion, return scientific JSON. '
+            'Original permissions, call/resource limits and control review requests hold.')
         if context_max is not None:
             from . import native_usage
             hint['worker_context_windows'] = dict(maximum=context_max, advice_ratio=(.90 if settings['worker_fragment_policy'].get('context_handoff_version')==2 else .85),
@@ -3028,46 +3023,37 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
             current_context=native_usage.context((context_observation or {}).get('context'))
             hint['worker_context'] = {key:current_context[key] for key in ('status','total_tokens',
                 'model_context_window','ratio','reported_at','observed_at','current_window') if key in current_context}
-            hint['instruction'] = ('Continue useful work within original permissions; preserve progress/best/residuals. '
-                f'Handoff after exceeding {context_max} observed context windows or losing required event coverage. '
-                'A current native report at 85% of the final allowed window advises preparing a safe checkpoint; '
-                'missing fullness telemetry adds no stop. Reconcile originals; retain focus/unfinished work. '
-                'Direction supervision is separate, when the host ledger/control says due. '
-                'Node time/token targets do not set this cadence. Unknown calls never replay. '
-                'Shared budgets and original finite experiment/resource limits hold. '
-                'Soft next-tool/checkpoint boundary: native compaction/requests may overshoot; unknown usage is not zero.')
+            hint['instruction'] += (f' Context: handoff after {context_max} observed windows or lost event coverage; '
+                'prepare at 85% of the final allowed window. Missing occupancy adds no stop. '
+                'Context handoff and control direction reviews have separate triggers.')
     if ordinary_w and context_max is not None and settings['worker_fragment_policy'].get('context_handoff_version')==2:
-        hint['instruction']=(f'Context policy: allow {context_max} complete native window(s), then use the next current window until occupancy exceeds 70%. '
-            'At 90% within allowed complete windows, prepare a safe checkpoint; automatic compaction alone does not require handoff. '
-            'Only a valid current-window occupancy above 70% after those complete windows requests a fresh W. '
-            'Missing occupancy remains unknown. Reconcile originals; never replay. Shared budgets, independent reflection and original permissions hold.')
+        hint['instruction']=(f'Context: allow {context_max} complete windows; prepare at 90%, hand off above 70% in the next window. '
+            'Compaction alone adds no handoff; missing occupancy remains unknown. Preserve progress/best/residuals. '
+            'Reconcile originals; never replay unknown calls. Soft targets grant no budget; unknown usage is not zero. '
+            'Shared budgets, control reviews and original permissions/call/resource limits hold.')
     if followup_tokens:
-        hint['instruction'] += (' Allow for at least the suggested follow-up token targets '
+        hint['instruction'] += (' Follow-up token targets: '
             +', '.join(f'{role}={tokens}' for role,tokens in followup_tokens.items())
-            +'; these are advice, not reserved tokens or authorization.')
+            +'; advisory, unreserved.')
     if ordinary and job['role']=='A':
         if contracts.guidance.advisory_assessment(job):
-            hint['instruction'] += (' Return fallible advice with continue_w and decision_request=null; no material issue adds no constraints. '
-                'W judges the concern and chooses its response. Shared exhaustion is handled by control admission and separate Final A; ordinary advice grants no new work or delivery.')
+            hint['instruction'] += (' Return fallible advice with continue_w and decision_request=null. '
+                'W chooses its response; no material issue adds no constraint. Control handles shared exhaustion and separate Final A.')
         elif job.get('research_strategy_version') in (1,2,3):
-            hint['instruction'] += (' Finish the current assessment by evidence/shared balance; node targets do not end research. '
-                'Existing productive work may continue with continue_w and decision_request=null. '
-                'At exhausted shared budgets, summarize existing results and gaps and use finish/deliver to request the protected final A. '
-                'Ordinary A does not authorize adapter submission; no new H/W/E is authorized at exhaustion.')
+            hint['instruction'] += (' Assess evidence/shared balance; productive work may use continue_w and decision_request=null. '
+                'At shared exhaustion, summarize results/gaps and request protected Final A with finish/deliver; no new H/W/E or adapter submission.')
         else:
-            hint['instruction'] += (' Choose normal next_action by the evidence and shared balance '
-                '(continue_w/revise_h/extract allowed). Node targets are advisory. '
-                'If the shared token or time balance is exhausted, '
-                'ordinary A must conclude now: summarize existing results and deliver an eligible existing candidate '
-                'or finish with gaps, with no new H/W/E or extra FINAL; permissions hold.')
+            hint['instruction'] += (' Choose next_action by evidence/shared balance. At shared exhaustion, '
+                'deliver an eligible existing candidate or finish with gaps; no new H/W/E or extra FINAL.')
     if author:
-        hint['instruction'] = ('The author token target is soft: finish this original scientific response at the target. '
-            'The verified author permit finite time limit remains enforced. No new experiment is authorized; all actual usage is retained.')
+        hint['instruction'] = ('Finish the original scientific response. Author tokens are a soft target; the verified permit time remains enforced. '
+            'No new experiment; retain all actual usage, including unknown coverage.')
     if final_return is not None:
         hint.update(target_kind='final_a_token_target', final_response_allowance='original_final_a_token_overrun_authorized',
             current_work_observed_tokens_remaining_upper_bound=None,
             current_work_active_seconds_available=budget_limits.minimum(node_seconds,limits.get('final_wall_seconds_remaining')),
-            instruction='Complete this same final scientific return and explain completed work, unfinished work and any evidence gap. Token targets and reference ceilings do not terminate this original return; all actual usage is retained. The original finite call duration, resources and transport boundaries remain enforced; shared time and step exhaustion do not revoke this completion. No further scientific turn is authorized.')
+            instruction='Complete this final return with results, unfinished work and evidence gaps. Tokens are advisory; retain actual usage. '
+                'Shared time/steps do not revoke this completion. Original call/resource/transport limits hold; no further scientific turn.')
     notices={}
     for dimension,used,target,shared_reached,shared_risk in (
             ('time',duration,targets['max_seconds'] if targets else None,budget_limits.reached(shared_seconds),
@@ -3111,12 +3097,10 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
     if review.get('investment_notice'):
         notices['investment']=budget_notice.worker_investment_notice()
     if ordinary and hint['reserve_state']=='reached':
-        hint['instruction'] += (' At the closeout reserve, consider returning current results and gaps within existing permissions; '
-            'reserve state is advisory and does not end this accepted work.')
+        hint['instruction'] += ' Reserve reached: consider returning results/gaps; advisory, does not end accepted work.'
     if (settings.get('wall_deadline') is not None and not closeout and final_return is None
             and not job.get('final_only') and not job.get('final_report')):
-        hint['instruction'] += (' The research wall deadline applies to this running turn. '
-            'Return your scientific output before shared time reaches zero.')
+        hint['instruction'] += ' Research wall deadline applies: return scientific output before shared time reaches zero.'
     if notices:
         hint['closeout_notices']=notices
     if notices and ordinary_w:
@@ -3230,7 +3214,9 @@ def publish_review(root,job,intent,limits,meter,*,facts,observed,context_observa
         stamp=facts['stamp'];task=facts['task']
         if intent.get('task_ref')!=task:raise ValueError('Review publication has no exact native task')
         author=author_closeout.author_intent(intent)
-        targets=node_limits(root,job,settings=settings);duration=None
+        anchor=intent.get('budget_slice')
+        targets=anchor['limits'] if anchor is not None else node_limits(root,job,settings=settings)
+        duration=None
         if targets is not None:duration=_advice_duration(intent,limits)
         elif job['role']=='W' and job.get('search'):
             targets=dict(max_observed_tokens=job['search']['limits']['max_w_observed_tokens'],max_seconds=job['search']['limits']['max_w_seconds'])
@@ -3317,6 +3303,6 @@ def publish_review(root,job,intent,limits,meter,*,facts,observed,context_observa
             if old.get('stage_anchor')!=task or old.get('scope')!=value['scope']:
                 raise ValueError('Host review projection binding changed')
         contracts.write(path,value);path.chmod(0o400)
-        return dict(mode=mode,targets=projected_targets,duration=duration,direction_review=direction_review,
+        return dict(mode=mode,targets=projected_targets,advice_targets=targets,duration=duration,direction_review=direction_review,
             research_investment=investment,investment_notice=investment_notice)
     finally:os.close(fd)

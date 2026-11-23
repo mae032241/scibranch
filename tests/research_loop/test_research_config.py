@@ -6,7 +6,7 @@ import sys
 
 import pytest
 
-from scidiscovery.research_loop import backends, cli, contracts as c, protocol, research_config
+from scidiscovery.research_loop import backends, budget, cli, contracts as c, protocol, research_config, search
 
 
 def declaration(tmp_path, extra='', *, root='instance'):
@@ -177,6 +177,76 @@ def test_legacy_output_byte_fields_roundtrip_without_capacity_relationship(tmp_p
     parsed=research_config.from_document(document,base=tmp_path)
     assert parsed['max_output_item_bytes']==8 and parsed['max_output_total_bytes']==1
     assert settings['max_output_item_bytes']==8 and settings['max_output_total_bytes']==1
+
+
+def worker_targets():
+    return {role: dict(max_observed_tokens=5_000_000, max_seconds=5400) for role in 'HWAE'}
+
+
+def test_explicit_w_targets_replace_only_implicit_search_defaults(tmp_path):
+    path = declaration(tmp_path)
+    options = research_config.load(path)
+    options['node_budget_policy'] = worker_targets()
+    settings = research_config.prepare(**options)
+    root = options['root']
+    job = c.build_job(root, 1, 'W', [])
+    assert settings['search_policy_origin'] == 'default'
+    assert 'node_budget_policy_origin' not in settings
+    assert job['search']['limits'] == dict(search.DEFAULT_POLICY,
+        max_w_seconds=5400, max_w_observed_tokens=5_000_000)
+    assert budget.node_limits(root, job) == worker_targets()['W']
+    # A model edit keeps the implicit default implicit, and the retained job
+    # still owns its previously frozen effective limits.
+    document = research_config.to_document(root)
+    assert 'breadth' not in document['budget']
+    document['agent']['model'] = 'changed-model'
+    edited = research_config.validate_update(root, document)
+    assert edited['search_policy_origin'] == 'default'
+    assert search.effective_policy(edited) == job['search']['limits']
+    document['budget']['breadth'] = dict(search.DEFAULT_POLICY)
+    explicit = research_config.validate_update(root, document)
+    assert 'search_policy_origin' not in explicit
+    assert search.effective_policy(explicit) == search.DEFAULT_POLICY
+    legacy = dict(settings)
+    legacy.pop('search_policy_origin')
+    assert search.effective_policy(legacy) == search.DEFAULT_POLICY
+    assert budget.node_limits(root, dict(job, search=dict(job['search'], limits=search.DEFAULT_POLICY)),
+        settings=settings) == dict(max_seconds=900., max_observed_tokens=2_000_000)
+
+
+def test_explicit_breadth_intersects_larger_or_smaller_node_targets(tmp_path):
+    options = research_config.load(declaration(tmp_path))
+    options.update(node_budget_policy=worker_targets(), search_policy=dict(search.DEFAULT_POLICY))
+    settings = research_config.prepare(**options, validate_only=True)
+    assert 'search_policy_origin' not in settings
+    assert search.effective_policy(settings) == search.DEFAULT_POLICY
+    settings['node_budget_policy']['W'] = dict(max_seconds=20, max_observed_tokens=30)
+    assert search.effective_policy(settings) == dict(search.DEFAULT_POLICY,
+        max_w_seconds=20, max_w_observed_tokens=30)
+
+
+def test_generated_budget_tables_roundtrip_without_becoming_explicit(tmp_path, monkeypatch):
+    config = worker_capability_declaration(tmp_path, monkeypatch)
+    config.write_text(config.read_text().replace('max_tokens = 1000', 'max_tokens = 10000000')
+        .replace('max_seconds = 120', 'max_seconds = 10800'))
+    settings = research_config.prepare(config)
+    root = tmp_path / 'instance'
+    assert settings['search_policy_origin'] == settings['node_budget_policy_origin'] == 'default'
+    assert search.effective_policy(settings) == search.DEFAULT_POLICY
+    document = research_config.to_document(root)
+    assert not {'breadth', 'node_targets'} & document['budget'].keys()
+    normalized = research_config.normalize(research_config.from_document(document, base=tmp_path))
+    assert normalized['search_policy_origin'] == normalized['node_budget_policy_origin'] == 'default'
+    document['agent']['model'] = 'another-model'
+    edited = research_config.validate_update(root, document)
+    assert edited['search_policy_origin'] == edited['node_budget_policy_origin'] == 'default'
+    assert search.effective_policy(edited) == search.DEFAULT_POLICY
+    document['budget']['node_targets'] = worker_targets()
+    explicit = research_config.validate_update(root, document)
+    assert 'node_budget_policy_origin' not in explicit
+    assert explicit['search_policy_origin'] == 'default'
+    assert search.effective_policy(explicit) == dict(search.DEFAULT_POLICY,
+        max_w_seconds=5400, max_w_observed_tokens=5_000_000)
 
 
 @pytest.mark.parametrize('value',[0,1,'true',None])

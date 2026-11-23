@@ -21,6 +21,7 @@ from . import managed_wait, configuration_updates, handoff_state, budget_limits,
 
 _DEFAULT_ROLE_GUIDANCE = object()
 _DEFAULT_SUPERVISION_POLICY = object()
+_DEFAULT_SEARCH_POLICY = object()
 # Measured sub-minute cold W follow-ups exhausted the research wall before a
 # usable return. Reuse that launch floor after accepted science; initial work
 # and collection/recovery of an accepted original keep their own allowances.
@@ -36,10 +37,12 @@ def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str],
             storage_policy: dict | None = None,
             user_updates: list[Path] | None = None,
             history_observer: dict | None = None,
-            search_policy: dict | None = search.DEFAULT_POLICY,
+            search_policy: dict | None = _DEFAULT_SEARCH_POLICY,
+            search_policy_origin: str | None = None,
             supervision_policy: dict | None = _DEFAULT_SUPERVISION_POLICY,
             correction_policy: dict | None = None,
             node_budget_policy: dict | None = None,
+            node_budget_policy_origin: str | None = None,
             delivery_policy: dict | None = None,
             resume_policy: dict | None = None,
             lineage_projection_version: int | None = 1,
@@ -66,6 +69,15 @@ def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str],
             _user_update_texts: list[str] | None = None,
             _source_facts_factory=None, _on_created=None, _fork_search_seed=None) -> dict:
     """Freeze an explicit goal, global ceilings and finite node budgets."""
+    if search_policy is _DEFAULT_SEARCH_POLICY:
+        search_policy = search.DEFAULT_POLICY
+        search_policy_origin = 'default'
+    for origin, value in ((search_policy_origin, search_policy),
+            (node_budget_policy_origin, node_budget_policy)):
+        if origin not in (None, 'default') or origin is not None and value is None:
+            raise ValueError('Unknown frozen budget policy origin')
+    if search_policy_origin == 'default' and search_policy != search.DEFAULT_POLICY:
+        raise ValueError('Default search policy origin requires the original defaults')
     from .protocol import require_preparation_behavior, require_settings_format
     if _existing_settings is not None:
         require_settings_format(_existing_settings)
@@ -391,6 +403,8 @@ def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str],
         settings['resume_policy'] = resume_limits
     if node_limits is not None:
         settings['node_budget_policy'] = node_limits
+        if node_budget_policy_origin is not None:
+            settings['node_budget_policy_origin'] = node_budget_policy_origin
     if share_limits is not None:
         settings['role_budget_policy'] = share_limits
     if selection_limits is not None:
@@ -399,6 +413,8 @@ def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str],
         settings['history_observer'] = observer
     if search_limits is not None:
         settings['search_policy'] = search_limits
+        if search_policy_origin is not None:
+            settings['search_policy_origin'] = search_policy_origin
         settings['candidate_nomination_policy'] = nomination_limits
     if _existing_settings is not None:
         for key in ('supervision_policy', 'supervision_budget_basis'):

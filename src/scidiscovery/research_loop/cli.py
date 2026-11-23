@@ -253,8 +253,8 @@ def main(argv=None):
                     candidate_audit_policy={'version':1} if args.enable_candidate_audit else None,
                     decision_contract_version=1 if args.decision_contract else None,
                     portfolio_policy=dict(review_after_cycles=args.portfolio_review_after_cycles) if args.portfolio_review_after_cycles is not None else None,
-                    search_policy=contracts.read(contracts.regular(args.search_policy, limit=4096))
-                        if args.search_policy is not None else search.DEFAULT_POLICY,
+                    **(dict(search_policy=contracts.read(contracts.regular(args.search_policy, limit=4096)))
+                        if args.search_policy is not None else {}),
                     correction_policy=contracts.read(contracts.regular(args.correction_policy, limit=4096))
                         if args.correction_policy is not None else None,
                     node_budget_policy=node_policy,

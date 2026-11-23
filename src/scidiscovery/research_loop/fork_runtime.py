@@ -4,7 +4,8 @@ from pathlib import Path
 
 
 FROZEN_TASK_SETTINGS = (
-    'search_policy', 'role_guidance', 'node_budget_policy', 'role_budget_policy', 'correction_policy',
+    'search_policy', 'search_policy_origin', 'role_guidance', 'node_budget_policy',
+    'node_budget_policy_origin', 'role_budget_policy', 'correction_policy',
     'portfolio_policy', 'worker_fragment_policy', 'candidate_nomination_policy', 'candidate_audit_policy',
     'selection_policy', 'decision_contract_version', 'handoff_authority_version', 'lineage_projection_version',
     'selection_protocol', 'node_budget_mode', 'experiment_mode', 'execution_config', 'history_observer',

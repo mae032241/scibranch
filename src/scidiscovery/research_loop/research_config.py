@@ -272,7 +272,9 @@ def normalize(options, *, frozen_skill_selection=None):
     provider.validate_declaration(result)
     backend = backends.selected(dict(result, native_backend=backend_name,
         native_launcher_argv=launcher))
-    result.setdefault('search_policy', copy.deepcopy(search.DEFAULT_POLICY))
+    if 'search_policy' not in result:
+        result['search_policy'] = copy.deepcopy(search.DEFAULT_POLICY)
+        result['search_policy_origin'] = 'default'
     for name in ('root', 'objective', 'public_root'):
         if name not in result:
             raise ValueError(f'{name} is required for preparation')
@@ -346,6 +348,7 @@ def normalize(options, *, frozen_skill_selection=None):
         if result.get('resume_policy') is not None and result.get('node_budget_policy') is None:
             result['node_budget_policy'] = {role: dict(max_observed_tokens=result['max_tokens'],
                 max_seconds=result['max_seconds']) for role in 'HWAE'}
+            result['node_budget_policy_origin'] = 'default'
     if result.get('worker_fragment_policy') is not None:
         result['worker_fragment_policy'].setdefault('context_handoff_version',2)
     return result
@@ -459,7 +462,7 @@ def to_document(root, settings=None):
         budgets['storage'] = {key: item for key, item in value['storage_policy'].items() if item is not None}
     for source, target in (('node_budget_policy', 'node_targets'), ('role_budget_policy', 'role_shares'),
                            ('search_policy', 'breadth'), ('correction_policy', 'correction')):
-        if value.get(source) is not None:
+        if value.get(source) is not None and value.get(source + '_origin') != 'default':
             budgets[target] = copy.deepcopy(value[source])
     if value.get('candidate_nomination_policy') is not None:
         budgets['candidate_extra_slots'] = value['candidate_nomination_policy']['extra_slots']
@@ -529,6 +532,12 @@ def validate_update(root, document, *, base=None):
     if candidate == baseline:
         return previous
     options = from_document(candidate, base=root if base is None else base)
+    # Omitted generated defaults retain their original provenance on unrelated
+    # edits. A newly supplied table is an explicit operator policy.
+    for name, field in (('search_policy', 'breadth'), ('node_budget_policy', 'node_targets')):
+        if field not in budget_table and previous.get(name + '_origin') == 'default':
+            options[name] = copy.deepcopy(previous[name])
+            options[name + '_origin'] = 'default'
     # Existing configuration has already been defaulted. Absence disables an
     # optional policy instead of silently recreating standard-launcher defaults.
     options.setdefault('search_policy', None)

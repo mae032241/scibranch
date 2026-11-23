@@ -51,6 +51,29 @@ def policy(value):
     return dict(value)
 
 
+def effective_policy(settings):
+    """Project W targets once; absent origin markers retain legacy ceilings."""
+    for name in ('search_policy', 'node_budget_policy'):
+        if settings.get(name + '_origin') not in (None, 'default'):
+            raise ValueError('Unknown frozen budget policy origin')
+    value = settings.get('search_policy')
+    if value is None:
+        return None
+    limits = policy(value)
+    default = settings.get('search_policy_origin') == 'default'
+    if default and limits != DEFAULT_POLICY:
+        raise ValueError('Default search policy origin requires the original defaults')
+    targets = settings.get('node_budget_policy')
+    if targets is not None:
+        worker = budget.node_policy(targets)['W']
+        explicit = settings.get('node_budget_policy_origin') != 'default'
+        for search_key, node_key in (('max_w_seconds', 'max_seconds'),
+                ('max_w_observed_tokens', 'max_observed_tokens')):
+            limits[search_key] = (worker[node_key] if default and explicit
+                else min(limits[search_key], worker[node_key]))
+    return limits
+
+
 def _frozen_sources(root,job,*,source_rows=None):
     """Resolve this exact task's declared prefix, never a latest-instance view."""
     prepared=None if source_rows is None else {row[0]['step']:row for row in source_rows}
@@ -894,7 +917,7 @@ def _correction_combination(job,parent_jobs,state):
 
 def bind(root,step,role,protocol=None,*,write_pages=True,state=None,unified=True,job=None,parent_jobs=None):
     settings=configuration_updates.for_new_job(root,step)
-    limits=settings.get('search_policy')
+    limits=effective_policy(settings)
     if limits is None:return None
     state=current_state(root,dict(step=step,role=role)) if state is None else state
     if state.get('summary') is None:raise ValueError('Current accepted scientific point state required')
