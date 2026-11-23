@@ -28,6 +28,7 @@ from . import atomic_files
 from . import guidance, delivery_review
 HANDOFF_PROTOCOL = CURRENT
 AUDIT_PROJECTION_VERSION = 1
+TASK_VIEW_VERSION = 2
 ACTIONS = {
     'H': ('experiment', 'analyze', 'extract', 'wait'),
     'A': ('continue_w', 'revise_h', 'extract', 'wait', 'finish', 'deliver'),
@@ -410,6 +411,8 @@ def response_instructions(job):
     if job.get('purpose')=='worker_consultation' or guidance.advisory_assessment(job):
         fields['implementation_reuse']=('The requesting W input materials and implementation selection carry forward unchanged. '
             'Consultation implementation_selection is retained as authored text only; it cannot clear or replace those inputs.')
+    elif job['role']=='A':
+        fields.pop('implementation_reuse')
     if job['role']=='A' and job.get('purpose')!='worker_consultation':
         fields['delivery_selection']=('To deliver, give candidate_recommendation as one exact existing candidate ID string and your rationale, and state any gaps in '
             'outputs or receipts; a delivery with stated gaps is acceptable.')
@@ -1047,7 +1050,7 @@ def _role_lineage(job, parents=()):
         # Carry only the question, summary and next step, with exact navigation
         # and explicit omissions for every excluded semantic unit.
         view['research_preview']=_short_research_preview(preview)
-    return _compact_model_view(view)
+    return view if job.get('task_view_version')==TASK_VIEW_VERSION else _compact_model_view(view)
 
 
 def _short_research_preview(preview):
@@ -1079,6 +1082,79 @@ def _compact_model_view(value):
             continue
         result[key]=item
     return result
+
+
+def _task_execution_facts(value):
+    """Shorten disposable task navigation without changing accepted evidence."""
+    if not isinstance(value,dict):return copy.deepcopy(value)
+    from . import execution_facts
+    rows=value.get('calls')
+    if not isinstance(rows,list):return copy.deepcopy(value)
+    def routine(row):
+        if not isinstance(row,dict) or row.get('status')!='known_success':return False
+        # Missing/invalid science and process diagnoses still need exact-call
+        # attention even when the process itself succeeded.
+        if row.get('public_error') or row.get('scientific_result')!='available':return False
+        navigation=row.get('navigation') or {}
+        if not isinstance(navigation,dict):return False
+        if (row.get('result_access')=='directly_readable' or any(navigation.values())
+                or row.get('output_dir') or row.get('outputs')):return False
+        return True
+    retained=[row for row in rows if not routine(row)]
+    if len(retained)==len(rows):return copy.deepcopy(value)
+    # with_rows retains counts, scope, public index pointers, unknown coverage
+    # and unresolved identities, and accounts for the excluded success rows.
+    return copy.deepcopy(execution_facts.with_rows(value,retained))
+
+
+def _task_research_notes(value):
+    """Keep unknown coverage and concrete note originals within their view cap."""
+    if not isinstance(value,dict):return copy.deepcopy(value)
+    if (value.get('note_count')==0 and value.get('unavailable_note_count')==0
+            and value.get('notes')==[] and value.get('unavailable_notes')==[]
+            and value.get('coverage')=='accepted_scope' and value.get('revision_coverage')=='complete'
+            and not value.get('diagnostic')):
+        return None
+    if isinstance(value.get('notes'),list):
+        from . import research_notes
+        return research_notes.fit_view(copy.deepcopy(value))
+    return copy.deepcopy(value)
+
+
+def _compact_task_view(job, view):
+    """Project only supplied public facts; never acquire originals here."""
+    view=copy.deepcopy(view)
+    view.pop('public_root',None)
+    capability=view.get('formal_review_capability')
+    if isinstance(capability,dict) and capability.get('choices') is None:
+        view.pop('formal_review_capability')
+    capability=view.get('audit_capability')
+    if isinstance(capability,dict) and capability.get('available') is False:
+        view.pop('audit_capability')
+    comparison=view.get('delivery_comparison')
+    if isinstance(comparison,dict) and comparison.get('rows')==[]:
+        view.pop('delivery_comparison')
+    closeout=view.get('closeout')
+    if isinstance(closeout,dict) and isinstance(closeout.get('comparison'),dict) and closeout['comparison'].get('rows')==[]:
+        closeout.pop('comparison')
+    lineage=view.get('lineage')
+    candidates=lineage.get('candidates') if isinstance(lineage,dict) else None
+    nominations=candidates.get('nominations') if isinstance(candidates,dict) else None
+    if (isinstance(nominations,dict) and nominations.get('distinct_candidate_count')==0
+            and not any(nominations.get(key) for key in ('representatives','extras','gaps',
+                'pending_mechanisms','diagnostics'))):
+        candidates.pop('nominations')
+    if isinstance(lineage,dict):view['lineage']=_compact_model_view(lineage)
+    if job.get('role')=='A':
+        for key in ('experiment_execution','managed_execution_wait'):
+            view.pop(key,None)
+    if 'execution_facts' in view:
+        view['execution_facts']=_compact_model_view(_task_execution_facts(view['execution_facts']))
+    if 'research_notes' in view:
+        notes=_task_research_notes(view['research_notes'])
+        if notes is None:view.pop('research_notes')
+        else:view['research_notes']=_compact_model_view(notes)
+    return view
 
 
 def science_view(job, root=None):
@@ -1254,7 +1330,8 @@ def _science_view(job, root, *, parent_sources, policy, qualified_materials, exe
            if job.get('project') is not None else {}),
         **(dict(configured_delivery=job['configured_delivery']) if 'configured_delivery' in job else {}),
         'parents': parents,
-        **(dict(execution_facts=_compact_model_view(execution_fact_view)) if execution_fact_view is not None else {}),
+        **(dict(execution_facts=execution_fact_view if job.get('task_view_version')==TASK_VIEW_VERSION else
+            _compact_model_view(execution_fact_view)) if execution_fact_view is not None else {}),
         **(dict(research_notes=job['history']['research_notes'])
            if job.get('history',{}).get('research_notes') is not None else {}),
         'reading_order':reading[job['role']]
@@ -1279,8 +1356,14 @@ def _science_view(job, root, *, parent_sources, policy, qualified_materials, exe
             if 'managed_execution_wait' in job else {}),
         'outputs': 'artifacts/', 'scratch': 'work/',
     }.items() if value}
+    if job.get('task_view_version')==TASK_VIEW_VERSION:
+        view['reading_order']=reading[job['role']]+(
+            ' Follow lineage.indexes/next_page for omitted history; aliases name the same original. '
+            'Use only assigned inputs; reuse unchanged evidence already read in this session. '
+            'Historical originals remain readable without client query support.')
     from . import candidate_refs
-    return candidate_refs.public_fields(view,candidate_refs.for_job(job))
+    view=candidate_refs.public_fields(view,candidate_refs.for_job(job))
+    return _compact_task_view(job,view) if job.get('task_view_version')==TASK_VIEW_VERSION else view
 
 
 @dataclass
@@ -2180,6 +2263,7 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
                instruction=instruction, direct_refs=refs, direct_materials=materials, direct_entry_points=entry_points, global_materials=globals_,
                evidence_return=evidence_return, **(dict(selected_inputs=selected) if selected else {}),
                handoff_protocol=protocol, worker_view_version=1, lineage_projection_version=1)
+    if review_binding is None:job['task_view_version']=TASK_VIEW_VERSION
     if update_texts:job['global_update_texts']=update_texts
     if retained is None or retained.get('managed_output_view')==1:
         job['managed_output_view']=1
@@ -2707,22 +2791,8 @@ def _validate_task_view(root, work, job):
     if job.get('formal_review'):
         if view!=science_view(job,root):raise ValueError('Frozen formal review task changed')
         return view
-    expected_global=dict(objective='inputs/global/objective.md',
-        updates=[row['path'] for row in job['global_materials'][1:]])
-    parents=view.get('parents',[]) if isinstance(view,dict) else None
-    if (not isinstance(view,dict) or view.get('role')!=job['role']
-            or view.get('global')!=expected_global or view.get('public_root')!=job['public_root']
-            or not isinstance(parents,list) or any(not isinstance(row,dict) for row in parents)):
-        raise ValueError('Frozen scientific task changed its input binding')
-    expected={row['path'] for row in job['direct_refs']}
-    actual=[row.get('conclusion') for row in parents]
-    if (any(not isinstance(path,str) for path in actual) or len(actual)!=len(expected)
-            or set(actual)!=expected):
-        raise ValueError('Frozen scientific task changed its exact parents')
-    if view.get('consultation')!=consultation_view(job):
-        raise ValueError('Frozen scientific task changed its exact consultation requester')
-    if 'assessment_handoff' in job and view.get('assessment_handoff') != job['assessment_handoff']:
-        raise ValueError('Frozen scientific task changed its assessment sources')
+    from . import shared_input_views
+    shared_input_views.validate_task_from_facts(job,view)
     return view
 
 

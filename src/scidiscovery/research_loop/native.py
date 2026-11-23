@@ -67,7 +67,7 @@ def _direct_task_brief(job, task):
         return None  # Sparse or historical frozen tasks keep their original entry.
     rules=c.response_instructions(job)
     brief={key:value for key,value in task.items()
-        if key not in {*rules,'lineage','execution_facts','research_notes','research_note_recording',
+        if key not in {*rules,'public_root','implementation_reuse','lineage','execution_facts','research_notes','research_note_recording',
             'experiment_execution','managed_execution_wait'}}
     lineage=task.get('lineage')
     if isinstance(lineage,dict):
@@ -81,7 +81,7 @@ def _direct_task_brief(job, task):
         brief['lineage']=c._compact_model_view(lineage)
     facts=task.get('execution_facts')
     if facts:
-        brief['execution_facts']=c._compact_model_view(facts)
+        brief['execution_facts']=facts
     notes=task.get('research_notes')
     if notes:
         if isinstance(notes,dict) and isinstance(facts,dict):
@@ -94,7 +94,7 @@ def _direct_task_brief(job, task):
                 for key in ('navigation','scope','source_cutoff','node_count'):
                     if notes.get(key) is not None and notes.get(key)==facts.get(key):
                         notes.pop(key)
-        brief['research_notes']=c._compact_model_view(notes)
+        brief['research_notes']=notes
     parents=brief.get('parents')
     if job.get('role') in {'A','W'} and isinstance(parents,list):
         concise=[]
@@ -130,7 +130,7 @@ def _direct_task_brief(job, task):
     else:
         brief['objective_original']=dict(path=objective,size_bytes=len(goal.encode('utf-8')),
             instruction='Read this complete assigned objective before work; all requirements apply.')
-    return brief
+    return c._compact_task_view(job,brief)
 
 
 class _NativeProgress:

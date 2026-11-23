@@ -259,9 +259,10 @@ def selected_science_view(root, job):
 
 
 def _selected_science_view(job, *, selected, policy, qualified):
-    from . import user_guidance
+    from . import contracts, user_guidance
     view = copy.deepcopy(selected['science_task'])
-    view['public_root'] = job['public_root']
+    if job.get('task_view_version') != contracts.TASK_VIEW_VERSION:
+        view['public_root'] = job['public_root']
     view.pop('user_guidance', None)
     view.update(user_guidance.public(job))
     view.pop('execution_authority', None)

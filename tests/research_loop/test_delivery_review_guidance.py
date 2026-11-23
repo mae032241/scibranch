@@ -8,6 +8,7 @@ import pytest
 
 from scidiscovery.research_loop import accepted_budget, backends, budget_notice, contracts as c
 from scidiscovery.research_loop import decision, delivery_review, guidance, native
+from scidiscovery.research_loop import execution_facts, shared_input_views
 from scidiscovery.research_loop.output_repair import OutputRepairRequired
 from test_history_handoff import finish
 from test_result_schema import rendered_contract
@@ -19,6 +20,73 @@ def backend(name):
         native_launcher_argv=['codex'] if name=='codex' else ['independent'],
         native_options={} if name=='codex' else None),
         schema_transport='prompt' if name=='codex' else None)
+
+
+@pytest.mark.parametrize('role',['H','W','A','E'])
+def test_task_view_version_binds_public_root_omission_and_legacy_original(tmp_path,role):
+    root=prepare(tmp_path,None,research_strategy_version=3)
+    job=c.build_job(root,1,role,[])
+    work=c.workspace(root,1);task=c.read(work/'science-task.json')
+    assert job['task_view_version']==c.TASK_VIEW_VERSION==2
+    assert job['worker_view_version']==1
+    assert job['public_root']==c.settings(root)['public_root']
+    assert 'public_root' not in task
+    assert c._validate_task_view(root,work,job)==task
+    with pytest.raises(ValueError,match='input binding'):
+        shared_input_views.validate_task_from_facts(job,dict(task,public_root=job['public_root']))
+    legacy=dict(job);legacy.pop('task_view_version')
+    original_task=dict(task,public_root=job['public_root'])
+    c.write(work/'science-task.json',original_task)
+    frozen=(work/'science-task.json').read_bytes()
+    assert c._validate_task_view(root,work,legacy)==original_task
+    with pytest.raises(ValueError,match='input binding'):
+        shared_input_views.validate_task_from_facts(legacy,dict(original_task,public_root='different'))
+    brief=native._direct_task_brief(legacy,original_task)
+    assert 'public_root' not in brief
+    assert (work/'science-task.json').read_bytes()==frozen
+    if role=='A':
+        assert 'experiment_execution' not in task
+        assert 'managed_execution_wait' not in task
+    else:
+        assert 'formal_review_capability' not in task
+
+
+def test_task_projection_retains_exact_decisive_call_facts_and_note_uncertainty():
+    rows=[dict(call_id=call,status=status,observation_basis='accepted_terminal',
+        scientific_result='available',selected_code=None) for call,status in (
+            ('routine','known_success'),('readable','known_success'),
+            ('failed','known_failed'),('uncertain','unknown'))]
+    rows[-1]['public_error']=dict(code='terminal_evidence_missing',diagnostic='Reconcile this same call')
+    facts=execution_facts.render(facts=rows,scope=dict(kind='accepted_sources',node='current'),
+        public_refs={'readable':dict(result=['inputs/parents/001/experiments/readable/outputs/result.txt'])},
+        coverage='accepted_scope')
+    facts['navigation']=['inputs/history/001/index.json']
+    notes=dict(version=1,scope=dict(kind='accepted_sources',node='current'),note_count=0,
+        omitted_rows=0,notes=[],unavailable_notes=[],unavailable_note_count=0,
+        coverage='accepted_scope',revision_coverage='complete',navigation=[])
+    task=dict(execution_facts=facts,research_notes=notes,
+        formal_review_capability=dict(enabled=True,choices=None),
+        audit_capability=dict(available=False,unavailable_reason='candidate_audit_disabled'),
+        delivery_comparison=dict(rows=[],rule='No comparison rows'),
+        lineage=dict(candidates=dict(nominations=dict(distinct_candidate_count=0,
+            representatives=[],extras=[],gaps=[],pending_mechanisms=[],diagnostics=[]))))
+    original=json.loads(json.dumps(task))
+    projected=c._compact_task_view(dict(role='W'),task)
+    shown=projected['execution_facts']
+    assert [row['call_id'] for row in shown['calls']]==['readable','failed','uncertain']
+    for actual,expected in zip(shown['calls'],facts['calls'][1:]):
+        assert actual==c._compact_model_view(expected)
+    assert shown['observed_calls']==4 and shown['omitted_rows']==1
+    assert shown['status_counts']['known_success']==2
+    assert shown['navigation']==facts['navigation']
+    assert not set(projected)&{'research_notes','formal_review_capability','audit_capability','delivery_comparison'}
+    assert 'nominations' not in projected.get('lineage',{}).get('candidates',{})
+    assert task==original
+    unknown=dict(notes,coverage='partial',revision_coverage='partial',unavailable_note_count=1,
+        unavailable_notes=[dict(note_id='N1',diagnostic='research_note_original_unavailable')])
+    retained=c._compact_task_view(dict(role='W'),dict(research_notes=unknown))['research_notes']
+    assert retained['coverage']=='partial' and retained['unavailable_note_count']==1
+    assert retained['unavailable_notes']==unknown['unavailable_notes']
 
 
 @pytest.mark.parametrize('scope',['final_only','delivery_review'])

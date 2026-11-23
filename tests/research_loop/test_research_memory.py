@@ -194,6 +194,94 @@ def test_consultation_and_new_worker_keep_question_candidate_and_original():
     assert next_w['candidate_memory']['source']['source_step']==1
 
 
+@pytest.mark.parametrize('role,purpose',[('W',None),('H','worker_consultation'),
+    ('A','worker_consultation'),('A',None),('E',None)])
+def test_research_publication_keeps_one_complete_memory_and_removes_legacy_duplicates(monkeypatch,role,purpose):
+    value=selected_memory()
+    value['clues']=[dict(observed_fact='A retained residual differs only under zero initialization',
+        applicability='The public split',limited_negative='This does not reject the optimizer',
+        evidence=value['candidates'][0]['evidence'])]
+    memory=research_memory.project(value,**memory_facts(),source=dict(original='old-science.json'))
+    science=dict(summary='The failure is conditional.',scientific_result='Full understanding.',limitations=['Public split only'])
+    prior=lineage.research_navigation({},dict(role='W',step=1,research_strategy_version=3),science,
+        node_path='nodes/001',retained_memory=memory)
+    legacy=research_memory.preview(science,memory=memory,source=prior['current_author'])
+    prior['latest_w']['handoff']=legacy
+    prior['direction_supervision']=dict(recent_rounds=[dict(round_id='old-round')])
+    prior['research_notes']=dict(notes=[dict(text='A duplicate authored note')])
+    before=copy.deepcopy(prior)
+    def no_reads(*args,**kwargs):raise AssertionError('Public memory projection must use produced facts')
+    monkeypatch.setattr(c,'read',no_reads)
+    monkeypatch.setattr(c,'regular',no_reads)
+    navigation=lineage.research_navigation(prior,dict(role=role,purpose=purpose,step=2,research_strategy_version=3),
+        science,node_path='nodes/002')
+    assert navigation['candidate_memory']==memory
+    assert navigation['candidate_memory']['candidates']==memory['candidates']
+    assert navigation['candidate_memory']['clues']==memory['clues']
+    assert navigation['candidate_memory']['source']==memory['source']
+    assert 'direction_supervision' not in navigation and 'research_notes' not in navigation
+    assert 'unresolved_questions' not in navigation
+    assert all('handoff' not in row for key,row in navigation.items() if key.startswith('latest_') and row is not None)
+    assert navigation['latest_w']['original']==f'inputs/history/nodes/{2 if role=="W" else 1:03d}/scientific-original.json'
+    compact=(json.dumps(navigation,ensure_ascii=False,indent=2)+'\n').encode()
+    duplicated=copy.deepcopy(navigation)
+    duplicated['latest_w']['handoff']=legacy
+    old=(json.dumps(duplicated,ensure_ascii=False,indent=2)+'\n').encode()
+    assert len(old)-len(compact)>len(json.dumps(memory,ensure_ascii=False).encode())
+    assert compact.count(value['clues'][0]['limited_negative'].encode())==1
+    assert prior==before
+
+
+def test_research_preview_uses_whole_accepted_limits_and_counts_every_omitted_unit(monkeypatch):
+    memory=research_memory.project(selected_memory(),**memory_facts(),source=dict(original='memory.json'))
+    memory['diagnostics']=[dict(pointer='/research_memory/candidates/1',reason='candidate_original_unavailable')]
+    memory['update_source']=dict(original='rejected-update.json')
+    memory['update_diagnostics']=[dict(pointer='/research_memory/clues/0',reason='evidence_original_unavailable')]
+    science=dict(scientific_result='The initialization effect remains conditional. '+('Further observations. '*200),
+        limitations=['A caveat too long for an excerpt. '*20,'Public split only','No independent sample','No causal proof'])
+    navigation=lineage.research_navigation({},dict(role='W',step=1,research_strategy_version=3),science,
+        node_path='nodes/001',retained_memory=memory)
+    before=copy.deepcopy(navigation)
+    def no_reads(*args,**kwargs):raise AssertionError('Preview must use the accepted excerpt and memory')
+    monkeypatch.setattr(c,'read',no_reads)
+    monkeypatch.setattr(c,'regular',no_reads)
+    preview=lineage.research_preview(navigation)
+    assert preview['scientific_summary']==c.result_summary(science)
+    assert preview['limitations']==['Public split only','No independent sample']
+    assert preview['omitted_limitations']==2
+    assert preview['current_understanding'] is None and preview['omitted_understanding']==1
+    assert preview['source']==navigation['current_author']
+    assert preview['memory_source']==memory['source']
+    assert preview['diagnostics']==memory['diagnostics']
+    assert preview['update_source']==memory['update_source']
+    assert preview['update_diagnostics']==memory['update_diagnostics']
+    assert preview['candidates']==memory['candidates']
+    short=c._short_research_preview(preview)
+    assert short['scientific_summary']==preview['scientific_summary']
+    assert short['limitations']==preview['limitations'] and short['omitted_limitations']==2
+    assert short['omitted_candidates']==len(memory['candidates'])
+    assert navigation==before
+
+
+def test_research_preview_preserves_legacy_inline_handoff_and_omits_uncertain_clipped_limits():
+    memory=research_memory.project(selected_memory(),**memory_facts(),source=dict(original='memory.json'))
+    science=dict(summary='A complete authored summary.',scientific_result='Complete understanding.',limitations=['A full caveat'])
+    navigation=lineage.research_navigation({},dict(role='W',step=1,research_strategy_version=3),science,
+        node_path='nodes/001',retained_memory=memory)
+    legacy=research_memory.preview(science,memory=memory,source=navigation['current_author'])
+    navigation['latest_w']['handoff']=copy.deepcopy(legacy)
+    before=copy.deepcopy(navigation)
+    assert lineage.research_preview(navigation)==legacy
+    assert navigation==before
+    del navigation['latest_w']['handoff']
+    navigation['latest_w'].update(limitations=['An uncertain clipped caveat'],
+        limitations_truncated=True,limitations_omitted_count=2)
+    preview=lineage.research_preview(navigation)
+    assert preview['scientific_summary']==science['summary']
+    assert preview['limitations']==[] and preview['omitted_limitations']==3
+    assert preview['candidates']==memory['candidates']
+
+
 def test_optional_malformed_update_preserves_last_usable_memory():
     prior=dict(candidate_memory=research_memory.project(selected_memory(),**memory_facts(),source={'original':'first.json'}))
     result=research_memory.retain(prior,dict(role='W',research_strategy_version=3),dict(research_memory='bad'),

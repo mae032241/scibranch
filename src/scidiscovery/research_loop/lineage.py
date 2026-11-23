@@ -274,8 +274,8 @@ def retained_research_memory(prior, job, payload, *, node_path, memory_facts):
             original='inputs/history/'+node_path+'/scientific-original.json'),facts=memory_facts)
 
 
-def research_navigation(prior, job, payload, *, node_path, supervision_state=None, memory_facts=None,
-        retained_memory=_MEMORY_UNPRODUCED,budget_facts=None,research_note_view=None):
+def research_navigation(prior, job, payload, *, node_path, memory_facts=None,
+        retained_memory=_MEMORY_UNPRODUCED):
     """Project authored research locators at the existing single-node writer.
 
     The producer supplies the preceding accepted navigation and current original.
@@ -283,12 +283,23 @@ def research_navigation(prior, job, payload, *, node_path, supervision_state=Non
     """
     latest={key:copy.deepcopy(prior.get(key)) for key in
         ('latest_w','latest_h','latest_assessment','latest_consultation_a')}
+    # Older public nodes embedded another complete memory preview here. New
+    # publications retain one memory snapshot and derive previews from it.
+    for authored in latest.values():
+        if isinstance(authored,dict):authored.pop('handoff',None)
     role=job['role'];purpose=job.get('purpose')
     original='inputs/history/'+node_path+'/scientific-original.json'
     science='inputs/history/'+node_path+'/science.json'
     authored=dict(source_step=job['step'],source_role=role,
         **authored_excerpt(payload),
         science=science,original=original,scientific_result=dict(path=science,pointer='/scientific_result'))
+    if role=='W':
+        # The default research preview carries whole caveats with explicit
+        # omissions; a byte-clipped caveat is useful only in general navigation.
+        limitations=payload.get('limitations',[])
+        authored['limitations']=[text for text in limitations if len(text.encode())<=160][:2]
+        authored['limitations_truncated']=False
+        authored['limitations_omitted_count']=len(limitations)-len(authored['limitations'])
     if role=='W':latest['latest_w']=authored
     elif role=='H':latest['latest_h']=authored
     elif role=='A' and purpose=='worker_consultation':latest['latest_consultation_a']=authored
@@ -297,30 +308,39 @@ def research_navigation(prior, job, payload, *, node_path, supervision_state=Non
     result=dict(version=1,**latest,
         current_author=dict(source_step=job['step'],source_role=role,science=science,original=original),
         candidates='inputs/history/'+node_path+'/index.json',
-        unresolved_questions='Read the linked authored scientific_result and limitations; active work remains in the existing work navigation.',
         previous=prior.get('current_author'),
-        scope='Derived authored-source navigation only. Excerpts mark omissions; linked originals retain complete text. For complete candidate navigation, inspect candidate entities in the linked node index and follow its previous links. Consultation is not a completed A assessment cycle. Authored navigation and candidate availability grant no qualification. No scientific ranking or confidence is inferred.')
-    if research_note_view is not None:
-        result['research_notes']=copy.deepcopy(research_note_view)
-    if supervision_state is not None:
-        from . import supervision
-        result['direction_supervision']=supervision.project(supervision_state,budget_facts=budget_facts)
-        previous={row['round_id']:row for row in prior.get('direction_supervision',{}).get('recent_rounds',[])}
-        for row in result['direction_supervision']['recent_rounds']:
-            if row['source_step']==job['step']:
-                row['original']=original
-            elif row['round_id'] in previous and 'original' in previous[row['round_id']]:
-                row['original']=previous[row['round_id']]['original']
+        scope='Authored navigation; linked originals retain complete claims and limitations. Consultation is not a completed A assessment. No ranking, execution permission or qualification.')
     if job.get('research_strategy_version')==3 or prior.get('candidate_memory') is not None:
         memory=(retained_research_memory(prior,job,payload,node_path=node_path,memory_facts=memory_facts)
             if retained_memory is _MEMORY_UNPRODUCED else retained_memory)
         if memory is not None:result['candidate_memory']=memory
-        result['unresolved_questions']='Read candidate_memory.question, candidate entries and candidate-independent clues: authored observations, applicability, limited negatives and open questions, then their exact scientific originals. Exploratory candidates, declared lineage and results are distinct; a limited negative does not reject a whole mechanism.'
-    if role=='W':
-        from . import research_memory
-        authored['handoff']=research_memory.fit_preview(research_memory.preview(payload,
-            memory=result.get('candidate_memory'),source=result['current_author']),max_bytes=history.MAX_HANDOFF_PREVIEW_BYTES)
     return result
+
+
+def research_preview(research):
+    """Use accepted excerpts and memory without reopening scientific originals."""
+    from . import research_memory
+    authored=research.get('latest_w')
+    if not isinstance(authored,dict):return None
+    # Frozen older producers supplied this complete inline preview. Its exact
+    # authored claims and omission counters remain valid for their old packet.
+    if isinstance(authored.get('handoff'),dict):return authored['handoff']
+    source={key:authored[key] for key in ('source_step','source_role','science','original') if key in authored}
+    limitations=authored.get('limitations',[])
+    preview=research_memory.preview(dict(summary=authored.get('summary'),limitations=limitations),
+        memory=research.get('candidate_memory'),source=source)
+    preview['omitted_understanding']=int(authored.get('scientific_result') is not None)
+    missing_limits=authored.get('limitations_omitted_count',0)
+    preview['omitted_limitations']=missing_limits
+    if authored.get('limitations_truncated'):
+        # Older excerpts have one aggregate truncation flag. No retained row
+        # can be trusted to be whole, so keep their count and exact original.
+        preview['limitations']=[]
+        preview['omitted_limitations']=len(limitations)+missing_limits
+    if authored.get('summary_truncated'):
+        preview['omitted_summary']=int(preview['scientific_summary'] is not None)
+        preview['scientific_summary']=None
+    return preview
 
 
 def project(root, before_step, *, source_cutoff=None, extra_steps=(), include_details=True):
@@ -484,6 +504,9 @@ def bounded_brief(value, *, research_preview=None):
                 candidate_facts=[],candidate_facts_omitted_count=original.get('candidate_facts_omitted_count',0)+len(original.get('candidate_facts',[])),
                 selection_protocol=original.get('selection_protocol',0),public_audits=[],
                 audits_omitted_count=original.get('audits_omitted_count',0)+len(original.get('public_audits',[]))))
+        if original.get('recent_entities'):
+            value['candidates']['recent_entities']=original['recent_entities']
+            value['candidates']['recent_entities_omitted_count']=original['recent_entities_omitted_count']
         if nominations:
             value['candidates']['nominations']=dict(source_step=nominations['source_step'],index=nominations['index'],
                 distinct_candidate_count=nominations['distinct_candidate_count'],preview_in_index=True)
@@ -879,6 +902,11 @@ def bind_from_facts(root, step, role, protocol, *, base, head, policy,
         nomination_aliases[identity]=original.get('public_reference',identity)
     candidates['nominations']=candidate_refs.public_fields(
         candidate_nominations.preview(nominations,'inputs/history/breadth-table.json'),nomination_aliases)
+    if role=='A' and tip is not None:
+        entities=[row for row in tip.get('entities',[]) if row.get('kind')=='candidate']
+        if entities:
+            candidates['recent_entities']=entities[:4]
+            candidates['recent_entities_omitted_count']=len(entities)-len(candidates['recent_entities'])
     enabled=policy.get('search_policy') is not None
     mechanisms=dict(availability='available' if enabled or summary['mechanism_count'] else 'unavailable',
         count=summary['mechanism_count'],pending_count=summary['pending_count'],focus=summary['focus'],
@@ -895,9 +923,8 @@ def bind_from_facts(root, step, role, protocol, *, base, head, policy,
             scope='Declared relationships; read exact node navigation for original facts.'),
         access='Read the indexed node and its previous links for complete history; exact public entity pages support point choices. Unread history remains unknown.')
     research=(tip or {}).get('research') or {}
-    research_preview=(research.get('latest_w') or {}).get('handoff')
     binding=dict(prefix=prefix,breadth_snapshot=head['search_ref'],inputs=[],
-        view=bounded_brief(view,research_preview=research_preview))
+        view=bounded_brief(view,research_preview=research_preview(research)))
     if tip is not None and tip.get('execution_facts') is not None:
         binding['execution_facts']=tip['execution_facts']
     if tip is not None and tip.get('research_notes') is not None:

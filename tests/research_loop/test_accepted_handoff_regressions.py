@@ -78,6 +78,11 @@ def test_fork_worker_overview_uses_current_source_h_goal_not_child_goal(tmp_path
     fork_service.create(root,2,child,budget=limits,
         expected_preview_id=preview['preview_id'],operation_id='overview-source-origin')
     job=fork_runtime.build_selected_job(child,2)
+    from scidiscovery.research_loop import shared_input_views
+    selected_view=c.read(c.workspace(child,2)/'science-task.json')
+    assert job['task_view_version']==worker['task_view_version']==c.TASK_VIEW_VERSION
+    assert 'public_root' not in selected_view
+    shared_input_views.validate_task_from_facts(job,selected_view)
     head=accepted_budget.read(child)
     assert head['search']['table']==before['table']
     assert job['search']['breadth']['catalog']==dict(prefix=head['prefix'],max_ordinal=1)

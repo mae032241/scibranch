@@ -754,8 +754,7 @@ def prepare_node(root, job, payload, seal, *, inventory):
         # An optional preview failure does not change accepted science.
         node['research_notes']=None
     node['research']=lineage.research_navigation(prior_research,job,payload,node_path=base,
-        supervision_state=search_delta['summary'],retained_memory=retained_memory,budget_facts=supervision_facts,
-        research_note_view=node['research_notes'])
+        retained_memory=retained_memory)
     node['entities']=[]
     for name,row in search_delta['rows'].items():
         parts=name.split('/',2)

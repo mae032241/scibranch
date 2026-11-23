@@ -607,9 +607,13 @@ def test_voluntary_ready_one_final_a_delivers_exact_candidate_and_reconciles_ori
     from test_closeout_protocol import scene
     root=scene(tmp_path,[])
     calls=[];effects=[];invoke=delivery.invoke
+    entities=[]
     def final_call(root,step,**kwargs):
         job=c.read_job(root/'jobs'/f'{step:03d}.json')
         assert step==3 and delivery_review.scope(job)=='delivery_review' and not job.get('final_only')
+        work=c.workspace(root,step)
+        task=c.read(work/'science-task.json')
+        entities.extend(task['lineage']['candidates'].get('recent_entities',[]))
         calls.append(step);publish(root,job,action='deliver',candidate='run-1')
     def maybe_unknown(root,intent,remaining,**kwargs):
         effects.append((intent['action_kind'],intent['operation_id']))
@@ -625,6 +629,12 @@ def test_voluntary_ready_one_final_a_delivers_exact_candidate_and_reconciles_ori
         assert result['status']=='delivery_unknown'
         result=controller.run(root)
     assert result['status']=='delivery_confirmed',result
+    history=c.read(root/'jobs/003.json')['history']
+    public=root/history['prefix']['visibility_root']['path']
+    index=c.read(public/history['prefix']['tip']['navigation']['path'])
+    assert len(entities)==2, (index['entities'],history['view']['candidates'])
+    for entity in entities:
+        assert c.read(public/entity['page'].removeprefix('inputs/history/'))['observation']['id']==entity['reference']
     assert calls==[3] and not (root/'jobs/004.json').exists()
     actions=budget.closeout_state(root)['actions']
     assert [row['intent']['action_kind'] for row in actions]==['submit','confirm']
