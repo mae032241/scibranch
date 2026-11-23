@@ -21,10 +21,10 @@ from . import managed_wait, configuration_updates, handoff_state, budget_limits,
 
 _DEFAULT_ROLE_GUIDANCE = object()
 _DEFAULT_SUPERVISION_POLICY = object()
-# Measured sub-minute cold corrections exhausted the research wall before a
-# usable return. This launch floor applies only to a new delivery correction;
-# it neither grants a full operation window nor limits an accepted W turn.
-MIN_FRESH_DELIVERY_CORRECTION_SECONDS = 60.
+# Measured sub-minute cold W follow-ups exhausted the research wall before a
+# usable return. Reuse that launch floor after accepted science; initial work
+# and collection/recovery of an accepted original keep their own allowances.
+MIN_FRESH_WORKER_SECONDS = 60.
 
 
 def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str], *,
@@ -854,7 +854,7 @@ def _parents(*steps):
     return list(dict.fromkeys(step for step in steps if step is not None))
 
 
-def _launch_limit(root, settings, *, role=None, evidence_return=None):
+def _launch_limit(root, settings, *, role=None, evidence_return=None, has_prior_work=False):
     limits = budget.snapshot(root, settings)
     if budget_limits.reached(limits['seconds_remaining']):
         return "wall_limit"
@@ -862,11 +862,12 @@ def _launch_limit(root, settings, *, role=None, evidence_return=None):
     if budget_limits.reached(budget_limits.remaining(limits['max_tokens'],
             observed.get('accounted_tokens',observed['observed_tokens']))):
         return "token_limit"
+    correction = (evidence_return or {}).get('kind')=='delivery_correction'
     if (settings.get('research_strategy_version')==3 and limits.get('wall_deadline_bounded') is True
-            and role=='W' and (evidence_return or {}).get('kind')=='delivery_correction'
+            and role=='W' and (correction or has_prior_work)
             and limits['seconds_remaining'] is not None
-            and limits['seconds_remaining']<MIN_FRESH_DELIVERY_CORRECTION_SECONDS):
-        return 'delivery_correction_window_unavailable'
+            and limits['seconds_remaining']<MIN_FRESH_WORKER_SECONDS):
+        return 'delivery_correction_window_unavailable' if correction else 'worker_followup_window_unavailable'
     return None
 
 
@@ -1713,7 +1714,7 @@ def _run(root, *, continue_wait=None):
             if reserve_stop:
                 return start_final(completed, step, role, reserve_stop)
             budget.transition(root, 'advance', 'controller_launch_boundary')
-            limit = _launch_limit(root, settings,role=role,evidence_return=evidence_return)
+            limit = _launch_limit(root, settings,role=role,evidence_return=evidence_return,has_prior_work=completed>0)
             if limit:
                 return start_final(completed, step, role, limit)
             node_limit = budget.node_admission(root, dict(step=step, role=role))
@@ -1745,7 +1746,7 @@ def _run(root, *, continue_wait=None):
             # Job creation is reversible; check again at the actual launch boundary.
             if (root / "pause.request").exists():
                 return _finish(root, settings, "paused", completed, last, next_role=role)
-            limit = _launch_limit(root, settings,role=role,evidence_return=evidence_return)
+            limit = _launch_limit(root, settings,role=role,evidence_return=evidence_return,has_prior_work=completed>0)
             if limit:
                 return start_final(completed, step, role, limit)
             try:
@@ -2129,7 +2130,9 @@ def _resume_final(root, begin):
         return False
     events,_ = budget._events(root)
     raised = budget._threshold_raised(events,begin['seq'])
-    if not raised or _launch_limit(root,contracts.settings(root)) is not None:
+    cursor = begin['resume_cursor']
+    if not raised or _launch_limit(root,contracts.settings(root),role=cursor['role'],
+            evidence_return=cursor.get('evidence_return'),has_prior_work=begin['source_cutoff']>0) is not None:
         return False
     if (root/'pause.request').exists() or correction.gate(root,begin['source_cutoff']) is not None:
         return False
@@ -2138,7 +2141,6 @@ def _resume_final(root, begin):
         return False  # Finish/collect this exact original A first.
     from . import accepted_budget
     first = max(begin['first_step'],accepted_budget.read(root)['max_local_step'])+1
-    cursor = begin['resume_cursor']
     if cursor['source_refs'] and cursor['author_correction'] is None:
         reference = cursor['source_refs'][-1]
         source_step = reference['step']

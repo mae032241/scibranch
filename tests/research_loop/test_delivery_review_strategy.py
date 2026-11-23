@@ -385,12 +385,16 @@ def test_fresh_delivery_correction_requires_its_scoped_wall_start_window(tmp_pat
     binding=delivery_review.make('delivery_correction',3,1)
     reason=controller._launch_limit(tmp_path,settings,role='W',evidence_return=binding)
     assert reason==('delivery_correction_window_unavailable' if blocked else None)
-    # Ordinary research, other roles, legacy active budgets and collection of
-    # an already accepted turn keep the original launch-budget semantics.
+    assert controller._launch_limit(tmp_path,settings,role='W',has_prior_work=True)==(
+        'worker_followup_window_unavailable' if blocked else None)
+    # Initial work, other roles, and legacy active budgets retain their original
+    # launch semantics. Accepted originals bypass this fresh-launch check.
     assert controller._launch_limit(tmp_path,settings,role='W') is None
     assert controller._launch_limit(tmp_path,settings,role='A',evidence_return=binding) is None
+    assert controller._launch_limit(tmp_path,settings,role='A',has_prior_work=True) is None
     limits['wall_deadline_bounded']=False
     assert controller._launch_limit(tmp_path,settings,role='W',evidence_return=binding) is None
+    assert controller._launch_limit(tmp_path,settings,role='W',has_prior_work=True) is None
     limits['wall_deadline_bounded']=True
     assert controller._launch_limit(tmp_path,dict(settings,research_strategy_version=2),role='W',evidence_return=binding) is None
     assert controller._launch_limit(tmp_path,settings) is None
@@ -413,6 +417,91 @@ def test_near_wall_deadline_correction_routes_to_protected_final_before_creating
     assert result['status']=='final_a_completed',result
     assert calls==[4] and c.read(root/'jobs/004.json')['role']=='A'
     assert not (root/'jobs/005.json').exists()
+
+
+@pytest.mark.parametrize('entry',['ordinary','resume_research'])
+@pytest.mark.parametrize('seconds',[58.6,0.])
+def test_cold_worker_followup_preserves_protected_final_before_and_after_deadline(tmp_path,monkeypatch,entry,seconds):
+    root=current_instance(tmp_path)
+    if entry=='ordinary':
+        finish(root,1,'W',[],stage_intent='handoff')
+        next_step=2
+    else:
+        chain(root)
+        publish(root,review(root),action='resume_research',request=copy.deepcopy(REQUEST))
+        next_step=4
+    snapshot=budget.snapshot
+    monkeypatch.setattr(budget,'snapshot',lambda root,settings=None:
+        dict(snapshot(root,settings),seconds_remaining=seconds,wall_deadline_bounded=True))
+    calls=[]
+    def final_call(root,step,**kwargs):
+        job=c.read_job(root/'jobs'/f'{step:03d}.json')
+        assert job['role']=='A' and job['final_only']
+        calls.append(step);publish(root,job,action='finish')
+    monkeypatch.setattr(controller,'_native_call',final_call)
+    result=controller.run(root)
+    assert result['status']=='final_a_completed',result
+    assert calls==[next_step] and c.read(root/'jobs'/f'{next_step:03d}.json')['role']=='A'
+    assert not (root/'jobs'/f'{next_step+1:03d}.json').exists()
+    assert result['reason']=='scientific_delivery_declined'
+
+
+@pytest.mark.parametrize('accepted',[False,True])
+def test_cold_window_retains_initial_worker_and_accepted_original_collection(tmp_path,monkeypatch,accepted):
+    root=current_instance(tmp_path)
+    if accepted:
+        finish(root,1,'W',[],stage_intent='handoff')
+        source=c.read_job(root/'jobs/001.json')
+        route=controller._route(root,1,'W',handoff_state.read_sealed(root,1),source,None,None)
+        job=c.build_job(root,2,'W',list(route.parents),instruction=route.instruction,
+            evidence_return=route.evidence_return)
+        record=c.host_record(c.workspace(root,2))
+        intent=dict(task_ref=c.record_ref(root/'jobs/002.json'))
+        c.write(record/'native-intent.json',intent)
+        accepted_budget.accept_native(root,2,record,intent)
+        # This original was accepted before the remaining window shrank. A
+        # recognized interrupted turn is collected without fresh admission.
+        monkeypatch.setattr(controller.runtime,'node_state',lambda root,step:'interrupted')
+    snapshot=budget.snapshot
+    monkeypatch.setattr(budget,'snapshot',lambda root,settings=None:
+        dict(snapshot(root,settings),seconds_remaining=58.6,wall_deadline_bounded=True))
+    calls=[]
+    def execute(root,step,**kwargs):
+        job=c.read_job(root/'jobs'/f'{step:03d}.json')
+        calls.append((step,job['role'],kwargs.get('launch',False)))
+        if job['role']=='W':
+            assert not job.get('final_only')
+            finish(root,step,'W',[int(ref['path'].split('/')[2]) for ref in job['direct_refs']],
+                preserve_native_intent=accepted)
+        else:
+            publish(root,job,action='finish')
+    monkeypatch.setattr(controller,'_native_call',execute)
+    result=controller.run(root)
+    first=2 if accepted else 1
+    assert result['reason']=='scientific_delivery_declined',result
+    assert calls==[(first,'W',not accepted),(first+1,'A',True)]
+    assert budget.closeout_state(root)['begin'] is None
+
+
+@pytest.mark.parametrize('seconds,reopens',[(0.,False),(58.6,False),(60.,True)])
+def test_raised_final_budget_rechecks_saved_worker_followup_window(tmp_path,monkeypatch,seconds,reopens):
+    settings=dict(research_strategy_version=3)
+    monkeypatch.setattr(c,'settings',lambda root:settings)
+    monkeypatch.setattr(budget,'snapshot',lambda root,settings:
+        dict(seconds_remaining=seconds,max_tokens=1000,wall_deadline_bounded=True))
+    monkeypatch.setattr(native,'usage',lambda root:dict(observed_tokens=0))
+    monkeypatch.setattr(budget,'_events',lambda root:([],None))
+    monkeypatch.setattr(budget,'_threshold_raised',lambda events,seq:True)
+    monkeypatch.setattr(controller.correction,'gate',lambda root,cutoff:None)
+    monkeypatch.setattr(accepted_budget,'read',lambda root:dict(max_local_step=3))
+    monkeypatch.setattr(budget,'task_step_available',lambda root,step:True)
+    monkeypatch.setattr(budget,'node_admission',lambda *args,**kwargs:None)
+    resumed=[]
+    monkeypatch.setattr(budget,'resume_final',lambda root,begin,first:resumed.append(first))
+    begin=dict(mode='final',seq=1,first_step=3,source_cutoff=2,
+        resume_cursor=dict(role='W',evidence_return=None,source_refs=[],author_correction=None))
+    assert controller._resume_final(tmp_path,begin) is reopens
+    assert resumed==([4] if reopens else [])
 
 
 @pytest.mark.parametrize('used',[0,1])
