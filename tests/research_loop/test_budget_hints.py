@@ -201,6 +201,7 @@ def test_current_publisher_adds_stable_notice_from_loaded_budget_risk(advice):
     target=publish(dict(input_tokens=100,cached_input_tokens=90,output_tokens=0))
     assert set(target['closeout_notices'])=={'token'}
     assert target['closeout_notices']['token']['cause']=='node'
+    assert 'notice_keys' not in target
     repeated=publish(dict(input_tokens=101,cached_input_tokens=90,output_tokens=0))
     assert repeated['closeout_notices']==target['closeout_notices']
     shared.update(observed_tokens=1000,accounted_tokens=1000,unknown_steps=[1])
@@ -208,6 +209,38 @@ def test_current_publisher_adds_stable_notice_from_loaded_budget_risk(advice):
     assert exhausted['closeout_notices']['token']['cause']=='shared'
     assert exhausted['unknown_usage'] is True
     assert exhausted['notification_channel']==dict(status='unavailable',reason='not_preflighted')
+
+
+def test_feedback_soft_target_delivery_uses_actual_current_receipt(advice):
+    root,_,_,_,shared,_,publish=advice(role='W')
+    hint=publish(dict(input_tokens=100,cached_input_tokens=0,output_tokens=0))
+    assert hint['notice_keys']=='token-node'
+    work=c.workspace(root,1)
+    first=feedback.budget_hint(work)
+    assert first['closeout_notices']==hint['closeout_notices']
+    assert 'soft_target_notice_consumed' not in first
+    assert budget_notice.hook_output(work,0) is not None
+    consumed=feedback.budget_hint(work)
+    assert consumed['soft_target_notice_consumed'] is True
+    assert 'closeout_notices' not in consumed
+    shared.update(observed_tokens=900,accounted_tokens=900)
+    warning=publish(dict(input_tokens=101,cached_input_tokens=0,output_tokens=0))
+    assert warning['notice_keys']=='token-shared-risk'
+    reported=feedback.budget_hint(work)
+    assert reported['closeout_notices']==warning['closeout_notices']
+    assert reported['closeout_notices']['token']['cause']=='shared'
+    assert 'soft_target_notice_consumed' not in reported
+    shared.update(observed_tokens=1000,accounted_tokens=1000)
+    exhausted=publish(dict(input_tokens=101,cached_input_tokens=0,output_tokens=0))
+    assert exhausted['notice_keys']=='token-shared-exhausted'
+    invalid=dict(warning,target_state='within',closeout_notices=dict(future=dict(cause='shared',text='Unknown advice')))
+    temporary=work/'work/.budget-status-invalid.tmp'
+    temporary.write_text(json.dumps(invalid))
+    temporary.replace(work/'work/budget-status.json')
+    unavailable=feedback.budget_hint(work)
+    assert unavailable['notice_status']=='unavailable'
+    assert unavailable['status']=='observed_advice'
+    assert 'soft_target_notice_consumed' not in unavailable
 
 
 @pytest.mark.parametrize('role','HAE')

@@ -91,6 +91,11 @@ permissions, resources, Skills and defaults belong to
 [Research configuration](RESEARCH_CONFIGURATION.md).
 
 Managed execution freezes the selected adapter interface and exact accepted call.
+The task-bound experiment tool waits for the original receipt within a bounded
+segment. Standard Codex binds the tool over MCP, and Pi runs the same launcher
+through its blocking shell. Pending calls with a verified query route can be
+polled inside the tool. Host stop, collection, and recovery retain their original
+admission rules.
 Host-owned Git capture binds selected code; scientific inputs and outputs keep
 their original references. Linux read-only mounts protect selected scientific
 inputs at launch. Workers and same-user processes remain trusted: native

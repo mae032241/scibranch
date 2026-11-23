@@ -38,7 +38,8 @@ if app_server:
    hooks.append(dict(key='/<session-flags>/config.toml:'+key+':0:0',eventName=event,
     enabled=True,isManaged=False,trustStatus='untrusted',currentHash='sha256:'+'0'*64,
     source='sessionFlags',sourcePath='/<session-flags>/config.toml',handlerType='command',
-    command=handler['command'],timeoutSec=handler['timeout'],additionalContextLimit=handler.get('additionalContextLimit')))
+    displayOrder=len(hooks),matcher=None,command=handler['command'],timeoutSec=handler['timeout'],
+    additionalContextLimit=handler.get('additionalContextLimit'),**{'async':handler.get('async',False)}))
   send(dict(id=request['id'],result=dict(data=[dict(cwd=os.environ['THIN_HWA_WORKSPACE'],hooks=hooks,warnings=[],errors=[])])))
   raise SystemExit(0)
  resume=request['method']=='thread/resume'
@@ -84,7 +85,6 @@ transport_resume=resume
 fresh_repair=(not resume and (work/'work/launches').is_file()
  and 'Read work/repair-source-output.json' in prompt)
 if fresh_repair:
- assert 'Read work/science-resume.json first' in prompt
  assert (work/'work/science-resume.json').is_file()
  assert (work/'work/repair-source-output.json').is_file()
  assert (work/'work/completed-observation').read_text()=='one retained observation'
@@ -102,6 +102,21 @@ elif transport_resume:
  assert thread in args
  assert prompt.strip()
  assert (work/'work/completed-observation').read_text()=='one retained observation'
+if config.get('output_repair_probe') and role=='W':
+ retained_config=work/'work/experiment-config.json'
+ original_config=work/'work/original-experiment-config.json'
+ has_experiment_tool=('scid_experiment' in wire_config.get('mcp_servers',{}) if app_server
+  else any(arg.startswith('mcp_servers.scid_experiment=') for arg in args))
+ if not resume:
+  assert has_experiment_tool
+  original_config.write_bytes(retained_config.read_bytes())
+ else:
+  assert retained_config.read_bytes()==original_config.read_bytes()
+  assert '\nExecution: ' not in prompt
+  assert not has_experiment_tool
+  (work/'work/output-repair-retained.json').write_text(json.dumps(dict(
+   config=json.loads(retained_config.read_text()),
+   original_output=(work/'work/completed-observation').read_text())))
 payload=dict(summary='Deterministic CLI transport',scientific_result='No scientific qualification is asserted.',
  limitations=['Only native communication is simulated.'],implementation_selection=None)
 completed_work=config['fault'].startswith('completed-')
@@ -197,23 +212,6 @@ elif role=='W':
     assert 'Fix diagnosed JSON/layout only' in prompt and 'deliverable_path_collision' in prompt
     assert 'Remove redundant copies' in prompt
     if config['fault']!='nomination-layout-repeat':copied.unlink()
-  if resume and config.get('output_repair_probe'):
-   import subprocess
-   from scidiscovery.research_loop.worker_execution_bridge import SUBMISSION_DIRECTORY
-   bridge=[sys.executable,'-m','scidiscovery.research_loop.worker_execution_bridge',
-    '--submission-directory',str(work/SUBMISSION_DIRECTORY)]
-   def probe(name,arguments):
-    outcome=subprocess.run([*bridge,*arguments],capture_output=True,text=True)
-    (work/('work/output-repair-'+name+'.json')).write_text(json.dumps(
-     dict(code=outcome.returncode,result=json.loads(outcome.stdout))))
-   probe('query',['query','--call-id',locator['call_id']])
-   probe('collect',['collect','--call-id',locator['call_id']])
-   directory=work/'experiments/repair-probe';directory.mkdir(parents=True)
-   script=work/'code/repair-probe.py'
-   declared=dict(version=1,metrics=[],outputs=[dict(path='artifacts/new-managed-effect.txt')])
-   script.write_text('from pathlib import Path\nPath("artifacts/new-managed-effect.txt").write_text("unexpected new effect")\nPath('+repr(str(work/'artifacts/output-repair-new-effect.txt'))+').write_text("unexpected new effect")\nPath("artifacts/result.json").write_text('+repr(json.dumps(declared))+')\n')
-   probe('run',['run','--experiment-dir',str(directory),'--script',str(script),
-    '--mechanism','1'])
   payload['mechanism_findings']=[dict(mechanism='h001.m1',basis='observed',finding='One retained fixture observation; target suitability remains for A.')]
   value=dict(representatives=[dict(mechanism_ref=mechanisms[0]['mechanism_ref'],candidate=locator,reason='A retained model for this scientific mechanism.')],extras=[],gaps=[])
   if completed_work:
@@ -514,6 +512,22 @@ def test_default_cli_automatic_work_repair_uses_existing_allowance_and_seals(tmp
     assert {path:path.read_bytes() for path in configuration}==configuration
 
 
+def test_output_repair_retains_original_client_and_outputs_without_execution_attachment(
+        tmp_path,execution_registry):
+    root,_,env=prepare_cli(tmp_path,fault='missing',output_repair_probe=True)
+    result=cli(root,'run',env=env)
+    work=c.workspace(root,1);chain=execution.records(root,1)
+    assert len(chain)==2,result
+    assert (chain[0]/'result-identity.json').is_file(),result
+    assert not experiment_client.supports_same_turn_wait(c.read(chain[0]/'experiment-config.json')['execution_interface'])
+    assert 'output_repair' in c.read(chain[1]/'native-intent.json')
+    assert not (chain[1]/'experiment-config.json').exists()
+    retained=c.read(work/'work/output-repair-retained.json')
+    assert retained['original_output']=='one retained observation'
+    assert retained['config']==c.read(work/'work/original-experiment-config.json')
+    assert (work/'work/experiment-config.json').read_bytes()==(work/'work/original-experiment-config.json').read_bytes()
+
+
 @pytest.mark.parametrize('repair_kind',['output','work'])
 def test_default_cli_first_repair_without_session_uses_fresh_context_and_seals(
         tmp_path,execution_registry,repair_kind):
@@ -553,6 +567,7 @@ def test_default_cli_first_repair_without_session_uses_fresh_context_and_seals(
     else:
         assert repair['context_reason']=='worker_resume_metadata_unavailable'
         assert 'work_repair' not in repair
+        assert (work/'work/output-repair-retained.json').is_file()
     assert repair['repair_source_projection']['status']=='unverified_author_draft'
     assert (work/'work/repair-source-output.json').read_bytes()==(record/'science-output.json').read_bytes()
     assert c.read(work/'work/science-resume.json')==repair['science_resume']

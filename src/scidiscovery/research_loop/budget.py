@@ -3081,9 +3081,22 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
             and not job.get('final_only') and not job.get('final_report')):
         hint['instruction'] += (' The research wall deadline applies to this running turn. '
             'Return your scientific output before shared time reaches zero.')
-    if notices:hint['closeout_notices']=notices
+    if notices:
+        hint['closeout_notices']=notices
+    if notices and ordinary_w:
+        # The current hint owns receipt identity; receipts remain the only
+        # delivery record. Soft advice must not consume a later shared warning.
+        exhausted=budget_limits.reached(remaining) or budget_limits.reached(shared_seconds)
+        keys=' '.join(budget_notice.notice_key(dimension,notices[dimension],shared_exhausted=exhausted)
+            for dimension in ('time','token','review','progress','investment') if dimension in notices)
+        hint=dict(notice_keys=keys,**hint)
     data=(json.dumps(hint,ensure_ascii=False,indent=2,allow_nan=False)+'\n').encode()
     if len(data)>4096:
+        data=(json.dumps(hint,ensure_ascii=False,separators=(',',':'),allow_nan=False)+'\n').encode()
+    if len(data)>4096 and 'notice_keys' in hint:
+        # The fast projection is optional. Keep the previously valid advice
+        # rather than losing a publication solely to this extra field.
+        hint.pop('notice_keys')
         data=(json.dumps(hint,ensure_ascii=False,separators=(',',':'),allow_nan=False)+'\n').encode()
     if len(data)>4096:
         # Optional detail can grow independently of the fresh budget facts.

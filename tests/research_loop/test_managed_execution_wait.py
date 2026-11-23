@@ -19,7 +19,7 @@ pytestmark = pytest.mark.process_e2e
 
 # Synthetic native transport only: standard launches use the real app-server
 # adapter and declared metadata helper, never header-only session qualification.
-LAUNCHER = r'''import hashlib,json,os,pathlib,shlex,subprocess,sys,time,tomllib
+LAUNCHER = r'''import hashlib,json,os,pathlib,subprocess,sys,time,tomllib
 args=sys.argv[1:];app_server='app-server' in args
 work=pathlib.Path(os.environ['THIN_HWA_WORKSPACE'])
 home=pathlib.Path(os.environ['CODEX_HOME'] if app_server else os.environ['THIN_HWA_NATIVE_HOME']);role=os.environ['THIN_HWA_ROLE']
@@ -248,7 +248,7 @@ text=json.dumps(payload)
 if app_server:
  def hook(name,event):
   handler=config['hooks'][name][0]['hooks'][0]
-  return subprocess.run(shlex.split(handler['command']),input=json.dumps(event).encode(),
+  return subprocess.run(['/bin/sh','-c',handler['command']],input=json.dumps(event).encode(),
    stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=handler['timeout'],check=True).stdout
  assert hook('PostModelRequest',dict(cwd=str(work),session_id=thread,hook_event_name='PostModelRequest',
   status='completed',transcript_path=str(p),token_usage=dict(input_tokens=10,cached_input_tokens=2,output_tokens=2)))==b''

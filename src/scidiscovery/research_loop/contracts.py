@@ -417,8 +417,9 @@ def response_instructions(job):
             +('revise_h/review/extract' if ordinary_research else 'revise_h/review')
             +' require a nonblank consultation_question. Replies return as advice.\n'
             +implementation_guidance(job)+'\n'
-            'At handoff, consultation or conclusion, save key findings and conditional negatives in optional '
-            'research_memory. It replaces the prior snapshot; omitted/null keeps it. Shape: '
+            'At handoff, consultation or conclusion, save a complete working summary with key findings and conditional '
+            'negatives in optional research_memory; a successor reads it first. It replaces the prior snapshot; '
+            'omitted/null keeps it. Shape: '
             '{question,candidates?:[{candidate,data,evaluation,evidence:[{ref,relation:supports|opposes|unknown,note}],'
             'failure_condition,open_question,limitations:[]}],'
             'clues?:[{observed_fact?,applicability?,limited_negative?,open_question?,evidence:[{ref,relation,note}]}],'
@@ -427,13 +428,14 @@ def response_instructions(job):
             'Evidence ref accepts the returned retained path for a managed output (output_dir plus the name when shown), '
             'an exact artifacts/ or experiments/ output, a listed I ID, or an assigned inputs/ file; '
             'unavailable, ambiguous or wrong-source refs reject the complete evidence row. '
+            'Keep newly authored scripts and summaries a successor needs under artifacts/; other work/ paths are '
+            'local scratch. The framework carries those originals to successors. '
             'When assigned, read accepted full memory at /candidate_memory in lineage.indexes.research.\n'
             'Continuation context: '+(context if isinstance(context,str) else json.dumps(context,ensure_ascii=False,separators=(',',':'))
                 if job.get('worker_fragment_policy') else 'unavailable')
             +'. Original usage and permissions remain bound to this task.'
-            +(' For decision or abandoning a direction, state the preferred candidate and intended use, decisive comparisons '
-                'with conditions and metrics, remaining objectives, what negative evidence rules out, and feasible work '
-                'that could change the decision (or why none remains). Preserve the strongest unresolved clue with exact '
+            +(' For decision or abandoning a direction, state the preferred candidate and intended use and decisive '
+                'comparisons with conditions and metrics. Preserve the strongest unresolved clue with exact '
                 'evidence; use its concrete gap as the consultation_question when asking direction advice.' if ordinary_research else ''))
         from . import worker_research
         if worker_research.applicable(job):
@@ -441,15 +443,20 @@ def response_instructions(job):
     scoped=delivery_review.binding(job)
     if scoped is not None and scoped['kind']=='delivery_review':
         fields['delivery_selection']=('deliver accepts one exact existing candidate: give candidate_recommendation as its ID string and your rationale. '
+            'Only deliver authorises that exact candidate. '
             'finish declines every candidate: give no recommendation and state the limits truthfully. '
             'When worthwhile material work remains within the original remaining budget and permissions, prefer resume_research. '
             'Use it for broader or iterative investigation, a new mechanism, or consultation, even for one material gap. '
-            'It returns to ordinary W research. '
+            'It returns to ordinary W research, including from a single retained candidate. '
             'W chooses directions and methods. '
             'Give decision_request {decision: candidate|mechanism|compliance, question, change_criterion} with a nonblank question and change_criterion. '
+            'The criterion states what would resolve the gap, show material progress, or change the next research step or supported candidate. '
+            'When reviewing a module or invariant, group material defects in that scope into one focused request when practical. '
+            'An empty eligible set prevents only new managed execution. '
             +('continue_w asks W, once only, for one bounded discriminating check within the existing correction scope '
               'that can settle a material uncertainty or explicitly determine the next candidate or research choice: give '
-              'the same decision_request shape. W chooses the methods.' if scoped['corrections_used']==0 else
+              'the same decision_request shape. A bounded check may address related doubts, read retained evidence and use '
+              'only already-frozen active mechanisms; no declarations or H/A/E.' if scoped['corrections_used']==0 else
               'The one bounded correction has been used; worthwhile work remaining requires resume_research.'))
     elif scoped is not None:
         fields.pop('breadth_response',None)
@@ -1113,8 +1120,7 @@ def _science_view(job, root, *, parent_sources, policy, qualified_materials, exe
     ordinary = (delivery_review.scope(job) is None and job.get('purpose') is None and not any(job.get(key) for key in
         ('final_report', 'final_only', 'engineering_repair', 'author_correction', 'correction_request')))
     if ordinary and job['role']=='W':
-        question=job['instruction']+('\nThis is your research session. Declare or revise the mechanisms you are testing and the '
-            'experiment_question before managed experiments, and build on the retained originals and candidate memory. '
+        question=job['instruction']+('\nThis is your research session. Build on the retained originals and candidate memory. '
             'Early exploration does not need a candidate or a mature hypothesis.')
     if job.get('scientific_work_unit'):
         question += '\nWork unit: ' + job['scientific_work_unit']

@@ -13,6 +13,7 @@ from .worker_execution_bridge import MAX_BYTES, MAX_CLIENT_WAIT_SECONDS
 
 MAX_FRAME_BYTES = 64 * 1024
 MAX_ARGUMENTS = 128
+CLIENT_TIMEOUT_SECONDS = MAX_CLIENT_WAIT_SECONDS + 30
 TOOL = dict(
     name='exp',
     description=('Invoke the current task’s managed experiment command. Pass argument tokens after exp. '
@@ -31,6 +32,15 @@ def _text(value, *, error=False):
     return dict(content=[dict(type='text', text=value)], isError=error)
 
 
+def _client_error(status, reason, note, **facts):
+    return _text(json.dumps(dict(status=status, reason=reason, note=note, **facts)), error=True)
+
+
+def _unknown_receipt(reason, **facts):
+    return _client_error('unknown', reason, 'The experiment client did not return an exact receipt. '
+        'Reconcile only a known original submission reference. Never replay an uncertain run.', **facts)
+
+
 def _call(launcher, params):
     arguments = params.get('arguments')
     if (params.get('name') != TOOL['name'] or not isinstance(arguments, dict)
@@ -39,19 +49,35 @@ def _call(launcher, params):
             or any(not isinstance(arg, str) or '\x00' in arg for arg in arguments['arguments'])):
         return _text('Pass the argument tokens after exp as an array of strings.', error=True)
     try:
-        completed = subprocess.run(
+        process = subprocess.Popen(
             [str(launcher), *arguments['arguments']], cwd=launcher.parents[2],
-            stdin=subprocess.DEVNULL, capture_output=True, check=False,
-            timeout=MAX_CLIENT_WAIT_SECONDS + 30,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
-        if len(completed.stdout) > MAX_BYTES:
-            raise ValueError('Receipt exceeds bound')
-        receipt = json.loads(completed.stdout)
-        if not isinstance(receipt, dict):
-            raise ValueError('Receipt is missing')
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return _text('Experiment receipt unavailable. Recover the original submission with exp resume.', error=True)
-    return _text(completed.stdout.decode('utf-8').rstrip('\n'))
+    except OSError as error:
+        return _client_error('known_not_started', 'client_launch_failed',
+            'The experiment client could not start. Check the task launcher.',
+            error_type=type(error).__name__, errno=error.errno)
+    with process:
+        try:
+            stdout, stderr = process.communicate(timeout=CLIENT_TIMEOUT_SECONDS)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            process.kill()
+            return _unknown_receipt('client_timeout' if isinstance(error, subprocess.TimeoutExpired)
+                else 'client_io_error')
+    if len(stdout) > MAX_BYTES:
+        return _unknown_receipt('receipt_exceeds_bound', returncode=process.returncode)
+    try:
+        text=stdout.decode('utf-8').rstrip('\n')
+        if isinstance(json.loads(text),dict):return _text(text)
+    except ValueError:
+        pass
+    # Keep only a bounded class of stderr diagnostics. Raw text may contain
+    # task paths, argv or provider credentials.
+    stderr_tail=stderr[-2048:]
+    error_type=next((kind for kind in ('ModuleNotFoundError','ImportError','PermissionError')
+        if (kind+':').encode() in stderr_tail),None)
+    return _unknown_receipt('invalid_client_receipt',returncode=process.returncode,
+        **(dict(stderr_type=error_type) if error_type else dict(stderr_present=bool(stderr))))
 
 
 def serve(launcher, requests, responses):

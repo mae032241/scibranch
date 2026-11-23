@@ -50,17 +50,25 @@ def require_mounts():
 
 
 @pytest.mark.parametrize('same_turn',[False,True])
-def test_task_launcher_executes_real_bridge_help_with_clear_environment_and_changed_cwd(tmp_path,same_turn):
+def test_task_launcher_executes_real_bridge_help_with_clear_environment_and_changed_cwd(tmp_path,monkeypatch,same_turn):
     import shlex
     work=tmp_path/'task with spaces';(work/'work').mkdir(parents=True)
+    external=tmp_path/'startup bundle';external.mkdir()
+    monkeypatch.chdir(tmp_path)
+    source=str(Path(c.__file__).resolve().parents[2])
+    monkeypatch.setenv('PYTHONPATH',os.pathsep.join(('',external.name,source,str(external),'')))
     prefix=[sys.executable,'-m','scidiscovery.research_loop.worker_execution_bridge',
         '--submission-directory',str(work/'work/experiment')]
     if same_turn:prefix.append('--same-turn-wait')
     launcher=views.prepare_experiment_launcher(work,prefix)
     assert launcher==work/views.EXPERIMENT_BIN/'exp'
-    assert shlex.split(launcher.read_text().splitlines()[1])[1:-1]==prefix
-    environment=dict(PATH=str(launcher.parent)+':/usr/bin:/bin',
-        PYTHONPATH=str(Path(c.__file__).parents[2]))
+    lines=launcher.read_text().splitlines()
+    assert shlex.split(lines[1])==['export','PYTHONPATH='+os.pathsep.join((source,str(external)))]
+    assert shlex.split(lines[2])[1:-1]==[*views.experiment_python_command(prefix[2]),*prefix[3:]]
+    # The model's cwd and shell environment cannot select another installation.
+    shadow=tmp_path/'scidiscovery';shadow.mkdir()
+    (shadow/'__init__.py').write_text("raise RuntimeError('Caller cwd package was imported')\n")
+    environment=dict(PATH=str(launcher.parent)+':/usr/bin:/bin')
     for argv in (['/bin/sh','-c','exp help run'],[str(launcher),'run','--help']):
         result=subprocess.run(argv,cwd=tmp_path,env=environment,capture_output=True,text=True,timeout=10)
         assert result.returncode==0,result.stderr+result.stdout
@@ -109,8 +117,7 @@ assert result.returncode==0,(result.stdout,result.stderr)
 assert json.loads(result.stdout).get('status')!='caller_error'
 '''
     command=views.wrap_from_facts(facts,[sys.executable,'-c',code,str(launcher)])
-    environment=dict(os.environ,PATH=str(launcher.parent)+':/usr/bin:/bin',
-        PYTHONPATH=str(Path(c.__file__).parents[2]))
+    environment=dict(PATH=str(launcher.parent)+':/usr/bin:/bin')
     result=subprocess.run(command,cwd=work,env=environment,capture_output=True,text=True,timeout=15)
     assert result.returncode==0,result.stderr+result.stdout
 

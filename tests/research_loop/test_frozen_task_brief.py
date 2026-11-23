@@ -69,6 +69,39 @@ def test_historical_task_without_frozen_updates_keeps_original_navigation(monkey
     assert native._direct_task_brief(job,task) is None
 
 
+@pytest.mark.parametrize('role',['W','A'])
+@pytest.mark.parametrize('same_original',[True,False])
+def test_direct_brief_deduplicates_navigation_and_keeps_distinct_evidence(monkeypatch,role,same_original):
+    job,task=task_values()
+    job['role']=role
+    monkeypatch.setattr(c,'response_instructions',lambda job:{})
+    source=dict(original='inputs/parents/001/conclusion.json',source_step=1,source_role='W')
+    memory_source=source if same_original else dict(source,original='inputs/history/002/science.json')
+    scope=dict(kind='lineage',step=3)
+    navigation=dict(path='inputs/history/research.json')
+    other_navigation=navigation if same_original else dict(path='inputs/history/notes.json')
+    task['lineage']=dict(research_preview=dict(source=source,memory_source=memory_source,question='Retained question'))
+    task['parents']=[dict(conclusion=source['original'],history_alias='inputs/history/001/science.json',
+        summary='Observed finding',scientific_result='Observed finding',limitations=['Unverified transfer'])]
+    task['execution_facts']=dict(scope=scope,source_cutoff=2,node_count=1,navigation=navigation,
+        calls=[dict(call_id='original-call',status='unknown')])
+    task['research_notes']=dict(scope=scope,source_cutoff=2,node_count=1,navigation=other_navigation,
+        notes=[dict(text='Retained competing explanation')])
+    original=deepcopy(task)
+
+    brief=native._direct_task_brief(job,task)
+
+    preview=brief['lineage']['research_preview']
+    assert preview['source']==source and preview['question']=='Retained question'
+    assert preview.get('memory_source')==(None if same_original else memory_source)
+    assert brief['parents']==[dict(conclusion=source['original'],scientific_result='Observed finding',
+        limitations=['Unverified transfer'])]
+    assert brief['execution_facts']==task['execution_facts']
+    assert brief['research_notes']['notes']==task['research_notes']['notes']
+    assert brief['research_notes'].get('navigation')==(None if same_original else other_navigation)
+    assert task==original
+
+
 def test_worker_guidance_explains_how_to_edit_a_sealed_source_copy():
     text=guidance.ADVISORY_WORKER_FIRST['W']
     assert 'cp --no-preserve=mode' in text and 'chmod u+w on the working copy' in text

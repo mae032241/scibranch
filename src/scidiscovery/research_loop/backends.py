@@ -936,8 +936,10 @@ class Codex(Backend):
         position=len(self.launcher)+1
         extra=['-c','shell_environment_policy.set.PATH='+json.dumps(path)]
         if launcher is not None and self.standard:
-            server=dict(command=sys.executable,args=['-m','scidiscovery.research_loop.experiment_tool',
-                '--launcher',str(launcher)],env={'PYTHONPATH':str(Path(__file__).resolve().parents[2])})
+            from . import shared_input_views
+            command=shared_input_views.experiment_python_command('scidiscovery.research_loop.experiment_tool')
+            server=dict(command=command[0],args=[*command[1:],'--launcher',str(launcher)],
+                env=shared_input_views.experiment_python_environment())
             # The common native permission encoder intentionally accepts no
             # numbers; these are fixed transport bounds, not native grants.
             definition=_toml(server)[:-1]+', startup_timeout_sec=10.0, tool_timeout_sec=360}'
@@ -997,12 +999,13 @@ class Codex(Backend):
         return [*args[:position],*extra,*args[position:]]
 
     def hook_inventory_args(self, args, work):
-        """Same native config/cwd; metadata-only app-server, never a model turn."""
+        """Same hooks/cwd, excluding the task experiment tool from metadata."""
         if not self.standard or self.options is None:
             raise ValueError('Native hook inventory requires declared standard Codex')
         configs=[]
         for index,item in enumerate(args[:-1]):
-            if item=='-c':configs.extend(['-c',args[index+1]])
+            if item=='-c' and not args[index+1].startswith('mcp_servers.scid_experiment='):
+                configs.extend(['-c',args[index+1]])
         for flag,key in (('--sandbox','sandbox_mode'),('--model','model')):
             if flag in args:configs.extend(['-c',key+'='+json.dumps(args[args.index(flag)+1])])
         # app-server does not accept exec's --ignore-user-config flag. The

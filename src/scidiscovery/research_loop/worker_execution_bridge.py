@@ -1317,8 +1317,16 @@ def _wall_closeout(response,call_id):
             'Preserve this exact original call, its last observed state, evidence and unresolved limitations; never rerun or resubmit.')))
 
 
+def _client_polling_handoff(handoff,*,same_turn_wait):
+    # A new task helper may consume the host's already verified queryable
+    # original before falling back to its authorized host-wake handoff.
+    return (handoff.get('action')=='poll_original'
+        or same_turn_wait and handoff.get('action')=='return_control'
+            and handoff.get('reason')=='host_wait_authorized')
+
+
 def client(directory, arguments, *, wait_seconds=None, same_turn_wait=False):
-    """Consume opted-in calls in this turn, releasing all RPC locks between polls."""
+    """Consume confirmed original calls within one bounded turn segment."""
     from scidiscovery.operations.execution import PENDING_EXECUTION_STATES
     from .managed_wait import _handoff_state
     started=time.monotonic()
@@ -1330,7 +1338,7 @@ def client(directory, arguments, *, wait_seconds=None, same_turn_wait=False):
     response=_client_rpc(directory,arguments,deadline=first_deadline)
     result=response['result'];handoff=result.get('handoff',{})
     recovery=result.get('recovery',{})
-    opted=(handoff.get('same_turn_wait') is True or recovery.get('same_turn_wait') is True)
+    opted=(same_turn_wait or handoff.get('same_turn_wait') is True or recovery.get('same_turn_wait') is True)
     if arguments[:1] not in (['run'],['query'],['lookup'],['reconcile'],['resume']):return response
     if not opted or wait_seconds==0:return response
     original_ref=recovery.get('submission_ref',result.get('submission_ref'))
@@ -1361,7 +1369,8 @@ def client(directory, arguments, *, wait_seconds=None, same_turn_wait=False):
                 and handoff.get('action')=='reconcile_or_stop'
                 and handoff.get('reason')=='original_terminal_unverified'):
             operation='collect'
-        elif (state in PENDING_EXECUTION_STATES or recovering) and handoff.get('action')=='poll_original':
+        elif ((state in PENDING_EXECUTION_STATES or recovering)
+                and _client_polling_handoff(handoff,same_turn_wait=same_turn_wait)):
             operation='query'
             if not recovering:
                 wall_remaining=_research_wall_remaining(wall_deadline)
@@ -1635,7 +1644,7 @@ def _stdout_execution_facts(result):
     result.pop('execution_facts')
 
 
-def _stdout_routine_feedback(feedback):
+def _stdout_routine_feedback(feedback, *, consumed_soft_target=False):
     """Unknown advice, requested reviews and extra notice fields stay visible."""
     if set(feedback)-{'version','review','budget'}:return False
     review=feedback.get('review');budget=feedback.get('budget')
@@ -1645,10 +1654,15 @@ def _stdout_routine_feedback(feedback):
     fields={'status','observed_at','inflight_usage_unknown','shared_observed_tokens_remaining_upper_bound',
         'shared_active_seconds_remaining','current_work_observed_tokens_remaining_upper_bound',
         'current_work_active_seconds_available','target_state','reserve_state','review_request',
-        'scope','notification_channel'}
+        'scope','notification_channel','soft_target_notice_consumed'}
+    soft=(consumed_soft_target and isinstance(budget,dict)
+        and budget.get('soft_target_notice_consumed') is True and budget.get('target_state') in {'near','reached'})
+    target=budget.get('target_state') if isinstance(budget,dict) else None
+    request=(dict(requested=True,reason='target_'+target,enforced=False) if soft else
+        dict(requested=False,reason=None,enforced=False))
     if (not isinstance(budget,dict) or set(budget)-fields or budget.get('status')!='observed_advice'
-            or budget.get('target_state')!='within' or budget.get('reserve_state')!='within'
-            or budget.get('review_request')!=dict(requested=False,reason=None,enforced=False)):return False
+            or (not soft and (target!='within' or 'soft_target_notice_consumed' in budget))
+            or budget.get('reserve_state')!='within' or budget.get('review_request')!=request):return False
     channel=budget.get('notification_channel')
     return (isinstance(channel,dict) and not set(channel)-{'status','mechanism','reason','limitation'}
         and (channel.get('status')=='available' and channel.get('mechanism') in {'codex_post_tool_use','pi_tool_result'}
@@ -1664,6 +1678,8 @@ def _stdout_result(response,directory,*,consume_wall=False):
             dict(status='not_run',note='original_call_has_no_bound_engineering_check'),
             dict(status='unsupported',note='optional_isolated_replay_not_declared')):
         result.pop('engineering_check')
+    work=_stdout_workspace(directory);outputs=_stdout_outputs(result,work)
+    _stdout_execution_facts(result)
     feedback=result.get('feedback')
     if isinstance(feedback,dict):
         # Retire ordinary advice only when this bounded helper has consumed an
@@ -1675,9 +1691,14 @@ def _stdout_result(response,directory,*,consume_wall=False):
             and _research_wall_remaining(_research_wall_deadline(result)) is not None)
         feedback.pop('qualification',None)
         if isinstance(feedback.get('review'),dict):feedback['review'].pop('research_wall_deadline',None)
-        if wall_consumed and _stdout_routine_feedback(feedback):result.pop('feedback')
-    work=_stdout_workspace(directory);outputs=_stdout_outputs(result,work)
-    _stdout_execution_facts(result)
+        success=(result.get('status') in {'collected','known_success'}
+            and result.get('state',result.get('status'))=='known_success'
+            and handoff.get('action')=='consume_terminal' and handoff.get('reason')=='original_terminal_verified')
+        routine_result=((result.get('status')=='running' or success)
+            and not any(key in result for key in ('diagnostic','public_error','execution_facts','scientific_result_status'))
+            and (result.get('returncode') is None or type(result.get('returncode')) is int and result['returncode']==0))
+        if wall_consumed and _stdout_routine_feedback(feedback,
+                consumed_soft_target=routine_result):result.pop('feedback')
     handoff=result.get('handoff')
     if isinstance(handoff,dict):
         routine={
@@ -1717,7 +1738,7 @@ def main(argv=None):
                 response=dict(code=0,result=dict(status='help',usage='exp resume [--submission-ref Snnn] [--wait-seconds 0..300]',
                     note='Recover the exact original submission response without replay. Without a reference, use the exact current submit.json slot; it is published before execution even if the helper dies before a reply.'))
             else:response=dict(code=0,result=e.cli_help(command))
-            response['result']['helper_wait']='For same-turn executors, --wait-seconds 0 returns an immediate receipt; bounded segments default to '+str(int(CLIENT_WAIT_SECONDS))+' seconds and accept up to '+str(int(MAX_CLIENT_WAIT_SECONDS))+'. Continue with exp query --call-id or recover with exp resume --submission-ref; never repeat exp run to recover a reply.'
+            response['result']['helper_wait']='Task-bound wait segments default to '+str(int(CLIENT_WAIT_SECONDS))+' seconds. Use --wait-seconds to set a limit up to '+str(int(MAX_CLIENT_WAIT_SECONDS))+' or pass 0 to skip polling. Follow the receipt: query by original call ID, recover by submission reference, or return control. Never repeat exp run to recover a reply.'
             if command is None:response['result']['helper_recovery']='exp resume [--submission-ref Snnn]'
         else:
             response=client(arguments[1],scientific,wait_seconds=wait_seconds,same_turn_wait=same_turn_wait)

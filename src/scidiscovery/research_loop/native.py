@@ -42,6 +42,12 @@ OPERATOR_INTERRUPT_VERSION = 1
 MAX_INLINE_GOAL_BYTES = 24 * 1024
 
 
+def _experiment_child_path(launcher):
+    """Expose the task alias and known runtimes without copying host PATH."""
+    paths=[str(launcher.parent),str(Path(sys.executable).parent),'/usr/local/bin',*os.defpath.split(os.pathsep)]
+    return os.pathsep.join(dict.fromkeys(paths))
+
+
 def _direct_task_brief(job, task):
     """Use only the loaded task's assigned objective and public facts."""
     from . import contracts as c
@@ -61,12 +67,43 @@ def _direct_task_brief(job, task):
         lineage=dict(lineage)
         preview=lineage.get('research_preview')
         if isinstance(preview,dict):
-            lineage['research_preview']=c._short_research_preview(preview)
+            preview=c._short_research_preview(preview)
+            if isinstance(preview.get('source'),dict) and preview.get('memory_source')==preview['source']:
+                preview.pop('memory_source')
+            lineage['research_preview']=preview
         brief['lineage']=c._compact_model_view(lineage)
-    if task.get('execution_facts'):
-        brief['execution_facts']=c._compact_model_view(task['execution_facts'])
-    if task.get('research_notes'):
-        brief['research_notes']=task['research_notes']
+    facts=task.get('execution_facts')
+    if facts:
+        brief['execution_facts']=c._compact_model_view(facts)
+    notes=task.get('research_notes')
+    if notes:
+        if isinstance(notes,dict) and isinstance(facts,dict):
+            # These two summaries can point at the same exact history index.
+            # Keep the navigation and its scope together with execution facts.
+            notes=dict(notes)
+            navigation=notes.get('navigation')
+            scope=notes.get('scope')
+            if navigation and scope and navigation==facts.get('navigation') and scope==facts.get('scope'):
+                for key in ('navigation','scope','source_cutoff','node_count'):
+                    if notes.get(key) is not None and notes.get(key)==facts.get(key):
+                        notes.pop(key)
+        brief['research_notes']=c._compact_model_view(notes)
+    parents=brief.get('parents')
+    if job.get('role') in {'A','W'} and isinstance(parents,list):
+        concise=[]
+        for parent in parents:
+            if not isinstance(parent,dict) or not isinstance(parent.get('conclusion'),str):
+                concise.append(parent)
+                continue
+            parent=dict(parent)
+            # The exact assigned conclusion is already the direct link.
+            if isinstance(parent.get('history_alias'),str):
+                parent.pop('history_alias')
+            if (isinstance(parent.get('summary'),str) and parent['summary']==parent.get('scientific_result')
+                    and not parent.get('summary_truncated') and not parent.get('scientific_result_truncated')):
+                parent.pop('summary')
+            concise.append(c._compact_model_view(parent))
+        brief['parents']=concise
     # The objective text was frozen by the task producer, never read here from
     # a guessed path. Oversized originals remain whole at the assigned locator.
     if len(goal.encode('utf-8'))<=MAX_INLINE_GOAL_BYTES:
@@ -244,6 +281,7 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
     from . import budget_notice, contracts as c
     ordinary_w=budget_notice.ordinary_worker(job,intent,author=bool(author),final_return=final_return)
     formal=bool(job.get('formal_review'))
+    output_repair=intent.get('output_repair') is not None
     same_context=(intent.get('context_mode')!='new_context' and
         (resume_session_accepted if resume_session_accepted is not None else
             intent.get('context_mode') in {'same_context','same_session'}
@@ -312,7 +350,7 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
                         'the final-return admission and permissions still hold.')
                 if job['role']=='W' and execution_interface is not None:
                     from . import experiment_client
-                    if not experiment_client.supports_same_turn_wait(execution_interface):
+                    if managed_launcher is None and not experiment_client.supports_same_turn_wait(execution_interface):
                         prompt+=' While original calls require manual polling, wait 10-30 seconds between checks, within their deadlines.'
     if brief is not None:
         objective_text=brief.pop('objective_text',None)
@@ -324,52 +362,48 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
                 'shared_seconds_remaining', 'shared_observed_tokens_remaining')):
             prompt+=' A null balance means that dimension is unlimited.'
         prompt+='\n'+json.dumps(budget_status,ensure_ascii=False,separators=(',',':'))
-    if execution_interface is not None and not author:
+    if execution_interface is not None and not author and not output_repair:
         tool_binding=dict(command=managed_command,lifecycle=execution_interface['capabilities'],
             result_protocol=execution_interface['result_protocol'])
         if managed_tool is not None:tool_binding['blocking_tool']=managed_tool
+        if managed_launcher is not None:tool_binding['launcher']=str(managed_launcher)
         prompt+='\nExecution: '+json.dumps(tool_binding,ensure_ascii=False,separators=(',',':'))
         prompt+=' Refer to calls by their exact IDs. Capture freezes code/ and retains outputs and logs.'
-        if managed_launcher is not None:
-            import shlex
+        if managed_launcher is not None and not same_context:
             prompt+=(' `exp` is the task-bound executable on PATH. If a login shell resets PATH, use '
-                +shlex.quote(str(managed_launcher))+' with the same arguments. '
+                'the launcher path above with the same arguments. '
                 'Write new scripts under task-root code/, then pass code/<entry>; paths are relative to the task, '
                 'including when the shell changes directory.')
-        if managed_tool is not None:
-            prompt+=(' Use the bound blocking tool for experiments. Pass arguments as a string array starting with the command, e.g. '
-                '["run","--script","code/check.py","--research","work/research.json"]. '
-                'One call waits for the same bounded helper segment and returns the original receipt; '
-                'it has the same permissions and recovery rules. Use the exact exposed tool name. '
-                'Never replay run to recover an uncertain response.')
+        if managed_tool is not None and not same_context:
+            prompt+=(' Use the named blocking tool for experiments. Pass the tokens after exp as the arguments array. '
+                'One call waits for a bounded helper segment and returns its receipt. '
+                'The same arguments also work with the bound launcher.')
         if job['role']=='W':
             from . import delivery_review, experiment_client, worker_research
-            if delivery_review.scope(job)=='delivery_correction':
+            if not same_context and delivery_review.scope(job)=='delivery_correction':
                 prompt+=' Run with `exp run --script code/<entry> --mechanism N` using the frozen number.'
-            elif worker_research.applicable(job):
+            elif not same_context and worker_research.applicable(job):
                 ref=f'w{job["step"]:03d}.baseline'
                 example=dict(declarations=[dict(action='declare',mechanism_ref=ref,question='<mechanism question>')],
                     mechanism_ref=ref,experiment_question=dict(question='<what to learn>',change_criterion='<what changes your next step>'))
                 prompt+=(' For a new mechanism, write work/research.json and run '
                     '`exp run --script code/<entry> --research work/research.json`. Example JSON: '
                     +json.dumps(example,separators=(',',':'))
-                    +' For subsequent runs use `exp run --script code/<entry> --mechanism <mechanism_ref>`. '
-                    'To update only the experiment question or criterion, use --research with '
-                    +json.dumps(dict(mechanism_ref=ref,experiment_question=example['experiment_question']),separators=(',',':'))
-                    +'; declarations need not be repeated.')
-            if experiment_client.supports_same_turn_wait(execution_interface):
+                    +' For subsequent runs use `exp run --script code/<entry> --mechanism <mechanism_ref>` '
+                    'with the exact declared ID. To update only the experiment question or criterion, '
+                    'use --research with that same mechanism_ref and experiment_question; omit declarations.')
+            if managed_launcher is not None or experiment_client.supports_same_turn_wait(execution_interface):
                 from .worker_execution_bridge import CLIENT_WAIT_SECONDS
-                prompt+=(' If the edits and validation are already clear, save the code/ edits and validation '
-                    'script in one shell call, then use the blocking experiment tool. ' if managed_tool is not None else
-                    ' If the edits and validation are already clear, use one shell tool call to save the code/ '
-                    'edits and validation script, then invoke exp run through the configured workflow. ')
-                prompt+=(' '
-                    'Combine related quick checks under the same entry point. '
-                    f'The helper waits up to {int(CLIENT_WAIT_SECONDS)} seconds by default. With '
+                if not same_context:
+                    prompt+=(' If the edits and validation are already clear, save the code/ edits and validation '
+                        'script in one shell call, then use the blocking experiment tool. ' if managed_tool is not None else
+                        ' If the edits and validation are already clear, use one shell tool call to save the code/ '
+                        'edits and validation script, then invoke exp run through the configured workflow. ')
+                prompt+=(f' The helper waits up to {int(CLIENT_WAIT_SECONDS)} seconds by default. With '
                     '`--wait-seconds 0` it returns the receipt immediately. For poll_original use '
                     '`exp query --call-id <original-call-id>`. Use output_preview from the same tool response '
                     'when present before reading originals from output_dir.')
-                if backend_name=='codex':
+                if backend_name=='codex' and managed_tool is None and not same_context:
                     prompt+=(' For Codex shell fallback use exec_command with yield_time_ms:30000 '
                         '(the supported outer maximum). In a compatible JavaScript tool wrapper, await the command '
                         'and at most five write_stdin resumes with yield_time_ms:30000 in that same outer call, '
@@ -377,7 +411,7 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
                         'own supported wait long enough; if it yields, resume its original cell. Never repeat exp run '
                         'to recover a pending response.')
         prompt+=' Use capabilities or describe when you need an option or error explained.'
-    if job['role']=='W' and not author and ('managed_execution_wait' in job or execution_interface is not None or intent.get('execution_wake')):
+    if job['role']=='W' and not author and not output_repair and ('managed_execution_wait' in job or execution_interface is not None or intent.get('execution_wake')):
         prompt+=(' In an execution result, handoff.action finalize_response means return your final JSON now, and '
             'return_control means end this turn so the host can wait for the pending call and wake you.')
     if remaining is not None:
@@ -731,7 +765,10 @@ def run_native(root: Path, step: int, attempt=0):
     if job.get('experiment_mode') != settings.get('experiment_mode'):
         raise ValueError('Frozen experiment mode changed')
     experiment_config=None
-    if job['role']=='W' and job.get('experiment_mode')=='local':
+    output_repair=intent.get('output_repair') is not None
+    # Retained outputs and the original client remain available for reading;
+    # output-only repair must not renew an active client or expose its bridge.
+    if job['role']=='W' and job.get('experiment_mode')=='local' and not output_repair:
         if is_author:
             existing_cfg=record/'experiment-config.json'
             if existing_cfg.exists():
@@ -864,14 +901,13 @@ def run_native(root: Path, step: int, attempt=0):
         if job.get('worker_view_version')==1:
             from .worker_execution_bridge import SUBMISSION_DIRECTORY
             command=[sys.executable,'-m','scidiscovery.research_loop.worker_execution_bridge','--submission-directory',str(work/SUBMISSION_DIRECTORY)]
-            from .experiment_client import supports_same_turn_wait
-            same_turn_wait=supports_same_turn_wait(interface)
-            if same_turn_wait:command.append('--same-turn-wait')
+            # Local helper waiting does not grant adapter host-handoff support.
+            command.append('--same-turn-wait')
             if job['role']=='W' and not is_author:
                 managed_launcher=shared_input_views.prepare_experiment_launcher(work,command)
                 native_facts=dict(native_facts,experiment_launcher=managed_launcher)
                 command=['exp']
-                if same_turn_wait:managed_tool=backend.experiment_tool()
+                managed_tool=backend.experiment_tool()
         else:command=[sys.executable,'-m','scidiscovery.research_loop.experiments','--config','work/experiment-config.json']
     wake_results=None
     if intent.get('execution_wake'):
@@ -923,8 +959,10 @@ def run_native(root: Path, step: int, attempt=0):
     args=backend.launch(profile,work,pending,schema_path,role_instruction)
     tool_path=None
     if managed_launcher is not None:
+        # The host wrapper may need its installation PATH. Codex child shells
+        # receive only task tools and known runtimes through their own policy.
         tool_path=str(managed_launcher.parent)+os.pathsep+os.environ.get('PATH','/usr/bin:/bin')
-        args=backend.experiment_tool_path(args,tool_path,
+        args=backend.experiment_tool_path(args,_experiment_child_path(managed_launcher),
             launcher=managed_launcher if managed_tool is not None else None)
     if resume_session is not None:
         args,resume_position=backend.resume(args,profile,work,pending,schema_path,resume_session)
@@ -1381,7 +1419,8 @@ def run_native(root: Path, step: int, attempt=0):
                 configured_local=(experiment_config is not None
                     and experiment_config['execution_interface']['executor']=='local_execution:command')
                 managed_stopped=(managed_cleanup=='observed_group_cleaned'
-                    or not configured_local and managed_cleanup=='not_applicable')
+                    or not configured_local and managed_cleanup=='not_applicable'
+                    or output_repair and managed_cleanup=='not_configured')
                 if not managed_stopped:
                     cleanup='cleanup_unknown';stop='cleanup_unknown'
             if process.stdout is not None:

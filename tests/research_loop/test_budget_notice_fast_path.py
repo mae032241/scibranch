@@ -26,13 +26,16 @@ def prepare(work):
     return declared, marker
 
 
-def publish(work, *, indent, alert=None):
+def publish(work, *, indent, alert=None, keys=None, dimension='token'):
     value = dict(scope=notice.SCOPE, updated_at_unix=123.,
         inflight_usage_unknown=True, target_state='reached')
     if alert is not None:
-        value['closeout_notices'] = dict(token=alert)
+        value['closeout_notices'] = {dimension: alert}
+    if keys is not None:
+        value = dict(notice_keys=keys, **value)
     temporary = work / 'work/.budget-status.tmp'
-    temporary.write_text(json.dumps(value, indent=indent, separators=(',', ':')) + '\n')
+    temporary.write_text(json.dumps(value, indent=indent,
+        separators=(',', ':') if indent is None else None) + '\n')
     os.replace(temporary, work / 'work/budget-status.json')
     return value
 
@@ -99,3 +102,57 @@ def test_prefilter_reads_only_the_hint_size_limit(tmp_path):
     hint.write_text(json.dumps(dict(padding='x'*5000, closeout_notices={})))
     assert run_hook(declared).stdout == ''
     assert not marker.exists()
+
+
+@pytest.mark.parametrize('indent', [None, 2])
+def test_current_receipts_skip_python_and_preserve_shared_escalation(tmp_path, indent):
+    declared, marker = prepare(tmp_path)
+    for key, options in (
+            ('token-node', dict(target_reached=True, shared_reached=False)),
+            ('token-shared-risk', dict(target_reached=True, shared_reached=False, shared_risk=True)),
+            ('token-shared-exhausted', dict(target_reached=True, shared_reached=True))):
+        alert = notice.closeout_notice(dict(role='W'), {}, dimension='token', **options)
+        publish(tmp_path, indent=indent, alert=alert, keys=key)
+        assert json.loads(run_hook(declared).stdout)['hookSpecificOutput']['additionalContext']==alert['text']
+        count=len(marker.read_text().splitlines())
+        assert run_hook(declared).stdout==''
+        assert len(marker.read_text().splitlines())==count
+        assert (tmp_path/'work'/('.budget-notice-'+key)).is_file()
+    assert marker.read_text().splitlines()==['run']*3
+
+
+def test_checkpoint_receipt_does_not_consume_later_context_handoff(tmp_path):
+    declared, marker = prepare(tmp_path)
+    for key, text in (('progress-context-90', notice.WORKER_CONTEXT_90_TEXT),
+            ('progress-context', notice.WORKER_CONTEXT_TEXT)):
+        publish(tmp_path, indent=2, alert=dict(cause='node', text=text), keys=key, dimension='progress')
+        assert json.loads(run_hook(declared).stdout)['hookSpecificOutput']['additionalContext']==text
+        assert run_hook(declared).stdout==''
+    assert marker.read_text().splitlines()==['run']*2
+
+
+def test_global_exhaustion_does_not_reuse_this_dimension_soft_receipt(tmp_path):
+    declared, marker = prepare(tmp_path)
+    for exhausted in (False, True):
+        alert=notice.closeout_notice(dict(role='W'), {}, dimension='token',
+            target_reached=True,shared_reached=False,shared_exhausted=exhausted)
+        assert alert['cause']==('shared' if exhausted else 'node')
+        key=notice.notice_key('token',alert,shared_exhausted=exhausted)
+        publish(tmp_path,indent=2,alert=alert,keys=key)
+        assert json.loads(run_hook(declared).stdout)['hookSpecificOutput']['additionalContext']==alert['text']
+        assert run_hook(declared).stdout==''
+    assert marker.read_text().splitlines()==['run']*2
+
+
+@pytest.mark.parametrize('uncertain', ['unknown_key', 'symlink_receipt', 'missing_receipt'])
+def test_current_receipt_uncertainty_keeps_python_validation(tmp_path, uncertain):
+    declared, marker = prepare(tmp_path)
+    alert = notice.closeout_notice(dict(role='W'), {}, dimension='token',
+        target_reached=True, shared_reached=False)
+    key='unknown' if uncertain=='unknown_key' else 'token-node'
+    publish(tmp_path, indent=2, alert=alert, keys=key)
+    if uncertain=='symlink_receipt':
+        target=tmp_path/'receipt';target.touch()
+        (tmp_path/'work/.budget-notice-token-node').symlink_to(target)
+    run_hook(declared)
+    assert marker.read_text().splitlines()==['run']

@@ -6,12 +6,17 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from scidiscovery.research_loop import shared_input_views
+from scidiscovery.research_loop import experiment_tool, shared_input_views
 from scidiscovery.research_loop import worker_execution_bridge as bridge
 
 
 @pytest.mark.process_e2e
-def test_experiment_stdio_call_returns_the_bound_commands_terminal_receipt(tmp_path):
+@pytest.mark.parametrize('pending_handoff', [
+    dict(action='poll_original', reason='same_turn_wait', same_turn_wait=True),
+    dict(action='poll_original', reason='host_wake_unavailable'),
+    dict(action='return_control', reason='host_wait_authorized'),
+])
+def test_experiment_stdio_call_returns_the_bound_commands_terminal_receipt(tmp_path, pending_handoff):
     work = tmp_path / 'task'
     directory = work / bridge.SUBMISSION_DIRECTORY
     directory.mkdir(parents=True)
@@ -36,8 +41,7 @@ def test_experiment_stdio_call_returns_the_bound_commands_terminal_receipt(tmp_p
                 arguments = message['arguments']
                 calls.append(arguments)
                 first = len(calls) == 1
-                handoff = dict(action='poll_original' if first else 'consume_terminal',
-                    same_turn_wait=True, call_id=call_id)
+                handoff = dict(pending_handoff if first else {'action': 'consume_terminal'}, call_id=call_id)
                 response = dict(code=0, request=message, submission_ref=message['submission_ref'],
                     result=dict(status='running' if first else 'collected', call_id=call_id, handoff=handoff))
                 bridge._publish(directory / 'response.json', bridge._encoded(response))
@@ -65,3 +69,28 @@ def test_experiment_stdio_call_returns_the_bound_commands_terminal_receipt(tmp_p
     assert (receipt['status'], receipt['call_id'], receipt['handoff']['action']) == (
         'collected', call_id, 'consume_terminal')
     assert replies[3]['result']['isError']
+
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize('failure', ['missing_launcher', 'invalid_receipt', 'timeout'])
+def test_experiment_tool_distinguishes_failed_launch_from_unknown_receipt(tmp_path, monkeypatch, failure):
+    launcher=tmp_path/'work/.task-bin/exp'
+    launcher.parent.mkdir(parents=True)
+    if failure=='invalid_receipt':
+        launcher.write_text('#!/bin/sh\nprintf "ModuleNotFoundError: private diagnostic\\n" >&2\nexit 7\n')
+        launcher.chmod(0o500)
+    elif failure=='timeout':
+        launcher.write_text('#!/bin/sh\nexec sleep 3\n')
+        launcher.chmod(0o500)
+        monkeypatch.setattr(experiment_tool,'CLIENT_TIMEOUT_SECONDS',0.1)
+    result=experiment_tool._call(launcher,dict(name='exp',arguments=dict(arguments=['run'])))
+    assert result['isError']
+    body=json.loads(result['content'][0]['text'])
+    if failure=='missing_launcher':
+        assert body['status']=='known_not_started' and body['reason']=='client_launch_failed'
+    elif failure=='invalid_receipt':
+        assert body['status']=='unknown' and body['reason']=='invalid_client_receipt'
+        assert body['returncode']==7 and body['stderr_type']=='ModuleNotFoundError'
+        assert 'private diagnostic' not in result['content'][0]['text']
+    else:
+        assert body['status']=='unknown' and body['reason']=='client_timeout'

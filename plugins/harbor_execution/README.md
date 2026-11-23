@@ -124,7 +124,10 @@ leaving time to return the receipt and export state.
 Experiment execution and collection thus have separate BOOTTIME limits that
 survive UTC clock changes. Completed authorized outputs can be collected in the
 remaining closeout window, under `collection_seconds` and `collection_deadline`.
-Legacy and remote profiles retain their original `deadline_epoch` path.
+Legacy and remote profiles retain their original `deadline_epoch` path. The
+task-bound Worker tool also waits on verified queryable originals during its
+bounded segment on those profiles. If the call is still pending, it returns
+the original receipt and any authorised host-wake handoff.
 Neither collection nor recovery
 extends execution permission. The shell runner's conservative integer-uptime
 bound may stop up to two seconds before the exact research cutoff.

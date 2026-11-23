@@ -1484,11 +1484,12 @@ owner 报告的错误，会在回执 `diagnostic` 中给出唯一 `reference`、
 也不改变原错误分类、accepted/unknown、原调用身份或核对要求。直接 CLI 没有桥接诊断 owner
 时不声称存在可读诊断；未实际捕获的异常也不会由返回字符串重造堆栈。诊断只供排错，不作为
 实验、作者科学证据或资格判断；客户端保留宿主 `handoff`。
-阻塞式执行器在调用内等待后返回回执，W 仍按返回的 `handoff` 行动，无需另选阻塞分支。
-`action=return_control` 表示原调用可查且已冻结唤醒能力，W 正常交回当前科学 JSON；
-`poll_original` 要求在同一 native turn 按 `poll_interval_seconds`（默认 1 秒）持续等待、
-查询同一原 ID；仍 pending 且可查时持续到交接指示改变，或实际原预算、时间、宿主停止
-限制触发。没有查询次数上限，也不因查询达到任意次数而交回；实际限制触发时正常交回并保留 pending 限制。
+当前任务绑定的 `exp` 默认在一次工具调用内有界等待。标准 Codex 使用阻塞 MCP，Pi 通过原生阻塞
+shell 运行同一入口。助手使用已核验的查询路由等候原调用，默认等待窗口为 180 秒，可用
+`--wait-seconds` 设为 0 到 300 秒。设为 0 时只等待短回执，供支持提前返回提交回执的执行器并发派发。
+窗口耗尽时保留原回执。`action=return_control` 表示原调用可查且已冻结唤醒能力，W 正常交回当前科学 JSON。
+`poll_original` 表示可以用 `exp query --call-id` 等待同一原调用的下一段。若回执只有提交编号，
+使用 `exp resume --submission-ref` 恢复原回执。宿主停止与原预算、时间限制继续适用。
 `consume_terminal` 仅在原终态已核验时要求消费原结果；
 `reconcile_or_stop` 要求核对同一原调用或报告障碍，禁止盲轮询和重提交。
 终态字符串本身不会得到消费指示；尚未核验时先用原 ID reconcile。

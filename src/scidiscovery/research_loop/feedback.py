@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+import stat
 import subprocess
 
 from . import contracts as c, execution, history
@@ -72,6 +73,24 @@ def budget_hint(work):
                       final_response_allowance=value['final_response_allowance'], target_kind=value['target_kind'])
     from . import budget_notice
     result['notification_channel']=budget_notice.public_channel(value.get('notification_channel'))
+    notices=budget_notice.published_notices(value)
+    if notices is not None:
+        keys=budget_notice.typed_notice_keys(value,notices)
+        consumed=(value.get('current_work_boundary')=='node_slice' and value.get('target_kind')=='soft_target'
+            and not set(notices)-{'time','token'} and all(notice['cause']=='node' for notice in notices.values())
+            and keys is not None)
+        if consumed:
+            try:
+                consumed=all(stat.S_ISREG((work/'work'/('.budget-notice-'+key)).lstat().st_mode)
+                    for key in keys.values())
+            except OSError:
+                consumed=False
+        if consumed:
+            result['soft_target_notice_consumed']=True
+        else:
+            result['closeout_notices']=notices
+    elif 'closeout_notices' in value:
+        result['notice_status']='unavailable'
     return result
 
 

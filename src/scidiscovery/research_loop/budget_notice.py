@@ -86,7 +86,7 @@ def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, t
     # Global exhaustion changes ordinary A's advice, not this dimension's trigger.
     if not (target_reached or target_near or shared_reached or shared_risk):
         return None
-    cause = 'shared' if shared_reached or shared_risk else 'node'
+    cause = 'shared' if shared_reached or shared_risk or ordinary_w and (shared_expired or shared_exhausted) else 'node'
     risk = dimension.capitalize()+' budget risk.'
     if intent.get('output_repair'):
         text = (risk+' Finish output repair now; keep science/plans/limits/future action. '
@@ -297,6 +297,42 @@ def worker_investment_notice():
     return dict(cause='node',text=WORKER_INVESTMENT_TEXT)
 
 
+def notice_key(dimension, notice, *, shared_exhausted=False):
+    """One bounded receipt identity, retaining escalation within a dimension."""
+    if dimension in {'time', 'token'}:
+        return dimension + ('-node' if notice['cause'] == 'node' else
+            '-shared-exhausted' if shared_exhausted else '-shared-risk')
+    if dimension == 'progress':
+        kind = {WORKER_PROGRESS_TEXT: 'time', WORKER_CONTEXT_TEXT: 'context',
+            WORKER_CONTEXT_UNKNOWN_TEXT: 'context-unknown', WORKER_CONTEXT_NEAR_TEXT: 'context-near',
+            WORKER_CONTEXT_90_TEXT: 'context-90'}[notice['text']]
+        return 'progress-' + kind
+    if dimension == 'review':
+        return 'review-reflection' if notice['text'] == WORKER_REFLECTION_TEXT else 'review-direction'
+    if dimension == 'investment':
+        return 'investment'
+    raise ValueError('Unknown notice dimension')
+
+
+def typed_notice_keys(value, notices):
+    """Validate the optional current publisher projection; old hints stay old."""
+    keys = value.get('notice_keys')
+    if not isinstance(keys, str):
+        return None
+    dimensions = [dimension for dimension in ('time', 'token', 'review', 'progress', 'investment')
+        if dimension in notices]
+    parts = keys.split(' ')
+    if len(parts) != len(dimensions):
+        return None
+    result = {}
+    for dimension, key in zip(dimensions, parts):
+        if key not in {notice_key(dimension, notices[dimension]),
+                notice_key(dimension, notices[dimension], shared_exhausted=True)}:
+            return None
+        result[dimension] = key
+    return result
+
+
 def published_notices(value):
     """Accept the bounded current host projection from its sole producer."""
     if not isinstance(value, dict) or value.get('scope') != SCOPE:
@@ -335,10 +371,12 @@ def published_notices(value):
                     for text in (WORKER_PROGRESS_TEXT, WORKER_CONTEXT_TEXT, WORKER_CONTEXT_UNKNOWN_TEXT)]
                     or value.get('target_state') != 'reached')):
                 return None
+    if 'notice_keys' in value and typed_notice_keys(value, notices) is None:
+        return None
     return notices
 
 
-def read_hint(work):
+def read_hint(work, *, with_keys=False):
     """The hook's sole input read: fixed name, ordinary file, <=4096 bytes."""
     path = Path(work) / 'work/budget-status.json'
     try:
@@ -349,15 +387,20 @@ def read_hint(work):
             data = stream.read(4097)
         if len(data) > 4096:
             return None
-        return published_notices(json.loads(data.decode('utf-8')))
+        value = json.loads(data.decode('utf-8'))
+        notices = published_notices(value)
+        if with_keys and notices is not None:
+            return notices, typed_notice_keys(value, notices)
+        return notices
     except (OSError, ValueError, UnicodeError, RecursionError):
         return None
 
 
 def hook_output(work, attempt):
-    notices = read_hint(work)
-    if notices is None:
+    current = read_hint(work, with_keys=True)
+    if current is None:
         return None
+    notices, keys = current
     directory = Path(work) / 'work'
     try:
         fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -366,7 +409,7 @@ def hook_output(work, attempt):
                 if dimension not in notices:
                     continue
                 try:
-                    item = os.open('.budget-notice-'+dimension,
+                    item = os.open('.budget-notice-'+(keys[dimension] if keys is not None else dimension),
                         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o400, dir_fd=fd)
                 except FileExistsError:
                     continue
@@ -554,12 +597,27 @@ def definition(work, attempt, *, python=None):
         '--work', str(work), '--attempt', str(attempt)])
     hint = Path(work) / 'work/budget-status.json'
     hint_arg = shlex.quote(str(hint) if hint.is_absolute() else './' + str(hint))
-    # The atomic publisher omits this key when there is no advice. Bound
-    # the shell read like read_hint; uncertain reads keep Python validation.
+    # Only the current publisher's canonical first field permits the receipt
+    # shortcut. Old layouts and uncertain reads keep Python validation.
+    prefixes = ('{"notice_keys":"', '{\n  "notice_keys": "')
+    key_prefixes = ' '.join(shlex.quote(prefix) + '*) scid_budget_tail=${scid_budget_payload#'
+        + shlex.quote(prefix) + "}; scid_budget_keys=${scid_budget_tail%%'\"'*};;" for prefix in prefixes)
+    known_keys = ('time-node|time-shared-risk|time-shared-exhausted|'
+        'token-node|token-shared-risk|token-shared-exhausted|'
+        'review-reflection|review-direction|progress-time|progress-context|'
+        'progress-context-unknown|progress-context-near|progress-context-90|investment')
     post_tool_command = (
         f'if [ -f {hint_arg} ] && [ ! -L {hint_arg} ] && [ -r {hint_arg} ] && '
         f'scid_budget_payload=$(head -c 4097 {hint_arg} 2>/dev/null); then '
-        'case "$scid_budget_payload" in *\'"closeout_notices"\'*) ;; *) exit 0;; esac; fi; exec ' + command)
+        'case "$scid_budget_payload" in *\'"closeout_notices"\'*) ;; *) exit 0;; esac; '
+        'scid_budget_keys=; case "$scid_budget_payload" in ' + key_prefixes + ' esac; '
+        'if [ -n "$scid_budget_keys" ]; then scid_budget_consumed=1; '
+        'case "$scid_budget_keys" in *\'  \'*|\' \'*|*\' \') scid_budget_consumed=0;; esac; '
+        'set -f; for scid_budget_key in $scid_budget_keys; do case "$scid_budget_key" in '
+        + known_keys + ') ;; *) scid_budget_consumed=0;; esac; '
+        'scid_budget_receipt=' + shlex.quote(str(Path(work) / 'work/.budget-notice-')) + '"$scid_budget_key"; '
+        'if [ ! -f "$scid_budget_receipt" ] || [ -L "$scid_budget_receipt" ]; then scid_budget_consumed=0; fi; '
+        'done; if [ "$scid_budget_consumed" = 1 ]; then exit 0; fi; fi; fi; exec ' + command)
     def handler(argv, *, additional_context=False):
         hook = dict(type='command', command=argv, timeout=5, **{'async': False})
         # Metadata-only events cannot emit context; Codex warns even for zero.

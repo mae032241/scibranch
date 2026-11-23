@@ -356,11 +356,20 @@ def test_native_warning_for_old_metadata_context_declaration_remains_unqualified
         notice.validate_hook_trust(hook_metadata(tmp_path),candidate,declared,tmp_path)
 
 
-def test_hook_inventory_and_launch_preserve_native_config_and_only_qualified_bypass(tmp_path):
+@pytest.mark.parametrize('resumed',[False,True])
+def test_hook_inventory_and_launch_preserve_native_config_and_only_qualified_bypass(tmp_path,resumed):
     settings=backends.configuration('codex',['codex'],dict(workspace='workspace-write',network=False,
         web='disabled',subagents=False))
     backend=backends.selected(settings)
-    args=backend.launch(dict(model='fixture',reasoning_effort='high'),tmp_path,tmp_path/'out',tmp_path/'schema','Original rules')
+    profile=dict(model='fixture',reasoning_effort='high')
+    args=backend.launch(profile,tmp_path,tmp_path/'out',tmp_path/'schema','Original rules')
+    args=backend.experiment_tool_path(args,'/task/bin:/usr/bin',launcher=tmp_path/'work/.task-bin/exp')
+    args[-1:-1]=['-c','mcp_servers.other={ command = "/bin/false" }',
+        '-c','mcp_servers.scid_experiment_extra={ command = "/bin/false" }']
+    if resumed:
+        args,_=backend.resume(args,profile,tmp_path,tmp_path/'out',tmp_path/'schema',dict(thread_id='original-thread'))
+    experiment=next(args[index+1] for index,item in enumerate(args[:-1])
+        if item=='-c' and args[index+1].startswith('mcp_servers.scid_experiment='))
     declared=notice.definition(tmp_path,0)
     candidate=backend.budget_hook_args(args,declared)
     import tomllib
@@ -371,10 +380,12 @@ def test_hook_inventory_and_launch_preserve_native_config_and_only_qualified_byp
     assert '--dangerously-bypass-hook-trust' not in candidate and args[-1]=='-'
     final=backend.budget_hook_args(args,declared,trusted=True)
     assert '--dangerously-bypass-hook-trust' in final
+    assert experiment in final
     inventory=backend.hook_inventory_args(candidate,tmp_path)
     assert inventory[-2:]==['app-server','--stdio'] and '--ignore-user-config' not in inventory
     for index,item in enumerate(candidate[:-1]):
-        if item=='-c':assert candidate[index+1] in inventory
+        if item=='-c' and candidate[index+1]!=experiment:assert candidate[index+1] in inventory
+    assert experiment not in inventory and experiment in candidate
     assert 'sandbox_mode="workspace-write"' in inventory and 'model="fixture"' in inventory
     assert not (tmp_path/'config.toml').exists()
 

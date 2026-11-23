@@ -471,6 +471,7 @@ def test_expired_resume_keeps_requested_reference_separate_from_pending_slot(ser
     assert c.read(server.directory/'submit.json')==pending
 
 
+@pytest.mark.parametrize('adapter_wait,task_wait',[(True,False),(False,True)])
 @pytest.mark.parametrize('command,status,state,code,reason,expected_collect',[
     ('run','known_success',None,0,'original_terminal_unverified',True),
     ('run','known_failed',None,1,'original_terminal_unverified',True),
@@ -484,12 +485,13 @@ def test_expired_resume_keeps_requested_reference_separate_from_pending_slot(ser
     ('reconcile','known_success','known_success',0,'original_terminal_unverified',False),
 ])
 def test_client_collects_one_current_terminal_observation_and_returns_refusal(
-        monkeypatch,tmp_path,command,status,state,code,reason,expected_collect):
+        monkeypatch,tmp_path,adapter_wait,task_wait,command,status,state,code,reason,expected_collect):
     calls=[]
     terminal=dict(code=code,result=dict(call_id='call-A',
         **(dict(status=status) if status is not None else {}),
         **(dict(state=state) if state is not None else {}),
-        handoff=dict(action='reconcile_or_stop',reason=reason,same_turn_wait=True)))
+        handoff=dict(action='reconcile_or_stop',reason=reason,
+            **(dict(same_turn_wait=True) if adapter_wait else {}))))
     refused=dict(code=2,result=dict(status='unavailable',accepted=True,state='known_success',call_id='call-A',
         handoff=dict(action='reconcile_or_stop',reason='original_terminal_unverified',same_turn_wait=True)))
     def rpc(directory,arguments,*,deadline=None):
@@ -498,7 +500,7 @@ def test_client_collects_one_current_terminal_observation_and_returns_refusal(
         return terminal if len(calls)==1 else refused
     monkeypatch.setattr(bridge,'_client_rpc',rpc)
     monkeypatch.setattr(bridge.time,'monotonic',lambda:100.)
-    response=bridge.client(tmp_path,[command,'--call-id','call-A'],wait_seconds=10.)
+    response=bridge.client(tmp_path,[command,'--call-id','call-A'],wait_seconds=10.,same_turn_wait=task_wait)
     assert calls==[[command,'--call-id','call-A']]+([['collect','--call-id','call-A']] if expected_collect else [])
     assert response['result']['status']==('unavailable' if expected_collect else status)
 
@@ -536,6 +538,98 @@ def test_staged_wait_marker_bounds_default_and_preserves_override_and_note(
     assert requests==[(expected,expected_deadline)]
     result=json.loads(capsys.readouterr().out)
     assert ('handoff' in result) is (scientific[0]!='note')
+
+
+@pytest.mark.parametrize('action,reason',[
+    ('poll_original','host_wake_unavailable'),
+    ('return_control','host_wait_authorized'),
+])
+@pytest.mark.parametrize('staged,wait_seconds,expected_queries',[
+    (True,None,1),(True,20.,1),(True,0.,0),(False,20.,0),
+])
+def test_task_marker_waits_on_confirmed_original_without_adapter_opt_in(
+        monkeypatch,tmp_path,action,reason,staged,wait_seconds,expected_queries):
+    calls=[]
+    receipt=dict(code=0,result=dict(status='running',call_id='call-A',submission_ref='S001',
+        handoff=dict(action=action,reason=reason,call_id='call-A')))
+    terminal=dict(code=0,result=dict(status='known_success',call_id='call-A',submission_ref='S002',
+        handoff=dict(action='reconcile_or_stop',reason='original_terminal_unverified',call_id='call-A')))
+    collected=dict(code=0,result=dict(status='collected',state='known_success',call_id='call-A',
+        submission_ref='S003',handoff=dict(action='consume_terminal',reason='original_terminal_verified')))
+    def rpc(directory,arguments,*,deadline=None):
+        calls.append((arguments,deadline));assert len(calls)<=3
+        return [receipt,terminal,collected][len(calls)-1]
+    monkeypatch.setattr(bridge,'_client_rpc',rpc)
+    monkeypatch.setattr(bridge.time,'monotonic',lambda:100.)
+    monkeypatch.setattr(bridge.time,'sleep',lambda seconds:None)
+    response=bridge.client(tmp_path,['run','--script','inert.py'],
+        wait_seconds=wait_seconds,same_turn_wait=staged)
+    bound=100.+(bridge.CLIENT_WAIT_SECONDS if wait_seconds is None else
+        bridge.CLIENT_RECEIPT_SECONDS if wait_seconds==0 else wait_seconds)
+    assert calls==[(['run','--script','inert.py'],bound)]+(
+        [(['query','--call-id','call-A'],bound),(['collect','--call-id','call-A'],bound)]
+        if expected_queries else [])
+    if expected_queries:
+        assert response['result']['status']=='collected'
+        assert response['result']['call_id']=='call-A'
+        assert response['result']['original_submission_ref']=='S001'
+        assert response['result']['submission_ref']=='S003'
+    else:
+        assert response is receipt
+        assert response['result']['handoff']==dict(action=action,reason=reason,call_id='call-A')
+
+
+@pytest.mark.parametrize('action,reason',[
+    ('poll_original','host_wake_unavailable'),
+    ('return_control','host_wait_authorized'),
+])
+def test_task_marker_spends_one_segment_and_retains_exact_pending_handoff(
+        monkeypatch,tmp_path,action,reason):
+    clock=dict(now=100.);calls=[];sleeps=[]
+    def rpc(directory,arguments,*,deadline=None):
+        calls.append((arguments,deadline));assert len(calls)<=2
+        clock['now']+=3. if len(calls)==1 else 5.
+        return dict(code=0,result=dict(status='running',call_id='call-A',
+            submission_ref='S001' if len(calls)==1 else 'S002',
+            handoff=dict(action=action,reason=reason,call_id='call-A')))
+    def sleep(seconds):
+        sleeps.append(seconds);clock['now']+=seconds
+    monkeypatch.setattr(bridge,'CLIENT_WAIT_SECONDS',10.)
+    monkeypatch.setattr(bridge,'_client_rpc',rpc)
+    monkeypatch.setattr(bridge.time,'monotonic',lambda:clock['now'])
+    monkeypatch.setattr(bridge.time,'sleep',sleep)
+    response=bridge.client(tmp_path,['query','--call-id','call-A'],same_turn_wait=True)
+    assert calls==[(['query','--call-id','call-A'],110.),(['query','--call-id','call-A'],110.)]
+    assert sleeps==[1.] and clock['now']==109.
+    assert response['result']==dict(status='running',call_id='call-A',submission_ref='S002',
+        original_submission_ref='S001',handoff=dict(action=action,reason=reason,call_id='call-A'))
+
+
+@pytest.mark.parametrize('action,reason,enforced',[
+    ('return_control','other_host_boundary',False),
+    ('finalize_response','review_deadline_reached',False),
+    ('reconcile_or_stop','original_state_or_query_unavailable',False),
+    ('return_control','host_wait_authorized',True),
+])
+def test_task_marker_stops_on_changed_host_boundary_or_enforced_review(
+        monkeypatch,tmp_path,action,reason,enforced):
+    calls=[]
+    pending=dict(code=0,result=dict(status='running',call_id='call-A',submission_ref='S001',
+        handoff=dict(action='poll_original',reason='host_wake_unavailable')))
+    boundary=dict(code=0,result=dict(status='running',call_id='call-A',submission_ref='S002',
+        feedback=dict(review=dict(requested=enforced,enforced=enforced)),
+        handoff=dict(action=action,reason=reason)))
+    def rpc(directory,arguments,*,deadline=None):
+        calls.append(arguments);assert len(calls)<=2
+        return pending if len(calls)==1 else boundary
+    monkeypatch.setattr(bridge,'_client_rpc',rpc)
+    monkeypatch.setattr(bridge.time,'monotonic',lambda:100.)
+    monkeypatch.setattr(bridge.time,'sleep',lambda seconds:None)
+    response=bridge.client(tmp_path,['query','--call-id','call-A'],wait_seconds=20.,same_turn_wait=True)
+    assert calls==[['query','--call-id','call-A'],['query','--call-id','call-A']]
+    assert response['result']['handoff']==dict(action=action,reason=reason)
+    assert response['result']['submission_ref']=='S002'
+    assert response['result']['original_submission_ref']=='S001'
 
 
 def test_resume_pending_exact_slot_returns_fresh_response_without_new_request(server,monkeypatch):
@@ -1199,6 +1293,61 @@ def test_worker_stdout_suppresses_only_consumed_normal_feedback(monkeypatch,tmp_
     shown=bridge._stdout_result(response,tmp_path,consume_wall=case!='zero_wait')
     assert ('feedback' not in shown)==(case=='ordinary')
     assert 'host-private-boot' not in json.dumps(shown)
+    assert response==original
+
+
+@pytest.mark.parametrize('target',['near','reached'])
+@pytest.mark.parametrize('case',['running','known_success','collected_success','collected_failure','unknown','undelivered',
+    'reserve','shared','progress','notification_failed','nondefault'])
+def test_worker_stdout_soft_target_requires_exact_delivery_and_routine_success(monkeypatch,tmp_path,target,case):
+    from scidiscovery.research_loop import budget
+
+    feedback=ordinary_display_feedback()
+    feedback['budget'].update(target_state=target,soft_target_notice_consumed=True,
+        review_request=dict(requested=True,reason='target_'+target,enforced=False))
+    result=dict(status='running',call_id='call-A',feedback=feedback,
+        handoff=dict(action='poll_original',reason='same_turn_wait',same_turn_wait=True))
+    if case.startswith('collected_'):
+        result.update(status='collected',state='known_success' if case=='collected_success' else 'known_failed')
+        result['handoff'].update(action='consume_terminal',reason='original_terminal_verified')
+    elif case=='known_success':
+        result['status']='known_success'
+        result['handoff'].update(action='consume_terminal',reason='original_terminal_verified')
+    elif case=='unknown':result['status']='unknown'
+    elif case=='undelivered':feedback['budget'].pop('soft_target_notice_consumed')
+    elif case=='reserve':feedback['budget']['reserve_state']='reached'
+    elif case in {'shared','progress'}:
+        feedback['budget']['closeout_notices']={case:dict(cause='shared' if case=='shared' else 'node',text='Retain warning')}
+    elif case=='notification_failed':
+        feedback['budget']['notification_channel']=dict(status='unavailable',reason='helper_unavailable')
+    elif case=='nondefault':feedback['budget']['target_kind']='final_a_token_target'
+    response=dict(code=0,result=result)
+    original=json.loads(json.dumps(response))
+    monkeypatch.setattr(budget,'clock_stamp',lambda:dict(boot_id='boot-A',at_boottime=1000.))
+    shown=bridge._stdout_result(response,tmp_path,consume_wall=True)
+    assert ('feedback' not in shown)==(case in {'running','known_success','collected_success'})
+    assert response==original
+
+
+@pytest.mark.parametrize('target',['near','reached'])
+@pytest.mark.parametrize('accepted',['success','failure','unknown','conflict'])
+def test_worker_stdout_projects_collected_original_state_before_soft_advice(monkeypatch,tmp_path,target,accepted):
+    from scidiscovery.research_loop import budget
+
+    directory,response=display_receipt(tmp_path)
+    feedback=ordinary_display_feedback()
+    feedback['budget'].update(target_state=target,soft_target_notice_consumed=True,
+        review_request=dict(requested=True,reason='target_'+target,enforced=False))
+    response['result']['feedback']=feedback
+    row=response['result']['execution_facts']['calls'][0]
+    if accepted=='failure':row.update(status='known_failed',native_state='failed',returncode=7)
+    elif accepted=='unknown':row['status']='unknown'
+    elif accepted=='conflict':response['result']['native_state']='failed'
+    assert 'state' not in response['result']
+    original=json.loads(json.dumps(response))
+    monkeypatch.setattr(budget,'clock_stamp',lambda:dict(boot_id='boot-A',at_boottime=1000.))
+    shown=bridge._stdout_result(response,directory,consume_wall=True)
+    assert ('feedback' not in shown)==(accepted=='success')
     assert response==original
 
 

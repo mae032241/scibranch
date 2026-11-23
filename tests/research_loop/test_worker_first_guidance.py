@@ -86,9 +86,9 @@ def test_actual_accepted_resume_decision_drives_task_rendering(context_mode,acce
     assert ('\nTask: ' in prompt)==expected
 
 
-@pytest.mark.parametrize('backend_name',['codex','pi'])
+@pytest.mark.parametrize('backend_name,blocking_tool',[('codex',False),('codex',True),('pi',False)])
 @pytest.mark.parametrize('same_turn',[False,True])
-def test_execution_guidance_binds_real_launcher_and_supported_blocking_tool(backend_name,same_turn):
+def test_execution_guidance_binds_real_launcher_and_supported_blocking_tool(backend_name,blocking_tool,same_turn):
     import json
     from pathlib import Path
     from scidiscovery.research_loop import experiment_client,native
@@ -100,13 +100,97 @@ def test_execution_guidance_binds_real_launcher_and_supported_blocking_tool(back
             public_summary=dict(item.public_summary),size_bytes=len(item.content))]
     interface=dict(capabilities={},public_capabilities=capabilities,result_protocol='local-result-v1')
     job=dict(role='W',step=1,research_strategy_version=3,worker_view_version=1)
-    tool=dict(server='scid_experiment',tool='exp') if backend_name=='codex' and same_turn else None
+    tool=dict(server='scid_experiment',tool='exp') if blocking_tool else None
     prompt,_,_=native.render_scientific_request(job,{}, {},backend_name=backend_name,
         instruction_transport='prompt',execution_interface=interface,managed_command=['exp'],
         managed_launcher=Path('/task/work/.task-bin/exp'),
         managed_tool=tool)
     facts,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
     assert facts['command']==['exp'] and facts.get('blocking_tool')==tool
+    assert facts['launcher']=='/task/work/.task-bin/exp'
+    shell_wait=backend_name=='codex' and not blocking_tool
+    for marker in ('exec_command','write_stdin','yield_time_ms:30000'):
+        assert (marker in prompt) is shell_wait
+    assert '--wait-seconds 0' in prompt and 'original-call-id' in prompt
+    assert 'output_preview' in prompt and 'output_dir' in prompt
+    assert 'wait 10-30 seconds' not in prompt
+    example,_=json.JSONDecoder().raw_decode(prompt.split('Example JSON: ',1)[1])
+    ref=example['mechanism_ref']
+    assert example['declarations']==[dict(action='declare',mechanism_ref=ref,question='<mechanism question>')]
+    assert set(example['experiment_question'])=={'question','change_criterion'}
+    assert prompt.count('"declarations"')==1
+    assert '--research work/research.json' in prompt and '--mechanism <mechanism_ref>' in prompt
+
+
+@pytest.mark.parametrize('accepted',[True,False])
+@pytest.mark.parametrize('backend_name',['codex','pi'])
+@pytest.mark.parametrize('same_turn',[False,True])
+def test_execution_resume_keeps_binding_and_only_fresh_context_repeats_procedure(accepted,backend_name,same_turn):
+    import json
+    from pathlib import Path
+    from scidiscovery.research_loop import experiment_client,native
+    item=experiment_client.same_turn_wait_capability()
+    interface=dict(capabilities={},result_protocol='local-result-v1',public_capabilities=[dict(
+        key=item.key,kind=item.kind,schema_id=item.schema_id,
+        payload_schema_version=item.payload_schema_version,media_type=item.media_type,
+        public_summary=dict(item.public_summary),size_bytes=len(item.content))] if same_turn else [])
+    job=dict(role='W',step=1,research_strategy_version=3,worker_view_version=1)
+    tool=dict(server='scid_experiment',tool='exp') if backend_name=='codex' else None
+    launcher=Path('/task/work/.task-bin/exp')
+    intent=dict(context_mode='same_session',session=dict(thread_id='original'),
+        work_repair=dict(code='retained_gap',diagnostic='Use the retained originals.'))
+    prompt,_,_=native.render_scientific_request(job,{},intent,backend_name=backend_name,
+        instruction_transport='prompt',execution_interface=interface,managed_command=['exp'],
+        managed_launcher=launcher,managed_tool=tool,resume_session_accepted=accepted)
+    facts,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
+    assert facts==dict(command=['exp'],lifecycle={},result_protocol='local-result-v1',
+        launcher=str(launcher),**({'blocking_tool':tool} if tool else {}))
+    assert intent['work_repair']['diagnostic'] in prompt
+    assert 'original-call-id' in prompt
+    assert ('work/research.json' in prompt) is (not accepted)
+    assert 'write_stdin' not in prompt
+
+
+@pytest.mark.parametrize('accepted',[True,False])
+def test_output_repair_ignores_new_execution_bindings(accepted):
+    from pathlib import Path
+    from scidiscovery.research_loop import native
+    job=dict(role='W',step=1,managed_execution_wait={})
+    intent=dict(context_mode='same_session',session=dict(thread_id='original'),
+        output_repair=dict(code='invalid_json',diagnostic='Retain the original findings.'))
+    prompt,_,_=native.render_scientific_request(job,{},intent,backend_name='codex',
+        instruction_transport='prompt',resume_session_accepted=accepted,
+        execution_interface=dict(capabilities={},result_protocol='local-result-v1'),
+        managed_command=['exp'],managed_launcher=Path('/task/work/.task-bin/exp'),
+        managed_tool=dict(server='scid_experiment',tool='exp'))
+    assert '\nExecution: ' not in prompt
+    assert 'scid_experiment' not in prompt and '/task/work/.task-bin/exp' not in prompt
+    assert 'return_control' not in prompt
+    assert intent['output_repair']['diagnostic'] in prompt
+
+
+def test_codex_child_path_contains_only_task_alias_and_known_runtime_paths(tmp_path,monkeypatch):
+    import os
+    import tomllib
+    from pathlib import Path
+    from scidiscovery.research_loop import native
+    monkeypatch.setenv('PATH','/private/operator-tools:/private/other-tools')
+    runtime=tmp_path/'venv/bin/python3'
+    runtime.parent.mkdir(parents=True)
+    runtime.symlink_to(Path(native.sys.executable).resolve())
+    monkeypatch.setattr(native.sys,'executable',str(runtime))
+    launcher=tmp_path/'work/.task-bin/exp'
+    child_path=native._experiment_child_path(launcher)
+    assert child_path.split(os.pathsep)==list(dict.fromkeys([
+        str(launcher.parent),str(runtime.parent),'/usr/local/bin',*os.defpath.split(os.pathsep)]))
+    assert str(runtime.parent)!=str(runtime.resolve().parent)
+    backend=backends.Codex(dict(native_launcher_argv=['codex'],native_options=None))
+    args=backend.launch(dict(model='fixture'),tmp_path,tmp_path/'pending',tmp_path/'schema','instruction')
+    bound=backend.experiment_tool_path(args,child_path)
+    config=next(item for item in bound if item.startswith('shell_environment_policy.set.PATH='))
+    assert tomllib.loads(config)['shell_environment_policy']['set']['PATH']==child_path
+    assert '/private/' not in config
+    assert os.environ['PATH']=='/private/operator-tools:/private/other-tools'
 
 
 def test_codex_tool_path_is_retained_in_actual_launch_and_resume_argv(tmp_path):
@@ -125,7 +209,10 @@ def test_codex_tool_path_is_retained_in_actual_launch_and_resume_argv(tmp_path):
         assert command[command.index('--sandbox')+1]=='workspace-write'
         definition=next(item for item in command if item.startswith('mcp_servers.scid_experiment='))
         server=tomllib.loads(definition)['mcp_servers']['scid_experiment']
-        assert server['args']==['-m','scidiscovery.research_loop.experiment_tool','--launcher',str(launcher)]
+        from scidiscovery.research_loop import shared_input_views
+        assert server['args']==[*shared_input_views.experiment_python_command(
+            'scidiscovery.research_loop.experiment_tool')[1:],'--launcher',str(launcher)]
+        assert server['env']==shared_input_views.experiment_python_environment()
         assert server['startup_timeout_sec']==10 and server['tool_timeout_sec']==360
     assert backend.experiment_tool()==dict(server='scid_experiment',tool='exp')
     assert backends.Protocol(dict(native_launcher_argv=['fixture'])).experiment_tool_path(argv,path)==argv

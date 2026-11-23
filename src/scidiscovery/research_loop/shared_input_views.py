@@ -101,6 +101,25 @@ def _exact(path):
     return path
 
 
+def experiment_python_environment():
+    """Bind current imports and preserve the explicitly supplied startup bundle."""
+    paths = [str(Path(__file__).resolve().parents[2])]
+    for entry in os.environ.get('PYTHONPATH', '').split(os.pathsep):
+        if entry:
+            path = str(Path(entry).resolve())
+            if path not in paths:paths.append(path)
+    return dict(PYTHONPATH=os.pathsep.join(paths))
+
+
+def experiment_python_command(module):
+    """Use this installation ahead of caller cwd, including on Python 3.10."""
+    source = str(Path(__file__).resolve().parents[2])
+    bootstrap = ('import sys;'
+        f'sys.path[:]=[{source!r}]+[p for p in sys.path if p and p!={source!r}];'
+        f'import runpy;runpy.run_module({module!r},run_name="__main__",alter_sys=True)')
+    return [sys.executable, '-c', bootstrap]
+
+
 def prepare_experiment_launcher(work, command):
     """Publish the current task's thin executable; existing bridge owns admission."""
     import shlex
@@ -117,7 +136,10 @@ def prepare_experiment_launcher(work, command):
     target=_exact(directory/'exp')
     if target.exists() and not stat.S_ISREG(target.lstat().st_mode):
         raise _unsupported('experiment launcher is not ordinary')
-    content=('#!/bin/sh\nexec '+shlex.join(command)+' "$@"\n').encode('utf-8')
+    environment=experiment_python_environment()
+    launch=[*experiment_python_command(expected[2]),*command[3:]]
+    content=('#!/bin/sh\nexport PYTHONPATH='+shlex.quote(environment['PYTHONPATH'])+
+        '\nexec '+shlex.join(launch)+' "$@"\n').encode('utf-8')
     descriptor,temporary=tempfile.mkstemp(prefix='.exp-',dir=directory)
     try:
         with os.fdopen(descriptor,'wb') as stream:
@@ -1217,7 +1239,6 @@ def ensure_capability(*, context=None):
     if program is None:
         raise _unsupported('bwrap is unavailable')
     program = str(Path(program).resolve(strict=True))
-    timeout = min(10, context.remaining_seconds()) if context is not None else 10
     key = _capability_key(program)
     reusable = key is not None and key in _CAPABILITIES
     if key is not None and not reusable and _CAPABILITY_SCOPE is not None:
