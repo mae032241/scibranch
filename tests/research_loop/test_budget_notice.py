@@ -580,7 +580,7 @@ def test_hook_probe_failures_remain_unavailable_at_candidate_and_managed_baselin
     assert diagnostics==[b'Budget notice preflight: '+(type(failure).__name__+': '+str(failure)).encode()+b'\n']
 
 
-@pytest.mark.parametrize('kind',['missing','replaced','writable','symlink','missing_hint'])
+@pytest.mark.parametrize('kind',['missing','replaced','writable','symlink'])
 def test_unavailable_published_helper_never_enters_hook_inventory(tmp_path,monkeypatch,kind):
     from types import SimpleNamespace
     from scidiscovery.research_loop import shared_input_views
@@ -589,7 +589,6 @@ def test_unavailable_published_helper_never_enters_hook_inventory(tmp_path,monke
     save(tmp_path,published(target=False))
     helper=notice.stage_helper(tmp_path)
     if kind=='missing':helper.unlink()
-    elif kind=='missing_hint':(tmp_path/'work/budget-status.json').unlink()
     elif kind=='writable':helper.chmod(0o600)
     else:
         original=helper.read_bytes()
@@ -608,6 +607,27 @@ def test_unavailable_published_helper_never_enters_hook_inventory(tmp_path,monke
     assert result==args and '--dangerously-bypass-hook-trust' not in result
     assert channel==dict(status='unavailable',reason='helper_unavailable')
     assert len(diagnostics)==1
+
+
+def test_missing_advisory_hint_keeps_request_metadata_available(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    from scidiscovery.research_loop import shared_input_views
+    backend=backends.selected(backends.configuration('codex',['codex'],{}))
+    args=backend.launch(dict(model='fixture'),tmp_path,tmp_path/'out',tmp_path/'schema','Worker rules')
+    (tmp_path/'work').mkdir()
+    notice.stage_helper(tmp_path)
+    declared=notice.definition(tmp_path,0)
+    monkeypatch.setattr(shared_input_views,'wrap_from_facts',lambda facts,argv,*,include_inputs=True:list(argv))
+    monkeypatch.setattr(notice,'list_hooks',lambda *args,**kwargs:hook_metadata(tmp_path,declared=declared))
+    home=tmp_path/'home'
+    home.mkdir()
+    _,channel=backend.prepare_launch(args,tmp_path,0,dict(CODEX_HOME=str(home)),
+        dict(mounts=dict(mappings={}),worker_policy=None),SimpleNamespace(remaining_seconds=lambda:5))
+    assert channel['status']=='available'
+    assert notice.hook_output(tmp_path,0) is None
+    meter=backend.meter(home,tmp_path)
+    backend.configure_observation(meter,tmp_path,0,None,channel,required=True)
+    assert notice.read_metadata(notice.metadata_path(tmp_path,0))['attempt']==0
 
 
 @pytest.mark.parametrize('trusted',[False,True])

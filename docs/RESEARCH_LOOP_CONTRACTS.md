@@ -1508,6 +1508,8 @@ target into a hard kill. Unsupported hooks or failed eligibility checks retain
 file-only advice with an explicit limitation; control changes neither user
 configuration nor native permissions. The reminder grants no execution authority
 and never resubmits an unknown call.
+If the advisory file is missing, the reminder has no content to send. Native
+request metering and session identity still use the qualified metadata hooks.
 Notice starts at 80% of the node's advisory token or time target (`near`). H uses
 the existing W+A role token advice as its follow-up reference, and W uses A's;
 reported shared token balance at or below that reference also prompts a notice.

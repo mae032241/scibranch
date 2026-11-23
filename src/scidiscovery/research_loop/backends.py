@@ -1774,15 +1774,16 @@ def _codex_notice_launch(backend, args, work, attempt, env, view_facts, context,
             message=(type(error).__name__+': '+str(error)).encode('utf-8',errors='replace')[:1024]
             diagnostic(b'Budget notice preflight: '+message+b'\n')
     try:
+        # The verified helper also owns request metering and session identity.
+        # A missing hint only suppresses advisory output from PostToolUse.
         helper=Path(work)/'work'/budget_notice.HELPER
         try:
             helper_info=helper.lstat()
             with Path(budget_notice.__file__).open('rb') as stream:
                 source=stream.read(131073)
             if (len(source)>131072 or not stat.S_ISREG(helper_info.st_mode) or stat.S_IMODE(helper_info.st_mode)&0o222
-                    or helper_info.st_size!=len(source)
-                    or not stat.S_ISREG((Path(work)/'work/budget-status.json').lstat().st_mode)):
-                raise ValueError('Published budget helper or hint is unavailable')
+                    or helper_info.st_size!=len(source)):
+                raise ValueError('Published budget helper is unavailable')
             with helper.open('rb') as stream:
                 if stream.read(len(source)+1)!=source:
                     raise ValueError('Published budget helper was replaced')
