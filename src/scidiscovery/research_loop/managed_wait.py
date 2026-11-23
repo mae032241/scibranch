@@ -477,7 +477,7 @@ def wait_and_wake(root,step):
 
 def _wake_preview(root,prefix,status,result,outputs,*,max_bytes=WAKE_PREVIEW_BYTES):
     """Read a few already verified public outputs for a single original call."""
-    from .worker_execution_bridge import _read_preview,_output_previews
+    from .worker_execution_bridge import _read_preview,_output_previews,OUTPUT_PREVIEW_BYTES,FAILED_OUTPUT_PREVIEW_BYTES
     row=dict(call_id=Path(prefix).name,status=status,result_path=prefix+'/result.json')
     if len(json.dumps(result,ensure_ascii=False,separators=(',',':')).encode())<=768:
         row['result']=result
@@ -489,10 +489,12 @@ def _wake_preview(root,prefix,status,result,outputs,*,max_bytes=WAKE_PREVIEW_BYT
         original=Path(item['path'])
         if not original.is_relative_to(root):return None
         return _read_preview(root,original.relative_to(root),item['size_bytes'],limit,tail=tail)
+    failed=status=='known_failed'
+    preview_bytes=FAILED_OUTPUT_PREVIEW_BYTES if failed else OUTPUT_PREVIEW_BYTES
     excerpts={item['name']:dict(text=item['text'],truncated=item['truncated'])
         for item in _output_previews(descriptors,read,
             lambda item,text,truncated:dict(name=item['name'],text=text,truncated=truncated),
-            failed=status=='known_failed',max_bytes=min(1500,max(0,max_bytes-size(row)-64)))}
+            failed=failed,max_bytes=min(preview_bytes,max(0,max_bytes-size(row)-64)))}
     if excerpts:row['output_dir']=prefix+'/outputs';row['preview']=excerpts
     return row
 

@@ -31,6 +31,8 @@ WAIT_SECONDS = 3600
 CLIENT_WAIT_SECONDS = 180.
 MAX_CLIENT_WAIT_SECONDS = 300.
 CLIENT_RECEIPT_SECONDS = 5.
+OUTPUT_PREVIEW_BYTES = 1500
+FAILED_OUTPUT_PREVIEW_BYTES = 2000
 COMMANDS = frozenset({'capabilities','describe','compile','run','lineage-status',
     'query','lookup','collect','cancel','reconcile','retire','research-declare','note','resume'})
 PATH_OPTIONS = frozenset({'--script','--payload','--experiment-dir','--implementation',
@@ -1521,7 +1523,7 @@ def _preview_kind(name):
     return 'text'
 
 
-def _output_previews(outputs,read,render,*,failed=False,max_bytes=1500):
+def _output_previews(outputs,read,render,*,failed=False,max_bytes=OUTPUT_PREVIEW_BYTES):
     """Shared, serialized-byte-bounded handoff of verified public text slices."""
     candidates=[];previews=[];remaining=min(2200,max(0,max_bytes))-2;attempts=0
     order=({'stderr':0,'result':1,'stdout':2,'text':3} if failed else
@@ -1556,7 +1558,7 @@ def _output_previews(outputs,read,render,*,failed=False,max_bytes=1500):
     return previews
 
 
-def _stdout_preview(work,output_dir,outputs,*,failed=False,max_bytes=1500):
+def _stdout_preview(work,output_dir,outputs,*,failed=False,max_bytes=OUTPUT_PREVIEW_BYTES):
     """Result prefixes and log tails, using the shared legal-text rule."""
     return _output_previews(outputs,
         lambda item,limit,tail:_read_preview(work,Path(output_dir)/item['name'],item['size_bytes'],limit,tail=tail),
@@ -1564,7 +1566,7 @@ def _stdout_preview(work,output_dir,outputs,*,failed=False,max_bytes=1500):
         failed=failed,max_bytes=max_bytes)
 
 
-def _stdout_output_space(result,*,preview_bytes=1500):
+def _stdout_output_space(result,*,preview_bytes=OUTPUT_PREVIEW_BYTES):
     """Reserve result/log space before a long list can consume the receipt."""
     outputs=result['outputs'];available=2500-preview_bytes-32
     if len(_encoded(result))<=available:return
@@ -1725,11 +1727,13 @@ def _stdout_result(response,directory,*,wait_facts=None):
         instruction=routine.get((handoff.get('action'),handoff.get('reason')))
         if instruction is not None:handoff['instruction']=instruction
         if outputs is not None and handoff.get('action')=='consume_terminal':
-            _stdout_output_space(result)
             returncode=result.get('returncode')
+            failed=(result.get('state',result.get('status'))=='known_failed'
+                or type(returncode) is int and returncode!=0)
+            preview_bytes=FAILED_OUTPUT_PREVIEW_BYTES if failed else OUTPUT_PREVIEW_BYTES
+            _stdout_output_space(result,preview_bytes=preview_bytes)
             previews=_stdout_preview(work,result['output_dir'],outputs,
-                failed=(result.get('state',result.get('status'))=='known_failed'
-                    or type(returncode) is int and returncode!=0),max_bytes=1500)
+                failed=failed,max_bytes=preview_bytes)
             if previews:result['output_preview']=previews
     return result
 

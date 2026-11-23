@@ -1201,8 +1201,9 @@ def test_large_result_reserves_serialized_space_for_both_log_tails(tmp_path,fail
     if failed:
         response['result']['execution_facts']['calls'][0].update(
             status='known_failed',native_state='failed',returncode=7)
+    diagnostic='Exception context from the original captured call\n'+'e'*920+'\nFINAL STDERR\n'
     texts=['{"metrics":{"score":0.8},"detail":"'+'r'*9000+'"}',
-        '\\"研究'*3000+'\nFINAL STDERR\n','\\"研究'*3000+'\nFINAL STDOUT\n']
+        '\\"研究'*3000+'\n'+diagnostic,'\\"研究'*3000+'\nFINAL STDOUT\n']
     originals={}
     for item,text in zip(response['result']['outputs'],texts):
         path=Path(item['path']);path.write_text(text);item['size_bytes']=len(text.encode())
@@ -1215,7 +1216,9 @@ def test_large_result_reserves_serialized_space_for_both_log_tails(tmp_path,fail
     assert previews['execution-logs/stderr.txt']['text'].endswith('FINAL STDERR\n')
     assert previews['execution-logs/stdout.txt']['text'].endswith('FINAL STDOUT\n')
     assert shown['output_preview'][0]['name']==('execution-logs/stderr.txt' if failed else 'result.json')
-    assert len(bridge._encoded(shown['output_preview']))<=1500
+    bound=bridge.FAILED_OUTPUT_PREVIEW_BYTES if failed else bridge.OUTPUT_PREVIEW_BYTES
+    assert len(bridge._encoded(shown['output_preview']))<=bound
+    if failed:assert previews['execution-logs/stderr.txt']['text'].endswith(diagnostic)
     assert response==before and all(path.read_bytes()==raw for path,raw in originals.items())
 
 
@@ -1499,7 +1502,7 @@ def test_failed_stdout_preview_retains_final_error_after_serialized_truncation(t
     preview=shown['output_preview'][0]
     assert preview['name']=='execution-logs/stderr.txt'
     assert preview['text'].endswith('FINAL SOLVER ERROR\n') and preview['truncated'] is True
-    assert len(bridge._encoded(shown['output_preview']))<=1500
+    assert len(bridge._encoded(shown['output_preview']))<=bridge.FAILED_OUTPUT_PREVIEW_BYTES
     assert shown['returncode']==7 and path.read_bytes()==data
 
 

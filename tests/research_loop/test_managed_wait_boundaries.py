@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from scidiscovery.research_loop import budget, continuation, contracts as c, execution, managed_wait
+from scidiscovery.research_loop import worker_execution_bridge as bridge
 
 
 def test_wake_inlines_verified_public_result_without_changing_original_packet(tmp_path, monkeypatch):
@@ -62,7 +63,8 @@ def test_wake_generic_media_result_and_log_tails_follow_shared_preview_rule(tmp_
     assert previews['stderr.txt']['text'].endswith('FINAL ERROR\n')
     assert previews['stdout.txt']['text'].endswith('FINAL STDOUT\n')
     assert 'ordinary.txt' not in previews
-    assert len(json.dumps(previews,ensure_ascii=False).encode())<=1500
+    bound=bridge.FAILED_OUTPUT_PREVIEW_BYTES if status=='known_failed' else bridge.OUTPUT_PREVIEW_BYTES
+    assert len(json.dumps(previews,ensure_ascii=False,separators=(',',':')).encode())<=bound
     bad=[SimpleNamespace(name='result.json',local_path=str(binary),size_bytes=binary.stat().st_size,
         media_type='application/octet-stream')]
     assert 'preview' not in managed_wait._wake_preview(tmp_path,'work/execution-results/exact-call',status,{},bad)
@@ -81,8 +83,9 @@ def test_wake_preview_keeps_error_tail_when_serialized_budget_is_small(tmp_path)
 
 @pytest.mark.parametrize('status',['known_success','known_failed'])
 def test_wake_large_result_preserves_both_log_summaries_with_shared_byte_bound(tmp_path,status):
+    diagnostic='Exception context from the original captured call\n'+'e'*920+'\nFINAL STDERR\n'
     texts={'result.json':'{"score":0.8,"details":"'+'r'*9000+'"}',
-        'stderr.txt':'\\"研究'*3000+'\nFINAL STDERR\n',
+        'stderr.txt':'\\"研究'*3000+'\n'+diagnostic,
         'stdout.txt':'\\"研究'*3000+'\nFINAL STDOUT\n'}
     descriptors=[]
     for name,text in texts.items():
@@ -95,7 +98,9 @@ def test_wake_large_result_preserves_both_log_summaries_with_shared_byte_bound(t
     assert previews['stderr.txt']['text'].endswith('FINAL STDERR\n')
     assert previews['stdout.txt']['text'].endswith('FINAL STDOUT\n')
     assert next(iter(previews))==('stderr.txt' if status=='known_failed' else 'result.json')
-    assert len(json.dumps(previews,ensure_ascii=False).encode())<=1500
+    bound=bridge.FAILED_OUTPUT_PREVIEW_BYTES if status=='known_failed' else bridge.OUTPUT_PREVIEW_BYTES
+    assert len(json.dumps(previews,ensure_ascii=False,separators=(',',':')).encode())<=bound
+    if status=='known_failed':assert previews['stderr.txt']['text'].endswith(diagnostic)
     assert all((tmp_path/name).read_text()==text for name,text in texts.items())
 
 
