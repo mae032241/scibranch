@@ -3086,17 +3086,12 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
     if notices and ordinary_w:
         # The current hint owns receipt identity; receipts remain the only
         # delivery record. Soft advice must not consume a later shared warning.
-        exhausted=budget_limits.reached(remaining) or budget_limits.reached(shared_seconds)
-        keys=' '.join(budget_notice.notice_key(dimension,notices[dimension],shared_exhausted=exhausted)
+        exhausted=dict(time=budget_limits.reached(shared_seconds),token=budget_limits.reached(remaining))
+        keys=' '.join(budget_notice.notice_key(dimension,notices[dimension],shared_exhausted=exhausted.get(dimension,False))
             for dimension in ('time','token','review','progress','investment') if dimension in notices)
         hint=dict(notice_keys=keys,**hint)
     data=(json.dumps(hint,ensure_ascii=False,indent=2,allow_nan=False)+'\n').encode()
     if len(data)>4096:
-        data=(json.dumps(hint,ensure_ascii=False,separators=(',',':'),allow_nan=False)+'\n').encode()
-    if len(data)>4096 and 'notice_keys' in hint:
-        # The fast projection is optional. Keep the previously valid advice
-        # rather than losing a publication solely to this extra field.
-        hint.pop('notice_keys')
         data=(json.dumps(hint,ensure_ascii=False,separators=(',',':'),allow_nan=False)+'\n').encode()
     if len(data)>4096:
         # Optional detail can grow independently of the fresh budget facts.
@@ -3105,6 +3100,11 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
                 ('research_investment',('mode','due'))):
             if isinstance(hint.get(key),dict):
                 hint[key]={field:hint[key][field] for field in fields if field in hint[key]}
+        data=(json.dumps(hint,ensure_ascii=False,separators=(',',':'),allow_nan=False)+'\n').encode()
+    if len(data)>4096:
+        # Readers require the fresh facts and notices, not this extra prose.
+        # Retain typed receipt identity instead of switching to legacy names.
+        hint.pop('instruction',None)
         data=(json.dumps(hint,ensure_ascii=False,separators=(',',':'),allow_nan=False)+'\n').encode()
     if len(data)>4096:return  # Optional advice must not interrupt accepted native work.
     directory=contracts.workspace(root,job['step'])/'work'

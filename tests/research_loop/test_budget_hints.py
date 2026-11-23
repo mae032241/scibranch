@@ -243,6 +243,78 @@ def test_feedback_soft_target_delivery_uses_actual_current_receipt(advice):
     assert 'soft_target_notice_consumed' not in unavailable
 
 
+@pytest.mark.parametrize('first_exhausted',['token','time'])
+def test_worker_receipts_keep_each_actual_shared_exhaustion_deliverable(advice,first_exhausted):
+    root,_,intent,limits,shared,_,publish=advice(role='W',wall=True)
+    limits['advance_seconds']=intent['budget_slice']['advance_seconds']+24.
+    meter=dict(input_tokens=80,cached_input_tokens=0,output_tokens=0)
+    first=publish(meter)
+    assert first['notice_keys']=='time-node token-node'
+    work=c.workspace(root,1)
+    for dimension in ('time','token'):
+        assert budget_notice.hook_output(work,0)['hookSpecificOutput']['additionalContext']==first['closeout_notices'][dimension]['text']
+    assert budget_notice.hook_output(work,1) is None
+
+    if first_exhausted=='token':shared.update(observed_tokens=1000,accounted_tokens=1000)
+    else:limits['seconds_remaining']=0.
+    one=publish(meter)
+    other='time' if first_exhausted=='token' else 'token'
+    keys=budget_notice.typed_notice_keys(one,one['closeout_notices'])
+    assert keys[first_exhausted]==first_exhausted+'-shared-exhausted'
+    assert keys[other]==other+'-shared-risk'
+    assert all(notice['cause']=='shared' for notice in one['closeout_notices'].values())
+    for dimension in ('time','token'):
+        assert budget_notice.hook_output(work,2)['hookSpecificOutput']['additionalContext']==one['closeout_notices'][dimension]['text']
+    assert budget_notice.hook_output(work,3) is None
+    review=c.read(root/'host-runtime/experiment-control/001/review.json')
+    assert review['pending'] is True and review['reason']=='reserve_reached'
+
+    if other=='time':limits['seconds_remaining']=0.
+    else:shared.update(observed_tokens=1000,accounted_tokens=1000)
+    both=publish(meter)
+    assert both['notice_keys']=='time-shared-exhausted token-shared-exhausted'
+    assert both['closeout_notices'][other]['text']!=one['closeout_notices'][other]['text']
+    assert budget_notice.hook_output(work,4)['hookSpecificOutput']['additionalContext']==both['closeout_notices'][other]['text']
+    assert budget_notice.hook_output(work,5) is None
+
+
+@pytest.mark.parametrize('detail_kind',['direction_review','research_investment'])
+def test_oversize_optional_details_preserve_receipts_and_later_escalation(advice,monkeypatch,detail_kind):
+    root,_,_,_,shared,_,publish=advice(role='W')
+    detail=(dict(review_kind='ordinary_reflection',detail='x'*32)
+        if detail_kind=='direction_review' else dict(mode='notice',due=False,detail='x'*32))
+    original=budget.publish_review
+    def with_detail(*args,**kwargs):
+        return dict(original(*args,**kwargs),**{detail_kind:detail})
+    monkeypatch.setattr(budget,'publish_review',with_detail)
+    meter=dict(input_tokens=100,cached_input_tokens=0,output_tokens=0)
+    first=publish(meter)
+    assert 'token-node' in first['notice_keys'].split()
+    work=c.workspace(root,1)
+    for _ in first['closeout_notices']:
+        assert budget_notice.hook_output(work,0) is not None
+    assert budget_notice.hook_output(work,1) is None
+
+    detail['detail']='x'*10_000
+    shared.update(observed_tokens=26,accounted_tokens=26)
+    trimmed=publish(meter)
+    assert trimmed['notice_keys']==first['notice_keys']
+    assert 'detail' not in trimmed[detail_kind]
+    assert trimmed['shared_observed_tokens_remaining_upper_bound']==974
+    assert budget_notice.read_hint(work)==trimmed['closeout_notices']
+    assert budget_notice.hook_output(work,2) is None
+    reported=feedback.budget_hint(work)
+    assert reported['status']=='observed_advice'
+    if detail_kind=='research_investment':
+        assert reported['soft_target_notice_consumed'] is True
+
+    shared.update(observed_tokens=1000,accounted_tokens=1000)
+    exhausted=publish(meter)
+    assert 'token-shared-exhausted' in exhausted['notice_keys'].split()
+    assert budget_notice.hook_output(work,3)['hookSpecificOutput']['additionalContext']==exhausted['closeout_notices']['token']['text']
+    assert budget_notice.hook_output(work,4) is None
+
+
 @pytest.mark.parametrize('role','HAE')
 def test_instruction_follows_actual_published_risk_without_treating_unknown_as_exhausted(advice,role):
     _,_,_,_,shared,_,publish=advice(role=role)
