@@ -940,10 +940,18 @@ def inspect_source(parent_root, selected_job_ref):
                 raise ValueError('Fork history member crosses its frozen input cut')
             nav_ref=closure.add(owner,frozen_prefix['visibility_root']['path']+'/'+member['navigation']['path'])
             navigation=_json(o.resolve_ref(owner,nav_ref))
-            for note in accepted_prefix.research_note_files(navigation):
+            inventory=accepted_prefix.navigation_manifest(navigation,member)
+            research_ref=accepted_prefix.research_file(navigation,member)
+            if research_ref is not None:
+                # The sidecar is an exact accepted public original, retained
+                # alongside the raw index rather than reconstructed from it.
+                path=(Path(nav_ref['path']).parent/research_ref['path']).as_posix()
+                reference=closure.reference(owner,path,proof=research_ref,visibility='historical_science')
+                o.resolve_ref(owner,reference)
+            for note in accepted_prefix.research_note_files(inventory):
                 closure.reference(owner,(Path(nav_ref['path']).parent/note['path']).as_posix(),
                     proof=note,visibility='historical_science')
-            for artifact in accepted_prefix.implementation_files(navigation):
+            for artifact in accepted_prefix.implementation_files(inventory):
                 closure.reference(owner,(Path(nav_ref['path']).parent/artifact['path']).as_posix(),
                     proof=dict(size_bytes=artifact['size_bytes']),visibility='historical_science')
             event_owner=o.source_for_ref(owner,member['scientific_event'])

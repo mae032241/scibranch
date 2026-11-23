@@ -237,13 +237,13 @@ class Reader:
                 before = None
             node = display.node(self.root, step)
             observation = display.observation(self.root, step, node=node)
-            navigation=node.get('navigation_file')
-            if navigation is not None:
-                paths.append(navigation)
+            navigation=node.get('navigation_paths')
+            if navigation:
+                paths.extend(navigation)
                 # This optional accepted view is acquired by display.node once.
                 # Its appearance/change invalidates the same shared cache.
                 observed=node.get('navigation_fingerprint')
-                before=(*before,observed) if before is not None and observed is not None else None
+                before=(*before,*observed) if before is not None and observed is not None else None
             try:
                 fingerprint = self._fingerprint(paths)
                 if fingerprint != before or node['seal'] != seal:

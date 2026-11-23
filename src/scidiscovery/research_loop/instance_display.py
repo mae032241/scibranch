@@ -192,19 +192,28 @@ def _node(root, step):
         navigation=_navigation_file(root,job)
         origin=((job.get('history') or {}).get('prefix') or {}).get('branch')
     research=None;navigation_fingerprint=None
+    navigation_paths=[]
     if navigation is not None:
-        try:before=file_identity(navigation)
-        except OSError:before=None
+        navigation_paths.append(navigation)
+        before=[]
         try:
+            before.append(file_identity(navigation))
             value=_json(navigation)
-            if value.get('step')==step and value.get('role')==job['role'] and isinstance(value.get('research'),dict):
-                research=value['research']
+            if value.get('step')==step and value.get('role')==job['role']:
+                if isinstance(value.get('research'), dict):
+                    research=value['research']
+                elif value.get('research')=='research.json':
+                    sidecar=_path(navigation.parent,'research.json')
+                    navigation_paths.append(sidecar)
+                    before.append(file_identity(sidecar))
+                    research=_json(sidecar)
         except (OSError,ValueError):pass
-        try:after=file_identity(navigation)
-        except OSError:after=None
-        if before is not None and before==after:navigation_fingerprint=before
+        try:
+            if before==[file_identity(path) for path in navigation_paths]:
+                navigation_fingerprint=tuple(before)
+        except OSError:pass
     value=dict(job=job,payload=payload,seal=seal,result=result,research=research,origin_identity=origin,
-        navigation_file=navigation,navigation_fingerprint=navigation_fingerprint)
+        navigation_paths=navigation_paths,navigation_fingerprint=navigation_fingerprint)
     if not isinstance(record,str):
         value['_observation']=observed
         value['candidate_reference_unresolved']=unresolved

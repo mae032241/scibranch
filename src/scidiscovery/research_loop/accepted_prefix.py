@@ -49,7 +49,7 @@ def research_note_files(node):
 
 
 def implementation_files(node):
-    """Use only exact public artifact entries in the accepted node inventory."""
+    """Use exact artifact entries supplied by the accepted manifest owner."""
     result=[];seen=set();ids=set()
     for row in node.get('implementations',[]):
         # Older frozen inventories have labels only; do not reopen their seals
@@ -144,14 +144,37 @@ def for_job(job):
     return prefix
 
 
+def navigation_manifest(node, accepted):
+    """Use the private exact manifest, retaining old inline inventories."""
+    return dict(node,**accepted.get('navigation_facts',{}))
+
+
+def research_file(node, accepted):
+    """Return the exact external research sidecar, or the legacy inline form."""
+    if 'research_ref' not in accepted and isinstance(node.get('research'),dict):return None
+    reference=accepted.get('research_ref')
+    if (node.get('research')!='research.json' or not isinstance(reference,dict)
+            or set(reference)!={'path','size_bytes'} or reference['path']!='research.json'
+            or type(reference['size_bytes']) is not int or reference['size_bytes']<0):
+        raise ValueError('Exact accepted research sidecar required')
+    return reference
+
+
 def navigation(root, prefix, step=None, *, origin=None):
+    """Supply existing host readers with facts from their exact accepted owner."""
     from . import contracts as c
-    if step is None:
-        if prefix['tip'] is None:return None
-        ref=prefix['tip']['navigation']
-    else:
-        ref=member(root,prefix,step,origin=origin)['navigation']
-    return c.read(c.regular(visibility(root,prefix)/_relative(ref['path'])))
+    tip=prefix['tip'] if step is None else None
+    if step is None and tip is None:return None
+    accepted=member(root,prefix,tip['step'] if tip else step,
+        origin=tip['origin_identity'] if tip else origin)
+    index=visibility(root,prefix)/_relative(accepted['navigation']['path'])
+    node=c.read(c.regular(index))
+    reference=research_file(node,accepted)
+    if reference is None:return node
+    path=c.regular(index.parent/reference['path'])
+    if path.stat().st_size!=reference['size_bytes']:
+        raise ValueError('Accepted research sidecar changed its declared size')
+    return dict(navigation_manifest(node,accepted),research=c.read(path))
 
 
 def _key_file(base, value):
@@ -247,7 +270,10 @@ def _research_memory_facts(root, prefix, job, payload, seal, observation, *, pri
             except (ValueError,FileNotFoundError):members[number]=None
         accepted=members[number]
         if accepted is not None and number not in nodes:
-            nodes[number]=c.read(c.regular(visibility(root,prefix)/accepted['navigation']['path']))
+            if 'navigation_facts' in accepted:
+                nodes[number]=accepted['navigation_facts']
+            else:
+                nodes[number]=c.read(c.regular(visibility(root,prefix)/accepted['navigation']['path']))
         return accepted,nodes.get(number)
     for row in [*research_memory.rows(authored,'candidates'),*research_memory.rows(authored,'clues')]:
         for evidence in row.get('evidence',[]) if isinstance(row,dict) and isinstance(row.get('evidence'),list) else []:
@@ -375,6 +401,7 @@ def fork_seed(root,settings,*,search_seed,identity_root):
         nav_owner=originals.source_for_ref(source,nav_ref)
         nav_path=originals.resolve_ref(nav_owner,nav_ref)
         nav=c.read(nav_path)
+        inventory=navigation_manifest(nav,old)
         directory=public/Path(old['navigation']['path']).parent
         directory.mkdir(parents=True,exist_ok=True)
         seal=c.read(originals.source_record(owner,'result-identity.json'))
@@ -384,7 +411,7 @@ def fork_seed(root,settings,*,search_seed,identity_root):
             if target.exists():
                 if not target.samefile(original):raise ValueError('Fork scientific alias changed its original')
             else:os.link(original,target,follow_symlinks=False)
-        for note in research_note_files(nav):
+        for note in research_note_files(inventory):
             relative=note['path']
             note_ref=dict(path=(Path(nav_ref['path']).parent/relative).as_posix(),size_bytes=note['size_bytes'])
             original=c.regular(originals.resolve_ref(nav_owner,note_ref))
@@ -393,7 +420,7 @@ def fork_seed(root,settings,*,search_seed,identity_root):
             if target.exists():
                 if not target.samefile(original):raise ValueError('Fork authored note alias changed')
             else:os.link(original,target,follow_symlinks=False)
-        for artifact in implementation_files(nav):
+        for artifact in implementation_files(inventory):
             artifact_ref=dict(path=(Path(nav_ref['path']).parent/artifact['path']).as_posix(),
                 size_bytes=artifact['size_bytes'])
             original=c.regular(originals.resolve_ref(nav_owner,artifact_ref))
@@ -402,8 +429,23 @@ def fork_seed(root,settings,*,search_seed,identity_root):
             if target.exists():
                 if not target.samefile(original):raise ValueError('Fork implementation alias changed')
             else:os.link(original,target,follow_symlinks=False)
-        _write_once(directory/'index.json',nav)
-        _write_once(directory/'research.json',nav['research'])
+        # Copy exact public bytes. A hydrated host view is never republished.
+        target=directory/'index.json'
+        if target.exists():
+            if target.read_bytes()!=nav_path.read_bytes():raise ValueError('Fork public navigation changed')
+        else:os.link(nav_path,target,follow_symlinks=False)
+        research_ref=research_file(nav,old)
+        if research_ref is None:
+            _write_once(directory/'research.json',nav['research'])
+        else:
+            reference=dict(research_ref,path=(Path(nav_ref['path']).parent/research_ref['path']).as_posix())
+            original=c.regular(originals.resolve_ref(nav_owner,reference))
+            if original.stat().st_size!=research_ref['size_bytes']:
+                raise ValueError('Fork research sidecar changed its declared size')
+            target=directory/'research.json'
+            if target.exists():
+                if not target.samefile(original):raise ValueError('Fork research sidecar changed its original')
+            else:os.link(original,target,follow_symlinks=False)
         value=dict(old,branch=prefix['branch'],storage_root=str(Path(identity_root)/originals.FORK_DIRECTORY),
             scientific_event=event_ref)
         _write_once(_member_path(root,prefix,value['origin_identity'],value['step']),value)
@@ -504,6 +546,31 @@ def _validate_prepared_owner(pending, *, head, seal):
     elif (any(field in pending for field in ('terminal_job','previous_search_ref'))
             or head['search_ref']!=slot['input_search_ref']):
         raise ValueError('Legacy prepared publication lost its exact accepted input cut')
+
+
+def _key_implementations(implementations, *, rows, summary, retained_memory, base):
+    """Select only exact own artifacts named by accepted nominations/evidence."""
+    from . import candidate_nominations,research_memory
+    nominated=set()
+    for field in ('current_candidate','a_recommended','historical_a_recommendation','actual_submission'):
+        value=summary.get(field)
+        if isinstance(value,dict) and isinstance(value.get('candidate_id'),str):
+            nominated.add(value['candidate_id'])
+    nominations=candidate_nominations.table_project(summary)
+    for row in [*nominations['representatives'],*nominations['extras']]:
+        nominated.add(row['candidate'])
+    selected=set()
+    for name,row in rows.items():
+        if name.startswith('search/candidate/') and row.get('observation',{}).get('id') in nominated:
+            identity=(row.get('binding') or {}).get('implementation_id')
+            if identity is not None:selected.add(identity)
+    evidence=set()
+    for kind in ('candidates','clues'):
+        for row in research_memory.rows(retained_memory,kind):
+            for item in row.get('evidence',[]):
+                evidence.add(item['ref'])
+    return [{key:row[key] for key in ('id','path','size_bytes')} for row in implementations
+        if row['id'] in selected or f'inputs/history/{base}/'+row['path'] in evidence]
 
 
 def prepare_node(root, job, payload, seal, *, inventory):
@@ -696,6 +763,14 @@ def prepare_node(root, job, payload, seal, *, inventory):
         public=row.get('public_reference',parts[2])
         page=_key_file(Path('entities')/parts[1],public).as_posix()
         node['entities'].append(dict(kind=parts[1],reference=public,page='inputs/history/'+page))
+    research=node['research']
+    navigation_facts={field:node.pop(field) for field in
+        ('recent','implementations','research_note_files','execution_facts','research_notes') if field in node}
+    node['research']='research.json'
+    node['implementation_count']=len(implementations)
+    node['implementations']=_key_implementations(implementations,rows=search_delta['rows'],
+        summary=search_delta['summary'],retained_memory=retained_memory,base=base)
+    node['scope']='Accepted navigation; read original science for conclusions and limitations.'
     nav_ref=dict(path=base+'/index.json')
     # Size is the normal JSON publication size, not a new digest or authority.
     import json
@@ -705,7 +780,9 @@ def prepare_node(root, job, payload, seal, *, inventory):
     updated=dict(prefix,tip=tip,cutoff=max(prefix['cutoff'],job['step']),count=prefix['count']+1)
     membership=dict(branch=prefix['branch'],origin_identity=origin,step=job['step'],
         ordinal=updated['count'],original_root=str(root),storage_root=str(root),
-        seal_ref=tip['seal_ref'],navigation=nav_ref)
+        seal_ref=tip['seal_ref'],navigation=nav_ref,navigation_facts=navigation_facts,
+        research_ref=dict(path='research.json',size_bytes=len((json.dumps(
+            research,ensure_ascii=False,indent=2,allow_nan=False)+'\n').encode())))
     snapshot_size=len((json.dumps(search_delta['summary'],ensure_ascii=False,indent=2,allow_nan=False)+'\n').encode())
     snapshot_ref=dict(origin_identity=origin,path=snapshot.relative_to(root).as_posix(),size_bytes=snapshot_size)
     seal['breadth_snapshot']=snapshot_ref
@@ -714,10 +791,11 @@ def prepare_node(root, job, payload, seal, *, inventory):
         result_ref=seal['result_ref'],search_ref=snapshot_ref,
         terminal_job=slot,previous_search_ref=state['search_ref'],prepared_seal=dict(seal),
         candidate_aliases=aliases,implementation_candidates=implementation_candidates,
+        research=research,
         research_note_publications=note_publications,
         implementation_publications=[dict(source=row['source'],path=f'{base}/'+public['path'],
             size_bytes=row['size_bytes']) for row,public in zip(
-                sorted(seal['materials'],key=lambda row:row['path']),node['implementations'])])
+                sorted(seal['materials'],key=lambda row:row['path']),implementations)])
     # PENDING freezes completion facts before the first snapshot publication.
     # A retry materializes this same delta rather than sampling live time again.
     c.write(root/PENDING,pending)
@@ -788,7 +866,8 @@ def commit_node_from_facts(root, pending, *, base, head, seal):
                 if not target.samefile(source):raise ValueError('Accepted implementation alias changed')
             else:os.link(source,target,follow_symlinks=False)
         _write_once(directory/'index.json',pending['node'])
-        _write_once(directory/'research.json',pending['node']['research'])
+        # Older prepared publications retain the complete inline node.
+        _write_once(directory/'research.json',pending.get('research',pending['node']['research']))
         for public,canonical in pending['candidate_aliases'].items():
             _write_once(_key_file(root/MEMBERS/_view_key(prefix)/'candidate-aliases',public),dict(candidate_id=canonical))
         for identity,value in pending['implementation_candidates'].items():

@@ -305,12 +305,14 @@ def test_new_worker_has_compact_research_preview_with_readable_exact_original(co
     navigation={key:value for key,value in job['history']['view'].items() if key!='research_preview'}
     assert len((json.dumps(navigation,ensure_ascii=False,indent=2)+'\n').encode())<=history.MAX_BRIEF_BYTES
     # Prefix publication supplies a science-readable alias to this exact
-    # original; the existing binding already loaded its node, not its science.
+    # original; the binding can read the accepted sidecar without reopening
+    # the scientific payload or earlier research records.
     mounted=accepted_prefix.visibility(root,job['history']['prefix'])/preview['source']['original'].removeprefix('inputs/history/')
     assert c.regular(mounted).read_bytes()
-    read=c.read
+    read=c.read;research_reads=[]
     def metadata_only(path):
-        assert Path(path).name not in {'science.json','scientific-original.json','research.json'}
+        assert Path(path).name not in {'science.json','scientific-original.json'}
+        if Path(path).name=='research.json':research_reads.append(Path(path))
         return read(path)
     monkeypatch.setattr(c,'read',metadata_only)
     from scidiscovery.research_loop import accepted_budget
@@ -318,6 +320,8 @@ def test_new_worker_has_compact_research_preview_with_readable_exact_original(co
     binding,_=lineage.bind_from_facts(root,3,'W',job['handoff_protocol'],base=base,head=head,
         policy=c.settings_for_job(root,job,base=base,head=head),selection_protocol=job.get('selection_protocol',0))
     assert binding['view']['research_preview']==preview
+    assert research_reads==[accepted_prefix.visibility(root,job['history']['prefix'])/
+        Path(job['history']['prefix']['tip']['navigation']['path']).with_name('research.json')]
 
 
 def test_revising_prior_memory_reuses_exact_bound_evidence_without_reloading_nodes(constant_prefix_memory_job,monkeypatch):
@@ -429,7 +433,7 @@ def test_artifact_memory_reaches_successor_from_current_and_historical_public_in
     retained=public_candidate_memory(root,third,view)
     assert_compact_memory_preview(view['lineage']['research_preview'],retained)
     assert [row['ref'] for row in retained['clues'][0]['evidence']]==[base+'artifacts/c/unselected.txt',canonical[0]]
-    assert sum(path.name=='index.json' for path in reads)==1
+    assert sum(path.name=='index.json' for path in reads)==0
     assert retained['clues'][0]['source']['source_step']==2
     assert all(path.read_bytes()==original for path,original in frozen.items())
     assert c.read(record/'science-output.json')['research_memory']==authored
@@ -493,7 +497,7 @@ def test_unassigned_parent_is_rejected_while_same_published_history_is_accepted(
     facts=accepted_prefix._research_memory_facts(root,job['history']['prefix'],unassigned,
         dict(research_memory=value),dict(materials=[]),None)
     assert parents[0] not in facts['references'] and facts['references'][history_ref]==history_ref
-    assert sum(path.name=='index.json' for path in reads)==1
+    assert sum(path.name=='index.json' for path in reads)==0
     rejected=research_memory.project(value,**facts,source={})
     assert rejected['clues']==[] and rejected['diagnostics']==[
         dict(pointer='/research_memory/clues/0',reason='evidence_original_unavailable')]
@@ -508,15 +512,20 @@ def test_assigned_legacy_inventory_keeps_exact_support_and_counterevidence_witho
     index=accepted_prefix.visibility(root,prefix)/public.removeprefix('inputs/history/')/'index.json'
     originals={path:path.read_bytes() for path in (index,record/'science-output.json',record/'result-identity.json',
         work/'artifacts/a/residual.txt',work/'artifacts/b/residual.txt')}
+    accepted=accepted_prefix.member(root,prefix,1)
+    inventory=accepted['navigation_facts']['implementations']
+    member_path=accepted_prefix._member_path(root,prefix,accepted['origin_identity'],1)
     read=c.read;legacy_reads=[]
     def legacy_metadata(path):
         assert Path(path).name not in {'science.json','scientific-original.json','result-identity.json'}
         value=read(path)
+        if Path(path)==member_path:
+            value={key:entry for key,entry in value.items() if key!='navigation_facts'}
         if Path(path)==index:
             # Simulate the immutable older publication's label-only view. Its
             # actual frozen bytes and exact assigned producer list stay intact.
             value=dict(value,implementations=[{key:row[key] for key in ('id','label')}
-                for row in value['implementations']])
+                for row in inventory])
             assert accepted_prefix.implementation_files(value)==[]
             legacy_reads.append(value)
         return value

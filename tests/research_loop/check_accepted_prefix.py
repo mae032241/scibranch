@@ -19,7 +19,7 @@ def instance(tmp_path):
     return root
 
 
-def seal(root,step,*,parents=(),selection=None):
+def seal(root,step,*,parents=(),selection=None,extra_artifacts=0):
     job=c.build_job(root,step,'E',list(parents))
     record=root/'native-evidence'/f'{step:03d}'
     intent=dict(step=step,task_ref=c.record_ref(root/'jobs'/f'{step:03d}.json'))
@@ -27,6 +27,8 @@ def seal(root,step,*,parents=(),selection=None):
     accepted_budget.accept_native(root,step,record,intent)
     work=c.workspace(root,step)
     (work/'artifacts/subject.txt').write_text(f'Original {step}.\n')
+    for index in range(extra_artifacts):
+        (work/f'artifacts/extra-{index:04d}.txt').write_text(f'Exact artifact {index}.\n')
     c.write(record/'science-output.json',dict(summary='A retained contribution',
         scientific_result='Synthetic finding; no scientific effectiveness asserted.',
         limitations=['No model or solver was run.'],implementation_selection=selection))
@@ -49,6 +51,51 @@ def test_prefix_is_thin_and_public_navigation_reuses_one_accepted_science_body(i
     science=public/prefix['tip']['navigation']['path']
     assert (science.parent/'science.json').samefile(instance/'native-evidence/004/result.json')
     assert str(instance) not in json.dumps(node)
+
+
+def test_public_index_stays_small_with_complete_private_exact_inventory(instance):
+    seal(instance,1,extra_artifacts=256)
+    prefix=accepted_budget.read(instance)['prefix']
+    accepted=accepted_prefix.member(instance,prefix,1)
+    public=accepted_prefix.visibility(instance,prefix)
+    path=public/accepted['navigation']['path']
+    raw=path.read_bytes()
+    index=json.loads(raw)
+    assert len(raw)<2048
+    assert index['research']=='research.json'
+    assert index['implementation_count']==257 and index['implementations']==[]
+    assert not {'recent','execution_facts','research_notes','research_note_files'} & index.keys()
+    complete=accepted['navigation_facts']['implementations']
+    assert len(complete)==257
+    assert [row['id'] for row in complete]==[f'E001-I{number:03d}' for number in range(1,258)]
+    for row in complete:
+        artifact=path.parent/row['path']
+        assert artifact.stat().st_size==row['size_bytes']
+        assert artifact.samefile(instance/'project/nodes/001'/row['path'])
+    hydrated=accepted_prefix.navigation(instance,prefix)
+    assert hydrated['implementations']==complete
+    assert hydrated['recent'][0]['step']==1
+    assert hydrated['execution_facts']==accepted['navigation_facts']['execution_facts']
+    assert hydrated['research_notes']==accepted['navigation_facts']['research_notes']
+    assert hydrated['research']==c.read(path.parent/'research.json')
+    assert (path.parent/'research.json').stat().st_size==accepted['research_ref']['size_bytes']
+
+
+@pytest.mark.parametrize('damage',['missing','size_changed'])
+def test_external_research_sidecar_is_exact_in_navigation_and_fork_closure(instance,tmp_path,damage):
+    seal(instance,1)
+    c.build_job(instance,2,'E',[1])
+    prefix=accepted_budget.read(instance)['prefix']
+    path=accepted_prefix.visibility(instance,prefix)/Path(prefix['tip']['navigation']['path']).parent/'research.json'
+    if damage=='missing':path.unlink()
+    else:
+        path.chmod(0o600)
+        with path.open('ab') as stream:stream.write(b'\n')
+    with pytest.raises((OSError,ValueError)):
+        accepted_prefix.navigation(instance,prefix)
+    from scidiscovery.research_loop import fork_sources
+    with pytest.raises((OSError,ValueError)):
+        fork_sources.inspect_source(instance,2)
 
 
 def test_exact_old_implementation_remains_selectable_without_full_history_arrays(instance):
@@ -77,14 +124,17 @@ def test_old_prefix_cannot_accept_a_later_member_by_merely_raising_its_cutoff(in
     with pytest.raises(FileNotFoundError):accepted_prefix.member(instance,other,1)
 
 
-@pytest.mark.parametrize('choice',['h001.m1','0','01','-1'])
-def test_public_execution_bridge_refuses_noncanonical_mechanism_choices(tmp_path,choice):
-    with pytest.raises(experiments.CallerError,match='positive decimal'):
+@pytest.mark.parametrize('choice',['','h001 m1','h001\nm1','h001\x7fm1'])
+def test_public_execution_bridge_refuses_malformed_mechanism_choices(tmp_path,choice):
+    with pytest.raises(experiments.CallerError,match='exact existing mechanism_ref'):
         worker_execution_bridge._arguments(['run','--mechanism',choice],tmp_path)
 
 
-def test_public_execution_bridge_preserves_the_actual_catalog_number(tmp_path):
-    assert worker_execution_bridge._arguments(['run','--mechanism','17'],tmp_path)==['run','--mechanism','17']
+@pytest.mark.parametrize('choice',['17','h001.m1','0','01'])
+def test_public_execution_bridge_preserves_mechanism_for_protocol_owner_validation(tmp_path,choice):
+    # Transport accepts exact references used by Worker research v3 and leaves
+    # legacy ordinal/canonical-number validation to the experiment owner.
+    assert worker_execution_bridge._arguments(['run','--mechanism',choice],tmp_path)==['run','--mechanism',choice]
 
 
 def test_fork_uses_selected_task_input_snapshot_and_freezes_public_members(instance,tmp_path):
@@ -110,6 +160,18 @@ def test_fork_uses_selected_task_input_snapshot_and_freezes_public_members(insta
     public=accepted_prefix.visibility(child,head['prefix'])
     nav=accepted_prefix.navigation(child,head['prefix'],2)
     member=accepted_prefix.member(child,head['prefix'],2)
+    parent_prefix=selected['history']['prefix']
+    parent_public=accepted_prefix.visibility(instance,parent_prefix)
+    assert (public/member['navigation']['path']).read_bytes()==(
+        parent_public/member['navigation']['path']).read_bytes()
+    assert (public/Path(member['navigation']['path']).parent/'research.json').samefile(
+        parent_public/Path(member['navigation']['path']).parent/'research.json')
+    assert len(member['navigation_facts']['implementations'])==1
+    manifest=originals._manifest(child)
+    research_path=parent_prefix['visibility_root']['path']+'/'+str(Path(member['navigation']['path']).parent/'research.json')
+    retained=next(row for row in manifest['entries'] if row['path']==research_path)
+    assert retained['visibility']=='historical_science'
+    assert retained['size_bytes']==member['research_ref']['size_bytes']
     assert (public/member['navigation']['path']).parent.joinpath('scientific-original.json').samefile(
         instance/'native-evidence/002/science-output.json')
     assert nav['step']==2

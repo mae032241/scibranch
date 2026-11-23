@@ -7,7 +7,7 @@ import pytest
 
 from scidiscovery.research_loop import accepted_budget, accepted_prefix, accepted_search, contracts as c
 from scidiscovery.research_loop import controller, formal_review, fork_runtime, fork_service, lineage
-from scidiscovery.research_loop import continuation, candidate_refs
+from scidiscovery.research_loop import continuation
 from scidiscovery.research_loop import originals, semantic
 from scidiscovery.research_loop.output_repair import OutputRepairRequired
 from test_history_handoff import scene, finish
@@ -35,14 +35,12 @@ def test_output_request_passes_the_same_inventory_to_review_choice(scene, monkey
     record=scene/'native-evidence/001'
     raw=record/'science-output.json';c.write(raw,dict(next_action='formal_review'))
     selected=[dict(label='Accepted exact selection')]
-    inventory=c.CurrentInventory(scene,job,record,0,[],{},selected_inputs=selected)
+    inventory=c.CurrentInventory(scene,job,record,0,[],{},selected_inputs=selected,
+        payload=dict(next_action='formal_review'))
     assert inventory.output_error is None  # Exercise the consumer, not saved-error return.
     def task(root,step,*,inventory):
         assert root==scene and step==1 and inventory.selected_inputs is selected
         return job
-    def control(current,payload,*,root,inventory):
-        assert current is job and root==scene and inventory.selected_inputs is selected
-        return payload
     def request(root,received,current):
         assert root==scene and current is job and received is selected
         return dict(subject=None)
@@ -51,8 +49,6 @@ def test_output_request_passes_the_same_inventory_to_review_choice(scene, monkey
     c.write(record/'native-outcome.json',dict(returncode=0,stop_reason=None,
         usage=dict(unknown_steps=[]),raw_ref=c.file_ref(raw)))
     monkeypatch.setattr(continuation,'validate_task',task)
-    monkeypatch.setattr(c,'science_payload',lambda *args,**kwargs:dict(next_action='formal_review'))
-    monkeypatch.setattr(candidate_refs,'control_payload',control)
     monkeypatch.setattr(formal_review,'_request_value',request)
     monkeypatch.setattr(c,'_accept_selected_inputs',forbidden)
     repair=continuation.output_request(scene,1,record,inventory=inventory,source_attempt=0)
@@ -124,6 +120,9 @@ def test_fork_seed_materializes_saved_candidate_and_work_public_pages(tmp_path, 
                 accepted_search.key('candidate','candidate-one'):dict(current=candidate),
                 accepted_search.key('work','A001-D001'):dict(current=work)}))]:
         c.write(parent/path,value)
+    # Legacy inline indices can have original formatting worth preserving.
+    old_navigation=c.read(parent/'navigation.json')
+    (parent/'navigation.json').write_text(json.dumps(old_navigation,separators=(',',':'))+'\n')
     (parent/'raw.json').write_text('{"original":"authored science"}')
     (parent/'result.json').write_text('{"original":"accepted result"}')
     c.write(parent/'result-identity.json',dict(raw_ref=dict(path='raw.json'),result_ref=dict(path='result.json')))
@@ -139,6 +138,7 @@ def test_fork_seed_materializes_saved_candidate_and_work_public_pages(tmp_path, 
     frozen,rows,_=accepted_prefix.fork_seed(child,dict(goal_id='child'),search_seed=seed,identity_root=child)
     public=accepted_prefix.visibility(child,frozen)
     navigation=c.read(public/nav_path)
+    assert (public/nav_path).read_bytes()==(parent/'navigation.json').read_bytes()
     assert [row['page'] for row in navigation['entities']]==pages
     assert navigation['research']==research
     assert c.read(public/Path(nav_path).parent/'research.json')==research
@@ -148,3 +148,21 @@ def test_fork_seed_materializes_saved_candidate_and_work_public_pages(tmp_path, 
     assert documents[1]['work_ref']=='A001-D001'
     assert all(str(parent) not in json.dumps(value) for value in documents)
     assert len(rows)==2
+
+
+def test_key_artifact_navigation_uses_exact_nominations_and_validated_evidence_only():
+    from scidiscovery.research_loop import research_memory
+    summary=accepted_search.empty()
+    summary['current_candidate']=dict(candidate_id='accepted-candidate')
+    artifacts=[dict(id=f'W001-I{number:03d}',path=f'artifacts/{number}.txt',size_bytes=number)
+        for number in range(1,5)]
+    rows={accepted_search.key('candidate','accepted-candidate'):dict(
+        observation=dict(id='accepted-candidate'),binding=dict(implementation_id='W001-I001'))}
+    memory=research_memory.project(dict(question='Exact evidence only',clues=[
+        dict(observed_fact='Accepted evidence',evidence=[dict(ref='accepted-alias',relation='supports',note='Exact original')]),
+        dict(observed_fact='Unqualified evidence',evidence=[dict(ref='unaccepted-alias',relation='supports',note='Unavailable')]),
+        dict(observed_fact='Candidate W001-I004 is the best result',evidence=None)]),
+        candidates={},references={'accepted-alias':'inputs/history/nodes/owner/001/artifacts/2.txt'},source={})
+    selected=accepted_prefix._key_implementations(artifacts,rows=rows,summary=summary,retained_memory=memory,
+        base='nodes/owner/001')
+    assert selected==artifacts[:2]

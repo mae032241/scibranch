@@ -45,6 +45,24 @@ def read(original):
         return output.getvalue()
 
 
+@pytest.mark.parametrize('external', [False, True])
+def test_saved_research_navigation_reads_both_public_formats(tmp_path, monkeypatch, external):
+    root, _, _ = scene(tmp_path)
+    index = root / 'accepted/index.json'
+    sidecar = index.with_name('research.json')
+    research = dict(latest_w=dict(step=1))
+    write(index, dict(step=1, role='H', research='research.json' if external else research))
+    if external:
+        write(sidecar, research)
+    monkeypatch.setattr(display, '_navigation_file', lambda *_: index)
+
+    saved = display.node(root, 1)
+    paths = [index, sidecar] if external else [index]
+    assert saved['research'] == research
+    assert saved['navigation_paths'] == paths
+    assert saved['navigation_fingerprint'] == tuple(display.file_identity(path) for path in paths)
+
+
 def test_saved_display_never_revalidates_or_samples_file_generation(tmp_path, monkeypatch):
     root, _, source = scene(tmp_path, attempt=3)
     before = {path.relative_to(root): path.read_bytes() for path in root.rglob('*') if path.is_file()}
