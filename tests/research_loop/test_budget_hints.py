@@ -261,21 +261,36 @@ def test_worker_receipts_keep_each_actual_shared_exhaustion_deliverable(advice,f
     other='time' if first_exhausted=='token' else 'token'
     keys=budget_notice.typed_notice_keys(one,one['closeout_notices'])
     assert keys[first_exhausted]==first_exhausted+'-shared-exhausted'
-    assert keys[other]==other+'-shared-risk'
-    assert all(notice['cause']=='shared' for notice in one['closeout_notices'].values())
-    for dimension in ('time','token'):
-        assert budget_notice.hook_output(work,2)['hookSpecificOutput']['additionalContext']==one['closeout_notices'][dimension]['text']
+    assert keys[other]==other+'-node'
+    assert one['closeout_notices'][first_exhausted]['cause']=='shared'
+    assert one['closeout_notices'][other]==first['closeout_notices'][other]
+    assert budget_notice.hook_output(work,2)['hookSpecificOutput']['additionalContext']==one['closeout_notices'][first_exhausted]['text']
     assert budget_notice.hook_output(work,3) is None
     review=c.read(root/'host-runtime/experiment-control/001/review.json')
     assert review['pending'] is True and review['reason']=='reserve_reached'
+
+    if other=='time':limits['seconds_remaining']=.1*limits['max_seconds']
+    else:shared.update(observed_tokens=900,accounted_tokens=900)
+    warning=publish(meter)
+    keys=budget_notice.typed_notice_keys(warning,warning['closeout_notices'])
+    assert keys[first_exhausted]==first_exhausted+'-shared-exhausted'
+    assert keys[other]==other+'-shared-risk'
+    expected=(budget_notice.WORKER_SHARED_TIME_NEAR_TEXT if other=='time'
+        else budget_notice.WORKER_SHARED_TOKEN_NEAR_TEXT)
+    assert warning['closeout_notices'][other]==dict(cause='shared',text=expected)
+    assert budget_notice.hook_output(work,4)['hookSpecificOutput']['additionalContext']==expected
+    assert budget_notice.hook_output(work,5) is None
+    repeated=publish(meter)
+    assert repeated['notice_keys']==warning['notice_keys']
+    assert budget_notice.hook_output(work,6) is None
 
     if other=='time':limits['seconds_remaining']=0.
     else:shared.update(observed_tokens=1000,accounted_tokens=1000)
     both=publish(meter)
     assert both['notice_keys']=='time-shared-exhausted token-shared-exhausted'
-    assert both['closeout_notices'][other]['text']!=one['closeout_notices'][other]['text']
-    assert budget_notice.hook_output(work,4)['hookSpecificOutput']['additionalContext']==both['closeout_notices'][other]['text']
-    assert budget_notice.hook_output(work,5) is None
+    assert both['closeout_notices'][other]['text']!=warning['closeout_notices'][other]['text']
+    assert budget_notice.hook_output(work,7)['hookSpecificOutput']['additionalContext']==both['closeout_notices'][other]['text']
+    assert budget_notice.hook_output(work,8) is None
 
 
 @pytest.mark.parametrize('detail_kind',['direction_review','research_investment'])
