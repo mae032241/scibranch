@@ -209,7 +209,13 @@ Final A, formal independent review and engineering repair retain separate author
 
 With original budget remaining, W's voluntary `decision` first
 requests one pre-delivery Final A (`delivery_review`) before irreversible final
-lock. A assesses each material requirement honestly. Only in this pre-delivery
+lock. A assesses each material requirement honestly. If a material flaw warrants
+returning work, A uses the remaining bounded current review time to inspect the
+highest-risk independent original requirements for the same candidate, rather
+than stopping at the first flaw. This is not an exhaustive audit. A groups
+demonstrated concerns by priority, gives feasible discriminating checks, and
+states evidence gaps and limitations without generalizing unverified static
+concerns. Only in this pre-delivery
 assessment where further work is available, A continues by default when a stated
 material objective is unmet or unverified and feasible next work within the original
 remaining budget and permissions could materially improve a stated objective,
@@ -221,14 +227,15 @@ profiling/optimization that meet those conditions. That same A
 may accept exact `deliver`, reject every candidate with `finish` and no
 recommendation, request one bounded discriminating check within the existing
 correction scope with `continue_w`, or return to ordinary W research with
-`resume_research`. Choose `continue_w` only when that check can settle a material
+`resume_research`. Choose `continue_w` only for a single correction whose check can settle a material
 uncertainty or explicitly determine the next candidate or research choice.
 One bounded focused check may address related doubts, read
 retained evidence and use only already-frozen active mechanisms, without new
 declarations or H/A/E consultations. An empty eligible set only prevents new
 managed execution. When worthwhile material work remains within the original
-remaining budget and permissions, prefer `resume_research`. Use it for broader or
-iterative investigation, a new mechanism, or consultation, even for one material gap. Used correction
+remaining budget and permissions, prefer `resume_research`. Use it for open-ended or
+iterative investigation, multiple actionable gaps, a new mechanism, or consultation,
+even for one material gap. Used correction
 with worthwhile work remaining also requires `resume_research`. Both
 further-work actions require a meaningful `scientific_result` and a concrete
 `decision_request` with a nonblank question for the next work. Its
@@ -236,8 +243,10 @@ further-work actions require a meaningful `scientific_result` and a concrete
 or change the next research step or supported candidate; it need not reverse a
 deliver-versus-finish decision. The generated pre-delivery question defers action
 descriptions to `delivery_selection`; W receives the exact requested criterion,
-and reassessment first applies it to the retained originals, then independently
-reassesses the original objectives and remaining material gaps. A negative result
+and reassessment first applies it to the retained originals, then compares changes
+and already confirmed controls against the original objectives, focusing on
+unresolved material evidence and credible uncovered requirements within the
+review budget. A negative result
 applies to the variant and conditions actually tested; feasible worthwhile
 material work remaining within the original budget and permissions calls for
 `resume_research`. `resume_research` remains available before or after
