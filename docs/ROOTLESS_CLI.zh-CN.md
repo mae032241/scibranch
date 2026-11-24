@@ -998,7 +998,7 @@ H/W/A 的统一职责由[架构的责任与数据流](ARCHITECTURE.zh-CN.md#责�
 
 A 不再通过 `search_review`、`portfolio_review` 或 `final_coverage` 改变 W/H 的 focus、分配、机制状态、额外机会或研究待办。这些作者原文仍可阅读，但不要求例行全盘比较、逐项覆盖或字段补齐。原候选身份、独立评审、资格、权限和交付回执检查不变。当前协议 33 拒绝早期实例解释和迁移。
 
-广度预算应依据普通探索可用量及 `work/budget-status.json`；当前 protected FINAL 模式按 provider 已报告消费计算 token 余额，未知账单继续列为未知，不估算扣费，也不扣旧收口预留。旧预算内收口格式不受支持。真实执行未知仍须先按原调用核对。初始调用机会不预留实际资源，首次昂贵调用仍可能耗尽余额；使用已有执行配置 `max_seconds` 和 W 阶段时间/token 目标约束，控制不自动分配广度比例或强制科学机制数。
+广度预算依据普通探索可用量；需要核对当前余额或提醒时可读 `work/budget-status.json`；当前 protected FINAL 模式按 provider 已报告消费计算 token 余额，未知账单继续列为未知，不估算扣费，也不扣旧收口预留。旧预算内收口格式不受支持。真实执行未知仍须先按原调用核对。初始调用机会不预留实际资源，首次昂贵调用仍可能耗尽余额；使用已有执行配置 `max_seconds` 和 W 阶段时间/token 目标约束，控制不自动分配广度比例或强制科学机制数。
 初始/额外机会是历史活动与规划参考，不是后续调用的总额度。H 提供可修订假说；W 主导方向、机制、实验设计和适应性探索；有职责标记的普通 A 给出诊断供 W 自主响应。原任务约束、明确次数限制和真实执行准入继续适用。
 H/W 只重写需要变更的 commitment；遗漏保留原承诺，A 意见保留为科学原文。修订同一 `existing_ref`
 后仍可 repair 旧 W 的精确观测：稳定机制 ref 与当前 H/W 声明与授权分开绑定，旧 W/call/accepted/
@@ -1204,7 +1204,7 @@ TOML 对应 `budget.node_targets.W.max_seconds` 与 `budget.breadth.max_w_second
 不补零、不退款、不授予重放。原生终态缺失、boot 失配、未知提交或无法确认清理时，仍保留
 失败/未知原件并按原调用核对；硬停止输出不封存为科学成功。
 
-所有角色均尝试发布小于等于 4096 字节的 `work/budget-status.json`。
+所有角色均尝试发布小于等于 4096 字节的 `work/budget-status.json`，提供动态余额、预留状态和当前适用的提醒。配置检查的 `effective_worker_targets` 分项显示 W 生效的时间和 token 目标及其来源；已准入节点的目标见原 `budget_slice`，已观测用量和已知缺口见预算账本。
 其中共享余额来自既有上限减 provider 已报告累计消费，不扣估算未知用量；计量覆盖未知仍显式列出，这不是实际费用上限。
 符合资格的标准 Codex 声明通过本地 [PostToolUse hook](https://learn.chatgpt.com/docs/hooks)，
 在下一本地工具安全边界读取当前提示并注入短 developer 提醒；不会中断正在推理的请求。

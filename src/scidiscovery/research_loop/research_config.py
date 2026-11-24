@@ -417,13 +417,16 @@ def inspect(*, config=None, root=None, view='frozen'):
                 effective_from=state['effective_from'],
                 active=to_document(root, active),
                 pending=state['configuration'] if state['pending'] else None,
+                effective_worker_targets=search.effective_worker_targets(active),
                 worker_capabilities=_worker_capabilities(active, scope='active'))
         return dict(status='config_inspected', source='frozen_instance',
                     instance=str(root), settings=settings,
+                    effective_worker_targets=search.effective_worker_targets(settings),
                     worker_capabilities=_worker_capabilities(settings, scope='frozen'))
     settings = prepare(config, validate_only=True)
     settings.pop('goal_id', None)
     return dict(status='config_checked', source='research_config', settings=settings,
+                effective_worker_targets=search.effective_worker_targets(settings),
                 worker_capabilities=_worker_capabilities(settings, scope='configuration'))
 
 

@@ -225,6 +225,24 @@ def test_explicit_breadth_intersects_larger_or_smaller_node_targets(tmp_path):
         max_w_seconds=20, max_w_observed_tokens=30)
 
 
+def test_config_inspection_explains_independent_effective_worker_targets(tmp_path):
+    tables='\n[budget.breadth]\nmax_w_seconds=70\nmax_w_observed_tokens=500\nmax_requested_repairs=2\n'
+    for role in 'HWAE':
+        tables+=f'\n[budget.node_targets.{role}]\nmax_seconds=50\nmax_observed_tokens=650\n'
+    config=declaration(tmp_path,tables)
+    checked=research_config.inspect(config=config)
+    expected=dict(max_seconds=dict(value=50,source='node_targets.W'),
+        max_observed_tokens=dict(value=500,source='breadth'))
+    assert checked['effective_worker_targets']==expected
+    settings=research_config.prepare(config)
+    assert research_config.inspect(root=tmp_path/'instance')['effective_worker_targets']==expected
+    settings['search_policy']['max_w_seconds']=50
+    assert search.effective_worker_targets(settings)['max_seconds']==dict(value=50,source='equal')
+    settings['search_policy']=dict(search.DEFAULT_POLICY)
+    settings['search_policy_origin']='default'
+    assert search.effective_worker_targets(settings)['max_seconds']==dict(value=50,source='node_targets.W')
+
+
 def test_generated_budget_tables_roundtrip_without_becoming_explicit(tmp_path, monkeypatch):
     config = worker_capability_declaration(tmp_path, monkeypatch)
     config.write_text(config.read_text().replace('max_tokens = 1000', 'max_tokens = 10000000')
@@ -232,6 +250,7 @@ def test_generated_budget_tables_roundtrip_without_becoming_explicit(tmp_path, m
     settings = research_config.prepare(config)
     root = tmp_path / 'instance'
     assert settings['search_policy_origin'] == settings['node_budget_policy_origin'] == 'default'
+    assert all(row['source']=='default' for row in search.effective_worker_targets(settings).values())
     assert search.effective_policy(settings) == search.DEFAULT_POLICY
     document = research_config.to_document(root)
     assert not {'breadth', 'node_targets'} & document['budget'].keys()
@@ -494,6 +513,7 @@ approval_secret_file = "private/operator.key"
     checked = output(capsys)
     assert code == 0, checked
     assert checked['source'] == 'research_config'
+    assert checked['effective_worker_targets']==search.effective_worker_targets(checked['settings'])
     assert sorted(path.relative_to(tmp_path) for path in tmp_path.rglob('*')) == before
     assert not (tmp_path / 'instance').exists()
     assert cli.main(['prepare', '--config', str(config)]) == 0

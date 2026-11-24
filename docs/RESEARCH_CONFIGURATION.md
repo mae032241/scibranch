@@ -113,7 +113,7 @@ scid-research operations --root /absolute/project/research-instance
 `--view frozen`, showing that exact instance's base settings. `--root ... --view current`
 shows the base identity, active revision and configuration, and any separate pending
 revision and configuration. Shared budget ceilings reflect audited amendments; pending
-changes apply only at the next new node. Inspection binds no revision and launches no work. Inspect output is host-private and may contain paths;
+changes apply only at the next new node. Inspection binds no revision and launches no work. The `effective_worker_targets` object gives the effective seconds and observed-token targets separately, with the source of each value (`breadth`, `node_targets.W`, `equal` for matching explicit limits, or `default`). Inspect output is host-private and may contain paths;
 keep it out of scientific evidence. `prepare --config` cannot mix preparation flags.
 The explicit flag form in the [CLI guide](ROOTLESS_CLI.zh-CN.md) uses the same
 defaulting and validation path. Editing TOML affects future instances only. Existing
@@ -124,7 +124,7 @@ configuration page for operational changes from the next new node; never edit
 `config-check` 只校验，不建实例、不提交模型工作。`config-inspect --config` 展示生效声明，
 `--root` 默认 `--view frozen`，展示精确实例的基础冻结设置。`--root ... --view current`
 分别展示基础身份、已生效 revision/配置及待生效 revision/配置；累计预算反映已审计修订，
-待生效项仅用于下一新节点。在途节点仍用原绑定；查看不绑定修订、不追加控制记录或启动工作。
+待生效项仅用于下一新节点。`effective_worker_targets` 分别列出普通 W 的生效秒数和观测 token 目标，以及每项的来源。两个显式值相同时标为 `equal`。在途节点仍用原绑定；查看不绑定修订、不追加控制记录或启动工作。
 输出属宿主私有内容，可能含路径，不应作为科学证据。
 `prepare --config` 不能混入准备参数；CLI 显式参数方式走同一默认值与校验路径。
 修改 TOML 只影响未来新实例；已有实例通过当前研究配置页调整后续节点，不能手改

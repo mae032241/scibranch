@@ -74,6 +74,28 @@ def effective_policy(settings):
     return limits
 
 
+def effective_worker_targets(settings):
+    """Explain the effective W advisory targets using the admission projection."""
+    limits=effective_policy(settings)
+    targets=settings.get('node_budget_policy')
+    worker=budget.node_policy(targets)['W'] if targets is not None else {}
+    breadth=settings.get('search_policy') or {}
+    breadth_default=settings.get('search_policy_origin')=='default'
+    node_default=settings.get('node_budget_policy_origin')=='default'
+    result={}
+    for field,key in (('max_seconds','max_w_seconds'),('max_observed_tokens','max_w_observed_tokens')):
+        if limits is None and field not in worker:continue
+        value=worker[field] if limits is None else limits[key]
+        contributors=[]
+        if key in breadth and value==breadth[key] and not breadth_default:
+            contributors.append('breadth')
+        if field in worker and value==worker[field] and not node_default:
+            contributors.append('node_targets.W')
+        source='equal' if len(contributors)==2 else next(iter(contributors),'default')
+        result[field]=dict(value=value,source=source)
+    return result
+
+
 def _frozen_sources(root,job,*,source_rows=None):
     """Resolve this exact task's declared prefix, never a latest-instance view."""
     prepared=None if source_rows is None else {row[0]['step']:row for row in source_rows}
