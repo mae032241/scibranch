@@ -623,16 +623,31 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             elif delivery_review.scope(job)=='delivery_correction' and (not same_context or first_delivery_correction):
                 prompt+=' Run with `exp run --script code/<entry> --mechanism N` using the frozen number.'
             elif not same_context and worker_research.applicable(job):
-                ref=f'w{job["step"]:03d}.baseline'
-                example=dict(declarations=[dict(action='declare',mechanism_ref=ref,question='<mechanism question>')],
-                    mechanism_ref=ref,experiment_question=dict(question='<what to learn>',change_criterion='<what changes your next step>'))
-                prompt+=(' Reuse an existing active mechanism with '
-                    '`exp run --script code/<entry> --mechanism <mechanism_ref>`. '
-                    'For a new mechanism, write work/research.json and run '
-                    '`exp run --script code/<entry> --research work/research.json`. Example JSON: '
-                    +json.dumps(example,separators=(',',':'))
-                    +' To revise the question, pass --research with the same '
-                    'mechanism_ref and experiment_question.')
+                search=job.get('search') or {}
+                sources=worker_research.initial_sources(dict(breadth=search.get('breadth'),
+                    worker_research_seed=(search.get('worker_research') or {}).get('seed',[])))
+                refs=[];active_count=0
+                for ref,(_,_,status) in sources.items():
+                    if status!='active':continue
+                    active_count+=1
+                    if len(refs)<4 and isinstance(ref,str) and worker_research.public_text(ref,128)==ref:refs.append(ref)
+                if refs:
+                    prompt+=(' Frozen mechanism choices: '
+                        +json.dumps(dict(refs=refs,omitted_count=active_count-len(refs)),ensure_ascii=False,separators=(',',':'))
+                        +'. Choose an exact ref with `exp run --script code/<entry> --mechanism <mechanism_ref>`; '
+                        'execution checks its current state. Register a new mechanism or revise a question in '
+                        'work/research.json, then run `exp run --script code/<entry> --research work/research.json`.')
+                else:
+                    ref=f'w{job["step"]:03d}.baseline'
+                    example=dict(declarations=[dict(action='declare',mechanism_ref=ref,question='<mechanism question>')],
+                        mechanism_ref=ref,experiment_question=dict(question='<what to learn>',change_criterion='<what changes your next step>'))
+                    prompt+=(' Reuse an existing active mechanism with '
+                        '`exp run --script code/<entry> --mechanism <mechanism_ref>`. '
+                        'For a new mechanism, write work/research.json and run '
+                        '`exp run --script code/<entry> --research work/research.json`. Example JSON: '
+                        +json.dumps(example,separators=(',',':'))
+                        +' To revise the question, pass --research with the same '
+                        'mechanism_ref and experiment_question.')
             if bounded_client and not same_context:
                 prompt+=' Group ready edits and validation in one shell call before running the experiment.'
                 if not bridge_available:

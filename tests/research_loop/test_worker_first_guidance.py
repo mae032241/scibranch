@@ -170,6 +170,72 @@ def test_execution_guidance_binds_real_launcher_and_supported_blocking_tool(back
 
 
 @pytest.mark.parametrize('backend_name',['codex','pi'])
+def test_fresh_worker_with_bound_seed_offers_exact_choices_without_registration_template(backend_name,monkeypatch):
+    from scidiscovery.research_loop import native
+    job=_worker(5,search=dict(worker_research=dict(seed=[
+        dict(mechanism_ref='w001.control',status='active'),
+        dict(mechanism_ref='w003.alternative',status='active'),
+        dict(mechanism_ref='w002.retired',status='retired')])))
+    monkeypatch.setattr(native,'read',lambda *args,**kwargs:pytest.fail('Rendering must not reload seed state'))
+    prompt,_,_=native.render_scientific_request(job,{}, {},backend_name=backend_name,
+        instruction_transport='prompt',**_managed(5))
+    choices,_=json.JSONDecoder().raw_decode(prompt.split('Frozen mechanism choices: ',1)[1])
+    assert choices==dict(refs=['w001.control','w003.alternative'],omitted_count=0)
+    assert 'Choose an exact ref' in prompt and 'current state' in prompt
+    assert '--mechanism <mechanism_ref>' in prompt
+    assert '--mechanism w001.control' not in prompt and '--mechanism w003.alternative' not in prompt
+    assert 'Example JSON' not in prompt and 'w005.baseline' not in prompt
+    assert 'Register a new mechanism' in prompt and 'revise a question' in prompt
+    assert '--research work/research.json' in prompt
+    assert 'w002.retired' not in prompt
+
+
+def test_fresh_worker_with_only_retired_seed_keeps_new_mechanism_template():
+    from scidiscovery.research_loop import native
+    job=_worker(5,search=dict(worker_research=dict(seed=[dict(mechanism_ref='w001.old',status='retired')])))
+    prompt,_,_=native.render_scientific_request(job,{}, {},backend_name='codex',
+        instruction_transport='prompt',**_managed(5))
+    assert 'Frozen mechanism choices' not in prompt
+    assert 'w001.old' not in prompt
+    example,_=json.JSONDecoder().raw_decode(prompt.split('Example JSON: ',1)[1])
+    assert example['declarations']==[dict(action='declare',mechanism_ref='w005.baseline',question='<mechanism question>')]
+
+
+def test_fresh_mechanism_choices_match_initial_breadth_and_seed_overrides():
+    from scidiscovery.research_loop import native,worker_research
+    def catalog(ref,status='pending',**extra):
+        return dict(mechanism_ref=ref,minimal_test='Measure the control',label='Control',status=status,
+            source_step=1,source_role='H',source_ref=dict(path='inputs/parents/001/scientific-original.json'),
+            source_goal_id='test-goal',origin_ref=dict(mechanism_ref=ref),ordinal=1,**extra)
+    breadth=dict(mechanisms=[catalog('h001.control'),catalog('h001.overridden'),
+        catalog('h001.waived','waived'),catalog('h001.bound',research_binding=dict(
+            mechanism_ref='h001.bound',status='retired',revision=1))])
+    seed=[dict(mechanism_ref='h001.overridden',status='retired',revision=1)]
+    config=dict(breadth=breadth,worker_research_seed=seed,worker_research_goal_id='test-goal',scope={})
+    expected=[ref for ref,row in worker_research.initial(config)['mechanisms'].items() if row['status']=='active']
+    job=_worker(5,search=dict(breadth=breadth,worker_research=dict(seed=seed)))
+    prompt,_,_=native.render_scientific_request(job,{}, {},backend_name='codex',
+        instruction_transport='prompt',**_managed(5))
+    choices,_=json.JSONDecoder().raw_decode(prompt.split('Frozen mechanism choices: ',1)[1])
+    assert choices==dict(refs=expected,omitted_count=0)
+    assert expected==['h001.control']
+    assert 'Example JSON' not in prompt
+
+
+def test_fresh_mechanism_choices_bound_preview_and_hide_private_refs():
+    from scidiscovery.research_loop import native
+    seed=[dict(mechanism_ref='/private-host-marker/secret',status='active'),
+        dict(mechanism_ref='w001.retired',status='retired'),
+        *[dict(mechanism_ref=f'w001.choice{number}',status='active') for number in range(6)]]
+    prompt,_,_=native.render_scientific_request(_worker(5,search=dict(worker_research=dict(seed=seed))),{}, {},
+        backend_name='codex',instruction_transport='prompt',**_managed(5))
+    choices,_=json.JSONDecoder().raw_decode(prompt.split('Frozen mechanism choices: ',1)[1])
+    assert choices==dict(refs=[f'w001.choice{number}' for number in range(4)],omitted_count=3)
+    assert '/private-host-marker/secret' not in prompt and 'w001.retired' not in prompt
+    assert 'w001.choice4' not in prompt and 'w001.choice5' not in prompt
+
+
+@pytest.mark.parametrize('backend_name',['codex','pi'])
 def test_custom_same_turn_client_keeps_guidance_without_bound_bridge_receipts(backend_name):
     from scidiscovery.research_loop import native
     interface=_managed(1)['execution_interface']

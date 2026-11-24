@@ -89,14 +89,28 @@ class IncompleteNativeTurnError(ValueError):
 
 def implementation_navigation(job):
     """Bounded navigation over this task's already frozen public options."""
-    options=job.get('history',{}).get('view',{}).get('implementation_options',[])
-    ids=[row['id'] for row in options[:4]]
-    return ('ID preview: '+', '.join(ids)+'. More: lineage.implementation_options / lineage.indexes; '
-        'follow index/next_page (preview may omit IDs).')
+    view=job.get('history',{}).get('view',{})
+    options=view.get('implementation_options',[])
+    ids=[row['id'] for row in options if isinstance(row,dict)
+        and isinstance(row.get('id'),str) and row['id'].strip()]
+    navigation=['ID preview: '+', '.join(ids[:4])+'.'] if ids else []
+    omitted=view.get('implementation_options_omitted_count',0)
+    indexes=view.get('indexes',{})
+    index=indexes.get('nodes') if isinstance(indexes,dict) else None
+    if (type(omitted) is int and omitted>0 and isinstance(index,str)
+            and index.startswith(('inputs/history/','inputs/lineage/'))
+            and '..' not in PurePosixPath(index).parts):
+        navigation.append('More: lineage.indexes.nodes in science-task.json.')
+        if index.startswith('inputs/history/nodes/') and index.endswith('/index.json'):
+            navigation.append('Read implementations; follow implementations_next_page beside that index. '
+                'Follow previous under inputs/history/ for older nodes.')
+    elif len(ids)>4:
+        navigation.append('More: lineage.implementation_options.')
+    return ' '.join(navigation)
 
 
 def implementation_guidance(job):
-    return implementation_navigation(job)+' '+IMPLEMENTATION_REUSE
+    return ' '.join(filter(None,(implementation_navigation(job),IMPLEMENTATION_REUSE)))
 
 
 def read(path: Path):
@@ -446,7 +460,8 @@ def response_instructions(job):
                 if job.get('final_only') else 'This is closeout: choose deliver, audit, finish or wait. No new exploration is possible.')
     elif job['role']=='W':
         fields.pop('implementation_reuse')
-        fields['implementation_navigation']=implementation_navigation(job)
+        navigation=implementation_navigation(job)
+        if navigation:fields['implementation_navigation']=navigation
         context=(job.get('worker_fragment_policy') or {}).get('context')
         ordinary_research=response_options(job)['worker_evidence_consultation']
         fields['stage_response']=(STAGE_INTENT_HEADER

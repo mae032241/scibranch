@@ -25,7 +25,7 @@ def test_prepared_ordinary_assessment_answers_w_without_global_planning(tmp_path
     assert not {'breadth_response','portfolio_response','final_coverage_response','portfolio_assessment'} & set(task)
     prompt,_,_=native.render_scientific_request(job,task,{},backend_name=backend_name,
         instruction_transport='prompt')
-    assert contract not in prompt  # Already supplied exactly once in the frozen task.
+    assert prompt.count(contract)==1  # The first turn inlines the frozen task.
     assert c.build_job(root,3,'A',[1,2],instruction=job['instruction'])==job
     assert (root/'jobs/003.json').read_bytes()==original
 
@@ -100,9 +100,77 @@ def test_prepared_worker_task_keeps_namespace_and_selection_interface(tmp_path):
     job=c.build_job(root,1,'W',[])
     task=c.read(c.workspace(root,1)/'science-task.json')
     assert 'w001.m1' in task['mechanism_identity'] and 'w001.control_test' in task['mechanism_identity']
-    assert 'lineage.implementation_options' in task['implementation_navigation']
+    assert 'implementation_navigation' not in task
+    assert 'ID preview: . More:' not in str(task)
     assert c.IMPLEMENTATION_REUSE in task['stage_response']
     assert 'worker_consultation_action' not in job
+
+
+@pytest.mark.parametrize('view,has_preview,has_more', [
+    ({}, False, False),
+    (dict(node_count=2,indexes=dict(nodes='inputs/history/nodes/g001/002/index.json')), False, False),
+    (dict(implementation_options=[dict(id='W001-I001')]), True, False),
+    (dict(implementation_options=[dict(id=''),dict(id=None),{}]), False, False),
+    (dict(implementation_options_omitted_count=3), False, False),
+    (dict(implementation_options_omitted_count=3,indexes=dict(nodes='/host/private/index.json')), False, False),
+    (dict(implementation_options_omitted_count=3,indexes=dict(nodes='inputs/history/../private.json')), False, False),
+    (dict(implementation_options_omitted_count=3,indexes=dict(nodes='inputs/history/nodes/g001/002/index.json')),
+        False, True),
+    (dict(implementation_options=[dict(id='W001-I001')],implementation_options_omitted_count=1,
+        indexes=dict(nodes='inputs/history/pages/0001.json')), True, True),
+    (dict(implementation_options_omitted_count=3,indexes=dict(nodes='inputs/lineage/nodes/0001.json')),
+        False, True),
+])
+def test_implementation_navigation_uses_only_public_ids_and_known_omissions(view, has_preview, has_more):
+    job=dict(role='W',history=dict(view=view,candidate_ids=['private-candidate']),
+        implementation_options=[dict(id='host-only-implementation')])
+    navigation=c.implementation_navigation(job)
+    assert ('ID preview:' in navigation)==has_preview
+    assert ('W001-I001' in navigation)==has_preview
+    assert ('More:' in navigation)==has_more
+    if has_more:
+        index=view['indexes']['nodes']
+        assert index not in navigation and 'lineage.indexes.nodes in science-task.json' in navigation
+        node_index=index.startswith('inputs/history/nodes/')
+        for field in ('implementations_next_page','next_page','previous'):
+            assert (field in navigation)==node_index
+        if node_index:
+            assert 'Read implementations' in navigation
+            assert 'beside that index' in navigation
+            assert 'previous under inputs/history/' in navigation
+    assert 'index/next_page' not in navigation
+    instructions=c.response_instructions(job)
+    if has_preview or has_more:
+        assert instructions['implementation_navigation']==navigation
+    else:
+        assert 'implementation_navigation' not in instructions
+        assert c.implementation_guidance(job)==c.IMPLEMENTATION_REUSE
+    assert 'host-only-implementation' not in str(instructions)
+    assert 'private-candidate' not in str(instructions)
+
+
+def test_implementation_navigation_bounds_public_preview_without_inventing_an_index():
+    job=dict(history=dict(view=dict(implementation_options=[dict(id=f'W001-I{number:03d}')
+        for number in range(1,6)])))
+    navigation=c.implementation_navigation(job)
+    for number in range(1,5):assert f'W001-I{number:03d}' in navigation
+    assert 'W001-I005' not in navigation
+    assert 'More: lineage.implementation_options' in navigation
+    assert 'lineage.indexes' not in navigation
+
+
+def test_frozen_legacy_worker_navigation_remains_readable(tmp_path):
+    root=prepare(tmp_path)
+    job=c.build_job(root,1,'W',[])
+    work=c.workspace(root,1)
+    path=work/'science-task.json'
+    task=c.read(path)
+    task['implementation_navigation']=('ID preview: . More: lineage.implementation_options / lineage.indexes; '
+        'follow index/next_page (preview may omit IDs).')
+    c.write(path,task)
+    original=path.read_bytes()
+    assert c._validate_task_view(root,work,job)==task
+    assert path.read_bytes()==original
 
 
 @pytest.mark.parametrize('policy', [{}, dict(decision_contract_version=None), dict(decision_contract_version=1)])

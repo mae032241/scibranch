@@ -31,23 +31,38 @@ def _text(value, name):
     return value
 
 
+def initial_sources(config):
+    """Select exact frozen rows as (original row, catalog flag, initial status).
+
+    Keep source rows by reference; callers choose their own bounded projection
+    or copy only when constructing mutable declaration state.
+    """
+    sources={}
+    for row in (config.get('breadth') or {}).get('mechanisms', []):
+        if row.get('research_binding') is not None:
+            retained=row['research_binding']
+            sources[row['mechanism_ref']]=(retained,False,retained['status'])
+        else:
+            sources[row['mechanism_ref']]=(row,True,'retired' if row['status']=='waived' else 'active')
+    for row in config.get('worker_research_seed',[]):
+        sources[row['mechanism_ref']]=(row,False,row['status'])
+    return sources
+
+
 def initial(config):
     """Seed already accepted identities from this exact task's frozen input."""
     mechanisms = {}
-    for row in (config.get('breadth') or {}).get('mechanisms', []):
-        if row.get('research_binding') is not None:
-            retained=copy.deepcopy(row['research_binding']);retained.pop('version',None)
-            mechanisms[row['mechanism_ref']]=retained
+    for ref,(row,catalog,status) in initial_sources(config).items():
+        if not catalog:
+            retained=copy.deepcopy(row);retained.pop('version',None)
+            mechanisms[ref]=retained
             continue
-        mechanisms[row['mechanism_ref']] = dict(mechanism_ref=row['mechanism_ref'],
-            question=row['minimal_test'], label=row['label'], status='retired' if row['status']=='waived' else 'active',
+        mechanisms[ref] = dict(mechanism_ref=ref,
+            question=row['minimal_test'], label=row['label'], status=status,
             exploration=False, revision=0, source_step=row['source_step'], source_role=row['source_role'],
             source_ref=copy.deepcopy(row['source_ref']), original_ref=copy.deepcopy(row['source_ref']),
             predecessors=[], catalog_binding={key:copy.deepcopy(row[key]) for key in ('ordinal','origin_ref')},
             source_goal_id=row['source_goal_id'],origin_ref=copy.deepcopy(row['origin_ref']))
-    for retained in config.get('worker_research_seed',[]):
-        row=copy.deepcopy(retained);row.pop('version',None)
-        mechanisms[row['mechanism_ref']]=row
     revision=max((row['revision'] for row in mechanisms.values()),default=0)
     goal_id=_text(config.get('worker_research_goal_id'),'exact host-bound research goal identity')
     return dict(version=1, scope=copy.deepcopy(config['scope']),goal_id=goal_id,revision=revision, mechanisms=mechanisms)
