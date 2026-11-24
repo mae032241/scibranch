@@ -111,6 +111,23 @@ def _direct_task_brief(job, task):
                 parent.pop('summary')
             concise.append(c._compact_model_view(parent))
         brief['parents']=concise
+    if isinstance(brief.get('lineage'),dict) and job.get('task_view_version')==c.TASK_VIEW_VERSION:
+        # First-turn navigation is already linked in the structured fields.
+        # Keep every assigned source in the frozen task and all evidence in reach.
+        brief.pop('reading_order',None)
+        lineage=brief['lineage']
+        nominations=(lineage.get('candidates') or {}).get('nominations')
+        if isinstance(nominations,dict) and nominations.get('source_step') is None and nominations.get('preview_in_index'):
+            nominations.pop('scope',None)
+        preview=lineage.get('research_preview') or {}
+        source=preview.get('source') or {}
+        for parent in brief.get('parents') or []:
+            if not isinstance(parent,dict) or type(source.get('source_step')) is not int:continue
+            if parent.get('conclusion')!=f"inputs/parents/{source['source_step']:03d}/conclusion.json":continue
+            if parent.get('summary') and preview.get('scientific_summary')==parent['summary']:
+                preview.pop('scientific_summary')
+            if parent.get('limitations') and preview.get('limitations_in')==parent['conclusion']:
+                preview.pop('limitations_in')
     # The objective text was frozen by the task producer, never read here from
     # a guessed path. Oversized originals remain whole at the assigned locator.
     if len(goal.encode('utf-8'))<=MAX_INLINE_GOAL_BYTES:

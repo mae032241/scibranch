@@ -251,7 +251,7 @@ def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backen
     assert json.dumps(task['parents'][0]['summary'],ensure_ascii=False) in prompt
     assert task['parents'][0]['scientific_result']
     assert task['parents'][0]['conclusion'] in prompt
-    assert 'Omitted history: lineage.indexes' in prompt
+    assert task['lineage']['indexes']['nodes'] in prompt
     assert guidance.purpose(first)=='delivery_review'
     assert 'evidence_return' not in task
     assert {'scientific_result','limitations'}<=set(schema['required'])
@@ -273,8 +273,9 @@ def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backen
     correction=c.build_job(root,3,'W',[2],
         evidence_return=delivery_review.make('delivery_correction',2,1))
     task=c.read(c.workspace(root,3)/'science-task.json')
-    _,_,schema=native.render_scientific_request(correction,task,{},
+    correction_prompt,_,schema=native.render_scientific_request(correction,task,{},
         backend_name=backend_name,instruction_transport='prompt')
+    assert correction_prompt.count('exact call ID and frozen code version')==1
     assert guidance.purpose(correction)=='delivery_correction'
     assert set(schema['properties']['stage_intent']['enum'])=={'continue','handoff','decision'}
     assert schema['properties']['search_plan']==dict(type='null')

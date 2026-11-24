@@ -62,8 +62,6 @@ RESEARCH_MEMORY_RULE = (
     'Evidence ref accepts the returned retained path for a managed output (output_dir plus the name when shown), '
     'an exact artifacts/ or experiments/ output, a listed I ID, or an assigned inputs/ file; '
     'unavailable, ambiguous or wrong-source refs reject the complete evidence row. '
-    'Keep newly authored scripts and summaries a successor needs under artifacts/; other work/ paths are '
-    'local scratch. The framework carries those originals to successors. '
     'When assigned, read accepted full memory at /candidate_memory in lineage.indexes.research.')
 MECHANISM_NAMING_RULE = (
     'A new declare/merge mechanism_ref is the mechanism_identity prefix, an ASCII letter, then only ASCII letters, '
@@ -71,7 +69,10 @@ MECHANISM_NAMING_RULE = (
     'predecessors. IDs and predecessors are never filled in or renamed for you.')
 # Role-wide W rules, carried once by the instruction channel of every W request.
 W_STANDING_RULES = ('Standing W rules. research_memory, whenever stage_response offers it: '+RESEARCH_MEMORY_RULE
-    +'\nMechanism IDs, whenever mechanism_identity is given: '+MECHANISM_NAMING_RULE)
+    +'\nMechanism IDs, whenever mechanism_identity is given: '+MECHANISM_NAMING_RULE
+    +'\nHandoff: keep new or changed work a successor needs in artifacts/. Cite existing notes, scripts and packages '
+    'at their assigned paths and experiments by exact call ID and frozen code version. Copy dependencies into '
+    'scratch when needed. Include all files required for a standalone deliverable.')
 
 
 ROLE_INSTRUCTIONS = guidance.ADVISORY_WORKER_FIRST

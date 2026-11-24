@@ -436,6 +436,9 @@ under the existing host-owned read-only publication root, including after a nati
 turn without final science. One stopped owner acquires originals for checkpoint,
 accepted public navigation, later W and Final A. Optional `research_memory` may
 cite them and remains W's curated synthesis. Frozen tasks/briefs are not rewritten.
+At handoff, W cites assigned originals and the exact experiment call and frozen code version. Publish new or changed work for the successor in `artifacts/`. Include all dependencies required for a standalone deliverable.
+A registered experiment tool keeps the launcher path out of the request. The task-local `exp` script can still name its host interpreter and module path within the same-user execution boundary.
+
 New note metadata captures a UTF-8 prefix excerpt of at most 200 bytes from one
 read of at most 204 original bytes before metadata freezes. Truncation and
 unavailable invalid/binary/control prefixes or read failures are explicit; the

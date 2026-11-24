@@ -24,6 +24,8 @@ def test_first_request_contains_exact_bounded_assigned_objective(backend_name,go
     prompt,instruction,_=native.render_scientific_request(job,task,{},backend_name=backend_name,
         instruction_transport='prompt',budget_status=dict(shared_seconds_remaining=90,
             shared_observed_tokens_remaining=None))
+    assert prompt.count('exact call ID and frozen code version')==1
+    assert prompt.count('standalone deliverable')==1
     assert 'Resolve the exact assigned comparison.' in prompt
     assert 'Read science-task.json' not in prompt
     assert 'wait 10-30 seconds' not in prompt
