@@ -778,12 +778,13 @@ def test_capability_identity_changes_for_credentials_namespace_and_python_genera
 
 
 @pytest.mark.parametrize('version', [None, 2, 3])
-def test_frozen_task_binding_uses_its_version_and_exact_consultation(version):
+@pytest.mark.parametrize('scope',['Original advisory instructions, preserved verbatim.',''])
+def test_frozen_task_binding_uses_its_version_and_exact_consultation(version,scope):
     job=dict(role='H',public_root='/frozen/public',global_materials=[dict(path='objective')],direct_refs=[],
         purpose='worker_consultation',consultation_question='Exact original question?',evidence_return=dict(step=4))
     if version is not None:job['task_view_version']=version
     consultation=c.consultation_view(job)
-    if version!=3:consultation['scope']='Original advisory instructions, preserved verbatim.'
+    if version!=3:consultation['scope']=scope
     task={'role':'H','global':dict(objective='inputs/global/objective.md',updates=[]),
         'parents':[],'consultation':consultation}
     if version is None:task['public_root']=job['public_root']

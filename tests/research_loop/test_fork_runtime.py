@@ -331,6 +331,59 @@ def test_fork_view_preserves_frozen_shape_and_exact_restrictions(version, restri
 
 
 @pytest.mark.parametrize('version', [None, 2])
+@pytest.mark.parametrize('expected_scope,actual_scope,accepted', [
+    ({}, {}, True),
+    ({}, {'scope':''}, False),
+    ({}, {'scope':'Added instruction.'}, False),
+    ({}, {'scope':None}, False),
+    ({}, {'scope':42}, False),
+    ({}, {'scope':False}, False),
+    ({}, {'scope':{}}, False),
+    ({}, {'scope':[]}, False),
+    ({'scope':'Original instruction.'}, {}, False),
+    ({'scope':''}, {'scope':'Frozen instruction.'}, True),
+    ({'scope':'Original instruction.'}, {'scope':''}, True),
+    ({'scope':'Original instruction.'}, {'scope':'Frozen instruction.'}, True),
+    ({'scope':'Original instruction.'}, {'scope':None}, False),
+    ({'scope':'Original instruction.'}, {'scope':42}, False),
+    ({'scope':None}, {'scope':'Frozen instruction.'}, False),
+    ({'scope':42}, {'scope':'Frozen instruction.'}, False),
+    ({'scope':False}, {'scope':False}, False),
+])
+def test_legacy_fork_restriction_scope_keeps_presence_and_string_types(
+        version, expected_scope, actual_scope, accepted):
+    job=dict(role='W',public_root='/frozen/public',global_materials=[dict(path='objective')],
+        direct_refs=[],source_restrictions=dict(restriction='unknown',direct_input_count=0,**expected_scope))
+    if version is not None:job['task_view_version']=version
+    restrictions=dict(restriction='unknown',direct_input_count=0,**actual_scope)
+    task={'role':'W','global':dict(objective='inputs/global/objective.md',updates=[]),
+        'parents':[],'source_restrictions':restrictions}
+    if version is None:task['public_root']=job['public_root']
+    selected=dict(job=copy.deepcopy(job),science_task=copy.deepcopy(task))
+    if accepted:
+        assert fork_runtime._selected_science_view(job,selected=selected,policy={},qualified=[])==task
+    else:
+        with pytest.raises(ValueError,match='source restrictions'):
+            fork_runtime._selected_science_view(job,selected=selected,policy={},qualified=[])
+
+
+@pytest.mark.parametrize('field,value', [
+    ('scope',''),('scope','Added instruction.'),('scope',None),('scope',42),
+    ('scope',False),('scope',{}),('scope',[]),('direct_input_count',False),
+    ('restriction','tampered'),('extra','Added field.'),
+])
+def test_current_fork_restrictions_remain_exact(field,value):
+    job=dict(role='W',task_view_version=3,global_materials=[dict(path='objective')],direct_refs=[],
+        source_restrictions=dict(restriction='unknown',direct_input_count=0,scope='Original instruction.'))
+    restrictions=c.public_source_restrictions(job,job['source_restrictions'])
+    task={'role':'W','global':dict(objective='inputs/global/objective.md',updates=[]),
+        'parents':[],'source_restrictions':dict(restrictions,**{field:value})}
+    selected=dict(job=copy.deepcopy(job),science_task=task)
+    with pytest.raises(ValueError,match='source restrictions'):
+        fork_runtime._selected_science_view(job,selected=selected,policy={},qualified=[])
+
+
+@pytest.mark.parametrize('version', [None, 2])
 def test_first_fork_build_rejects_old_source_before_configuration_binding(tmp_path, monkeypatch, version):
     from scidiscovery.research_loop import configuration_updates, fork_sources
     root=tmp_path/'child'

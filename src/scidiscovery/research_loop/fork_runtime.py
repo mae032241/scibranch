@@ -287,7 +287,9 @@ def _selected_science_view(job, *, selected, policy, qualified):
         else:
             actual=view.get('source_restrictions')
             if expected is not None:
-                if (not isinstance(actual,dict) or 'scope' in expected and not isinstance(actual.get('scope'),str)
+                if (not isinstance(actual,dict) or ('scope' in expected)!=('scope' in actual)
+                        or 'scope' in expected and (not isinstance(expected['scope'],str)
+                            or not isinstance(actual['scope'],str))
                         or {key:value for key,value in actual.items() if key!='scope'} !=
                             {key:value for key,value in expected.items() if key!='scope'}):
                     raise ValueError('Fork scientific original changed its source restrictions')
