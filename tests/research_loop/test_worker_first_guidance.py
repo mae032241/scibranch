@@ -71,7 +71,8 @@ def test_real_same_session_intents_render_only_continuation_deltas(kind,context_
         backend_name='codex',instruction_transport='prompt',
         requester_job=job if prior_delivered else None,
         requester_facts_delivered=prior_delivered,execution_binding_unchanged=prior_delivered)
-    assert (job['goal_text'] in prompt) is (not prior_delivered)
+    assert job['goal_text'] not in prompt
+    if not prior_delivered:assert 'inputs/global/objective.md' in prompt
     assert '\nTask: ' not in prompt
     if repair:assert intent[repair]['diagnostic'] in prompt
     if kind=='execution_wake':assert 'work/execution-results.json' in prompt

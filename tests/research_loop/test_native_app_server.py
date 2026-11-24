@@ -755,7 +755,10 @@ def test_codex_same_thread_role_bytes_and_current_turn_scope(tmp_path,route,delt
     if route=='author_closeout':context['author']=dict(facts='work/author-facts.json',limits={})
     resumed,prompt=requests(3 if route=='worker_continuation' else 1,intent,**context)
     assert resumed==original and delta in prompt
-    assert 'Assigned objective' not in prompt and 'Frozen W role' not in prompt and 'research_memory' not in prompt
+    assert 'Assigned objective' not in prompt and 'Frozen W role' not in prompt
+    # Missing predecessor calibration can resend the stage menu, which names
+    # research_memory. Its standing instructions stay in the developer prefix.
+    assert c.RESEARCH_MEMORY_RULE not in prompt and c.RESEARCH_MEMORY_RULE in resumed
     if route=='worker_continuation':
         assert 'w003.' in prompt and 'I003' in prompt and 'w001.' not in prompt and 'I001' not in prompt
     if route=='author_closeout':assert 'stage_intent:decision' in prompt and 'stage_intent:continue' not in prompt

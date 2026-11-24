@@ -724,7 +724,7 @@ def test_uncalibrated_prior_runtime_resends_current_facts_and_identifies_prior_e
         context_mode='same_context',worker_continuation=dict(mode='resume_requested',advice_step=2)),
         backend_name='codex',instruction_transport='developer',requester_job=first,
         requester_facts_delivered=False)
-    assert kept['text'] in prompt and third['goal_text'] in prompt
+    assert kept['text'] in prompt and third['goal_text'] not in prompt
     assert '"global_materials":[{"path":"inputs/global/objective.md"}]' in prompt
     assert old['text'] in prompt and '"pointer":"/user_guidance/statements/1"' in prompt
 
@@ -766,16 +766,19 @@ def test_new_guidance_revisions_goal_changes_and_frozen_material_updates_are_bou
 
 
 def test_missing_predecessor_proof_and_changed_tool_binding_send_current_constraints():
-    first=delta_worker(1);third=delta_worker(3,statements=[delta_guidance('a',text='Current required advice.')])
+    first=delta_worker(1);third=delta_worker(3,statements=[delta_guidance('a',
+        kind='goal_change',text='Current required target.')])
+    third['global_materials'].append(dict(path='inputs/global/updated.md'))
+    third['global_update_texts']=[dict(path='inputs/global/updated.md',text='Current frozen requirement.')]
     for prior,binding in [(None,True),(first,False)]:
         prompt,_,_=native.render_scientific_request(third,c.response_instructions(third),dict(
             context_mode='same_context',worker_continuation=dict(mode='resume_requested',advice_step=2)),
             backend_name='codex',instruction_transport='developer',requester_job=prior,
             execution_binding_unchanged=binding)
         assert '"stage_response":' in prompt and '"role_contract":' in prompt and 'Required: ' in prompt
-        assert 'Current required advice.' in prompt
-        if prior is None:
-            assert third['goal_text'] in prompt and 'inputs/global/objective.md' in prompt
+        assert 'Current required target.' in prompt and '"kind":"goal_change"' in prompt
+        assert 'Current frozen requirement.' in prompt and 'inputs/global/updated.md' in prompt
+        assert third['goal_text'] not in prompt and 'inputs/global/objective.md' in prompt
 
 
 def test_execution_reuse_requires_actual_delivered_calibration_and_preserves_tool_changes():
@@ -800,16 +803,17 @@ def test_execution_reuse_requires_actual_delivered_calibration_and_preserves_too
 
 
 def test_same_thread_inline_update_content_has_one_total_ceiling():
-    rows=[delta_guidance(str(number),text='x'*4000) for number in range(5)]
+    rows=[delta_guidance(str(number),text='x'*4000,kind='goal_change' if number==0 else 'advice')
+        for number in range(5)]
     job=delta_worker(3,statements=rows)
     job['global_update_texts']=[dict(path='inputs/global/new.md',text='y'*4000)]
-    job['goal_text']='z'*4000
     updates=native._same_thread_updates(job,delta_worker(1),[])
     texts=[row.get('text','') for row in updates['user_guidance']['statements']]
     texts.extend(row.get('text','') for row in updates.get('global_update_texts',[]))
-    texts.append(updates.get('objective',{}).get('text',''))
     assert sum(len(text.encode()) for text in texts)<=8192
-    assert updates['objective']['text_omitted']
+    assert updates['user_guidance']['statements'][0]['kind']=='goal_change'
+    assert updates['global_update_texts']==[dict(path='inputs/global/new.md',text_omitted=True,size_bytes=4000)]
+    assert 'objective' not in updates and job['goal_text'] not in texts
 
 
 def test_prompt_distinguishes_requested_resume_and_explicit_fallback(tmp_path):

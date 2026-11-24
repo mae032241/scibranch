@@ -355,7 +355,7 @@ def _unresolved_call_view(job, task, *, queryable, terminal=()):
 
 
 def _same_thread_updates(job, requester_job, delivered_guidance, *, reuse_prior=True):
-    """Compare already frozen originals and exact optional delivery facts."""
+    """Compare frozen updates and delivery facts without replaying the objective."""
     def identities(rows):
         return {(row['guidance_id'], row['revision']): row for row in rows}
     received=identities(delivered_guidance or [])
@@ -407,11 +407,9 @@ def _same_thread_updates(job, requester_job, delivered_guidance, *, reuse_prior=
         else:entry.update(text_omitted=True,size_bytes=len(row['text'].encode('utf-8')))
         changed.append(entry)
     if changed:update['global_update_texts']=changed
-    if (not reuse_prior or job.get('goal_text')!=requester_job.get('goal_text')) and isinstance(job.get('goal_text'),str):
-        original=(job.get('global_materials') or [{}])[0].get('path')
-        update['objective']=dict(path=original)
-        if len(job['goal_text'].encode('utf-8'))<=inline_remaining:update['objective']['text']=job['goal_text']
-        else:update['objective'].update(text_omitted=True,size_bytes=len(job['goal_text'].encode('utf-8')))
+    # A same-thread fallback may need current constraints and original paths,
+    # but the immutable objective is already in that native context. Effective
+    # goal changes arrive as identified user guidance or frozen update texts.
     return update
 
 
@@ -598,6 +596,9 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
         prompt+='\nTask: '+json.dumps(brief,ensure_ascii=False,separators=(',',':'))
         if objective_text is not None:
             prompt+='\nOriginal objective ('+brief['global']['objective']+'):\n'+objective_text
+        if (intent.get('context_mode')=='new_context' and
+                (_needs_new_context_brief(intent) or intent.get('continuation_kind')=='fragment' or continuation)):
+            prompt+='\nFull frozen task in science-task.json.'
     if budget_status:
         prompt+='\n'+json.dumps(budget_status,ensure_ascii=False,separators=(',',':'))
     if same_context and job['role']=='W' and not author:

@@ -446,6 +446,7 @@ def test_assigned_objective_renderer_keeps_context_at_its_admitted_boundary(scop
         assert expected in prompt
     elif scope.startswith('new_'):
         assert json.dumps(intent['science_resume'],separators=(',',':')) in prompt
+        assert prompt.count('Full frozen task in science-task.json.')==1
     if scope=='author':
         assert 'fixture-ordinary-worker-guidance' not in delivered
         assert 'stage_response' not in delivered
