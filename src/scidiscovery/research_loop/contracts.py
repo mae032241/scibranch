@@ -71,8 +71,8 @@ MECHANISM_NAMING_RULE = (
 W_STANDING_RULES = ('Standing W rules. research_memory, whenever stage_response offers it: '+RESEARCH_MEMORY_RULE
     +'\nMechanism IDs, whenever mechanism_identity is given: '+MECHANISM_NAMING_RULE
     +'\nHandoff: keep new or changed work a successor needs in artifacts/. Cite existing notes, scripts and packages '
-    'at their assigned paths and experiments by exact call ID and frozen code version. Copy dependencies into '
-    'scratch when needed. Include all files required for a standalone deliverable.')
+    'at their assigned paths and experiments by exact call ID and frozen code version. Put managed experiment '
+    'scripts in code/ and temporary files in work/. Include all files required for a standalone deliverable.')
 
 
 ROLE_INSTRUCTIONS = guidance.ADVISORY_WORKER_FIRST
