@@ -76,19 +76,23 @@ def budget_hint(work):
     notices=budget_notice.published_notices(value)
     if notices is not None:
         keys=budget_notice.typed_notice_keys(value,notices)
-        consumed=(value.get('current_work_boundary')=='node_slice' and value.get('target_kind')=='soft_target'
-            and not set(notices)-{'time','token'} and all(notice['cause']=='node' for notice in notices.values())
-            and keys is not None)
-        if consumed:
+        # Modern typed keys are published only for ordinary W. Each marker
+        # acknowledges exactly that local notice level, never a later upgrade.
+        consumed=set()
+        for dimension,key in (keys or {}).items():
             try:
-                consumed=all(stat.S_ISREG((work/'work'/('.budget-notice-'+key)).lstat().st_mode)
-                    for key in keys.values())
+                if stat.S_ISREG((work/'work'/('.budget-notice-'+key)).lstat().st_mode):
+                    consumed.add(dimension)
             except OSError:
-                consumed=False
-        if consumed:
+                pass
+        soft=(value.get('current_work_boundary')=='node_slice' and value.get('target_kind')=='soft_target'
+            and not set(notices)-{'time','token'} and all(notice['cause']=='node' for notice in notices.values())
+            and consumed==set(notices))
+        if soft:
             result['soft_target_notice_consumed']=True
         else:
-            result['closeout_notices']=notices
+            result['closeout_notices']={dimension:(dict(cause=notice['cause'],text_consumed=True)
+                if dimension in consumed else notice) for dimension,notice in notices.items()}
     elif 'closeout_notices' in value:
         result['notice_status']='unavailable'
     return result

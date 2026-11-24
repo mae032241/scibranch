@@ -1415,7 +1415,7 @@ def test_main_folds_feedback_for_terminal_or_applied_exact_in_loop_wall(
     assert bridge.main(['--submission-directory',str(tmp_path),'--same-turn-wait',
         'query','--call-id','call-A','--wait-seconds','0' if case=='zero' else '20'])==0
     shown=json.loads(capsys.readouterr().out)
-    assert ('feedback' not in shown)==(case in {'polled_running','polled_terminal','initial_terminal'})
+    assert ('feedback' not in shown)==(case in {'polled_running','polled_terminal','initial_terminal','unknown','finalize'})
     assert len(calls)==(1 if case in {'initial_terminal','zero','abort'} else 2)
     if case in {'initial_terminal','zero','abort'}:assert not stamps
     else:assert stamps
@@ -1426,7 +1426,7 @@ def test_main_folds_feedback_for_terminal_or_applied_exact_in_loop_wall(
 @pytest.mark.parametrize('case',['ordinary','no_wall','canonical_review','requested','enforced_review',
     'unknown_review','notice','unknown_field','error','diagnostic','related_diagnostics','public_error',
     'returncode','failed','unknown','status_conflict','wrong_call','wrong_action','wrong_reason','invalid_result'])
-def test_initial_terminal_folds_only_ordinary_verified_success_feedback(monkeypatch,tmp_path,status,case):
+def test_initial_terminal_folds_neutral_feedback_independently_of_diagnostics(monkeypatch,tmp_path,status,case):
     from scidiscovery.research_loop import budget
 
     feedback=ordinary_display_feedback()
@@ -1455,7 +1455,8 @@ def test_initial_terminal_folds_only_ordinary_verified_success_feedback(monkeypa
     original=json.loads(json.dumps(response))
     monkeypatch.setattr(budget,'clock_stamp',forbidden)
     shown=bridge._stdout_result(response,tmp_path)
-    assert ('feedback' not in shown)==(case in {'ordinary','no_wall','canonical_review'})
+    neutral=case in {'ordinary','no_wall','error','diagnostic','related_diagnostics','public_error','returncode','invalid_result'}
+    assert ('feedback' not in shown)==(neutral or case=='failed' and status=='collected')
     for key in ('diagnostic','related_diagnostics','public_error','scientific_result_status'):
         if key in result:assert shown[key]==result[key]
     assert response==original
@@ -1463,7 +1464,7 @@ def test_initial_terminal_folds_only_ordinary_verified_success_feedback(monkeypa
 
 @pytest.mark.parametrize('case',['ordinary','no_wall','wrong_boot','requested','unknown_review','notice','unknown_field',
     'no_fact','wrong_call','wrong_cutoff','unknown','error','finalize'])
-def test_worker_stdout_suppresses_only_consumed_normal_feedback(monkeypatch,tmp_path,case):
+def test_worker_stdout_folds_only_neutral_feedback_after_any_cutoff_is_consumed(monkeypatch,tmp_path,case):
     from scidiscovery.research_loop import budget
     feedback=ordinary_display_feedback()
     if case=='no_wall':feedback['review'].pop('research_wall_deadline')
@@ -1484,7 +1485,7 @@ def test_worker_stdout_suppresses_only_consumed_normal_feedback(monkeypatch,tmp_
     original=json.loads(json.dumps(response))
     monkeypatch.setattr(budget,'clock_stamp',forbidden)
     shown=bridge._stdout_result(response,tmp_path,wait_facts=facts)
-    assert ('feedback' not in shown)==(case=='ordinary')
+    assert ('feedback' not in shown)==(case in {'ordinary','no_wall','unknown','error','finalize'})
     assert 'host-private-boot' not in json.dumps(shown)
     assert response==original
 
@@ -1492,7 +1493,7 @@ def test_worker_stdout_suppresses_only_consumed_normal_feedback(monkeypatch,tmp_
 @pytest.mark.parametrize('target',['near','reached'])
 @pytest.mark.parametrize('case',['running','known_success','collected_success','collected_failure','unknown','undelivered',
     'reserve','shared','progress','notification_failed','nondefault'])
-def test_worker_stdout_soft_target_requires_exact_delivery_and_routine_success(monkeypatch,tmp_path,target,case):
+def test_worker_stdout_soft_target_requires_exact_delivery_and_neutral_feedback(monkeypatch,tmp_path,target,case):
     from scidiscovery.research_loop import budget
 
     feedback=ordinary_display_feedback()
@@ -1518,7 +1519,7 @@ def test_worker_stdout_soft_target_requires_exact_delivery_and_routine_success(m
     original=json.loads(json.dumps(response))
     monkeypatch.setattr(budget,'clock_stamp',forbidden)
     shown=bridge._stdout_result(response,tmp_path,wait_facts=applied_display_wall())
-    assert ('feedback' not in shown)==(case in {'running','known_success','collected_success'})
+    assert ('feedback' not in shown)==(case in {'running','known_success','collected_success','collected_failure','unknown'})
     assert response==original
 
 
@@ -1540,7 +1541,7 @@ def test_worker_stdout_projects_collected_original_state_before_soft_advice(monk
     original=json.loads(json.dumps(response))
     monkeypatch.setattr(budget,'clock_stamp',forbidden)
     shown=bridge._stdout_result(response,directory,wait_facts=applied_display_wall())
-    assert ('feedback' not in shown)==(accepted=='success')
+    assert 'feedback' not in shown
     assert response==original
 
 
@@ -1560,7 +1561,6 @@ def test_short_preview_preserves_ordinary_data_path_with_actual_receipt_space(tm
         feedback['budget']['closeout_notices']=dict(shared=dict(text='Retain visible budget warning. '*28))
     else:
         result['status']='known_success'
-        feedback['review']['enforced']=True
     originals={}
     for item,text in zip(result['outputs'],['{"value":1}','short stderr\n','short stdout\n']):
         path=Path(item['path']);path.write_text(text);item['size_bytes']=len(text.encode())

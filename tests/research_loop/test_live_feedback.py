@@ -453,3 +453,135 @@ def test_registered_local_host_feedback_requires_no_domain_observer(tmp_path):
     assert value['calls'][0]['candidate_id'] is value['calls'][0]['metric'] is None
     assert 'history_observer' not in c.settings(root)
     assert before=={p:p.read_bytes() for p in before}
+
+
+def _published_notice_hint(work, notices, *, keys=None):
+    path=hint(work,target='reached')
+    value=dict(c.read(path),inflight_usage_unknown=True,closeout_notices=notices,
+        current_work_boundary='node_slice',target_kind='soft_target')
+    if keys is not None:value['notice_keys']=keys
+    c.write(path,value)
+    return path
+
+
+def test_budget_hint_deduplicates_each_delivered_notice_without_losing_current_risk(tmp_path):
+    work=tmp_path/'node'
+    notices=dict(time=dict(cause='shared',text='Shared time risk.'),
+        token=dict(cause='shared',text='Shared token risk.'))
+    path=_published_notice_hint(work,notices,keys='time-shared-risk token-shared-risk')
+    marker=path.parent/'.budget-notice-time-shared-risk';marker.touch()
+    original=path.read_bytes()
+    result=feedback.budget_hint(work)
+    assert result['closeout_notices']==dict(time=dict(cause='shared',text_consumed=True),token=notices['token'])
+    assert result['shared_active_seconds_remaining']==100.
+    assert result['review_request']==dict(requested=True,reason='target_reached',enforced=False)
+    assert path.read_bytes()==original and marker.is_file()
+    (path.parent/'.budget-notice-token-shared-risk').touch()
+    result=feedback.budget_hint(work)
+    assert result['closeout_notices']=={key:dict(cause='shared',text_consumed=True) for key in notices}
+    assert result['shared_observed_tokens_remaining_upper_bound']==900
+
+
+@pytest.mark.parametrize('marker_kind', ['missing','directory','symlink','no_typed_key'])
+def test_budget_hint_never_deduplicates_without_exact_regular_typed_marker(tmp_path, marker_kind):
+    work=tmp_path/'node';notices=dict(time=dict(cause='shared',text='Keep this risk.'))
+    path=_published_notice_hint(work,notices,keys=None if marker_kind=='no_typed_key' else 'time-shared-risk')
+    marker=path.parent/'.budget-notice-time-shared-risk'
+    if marker_kind=='directory':marker.mkdir()
+    elif marker_kind=='symlink':
+        external=tmp_path/'other-marker';external.touch();marker.symlink_to(external)
+    elif marker_kind=='no_typed_key':marker.touch()
+    assert feedback.budget_hint(work)['closeout_notices']==notices
+
+
+def test_budget_hint_keeps_upgraded_notice_and_existing_soft_target_acknowledgement(tmp_path):
+    work=tmp_path/'node';notices=dict(token=dict(cause='shared',text='Shared tokens exhausted.'))
+    path=_published_notice_hint(work,notices,keys='token-shared-exhausted')
+    (path.parent/'.budget-notice-token-shared-risk').touch()
+    assert feedback.budget_hint(work)['closeout_notices']==notices
+    notices=dict(time=dict(cause='node',text='Soft time target.'))
+    _published_notice_hint(work,notices,keys='time-node')
+    (path.parent/'.budget-notice-time-node').touch()
+    result=feedback.budget_hint(work)
+    assert result['soft_target_notice_consumed'] is True and 'closeout_notices' not in result
+
+
+def test_neutral_review_observation_is_not_enforced_but_due_review_still_is():
+    from scidiscovery.research_loop import experiments
+    value=dict(deadline_boottime=None,valid_until_boottime=100.,pending=False,reason=None)
+    stamp=dict(at_boottime=10.)
+    assert experiments._review_observation(value,stamp)==dict(requested=False,reason=None,
+        enforced=False,inflight_usage_unknown=True)
+    value.update(pending=True,reason='worker_direction_review_due')
+    assert experiments._review_observation(value,stamp)['enforced'] is True
+    value.update(reason='target_time_reached')
+    assert experiments._review_observation(value,stamp)['enforced'] is False
+
+
+def _routine_receipt_feedback(work):
+    hint(work)
+    return dict(version=1,review=dict(requested=False,reason=None,enforced=False,inflight_usage_unknown=True),
+        budget=feedback.budget_hint(work))
+
+
+@pytest.mark.parametrize('status,code,extra', [
+    ('error',3,dict(diagnostic='Keep diagnostic.',public_error=dict(code='AdapterError'),returncode=5)),
+    ('collected',0,dict(scientific_result_status='invalid')),
+    ('capabilities',0,{}),('lineage_status',0,{})])
+def test_worker_compacts_neutral_feedback_independently_of_result_state(tmp_path, status, code, extra):
+    from scidiscovery.research_loop import worker_execution_bridge as bridge
+    advisory=_routine_receipt_feedback(tmp_path/'node')
+    result=dict(status=status,feedback=advisory,**extra)
+    response=dict(code=code,result=result)
+    original=json.loads(json.dumps(response))
+    assert bridge._stdout_result(response,tmp_path/'not-a-submission-directory')==dict(status=status,**extra)
+    assert response==original
+
+
+@pytest.mark.parametrize('variation', ['legacy_enforced','forced_review','unknown_budget',
+    'unknown_top','unknown_review','unknown_budget_field'])
+def test_worker_keeps_contradictory_unknown_or_actionable_feedback(tmp_path, variation):
+    from scidiscovery.research_loop import worker_execution_bridge as bridge
+    advisory=_routine_receipt_feedback(tmp_path/'node')
+    if variation=='legacy_enforced':advisory['review']['enforced']=True
+    elif variation=='forced_review':advisory['review'].update(requested=True,enforced=True,reason='worker_direction_review_due')
+    elif variation=='unknown_budget':advisory['budget']=dict(status='unavailable',inflight_usage_unknown=True,review_request=None)
+    elif variation=='unknown_top':advisory['extra_fact']='Keep extra fact.'
+    elif variation=='unknown_review':advisory['review']['extra_fact']='Keep extra fact.'
+    else:advisory['budget']['extra_fact']='Keep extra fact.'
+    result=dict(status='capabilities',feedback=advisory)
+    assert bridge._stdout_result(dict(code=0,result=result),tmp_path/'not-a-submission-directory')['feedback']==advisory
+
+
+def test_worker_keeps_consumed_shared_notice_numeric_risk_and_new_notices(tmp_path):
+    from scidiscovery.research_loop import worker_execution_bridge as bridge
+    work=tmp_path/'node';advisory=_routine_receipt_feedback(work)
+    notices=dict(time=dict(cause='shared',text='Shared time risk.'),token=dict(cause='shared',text='New token risk.'))
+    path=_published_notice_hint(work,notices,keys='time-shared-risk token-shared-risk')
+    (path.parent/'.budget-notice-time-shared-risk').touch()
+    advisory['budget']=feedback.budget_hint(work)
+    result=bridge._stdout_result(dict(code=0,result=dict(status='capabilities',feedback=advisory)),tmp_path/'not-a-submission-directory')
+    assert result['feedback']==advisory
+    assert result['feedback']['budget']['shared_active_seconds_remaining']==100.
+    assert result['feedback']['budget']['closeout_notices']['token']==notices['token']
+
+
+@pytest.mark.parametrize('consumed', [False,True])
+def test_worker_pending_cutoff_keeps_visible_budget_until_exact_consumption(tmp_path, monkeypatch, consumed):
+    from scidiscovery.research_loop import budget, worker_execution_bridge as bridge
+    advisory=_routine_receipt_feedback(tmp_path/'node')
+    cutoff=dict(boot_id='host-private-boot',at_boottime=1100.)
+    advisory['review']['research_wall_deadline']=cutoff
+    result=dict(status='running',call_id='call-A',feedback=advisory,
+        handoff=dict(action='poll_original',reason='same_turn_wait',same_turn_wait=True))
+    facts=dict(wall=dict(call_id='call-A',research_wall_deadline=cutoff)) if consumed else {}
+    def forbidden_clock():raise AssertionError('The projection must not resample the host clock')
+    monkeypatch.setattr(budget,'clock_stamp',forbidden_clock)
+    shown=bridge._stdout_result(dict(code=0,result=result),tmp_path/'not-a-submission-directory',wait_facts=facts)
+    assert ('feedback' not in shown)==consumed
+    assert shown['handoff']['action']=='poll_original' and 'Never rerun' in shown['handoff']['instruction']
+    assert 'host-private-boot' not in json.dumps(shown)
+    if not consumed:
+        assert shown['feedback']['budget']['shared_active_seconds_remaining']==100.
+        assert 'research_wall_deadline' not in shown['feedback']['review']
+    assert result['feedback']['review']['research_wall_deadline']==cutoff

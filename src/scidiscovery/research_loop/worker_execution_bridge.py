@@ -1671,7 +1671,7 @@ def _stdout_routine_feedback(feedback, *, consumed_soft_target=False):
     review=feedback.get('review');budget=feedback.get('budget')
     if (not isinstance(review,dict) or set(review)-{'requested','enforced','reason','inflight_usage_unknown'}
             or review.get('requested') is not False or review.get('reason') is not None
-            or type(review.get('enforced')) is not bool):return False
+            or review.get('enforced') is not False):return False
     fields={'status','observed_at','inflight_usage_unknown','shared_observed_tokens_remaining_upper_bound',
         'shared_active_seconds_remaining','current_work_observed_tokens_remaining_upper_bound',
         'current_work_active_seconds_available','target_state','reserve_state','review_request',
@@ -1703,28 +1703,28 @@ def _stdout_result(response,directory,*,wait_facts=None):
     _stdout_execution_facts(result)
     feedback=result.get('feedback')
     if isinstance(feedback,dict):
-        # Pending calls require an actually consumed same-boot wall cutoff.
-        # Verified successful terminal receipts need no further polling proof.
+        # Feedback is independent of result diagnostics and command kind.
+        # Pending calls still retain any wall cutoff the helper has not consumed.
         handoff=result.get('handoff');handoff=handoff if isinstance(handoff,dict) else {}
         cutoff=_research_wall_deadline(result)
         call_id=result.get('call_id')
         wall_consumed=(isinstance(call_id,str) and cutoff is not None
             and isinstance(wait_facts,dict) and wait_facts.get('wall')==dict(
                 call_id=call_id,research_wall_deadline=cutoff))
+        from .managed_wait import _handoff_state
+        state=_handoff_state(result.get('state',result.get('status')))
+        terminal=(isinstance(call_id,str) and handoff.get('call_id',call_id)==call_id
+            and result.get('status') in {None,'collected',state}
+            and state in {'known_success','known_failed'}
+            and handoff.get('action')=='consume_terminal' and handoff.get('reason')=='original_terminal_verified')
+        candidate=dict(feedback)
+        candidate.pop('qualification',None)
+        if isinstance(candidate.get('review'),dict):
+            candidate['review']=dict(candidate['review'])
+            if terminal or wall_consumed:candidate['review'].pop('research_wall_deadline',None)
         feedback.pop('qualification',None)
         if isinstance(feedback.get('review'),dict):feedback['review'].pop('research_wall_deadline',None)
-        from .managed_wait import _handoff_state
-        success=(isinstance(call_id,str) and handoff.get('call_id',call_id)==call_id
-            and result.get('status') in {None,'collected','known_success'}
-            and _handoff_state(result.get('state',result.get('status')))=='known_success'
-            and handoff.get('action')=='consume_terminal' and handoff.get('reason')=='original_terminal_verified')
-        routine_result=(response.get('code')==0 and (result.get('status')=='running'
-                and _client_polling_handoff(handoff,same_turn_wait=True) or success)
-            and not any(key in result for key in ('diagnostic','related_diagnostics','public_error',
-                'execution_facts','scientific_result_status'))
-            and (result.get('returncode') is None or type(result.get('returncode')) is int and result['returncode']==0))
-        if (success or wall_consumed) and routine_result and _stdout_routine_feedback(feedback,
-                consumed_soft_target=routine_result):result.pop('feedback')
+        if _stdout_routine_feedback(candidate,consumed_soft_target=True):result.pop('feedback')
     handoff=result.get('handoff')
     if isinstance(handoff,dict):
         routine={

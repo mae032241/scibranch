@@ -198,7 +198,7 @@ def _review_observation(value, stamp, *, research_wall_deadline=None):
         'host_review_observation_expired' if stamp['at_boottime']>=value['valid_until_boottime'] else
         value['reason'] if value['pending'] else None)
     result=dict(requested=bool(reason),reason=reason,
-        enforced=reason not in {'target_tokens_reached','target_time_reached',
+        enforced=bool(reason) and reason not in {'target_tokens_reached','target_time_reached',
             'host_review_observation_expired','host_review_observation_unavailable'},inflight_usage_unknown=True)
     if research_wall_deadline is not None:
         result['research_wall_deadline']=research_wall_deadline
