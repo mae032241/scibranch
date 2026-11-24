@@ -682,7 +682,7 @@ def _automatic_session_from_facts(root, step, outcome, *, original, policy):
         home=identity.get('home'),session_path=identity.get('path'),identity_proof=False)
 
 
-def _accepted_automatic_session(outcome, *, original, backend):
+def _accepted_automatic_session(outcome, *, original, backend, intent=None):
     """Project retained identity only; exact ledger acceptance owns qualification.
 
     The caller must already match the complete accepted automatic intent.
@@ -690,6 +690,15 @@ def _accepted_automatic_session(outcome, *, original, backend):
     """
     identity=outcome.get('native_identity') or {}
     retained=original.get('session') or {}
+    handoff=_pending_consultation_handoff(original,outcome)
+    if handoff is not None:
+        # Same selection as admission: an undelivered first turn still names
+        # the requester session accepted in this exact chain. Launch preflight
+        # separately checks that session in the requester workspace, so the
+        # accepted successor must keep the binding that selects it.
+        if intent is not None and intent.get('worker_continuation')!=handoff:
+            raise ValueError('Accepted automatic recovery lost its undelivered Worker consultation handoff')
+        return retained
     if (identity.get('session') is None and retained
             and outcome.get('thread_id')==retained.get('thread_id')):
         return retained
@@ -893,45 +902,95 @@ def _pending_consultation_handoff(original, outcome):
     if (native_recovery.attempt_not_submitted(outcome,intent=original)
             or native_recovery.quota_launch_refused(outcome,intent=original)):
         return handoff
-    # A launched transport can positively reject initialization before the
-    # resumed turn is submitted. The ordinary automatic-recovery gates still
-    # decide whether any successor is admissible; this only carries its first
-    # handoff when the exact inherited thread has no new turn or activity.
     from .native_usage import transport_diagnostic
-    diagnostic=transport_diagnostic(outcome.get('technical_diagnostic'))
     retained=original['session'];identity=outcome.get('native_identity') or {}
     meter=outcome.get('metering') or {}
     if not isinstance(meter,dict):return None
     tokens=meter.get('tokens') or {};calls=meter.get('calls') or {}
     terminal=outcome.get('terminal_evidence') or {};failure=outcome.get('native_failure')
-    if (any(not isinstance(value,dict) for value in (identity,tokens,calls,terminal,failure))
+    if (any(not isinstance(value,dict) for value in (identity,tokens,calls,terminal))
             or any(not isinstance(retained.get(key),str) or not retained[key]
                 for key in ('thread_id','path','home'))):
         return None
-    if (diagnostic is not None and diagnostic['original_call_state']=='not_submitted'
-            and diagnostic['thread_bound'] and not diagnostic['turn_bound']
-            and outcome.get('native_started') is True
-            and type(outcome.get('returncode')) is int and outcome['returncode']!=0
-            and outcome.get('stop_reason') in {None,'native_failure_event'}
-            and outcome.get('terminal_observed') is False
-            and outcome.get('cleanup')=='observed_group_cleaned'
-            and outcome.get('native_activity_observed') is False
-            and failure.get('not_accepted') is True
-            and outcome.get('thread_id')==retained.get('thread_id')
-            and identity.get('path')==retained.get('path')
-            and identity.get('home')==retained.get('home') and identity.get('session') in (None,retained)
-            and outcome.get('raw_ref') is None and outcome.get('output_status') in (None,'missing')
-            and meter.get('has_observation') is False and meter.get('turn_id') is None
-            and meter.get('thread_id',retained['thread_id'])==retained['thread_id']
-            and meter.get('session_binding') in (None,retained)
-            and all(type(tokens.get(key)) is int and tokens[key]==0
-                for key in ('input_tokens','cached_input_tokens','output_tokens'))
-            and not any(calls.values())
-            and not terminal.get('activity') and not terminal.get('ambiguous')
-            and terminal.get('thread',retained['thread_id'])==retained['thread_id']
-            and all(terminal.get(key) is None for key in ('terminal','final','completed_before'))):
-        return handoff
-    return None
+    thread=retained['thread_id']
+    # Shared zero-activity facts. This slot's locators are either absent or
+    # only the inherited accepted values; neither proves a new attachment.
+    unused=(outcome.get('native_activity_observed') is False
+        and outcome.get('terminal_observed') is False
+        and outcome.get('raw_ref') is None and outcome.get('output_status') in (None,'missing')
+        and identity.get('session') in (None,retained)
+        and meter.get('turn_id') is None and meter.get('thread_id') in (None,thread)
+        and meter.get('session_binding') in (None,retained)
+        and not any(calls.values())
+        and not terminal.get('activity') and not terminal.get('ambiguous')
+        and terminal.get('thread') in (None,thread)
+        and all(terminal.get(key) is None for key in ('terminal','final','completed_before')))
+    if not unused:return None
+    if outcome.get('stop_reason')=='operator_interrupt':
+        return handoff if _presubmission_operator_interrupt(original,outcome) else None
+    # A launched transport can positively reject initialization before the
+    # resumed turn is submitted. The ordinary automatic-recovery gates still
+    # decide whether any successor is admissible; this only carries its first
+    # handoff when the exact inherited thread has no new turn or activity.
+    diagnostic=transport_diagnostic(outcome.get('technical_diagnostic'))
+    if (diagnostic is None or diagnostic['original_call_state']!='not_submitted' or diagnostic['turn_bound']
+            or not isinstance(failure,dict) or failure.get('not_accepted') is not True
+            or outcome.get('native_started') is not True
+            or type(outcome.get('returncode')) is not int or outcome['returncode']==0
+            or outcome.get('stop_reason') not in {None,'native_failure_event'}
+            or outcome.get('cleanup')!='observed_group_cleaned'
+            or meter.get('has_observation') is not False
+            or not all(type(tokens.get(key)) is int and tokens[key]==0
+                for key in ('input_tokens','cached_input_tokens','output_tokens'))):
+        return None
+    if diagnostic['thread_bound']:
+        bound=(outcome.get('thread_id')==thread
+            and identity.get('path')==retained['path'] and identity.get('home')==retained['home'])
+    else:
+        # Stage 1/2 app-server refusal: the native owner kept this explicit
+        # rejection instead of rewriting it as a changed thread. No thread
+        # event was reported; any locator is the accepted inherited one.
+        bound=('native_rpc_rejected' in (failure.get('codes') or ())
+            and failure.get('submission_stage') in (1,2)
+            and outcome.get('native_thread_event') is None
+            and outcome.get('thread_id') in (None,thread)
+            and identity.get('path') in (None,retained['path'])
+            and identity.get('home') in (None,retained['home']))
+    return handoff if bound else None
+
+
+def _presubmission_operator_interrupt(original, outcome):
+    """The native owner's explicit interrupt before any process was started."""
+    facts=outcome.get('operator_interrupt')
+    request=facts.get('request') if isinstance(facts,dict) else None
+    stream=outcome.get('native_stream')
+    metering=outcome.get('metering') or {}
+    tokens=metering.get('tokens') if isinstance(metering,dict) else None
+    report=outcome.get('budget_slice')
+    position=facts.get('position') if isinstance(facts,dict) else None
+    retained=original['session'];identity=outcome.get('native_identity') or {}
+    return (isinstance(request,dict) and facts.get('version')==1
+        and outcome.get('thread_id') in (None,retained['thread_id'])
+        and identity.get('path') in (None,retained['path'])
+        and identity.get('home') in (None,retained['home'])
+        and request==dict(version=1,reason='operator_interrupt',step=original.get('step'),
+            attempt=original.get('attempt',0),task_ref=original.get('task_ref'),
+            native_intent_ref=request.get('native_intent_ref'))
+        and isinstance(request.get('native_intent_ref'),dict)
+        and isinstance(request['native_intent_ref'].get('path'),str)
+        and request['native_intent_ref']['path'].endswith('/native-intent.json')
+        and (position=='before_native_logs' and stream is None
+            or position=='before_native_launch' and isinstance(stream,dict)
+                and type(stream.get('size_bytes')) is int and stream['size_bytes']==0)
+        and outcome.get('native_started') is False and outcome.get('returncode') is None
+        and outcome.get('cleanup') is None and outcome.get('native_failure') is None
+        and outcome.get('native_thread_event') is None and outcome.get('technical_diagnostic') is None
+        and not outcome.get('execution_processes')
+        and (outcome.get('shared_inputs') or {}).get('enforcement')=='not_started'
+        and isinstance(tokens,dict) and not any(tokens.values())
+        and metering.get('has_observation') is not True
+        and (report is None or isinstance(report,dict) and report.get('usage_observed',False) is False
+            and all(report.get(key,0)==0 for key in ('input_tokens','cached_input_tokens','output_tokens'))))
 
 
 def _validate_consultation_handoff(original, intent, outcome, *, accepted_intent=None):
@@ -1300,7 +1359,7 @@ def validate_automatic(root, step, intent, *, prior_record=None, prior_intents=N
         else:
             from . import backends
             expected_session=_accepted_automatic_session(outcome,original=prior_intent,
-                backend=backends.selected(settings))
+                backend=backends.selected(settings),intent=intent)
         if intent.get('session') != expected_session:
             raise ValueError('Automatic recovery changed its original session')
 
@@ -1752,7 +1811,8 @@ def validate_reentry(root, job, intent, prior, *, saved, original, settings, sou
         settings=settings, source_session=source_session, accepted_anchor=accepted_anchor,
         saved_checkpoint=saved_checkpoint, accepted_intent=accepted_intent, author_verified=author_verified,
         source_outcome=(c.native_outcome(prior)
-            if intent.get('worker_continuation') is not None and intent!=accepted_intent else None))
+            if (original.get('worker_continuation') is not None or intent.get('worker_continuation') is not None)
+                and intent!=accepted_intent and (Path(prior)/'native-outcome.json').exists() else None))
 
 
 def reenter(root, step, *, explicit=False, expected_attempt=None, native_intent_ref=None, new_context=False):
@@ -1864,6 +1924,13 @@ def _reenter_locked(root, step, *, explicit=False, expected_attempt=None, native
     accepted_source=accepted_budget.native_attempt(root,step,prior,head=head)
     if accepted_source is None or accepted_source['intent']!=original:
         raise ValueError('Interrupted native intent differs from its accepted original')
+    if (isinstance(original_outcome,dict) and 'operator_interrupt' in original_outcome
+            and (not isinstance(original_outcome['operator_interrupt'],dict)
+                or original_outcome['operator_interrupt'].get('request')
+                    != native.interrupt_binding(prior,step,len(paths)-1,original))):
+        # The pending-handoff predicate is pure; this owner binds the
+        # recorded pre-submission interrupt to this exact original attempt.
+        raise ValueError('Interrupted native outcome changed its exact interrupt request')
     from . import native_recovery
     if (original_outcome is not None and original_outcome.get('stop_reason') in native_recovery.PRELAUNCH_REASONS
             and not _prelaunch_reentry_scope(job,original)):
@@ -2567,8 +2634,13 @@ def validate_operator_resume(root, step, intent, prior, *, source, outcome, inte
             or intent.get('context_mode') == 'same_session' and (
                 not isinstance(intent.get('session'),dict) or intent.get('operator_new_context') is not False)
             or interrupt != native.interrupt_binding(
-                prior, step, source.get('attempt', 0), source)):
+                prior, step, source.get('attempt', 0), source)
+            or outcome.get('stop_reason') == 'operator_interrupt'
+                and 'operator_interrupt' in outcome
+                and (not isinstance(outcome['operator_interrupt'],dict)
+                    or outcome['operator_interrupt'].get('request') != interrupt)):
         raise ValueError('Operator continuation changed its exact interrupted original')
+    _validate_consultation_handoff(source, intent, outcome, accepted_intent=accepted_intent)
     _validate_new_context_brief(intent, saved_checkpoint, accepted_intent=accepted_intent)
 
 
@@ -2669,7 +2741,12 @@ def _start_operator_resume(root, step, *, expected_attempt, native_intent_ref, n
         **profiles.binding(settings,job),task_ref=task,root_intent_ref=c.record_ref(paths[0]/'native-intent.json'),
         previous=execution.proof(source),budget_slice=anchor)
     stopped = stopped_checkpoint(source) if mode=='new_context' else None
-    if session_ref is not None:intent['session']=session_ref
+    if session_ref is not None:
+        intent['session']=session_ref
+        # The interrupted or refused slot never delivered its first turn: the
+        # requester session and its accepted advice handoff stay one binding.
+        handoff=_pending_consultation_handoff(original,outcome)
+        if handoff is not None:intent['worker_continuation']=copy.deepcopy(handoff)
     else:
         intent.update(execution.fresh_context_home(root, step, number,
             policy=settings.get('resume_policy') or {}))

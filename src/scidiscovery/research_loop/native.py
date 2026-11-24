@@ -784,6 +784,26 @@ def _stopped_process_failure(*, native_started, process_id, returncode, terminal
     return None
 
 
+def _presubmission_rpc_rejection(*, process_started, launch_failed, thread_reported, native_thread_event,
+        native_activity_observed, native_failures, technical_diagnostic):
+    """Positive stage 1/2 app-server refusal before any thread was reported.
+
+    The caller supplies only facts this invocation observed. An inherited
+    accepted thread ID is not a report from this transport; an actually
+    reported thread, launch qualification failure or any activity is not this.
+    """
+    from .native_usage import transport_diagnostic
+    diagnostic=transport_diagnostic(technical_diagnostic)
+    rejections=[item for item in native_failures if isinstance(item,dict)
+        and 'native_rpc_rejected' in (item.get('codes') or ())]
+    return bool(process_started and not launch_failed and not thread_reported
+        and native_thread_event is None and native_activity_observed is False
+        and diagnostic is not None and diagnostic['original_call_state']=='not_submitted'
+        and diagnostic['thread_bound'] is False and diagnostic['turn_bound'] is False
+        and rejections and all(item.get('submission_stage') in (1,2) for item in rejections)
+        and all(isinstance(item,dict) and item.get('not_accepted') is True for item in native_failures))
+
+
 def _resume_session_preflight(root, job, record, intent, settings, validate, *, direct=False):
     """Seal only a vanished optional session before opening the submit window.
 
@@ -1237,6 +1257,8 @@ def run_native(root: Path, step: int, attempt=0):
     launch_started = False
     launch_failed = False
     bridge_stopped = False
+    thread_reported = False
+    presubmission_interrupt = None
     def observe_interrupt():
         nonlocal stop
         requested = _interrupt_requested(record, interrupt)
@@ -1246,6 +1268,7 @@ def run_native(root: Path, step: int, attempt=0):
         return requested
     try:
         if observe_interrupt():
+            presubmission_interrupt = 'before_native_logs'
             raise _OperatorInterrupt('Operator interrupted this exact original before native submission')
         with (record / 'native.jsonl').open('wb') as log, (record / 'native.stderr').open('wb') as err, (record / 'native-public.jsonl').open('w') as public_log:
             if quota_source is not None:
@@ -1330,6 +1353,7 @@ def run_native(root: Path, step: int, attempt=0):
             backend.configure_observation(live_meter,work,attempt,thread_id,notice_channel,required=required_context)
             context_observation=backend.snapshot_observation(live_meter)
             if observe_interrupt():
+                presubmission_interrupt = 'before_native_launch'
                 raise _OperatorInterrupt('Operator interrupted this exact original before native submission')
             with shared_input_views.popen_arguments(args) as (launch_args, pass_fds):
                 if settings.get('wall_deadline') is not None:
@@ -1444,6 +1468,7 @@ def run_native(root: Path, step: int, attempt=0):
                                 terminal_fault = terminal_fault or 'native_completion_duplicated'
                             if 'session' in event:
                                 thread_id = event['session']
+                                thread_reported = True
                             backend.observe(live_meter,event)
                             if 'result_text' in event:
                                 if not isinstance(event['result_text'],str) or 'result' in event:
@@ -1693,8 +1718,18 @@ def run_native(root: Path, step: int, attempt=0):
         outcome['limitation']=str(error)
     if final_return is not None:
         outcome['final_a_completion'] = control_budget.final_a_receipt(final_return, intent, meter if observed else None, outcome['usage'])
-    if resume_session is not None and (attempt or process is not None) and not launch_failed and thread_id != resume_session['thread_id']:
+    rpc_refused=_presubmission_rpc_rejection(process_started=process is not None,
+        launch_failed=launch_failed,thread_reported=thread_reported,native_thread_event=native_thread_event,
+        native_activity_observed=native_activity_observed,native_failures=native_failures,
+        technical_diagnostic=technical_diagnostic)
+    if (resume_session is not None and (attempt or process is not None) and not launch_failed
+            and thread_id != resume_session['thread_id'] and not rpc_refused):
         stop = outcome['stop_reason'] = 'native_thread_changed'
+    if (presubmission_interrupt is not None and isinstance(error,_OperatorInterrupt)
+            and process is None and not launch_started and stop == 'operator_interrupt'):
+        # Exact owner fact: this interrupt was observed before any native
+        # process could exist, bound to this attempt's durable request.
+        outcome['operator_interrupt']=dict(version=1,position=presubmission_interrupt,request=dict(interrupt))
     if origin_intent.get('worker_continuation') is not None:
         from . import continuation
         planned=dict(origin_intent['worker_continuation'])

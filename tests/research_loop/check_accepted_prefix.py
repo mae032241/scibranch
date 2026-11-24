@@ -61,9 +61,13 @@ def test_public_index_stays_small_with_complete_private_exact_inventory(instance
     path=public/accepted['navigation']['path']
     raw=path.read_bytes()
     index=json.loads(raw)
-    assert len(raw)<2048
+    assert len(raw)<8192
     assert index['research']=='research.json'
-    assert index['implementation_count']==257 and index['implementations']==[]
+    assert index['implementation_count']==257
+    # E authors artifacts/ like every role: 32 first-screen rows, then one page.
+    assert [row['id'] for row in index['implementations']]==[f'E001-I{number:03d}' for number in range(1,33)]
+    assert index['implementations_omitted_count']==225
+    assert index['implementations_next_page']=='implementations.json'
     assert not {'recent','research_note_files','navigation_facts'} & index.keys()
     assert index['execution_facts']=='execution-facts.json'
     assert index['research_notes']=='research-notes.json'
@@ -74,8 +78,20 @@ def test_public_index_stays_small_with_complete_private_exact_inventory(instance
         artifact=path.parent/row['path']
         assert artifact.stat().st_size==row['size_bytes']
         assert artifact.samefile(instance/'project/nodes/001'/row['path'])
+    page_ref=accepted['implementations_next_page_ref']
+    page=path.parent/page_ref['path']
+    assert page_ref['path']=='implementations.json' and page.stat().st_size==page_ref['size_bytes']
+    assert not page.stat().st_mode&0o222
+    overflow=c.read(page)['implementations']
+    assert overflow==[dict({key:row[key] for key in ('id','path','size_bytes')},label=row['label'])
+        for row in complete[32:]]
+    assert overflow[0]['id']=='E001-I033'
+    assert (path.parent/overflow[0]['path']).samefile(instance/'project/nodes/001'/overflow[0]['path'])
+    assert 'implementations_next_page' not in accepted['navigation_facts']
     hydrated=accepted_prefix.navigation(instance,prefix)
+    # The public page never replaces the complete private host inventory.
     assert hydrated['implementations']==complete
+    assert hydrated['implementations_next_page']=='implementations.json'
     assert hydrated['recent'][0]['step']==1
     for field in ('execution_facts','research_notes'):
         reference=accepted[field+'_ref']
@@ -92,10 +108,22 @@ def test_navigation_keeps_authored_worker_artifacts_without_routine_experiment_l
     artifacts=[dict(id='W001-I001',label='analysis.py',path='artifacts/analysis.py',size_bytes=12),
         dict(id='W001-I002',label='stdout.log',
             path='artifacts/experiments/call-1/artifacts/stdout.log',size_bytes=9000),
-        dict(id='E002-I001',label='attachment.txt',path='artifacts/attachment.txt',size_bytes=8)]
-    visible=accepted_prefix._key_implementations(artifacts,rows={},
+        dict(id='W001-I003',label='attachment.txt',path='artifacts/attachment.txt',size_bytes=8)]
+    visible,omitted=accepted_prefix._key_implementations(artifacts,rows={},
         summary=accepted_budget.read(instance)['search'],retained_memory=None,base='nodes/source/001')
-    assert visible==[artifacts[0]]
+    assert visible==[artifacts[0],artifacts[2]] and omitted==[]
+
+
+def test_evidenced_rows_are_listed_outside_the_authored_first_screen_cap(instance):
+    authored=[dict(id=f'A001-I{index:03d}',label=f'note-{index:03d}.md',
+        path=f'artifacts/note-{index:03d}.md',size_bytes=index) for index in range(1,41)]
+    log=dict(id='A001-I041',label='stdout.log',path='artifacts/experiments/call-1/artifacts/stdout.log',size_bytes=7)
+    memory=dict(clues=[dict(evidence=[dict(ref='inputs/history/nodes/source/001/'+log['path']),
+        dict(ref='inputs/history/nodes/source/001/'+authored[39]['path'])])])
+    visible,omitted=accepted_prefix._key_implementations([*authored,log],rows={},
+        summary=accepted_budget.read(instance)['search'],retained_memory=memory,base='nodes/source/001')
+    assert visible==[*authored[:32],authored[39],log]
+    assert omitted==authored[32:39]
 
 
 @pytest.mark.parametrize('damage',['missing','size_changed'])
@@ -253,6 +281,34 @@ def test_fork_uses_selected_task_input_snapshot_and_freezes_public_members(insta
     rebuilt=fork_runtime.build_selected_job(child,3)
     assert rebuilt['history']['prefix']==head['prefix']
     assert rebuilt['history']['breadth_snapshot']==head['search_ref']
+
+
+def test_fork_hardlinks_the_exact_authored_overflow_page(instance,tmp_path):
+    seal(instance,1,extra_artifacts=33)
+    for step in (2,3):seal(instance,step,parents=[step-1])
+    parent_prefix=accepted_budget.read(instance)['prefix']
+    member=accepted_prefix.member(instance,parent_prefix,1)
+    reference=member['implementations_next_page_ref']
+    relative=Path(member['navigation']['path']).parent/reference['path']
+    parent_page=accepted_prefix.visibility(instance,parent_prefix)/relative
+    with controller._writer(instance):pass
+    child=tmp_path/'fork'
+    limits=dict(max_tokens=10000,max_seconds=60,max_steps=8)
+    preview=fork_service.preview(instance,3,child,budget=limits)
+    assert preview['status']=='fork_preview_ready',preview
+    created=fork_service.create(instance,3,child,budget=limits,
+        expected_preview_id=preview['preview_id'],operation_id='overflow-page')
+    assert created['state']=='paused',created
+    head=accepted_budget.read(child)['prefix']
+    child_page=accepted_prefix.visibility(child,head)/relative
+    assert child_page.samefile(parent_page) and child_page.stat().st_size==reference['size_bytes']
+    assert c.read(child_page)['implementations'][0]['id']=='E001-I033'
+    inherited=accepted_prefix.member(child,head,1)
+    assert inherited['implementations_next_page_ref']==reference
+    retained=next(row for row in originals._manifest(child)['entries']
+        if row['path']==parent_prefix['visibility_root']['path']+'/'+relative.as_posix())
+    assert retained['visibility']=='historical_science' and retained['size_bytes']==reference['size_bytes']
+    assert accepted_prefix.navigation(child,head,1)['implementations']==member['navigation_facts']['implementations']
 
 
 def test_cold_controller_without_disposable_route_starts_at_the_current_accepted_job(instance,monkeypatch):

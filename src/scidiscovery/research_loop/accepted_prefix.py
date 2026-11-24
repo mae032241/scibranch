@@ -13,6 +13,9 @@ VERSION = 1
 PUBLIC = 'host-history/accepted-public'
 MEMBERS = 'host-history/accepted-members'
 PENDING = 'host-history/accepted-pending.json'
+# Ordinary authored rows shown in index.json; candidates and evidence are extra.
+INDEX_IMPLEMENTATIONS = 32
+IMPLEMENTATION_PAGE = 'implementations.json'
 
 
 def empty(root, settings):
@@ -161,9 +164,14 @@ def research_file(node, accepted):
 
 
 def navigation_files(node, accepted):
-    """Return exact bounded public views; older nodes keep their stored form."""
+    """Return exact bounded public views; older nodes keep their stored form.
+
+    ``implementations_next_page`` exists only when authored rows overflowed the
+    index; it is written once at commit and retained by fork like the others.
+    """
     result={}
-    for field,name in (('execution_facts','execution-facts.json'),('research_notes','research-notes.json')):
+    for field,name in (('execution_facts','execution-facts.json'),('research_notes','research-notes.json'),
+            ('implementations_next_page',IMPLEMENTATION_PAGE)):
         reference=accepted.get(field+'_ref')
         if reference is None and not isinstance(node.get(field),str):continue
         if (node.get(field)!=name or not isinstance(reference,dict)
@@ -187,6 +195,9 @@ def navigation(root, prefix, step=None, *, origin=None):
     references=navigation_files(node,accepted)
     reference=research_file(node,accepted)
     if reference is not None:references['research']=reference
+    # The private manifest already holds the complete implementation list;
+    # its public overflow page is for scientific readers, not host selection.
+    references.pop('implementations_next_page',None)
     for field,reference in references.items():
         path=c.regular(index.parent/reference['path'])
         if path.stat().st_size!=reference['size_bytes']:
@@ -579,7 +590,13 @@ def _validate_prepared_owner(pending, *, head, seal):
 
 
 def _key_implementations(implementations, *, rows, summary, retained_memory, base):
-    """Expose W-authored artifacts and exact nominated/evidenced outputs."""
+    """Split public rows into index rows and ordinary authored overflow.
+
+    Every role's task view grants ``artifacts/`` outputs, so each node's own
+    non-experiment artifacts are authored. Nominated and evidenced rows are
+    always listed; ordinary authored rows keep original order up to the cap.
+    Routine experiment outputs stay reachable through their exact paths.
+    """
     from . import candidate_nominations,research_memory
     nominated=set()
     for field in ('current_candidate','a_recommended','historical_a_recommendation','actual_submission'):
@@ -599,12 +616,16 @@ def _key_implementations(implementations, *, rows, summary, retained_memory, bas
         for row in research_memory.rows(retained_memory,kind):
             for item in row.get('evidence',[]):
                 evidence.add(item['ref'])
-    return [dict({key:row[key] for key in ('id','path','size_bytes')},
+    visible=[];omitted=[];authored=0
+    for row in implementations:
+        public=dict({key:row[key] for key in ('id','path','size_bytes')},
             label=row['label'].encode()[:80].decode('utf-8',errors='ignore'))
-        for row in implementations
-        if (row['id'].startswith('W') and row['path'].startswith('artifacts/')
-            and not row['path'].startswith('artifacts/experiments/'))
-        or row['id'] in selected or f'inputs/history/{base}/'+row['path'] in evidence]
+        if row['id'] in selected or f'inputs/history/{base}/'+row['path'] in evidence:
+            visible.append(public)
+        elif row['path'].startswith('artifacts/') and not row['path'].startswith('artifacts/experiments/'):
+            (visible if authored<INDEX_IMPLEMENTATIONS else omitted).append(public)
+            authored+=1
+    return visible,omitted
 
 
 def prepare_node(root, job, payload, seal, *, inventory):
@@ -812,8 +833,14 @@ def prepare_node(root, job, payload, seal, *, inventory):
     if note_publications:node['research_note_directory']='research-notes'
     node['research']='research.json'
     node['implementation_count']=len(implementations)
-    node['implementations']=_key_implementations(implementations,rows=search_delta['rows'],
+    node['implementations'],omitted=_key_implementations(implementations,rows=search_delta['rows'],
         summary=search_delta['summary'],retained_memory=retained_memory,base=base)
+    if omitted:
+        node['implementations_omitted_count']=len(omitted)
+        node['implementations_next_page']=IMPLEMENTATION_PAGE
+        navigation_views['implementations_next_page']=dict(version=VERSION,
+            node=f'{job["role"]}{job["step"]:03d}',implementations=omitted,
+            scope='Authored artifacts omitted from index.json, in original order; paths are relative to this node.')
     node['scope']='Accepted navigation; read original science for conclusions and limitations.'
     nav_ref=dict(path=base+'/index.json')
     # Size is the normal JSON publication size, not a new digest or authority.

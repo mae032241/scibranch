@@ -945,3 +945,331 @@ def test_actual_continuation_wire_contract_including_repair_allowance_fits(
         fixed,_,_,_=rendered_contract(tmp_path,job,task,empty,backend,**context)
         assert fixed+512<=c.MAX_FIXED_RESPONSE_BYTES,(backend_name,mode,branch,fixed)
     assert size<=c.MAX_FIXED_RESPONSE_BYTES,(backend_name,mode,branch,size)
+
+
+def _rpc_refused_consultation_outcome(session, *, stage=2, inherited=False):
+    """The native owner's outcome for an explicit app-server stage 1/2 refusal."""
+    thread=session['thread_id'] if inherited else None
+    failure=dict(category='unknown',event_type='error',codes=['native_rpc_rejected'],statuses=[],
+        retry_after_seconds=None,message_patterns=[],not_accepted=True,rpc_code=-32000,submission_stage=stage)
+    return dict(stop_reason='native_failure_event',native_started=True,returncode=1,
+        terminal_observed=False,native_activity_observed=False,native_thread_event=None,
+        native_failure=failure,cleanup='observed_group_cleaned',raw_ref=None,thread_id=thread,
+        native_identity=dict(path=session['path'],home=session['home'],session=None),
+        native_stream=dict(size_bytes=7),shared_inputs=dict(enforcement='kernel_readonly_mounts'),
+        metering=dict(has_observation=False,thread_id=session['thread_id'],turn_id=None,session_binding=None,
+            tokens=dict(input_tokens=0,cached_input_tokens=0,output_tokens=0),calls={}),
+        terminal_evidence=dict(version=1,source='native_owner_v1',failures=[failure],completed_before=None,
+            terminal=None,thread=thread,activity=False,final=None,ambiguous=False),
+        technical_diagnostic=dict(phase='thread_response' if stage==2 else 'initialization_response',
+            code='rpc_response_unavailable',original_call_state='not_submitted',
+            thread_bound=False,turn_bound=False))
+
+
+def _automatic_successor(initial, outcome, session):
+    from scidiscovery.research_loop import native_recovery
+    used=dict(continues=0,retries=0,wait_seconds=0.)
+    decision=native_recovery.decision(outcome,native_recovery.policy({}),used,session_available=True,
+        activity_observed=False,jitter=(37%101)/50.-1)
+    assert decision['action']=='retry' and decision['startup_retry'] is False
+    intent=dict(step=3,attempt=1,continuation_kind='automatic_recovery',context_mode='same_session',
+        session=session,task_ref=initial.get('task_ref'),automatic_recovery=dict(action=decision['action'],
+            reason=decision['reason'],startup_retry=False,source_attempt=0,counters=used,
+            wait_seconds=decision['delay_seconds']))
+    continuation._propagate_narrow_scope(initial,intent,last_record=None,new_record=None,source_outcome=outcome)
+    return intent
+
+
+def _advice_prompt(intent):
+    from scidiscovery.research_loop import guidance
+    job=dict(role='W',step=3,handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,
+        worker_continuity_version=2,advisory_scope_version=1,worker_view_version=1,
+        native_role_instruction=guidance.ADVISORY_WORKER_FIRST['W'],scientific_response_fields=[],search={})
+    job['role_purpose_instruction']=guidance.role_contract(job)
+    advice=dict(conclusion='inputs/parents/002/conclusion.json',role='A',relation='consultation_advice',
+        scientific_result='Retained original A advice.',
+        decision_request=dict(question='Exact delivery question.',change_criterion='Exact evidence criterion.'))
+    prompt,_,_=native.render_scientific_request(job,dict(c.response_instructions(job),parents=[advice]),intent,
+        backend_name='codex',instruction_transport='developer',remaining={},
+        execution_interface=dict(capabilities={},result_protocol='local-result-v1'),managed_command=['exp'])
+    return prompt
+
+
+@pytest.mark.parametrize('stage',[1,2])
+@pytest.mark.parametrize('inherited',[False,True])
+def test_stage_rpc_refusal_keeps_requester_session_through_accepted_historical_validation(
+        tmp_path,monkeypatch,stage,inherited):
+    from scidiscovery.research_loop import native_recovery
+    root,job,settings,session,state=original(tmp_path)
+    backend=backends.selected(settings)
+    initial=dict(step=3,**continuation.consultation_launch(root,job,settings=settings,backend=backend,profile=PROFILE))
+    outcome=_rpc_refused_consultation_outcome(session,stage=stage,inherited=inherited)
+    assert native_recovery.recoverable_source(outcome)
+    assert continuation._pending_consultation_handoff(initial,outcome)==initial['worker_continuation']
+    retained=continuation._automatic_session_from_facts(root,3,outcome,original=initial,policy=settings)
+    assert retained==session
+    intent=_automatic_successor(initial,outcome,retained)
+    assert intent['worker_continuation']==initial['worker_continuation']
+    record=root/'native-evidence/003';record.mkdir(exist_ok=True)
+    settings=dict(settings,resume_policy=dict(settings['resume_policy'],automatic_recovery={}))
+    monkeypatch.setattr(continuation,'automatic_source',lambda root,step,path:dict(outcome))
+    # The exact accepted original is validated from facts, not mutable sessions.
+    def forbidden(*args,**kwargs):raise AssertionError('Historical validation reopened a mutable session')
+    with monkeypatch.context() as patched:
+        patched.setattr(backends.Codex,'validate_resume_session',forbidden)
+        patched.setattr(c,'read',forbidden)
+        continuation.validate_automatic(root,3,intent,prior_record=record,prior_intents=[initial],
+            accepted_intent=intent,settings=settings,job=job,final_boundary=(False,False),
+            check_current_session=False)
+        for changed in (dict(intent,session=dict(session,thread_id='other')),
+                {key:value for key,value in intent.items() if key!='worker_continuation'}):
+            with pytest.raises(ValueError):
+                continuation.validate_automatic(root,3,changed,prior_record=record,prior_intents=[initial],
+                    accepted_intent=changed,settings=settings,job=job,final_boundary=(False,False),
+                    check_current_session=False)
+    # Launch preflight still checks the live session in the requester workspace.
+    source=continuation.consultation_resume_workspace(root,3,intent=intent)
+    assert source==c.workspace(root,1)
+    assert backend.validate_resume_session(intent['session'],source,session['home'])==session
+    prompt=_advice_prompt(intent)
+    assert 'Retained original A advice.' in prompt and 'Exact delivery question.' in prompt
+
+
+@pytest.mark.parametrize('change',['stage3_unknown','thread_reported','activity','metered',
+    'accepted','foreign_locator','thread_bound_mismatch'])
+def test_rpc_refusal_without_exact_unbound_facts_keeps_reconciliation(tmp_path,change):
+    from scidiscovery.research_loop import native_recovery
+    root,job,settings,session,state=original(tmp_path)
+    backend=backends.selected(settings)
+    initial=dict(step=3,**continuation.consultation_launch(root,job,settings=settings,backend=backend,profile=PROFILE))
+    outcome=_rpc_refused_consultation_outcome(session)
+    if change=='stage3_unknown':
+        outcome['native_failure'].update(submission_stage=3,not_accepted=False)
+        outcome['technical_diagnostic'].update(phase='turn_response',original_call_state='unknown')
+    if change=='thread_reported':
+        outcome.update(thread_id='foreign',native_thread_event=dict(type='thread.observed',thread_id='foreign'))
+    if change=='activity':outcome['native_activity_observed']=True
+    if change=='metered':
+        outcome['metering'].update(has_observation=True,tokens=dict(input_tokens=5,cached_input_tokens=0,output_tokens=1))
+    if change=='accepted':outcome['native_failure']['not_accepted']=False
+    if change=='foreign_locator':outcome['native_identity']['path']='/other/session'
+    if change=='thread_bound_mismatch':outcome['technical_diagnostic']['thread_bound']=True
+    assert continuation._pending_consultation_handoff(initial,outcome) is None
+    if change=='stage3_unknown':assert not native_recovery.recoverable_source(outcome)
+    with pytest.raises((continuation.ResumeUnavailable,ValueError)):
+        continuation._accepted_automatic_session(outcome,original=initial,backend=backend)
+    forged=dict(step=3,attempt=1,context_mode='same_session',session=session,
+        worker_continuation=dict(initial['worker_continuation']))
+    with pytest.raises(ValueError,match='consultation handoff'):
+        continuation._validate_consultation_handoff(initial,forged,outcome)
+    omitted=dict(step=3,attempt=1,context_mode='same_session',session=session)
+    continuation._validate_consultation_handoff(initial,omitted,outcome)
+    pending=_rpc_refused_consultation_outcome(session)
+    with pytest.raises(ValueError,match='consultation handoff'):
+        continuation._validate_consultation_handoff(initial,omitted,pending)
+
+
+APP_SERVER_STAGE_EVENTS={
+    1:[dict(type='error',rpc_rejection=dict(code=-32000,stage=1,not_accepted=True),message='Native RPC rejected'),
+        dict(type='transport.diagnostic',diagnostic=dict(phase='initialization_response',code='rpc_response_unavailable',
+            original_call_state='not_submitted',thread_bound=False,turn_bound=False))],
+    2:[dict(type='error',rpc_rejection=dict(code=-32603,stage=2,not_accepted=True),message='Native RPC rejected'),
+        dict(type='transport.diagnostic',diagnostic=dict(phase='thread_response',code='rpc_response_unavailable',
+            original_call_state='not_submitted',thread_bound=False,turn_bound=False))],
+    3:[dict(type='error',rpc_rejection=dict(code=-32000,stage=3,not_accepted=False),message='Native RPC rejected'),
+        dict(type='transport.diagnostic',diagnostic=dict(phase='turn_response',code='rpc_response_unavailable',
+            original_call_state='unknown',thread_bound=True,turn_bound=False))],
+    'mismatch':[dict(type='thread.observed',thread_id='foreign',transport='codex_app_server',rpc_request_id=2,
+            qualified=False,mismatch_fields=['resume_thread']),
+        dict(type='transport.diagnostic',diagnostic=dict(phase='thread_response',code='launch_binding_mismatch',
+            original_call_state='not_submitted',thread_bound=True,turn_bound=False))]}
+
+
+def native_transport_facts(backend, events):
+    """Fold adapter events exactly as native.run_native does for these fields."""
+    facts=dict(thread_reported=False,native_thread_event=None,native_activity_observed=False,
+        native_failures=[],technical_diagnostic=None)
+    for value in events:
+        event=backend.event(value)
+        if event.get('transport_diagnostic') is not None:facts['technical_diagnostic']=event['transport_diagnostic']
+        if event.get('thread_event') is not None:facts['native_thread_event']=event['thread_event']
+        if event.get('failure') is not None:facts['native_failures'].append(event['failure'])
+        facts['native_activity_observed']=facts['native_activity_observed'] or bool(event.get('activity'))
+        if 'session' in event:facts['thread_reported']=True
+    return facts
+
+
+@pytest.mark.parametrize('stage',[1,2,3,'mismatch'])
+def test_native_owner_keeps_only_explicit_stage_one_or_two_refusal(stage):
+    backend=backends.selected(dict(native_backend='codex',native_launcher_argv=['codex'],native_options={}))
+    facts=native_transport_facts(backend,APP_SERVER_STAGE_EVENTS[stage])
+    expected=stage in (1,2)
+    assert native._presubmission_rpc_rejection(process_started=True,launch_failed=False,**facts) is expected
+    if expected:
+        assert facts['native_failures'][0]['submission_stage']==stage
+        assert native._presubmission_rpc_rejection(process_started=False,launch_failed=False,**facts) is False
+        assert native._presubmission_rpc_rejection(process_started=True,launch_failed=True,**facts) is False
+        for change in (dict(thread_reported=True),dict(native_activity_observed=True),
+                dict(native_thread_event=dict(type='thread.started',thread_id='original-worker')),
+                dict(native_failures=facts['native_failures']+[dict(codes=['other'],not_accepted=False)])):
+            assert native._presubmission_rpc_rejection(process_started=True,launch_failed=False,
+                **dict(facts,**change)) is False
+
+
+def _presubmission_interrupt_outcome(root, record, backend, session, state, initial, position):
+    from scidiscovery.research_loop.native_usage import stream_binding
+    work=c.workspace(root,3)
+    meter=backend.meter(Path(session['home']),work,session=session,context_state=state)
+    outcome=dict(returncode=None,native_started=False,stop_reason='operator_interrupt',thread_id=None,
+        cleanup=None,terminal_observed=False,native_failure=None,native_activity_observed=False,
+        native_thread_event=None,native_identity=backend.identity(meter,None),native_backend='codex',
+        metering=backend.snapshot_observation(meter),
+        terminal_evidence=dict(version=1,source='native_owner_v1',failures=[],completed_before=None,
+            terminal=None,thread=None,activity=False,final=None,ambiguous=False),
+        shared_inputs=dict(enforcement='not_started'),
+        operator_interrupt=dict(version=1,position=position,
+            request=native.interrupt_binding(record,3,0,initial)))
+    if position=='before_native_launch':
+        (record/'native.jsonl').touch()
+        outcome['native_stream']=stream_binding(record/'native.jsonl')
+    return outcome
+
+
+@pytest.mark.parametrize('position',['before_native_logs','before_native_launch'])
+def test_presubmission_operator_interrupt_carries_handoff_only_with_exact_owner_facts(tmp_path,position):
+    root,job,settings,session,state=original(tmp_path)
+    backend=backends.selected(settings)
+    record=continuation.execution.origin(root,3);record.mkdir(parents=True,exist_ok=True)
+    initial=dict(step=3,task_ref=c.record_ref(root/'jobs/001.json'),
+        **continuation.consultation_launch(root,job,settings=settings,backend=backend,profile=PROFILE))
+    c.write(record/'native-intent.json',initial)
+    outcome=_presubmission_interrupt_outcome(root,record,backend,session,state,initial,position)
+    handoff=initial['worker_continuation']
+    assert continuation._pending_consultation_handoff(initial,outcome)==handoff
+    assert continuation._automatic_session_from_facts(root,3,outcome,original=initial,policy=settings)==session
+    other_position='before_native_launch' if position=='before_native_logs' else 'before_native_logs'
+    for changed in (
+            {key:value for key,value in outcome.items() if key!='operator_interrupt'},
+            dict(outcome,operator_interrupt=dict(outcome['operator_interrupt'],position=other_position)),
+            dict(outcome,operator_interrupt=dict(outcome['operator_interrupt'],
+                request=dict(outcome['operator_interrupt']['request'],attempt=1))),
+            dict(outcome,native_started=True),dict(outcome,native_activity_observed=True),
+            dict(outcome,metering=dict(outcome['metering'],has_observation=True)),
+            dict(outcome,native_stream=dict(size_bytes=3))):
+        assert continuation._pending_consultation_handoff(initial,changed) is None
+
+
+class _Head(dict):
+    def __init__(self, current_job, **values):
+        super().__init__(**values);self.current_job=current_job;self.base={}
+
+
+def _operator_resume_scene(tmp_path, monkeypatch, source_kind):
+    """Ordinary resume_research W reaches operator resume from an unsent slot."""
+    from scidiscovery.research_loop import (accepted_budget, budget, correction, fork_runtime, profiles,
+        runtime, worker_execution_bridge)
+    root,job,settings,session,state=original(tmp_path)
+    c.write(root/'jobs/003.json',dict(step=3,role='W'))
+    settings=dict(settings,resume_policy=dict(settings['resume_policy'],max_attempts=1))
+    backend=backends.selected(settings)
+    task=c.record_ref(root/'jobs/003.json')
+    origin=continuation.execution.origin(root,3);origin.mkdir(parents=True,exist_ok=True)
+    plan=continuation.consultation_launch(root,job,settings=settings,backend=backend,profile=PROFILE)
+    initial=dict(step=3,task_ref=task,operator_interrupt_version=native.OPERATOR_INTERRUPT_VERSION,**plan)
+    c.write(origin/'native-intent.json',initial)
+    paths=[origin]
+    if source_kind=='quota':
+        refused=_rpc_refused_consultation_outcome(session)
+        c.write(origin/'native-outcome.json',refused)
+        source=origin/'continuations/001';source.mkdir(parents=True)
+        previous={name:c.record_ref(origin/name) for name in ('native-intent.json','native-outcome.json')}
+        original_intent=dict(_automatic_successor(initial,refused,session),task_ref=task,previous=previous,
+            operator_interrupt_version=native.OPERATOR_INTERRUPT_VERSION)
+        c.write(source/'native-intent.json',original_intent)
+        stream=source/'native.jsonl';stream.touch()
+        from scidiscovery.research_loop.native_usage import stream_binding
+        outcome=dict(stop_reason='provider_quota_exhausted',native_started=False,returncode=None,
+            terminal_observed=False,native_activity_observed=False,cleanup=None,native_failure=None,
+            thread_id=session['thread_id'],technical_diagnostic=None,native_stream=stream_binding(stream),
+            shared_inputs=dict(enforcement='not_started'),provider_quota_source=dict(
+                outcome_ref=previous['native-outcome.json'],native_intent_ref=previous['native-intent.json'],
+                native_failure=dict(category='permanent',codes=['insufficient_quota'])))
+        paths.append(source)
+        binding=c.record_ref(source/'native-intent.json')
+        for index,name in enumerate(('runner-process.json','watchdog-process.json')):
+            c.write(source/name,dict(pid=4000+index,boot_id='boot',start_ticks=1,pgid=4000+index,
+                sid=4000+index,ppid=1,task_ref=binding))
+        expected_attempt=1
+    else:
+        source=origin;original_intent=initial
+        outcome=_presubmission_interrupt_outcome(root,origin,backend,session,state,initial,source_kind)
+        c.write(origin/'interrupt.request',native.interrupt_binding(origin,3,0,initial))
+        expected_attempt=0
+    c.write(source/'native-outcome.json',outcome)
+    accepted=[]
+    monkeypatch.setattr(continuation.execution,'records',lambda root,step:list(paths))
+    monkeypatch.setattr(continuation,'validate_task',lambda root,step,**kwargs:job)
+    monkeypatch.setattr(accepted_budget,'read',lambda root:_Head(dict(step=3,job_ref=task),
+        closeout=None,final_return=None,current_native=None))
+    monkeypatch.setattr(c,'settings_for_job',lambda *args,**kwargs:settings)
+    monkeypatch.setattr(fork_runtime,'local_steps',lambda *args,**kwargs:[])
+    monkeypatch.setattr(correction,'gate',lambda *args:None)
+    monkeypatch.setattr(runtime,'process_matches',lambda *args:False)
+    monkeypatch.setattr(worker_execution_bridge,'stopped',lambda *args:None)
+    monkeypatch.setattr(profiles,'validate_intent',lambda *args:None)
+    monkeypatch.setattr(profiles,'binding',lambda settings,job:dict(native_profile=PROFILE))
+    monkeypatch.setattr(budget,'transition',lambda *args:None)
+    monkeypatch.setattr(budget,'accept_continuation',lambda *args,**kwargs:dict(previous_tokens=0,previous_seconds=0))
+    monkeypatch.setattr(accepted_budget,'accept_native',lambda root,step,record,intent:accepted.append(intent))
+    monkeypatch.setattr(runtime,'start',lambda *args:None)
+    monkeypatch.setattr(native,'wait_native',lambda *args,**kwargs:'collected')
+    ref=dict(path=str(source/'native-intent.json'))
+    return root,settings,backend,session,source,original_intent,outcome,expected_attempt,ref,accepted
+
+
+@pytest.mark.parametrize('source_kind',['quota','before_native_logs','before_native_launch'])
+def test_ordinary_resume_research_operator_resume_keeps_requester_session_and_advice(
+        tmp_path,monkeypatch,source_kind):
+    from scidiscovery.research_loop import delivery_review
+    (root,settings,backend,session,source,original_intent,outcome,
+        expected_attempt,ref,accepted)=_operator_resume_scene(tmp_path,monkeypatch,source_kind)
+    job=continuation.validate_task(root,3)
+    assert not delivery_review.scope(job)
+    assert not continuation._special_reentry_scope(job,original_intent)
+    retained={path:path.read_bytes() for path in (source/'native-intent.json',source/'native-outcome.json')}
+    assert continuation._start_operator_resume(root,3,expected_attempt=expected_attempt,
+        native_intent_ref=ref)=='collected'
+    [intent]=accepted
+    assert intent['continuation_kind']=='operator_resume' and intent['context_mode']=='same_session'
+    assert intent['session']==session
+    assert intent['worker_continuation']==original_intent['worker_continuation']
+    assert {path:path.read_bytes() for path in retained}==retained
+    interrupt=c.read(source/'interrupt.request')
+    # The native launch-side validator and preflight consume the same facts.
+    continuation.validate_operator_resume(root,3,intent,source,source=original_intent,outcome=outcome,
+        interrupt=interrupt,saved_checkpoint=None,policy=settings['resume_policy'])
+    work=continuation.consultation_resume_workspace(root,3,intent=intent)
+    assert work==c.workspace(root,1)
+    assert backend.validate_resume_session(intent['session'],work,session['home'])==session
+    prompt=_advice_prompt(intent)
+    assert 'Retained original A advice.' in prompt and 'Exact delivery question.' in prompt
+    omitted={key:value for key,value in intent.items() if key!='worker_continuation'}
+    with pytest.raises(ValueError,match='consultation handoff'):
+        continuation.validate_operator_resume(root,3,omitted,source,source=original_intent,outcome=outcome,
+            interrupt=interrupt,saved_checkpoint=None,policy=settings['resume_policy'])
+    if source_kind!='quota':
+        forged=dict(outcome,operator_interrupt=dict(outcome['operator_interrupt'],
+            request=dict(interrupt,attempt=1)))
+        with pytest.raises(ValueError):
+            continuation.validate_operator_resume(root,3,intent,source,source=original_intent,outcome=forged,
+                interrupt=interrupt,saved_checkpoint=None,policy=settings['resume_policy'])
+
+
+def test_operator_resume_without_exact_interrupt_facts_does_not_resume_requester(tmp_path,monkeypatch):
+    (root,settings,backend,session,source,original_intent,outcome,
+        expected_attempt,ref,accepted)=_operator_resume_scene(tmp_path,monkeypatch,'before_native_launch')
+    outcome.pop('operator_interrupt')
+    c.write(source/'native-outcome.json',outcome)
+    with pytest.raises((continuation.ResumeUnavailable,ValueError)):
+        continuation._start_operator_resume(root,3,expected_attempt=0,native_intent_ref=ref)
+    assert accepted==[]

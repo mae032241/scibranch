@@ -200,7 +200,8 @@ def test_prelaunch_consultation_reentry_keeps_requester_scope(tmp_path,thread_re
     from scidiscovery.research_loop.native_usage import stream_binding
     root,job,settings,session,state=original(tmp_path)
     backend=backends.selected(settings)
-    intent=continuation.consultation_launch(root,job,settings=settings,backend=backend,profile=PROFILE)
+    # The native owner merges this launch binding into an intent naming its step.
+    intent=dict(step=job['step'],**continuation.consultation_launch(root,job,settings=settings,backend=backend,profile=PROFILE))
     assert intent['context_mode']=='same_context' and intent['session']==session
     record=root/'native-evidence/003';record.mkdir()
     c.write(record/'native-intent.json',intent)
@@ -219,10 +220,10 @@ def test_prelaunch_consultation_reentry_keeps_requester_scope(tmp_path,thread_re
             code='native_metadata_unsupported' if thread_retained else 'native_io_error',
             original_call_state='not_submitted',thread_bound=thread_retained,turn_bound=False))
     assert native_recovery.attempt_not_submitted(outcome,intent=intent)
-    # The original W session belongs to the requester workspace. Reentry uses
-    # the existing fresh-context fallback after this successor failed preflight.
-    with pytest.raises(continuation.ResumeUnavailable):
-        continuation._automatic_session_from_facts(root,job['step'],outcome,original=intent,policy=settings)
+    # The original W session belongs to the requester workspace. This slot
+    # positively never submitted, so its undelivered handoff keeps that session.
+    assert continuation._pending_consultation_handoff(intent,outcome)==intent['worker_continuation']
+    assert continuation._automatic_session_from_facts(root,job['step'],outcome,original=intent,policy=settings)==session
     ref=c.record_ref(record/'native-intent.json')
     stop=continuation.technical_stop_from_facts(job,outcome,intent=intent,native_intent_ref=ref,
         recovery_available=True,session_available=False)

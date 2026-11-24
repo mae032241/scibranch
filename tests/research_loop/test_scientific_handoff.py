@@ -215,3 +215,51 @@ def test_seventeenth_implementation_is_visible_selected_and_bound_to_original(sc
     assert mounted.read_text() == 'ORIGINAL_IMPLEMENTATION_16'
     assert not mounted.stat().st_mode & 0o222
     assert 'inputs/parents/002/artifacts/a00.py' not in {row['path'] for row in successor['direct_materials']}
+
+
+def test_a_authored_artifacts_reach_previous_a_index_with_overflow_page(scene):
+    from scidiscovery.research_loop import accepted_budget, accepted_prefix
+    finish(scene, 1, 'H', [], action='experiment', search_choice=plan())
+    finish(scene, 2, 'W', [1], files={'w.py': 'W_IMPLEMENTATION'}, mechanism_findings=PENDING_FINDINGS)
+    authored = {f'a{i:02d}.md': f'A_AUTHORED_{i}' for i in range(34)}
+    finish(scene, 3, 'A', [1, 2], files=authored)
+    prefix = accepted_budget.read(scene)['prefix']
+    public = accepted_prefix.visibility(scene, prefix)
+    members = {step: accepted_prefix.member(scene, prefix, step) for step in (1, 2, 3)}
+    small = c.read(public / members[2]['navigation']['path'])
+    assert [row['id'] for row in small['implementations']] == ['W002-I001']
+    assert not {'implementations_omitted_count', 'implementations_next_page'} & small.keys()
+    assert 'implementations_next_page_ref' not in members[2]
+    assert not (public / members[2]['navigation']['path']).with_name('implementations.json').exists()
+    # Exercise the real previous_a route owner with this accepted A member and seal.
+    seal = c.read(c.host_record(c.workspace(scene, 3)) / 'result-identity.json')
+    sources = {3: dict(job=c.read_job(scene / 'jobs/003.json'), seal=seal, seal_ref=members[3]['seal_ref'],
+                       payload=dict(next_action='extract', route_reason='Exact question')),
+               4: dict(job=dict(step=4, role='E', evidence_return=dict(role='A', step=3),
+                                direct_refs=[dict(path='inputs/parents/003/conclusion.json')]),
+                       seal_ref='fixture-e', payload={})}
+    view = c._assessment_handoff(dict(step=5, role='A', instruction='Exact question', direct_refs=[
+        dict(path='inputs/parents/003/conclusion.json'), dict(path='inputs/parents/004/conclusion.json')]),
+        sources=sources, members={3: members[3], 4: dict(seal_ref='fixture-e')}, policy=None)
+    assert view['previous_a']['materials'] == [row['path'] for row in seal['materials']]
+    index_path = public / Path(view['previous_a']['implementations']).relative_to('inputs/history')
+    index = c.read(index_path)
+    assert index['step'] == 3 and index['role'] == 'A' and index['implementation_count'] == 34
+    first = index['implementations']
+    assert [row['id'] for row in first] == [f'A003-I{i:03d}' for i in range(1, 33)]
+    assert index_path.parent.joinpath(first[0]['path']).read_text() == 'A_AUTHORED_0'
+    assert index['implementations_omitted_count'] == 2
+    page = index_path.parent / index['implementations_next_page']
+    assert page.stat().st_size == members[3]['implementations_next_page_ref']['size_bytes']
+    overflow = c.read(page)['implementations']
+    original = c.workspace(scene, 3) / 'artifacts/a32.md'
+    assert overflow[0] == dict(id='A003-I033', path='artifacts/a32.md',
+        size_bytes=original.stat().st_size, label='a32.md')
+    assert index_path.parent.joinpath(overflow[0]['path']).samefile(original)
+    finish(scene, 4, 'W', [1, 2, 3], stage_intent='handoff', selection=['A003-I033'],
+        mechanism_findings=PENDING_FINDINGS)
+    successor = c.build_job(scene, 5, 'W', [4])
+    selected = 'inputs/parents/003/artifacts/a32.md'
+    assert selected_paths(successor) == [selected]
+    material = next(row for row in successor['direct_materials'] if row['path'] == selected)
+    assert originals.material_path(scene, material).read_text() == 'A_AUTHORED_32'

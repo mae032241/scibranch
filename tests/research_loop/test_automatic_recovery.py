@@ -147,6 +147,34 @@ def test_unknown_rpc_rejection_retains_redacted_message_and_original_authority_f
     assert 'synthetic-hidden-token' not in failure['message']
 
 
+@pytest.mark.parametrize('stage,state,expected',[(1,'not_submitted','retry'),(2,'not_submitted','retry'),
+    (3,'unknown','automatic_recovery_original_call_unknown')])
+def test_stage_rpc_refusal_reaches_same_session_recovery_and_stage_three_reconciles(stage,state,expected):
+    from scidiscovery.research_loop import native
+    backend=backends.Codex(dict(native_launcher_argv=['codex']))
+    events=[dict(type='error',message='Native RPC rejected',
+            rpc_rejection=dict(code=-32603,stage=stage,not_accepted=stage<3)),
+        dict(type='transport.diagnostic',diagnostic=dict(phase='thread_response',code='rpc_response_unavailable',
+            original_call_state=state,thread_bound=stage==3,turn_bound=False))]
+    mapped=[backend.event(event) for event in events]
+    failures=[item['failure'] for item in mapped if 'failure' in item]
+    diagnostic=next(item['transport_diagnostic'] for item in mapped if 'transport_diagnostic' in item)
+    refused=native._presubmission_rpc_rejection(process_started=True,launch_failed=False,thread_reported=False,
+        native_thread_event=None,native_activity_observed=False,native_failures=failures,
+        technical_diagnostic=diagnostic)
+    # Only the explicit stage 1/2 refusal keeps its stop instead of becoming
+    # native_thread_changed; the common source and decision gates still apply.
+    assert refused is (stage<3)
+    source=dict(terminal_observed=False,native_failure=recovery.combine(failures),native_activity_observed=False,
+        thread_id=None,stop_reason='native_failure_event',cleanup='observed_group_cleaned',
+        technical_diagnostic=diagnostic)
+    assert recovery.recoverable_source(source) is (stage<3)
+    decision=decide(source)
+    assert (decision['action'] if stage<3 else decision['reason'])==expected
+    if stage<3:assert decision['startup_retry'] is False
+    assert recovery.recoverable_source(dict(source,stop_reason='native_thread_changed')) is False
+
+
 def stopped_process_facts(**changes):
     return {**dict(native_started=True, process_id=dict(pid=123, task_ref=dict(path='exact-original')),
         returncode=7, terminal_observed=False, native_failure=None, error=None, stop=None,

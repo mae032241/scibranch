@@ -114,6 +114,23 @@ def test_reentry_acquires_session_once_and_retained_validation_has_no_reads(tmp_
             settings=settings,source_session=saved['source_session'],accepted_anchor=intent['budget_slice'])
 
 
+@pytest.mark.parametrize('case',['omitted_with_outcome','forged_without_outcome','forged_with_outcome'])
+def test_reentry_entry_checks_pending_handoff_from_either_side(tmp_path,case):
+    from test_consultation_continuity import _unsubmitted_consultation_outcome
+    session=dict(thread_id='original-worker',path='/native/session',home='/native/home')
+    handoff=dict(version=1,requester_step=1,advice_step=2,mode='resume_requested',fallback_reason=None)
+    prior=tmp_path/'record';prior.mkdir()
+    original=dict(step=3,context_mode='same_context',session=session,
+        worker_continuation=None if case=='forged_with_outcome' else handoff)
+    if case!='forged_without_outcome':c.write(prior/'native-outcome.json',_unsubmitted_consultation_outcome(session))
+    intent=dict(step=3,attempt=1,continuation_kind='reentry',context_mode='same_session',session=session)
+    if case.startswith('forged'):intent['worker_continuation']=dict(handoff)
+    # Missing outcomes give no pending proof; neither side can silently pass.
+    with pytest.raises(ValueError,match='consultation handoff'):
+        continuation.validate_reentry(tmp_path,dict(step=3,role='W'),intent,prior,saved={},original=original,
+            settings={},source_session=session,accepted_anchor={})
+
+
 @pytest.mark.parametrize('closed',[False,True])
 def test_failed_outcome_missing_bill_uses_exact_reentry_proof_without_rewriting_source(tmp_path,monkeypatch,closed):
     root,record,target=stopped_same_boot(tmp_path,monkeypatch)
