@@ -535,7 +535,7 @@ def test_final_status_read_does_not_accept_busy_as_completion(entry, monkeypatch
 
 @pytest.mark.process_e2e
 @pytest.mark.skipif(sys.platform != 'linux', reason='Linux subreaper contract')
-@pytest.mark.parametrize('outcome, expected_reads', [('fresh', 2), ('busy', 3), ('error', 1)])
+@pytest.mark.parametrize('outcome, expected_reads', [('fresh', 4), ('busy', 4), ('error', 1)])
 def test_final_status_retries_only_busy_and_requires_fresh_delivery(
         entry, monkeypatch, tmp_path, outcome, expected_reads):
     agent, environment, events = _fake_agent(entry, monkeypatch, tmp_path)
@@ -552,7 +552,7 @@ def test_final_status_retries_only_busy_and_requires_fresh_delivery(
                 progress_reads.append(kwargs['timeout'])
                 return json.dumps(progress)
             final_reads.append(kwargs['timeout'])
-            if outcome != 'fresh' or len(final_reads) == 1:
+            if outcome != 'fresh' or len(final_reads) < expected_reads:
                 retained = json.loads((agent.private_root/'final-status.json').read_text())
                 assert retained == progress
                 assert context.n_input_tokens == 20

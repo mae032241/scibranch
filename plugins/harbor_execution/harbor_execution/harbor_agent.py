@@ -1094,7 +1094,7 @@ class SciDiscoveryHarborAgent(BaseAgent):
             if not isinstance(terminal, dict) or terminal.get("cleanup_confirmed") is not True:
                 raise RuntimeError("foreground host work did not finish with confirmed cleanup")
             final_status_deadline = time.monotonic() + transport_timeout(15)
-            for attempt in range(3):
+            for retry_delay in (.1, .3, .8, None):
                 remaining = final_status_deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError("final Harbor status read deadline reached")
@@ -1102,9 +1102,9 @@ class SciDiscoveryHarborAgent(BaseAgent):
                     status = await self._status(root, context, timeout=transport_timeout(remaining))
                     break
                 except _StatusBusy:
-                    if attempt == 2:
+                    if retry_delay is None:
                         raise
-                    await asyncio.sleep(transport_timeout(min(.1,
+                    await asyncio.sleep(transport_timeout(min(retry_delay,
                         max(0., final_status_deadline - time.monotonic()))))
             recovered_report=None
             if (deadline is not None and self._runner.returncode == 2
