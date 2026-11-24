@@ -1020,16 +1020,19 @@ def test_protected_final_backoff_uses_original_finite_window(recovery,monkeypatc
     scene.limits.update(seconds_remaining=0.,wall_deadline_bounded=True)
     settings=dict(resume_policy=dict(automatic_recovery=scene.policy),
         wall_deadline=dict(boot_id='fixture-boot',at_boottime=90.))
-    contracts.write(scene.root/'jobs/001.json',dict(step=1,role='A',final_only=True))
+    job=dict(step=1,role='A',final_only=True,task_view_version=contracts.TASK_VIEW_VERSION)
+    contracts.write(scene.root/'jobs/001.json',job)
     event=dict(kind='final_a_return',step=1,seq=1,boot_id='fixture-boot',at_boottime=100.,
         anchor=dict(limits=dict(max_seconds=window)))
     path=scene.root/'control-ledger/000001.json';contracts.write(path,event)
     marker=dict(seq=1,record=contracts.record_ref(path))
-    contracts.write(scene.record/'native-intent.json',dict(step=1,budget_slice=dict(final_return=marker)))
+    intent=dict(step=1,budget_slice=dict(final_return=marker))
+    contracts.write(scene.record/'native-intent.json',intent)
     monkeypatch.setattr(controller.configuration_updates,'for_step',lambda *_:settings)
     monkeypatch.setattr(budget,'final_a_return',lambda *args:event)
     monkeypatch.setattr(controller.continuation,'known_recovery_stop',lambda *args,**kwargs:known)
-    inventory=SimpleNamespace(policy=settings,native_outcome={})
+    inventory=contracts.CurrentInventory(scene.root,job,scene.record,0,[],{},
+        policy=settings,native_intent=intent,native_outcome={})
     if starts:
         controller._wait_automatic_recovery(scene.root,1,scene.decision,inventory=inventory)
         assert scene.sleeps==[1.,1.,1.] and len(scene.launches)==1

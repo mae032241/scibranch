@@ -93,7 +93,15 @@ def test_w_e_question_and_return_keep_the_exact_requester_original(tmp_path):
     route=controller._route(root,2,'W',request,worker,1,None)
     e=c.build_job(root,3,route.role,list(route.parents),instruction=route.instruction,evidence_return=route.evidence_return)
     ev=c.science_view(e,root)
-    assert RECIPE in ev['question'] and 'decision_context' not in ev
+    assert ev['consultation']==dict(purpose='worker_consultation',question=RECIPE,
+        requester='inputs/parents/002/conclusion.json',return_role='W')
+    assert RECIPE not in ev['question'] and 'decision_context' not in ev
+    assert {'inputs/parents/001/conclusion.json','inputs/parents/002/conclusion.json'} <= {
+        row['conclusion'] for row in ev['parents']}
+    requester=next(row for row in ev['parents'] if row['conclusion']=='inputs/parents/002/conclusion.json')
+    assert requester['scientific_result']==request['scientific_result']
+    prompt,_,_=native.render_scientific_request(e,ev,{},backend_name='codex',instruction_transport='prompt')
+    assert prompt.count(RECIPE)==1
     assert e['evidence_return']==dict(role='W',step=2)
     finish(root,3,'E',route.parents)
     returned=controller._route(root,3,'E',c.validate(c.workspace(root,3)),e,route.current_h,route.current_w)

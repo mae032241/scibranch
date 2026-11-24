@@ -100,7 +100,8 @@ def test_prepared_worker_task_keeps_namespace_and_selection_interface(tmp_path):
     job=c.build_job(root,1,'W',[])
     task=c.read(c.workspace(root,1)/'science-task.json')
     assert 'w001.m1' in task['mechanism_identity'] and 'w001.control_test' in task['mechanism_identity']
-    assert 'lineage.implementation_options' in task['stage_response']
+    assert 'lineage.implementation_options' in task['implementation_navigation']
+    assert c.IMPLEMENTATION_REUSE in task['stage_response']
     assert 'worker_consultation_action' not in job
 
 
