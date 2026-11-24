@@ -102,6 +102,36 @@ def test_direct_brief_deduplicates_navigation_and_keeps_distinct_evidence(monkey
     assert task==original
 
 
+@pytest.mark.parametrize('role',['W','A'])
+@pytest.mark.parametrize('result,summarized,summary_truncated,result_truncated',[
+    ('Measured result.\n\nThe control still fails on thin meshes.',True,False,False),
+    ('Measured result. The control still fails on thin meshes.',False,False,False),
+    ('Measured result.\n\nThe control still fails on thin meshes.',False,False,True),
+    ('Measured result.\n\nThe control still fails on thin meshes.',False,True,False),
+    ('A different measured result.\n\nThe control still fails on thin meshes.',False,False,False),
+])
+def test_direct_brief_omits_only_a_whole_repeated_parent_summary(monkeypatch,role,result,summarized,summary_truncated,result_truncated):
+    job,task=task_values()
+    job['role']=role
+    monkeypatch.setattr(c,'response_instructions',lambda job:{})
+    parent=dict(conclusion='inputs/parents/001/conclusion.json',summary='Measured result.',
+        scientific_result=result,limitations=['Only public controls were tested.'],
+        evidence=[dict(path='inputs/parents/001/artifacts/control.csv',size_bytes=12)])
+    if summary_truncated:parent['summary_truncated']=True
+    if result_truncated:parent['scientific_result_truncated']=True
+    task['parents']=[parent]
+    original=deepcopy(task)
+
+    rendered=native._direct_task_brief(job,task)['parents'][0]
+
+    assert ('summary' not in rendered)==summarized
+    if not summarized:assert rendered['summary']==parent['summary']
+    assert rendered['scientific_result']==result
+    assert rendered['limitations']==parent['limitations'] and rendered['evidence']==parent['evidence']
+    assert rendered['conclusion']==parent['conclusion']
+    assert task==original
+
+
 def test_worker_guidance_explains_how_to_edit_a_sealed_source_copy():
     text=guidance.ADVISORY_WORKER_FIRST['W']
     assert 'cp --no-preserve=mode' in text and 'chmod u+w on the working copy' in text

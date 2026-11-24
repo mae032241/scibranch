@@ -147,12 +147,18 @@ def test_execution_guidance_binds_real_launcher_and_supported_blocking_tool(back
     # PATH fallback keeps it only where no tool exists (known exception).
     assert ('launcher' in facts) is (tool is None)
     assert ('/task/work/.task-bin/exp' in prompt) is (tool is None)
-    if tool is not None:assert 'scid_experiment.exp' in prompt and '`exp` on PATH' in prompt
+    if tool is not None:
+        assert 'scid_experiment.exp' in prompt and '`exp` on PATH' not in prompt
     shell_wait=backend_name=='codex' and not blocking_tool
     for marker in ('exec_command','write_stdin','yield_time_ms:30000'):
         assert (marker in prompt) is shell_wait
-    assert '--wait-seconds 0' in prompt and 'original-call-id' not in prompt
-    assert 'output_preview' in prompt and 'output_dir' in prompt
+    # The bound bridge supplies wait options in optional help and actionable
+    # output/handoff instructions in each receipt, when they become relevant.
+    execution_text=prompt.split('\nExecution: ',1)[1]
+    for receipt_guidance in ('Default wait','--wait-seconds 0','output_preview','output_dir',
+            'handoff.action finalize_response','return_control means'):
+        assert receipt_guidance not in execution_text
+    assert 'original-call-id' not in prompt
     assert 'wait 10-30 seconds' not in prompt
     example,_=json.JSONDecoder().raw_decode(prompt.split('Example JSON: ',1)[1])
     ref=example['mechanism_ref']
@@ -160,6 +166,32 @@ def test_execution_guidance_binds_real_launcher_and_supported_blocking_tool(back
     assert set(example['experiment_question'])=={'question','change_criterion'}
     assert prompt.count('"declarations"')==1
     assert '--research work/research.json' in prompt and '--mechanism <mechanism_ref>' in prompt
+    assert prompt.index('Reuse an existing active mechanism')<prompt.index('For a new mechanism')
+
+
+@pytest.mark.parametrize('backend_name',['codex','pi'])
+def test_custom_same_turn_client_keeps_guidance_without_bound_bridge_receipts(backend_name):
+    from scidiscovery.research_loop import native
+    interface=_managed(1)['execution_interface']
+    prompt,_,_=native.render_scientific_request(_worker(1),{}, {},backend_name=backend_name,
+        instruction_transport='prompt',execution_interface=interface,managed_command=['custom'])
+    execution_text=prompt.split('\nExecution: ',1)[1]
+    assert 'Default wait' in execution_text and '--wait-seconds 0' in execution_text
+    assert 'output_preview' in execution_text and 'output_dir' in execution_text
+    assert 'handoff.action finalize_response' in execution_text and 'return_control means' in execution_text
+    assert 'exp query --call-id' not in prompt and 'exp resume --submission-ref' not in prompt
+
+
+@pytest.mark.parametrize('has_mechanism',[False,True])
+def test_first_correction_recipe_uses_only_its_frozen_mechanisms(has_mechanism):
+    from scidiscovery.research_loop import native
+    job=_worker(6,correction=True)
+    if not has_mechanism:job['search']['breadth']['mechanisms']=[]
+    prompt,_,_=native.render_scientific_request(job,{}, {},backend_name='codex',
+        instruction_transport='developer',**_managed(6))
+    assert 'Example JSON' not in prompt and '--research work/research.json' not in prompt
+    assert ('exp run --script code/<entry> --mechanism N' in prompt) is has_mechanism
+    assert ('Use retained evidence only' in prompt) is (not has_mechanism)
 
 
 @pytest.mark.parametrize('accepted',[True,False])

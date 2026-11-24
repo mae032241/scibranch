@@ -95,22 +95,6 @@ def _direct_task_brief(job, task):
                     if notes.get(key) is not None and notes.get(key)==facts.get(key):
                         notes.pop(key)
         brief['research_notes']=notes
-    parents=brief.get('parents')
-    if job.get('role') in {'A','W'} and isinstance(parents,list):
-        concise=[]
-        for parent in parents:
-            if not isinstance(parent,dict) or not isinstance(parent.get('conclusion'),str):
-                concise.append(parent)
-                continue
-            parent=dict(parent)
-            # The exact assigned conclusion is already the direct link.
-            if isinstance(parent.get('history_alias'),str):
-                parent.pop('history_alias')
-            if (isinstance(parent.get('summary'),str) and parent['summary']==parent.get('scientific_result')
-                    and not parent.get('summary_truncated') and not parent.get('scientific_result_truncated')):
-                parent.pop('summary')
-            concise.append(c._compact_model_view(parent))
-        brief['parents']=concise
     if isinstance(brief.get('lineage'),dict) and job.get('task_view_version')==c.TASK_VIEW_VERSION:
         # First-turn navigation is already linked in the structured fields.
         # Keep every assigned source in the frozen task and all evidence in reach.
@@ -626,7 +610,7 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             prompt+='\nExecution: '+json.dumps(tool_binding,ensure_ascii=False,separators=(',',':'))
         if not same_context:
             if managed_tool is not None:
-                prompt+=' Call scid_experiment.exp with the arguments after exp. `exp` on PATH accepts the same arguments.'
+                prompt+=' Call scid_experiment.exp directly.'
             elif managed_launcher is not None:
                 prompt+=(' `exp` is the task-bound executable on PATH. If a login shell resets PATH, use '
                     'the launcher path above with the same arguments.')
@@ -642,16 +626,21 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
                 ref=f'w{job["step"]:03d}.baseline'
                 example=dict(declarations=[dict(action='declare',mechanism_ref=ref,question='<mechanism question>')],
                     mechanism_ref=ref,experiment_question=dict(question='<what to learn>',change_criterion='<what changes your next step>'))
-                prompt+=(' For a new mechanism, write work/research.json and run '
+                prompt+=(' Reuse an existing active mechanism with '
+                    '`exp run --script code/<entry> --mechanism <mechanism_ref>`. '
+                    'For a new mechanism, write work/research.json and run '
                     '`exp run --script code/<entry> --research work/research.json`. Example JSON: '
                     +json.dumps(example,separators=(',',':'))
-                    +' Reuse with `--mechanism <mechanism_ref>`. To revise the question, pass --research with the same '
+                    +' To revise the question, pass --research with the same '
                     'mechanism_ref and experiment_question.')
             if bounded_client and not same_context:
-                from .worker_execution_bridge import CLIENT_WAIT_SECONDS
                 prompt+=' Group ready edits and validation in one shell call before running the experiment.'
-                prompt+=(f' Default wait {int(CLIENT_WAIT_SECONDS)}s. Use `--wait-seconds 0` only with submission receipts. '
-                    'Read output_preview first, then output_dir as needed.')
+                if not bridge_available:
+                    # The task-bound bridge's help and receipts supply these
+                    # details. Other clients may not carry that guidance.
+                    from .worker_execution_bridge import CLIENT_WAIT_SECONDS
+                    prompt+=(f' Default wait {int(CLIENT_WAIT_SECONDS)}s. Use `--wait-seconds 0` only with submission receipts. '
+                        'Read output_preview first, then output_dir as needed.')
                 if backend_name=='codex' and managed_tool is None:
                     prompt+=(' For Codex shell fallback use exec_command with yield_time_ms:30000 '
                         '(the supported outer maximum). In a compatible JavaScript tool wrapper, await the command '
@@ -698,6 +687,7 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             prompt+=' Use capabilities or describe when you need an option or error explained.'
     if (job['role']=='W' and not author and not output_repair
             and ('managed_execution_wait' in job or execution_interface is not None or intent.get('execution_wake'))
+            and not (execution_interface is not None and (managed_tool is not None or managed_launcher is not None))
             and (not same_context or continuation or intent.get('execution_wake')
                 or prior is not None and not execution_binding_unchanged)
             and not (prior is not None and execution_binding_unchanged and same_schema)):

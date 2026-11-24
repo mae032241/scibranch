@@ -1242,7 +1242,10 @@ def _task_parent(row, *, question=''):
             for key in ('question','change_criterion'))):
         # The frozen question already quotes this request verbatim; keep its kind.
         row['decision_request']=dict(decision=request.get('decision'),text_in='question')
-    if (isinstance(row.get('summary'),str) and row['summary']==row.get('scientific_result')
+    summary=row.get('summary')
+    result=row.get('scientific_result')
+    if (isinstance(summary,str) and isinstance(result,str)
+            and (summary==result or summary and result.startswith(summary+'\n\n'))
             and not row.get('summary_truncated') and not row.get('scientific_result_truncated')):
         row.pop('summary')
     return _compact_model_view(row)
