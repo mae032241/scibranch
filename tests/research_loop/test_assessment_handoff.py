@@ -73,8 +73,8 @@ def test_advice_declared_artifacts_are_reusable_but_work_scratch_is_not(scene):
         actual = originals.material_path(scene, materials[path])
         assert actual == author / 'artifacts' / Path(path).name
         assert actual.stat().st_mode & 0o777 == 0o400
-        assert any(argv[index:index + 3] == ['--ro-bind', str(actual), str(c.workspace(scene, 3) / path)]
-            for index in range(len(argv) - 2))
+    published = ['--ro-bind', str(author / 'artifacts'), str(c.workspace(scene, 3) / 'inputs/parents/002/artifacts')]
+    assert any(argv[index:index + 3] == published for index in range(len(argv) - 2))
     assert str(scratch) not in argv and str(author / 'work') not in argv
     # Advice cannot choose an implementation for W; W can explicitly select it.
     assert job.get('selected_inputs', []) == []
@@ -144,3 +144,138 @@ def test_selected_fork_retains_advice_declared_originals(scene):
     assert str(scratch) not in argv and str(author / 'work') not in argv
     assert not selected.get('execution_qualifications')
     c._validate_inputs(child, c.workspace(child, 3), selected)
+
+
+def reassessment_facts(*, version=2, linked=True):
+    """Frozen A2 -> W3 -> A4, with no inferred scientific candidate identity."""
+    sources, members = {}, {}
+    for step, role, parents in ((1, 'W', []), (2, 'A', [1]), (3, 'W', [1, 2])):
+        job = dict(step=step, role=role, research_strategy_version=3,
+            direct_refs=[dict(path=f'inputs/parents/{parent:03d}/conclusion.json') for parent in parents],
+            evidence_return=(dict(kind='delivery_review', step=1, corrections_used=0) if step == 2 else None))
+        payload = (dict(next_action='resume_research', scientific_result='A concrete retained finding.',
+            limitations=['Source-derived concern; no new A experiment.'], decision_request=dict(decision='mechanism',
+                question='Does the repair resolve the concrete gap?', change_criterion='Retain a decisive independent control.'))
+            if step == 2 else dict(stage_intent='decision'))
+        sources[step] = dict(job=job, payload=payload, seal_ref={'path': f'seal-{step}'}, seal={})
+        members[step] = dict(seal_ref=sources[step]['seal_ref'],
+            navigation={'path': f'nodes/goal/{step:03d}/index.json'})
+    if not linked:
+        sources[3]['job']['direct_refs'] = [dict(path='inputs/parents/001/conclusion.json')]
+    job = dict(step=4, role='A', instruction='Independent delivery assessment', research_strategy_version=3,
+        evidence_return=dict(kind='delivery_review', step=3, corrections_used=0),
+        direct_refs=[dict(path='inputs/parents/003/conclusion.json')],
+        history={'view': {'indexes': {'candidates': 'inputs/history/nodes/goal/003/index.json'}}})
+    if version is not None:
+        job['assessment_handoff_version'] = version
+    return job, sources, members
+
+
+def nominated_observation(facts, *, metric, size, parent=None, duplicate=False):
+    step = facts['job']['step']
+    call = f'call{step}'
+    identity = f'local-{step:03d}-{call}-001'
+    nomination = dict(mechanism_ref='mechanism.exact', candidate=identity)
+    payload = dict(facts['payload'], candidate_nominations=dict(
+        representatives=[nomination] * (2 if duplicate else 1), extras=[]))
+    facts['payload'] = payload
+    facts['control'] = (facts['job'], payload, facts['seal'], facts['seal_ref'])
+    declaration = dict(artifact='artifacts/candidate.tar')
+    candidate = dict(id=identity, evaluation_key='error/test-v1', metric=metric, direction='minimize',
+        evidence=[dict(name='candidate.tar', size_bytes=size, snapshot='/private/never-show')])
+    facts['assessment_observation'] = dict(candidates=[candidate], managed_calls=[dict(call_id=call,
+        scope=dict(step=step), execution=dict(result=dict(candidates=[declaration])))], contexts=(
+            [dict(candidate_id=identity, status='known_success',
+                parent=dict(status='declared', candidate_id=parent, source='sealed'))] if parent else []))
+    return identity
+
+
+def test_reassessment_keeps_prior_request_without_candidate_correspondence():
+    job, sources, members = reassessment_facts()
+    handoff = c._assessment_handoff(job, sources=sources, members=members, policy=None)
+    reassessment = handoff['reassessment']
+    assert reassessment['previous_a']['decision_request'] == sources[2]['payload']['decision_request']
+    assert reassessment['previous_a']['original'] == 'inputs/history/nodes/goal/002/science.json'
+    assert reassessment['comparison']['status'] == 'unknown'
+    assert reassessment['comparison']['current_candidates'] == job['history']['view']['indexes']['candidates']
+    assert 'not independent assessment proof' in reassessment['interpretation']
+    assert 'previous_a' not in handoff  # No raw original or old declared artifacts are added.
+    assert c._assessment_original(handoff, sources=sources) is None
+
+
+def test_retained_handoff_without_new_private_version_keeps_exact_old_view():
+    job, sources, members = reassessment_facts(version=None)
+    assert c._assessment_handoff(job, sources=sources, members=members, policy=None) == {
+        'current_w': 'inputs/parents/003/conclusion.json'}
+
+
+def test_reassessment_requires_frozen_direct_return_and_matching_seal():
+    job, sources, members = reassessment_facts(linked=False)
+    assert 'reassessment' not in c._assessment_handoff(job, sources=sources, members=members, policy=None)
+    sources[3]['job']['direct_refs'].append(dict(path='inputs/parents/002/conclusion.json'))
+    members[2]['seal_ref'] = {'path': 'another-seal'}
+    with pytest.raises(ValueError, match='exact frozen history'):
+        c._assessment_handoff(job, sources=sources, members=members, policy=None)
+
+
+def test_matching_nomination_and_filename_alone_do_not_claim_changes():
+    job, sources, members = reassessment_facts()
+    nominated_observation(sources[1], metric=1, size=100)
+    nominated_observation(sources[3], metric=0, size=200)
+    comparison = c._assessment_handoff(job, sources=sources, members=members, policy=None)['reassessment']['comparison']
+    assert comparison['status'] == 'unknown'
+    assert 'candidates' not in comparison
+
+
+def test_exact_nominated_parent_populates_metric_and_actual_artifact_changes():
+    job, sources, members = reassessment_facts()
+    parent = nominated_observation(sources[1], metric=1, size=100)
+    nominated_observation(sources[3], metric=0, size=200, parent=parent)
+    comparison = c._assessment_handoff(job, sources=sources, members=members, policy=None)['reassessment']['comparison']
+    assert comparison['status'] == 'available'
+    row, = comparison['candidates']
+    assert row['previous_candidate'] == 'W001-C001/artifacts/candidate.tar'
+    assert row['current_candidate'] == 'W003-C001/artifacts/candidate.tar'
+    assert row['changed_metric'] == dict(evaluation_key='error/test-v1', direction='minimize', previous=1, current=0)
+    assert row['changed_artifact']['previous_size_bytes'] == 100
+    assert row['changed_artifact']['current_size_bytes'] == 200
+    assert '/private/' not in str(comparison)
+    assert 'local-' not in str(comparison)
+
+
+@pytest.mark.parametrize('ambiguity', ['nomination', 'parent', 'candidate'])
+def test_ambiguous_comparison_remains_unknown(ambiguity):
+    job, sources, members = reassessment_facts()
+    parent = nominated_observation(sources[1], metric=1, size=100)
+    nominated_observation(sources[3], metric=0, size=200, parent=parent, duplicate=ambiguity == 'nomination')
+    observed = sources[3]['assessment_observation']
+    if ambiguity == 'parent':
+        observed['contexts'] *= 2
+    if ambiguity == 'candidate':
+        observed['candidates'] *= 2
+    assert c._assessment_handoff(job, sources=sources, members=members, policy=None)['reassessment']['comparison']['status'] == 'unknown'
+
+
+def test_equal_artifact_size_and_different_measurement_identity_remain_unknown():
+    job, sources, members = reassessment_facts()
+    parent = nominated_observation(sources[1], metric=1, size=100)
+    nominated_observation(sources[3], metric=0, size=100, parent=parent)
+    sources[3]['assessment_observation']['candidates'][0]['evaluation_key'] = 'another-test'
+    row, = c._assessment_handoff(job, sources=sources, members=members, policy=None)['reassessment']['comparison']['candidates']
+    assert row['artifact_status'] == row['metrics_status'] == 'unknown'
+    assert 'changed_metric' not in row and 'changed_artifact' not in row
+
+
+def test_reassessment_feedback_is_bounded_with_full_public_read_path():
+    job, sources, members = reassessment_facts()
+    payload = sources[2]['payload']
+    payload['scientific_result'] = 'A' * 10_000
+    payload['decision_request']['question'] = 'Q' * 10_000
+    payload['decision_request']['change_criterion'] = 'C' * 10_000
+    handoff = c._assessment_handoff(job, sources=sources, members=members, policy=None)
+    previous = handoff['reassessment']['previous_a']
+    assert previous['scientific_result_truncated']
+    assert previous['decision_request']['question_truncated']
+    assert previous['decision_request']['change_criterion_truncated']
+    assert len(str(handoff).encode()) < 4000
+    assert previous['original'].endswith('/002/science.json')

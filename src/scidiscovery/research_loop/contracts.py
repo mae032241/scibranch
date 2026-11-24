@@ -959,6 +959,178 @@ def _material_options(materials, *, sources):
     return options
 
 
+def _assessment_reassessment(job, current, *, sources, members):
+    """Follow frozen direct W returns; feedback never depends on candidate matching."""
+    if delivery_review.scope(job) != 'delivery_review' or current['role'] != 'W':
+        return None
+
+    def source(step):
+        facts = sources[step]
+        if members[step]['seal_ref'] != facts['seal_ref']:
+            raise ValueError('Assessment source is outside its exact frozen history')
+        return facts
+
+    worker = current
+    seen = set()
+    while worker['role'] == 'W' and len(seen) < 16:
+        if worker['step'] in seen or any(worker.get(key) for key in (
+                'purpose', 'formal_review', 'final_only', 'final_report',
+                'engineering_repair', 'author_correction', 'correction_request')):
+            return None
+        seen.add(worker['step'])
+        previous = worker['step'] - 1
+        if not any(ref['path'] == f'inputs/parents/{previous:03d}/conclusion.json'
+                for ref in worker.get('direct_refs', [])):
+            return None
+        facts = source(previous)
+        prior = facts['job']
+        if prior['role'] == 'W':
+            worker = prior
+            continue
+        bound = delivery_review.binding(prior)
+        if prior['role'] != 'A' or bound is None or bound['kind'] != 'delivery_review':
+            return None
+        if 'payload' not in facts:
+            raise KeyError(previous)
+        science = facts['payload']
+        action = science.get('next_action')
+        correction = delivery_review.binding(worker)
+        if (action == 'resume_research' and worker.get('evidence_return') is not None
+                or action == 'continue_w' and (bound['corrections_used'] != 0
+                    or correction != delivery_review.make('delivery_correction', previous, 1))
+                or action not in {'resume_research', 'continue_w'}):
+            return None
+        reviewed = source(bound['step'])
+        if 'payload' not in reviewed:
+            raise KeyError(bound['step'])
+        delivery_review.validate_parent(prior, sources)
+        if reviewed['job']['role'] != 'W':
+            return None  # No implicit candidate author through an A decision.
+        if not any(ref['path'] == f'inputs/parents/{bound["step"]:03d}/conclusion.json'
+                for ref in worker.get('direct_refs', [])):
+            return None
+        directory = str(Path(members[previous]['navigation']['path']).parent)
+        original = 'inputs/history/' + directory + '/science.json'
+        result = dict(previous_a=dict(step=previous, original=original, next_action=action),
+            interpretation='Prior A findings remain open questions. Current W repair claims are authored claims, not independent assessment proof.')
+        request = scientific_field(prior, science, 'decision_request')
+        if request is not None:
+            result['previous_a']['decision_request'] = dict(decision=request['decision'])
+            for key, capacity in (('question', 512), ('change_criterion', 768)):
+                text = request[key]
+                excerpt = text.encode()[:capacity].decode('utf-8', errors='ignore')
+                result['previous_a']['decision_request'][key] = excerpt
+                if excerpt != text:
+                    result['previous_a']['decision_request'][key + '_truncated'] = True
+        text = science.get('scientific_result')
+        if isinstance(text, str):
+            excerpt = text.encode()[:768].decode('utf-8', errors='ignore')
+            result['previous_a']['scientific_result'] = excerpt
+            if excerpt != text:
+                result['previous_a']['scientific_result_truncated'] = True
+        limitations, omitted = _whole_limitations(science.get('limitations', []), byte_limit=512)
+        result['previous_a'].update(limitations=limitations, limitations_omitted_count=omitted)
+        result['comparison'] = _assessment_comparison(job, reviewed, source(current['step']))
+        return result
+    return None
+
+
+def _assessment_comparison(job, before, after):
+    """Compare uniquely nominated entities using accepted observations only."""
+    from . import candidate_refs
+    result = dict(status='unknown', reason='No unique verifiable candidate correspondence.',
+        current_candidates=(job.get('history', {}).get('view', {}).get('indexes', {})).get('candidates'))
+
+    def nominations(facts):
+        declared = facts['payload'].get('candidate_nominations')
+        if not isinstance(declared, dict) or not declared.get('representatives'):
+            return {}
+        if 'control' not in facts:
+            raise KeyError(('assessment_control', facts['job']['step']))
+        rows = facts['control'][1].get('candidate_nominations', {}).get('representatives', [])
+        grouped = {}
+        for row in rows if isinstance(rows, list) else []:
+            if isinstance(row, dict) and isinstance(row.get('mechanism_ref'), str):
+                grouped.setdefault(row['mechanism_ref'], []).append(row.get('candidate'))
+        return {key: values[0] for key, values in grouped.items()
+            if len(values) == 1 and isinstance(values[0], str)}
+
+    old, new = nominations(before), nominations(after)
+    shared = sorted(old.keys() & new.keys())
+    if not shared:
+        return result
+
+    def observations(facts):
+        step = facts['job']['step']
+        if 'assessment_observation' not in facts:
+            raise KeyError(('assessment_observation', step))
+        observed = facts['assessment_observation'] or {}
+        try:
+            mapping = candidate_refs.references([dict(step=step, role='W', observation=observed)])
+        except ValueError:
+            mapping = {}  # Ambiguous optional comparison stays unknown.
+        return observed, mapping
+
+    old_observation, old_refs = observations(before)
+    new_observation, new_refs = observations(after)
+    old_rows = old_observation.get('candidates', [])
+    new_rows = new_observation.get('candidates', [])
+    comparisons = []
+    for mechanism in shared:
+        candidates = [[row for row in rows if row['id'] == identity]
+            for rows, identity in ((old_rows, old[mechanism]), (new_rows, new[mechanism]))]
+        if any(len(rows) != 1 for rows in candidates):
+            continue
+        previous, current = candidates[0][0], candidates[1][0]
+        if previous['id'] not in old_refs or current['id'] not in new_refs:
+            continue
+        relations = [context for context in new_observation.get('contexts', [])
+            if context.get('candidate_id') == current['id']
+                and (context.get('parent') or {}).get('status') == 'declared'
+                and (context.get('parent') or {}).get('candidate_id') == previous['id']
+                and (context.get('parent') or {}).get('source') == 'sealed'
+                and context.get('status') == 'known_success']
+        if previous['id'] != current['id'] and len(relations) != 1:
+            continue  # Shared mechanism or filename alone never establishes correspondence.
+        row = dict(mechanism_ref=mechanism, previous_candidate=old_refs[previous['id']],
+            current_candidate=new_refs[current['id']], metrics_status='unknown', artifact_status='unknown')
+        if (previous.get('evaluation_key') is not None
+                and previous.get('evaluation_key') == current.get('evaluation_key')
+                and previous.get('direction') == current.get('direction')
+                and type(previous.get('metric')) in (int, float)
+                and type(current.get('metric')) in (int, float)):
+            row['metrics_status'] = 'available'
+            if previous['metric'] != current['metric']:
+                row['changed_metric'] = dict(evaluation_key=previous['evaluation_key'],
+                    direction=current.get('direction'), previous=previous['metric'], current=current['metric'])
+        # The unique nominated candidate artifact is a typed entity slot. Different
+        # byte sizes prove changed bytes; equal sizes cannot establish equality.
+        artifacts = [[item for item in candidate.get('evidence', [])
+            if isinstance(item, dict) and isinstance(item.get('name'), str)
+                and type(item.get('size_bytes')) is int]
+            for candidate in (previous, current)]
+        if all(len(items) == 1 for items in artifacts):
+            prior_artifact, current_artifact = artifacts[0][0], artifacts[1][0]
+            if prior_artifact['size_bytes'] != current_artifact['size_bytes']:
+                row['artifact_status'] = 'changed'
+                row['changed_artifact'] = dict(previous_candidate=row['previous_candidate'],
+                    current_candidate=row['current_candidate'],
+                    previous_size_bytes=prior_artifact['size_bytes'],
+                    current_size_bytes=current_artifact['size_bytes'])
+        comparisons.append(row)
+    selected = []
+    for row in comparisons:
+        if (len(selected) < 2 and len(json.dumps([*selected, row], ensure_ascii=False).encode()) <= 2048):
+            selected.append(row)
+    if selected:
+        result.update(status='available', reason='Matched representative nominations by accepted candidate identity or declared parent.',
+            candidates=selected, omitted_count=len(comparisons)-len(selected))
+    elif comparisons:
+        result.update(reason='Comparison exceeds the bounded summary; read exact indexed originals.',
+            omitted_count=len(comparisons))
+    return result
+
+
 def _assessment_handoff(job, *, sources, members, policy):
     """Locate the prior decision through the exact W/H route, never recency."""
     if (job['role'] != 'A' or job.get('purpose') is not None or job.get('final_report')
@@ -981,6 +1153,11 @@ def _assessment_handoff(job, *, sources, members, policy):
     if (current is None or current.get('engineering_repair')
             or current.get('author_correction') or current.get('correction_request')):
         return None
+    if job.get('assessment_handoff_version') == 2:
+        reassessment = _assessment_reassessment(job, current, sources=sources, members=members)
+        if reassessment is not None:
+            return dict(current_w=f'inputs/parents/{current["step"]:03d}/conclusion.json',
+                reassessment=reassessment)
     view = {}
     for role in ('W', 'H'):
         refs = [ref['path'] for ref, parent in parents if parent['role'] == role]
@@ -1053,6 +1230,19 @@ def _load_assessment_handoff(root, job, *, base, head, sources, members, policy)
             return _assessment_handoff(job,sources=sources,members=members,policy=policy)
         except KeyError as error:
             step=error.args[0]
+            if (isinstance(step, tuple) and len(step) == 2
+                    and step[0] in {'assessment_control', 'assessment_observation'}):
+                kind, step = step
+                if type(step) is not int or not 0 < step < job['step'] or step not in sources:
+                    raise
+                if kind == 'assessment_control':
+                    if 'control' in sources[step]:raise
+                    handoff_state.source_facts_from_sealed(root, sources[step], head=head, resolve_choices=True)
+                else:
+                    if 'assessment_observation' in sources[step]:raise
+                    sources[step]['assessment_observation'] = handoff_state.observation_from_facts(
+                        root, sources[step], head=head)
+                continue
             if type(step) is not int or not 0 < step < job['step']:
                 raise
             if step not in sources:
@@ -2645,6 +2835,10 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
             audit_projection_version=audit_projection_version,adjacent_audit=job.get('candidate_audit'),
             worker_view_version=1,assessment_job=job if role=='A' else None,source_rows=parent_sources)
         options = []
+    if retained is None and role == 'A':
+        job['assessment_handoff_version'] = 2
+    elif retained is not None and 'assessment_handoff_version' in retained:
+        job['assessment_handoff_version'] = retained['assessment_handoff_version']
     if retained is not None:
         if 'assessment_handoff' in retained:
             job['assessment_handoff'] = retained['assessment_handoff']
