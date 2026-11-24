@@ -2697,7 +2697,7 @@ def cli_help(command=None):
                 'declarations defaults to []. Run: exp run --script code/<entry> --research work/research.json. '
                 'Declarations alone use exp research-declare --research work/research.json.',
             identity='New declare/merge IDs use the current W prefix wNNN. followed by an ASCII letter, '
-                'then ASCII letters, digits, underscore or hyphen. Examples below use W001; replace the prefix '
+                'then ASCII letters, digits, underscore or hyphen. Examples below use the w001. prefix; replace it '
                 'for the current W. revise/retire/resume use existing exact refs. merge retires its nonempty, distinct '
                 'existing predecessors. The run mechanism_ref must be active after declarations.',
             example=dict(declarations=[dict(action='declare',mechanism_ref='w001.m1',question='<mechanism question>')],
