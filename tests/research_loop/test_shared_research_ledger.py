@@ -78,11 +78,16 @@ def test_task_view_marker_selects_current_producer_and_diagnoses_unsupported_ver
     assert 'public_root' not in task
     if version is None:job.pop('task_view_version')
     else:job['task_view_version']=version
+    historical=dict(task,public_root=job['public_root']) if version is None else task
+    shared_input_views.validate_task_from_facts(job,historical)
     if version==c.TASK_VIEW_VERSION:
-        shared_input_views.validate_task_from_facts(job,task)
+        c.require_task_view_version(job)
     else:
         with pytest.raises(ValueError,match='Unsupported frozen scientific task view version'):
-            shared_input_views.validate_task_from_facts(job,dict(task,public_root=job['public_root']))
+            c.require_task_view_version(job)
+    invalid=task if version is None else dict(task,public_root=job['public_root'])
+    with pytest.raises(ValueError,match='changed its input binding'):
+        shared_input_views.validate_task_from_facts(job,invalid)
 
 
 @pytest.mark.parametrize('role',['H','W','A','E'])
