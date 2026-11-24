@@ -474,9 +474,9 @@ def response_instructions(job):
             'Continuation context: '+(context if isinstance(context,str) else json.dumps(context,ensure_ascii=False,separators=(',',':'))
                 if job.get('worker_fragment_policy') else 'unavailable')
             +'.'
-            +(' For decision or abandoning a direction, state the preferred candidate and intended use and decisive '
-                'comparisons with conditions and metrics. Preserve the strongest unresolved clue with exact '
-                'evidence; use its concrete gap as the consultation_question when asking direction advice.' if ordinary_research else ''))
+            +(' Decision deliverables: preferred candidate and intended use; decisive comparisons with conditions '
+                'and metrics; strongest unresolved clue with exact evidence and what would change your next step. '
+                'For direction advice, use that clue\'s concrete gap as consultation_question.' if ordinary_research else ''))
         from . import worker_research
         if worker_research.applicable(job):
             prefix=f'w{job["step"]:03d}.'
@@ -494,9 +494,10 @@ def response_instructions(job):
             'W chooses directions and methods. '
             'Give decision_request {decision: candidate|mechanism|compliance, question, change_criterion} with a nonblank question and change_criterion. '
             'The criterion states what would resolve the gap, show material progress, or change the next research step or supported candidate. '
-            'Before returning work, use available review time to check the highest-risk independent requirements '
-            'for the same candidate. Combine prioritized findings, feasible checks and material gaps in one request. '
-            'An empty eligible set prevents only new managed execution. '
+            +('Before returning work, use available review time to check the highest-risk independent requirements '
+              'for the same candidate. Combine prioritized findings, feasible checks and material gaps in one request. '
+              if guidance.DELIVERY_REVIEW_COVERAGE not in contract else '')
+            +'An empty eligible set prevents only new managed execution. '
             +('continue_w asks W, once only, for one bounded discriminating check within the existing correction scope '
               'that can settle a material uncertainty or explicitly determine the next candidate or research choice: give '
               'the same decision_request shape. A bounded check may address related doubts, read retained evidence and use '

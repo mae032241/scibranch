@@ -579,3 +579,40 @@ def test_final_reassessment_parent_carries_prior_final_request_and_result():
     assert view['decision_request']==request and view['limitations']==['Retained caveat']
     ordinary=c._parent_view(dict(job,evidence_return=None),ref,source=source)
     assert 'decision_request' not in ordinary and 'scientific_result' not in ordinary
+
+
+@pytest.mark.parametrize('backend_name',['codex','protocol'])
+@pytest.mark.parametrize('frozen_contract',['current','legacy','partial'])
+def test_review_coverage_has_one_owner_and_legacy_contracts_keep_route_guidance(backend_name,frozen_contract):
+    job=dict(role='A',step=2,handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,
+        advisory_scope_version=1,evidence_return=delivery_review.make('delivery_review',1,0),
+        native_role_instruction=guidance.ADVISORY_WORKER_FIRST['A'])
+    contract=guidance.role_contract(job)
+    if frozen_contract!='current':
+        contract=contract.replace(guidance.DELIVERY_REVIEW_COVERAGE,
+            'Inspect the highest-risk independent requirements. ' if frozen_contract=='partial' else '')
+    job['role_purpose_instruction']=contract
+    objective='inputs/global/objective.md'
+    job.update(goal_text='Verify the candidate.',global_materials=[dict(path=objective)])
+    task={**c.response_instructions(job),'global':dict(objective=objective)}
+    fallback='Before returning work, use available review time'
+    assert (fallback in task['delivery_selection'])==(frozen_contract!='current')
+    assert task['role_contract']==contract
+    transport='developer' if backend_name=='codex' else 'prompt'
+    prompt,instruction,_=native.render_scientific_request(job,task,{},backend_name=backend_name,
+        instruction_transport=transport)
+    rendered=instruction+'\n'+prompt if transport=='developer' else prompt
+    assert rendered.count('Do not stop at the first flaw')==(frozen_contract=='current')
+    assert rendered.count(fallback)==(frozen_contract!='current')
+    assert 'Combine prioritized findings' in rendered or 'Group demonstrated concerns by priority' in rendered
+
+
+def test_worker_stage_rule_keeps_response_deliverables_and_scoped_direction_question():
+    job=dict(role='W',step=1,research_strategy_version=3,advisory_scope_version=1)
+    stage=c.response_instructions(job)['stage_response']
+    for fact in ('preferred candidate and intended use','decisive comparisons with conditions and metrics',
+            'strongest unresolved clue with exact evidence','what would change your next step',
+            "that clue's concrete gap as consultation_question"):
+        assert fact in stage
+    assert 'For decision or abandoning a direction' not in stage
+    assert 'Before abandoning a direction' in guidance.ADVISORY_WORKER_FIRST['W']

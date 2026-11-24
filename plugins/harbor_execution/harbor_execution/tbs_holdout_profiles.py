@@ -17,13 +17,13 @@ HOLDOUT12_PROFILES = {
                 "control_forecast.npz",
             )}),
         )),
-        ("Execute Python entries with /usr/local/bin/python. Public inputs remain in "
+        ("The original Python runtime is /usr/local/bin/python. Public inputs remain in "
          "/app/data; the public executable specification is /app/simulator/four_state_solver.py "
          "and the checkpoint architecture is /app/model/architecture.py. No public inputs "
          "are copied to the host public directory. Nominate and deliver one TAR containing "
          "exactly model.json, forecast.npz, closure.pt, control.json and control_forecast.npz "
          "at the archive root. Their confirmed bytes go to the corresponding paths under "
-         "/app/submission. Python's standard-library tarfile can create the archive.\n"),
+         "/app/submission.\n"),
     ),
     "masked-spherical-remap": (
         MappingProxyType(dict(
@@ -35,14 +35,13 @@ HOLDOUT12_PROFILES = {
             }),
             bundle_roots=MappingProxyType({"submission": "/root/results/submission"}),
         )),
-        ("Execute Python entries with /usr/local/bin/python. The public source to repair "
+        ("The original Python runtime is /usr/local/bin/python. The public source to repair "
          "is /app/remap/remapper.py, public examples remain under /app/data/public_audit, "
          "and their public runner is /app/remap/audit.py. No public inputs are copied to "
          "the host public directory. Preserve the instruction's remapper.py command "
          "interface. Nominate and deliver one TAR with submission/remapper.py and any "
          "authored regular helper files under the single top-level directory submission/. "
-         "Confirmed files are published beneath /root/results/submission. Python's "
-         "standard-library tarfile can create the archive.\n"),
+         "Confirmed files are published beneath /root/results/submission.\n"),
     ),
     "reactor-safety-control": (
         MappingProxyType(dict(
@@ -53,14 +52,13 @@ HOLDOUT12_PROFILES = {
                 "controller.py", "design_report.json",
             )}),
         )),
-        ("Execute Python entries with /usr/local/bin/python. The public authoritative "
+        ("The original Python runtime is /usr/local/bin/python. The public authoritative "
          "materials remain at /app/spec/plant_model.md, /app/spec/plant_params.json, "
          "/app/spec/controller_api.md and /app/spec/scenarios_public.json. No public "
          "inputs are copied to the host public directory. Preserve the original "
          "controller interface and report schema. Nominate and deliver one TAR containing "
          "exactly controller.py and design_report.json at its root. Their confirmed bytes "
-         "go to /app/submission/controller.py and /app/submission/design_report.json. "
-         "Python's standard-library tarfile can create the archive.\n"),
+         "go to /app/submission/controller.py and /app/submission/design_report.json.\n"),
     ),
     "microarch-modeling": (
         MappingProxyType(dict(
@@ -68,7 +66,7 @@ HOLDOUT12_PROFILES = {
             public_files=(), artifact="/root/model.onnx", bundle=False,
             readable_delivery=True,
         )),
-        ("Execute Python entries with /usr/local/bin/python. Public inputs and contracts "
+        ("The original Python runtime is /usr/local/bin/python. Public inputs and contracts "
          "remain under /root/data, including /root/data/traces; the public artifact "
          "checker is /root/starter/check_model.py. No public inputs are copied to the "
          "host public directory. Nominate and deliver the retained self-contained "
@@ -85,15 +83,14 @@ HOLDOUT12_PROFILES = {
             }),
             bundle_roots=MappingProxyType({"waveguide_submission": "/app/waveguide_submission"}),
         )),
-        ("Execute Python entries with /usr/local/bin/python. The public schema placeholder "
+        ("The original Python runtime is /usr/local/bin/python. The public schema placeholder "
          "packet remains under /app/data. No public inputs are copied to the host public "
          "directory. Preserve solve_waveguide.py --data-dir <runtime-data-dir> --output "
          "<output-path>; the solver must read the supplied runtime directory. Nominate "
          "and deliver one TAR with waveguide_submission/solve_waveguide.py and any "
          "authored regular helpers or compiled backends under the single top-level "
          "directory waveguide_submission/. Confirmed files are published beneath "
-         "/app/waveguide_submission. Include every helper needed in the clean runtime. "
-         "Python's standard-library tarfile can create the archive.\n"),
+         "/app/waveguide_submission. Include every helper needed in the clean runtime.\n"),
     ),
     "regularized-game-proof": (
         MappingProxyType(dict(
@@ -138,13 +135,12 @@ HOLDOUT12_PROFILES = {
                 "mechanisms.json", "predictions.csv",
             )}),
         )),
-        ("Execute Python entries with /usr/bin/python3. The public material datasets "
+        ("The original Python runtime is /usr/bin/python3. The public material datasets "
          "remain under /app/data/material_01 through /app/data/material_18. No public "
          "inputs are copied to the host public directory. Nominate and deliver one TAR "
          "containing exactly mechanisms.json and predictions.csv at its root. Their "
          "exact confirmed bytes go to /app/results/mechanisms.json and "
-         "/app/results/predictions.csv. Python's standard-library tarfile can create "
-         "the archive. Preserve the original output schemas.\n"),
+         "/app/results/predictions.csv. Preserve the original output schemas.\n"),
     ),
     "variable-star-vetting": (
         MappingProxyType(dict(
@@ -152,8 +148,7 @@ HOLDOUT12_PROFILES = {
             public_files=(), artifact="/root/results/output.csv", bundle=False,
             readable_delivery=True,
         )),
-        ("Execute Python entries with /opt/venv/bin/python to use the original installed "
-         "environment. The public light curves remain at /root/data/target_1.csv "
+        ("The original Python runtime is /opt/venv/bin/python in the original installed environment. The public light curves remain at /root/data/target_1.csv "
          "through /root/data/target_100.csv. No public inputs are copied to the host "
          "public directory. Nominate and deliver the retained output.csv file itself. "
          "Its exact confirmed bytes go to /root/results/output.csv. Preserve the "
@@ -165,7 +160,7 @@ HOLDOUT12_PROFILES = {
             public_files=(), artifact="/workspace/output/results.csv", bundle=False,
             readable_delivery=True,
         )),
-        ("Execute Python entries with /usr/local/bin/python. Public measured curves "
+        ("The original Python runtime is /usr/local/bin/python. Public measured curves "
          "remain under /workspace/data/curves and the public metadata remains at "
          "/workspace/data/indenters.json and /workspace/data/metadata.json. No public "
          "inputs are copied to the host public directory. Nominate and deliver the "
@@ -184,8 +179,8 @@ HOLDOUT12_PROFILES = {
             bundle_roots=MappingProxyType({"solver": "/app/solver"}),
             bundle_exclude=("solver/beta_field3d.py", "solver/geom3d.py"),
         )),
-        ("Execute Python entries with /usr/local/bin/python, using only the original "
-         "task's permitted NumPy and standard-library interfaces. The public solver "
+        ("The original Python runtime is /usr/local/bin/python. The original "
+         "task permits only its declared NumPy and standard-library interfaces. The public solver "
          "remains at /app/solver/amr_poisson3d.py; /app/solver/beta_field3d.py and "
          "/app/solver/geom3d.py are immutable authoritative inputs. No public inputs "
          "are copied to the host public directory. Preserve the original solver's "

@@ -658,12 +658,12 @@ def delta_guidance(identity, *, text='Exact user advice.', scope='research', rev
         target='global',effective_step=1)
 
 
-def render_delta(job, requester, *, received=(), intent=None, binding=True):
+def render_delta(job, requester, *, received=(), intent=None, binding=True, response=True):
     intent=intent or dict(context_mode='same_context',worker_continuation=dict(
         mode='resume_requested',requester_step=requester['step'],advice_step=job['step']-1))
     return native.render_scientific_request(job,dict(c.response_instructions(job)),intent,
         backend_name='codex',instruction_transport='developer',requester_job=requester,
-        delivered_guidance=received,execution_binding_unchanged=binding)
+        delivered_guidance=received,execution_binding_unchanged=binding,response_rules_delivered=response)
 
 
 def test_same_thread_worker_rules_reuse_static_stage_and_field_menu_with_new_ids():
@@ -800,6 +800,109 @@ def test_execution_reuse_requires_actual_delivered_calibration_and_preserves_too
         assert not native._delivered_execution_binding_unchanged(third,first,outcome,session,turn_input.digest(changed))
     third['configuration_revision']=dict(revision=2)
     assert not native._delivered_execution_binding_unchanged(third,first,outcome,session,digest)
+
+
+def _response_delivery(job, *, requester=None, intent=None, proven=False, execution=False, task=None):
+    """Render once, retaining only the private owner's response delivery receipt."""
+    intent=dict(context_mode='same_context') if intent is None else intent
+    receipt={}
+    prompt,instruction,schema=native.render_scientific_request(job,
+        c.response_instructions(job) if task is None else task,intent,
+        backend_name='codex',instruction_transport='developer',requester_job=requester,
+        execution_binding_unchanged=execution,response_rules_delivered=proven,
+        response_delivery=receipt,
+        execution_interface=dict(capabilities=dict(query=True),result_protocol='changed-v2'),
+        managed_command=['exp'],managed_tool=dict(name='changed-exp'))
+    return prompt,instruction,schema,receipt
+
+
+def test_independent_response_receipt_keeps_changed_execution_binding_visible_and_chains_delta():
+    first=delta_worker(1);third=delta_worker(3);fifth=delta_worker(5)
+    prompt,_,_,receipt=_response_delivery(first)
+    assert '"stage_response":' in prompt and 'Required: ' in prompt
+    assert 'request_response_binding_sha256' in receipt
+    source=dict(native_started=True,native_activity_observed=True,thread_id='exact',**receipt)
+    session=dict(thread_id='exact')
+    assert native._delivered_response_rules(first,source,session,intent={})
+    prompt,_,_,next_receipt=_response_delivery(third,requester=first,proven=True)
+    assert '"stage_response":' not in prompt and 'Required: ' not in prompt
+    assert '"mechanism_identity":' in prompt and 'w003.' in prompt
+    assert 'Execution: ' in prompt and 'changed-exp' in prompt and 'changed-v2' in prompt
+    assert not native._delivered_execution_binding_unchanged(third,first,source,session,'changed')
+    assert next_receipt and next_receipt!=receipt
+    source=dict(source,**next_receipt)
+    assert native._delivered_response_rules(third,source,session,intent={})
+    prompt,_,_,last_receipt=_response_delivery(fifth,requester=third,proven=True)
+    assert '"stage_response":' not in prompt and 'Required: ' not in prompt and last_receipt
+
+
+def test_response_receipt_requires_observed_exact_thread_and_full_prior_contract():
+    job=delta_worker(1)
+    _,_,_,receipt=_response_delivery(job)
+    outcome=dict(native_started=True,native_activity_observed=True,thread_id='exact',**receipt)
+    session=dict(thread_id='exact')
+    assert native._delivered_response_rules(job,outcome,session,intent={})
+    terminal=dict(outcome,native_activity_observed=False,terminal_observed=True)
+    assert native._delivered_response_rules(job,terminal,session,intent={})
+    for change in (dict(native_started=False),dict(native_activity_observed=False),
+            dict(thread_id='foreign'),dict(request_response_binding_sha256=None),
+            dict(request_response_binding_sha256='0'*64),
+            dict(technical_diagnostic=dict(original_call_state='not_submitted'))):
+        assert not native._delivered_response_rules(job,dict(outcome,**change),session,intent={})
+    changed=dict(job,step=9)
+    assert not native._delivered_response_rules(changed,outcome,session,intent={})
+    for intent in (dict(output_repair={}),dict(work_repair={}),dict(continuation_kind='author_closeout'),
+            dict(author_closeout={})):
+        assert not native._delivered_response_rules(job,outcome,session,intent=intent)
+    assert native._response_request_binding(job,{},author=True) is None
+    assert native._response_request_binding(job,{},final_return=True) is None
+
+
+def test_execution_receipt_alone_cannot_attest_response_rules():
+    first=delta_worker(1);third=delta_worker(3)
+    prompt,_,_,receipt=_response_delivery(third,requester=first,execution=True)
+    assert '"stage_response":' in prompt and '"role_contract":' in prompt and 'Required: ' in prompt
+    assert receipt  # This full fallback now establishes an independent receipt.
+    source=dict(native_started=True,native_activity_observed=True,thread_id='exact',
+        request_execution_binding_sha256='modern-execution-calibration')
+    assert not native._delivered_response_rules(first,source,dict(thread_id='exact'),intent={})
+
+
+def test_response_receipt_does_not_claim_task_file_rules_were_rendered():
+    job=delta_worker(1)
+    prompt,_,_,receipt=_response_delivery(job,intent={})
+    assert 'Read science-task.json' in prompt and 'Required: ' in prompt
+    assert receipt=={}
+    task=dict(c.response_instructions(job),**{'global':dict(objective=job['global_materials'][0]['path'])})
+    prompt,_,_,receipt=_response_delivery(job,intent={},task=task)
+    assert '"stage_response":' in prompt and 'Required: ' in prompt and receipt
+
+
+@pytest.mark.parametrize('kind',['output_repair','work_repair'])
+def test_repair_turn_renders_full_rules_menu_without_attesting_ordinary_delivery(kind):
+    first=delta_worker(1);third=delta_worker(3)
+    intent=dict(context_mode='same_context',**{kind:dict(code='fixture',diagnostic='Exact gap.')})
+    prompt,_,_,receipt=_response_delivery(third,requester=first,intent=intent,proven=True,execution=True)
+    assert '"stage_response":' in prompt and '"role_contract":' in prompt and 'Required: ' in prompt
+    assert receipt=={}
+
+
+def test_response_scope_and_schema_transitions_render_full_menu_despite_prior_receipt(monkeypatch):
+    first=delta_worker(1);third=delta_worker(3,correction=True)
+    prompt,_,_,receipt=_response_delivery(third,requester=first,proven=True,execution=True)
+    assert '"stage_response":' in prompt and 'Required: ' in prompt and receipt=={}
+    original_schema=c.result_schema
+    def changed_schema(role,protocol,selection,**options):
+        schema=original_schema(role,protocol,selection,**options)
+        if selection:
+            schema=dict(schema,properties=dict(schema['properties'],new_exact_field=dict(type='string')),
+                required=[*schema['required'],'new_exact_field'])
+        return schema
+    monkeypatch.setattr(c,'result_schema',changed_schema)
+    third=delta_worker(3);third['selection']={}
+    prompt,_,_,receipt=_response_delivery(third,requester=first,proven=True,execution=True)
+    assert '"stage_response":' in prompt and 'Required: ' in prompt and 'new_exact_field' in prompt
+    assert receipt
 
 
 def test_same_thread_inline_update_content_has_one_total_ceiling():
@@ -988,11 +1091,12 @@ def test_recovery_request_delivers_initial_consultation_only_with_non_submission
     prompt,_,_=native.render_scientific_request(job,task,intent,
         backend_name='codex',instruction_transport='developer',remaining={},
         execution_interface=dict(capabilities={},result_protocol='local-result-v1'),managed_command=['exp'],
-        requester_job=None if pending else job,execution_binding_unchanged=not pending)
+        requester_job=None if pending else job,execution_binding_unchanged=not pending,
+        response_rules_delivered=not pending)
     assert ('Retained original A advice.' in prompt)==pending
     assert ('Exact delivery question.' in prompt)==pending
-    assert ('"stage_response":' in prompt)==pending
-    assert ('"role_contract":' in prompt)==pending
+    assert ('"stage_response":' in prompt)==(pending or action=='continue_w')
+    assert ('"role_contract":' in prompt)==(pending or action=='continue_w')
     if action=='continue_w':
         assert ('"frozen_mechanisms":[{"number":4,"mechanism_ref":"w001.retained"}]' in prompt)==pending
 

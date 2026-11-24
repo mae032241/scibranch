@@ -45,14 +45,14 @@ CONTRACTS = {
 # Pinned original task shapes with the current shared Harbor navigation.
 # repr also preserves tuple/list distinctions and exact navigation whitespace.
 TASK_CONTRACT_SHA256 = {
-    'symbolic-regression': 'f8478ab6a0b24bcafe582108ffd921cd8525b167e66aff13ef20fc731508e45e',
-    'highdim-mediation-debiasing': 'd664b6335eef59c37b0a1e97ae96fff9694cfaa26dfb998cb9714fd8fa83386e',
-    'small-area-equivalence': 'fcd7e3f9facaf7c7f6fa8b72dfd2d1c239a4d890d16996b63b6a0f8c8c1eb3e4',
-    'diag-chipseq': '80c5dc5895e4aff4b9a97252f309a29bce0f6d7360dd7c7bf8f5ca1dd7ecd592',
-    'genomic-model-ranking': 'f54758278df75083088eb1a84aa9848425e390035459ffd1a6e190bbeb257d2d',
-    'eeg-erp-recovery': 'cceb8e0e062245abcae991c671f246a53fef43fe1c147a6e13209135ab8867c8',
-    'ode-law-discovery': '81552ac2228b1f06ce139f28594f46849c7be8a19d59ff5e00ab9410fbbb0a4b',
-    'xrd-multiphase-qpa': '52f411a01fc821e75c96d90a4bd81957989928f7b024f9c530d073bafb3291d9',
+    'symbolic-regression': '4fa947b55f7a52d8704365127a9917da997c45beebf11e2f4c816ab7b96fc8b0',
+    'highdim-mediation-debiasing': 'abbd2b7e559f3985aeda3afd6e38b63154c656cd1a838d59fe95d991abd148e0',
+    'small-area-equivalence': 'dc1c99debc158fd52695d69c3aa48be34034146ade56d6b4690f6200e8a68fbe',
+    'diag-chipseq': '4669d1f34ffb924f0e55fc28e88cd7cae61657208957d7bc9c98aaaffa73531e',
+    'genomic-model-ranking': 'c1e22c83f5f782b50b51d4e87cdc10f2d96ccf765c818eb1581bb67cbeef52f6',
+    'eeg-erp-recovery': 'e1da589e319ff199c95cd5e03d482be523c0d26434e840344afa3b16f394b568',
+    'ode-law-discovery': '4eac2ed76067130d1f6e0a88eebc75f9a04fe7bffb8e7a610404ae66ca5a0841',
+    'xrd-multiphase-qpa': 'b7451596db4372df9e3ce26b9ffff138c6127fbef818a51db54b37f69ab11482',
 }
 
 

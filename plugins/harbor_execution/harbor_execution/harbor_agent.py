@@ -90,12 +90,10 @@ async def _await_boottime(awaitable, cutoff):
         raise
 
 
-# Shared task facts belong here; the native W execution pane supplies the CLI tutorial.
+# Shared task facts belong here. W's standing rules and the executor capability
+# supply working-directory, frozen-code and optional-result instructions.
 _TASK_NAVIGATION_COMMON = ("Absolute task paths refer to the original scientific container. "
     "The host public files are the named originals. "
-    "Experiments run in a separate scratch work/ directory. Keep intermediate code and outputs there. "
-    "Frozen authored siblings are in the entry's code directory. "
-    "The optional artifacts/result.json declares retained observations and files. "
     "Leave final task artifact paths untouched during experiments. Confirmed delivery publishes them. ")
 
 
@@ -106,7 +104,7 @@ _TASK_PROFILES = MappingProxyType({
             public_files=(("/app/regressor.py", "regressor.py"),),
             artifact="/app/regressor.py", bundle=False)),
         ("The public regressor.py is /app/regressor.py; training data remains at "
-            "/app/training_data.npz. Execute Python entries. Nominate and deliver the retained "
+            "/app/training_data.npz. The original runtime is Python. Nominate and deliver the retained "
             "regressor.py itself as the artifact. Its exact confirmed bytes go to /app/regressor.py.\n"),
     ),
     "highdim-mediation-debiasing": (
@@ -130,12 +128,12 @@ _TASK_PROFILES = MappingProxyType({
             public_files=tuple(("/root/" + name, name) for name in
                 ("draw_contract.py", "task_contract.json", "validate_submission.py")),
             artifact="/app/small_area_submission", bundle=True)),
-        ("Execute Python entries. Public task_contract.json, draw_contract.py and "
+        ("The original runtime is Python. Public task_contract.json, draw_contract.py and "
             "validate_submission.py are exact originals under /root. Development populations remain "
             "under /root/development. Nominate and deliver one TAR artifact whose only top-level "
             "directory is small_area_submission/, containing solve.py and any authored bundled "
             "resources. Confirmed regular files are published under /app/small_area_submission. "
-            "Python's standard-library tarfile can create it. Do not put task_contract.json or draw_contract.py in the TAR: their original container "
+            "Do not put task_contract.json or draw_contract.py in the TAR: their original container "
             "bytes remain untouched and Harbor collects them under the original task contract.\n"),
     ),
     "diag-chipseq": (
@@ -143,7 +141,7 @@ _TASK_PROFILES = MappingProxyType({
             public_files=(), artifact="/app/output", bundle=True,
             bundle_files=MappingProxyType({name: "/app/output/" + name for name in
                 ("sample_qc.tsv", "experiment_summary.tsv", "peak_effects.tsv")}))),
-        ("Execute Python entries; the original environment also provides R, which authored "
+        ("The original runtime is Python; the original environment also provides R, which authored "
             "Python code may invoke as a subprocess. Public inputs remain at /app/data/sample_metadata.tsv, "
             "/app/data/host_ip_counts.tsv, /app/data/spikein_ip_counts.tsv, "
             "/app/data/input_reference_counts.tsv, /app/data/input_reference_region_counts.tsv and "
@@ -158,7 +156,7 @@ _TASK_PROFILES = MappingProxyType({
             public_files=(), artifact="/app/submission", bundle=True,
             bundle_files=MappingProxyType({name: "/app/submission/" + name for name in
                 ("predictions.csv", "model_ranking.json", "predict.py")}))),
-        ("Execute Python entries. Public inputs remain at /app/data/examples.csv, "
+        ("The original runtime is Python. Public inputs remain at /app/data/examples.csv, "
             "/app/data/candidate_scores.csv and /app/data/baseline_evaluation.csv. No public inputs are "
             "copied to the host public directory. Nominate and deliver one TAR artifact containing exactly "
             "the regular files predictions.csv, model_ranking.json and predict.py at the archive root. "
@@ -172,7 +170,7 @@ _TASK_PROFILES = MappingProxyType({
             artifact="/app/results", bundle=True,
             bundle_files=MappingProxyType({name: "/app/results/" + name for name in
                 ("erp_features.csv", "erp_waveforms.csv", "qc_report.json")}))),
-        ("Execute Python entries. Public inputs remain at /app/data/eeg.npy, "
+        ("The original runtime is Python. Public inputs remain at /app/data/eeg.npy, "
             "/app/data/stimulus_trigger.npy, /app/data/events.tsv, /app/data/channels.tsv, "
             "/app/data/metadata.json and /app/data/dev_reference_features.csv. The host metadata.json "
             "is an exact copy of /app/data/metadata.json; the other inputs stay in the container. "
@@ -188,7 +186,7 @@ _TASK_PROFILES = MappingProxyType({
             artifact="/results", bundle=True,
             bundle_files=MappingProxyType({name: "/results/" + name for name in
                 ("equations.json", "predictions.csv", "report.md")}))),
-        ("Execute Python entries with /usr/bin/python3. Public inputs remain at /data/train_trajectories.csv, "
+        ("The original Python runtime is /usr/bin/python3. Public inputs remain at /data/train_trajectories.csv, "
             "/data/validation_trajectories.csv, /data/test_initial_conditions.csv, /data/metadata.json, "
             "/data/grammar.json and /data/check_submission.py. Host metadata.json, grammar.json and "
             "check_submission.py are exact copies of those original /data files; trajectories stay in the "
@@ -202,7 +200,7 @@ _TASK_PROFILES = MappingProxyType({
             public_files=tuple(("/workspace/data/" + name, name) for name in
                 ("grain_size_um.json", "internal_standard.json", "instrument.json", "xrf.json")),
             artifact="/workspace/output/results.csv", bundle=False)),
-        ("Execute Python entries. Public inputs remain under /workspace/data/patterns/ "
+        ("The original runtime is Python. Public inputs remain under /workspace/data/patterns/ "
             "and /workspace/data/cifs/, and at /workspace/data/grain_size_um.json, "
             "/workspace/data/internal_standard.json, /workspace/data/instrument.json and "
             "/workspace/data/xrf.json. Host grain_size_um.json, internal_standard.json, instrument.json "

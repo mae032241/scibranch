@@ -426,6 +426,29 @@ def _delivered_execution_binding_unchanged(job, requester, outcome, session, dig
              'managed_execution_wait','native_role_instruction')))
 
 
+def _response_request_binding(job, intent, *, author=False, final_return=False):
+    """Full ordinary-W response contract, independent of execution registration."""
+    from . import budget_notice, contracts as c, delivery_review
+    if (not budget_notice.ordinary_worker(job,intent,author=author,final_return=final_return)
+            or intent.get('output_repair') is not None or intent.get('work_repair') is not None):
+        return None
+    return dict(version=1,role=job['role'],scope=delivery_review.scope(job),
+        rules=c.response_instructions(job),schema=c.result_schema(job['role'],
+            job.get('handoff_protocol',c.HANDOFF_PROTOCOL),'selection' in job,**c.response_options(job)))
+
+
+def _delivered_response_rules(requester, outcome, session, *, intent):
+    """Only this ordinary turn's observed delivery can attest its full contract."""
+    from . import turn_input
+    binding=_response_request_binding(requester,intent)
+    return (binding is not None
+        and outcome.get('native_started') is True
+        and (outcome.get('native_activity_observed') is True or outcome.get('terminal_observed') is True)
+        and (outcome.get('technical_diagnostic') or {}).get('original_call_state')!='not_submitted'
+        and outcome.get('thread_id')==session['thread_id']
+        and outcome.get('request_response_binding_sha256')==turn_input.digest(binding))
+
+
 def _identified_guidance_view(job, view):
     """Enrich this prompt only; historical frozen task projections stay exact."""
     if not isinstance(view,dict) or not isinstance(view.get('statements'),list):return view
@@ -446,12 +469,13 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
         author=None, final_return=False, wake_results=None, resume_session_accepted=None,
         managed_launcher=None, managed_tool=None, retained_instruction=None,
         requester_job=None, delivered_guidance=None, execution_binding_unchanged=False,
-        requester_facts_delivered=None):
+        requester_facts_delivered=None, response_rules_delivered=False, response_delivery=None):
     """Pure rendering of the complete request; no later response-format appends.
 
     Static conventions and rules fixed for the whole native thread go to the
     instruction channel once; the user turn carries only task facts and changes.
     """
+    if response_delivery is not None:response_delivery.clear()
     from . import budget_notice, contracts as c, delivery_review
     ordinary_w=budget_notice.ordinary_worker(job,intent,author=bool(author),final_return=final_return)
     formal=bool(job.get('formal_review'))
@@ -470,7 +494,7 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             'selection' in value,**c.response_options(value))
     same_schema=(prior is not None and delivery_review.scope(prior)==delivery_review.scope(job)
         and schema_for_job(prior)==schema_for_job(job)
-        and execution_binding_unchanged)
+        and ordinary_w and not repairs and response_rules_delivered)
     first_delivery_correction=(job.get('worker_continuity_version')==2 and job['role']=='W'
         and delivery_review.scope(job)=='delivery_correction'
         and (not same_context or continuation))
@@ -523,6 +547,7 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             if additions:
                 text+='\nAppend task rules:\n'+'\n'.join(key+': '+value for key,value in additions.items())
             return text
+        full_rules_rendered=not additions and replacements==rules
         menu=backends.renderer(backend_name).response_guidance(schema)
         retained=(codex_thread and same_context and not continuation and (
             author and retained_instruction==AUTHOR_THREAD_INSTRUCTION
@@ -543,6 +568,7 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             additions={key:strip(value) for key,value in additions.items() if strip(value)}
         if moved:replacements={};additions={}
         format_rule=rule_text(replacements,additions)
+        menu_rendered=not codex_thread or moved
         if codex_thread:
             if retained:instruction=retained_instruction
             else:
@@ -556,9 +582,18 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             if not moved and (retained or author or repairs or not same_context
                     or (not same_schema and (format_rule or continuation))):
                 format_rule+=menu
+                menu_rendered=True
         else:
             instruction+=('\n'+REQUEST_CONVENTIONS+('\n'+c.W_STANDING_RULES if w_standing else '')
                 +('\n'+format_rule if format_rule else '')+menu)
+        # A full receipt is minted only for text rendered on this turn, or a
+        # delta whose unchanged rules and schema have independent delivery proof.
+        # Narrow repair/author turns never carry ordinary response delivery on.
+        if response_delivery is not None and (same_schema or full_rules_rendered and menu_rendered):
+            binding=_response_request_binding(job,intent,author=bool(author),final_return=final_return)
+            if binding is not None:
+                from . import turn_input
+                response_delivery['request_response_binding_sha256']=turn_input.digest(binding)
         prompt=('Use the author-closeout facts below.' if author else
             'Continue from the existing task and the updates below.' if same_context else
             'Work from the task below and its linked originals.'
@@ -1180,6 +1215,7 @@ def run_native(root: Path, step: int, attempt=0):
     backend = backend.for_job(job)
     notice_channel=backend.initial_notice(namespace_launcher)
     notice_helper=None
+    operator_source_intent=None
     resume_position = None
     resume_session=None
     consultation_context=None
@@ -1221,8 +1257,9 @@ def run_native(root: Path, step: int, attempt=0):
             accepted=accepted_budget.native_attempt(root,step,record)
             if accepted is None:raise ValueError('Operator continuation has no accepted budget original')
             accepted_intent=accepted['intent']
+        operator_source_intent=origin_intent if attempt==1 else read(_contracts.regular(prior/'native-intent.json'))
         continuation.validate_operator_resume(root,step,intent,prior,
-            source=read(_contracts.regular(prior/'native-intent.json')),
+            source=operator_source_intent,
             outcome=read(_contracts.regular(prior/'native-outcome.json')),
             interrupt=read(_contracts.regular(prior/'interrupt.request')),
             saved_checkpoint=(continuation.stopped_checkpoint(prior)
@@ -1375,6 +1412,7 @@ def run_native(root: Path, step: int, attempt=0):
     request_execution_binding_sha256=turn_input.digest(_execution_request_binding(job,intent,interface,
         command,managed_launcher,managed_tool,author=is_author))
     requester_job=None;requester_outcome=None;delivered_guidance=[];execution_binding_unchanged=False
+    response_rules_delivered=False
     if resume_session is not None and job['role']=='W' and not is_author:
         binding=job.get('worker_continuation') if intent.get('worker_continuation') else None
         if binding is not None:
@@ -1394,12 +1432,22 @@ def run_native(root: Path, step: int, attempt=0):
                 guidance_current,_=user_guidance.load_binding_facts(root,retained=None)
                 delivered_guidance=turn_input.delivered_guidance(root,guidance_current,
                     requester_step=requester_job['step'],task_ref=requester_ref,session=resume_session)
+            if isinstance(requester_outcome.get('request_response_binding_sha256'),str):
+                # Acquire the exact attesting intent once; a repair or author
+                # turn cannot stand in for the original ordinary response menu.
+                requester_intent=(read(_contracts.regular(Path(binding['requester_native']['path'])))
+                    if binding is not None else origin_intent if retained_launch[0]==0 else
+                    operator_source_intent if operator_source_intent is not None and retained_launch[0]==attempt-1 else
+                    read(_contracts.regular(retained_launch[1]/'native-intent.json')))
+                response_rules_delivered=_delivered_response_rules(requester_job,requester_outcome,
+                    resume_session,intent=requester_intent)
             # Reuse only a calibration recorded by the actual delivered call.
             # Legacy, repair and intentionally absent tool registrations do not
             # inherit an ordinary execution binding from equal job settings.
             execution_binding_unchanged=(_delivered_execution_binding_unchanged(job,requester_job,
                 requester_outcome,resume_session,request_execution_binding_sha256)
                 and (managed_launcher is None or managed_tool is not None))
+    response_delivery={}
     prompt,role_instruction,response_schema=render_scientific_request(job,task,intent,backend_name=backend.name,
         instruction_transport=backend.instruction_transport,budget_status=status,remaining=remaining,
         execution_interface=interface,managed_command=command,
@@ -1408,6 +1456,7 @@ def run_native(root: Path, step: int, attempt=0):
         managed_tool=managed_tool,retained_instruction=retained_instruction,
         requester_job=requester_job,delivered_guidance=delivered_guidance,
         execution_binding_unchanged=execution_binding_unchanged,
+        response_rules_delivered=response_rules_delivered,response_delivery=response_delivery,
         requester_facts_delivered=(requester_outcome is not None
             and isinstance(requester_outcome.get('request_execution_binding_sha256'),str)
             and requester_outcome.get('thread_id')==(resume_session or {}).get('thread_id')
@@ -2079,6 +2128,9 @@ def run_native(root: Path, step: int, attempt=0):
     backend.retain_participant_evidence(outcome, intent, process_id)
     if (native_activity_observed or terminal_observed) and outcome.get('thread_id'):
         outcome['request_execution_binding_sha256']=request_execution_binding_sha256
+        if (outcome.get('native_started') is True
+                and (outcome.get('technical_diagnostic') or {}).get('original_call_state')!='not_submitted'):
+            outcome.update(response_delivery)
     if error is not None:
         write(record / 'native-outcome.json', outcome)
         raise error

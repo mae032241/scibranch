@@ -127,7 +127,8 @@ def test_same_thread_fact_deltas_and_scope_rules_cross_actual_user_and_developer
     if scenario=='new_context':task.update(user_guidance=dict(statements=[dict(text=research_advice['text'])]))
     prompt,instruction,_=native.render_scientific_request(current,task,intent,
         backend_name='codex',instruction_transport='developer',requester_job=requester,
-        delivered_guidance=received,execution_binding_unchanged=True)
+        delivered_guidance=received,execution_binding_unchanged=True,
+        response_rules_delivered=scenario!='not_submitted')
     result=invoke(backend,PROFILE,c.workspace(root,3),home,thread=session['thread_id'],turn='third-turn',
         tokens=dict(input_tokens=7,cached_input_tokens=2,output_tokens=3),compactions=1,
         session=None if scenario=='new_context' else session,
@@ -138,7 +139,7 @@ def test_same_thread_fact_deltas_and_scope_rules_cross_actual_user_and_developer
     sent=''.join(row['text'] for row in user_request['input'] if row['type']=='text')
     assert thread_request['developerInstructions']==instruction
     assert prompt in sent
-    scoped=scenario in {'to_correction','from_correction','new_context'}
+    scoped=scenario in {'to_correction','from_correction','new_context','not_submitted'}
     assert ('"stage_response":' in sent)==scoped
     assert ('Required: ' in sent)==scoped
     assert ('"expired":[{"guidance_id":"'+('a'*32)+'"' in sent)==(scenario in {

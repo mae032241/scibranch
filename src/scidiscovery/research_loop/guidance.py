@@ -123,6 +123,13 @@ DELIVERY_JUDGMENT = (
     'unsuitable with its limitations stated.')
 
 
+DELIVERY_REVIEW_COVERAGE = (
+    'If a material flaw warrants returning work, use the remaining bounded current review time to inspect '
+    'the highest-risk independent original requirements for that same candidate. Do not stop at the first '
+    'flaw or attempt an exhaustive audit. Group demonstrated concerns by priority, with feasible '
+    'discriminating checks and explicit gaps or limitations; do not generalize unverified static concerns. ')
+
+
 def purpose(job):
     """Interpret existing task flags only; no scheduling or new control state."""
     if job.get('formal_review') or job.get('purpose')=='formal_review':return 'formal_review'
@@ -169,10 +176,7 @@ def role_contract(job):
             'recompute headline results from retained artifacts. '
             'If evaluation samples influenced feature selection, model selection or tuning, treat the score as a '
             'conditional diagnostic. Check decisive comparisons against intended use and the task metric. '
-            'If a material flaw warrants returning work, use the remaining bounded current review time to inspect '
-            'the highest-risk independent original requirements for that same candidate. Do not stop at the first '
-            'flaw or attempt an exhaustive audit. Group demonstrated concerns by priority, with feasible '
-            'discriminating checks and explicit gaps or limitations; do not generalize unverified static concerns. '
+            +DELIVERY_REVIEW_COVERAGE+
             'When further work is available, continue by default if a stated material objective is unmet or '
             'unverified and feasible next work within the original remaining budget and permissions could materially '
             'improve a stated objective, resolve a material evidence gap, or change which candidate the evidence '

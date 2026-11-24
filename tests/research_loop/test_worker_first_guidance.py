@@ -97,7 +97,7 @@ def test_codex_developer_repairs_repeat_fields_on_validated_same_thread(repair,t
     prompt,instruction,schema=native.render_scientific_request(job,task,intent,
         backend_name='codex',instruction_transport='developer',author=author,
         retained_instruction=retained,requester_job=job,resume_session_accepted=True,
-        requester_facts_delivered=True,execution_binding_unchanged=True,
+        requester_facts_delivered=True,response_rules_delivered=True,execution_binding_unchanged=True,
         **(_managed(1) if thread=='ordinary' and repair=='work_repair' else {}))
     menu=backends.renderer('codex').response_guidance(schema)
     assert (menu in prompt) is (repair is not None or retained is not None or author is not None)
@@ -698,7 +698,7 @@ def test_same_context_increments_carry_changes_and_reconcilable_unknown_calls():
     plain,_,_=native.render_scientific_request(job,task,dict(thread,continuation_kind='reentry',attempt=1),
         backend_name='codex',instruction_transport='developer',resume_session_accepted=True,
         remaining=dict(previous_consumed_observed_tokens=10),requester_job=job,
-        requester_facts_delivered=True,execution_binding_unchanged=True,**_managed(5))
+        requester_facts_delivered=True,response_rules_delivered=True,execution_binding_unchanged=True,**_managed(5))
     assert '\nExecution: ' not in plain and '\nUnresolved calls: ' in plain and 'Required: ' not in plain
     assert plain.count('exp query --call-id <call-id>')==1
     assert plain.count('Do not rerun')==1
@@ -706,7 +706,7 @@ def test_same_context_increments_carry_changes_and_reconcilable_unknown_calls():
     wake,_,_=native.render_scientific_request(job,task,dict(thread,execution_wake=dict(observations=[])),
         backend_name='codex',instruction_transport='developer',resume_session_accepted=True,
         wake_results=dict(executions=[dict(call_id='0007-own',status='known_success')]),
-        requester_job=job,requester_facts_delivered=True,execution_binding_unchanged=True,**_managed(5))
+        requester_job=job,requester_facts_delivered=True,response_rules_delivered=True,execution_binding_unchanged=True,**_managed(5))
     assert '\nExecution: ' not in wake and '"0007-own"' in wake and 'return_control' not in wake
     # A sparse frozen task still supplies exact unresolved navigation inline.
     fresh,_,_=native.render_scientific_request(job,task,{},backend_name='codex',

@@ -79,12 +79,40 @@ def test_unconfirmed_cleanup_never_exports(entry, tmp_path):
 def test_task_navigation_retains_harbor_facts_without_duplicate_cli_tutorial(entry):
     for profile in entry._TASK_PROFILES:
         navigation = entry.task_navigation(profile)
-        for fact in ("original scientific container", "host public files", "scratch work/",
-                     "entry's code directory", "optional artifacts/result.json",
+        for fact in ("original scientific container", "host public files",
                      "final task artifact paths untouched during experiments", "Confirmed delivery"):
             assert fact in navigation, profile
         assert "--script code/<entry>" not in navigation, profile
         assert "Use the existing experiment interface" not in navigation, profile
+        assert "scratch work/" not in navigation, profile
+        assert "entry's code directory" not in navigation, profile
+        assert "optional artifacts/result.json" not in navigation, profile
+        assert "Execute Python entries" not in navigation, profile
+
+
+def test_shared_navigation_preserves_unique_runtime_and_public_alias_facts(entry):
+    mediation = entry.task_navigation('highdim-mediation-debiasing')
+    assert "utils::tar(..., tar='internal')" in mediation
+    assert "Rscript command interface" in mediation
+    assert "detached same-user processes" in mediation
+    eeg = entry.task_navigation('eeg-erp-recovery')
+    assert "host metadata.json" in eeg
+    assert "/app/data/metadata.json" in eeg
+    ode = entry.task_navigation('ode-law-discovery')
+    assert "/usr/bin/python3" in ode
+    assert "Host metadata.json, grammar.json" in ode
+
+
+def test_existing_execution_capability_keeps_worker_operating_facts(entry):
+    from harbor_execution.experiments import HarborExecution
+    executor = HarborExecution.__new__(HarborExecution)
+    executor.config = {}
+    capability = next(item for item in executor.capabilities() if item.key == 'task_container')
+    summary = capability.public_summary
+    assert summary['cwd'] == 'per_call_scratch_outside_app'
+    assert summary['code'] == 'complete_host_frozen_code_directory'
+    assert summary['optional_result']['path'] == 'artifacts/result.json'
+    assert summary['optional_result']['schema']
 
 
 @pytest.mark.parametrize('guidance,refused', [(None, False), ('Wait for the original call.\nKeep its identity.', False),
