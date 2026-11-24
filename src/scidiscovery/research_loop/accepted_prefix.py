@@ -591,7 +591,6 @@ def _publish_breadth(directory,summary,*,branch,candidate_references=None):
         original=f'inputs/history/nodes/{key}/{row["source_step"]:03d}/scientific-original.json'
         value=_public_entity('mechanism',dict(row,mechanism_ref=ref,original=original.removeprefix(base)))
         del value['scope']
-        if value.get('minimal_test')==value.get('label'):value.pop('minimal_test',None)
         if origin==branch and value.get('origin_ref')==dict(goal_id=key,mechanism_ref=ref,
                 source_step=row['source_step'],source_role=row['source_role']):
             del value['origin_ref']

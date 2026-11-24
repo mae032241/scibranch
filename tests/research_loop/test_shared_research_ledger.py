@@ -192,7 +192,8 @@ def test_breadth_navigation_shares_defaults_and_keeps_foreign_originals(tmp_path
     page=c.read(tmp_path/'breadth-table.json')
     left,right=page['mechanisms']
     assert page['mechanism_defaults']==dict(source_role='W',participated_cycles=0)
-    assert 'origin_ref' not in left and 'minimal_test' not in left and 'scope' not in left
+    assert left['minimal_test']==left['label']=='Check'
+    assert 'origin_ref' not in left and 'scope' not in left
     assert right['origin_ref']==mechanisms['w002.local']['origin_ref'] and right['minimal_test']=='Measure noise'
     for name,n,row in [('local',1,left),('parent',2,right)]:
         assert page['original_base']+row['original']==f'inputs/history/nodes/{name}/{n:03d}/scientific-original.json'

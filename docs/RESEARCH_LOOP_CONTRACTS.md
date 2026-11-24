@@ -488,8 +488,16 @@ hard-link these pages and retain those bindings and public views. Successor
 previews use the single candidate-memory snapshot in that sidecar, with
 whole limitations and counts for omitted entries. Unchanged memory can point directly to
 the content page and JSON pointer in `candidate_memory_ref`. Relative navigation and evidence
-paths use the published bases. A version 2 breadth table lists shared row values under
-`mechanism_defaults`. Join `original_base` with the row's `original` to open the exact source. A's task includes a bounded
+paths use the published bases. For W, `lineage.indexes.research` may point directly to the node
+that owns the retained memory. To read the latest assessment or author, open
+`lineage.indexes.nodes` and follow its `research` link.
+
+A version 2 breadth table lists shared row values under `mechanism_defaults`. Each new row
+retains its declared `minimal_test`, even when it matches the label. Older v2 pages omitted
+that field when the two matched. Join `original_base` with the row's `original` to open the
+exact source. A row can omit `origin_ref` for a mechanism from this branch when the source
+node's directory key gives its `goal_id` and the row supplies its `mechanism_ref`, `source_step`
+and `source_role` (including page defaults). A's task includes a bounded
 set of directly linked candidate entities from the latest accepted node.
 
 A cold W restart receives the bounded brief in `work/science-resume.json`. For long

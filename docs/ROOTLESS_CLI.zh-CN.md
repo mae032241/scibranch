@@ -1204,7 +1204,7 @@ TOML 对应 `budget.node_targets.W.max_seconds` 与 `budget.breadth.max_w_second
 不补零、不退款、不授予重放。原生终态缺失、boot 失配、未知提交或无法确认清理时，仍保留
 失败/未知原件并按原调用核对；硬停止输出不封存为科学成功。
 
-所有角色均尝试发布小于等于 4096 字节的 `work/budget-status.json`，提供动态余额、预留状态和当前适用的提醒。配置检查的 `effective_worker_targets` 分项显示 W 生效的时间和 token 目标及其来源；已准入节点的目标见原 `budget_slice`，已观测用量和已知缺口见预算账本。
+所有角色均尝试发布小于等于 4096 字节的 `work/budget-status.json`，提供动态余额、预留状态和当前适用的提醒。配置检查的 `effective_worker_targets` 分项显示 W 生效的时间和 token 目标及其来源。仅配置广度策略、没有节点预算策略时，这里显示广度策略的目标；普通 W 没有对应的节点预算切片。已准入节点的目标见原 `budget_slice`，已观测用量和已知缺口见预算账本。
 其中共享余额来自既有上限减 provider 已报告累计消费，不扣估算未知用量；计量覆盖未知仍显式列出，这不是实际费用上限。
 符合资格的标准 Codex 声明通过本地 [PostToolUse hook](https://learn.chatgpt.com/docs/hooks)，
 在下一本地工具安全边界读取当前提示并注入短 developer 提醒；不会中断正在推理的请求。

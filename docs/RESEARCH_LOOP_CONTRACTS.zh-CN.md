@@ -181,7 +181,9 @@ W 交接时引用已分配的原件、精确实验调用和冻结代码版本，
 
 共享研究导航复用既有封存原件、accepted prefix、history/lineage 和候选目录。H/W 各自追加作者原文，既有单节点 publisher 在 `indexes.research` 给出最近 W 理解、H 竞争解释、普通 A 正式评估与独立列出的 A 咨询原件入口，引用 summary、scientific_result 和 limitations。未决问题保留作者原文；已存候选、提名及判别工作沿用既有索引。摘录显式标记截断，完整原件始终可读。控制层不代写科学总结、排名或推断置信度，不新增可改 ledger 数据库或通用必填科学字段。候选可用不等于有资格。预算、私有绑定、cursor、token 不进入科学页；正式独立审查保留中性的精确 subject 输入。
 
-新节点索引列出候选实体、本节点自产的非实验成果（各角色均可写 `artifacts/`）以及被提名或证据引用的输出。被提名和证据引用的条目总是列出；普通自产条目按原顺序保留至 32 项。溢出时索引写入 `implementations_omitted_count` 和 `implementations_next_page`，从 `implementations.json` 开始沿 `next_page` 读取其余条目的精确 ID、路径、大小和标签。新页最多 32 项，以 8 KiB 为目标并保留完整路径。成员记录绑定每页及其大小。索引还链接 `research.json`、可用的 `execution-facts.json` 和 `research-notes.json`，以及存在时的笔记原件目录。完整实现清单保存在宿主的已接受成员记录中，宿主据此选择而不读取公开分页。`previous_a.implementations` 指向该 A 节点自身的索引。实验日志可按准确原件路径读取。分叉以硬链接保留这些分页，并保留这些绑定和公开视图。后继摘要使用研究文件中的单份候选记忆，保留完整限制条目并记录省略数量。相同记忆可由 `candidate_memory_ref` 直接指向内容页及页内指针。相对导航和证据路径按公布的基址解析。v2 广度表以 `mechanism_defaults` 列出共有字段，将 `original_base` 与每行的 `original` 拼接即为原件路径。A 的任务直接带入最近已接受节点的部分候选实体链接。
+新节点索引列出候选实体、本节点自产的非实验成果（各角色均可写 `artifacts/`）以及被提名或证据引用的输出。被提名和证据引用的条目总是列出；普通自产条目按原顺序保留至 32 项。溢出时索引写入 `implementations_omitted_count` 和 `implementations_next_page`，从 `implementations.json` 开始沿 `next_page` 读取其余条目的精确 ID、路径、大小和标签。新页最多 32 项，以 8 KiB 为目标并保留完整路径。成员记录绑定每页及其大小。索引还链接 `research.json`、可用的 `execution-facts.json` 和 `research-notes.json`，以及存在时的笔记原件目录。完整实现清单保存在宿主的已接受成员记录中，宿主据此选择而不读取公开分页。`previous_a.implementations` 指向该 A 节点自身的索引。实验日志可按准确原件路径读取。分叉以硬链接保留这些分页，并保留这些绑定和公开视图。后继摘要使用研究文件中的单份候选记忆，保留完整限制条目并记录省略数量。相同记忆可由 `candidate_memory_ref` 直接指向内容页及页内指针。相对导航和证据路径按公布的基址解析。W 的 `lineage.indexes.research` 可直接指向保存原记忆的节点。要查看最新评估或作者，打开 `lineage.indexes.nodes` 并跟随其中的 `research` 链接。
+
+v2 广度表以 `mechanism_defaults` 列出共有字段。新行保留声明的 `minimal_test`，即使它与标签相同；旧版 v2 页面在两者相同时省略该字段。将 `original_base` 与行内 `original` 拼接即为原件路径。若本分支机制的 `goal_id` 等于原始节点的目录键，且其余身份字段与行中的 `mechanism_ref`、`source_step` 和 `source_role`（含页面默认值）完全相同，行内可省略 `origin_ref`。A 的任务直接带入最近已接受节点的部分候选实体链接。
 
 W 切换到新上下文时从 `work/science-resume.json` 取得有界简报。完整的未封存科学线索较长时，简报可按路径、字节数和 SHA-256 指向 `work/` 中的只读详情页，保留原调用对账入口。简报与详情一起冻结，首轮只注入简报，W 可按需读取详情。
 
