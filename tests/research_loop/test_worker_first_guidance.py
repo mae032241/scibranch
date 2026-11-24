@@ -77,6 +77,34 @@ def test_real_same_session_intents_render_only_continuation_deltas(kind,context_
     if kind=='execution_wake':assert 'work/execution-results.json' in prompt
 
 
+@pytest.mark.parametrize('repair',[None,'work_repair','output_repair'])
+@pytest.mark.parametrize('thread',['ordinary','retained','author','retained_author'])
+def test_codex_developer_repairs_repeat_fields_on_validated_same_thread(repair,thread):
+    from scidiscovery.research_loop import native
+    job=dict(role='W',step=1)
+    task=dict(c.response_instructions(job))
+    intent=dict(context_mode='same_session',session=dict(thread_id='original-session'))
+    if repair:intent[repair]=dict(code='retained_gap',diagnostic='Repair only this retained gap.')
+    author=dict(facts='work/author-facts.json',limits={}) if 'author' in thread else None
+    retained=None
+    if thread=='retained':
+        schema=c.result_schema('W',**c.response_options(job))
+        retained=(native.ROLE_INSTRUCTIONS['W']+'\nCurrent response rules; scope binds: '
+            +json.dumps(task,ensure_ascii=False,separators=(',',':'))
+            +backends.renderer('codex').response_guidance(schema))
+    elif thread=='retained_author':retained=native.AUTHOR_THREAD_INSTRUCTION
+    prompt,instruction,schema=native.render_scientific_request(job,task,intent,
+        backend_name='codex',instruction_transport='developer',author=author,
+        retained_instruction=retained,requester_job=job,resume_session_accepted=True,
+        requester_facts_delivered=True,execution_binding_unchanged=True,
+        **(_managed(1) if thread=='ordinary' and repair=='work_repair' else {}))
+    menu=backends.renderer('codex').response_guidance(schema)
+    assert (menu in prompt) is (repair is not None or retained is not None or author is not None)
+    if repair:assert prompt.count(menu)==1 and intent[repair]['diagnostic'] in prompt
+    if retained is not None:assert instruction==retained
+    assert '\nExecution: ' not in prompt
+
+
 @pytest.mark.parametrize('context_mode,accepted,expected',[
     ('same_session',True,False),(None,True,False),
     ('same_session',False,True),('new_context',True,True),

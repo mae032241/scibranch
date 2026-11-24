@@ -558,8 +558,10 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
                 if moved:
                     instruction+=('\nResponse rules for this task; scope binds: '
                         +json.dumps(rules,ensure_ascii=False,separators=(',',':'))+menu)
-            # A resumed turn with unchanged rules needs no repeated field menu.
-            if not moved and not same_schema and (retained or author or not same_context or format_rule or repairs or continuation):
+            # Ordinary resumed turns with unchanged rules stay compact; repair
+            # turns need the complete current field menu even in that thread.
+            if not moved and (retained or author or repairs or not same_context
+                    or (not same_schema and (format_rule or continuation))):
                 format_rule+=menu
         else:
             instruction+=('\n'+REQUEST_CONVENTIONS+('\n'+c.W_STANDING_RULES if w_standing else '')
