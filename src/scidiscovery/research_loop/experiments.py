@@ -2756,7 +2756,7 @@ def main(argv=None):
     except FileNotFoundError as error:
         _report_diagnostic(error)
         result=caller_feedback(CallerError('Configuration client is missing. From the assigned task use --config work/experiment-config.json or exp help; do not recreate control configuration.',error='config_not_found'))
-        print(json.dumps(result,allow_nan=False));return 2
+        print(json.dumps(result,allow_nan=False,separators=(',',':')));return 2
     except OSError as error:
         _report_diagnostic(error)
         print(json.dumps(dict(status='integrity_error',note='Configuration client cannot be read; preserve its original and report the unavailable input.'),allow_nan=False));return 3
@@ -2795,7 +2795,7 @@ def main(argv=None):
             with c.record_writer(Path(config['record_dir'])):
                 result=research_notes.publish(config,accepted=accepted_note,note_id=args.note_id,
                     source=Path(reference['path']),supersedes=args.supersedes,facts=facts)
-            print(json.dumps(result,ensure_ascii=False,allow_nan=False));return 0
+            print(json.dumps(result,ensure_ascii=False,allow_nan=False,separators=(',',':')));return 0
         if args.command=='research-declare':
             from . import worker_research, experiment_client, storage_policy as storage
             if not worker_research.enabled(config):raise CallerError('Live declarations require the frozen W-first strategy')
@@ -2819,7 +2819,7 @@ def main(argv=None):
                 selected=declared['declarations'][0]['mechanism_ref']
             if selected in current['mechanisms'] and current['mechanisms'][selected]['status']=='active':
                 result['mechanism_ref']=selected
-            print(json.dumps(result,allow_nan=False))
+            print(json.dumps(result,allow_nan=False,separators=(',',':')))
             return 0
         adapter=load(config,path=args.config)
         if args.command in {'capabilities','describe'}:
@@ -3129,7 +3129,7 @@ def main(argv=None):
             if len(encoded(proposed))>16_000:break
             result['outputs'].append(item)
         if len(result['outputs'])<len(original):result['outputs_omitted_count']=len(original)-len(result['outputs'])
-    print(json.dumps(result,ensure_ascii=False,allow_nan=False));return code
+    print(json.dumps(result,ensure_ascii=False,allow_nan=False,separators=(',',':')));return code
 
 
 def _code_export_entry(root, accepted):

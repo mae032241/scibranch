@@ -1636,3 +1636,11 @@ def test_legal_utf8_preview_handles_bounded_character_edges_and_rejects_bad_byte
     assert tail is not None and tail[0].endswith('final error\n')
     path.write_bytes(b'ordinary prefix\xff')
     assert bridge._read_preview(tmp_path,'log.txt',path.stat().st_size,100) is None
+
+
+def test_query_display_keeps_zero_metrics_and_unknown_status_without_mutating_receipt(tmp_path):
+    result=dict(state='unknown', evaluation_key=None, candidate_id=None, direction='minimize',
+        metric=0, returncode=None, parent_candidate=None, result={'metric':None})
+    shown=bridge._stdout_result({'code':0,'result':result},tmp_path,command='query')
+    assert shown==dict(state='unknown',direction='minimize',metric=0,returncode=None,result={'metric':None})
+    assert 'candidate_id' in result

@@ -1690,9 +1690,12 @@ def _stdout_routine_feedback(feedback, *, consumed_soft_target=False):
             or channel.get('status')=='unavailable' and channel.get('reason')=='not_preflighted'))
 
 
-def _stdout_result(response,directory,*,wait_facts=None):
+def _stdout_result(response,directory,*,wait_facts=None,command=None):
     """A disposable Worker display, after the exact client receipt is accepted."""
     result=json.loads(json.dumps(response['result'],ensure_ascii=False,allow_nan=False))
+    if command in {'query','lookup'} and 'state' in result:
+        for key in ('candidate_id','evaluation_key','metric','direction','parent_candidate'):
+            if result.get(key) is None:result.pop(key,None)
     result.pop('adapter_report_interpretation',None);result.pop('research_note_hint',None)
     if result.get('status')=='research_note_recorded':result.pop('interpretation',None)
     if result.get('engineering_check') in (
@@ -1729,9 +1732,9 @@ def _stdout_result(response,directory,*,wait_facts=None):
     if isinstance(handoff,dict):
         routine={
             ('poll_original','same_turn_wait'):
-                'Continue with exp query --call-id '+str(result.get('call_id',''))+'. Use --wait-seconds 0 for an immediate receipt. Never rerun or resubmit.',
+                'Query the original call with exp query --call-id '+str(result.get('call_id',''))+'.',
             ('return_control','host_wait_authorized'):
-                'Return normal scientific JSON with this pending call and limitations; the host monitors the same call.',
+                'Return scientific JSON with the pending call and limitations; the host waits.',
         }
         instruction=routine.get((handoff.get('action'),handoff.get('reason')))
         if instruction is not None:handoff['instruction']=instruction
@@ -1745,13 +1748,13 @@ def _stdout_result(response,directory,*,wait_facts=None):
                 failed=failed,max_bytes=preview_bytes)
             if previews:result['output_preview']=previews
         if (handoff.get('action'),handoff.get('reason'))==('consume_terminal','original_terminal_verified'):
-            navigation=('Use output_preview first; read more at output_dir relative paths as needed. '
+            navigation=('See output_preview and output_dir.'
                 if result.get('output_preview') and result.get('output_dir') else
-                'Read the listed outputs at output_dir relative paths as needed. '
+                'See the listed files under output_dir.'
                 if result.get('output_dir') else
-                'Use the listed retained output paths as needed. '
-                if result.get('outputs') else 'Use this verified terminal receipt. ')
-            handoff['instruction']=navigation+'Interpret scientific meaning and limitations. Do not resubmit.'
+                'See the listed output paths.'
+                if result.get('outputs') else 'Original call complete.')
+            handoff['instruction']=navigation
         if outputs is not None and handoff.get('action')=='consume_terminal':
             _stdout_output_space(result,max_bytes=2500+preview_bytes-OUTPUT_PREVIEW_BYTES)
     return result
@@ -1803,8 +1806,9 @@ def main(argv=None):
             and not isinstance(response['result'].get('handoff'),dict)):
         from . import managed_wait
         response['result']['handoff']=managed_wait.handoff(None,response['result'],'run')
-    result=_stdout_result(response,arguments[1] if len(arguments)>1 else None,wait_facts=wait_facts)
-    print(json.dumps(result,ensure_ascii=False,allow_nan=False))
+    result=_stdout_result(response,arguments[1] if len(arguments)>1 else None,wait_facts=wait_facts,
+        command=scientific[0] if scientific else None)
+    print(json.dumps(result,ensure_ascii=False,allow_nan=False,separators=(',',':')))
     return response['code']
 
 
