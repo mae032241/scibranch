@@ -677,9 +677,11 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             and intent.get('continuation_kind') in {'reentry','operator_resume','automatic_recovery','fragment'})
         introduce=binding_introduced or retained_recovery
         if intent.get('execution_wake'):
-            # The inline result can cover only part of the frozen snapshot.
-            introduce=(not terminal or len(terminal)!=len(wake_rows) or bool(unresolved is not None
-                and (not rows or unresolved.get('unresolved_omitted',0)!=0)))
+            # A terminal inline subset does not replace a newly delivered
+            # binding or cover results omitted from the wake packet.
+            introduce=(introduce or not terminal or len(terminal)!=len(wake_rows)
+                or (wake_results or {}).get('omitted_count',0)!=0 or bool(unresolved is not None
+                    and (not rows or unresolved.get('unresolved_omitted',0)!=0)))
         if job['role']=='W':
             if queryable and (introduce or any(row['query']=='exp' for row in rows)):
                 prompt+=" For this task's pending or unknown call: `exp query --call-id <call-id>`."

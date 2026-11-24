@@ -715,3 +715,46 @@ def test_terminal_wake_suppresses_only_current_original_recovery():
             render(facts,{'executions':[{'call_id':'0007-own','status':'unknown'}]})):
         assert 'exp query --call-id' in still_uncertain
     assert 'exp query --call-id' not in mixed
+
+
+@pytest.mark.parametrize('context,omitted_count,route,query,resume',[
+    ('fresh',None,'managed',True,True),
+    ('rebound',0,'managed',True,True),
+    ('same_context',1,'managed',True,True),
+    ('same_context',1,'query_only',True,False),
+    ('same_context',1,'receipt_only',False,True),
+    ('fresh',1,'unavailable',False,False),
+    ('same_context',1,'no_interface',False,False),
+])
+def test_terminal_wake_keeps_new_binding_and_omitted_result_recovery(context,omitted_count,route,query,resume):
+    from scidiscovery.research_loop import native
+    job=_worker(5)
+    facts=dict(unresolved_calls=1,unresolved_omitted=0,
+        calls=[dict(call_id='0007-own',node='W005',status='running')])
+    task=dict(execution_facts=facts)
+    result=dict(call_id='0007-own',status='known_success',
+        result_path='work/execution-results/0007-own/result.json')
+    results=dict(executions=[result])
+    if omitted_count is not None:results['omitted_count']=omitted_count
+    intent=dict(context_mode='new_context' if context=='fresh' else 'same_session',
+        continuation_kind='execution_wake',execution_wake=dict(observations=[]))
+    if context!='fresh':intent['session']=dict(thread_id='original')
+    managed=_managed(5)
+    if route in {'query_only','unavailable'}:
+        managed.pop('managed_tool');managed.pop('managed_launcher')
+    if route=='receipt_only':
+        managed['execution_interface']=dict(managed['execution_interface'],capabilities=dict(query=False))
+    if route=='unavailable':managed['managed_command']=['custom']
+    if route=='no_interface':managed={}
+    prompt,_,_=native.render_scientific_request(job,task,intent,
+        backend_name='codex',instruction_transport='developer',resume_session_accepted=context!='fresh',
+        wake_results=results,requester_job=job if context!='fresh' else None,
+        requester_facts_delivered=context=='same_context',execution_binding_unchanged=context=='same_context',
+        **managed)
+    assert ('exp query --call-id <call-id>' in prompt) is query
+    assert ('exp resume --submission-ref <Snnn>' in prompt) is resume
+    # Recovery hints grant nothing and do not invent an unknown call. The
+    # exact visible terminal original is consumed even with omitted results.
+    assert '\nUnresolved calls: ' not in prompt and '"status":"unknown"' not in prompt
+    assert json.dumps(result,separators=(',',':')) in prompt
+    assert 'Never rerun an accepted call.' in prompt
