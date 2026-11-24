@@ -351,10 +351,32 @@ def test_material_failure_does_not_publish_host_exception_paths():
 def test_one_oversized_claim_gets_detail_page_even_when_the_remaining_brief_is_small():
     details={};summary='A complete authored observation. '*400
     packet,_=_fragment_brief(details=details,science=dict(summary=summary,
-        scientific_result='Short understanding.',limitations=['Only this regime.'],stage_intent='continue'))
+        scientific_result='Short understanding.',limitations=['Only this regime.'],stage_intent='continue',
+        research_memory=dict(question='')))
     assert packet['omitted_summary']==1 and packet['details']['size_bytes']>checkpoint.NEW_BRIEF_BYTES
+    assert 'question' not in packet and 'omitted_question' not in packet
     assert details['claims']==[dict(kind='summary',value=summary)]
     assert details['limitations']==['Only this regime.']
+
+
+@pytest.mark.parametrize('field,public_field',[
+    ('summary','scientific_summary'),('scientific_result','current_understanding'),('question','question')])
+def test_empty_claim_slots_do_not_create_overflow_pages(field,public_field):
+    science=dict(summary='Short summary.',scientific_result='Bounded understanding.',
+        stage_intent='continue',research_memory=dict(question='Current question.'))
+    if field=='question':science['research_memory'][field]=''
+    else:science[field]=''
+    original=deepcopy(science);details={}
+    names=[f'work/artifacts/{index:02d}-'+('x'*150)+'.csv' for index in range(20)]
+    packet,_=_fragment_brief(names=names,science=science,details=details)
+    assert len(checkpoint._bytes(packet))<=checkpoint.COMPACT_BRIEF_BYTES
+    assert public_field not in packet
+    omitted=dict(scientific_summary='omitted_summary',current_understanding='omitted_understanding',
+        question='omitted_question')[public_field]
+    assert omitted not in packet
+    assert details=={} and 'details' not in packet
+    assert packet['omitted_files']>2 and packet['truncated'] is True
+    assert science==original
 
 
 def test_overflow_preserves_multiplicity_of_equal_authored_clues():

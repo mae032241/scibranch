@@ -463,6 +463,12 @@ def _make_brief(job, value, *, science, execution_view,research_note_view=None,d
         for key in ('scientific_summary','current_understanding','question','next_step')},
         clues=compact.get('clues',[]),candidates=compact.get('candidates',[]),
         update_diagnostics=compact.get('update_diagnostics',[]),diagnostics=compact.get('diagnostics',[])))
+    # _brief_preview removes empty scalar slots without counting an omission.
+    # They were selected, so their absence is not displaced authored content.
+    for field,kind,omitted in (('scientific_summary','summary','omitted_summary'),
+            ('current_understanding','understanding','omitted_understanding'),
+            ('question','question','omitted_question'),('next_step','next_step','omitted_next_step')):
+        if preview.get(field)=='' and compact.get(omitted,0)==0:kept.append((kind,''))
     # Equal authored rows are still separate occurrences. Consume each retained
     # occurrence once, rather than turning membership into deduplication.
     remaining=list(kept);displaced=[]
