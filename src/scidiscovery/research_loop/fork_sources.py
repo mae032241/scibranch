@@ -673,10 +673,9 @@ class _Closure:
             return None
         return self.add(source, f'control-ledger/{boundary["seq"]:06d}.json', proof=boundary)
 
-    def task(self, source, *, selected=False):
+    def task(self, source, *, job, selected=False):
         from . import contracts as c
         step = source.step
-        job = o.source_job(source)
         if selected:
             from . import handoff_state
             job = handoff_state.material_inputs(o.context_root(source), job, sources={}, source=source)
@@ -743,7 +742,7 @@ class _Closure:
             original_ref = job['fork_source']['job']
             owner = o.source_for_ref(source, original_ref)
             o.resolve_ref(owner, original_ref)
-            self.task(owner)
+            self.task(owner, job=o.source_job(owner))
         for row in job.get('history', {}).get('nodes', []):
             if not 0 < row['step'] < step:
                 raise ValueError('Original task dependency crosses its exact input boundary')
@@ -781,7 +780,7 @@ class _Closure:
         key = (o.identity_key(source.origin_identity), source.step)
         if key in self.seals:
             return self.seals[key]
-        job, job_ref, _ = self.task(source)
+        job, job_ref, _ = self.task(source, job=o.source_job(source))
         step = source.step
         seal_path = f'native-evidence/{step:03d}/result-identity.json'
         seal_ref = self.add(source, seal_path, proof=seal_binding)
@@ -905,10 +904,12 @@ def inspect_source(parent_root, selected_job_ref):
     # through its original producer rather than silently selecting a different task.
     source = o.node(root, step)
     from .protocol import require_job_format
-    require_job_format(o.source_job(source))
+    selected_job = o.source_job(source)
+    require_job_format(selected_job)
+    c.require_task_view_version(selected_job)
     closure = _Closure()
     closure.blocked.extend(_parent_state(root))
-    job, job_ref, task_ref = closure.task(source, selected=True)
+    job, job_ref, task_ref = closure.task(source, selected=True, job=selected_job)
     if isinstance(selected_job_ref, dict):
         if any(selected_job_ref.get(field) != job_ref[field] for field in ('origin_identity', 'path', 'size_bytes')):
             raise ValueError('Selected fork job identity changed')

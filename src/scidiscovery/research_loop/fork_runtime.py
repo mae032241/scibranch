@@ -143,11 +143,13 @@ def _selected_identity(selected):
 
 def ensure_phase(root, boot):
     """Only start creates a fresh child closeout journal; source events stay history."""
-    from . import budget, contracts as c, delivery, fork_sources, originals
-    if budget.closeout_state(root)['begin'] is not None:
+    from . import accepted_budget, budget, contracts as c, delivery, fork_sources, originals
+    head=accepted_budget.read(root)
+    if head['prefix']['cutoff']>=boot['next_step'] or head['closeout'] is not None:
         return
     selected = fork_sources.selected_task(root)
     job = selected['job']
+    c.require_task_view_version(job)
     if not job.get('final_only') and job.get('purpose') != 'closeout':
         return
     boundary = selected.get('phase_original_ref')
@@ -260,14 +262,39 @@ def selected_science_view(root, job):
 
 
 def _selected_science_view(job, *, selected, policy, qualified):
-    from . import contracts, user_guidance
-    # The selected original and this child share one current task contract;
-    # an unsupported frozen source is diagnosed before any child task exists.
-    contracts.require_task_view_version(job)
-    contracts.require_task_view_version(selected['job'])
+    from . import contracts, shared_input_views, user_guidance
+    # This comparison also serves sealed child reads. Run admission owns the
+    # current-version gate; the original task retains its frozen shape here.
+    original=selected['job']
+    version=job.get('task_view_version')
+    if (type(version) is not type(original.get('task_view_version'))
+            or version!=original.get('task_view_version')):
+        raise ValueError('Fork task changed its frozen scientific task view version')
     view = copy.deepcopy(selected['science_task'])
-    if not job.get('formal_review') and 'public_root' in view:
-        raise ValueError('Fork scientific original exposes a host task root')
+    shared_input_views.validate_task_from_facts(original,view)
+    if not job.get('formal_review'):
+        expected=original.get('source_restrictions')
+        actual=view.get('source_restrictions')
+        if (isinstance(expected,dict) and 'direct_input_count' in expected
+                and (version!=3 or contracts.public_source_restrictions(original,expected) is not None) and
+                (not isinstance(actual,dict) or type(actual.get('direct_input_count')) is not
+                    type(expected['direct_input_count']))):
+            raise ValueError('Fork scientific original changed its source restrictions')
+        if version==3:
+            expected=contracts.public_source_restrictions(original,expected)
+            if view.get('source_restrictions')!=expected:
+                raise ValueError('Fork scientific original changed its source restrictions')
+        else:
+            actual=view.get('source_restrictions')
+            if expected is not None:
+                if (not isinstance(actual,dict) or 'scope' in expected and not isinstance(actual.get('scope'),str)
+                        or {key:value for key,value in actual.items() if key!='scope'} !=
+                            {key:value for key,value in expected.items() if key!='scope'}):
+                    raise ValueError('Fork scientific original changed its source restrictions')
+            elif actual is not None:
+                raise ValueError('Fork scientific original changed its source restrictions')
+        if version is None:
+            view['public_root']=job['public_root']
     view.pop('user_guidance', None)
     view.update(user_guidance.public(job))
     view.pop('execution_authority', None)
@@ -279,8 +306,12 @@ def _selected_science_view(job, *, selected, policy, qualified):
             instruction='Choose scientific materials through the existing selection. Control binds exact review and execution identities; ordinary pass text grants nothing. Decisions alone do not dispatch or add budget.')
     if 'source_restrictions' in job:
         view.pop('source_restrictions', None)
-        restrictions = contracts.public_source_restrictions(job, job['source_restrictions'])
+        restrictions = (contracts.public_source_restrictions(job, job['source_restrictions']) if version==3
+            else copy.deepcopy(job['source_restrictions']))
         if restrictions is not None:
+            # Scope prose is an original instruction, not a reconstructed one.
+            if version!=3 and 'scope' in (selected['science_task'].get('source_restrictions') or {}):
+                restrictions['scope']=selected['science_task']['source_restrictions']['scope']
             view['source_restrictions'] = restrictions
     return view
 
@@ -308,6 +339,7 @@ def build_selected_job(root, step):
     selected = fork_sources.selected_task(root)
     if step != selected['job']['step']:
         raise ValueError('Fork bootstrap cannot select another logical task')
+    c.require_task_view_version(selected['job'])
     base=c.settings(root)
     _, frozen, head=configuration_updates.bind_new_job_facts(root,step,base=base)
     path = root / 'jobs' / f'{step:03d}.json'

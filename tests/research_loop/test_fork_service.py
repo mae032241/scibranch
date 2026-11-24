@@ -952,3 +952,25 @@ def test_existing_child_retry_rejects_corrupt_retained_original(tmp_path, monkey
         retry()
     assert operation_record(child, 'corrupt-retained') == record
     assert service._directory_identity(child) == record['stage_identity']
+
+
+@pytest.mark.parametrize('version', [None, 2])
+@pytest.mark.parametrize('entry', ['preview', 'create'])
+def test_real_fork_admission_rejects_old_task_without_publication(tmp_path, version, entry):
+    from test_fork_runtime import high_source
+    parent=high_source(tmp_path)
+    job_path=parent/'jobs/200.json';job=c.read(job_path)
+    if version is None:job.pop('task_view_version')
+    else:job['task_view_version']=version
+    c.write(job_path,job)
+    task_path=c.workspace(parent,200)/'science-task.json'
+    originals=(job_path.read_bytes(),task_path.read_bytes())
+    child=tmp_path/'unsupported-child'
+    kwargs=dict(budget=BUDGET)
+    if entry=='create':kwargs.update(expected_preview_id='unsupported-source',operation_id='unsupported-source')
+    with pytest.raises(service.ForkError) as error:
+        getattr(service,entry)(parent,200,child,**kwargs)
+    assert error.value.code=='fork_source_unsupported'
+    assert not child.exists() and not (child/'host-runtime/fork/receipt.json').exists()
+    assert not (tmp_path/'.scid-fork-operations/unsupported-source.json').exists()
+    assert originals==(job_path.read_bytes(),task_path.read_bytes())

@@ -46,9 +46,18 @@ def test_current_task_view_binds_inputs_without_host_paths_and_diagnoses_old_ver
         if version is None:old.pop('task_view_version')
         else:old['task_view_version']=version
         with pytest.raises(ValueError,match='Unsupported frozen scientific task view version'):
+            c.require_task_view_version(old)
+        if version is True:
+            with pytest.raises(ValueError,match='Unsupported frozen scientific task view shape'):
+                shared_input_views.validate_task_from_facts(old,task)
+        elif version is None:
+            legacy=dict(task,public_root=job['public_root'])
+            shared_input_views.validate_task_from_facts(old,legacy)
+            with pytest.raises(ValueError,match='input binding'):
+                c._validate_task_view(root,work,old)
+        else:
             shared_input_views.validate_task_from_facts(old,task)
-        with pytest.raises(ValueError,match='Unsupported frozen scientific task view version'):
-            c._validate_task_view(root,work,old)
+            assert c._validate_task_view(root,work,old)==task
     assert (work/'science-task.json').read_bytes()==frozen
     if role=='A':
         assert 'experiment_execution' not in task

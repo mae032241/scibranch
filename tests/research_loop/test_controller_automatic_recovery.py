@@ -15,7 +15,7 @@ from scidiscovery.research_loop import budget, contracts, controller, ui_saved_s
 def recovery(tmp_path, monkeypatch):
     root = tmp_path / 'instance'
     record = root / 'native-evidence/001'
-    contracts.write(root / 'jobs/001.json', dict(step=1, role='H'))
+    contracts.write(root / 'jobs/001.json', dict(step=1, role='H',task_view_version=contracts.TASK_VIEW_VERSION))
     contracts.write(record / 'native-intent.json', dict(step=1))
     now = [1_800_000_000., 100., 100.]
     sleeps, phases, launches, snapshots = [], [], [], []
@@ -1055,3 +1055,20 @@ def test_legacy_incomplete_ending_preserves_reason_at_wall(tmp_path,monkeypatch,
     with pytest.raises(managed_wait.ExecutionWaiting,match='paused_'):
         managed_wait.check_ended_admission(root,inventory)
     assert path.read_bytes()==original and 'work_exit' not in inventory.stage_end
+
+
+@pytest.mark.parametrize('version', [None, 2])
+@pytest.mark.parametrize('with_inventory', [False, True])
+def test_old_task_backoff_refused_before_recovery_record_or_budget_transition(recovery, version, with_inventory):
+    scene=recovery
+    job=contracts.read(scene.root/'jobs/001.json')
+    if version is None:job.pop('task_view_version')
+    else:job['task_view_version']=version
+    contracts.write(scene.root/'jobs/001.json',job)
+    before=(scene.root/'jobs/001.json').read_bytes()
+    inventory=SimpleNamespace(job=job) if with_inventory else None
+    with pytest.raises(ValueError,match='Unsupported frozen scientific task view version'):
+        controller._wait_automatic_recovery(scene.root,1,scene.decision,inventory=inventory)
+    assert not (scene.record/'automatic-recovery.json').exists()
+    assert scene.phases==scene.sleeps==scene.launches==[]
+    assert before==(scene.root/'jobs/001.json').read_bytes()

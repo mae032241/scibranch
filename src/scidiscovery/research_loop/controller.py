@@ -695,6 +695,9 @@ def _recovery_remaining(saved, policy):
 
 def _wait_automatic_recovery(root, step, decision, *, inventory):
     require_writer(root)
+    job = (inventory.job if inventory is not None else
+        contracts.read(contracts.regular(root / 'jobs' / f'{step:03d}.json')))
+    contracts.require_task_view_version(job)
     path, saved = _recovery_state(root, step, decision)
     policy = configuration_updates.for_step(root, step)['resume_policy']['automatic_recovery']
     # A positively verified format rejection needs no capacity backoff. Keep

@@ -300,16 +300,64 @@ def test_current_fork_projects_the_selected_current_task_without_host_root(tmp_p
     fork_runtime.validate_selected_job(root, c.workspace(root, 200), job)
 
 
-@pytest.mark.parametrize('field', ['job', 'source'])
-def test_fork_view_diagnoses_unsupported_selected_task_before_projection(field):
-    job = dict(role='H', task_view_version=c.TASK_VIEW_VERSION)
-    selected = dict(job=dict(job), science_task=dict(role='H'))
-    if field == 'job':
-        job['task_view_version'] = 2
-    else:
-        selected['job'].pop('task_view_version')
-    with pytest.raises(ValueError, match='Unsupported frozen scientific task view version'):
+@pytest.mark.parametrize('version', [None, 2, 3])
+@pytest.mark.parametrize('restriction', ['unknown', 'clear', 'qualified_inputs_only'])
+def test_fork_view_preserves_frozen_shape_and_exact_restrictions(version, restriction):
+    from scidiscovery.research_loop import shared_input_views
+    job = dict(role='W', public_root='/frozen/public', global_materials=[dict(path='objective')],
+        direct_refs=[], source_restrictions=dict(restriction=restriction, direct_input_count=0,
+            scope='Original restriction instructions.'))
+    if version is not None:job['task_view_version']=version
+    task = {'role':'W','global':dict(objective='inputs/global/objective.md', updates=[]),'parents':[]}
+    if version is None:task['public_root']=job['public_root']
+    restrictions=(c.public_source_restrictions(job, job['source_restrictions']) if version==3 else
+        dict(job['source_restrictions']))
+    if restrictions is not None:task['source_restrictions']=restrictions
+    selected=dict(job=copy.deepcopy(job), science_task=copy.deepcopy(task))
+    assert fork_runtime._selected_science_view(job, selected=selected, policy={}, qualified=[])==task
+    shared_input_views.validate_task_from_facts(job,task)
+    selected['science_task']['source_restrictions']['restriction']='tampered'
+    with pytest.raises(ValueError,match='source restrictions'):
         fork_runtime._selected_science_view(job, selected=selected, policy={}, qualified=[])
-    selected = dict(job=dict(job, task_view_version=3), science_task=dict(role='H', public_root='/private/host'))
-    with pytest.raises(ValueError, match='host task root'):
-        fork_runtime._selected_science_view(dict(job, task_view_version=3), selected=selected, policy={}, qualified=[])
+    selected['science_task']=copy.deepcopy(task)
+    selected['science_task']['source_restrictions']['direct_input_count']=1
+    with pytest.raises(ValueError,match='source restrictions'):
+        fork_runtime._selected_science_view(job, selected=selected, policy={}, qualified=[])
+    if version!=3:
+        selected['science_task']=copy.deepcopy(task)
+        selected['science_task']['source_restrictions'].pop('scope')
+        with pytest.raises(ValueError,match='source restrictions'):
+            fork_runtime._selected_science_view(job, selected=selected, policy={}, qualified=[])
+
+
+@pytest.mark.parametrize('version', [None, 2])
+def test_first_fork_build_rejects_old_source_before_configuration_binding(tmp_path, monkeypatch, version):
+    from scidiscovery.research_loop import configuration_updates, fork_sources
+    root=tmp_path/'child'
+    selected=dict(job=dict(step=200,role='H'))
+    if version is not None:selected['job']['task_view_version']=version
+    monkeypatch.setattr(fork_sources,'selected_task',lambda *_:selected)
+    monkeypatch.setattr(configuration_updates,'bind_new_job_facts',lambda *a,**kw:
+        pytest.fail('Unsupported task froze configuration'))
+    with pytest.raises(ValueError,match='Unsupported frozen scientific task view version'):
+        fork_runtime.build_selected_job(root,200)
+    assert not root.exists()
+
+
+@pytest.mark.parametrize('version', [None, 2])
+def test_fork_closeout_phase_rejects_old_source_before_ledger_write(tmp_path, monkeypatch, version):
+    from scidiscovery.research_loop import fork_sources
+    job=dict(step=200,role='A',final_only=True)
+    if version is not None:job['task_view_version']=version
+    monkeypatch.setattr(accepted_budget,'read',lambda *_:dict(prefix=dict(cutoff=199),closeout=None))
+    monkeypatch.setattr(fork_sources,'selected_task',lambda *_:dict(job=job))
+    monkeypatch.setattr(budget,'begin_closeout',lambda *a,**kw:pytest.fail('Unsupported task wrote closeout phase'))
+    with pytest.raises(ValueError,match='Unsupported frozen scientific task view version'):
+        fork_runtime.ensure_phase(tmp_path,dict(next_step=200))
+
+
+def test_completed_fork_bootstrap_does_not_readmit_historical_selected_job(tmp_path,monkeypatch):
+    from scidiscovery.research_loop import fork_sources
+    monkeypatch.setattr(accepted_budget,'read',lambda *_:dict(prefix=dict(cutoff=202),closeout=None))
+    monkeypatch.setattr(fork_sources,'selected_task',lambda *_:pytest.fail('Reopened a sealed ancestor'))
+    fork_runtime.ensure_phase(tmp_path,dict(next_step=200))

@@ -578,19 +578,28 @@ def validate_task_from_facts(job, task):
     """
     if job.get('formal_review'):return
     from . import contracts as c
-    c.require_task_view_version(job)
+    version=job.get('task_view_version')
+    if version is not None and (type(version) is not int or version not in (2,3)):
+        raise ValueError('Unsupported frozen scientific task view shape')
     expected_global=dict(objective='inputs/global/objective.md',
         updates=[row['path'] for row in job['global_materials'][1:]])
     parents=task.get('parents',[]) if isinstance(task,dict) else None
     if (not isinstance(task,dict) or task.get('role')!=job['role']
-            or task.get('global')!=expected_global or 'public_root' in task
+            or task.get('global')!=expected_global
+            or (task.get('public_root')!=job['public_root'] if version is None else 'public_root' in task)
             or not isinstance(parents,list) or any(not isinstance(row,dict) for row in parents)):
         raise ValueError('Frozen scientific task changed its input binding')
     expected={row['path'] for row in job['direct_refs']}
     actual=[row.get('conclusion') for row in parents]
     if (any(not isinstance(path,str) for path in actual) or len(actual)!=len(expected) or set(actual)!=expected):
         raise ValueError('Frozen scientific task changed its exact parents')
-    if task.get('consultation')!=c.consultation_view(job):
+    consultation=c.consultation_view(job)
+    actual_consultation=task.get('consultation')
+    if consultation is not None and version!=3:
+        if (not isinstance(actual_consultation,dict) or not isinstance(actual_consultation.get('scope'),str)):
+            raise ValueError('Frozen scientific task changed its exact consultation requester')
+        actual_consultation={key:value for key,value in actual_consultation.items() if key!='scope'}
+    if actual_consultation!=consultation:
         raise ValueError('Frozen scientific task changed its exact consultation requester')
     if 'assessment_handoff' in job and task.get('assessment_handoff')!=job['assessment_handoff']:
         raise ValueError('Frozen scientific task changed its assessment sources')

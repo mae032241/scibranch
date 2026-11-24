@@ -74,7 +74,7 @@ def test_context_export_cleanup_follows_native_group_cleanup(tmp_path, monkeypat
         scientific_lifetime=SimpleNamespace(close=bridge_close),process=process,process_id=identity,
         experiment_config=dict(execution_interface=dict(executor='local_execution:command')),
         code_exports=[(2,'a'*32)],launch_started=True,bridge_stopped=False,
-        cleanup=None,stop=None,error=None)
+        cleanup=None,stop=None,error=None,progress_observation=None,progress_summary=None,output_repair=False)
     exec(code,scope)
     assert events[:5]==[('turn_input_ended',turn_input_context),'bridge_stopped','native_reaped','native_group_stopped','backend_stopped']
     if unknown is None:
@@ -435,3 +435,44 @@ def test_author_closeout_turn1_and_turn2_recover_with_wait_fn_and_typed_incomple
         inv4.author_verified=verified
         sealed = c.seal_result_from_inventory(root, 1, inventory=inv4)
     assert sealed['stage_intent'] == 'decision' and (record / 'result-identity.json').exists()
+
+
+@pytest.mark.parametrize('version', [None, 2])
+@pytest.mark.parametrize('entry', ['start', 'new_successor', 'pending_successor', 'accepted_successor'])
+def test_author_launch_version_gate_precedes_permit_and_accounting(tmp_path, monkeypatch, version, entry):
+    from scidiscovery.research_loop import configuration_updates,execution,runtime
+    root=tmp_path/'instance';origin=root/'native-evidence/001'
+    job=dict(step=1,role='W')
+    if version is not None:job['task_view_version']=version
+    attempts=[origin,origin/'continuations/001']
+    permit=dict(step=1,attempt=2,max_tokens=10,max_seconds=10,
+        authorization_note='Explicit author',authorization_statement='Original authorization')
+    monkeypatch.setattr(c,'read_job',lambda *_args,**_kw:job)
+    monkeypatch.setattr(configuration_updates,'for_step',lambda *_: {})
+    monkeypatch.setattr(execution,'origin',lambda *_:origin)
+    monkeypatch.setattr(execution,'records',lambda *_:attempts)
+    monkeypatch.setattr(author_closeout,'_ref',lambda root,path:dict(path=str(path.relative_to(root)),size_bytes=0))
+    monkeypatch.setattr(author_closeout,'validate_successor',lambda root,value:value)
+    launches=[];writes=[];transitions=[]
+    monkeypatch.setattr(runtime,'start',lambda *a,**kw:launches.append((a,kw)))
+    monkeypatch.setattr(budget,'transition',lambda *a,**kw:transitions.append((a,kw)))
+    path=author_closeout.successor_path(root,1)
+    if entry in {'pending_successor','accepted_successor'}:c.write(path,permit)
+    if entry=='accepted_successor':
+        attempts.append(origin/'continuations/002')
+        monkeypatch.setattr(c,'read_job',lambda *_args,**_kw:pytest.fail('Collection reopened job for a new admission'))
+    monkeypatch.setattr(c,'write',lambda *a,**kw:writes.append((a,kw)))
+    kwargs=dict(max_tokens=10,max_seconds=10,authorization_note='Explicit author',
+        wait_fn=lambda *_:'collected exact accepted attempt')
+    if entry=='start':call=author_closeout.start
+    else:
+        call=author_closeout.start_successor
+        kwargs['authorization_statement']='Original authorization'
+    if entry=='accepted_successor':
+        assert call(root,1,**kwargs)=='collected exact accepted attempt'
+    else:
+        with pytest.raises(ValueError,match='Unsupported frozen scientific task view version'):
+            call(root,1,**kwargs)
+    assert launches==writes==transitions==[]
+    assert path.exists()==(entry in {'pending_successor','accepted_successor'})
+    assert not (origin/'continuations/002/native-intent.json').exists()

@@ -711,6 +711,7 @@ def execute_native(root: Path, step: int, *, final_report=None):
     job_path = root / "jobs" / f"{step:03d}.json"
     producer_sources={}
     job = _contracts.read_job(job_path,sources=producer_sources)
+    _contracts.require_task_view_version(job)
     profile_binding = profiles.binding(settings, job)
     initial_backend=backends.selected(settings).for_job(job)
     initial_backend.project_skills(root,settings,job)
@@ -965,6 +966,7 @@ def run_native(root: Path, step: int, attempt=0):
     producer_sources={}
     job = _contracts.read_job(job_path,sources=producer_sources)
     require_current(root,job)
+    _contracts.require_task_view_version(job)
     settings = configuration_updates.for_job(root,job)
     record = execution.record(root, step, attempt)
     record.mkdir(parents=True, exist_ok=True)

@@ -1518,6 +1518,7 @@ def validate_task(root, step, *, inventory=None):
         if c.job_record(inventory.job)!=retained or inventory.job['step']!=step:
             raise ValueError('Current inventory belongs to another task')
         job = inventory.job
+    c.require_task_view_version(job)
     # This is the original call's frozen transport input. Rebuilding it with a
     # later scientific contract would change a retained task during recovery.
     c.regular(execution.origin(root, step) / 'science-result.schema.json', limit=None)

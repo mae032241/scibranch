@@ -330,7 +330,9 @@ def start(root, step, attempt=0):
     from .protocol import require_current
     require_current(root)
     from . import contracts as _contracts
-    require_current(root,_contracts.read(_contracts.regular(Path(root)/'jobs'/f'{step:03d}.json')))
+    job=_contracts.read(_contracts.regular(Path(root)/'jobs'/f'{step:03d}.json'))
+    require_current(root,job)
+    _contracts.require_task_view_version(job)
     return _spawn(root, step, 'runner', attempt)
 
 
@@ -445,6 +447,7 @@ def _run(root, step, attempt=0):
     from . import contracts as _contracts
     job=_contracts.read(_contracts.regular(Path(root)/'jobs'/f'{step:03d}.json'))
     require_current(root,job)
+    _contracts.require_task_view_version(job)
     record = execution.record(root, step, attempt)
     with _runner_lease(record):
         settings=contracts.settings(root)

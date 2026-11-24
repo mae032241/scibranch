@@ -778,6 +778,7 @@ def _publish_author_intent(root, step, prior_record, record, intent, *, prior_ou
 def start(root, step, *, max_tokens, max_seconds, authorization_note, wait_fn=None):
     from . import budget, execution, native, profiles, runtime
     root=Path(root);settings=configuration_updates.for_step(root, step);job=c.read_job(root/'jobs'/f'{step:03d}.json')
+    c.require_task_view_version(job)
     origin=execution.origin(root,step)
     if (type(max_tokens) is not int or max_tokens<=0 or type(max_seconds) not in (int,float)
             or not 0<max_seconds<float('inf') or not authorization_note.strip()):
@@ -953,6 +954,7 @@ def start_successor(root, step, *, max_tokens, max_seconds, authorization_note,
                 for text in (authorization_note,authorization_statement))):
         raise ValueError('Finite author successor budget and original authorization are required')
     path=successor_path(root,step)
+    job=None
     if path.exists():
         permit=validate_successor(root,c.read(c.regular(path)))
         if (permit['max_tokens']!=max_tokens or permit['max_seconds']!=max_seconds
@@ -973,6 +975,8 @@ def start_successor(root, step, *, max_tokens, max_seconds, authorization_note,
             source_originals={name:_ref(root,origin/'continuations'/f'{source_attempt:03d}'/name) for name in
                 ('native-intent.json','native-outcome.json','usage.json','usage-observation.json','native.jsonl','runner-process.json','native-process.json')})
         validate_successor(root,permit)
+        job=c.read_job(root/'jobs'/f'{step:03d}.json')
+        c.require_task_view_version(job)
         # Publishing an authorization is not dispatch.
         c.write(path,permit);path.chmod(0o400)
     paths=execution.records(root,step)
@@ -980,7 +984,10 @@ def start_successor(root, step, *, max_tokens, max_seconds, authorization_note,
     wait=native.wait_native if wait_fn is None else wait_fn
     if len(paths)>=attempt+1:return wait(root,step)  # Collect exact accepted turn 2, never create a third turn.
     if len(paths)!=attempt:raise ValueError('Author successor requires exactly the original and first author attempts')
-    job=c.read_job(root/'jobs'/f'{step:03d}.json');settings=configuration_updates.for_step(root, step)
+    if job is None:
+        job=c.read_job(root/'jobs'/f'{step:03d}.json')
+    c.require_task_view_version(job)
+    settings=configuration_updates.for_step(root, step)
     if ((origin/'result-identity.json').exists() or (root/'pause.request').exists()
             or budget.closeout_state(root)['begin'] is not None
             or any(p.name>f'{step:03d}.json' for p in (root/'jobs').glob('*.json'))):

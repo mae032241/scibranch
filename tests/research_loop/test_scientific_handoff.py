@@ -318,3 +318,47 @@ def test_consultation_prompt_states_the_exact_question_once_and_keeps_frozen_bin
     assert requester['role'] == 'W' and requester['scientific_result']
     assert not {'configured_delivery', 'formal_review_capability', 'experiment_execution'} & brief.keys()
     assert 'candidates' not in brief['lineage'] and 'unfinished_plan' not in brief['lineage'].get('mechanisms', {})
+
+
+@pytest.mark.parametrize('version', [None, 2])
+def test_sealed_ordinary_task_reads_its_frozen_shape_without_rewriting_originals(scene, version):
+    finish(scene,1,'H',[])
+    work=c.workspace(scene,1);job_path=scene/'jobs/001.json';task_path=work/'science-task.json'
+    job=c.read(job_path);task=c.read(task_path)
+    if version is None:
+        job.pop('task_view_version');task['public_root']=job['public_root']
+    else:job['task_view_version']=version
+    if 'source_restrictions' in job:task['source_restrictions']=job['source_restrictions']
+    c.write(job_path,job);c.write(task_path,task)
+    seal_path=c.host_record(work)/'result-identity.json';seal=c.read(seal_path)
+    paths=[job_path,task_path,seal_path,Path(seal['raw_ref']['path']),Path(seal['result_ref']['path'])]
+    before={path:path.read_bytes() for path in paths}
+    assert c.validate(work)==c.read(c.host_record(work)/'result.json')
+    assert before=={path:path.read_bytes() for path in paths}
+    task['role']='E';c.write(task_path,task)
+    with pytest.raises(ValueError,match='input binding'):
+        c.validate(work)
+
+
+@pytest.mark.parametrize('version', [None, 2])
+@pytest.mark.parametrize('entry', ['execute_native','run_native','runtime_start','runtime_run','continuation'])
+def test_old_task_launch_gates_leave_configuration_ledger_and_intent_unchanged(tmp_path, monkeypatch, version, entry):
+    from test_fork_runtime import high_source
+    from scidiscovery.research_loop import continuation,native,runtime
+    root=high_source(tmp_path);job_path=root/'jobs/200.json';job=c.read(job_path)
+    if version is None:job.pop('task_view_version')
+    else:job['task_view_version']=version
+    c.write(job_path,job)
+    paths=[job_path,root/'settings.json',root/'settings-identity.json',
+        *sorted((root/'control-ledger').glob('*.json')),
+        *sorted((root/'host-control/configuration-revisions').glob('*.json'))]
+    before={path:path.read_bytes() for path in paths}
+    starts=[]
+    monkeypatch.setattr(runtime,'_spawn',lambda *a,**kw:starts.append((a,kw)))
+    launch={'execute_native':native.execute_native,'run_native':native.run_native,
+        'runtime_start':runtime.start,'runtime_run':runtime._run,'continuation':continuation.validate_task}[entry]
+    with pytest.raises(ValueError,match='Unsupported frozen scientific task view version'):
+        launch(root,200)
+    assert starts==[] and not (root/'native-evidence/200/native-intent.json').exists()
+    assert before=={path:path.read_bytes() for path in paths}
+    assert sorted((root/'control-ledger').glob('*.json'))==[path for path in paths if path.parent==root/'control-ledger']
