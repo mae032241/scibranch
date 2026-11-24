@@ -234,15 +234,19 @@ def _needs_new_context_brief(intent):
 
 def write_science_resume(work, *, intent):
     """Publish the public brief frozen by fragment admission, without reads."""
-    value = intent.get('science_resume')
+    details=None
     try:
-        available = (isinstance(value, dict) and value.get('version') == 1
-            and len(checkpoint._bytes(value)) <= checkpoint.MAX_BRIEF_BYTES)
+        value,details=checkpoint.resume_parts(intent.get('science_resume'))
+        available=True
     except (TypeError, ValueError):
         available = False
     if not available:
         value = dict(task='science-task.json', diagnostic='science_resume_view_unavailable',
             scope='Original task, permissions and same-call reconciliation remain binding; no execution grant.')
+    if details is not None:
+        from . import atomic_files
+        path=Path(work)/value['details']['path']
+        atomic_files.replace_bytes(path,checkpoint._bytes(details),mode=0o400)
     write(Path(work) / 'work/science-resume.json', value)
 
 
@@ -740,9 +744,11 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
         # replay; ordinary continuation states it once unless resumed above.
         if not repairs and remaining is None:
             prompt+=' Do not rerun a call whose outcome is unknown.'
-    resumed_brief=intent.get('science_resume')
-    has_resumed_brief=(isinstance(resumed_brief,dict) and resumed_brief.get('version')==1
-        and len(checkpoint._bytes(resumed_brief))<=checkpoint.MAX_BRIEF_BYTES)
+    try:
+        resumed_brief,_=checkpoint.resume_parts(intent.get('science_resume'))
+        has_resumed_brief=True
+    except (TypeError,ValueError):
+        has_resumed_brief=False
     if has_resumed_brief and (intent.get('continuation_kind')=='fragment' or _needs_new_context_brief(intent)):
         prompt+='\nFrozen resume brief: '+json.dumps(resumed_brief,ensure_ascii=False,separators=(',',':'))
     elif intent.get('continuation_kind')=='fragment':prompt+='\n'+FRAGMENT_INSTRUCTION

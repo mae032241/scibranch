@@ -1688,7 +1688,7 @@ def new_context_brief(saved_checkpoint):
     An absent checkpoint yields the existing explicit unavailable brief; the
     field is never omitted, so no older workspace brief can pass as current.
     """
-    return checkpoint.brief(checkpoint=saved_checkpoint or {})
+    return checkpoint.resume(checkpoint=saved_checkpoint or {})
 
 
 def _validate_new_context_brief(intent, saved_checkpoint, *, accepted_intent=None):
@@ -2476,7 +2476,7 @@ def validate_fragment_chain(root, step, chain):
             raise ValueError('Fragment continuation cannot expand an author closeout scope')
         saved = c.read(c.regular(prior/'checkpoint.json'))
         original = c.native_outcome(prior)
-        brief = checkpoint.brief(checkpoint=saved)
+        brief = checkpoint.resume(checkpoint=saved)
         if (intent.get('science_resume') != brief or saved['science']['status'] != 'present'
                 or original.get('returncode') != 0 or original.get('stop_reason')
                 or original['usage']['unknown_steps'] and not budget.native_completion_known(original, configuration_updates.for_step(root, step))):
@@ -2601,7 +2601,7 @@ def fragment_start(root, step, *, inventory):
                   task_ref=c.record_ref(root / 'jobs' / f'{step:03d}.json'),
                   root_intent_ref=c.record_ref(paths[0] / 'native-intent.json'), previous=execution.proof(last),
                   fragment_checkpoint=dict(path=(last / 'checkpoint.json').relative_to(root).as_posix()),
-                  science_resume=checkpoint.brief(checkpoint=saved), budget_slice=anchor)
+                  science_resume=checkpoint.resume(checkpoint=saved), budget_slice=anchor)
     if session_ref is not None:
         intent['session'] = session_ref
     else:

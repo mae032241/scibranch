@@ -486,8 +486,17 @@ from the public page. `previous_a.implementations` points at the A node's own
 index. Experiment logs remain readable at their exact original paths. Forks
 hard-link these pages and retain those bindings and public views. Successor
 previews use the single candidate-memory snapshot in that sidecar, with
-whole limitations and counts for omitted entries. A's task includes a bounded
+whole limitations and counts for omitted entries. Unchanged memory can point directly to
+the content page and JSON pointer in `candidate_memory_ref`. Relative navigation and evidence
+paths use the published bases. A version 2 breadth table lists shared row values under
+`mechanism_defaults`. Join `original_base` with the row's `original` to open the exact source. A's task includes a bounded
 set of directly linked candidate entities from the latest accepted node.
+
+A cold W restart receives the bounded brief in `work/science-resume.json`. For long
+unsealed claims, the brief can link a
+read-only details page in `work/` by path, byte size and SHA-256. Both views are frozen
+together. The first turn receives the brief, and W can read the details as needed.
+
 
 V3 W may maintain `research_memory` in the same derived research navigation:
 selected competing candidate references, data and evaluation basis, exact evidence

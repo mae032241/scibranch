@@ -95,7 +95,7 @@ def test_missing_scientific_summary_preserves_native_identity_and_direct_results
     assert not (record / 'result-identity.json').exists()
     assert ledger_snapshot()==before_ledger
     view = checkpoint.brief(checkpoint=value)
-    assert view['current_understanding'] is None and view['science_status'] == 'missing'
+    assert 'current_understanding' not in view and view['science_status'] == 'missing'
     assert checkpoint.disposition(None) == 'repair'
 
 
@@ -134,7 +134,7 @@ def test_invalid_science_is_saved_without_manufacturing_conclusion(fragment):
         raw_ref=c.file_ref(record / 'science-output.json')))
     value = capture_fragment(root, job, record)
     assert value['science']['status'] == 'invalid'
-    assert checkpoint.brief(checkpoint=value)['scientific_summary'] is None
+    assert 'scientific_summary' not in checkpoint.brief(checkpoint=value)
     assert (record / 'science-output.json').read_text() == '{torn'
     assert not (record / 'result-identity.json').exists()
 
@@ -146,7 +146,7 @@ def test_output_without_original_completion_binding_is_retained_as_unverified(fr
     c.write(record/'native-outcome.json',outcome)
     value = capture_fragment(root, job, record)
     assert value['science'] == dict(status='unverified', diagnostic='unbound_final_output')
-    assert checkpoint.brief(checkpoint=value)['scientific_summary'] is None
+    assert 'scientific_summary' not in checkpoint.brief(checkpoint=value)
     assert (record / 'science-output.json').exists()
 
 
@@ -158,7 +158,7 @@ def test_unknown_usage_and_cleanup_still_preserve_mechanical_checkpoint(fragment
     value = capture_fragment(root, job, record)
     assert 'usage.json' in value['missing_native_originals']
     assert value['science']['status'] == 'missing'
-    assert checkpoint.brief(checkpoint=value)['current_understanding'] is None
+    assert 'current_understanding' not in checkpoint.brief(checkpoint=value)
     assert not (record / 'result-identity.json').exists()
 
 
@@ -193,7 +193,7 @@ def test_bounded_multibyte_brief_preserves_omissions_and_no_host_bindings(sealed
     assert len(raw) <= checkpoint.MAX_BRIEF_BYTES and view['truncated']
     assert len(view['direct_files']) + view['omitted_files'] == len(saved['materials'])
     assert view['omitted_summary']==1 and view['omitted_understanding']==1
-    assert str(root) not in raw.decode() and 'sha256' not in raw.decode() and 'stage_owner' not in raw.decode()
+    assert str(root) not in raw.decode() and 'stage_owner' not in raw.decode()
     assert {path: path.read_bytes() for path in before} == before
 
 
@@ -205,7 +205,7 @@ def test_json_escaping_is_bounded_even_without_direct_files(fragment):
     view = checkpoint.brief(checkpoint=saved)
     assert len(checkpoint._bytes(view)) <= checkpoint.MAX_BRIEF_BYTES
     assert view['truncated'] and view['omitted_limitations'] > 0
-    assert view['direct_files'] == [] and view['omitted_files'] == 0
+    assert 'direct_files' not in view and view['omitted_files'] == 0
     assert view['science_status'] == 'present'
 
 
@@ -224,7 +224,7 @@ def test_checkpoint_keeps_complete_short_claim_advice_and_labelled_unsealed_memo
     monkeypatch.setattr(c,'regular',no_original_read)
     view=checkpoint.brief(checkpoint=saved)
     assert view['scientific_summary']=='A conditional failure was observed.' and view['limitations']==limits
-    assert view['current_understanding'] is None and view['omitted_understanding']==1
+    assert 'current_understanding' not in view and view['omitted_understanding']==1
     assert view['question']=='Does nonzero initialization retain the effect?' and view['next_step']==advice
     memory=saved['resume_brief']
     # Unsealed rows travel whole, as authored, under one unverified-scope label.
@@ -244,8 +244,8 @@ def test_checkpoint_cannot_keep_a_conclusion_after_omitting_its_large_limitation
     science(record,summary='A superficially strong conclusion.',scientific_result='A superficially strong result.',
         limitations=['仅这些条件适用。'*2000])
     view=checkpoint.brief(checkpoint=capture_fragment(root,job,record))
-    assert view['scientific_summary'] is None and view['current_understanding'] is None
-    assert view['limitations']==[] and view['omitted_limitations']==1
+    assert 'scientific_summary' not in view and 'current_understanding' not in view
+    assert 'limitations' not in view and view['omitted_limitations']==1
     assert view['omitted_summary']==1 and view['omitted_understanding']==1
 
 
@@ -286,10 +286,10 @@ def test_host_review_overrides_continuation_without_rewriting_science():
         checkpoint.disposition(dict(stage_intent='finish'))
 
 
-FRAGMENT_FAKE = r'''import json,os,pathlib,sys,subprocess
+FRAGMENT_FAKE = r'''import hashlib,json,os,pathlib,sys,subprocess
 from scidiscovery.research_loop import contracts as c
 from scidiscovery.research_loop.worker_execution_bridge import SUBMISSION_DIRECTORY
-args=sys.argv[1:];sys.stdin.read()
+args=sys.argv[1:];request=sys.stdin.read()
 work=pathlib.Path(os.environ['THIN_HWA_WORKSPACE']);home=pathlib.Path(os.environ['THIN_HWA_NATIVE_HOME'])
 jobpath=pathlib.Path(os.environ['THIN_HWA_JOB_MANIFEST']);job=json.loads(jobpath.read_text());root=jobpath.parent.parent
 role=job['role'];resumed='resume' in args
@@ -304,7 +304,17 @@ else:
     sessionfile.write_text(json.dumps({'type':'session_meta','payload':{'id':thread,'cwd':str(work)}})+'\n')
 print(json.dumps({'type':'thread.started','thread_id':thread}),flush=True)
 case=os.environ.get('SCID_U2_FAKE_CASE','normal')
-if role=='W':
+read_only_repair=('Read work/repair-source-output.json:' in request and
+    ('Fix only the JSON or layout problem diagnosed below' in request or 'No work this repair turn' in request))
+missing_repair_source=read_only_repair and 'the original repair draft is unavailable.' in request
+if read_only_repair:
+    # Follow the public repair turn, not private host intent or case labels.
+    # This fixture must never submit/query/collect without that turn's grant.
+    assert role=='W' and number>0
+    json.loads((work/'work/repair-source-output.json').read_text())
+if role=='W' and case=='missing' and number>0:
+    assert missing_repair_source,'Missing-output fallback must be an explicit read-only repair.'
+if role=='W' and not read_only_repair:
     def exp(arguments):
         response=subprocess.run([sys.executable,'-m','scidiscovery.research_loop.worker_execution_bridge',
             '--submission-directory',str(work/SUBMISSION_DIRECTORY),*arguments],capture_output=True,text=True)
@@ -336,6 +346,20 @@ if role=='W':
             # after a failure carries the stopped attempt's missing science.
             assert json.loads(packet.read_text())['science_status']==(
                 'present' if case not in {'missing','failure'} else 'missing')
+            if case=='overflow':
+                brief=json.loads(packet.read_text())
+                assert brief['version']==1 and len(packet.read_bytes())<=5500
+                assert brief['omitted_understanding']==1
+                ref=brief['details'];detail=work/ref['path'];raw=detail.read_bytes()
+                assert len(raw)==ref['size_bytes']
+                assert hashlib.sha256(raw).hexdigest()==ref['sha256']
+                page=json.loads(raw)
+                assert page['source']==brief['source']
+                assert page['limitations']==brief['limitations']==['Internal no-model contract fixture']
+                understanding=[row['value'] for row in page['claims'] if row['kind']=='understanding']
+                assert understanding==['Conditional retained observation. '*600]
+                (work/'work/overflow-reentry.json').write_text(json.dumps(dict(
+                    call_id=call,brief=brief,details=page)))
     if number==0 and case=='failure':
         print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'cached_input_tokens':3,'output_tokens':4}}),flush=True)
         sys.exit(7)
@@ -348,8 +372,15 @@ schema=c.result_schema(role,job['handoff_protocol'],**c.response_options(job))
 if role=='H':payload.update(search_plan=None,next_action='experiment',route_reason='A discriminating comparison under the original scope')
 if role=='W':
     turns=int(os.environ.get('SCID_U2_FAKE_TURNS','2'))
-    intent='continue' if case=='normal' and number+1<turns else 'decision'
+    intent='continue' if case in {'normal','overflow'} and number+1<turns else 'decision'
     payload.update(stage_intent=intent,mechanism_findings=None,consultation_question=None)
+    if missing_repair_source:
+        payload.update(summary='The original managed-call output is retained; its scientific response was missing.',
+            scientific_result='The first native turn returned no scientific JSON. Retain the original managed-call output; target evidence remains unqualified.',
+            limitations=['Internal no-model contract fixture',
+                'The original scientific response is unavailable; no missing conclusion was reconstructed.'])
+    if case=='overflow' and number==0:
+        payload['scientific_result']='Conditional retained observation. '*600
     if job.get('candidate_nomination_mechanisms'):
         payload['candidate_nominations']=dict(representatives=[],extras=[],gaps=[dict(mechanism_ref=row['mechanism_ref'],
             reason='Transport fixture declares no scientific candidate suitability.')
@@ -470,6 +501,45 @@ def fragment_run(root, label):
 
 
 @pytest.mark.process_e2e
+def test_new_context_overflow_survives_fragment_admission_and_publication(internal_fragment_instance, monkeypatch):
+    monkeypatch.setenv('SCID_U2_FAKE_CASE','overflow')
+    root=internal_fragment_instance(context='new_context')
+    result=fragment_run(root,'overflow')
+    assert result['status']=='finish',result
+    chain=execution.records(root,1)
+    assert len(chain)==2
+    first=c.read(chain[0]/'checkpoint.json')
+    source=c.read(chain[0]/'science-output.json')
+    intent=c.read(chain[1]/'native-intent.json')
+    assert intent['continuation_kind']=='fragment' and intent['context_mode']=='new_context'
+    assert intent['science_resume']==checkpoint.resume(checkpoint=first)
+    assert intent['science_resume']['version']==2
+    work=c.workspace(root,1)
+    seen=c.read(work/'work/overflow-reentry.json')
+    assert seen['brief']==first['resume_brief']
+    assert seen['details']==first['resume_details']
+    assert len(checkpoint._bytes(seen['brief']))<=checkpoint.COMPACT_BRIEF_BYTES
+    assert seen['brief']['omitted_understanding']==1
+    assert seen['details']['claims']==[dict(kind='understanding',value=source['scientific_result'])]
+    assert seen['details']['limitations']==source['limitations']==seen['brief']['limitations']
+    calls=list((experiment_client.record_directory(root,1)/'calls').iterdir())
+    assert len(calls)==1 and calls[0].name==seen['call_id']
+    assert intent['budget_slice']['previous_tokens']==14
+    assert native.usage(root)['observed_tokens']==42
+    assert (work/'work/fake-turns').read_text()=='2'
+    # Retry publication from the admitted original, retaining both generations
+    # byte for byte without another native turn or another experiment call.
+    paths=[work/'work/science-resume.json',work/seen['brief']['details']['path']]
+    frozen={path:path.read_bytes() for path in paths}
+    native.write_science_resume(work,intent=intent)
+    native.write_science_resume(work,intent=intent)
+    assert {path:path.read_bytes() for path in paths}==frozen
+    assert execution.validate_records(root,1)==chain
+    assert [path.name for path in (experiment_client.record_directory(root,1)/'calls').iterdir()]==[seen['call_id']]
+    assert (work/'work/fake-turns').read_text()=='2'
+
+
+@pytest.mark.process_e2e
 def test_normal_fragments_do_not_spend_finite_failure_repair_attempts(internal_fragment_instance, monkeypatch):
     monkeypatch.setenv('SCID_U2_FAKE_TURNS', '4')
     root = internal_fragment_instance()
@@ -517,25 +587,41 @@ def test_review_rechecked_after_original_writer_stops(internal_fragment_instance
 
 
 @pytest.mark.process_e2e
-def test_missing_science_without_resume_metadata_retains_original_without_replay(internal_fragment_instance, monkeypatch):
+def test_missing_science_allows_read_only_new_context_repair_without_replay(internal_fragment_instance, monkeypatch):
     monkeypatch.setenv('SCID_U2_FAKE_CASE', 'missing')
     root = internal_fragment_instance()
     result=fragment_run(root,'missing')
-    assert result['status'] == 'output_repair_unavailable',result
-    assert result['reason']=='worker_resume_metadata_unavailable',result
+    assert result['status'] == 'finish',result
     chain = execution.records(root, 1)
-    assert len(chain) == 1
+    assert len(chain) == 2
     first = c.read(c.regular(chain[0] / 'checkpoint.json'))
     assert first['science']['status'] == 'missing'
     assert first['binding'] == dict(step=1,attempt=0,job_ref=c.record_ref(root/'jobs/001.json'),
         stage_owner=c.record_ref(root/'jobs/001.json'),record='native-evidence/001')
     assert any(row['path']=='native-evidence/001/native-intent.json' for row in first['originals'])
-    assert len(list((experiment_client.record_directory(root,1) / 'calls').iterdir())) == 1
-    assert native.usage(root)['observed_tokens']==14
-    with pytest.raises(continuation.ResumeUnavailable,match='worker_resume_metadata_unavailable'):
-        continuation.start(root,1)
-    assert len(execution.records(root,1))==1
-    assert (c.workspace(root,1)/'work/fake-turns').read_text()=='1'
+    intent=c.read(chain[1]/'native-intent.json')
+    assert intent['continuation_kind']=='repair' and intent['context_mode']=='new_context'
+    assert intent['context_reason']=='worker_resume_metadata_unavailable'
+    assert intent['output_repair']['code']=='missing_output'
+    assert intent['output_repair']['source_attempt']==0 and intent['output_repair']['raw_ref'] is None
+    assert intent['repair_source_projection']['status']=='source_unavailable'
+    assert intent['science_resume']==checkpoint.resume(checkpoint=first)
+    assert intent['budget_slice']['previous_tokens']==14
+    work=c.workspace(root,1)
+    original_call=(work/'work/original-call').read_text()
+    assert [path.name for path in (experiment_client.record_directory(root,1)/'calls').iterdir()]==[original_call]
+    assert (work/'artifacts/current.txt').read_text()=='first fragment result'
+    assert (work/'code/request.json').read_text()==json.dumps(dict(message='remote-original'))
+    assert not (chain[0]/'science-output.json').exists()
+    repaired=c.read(chain[1]/'science-output.json')
+    assert repaired['stage_intent']=='decision'
+    assert repaired['limitations']==['Internal no-model contract fixture',
+        'The original scientific response is unavailable; no missing conclusion was reconstructed.']
+    assert 'returned no scientific JSON' in repaired['scientific_result']
+    assert (work/'work/repair-source-output.json').is_file()
+    assert native.usage(root)['observed_tokens']==42
+    assert execution.validate_records(root,1)==chain
+    assert (work/'work/fake-turns').read_text()=='2'
 
 
 @pytest.mark.process_e2e

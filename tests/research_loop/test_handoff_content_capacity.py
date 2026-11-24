@@ -139,14 +139,14 @@ def test_oversized_output_is_trimmed_by_whole_rows_with_counts():
     for value,cap in ((preview,history.MAX_HANDOFF_PREVIEW_BYTES),(brief,checkpoint.MAX_BRIEF_BYTES)):
         assert _size(value)<=cap
         assert value['omitted_candidates']+value['omitted_clues']>0
-        assert len(value['candidates'])+value['omitted_candidates']==len(memory['candidates'])
-        assert len(value['clues'])+value['omitted_clues']==len(memory['clues'])
+        assert len(value.get('candidates',[]))+value['omitted_candidates']==len(memory['candidates'])
+        assert len(value.get('clues',[]))+value['omitted_clues']==len(memory['clues'])
         # Retained rows are complete, never shortened.
         source={row['candidate'] if isinstance(row['candidate'],str) else None:row for row in memory['candidates']}
-        for row in value['candidates']:
+        for row in value.get('candidates',[]):
             assert row['data']==source[row['candidate']]['data']
             assert row['limitations']==source[row['candidate']]['limitations']
-        for row in value['clues']:
+        for row in value.get('clues',[]):
             assert row['limited_negative'] in [item['limited_negative'] for item in memory['clues']]
     assert brief['truncated']
 
