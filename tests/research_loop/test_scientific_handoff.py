@@ -299,6 +299,24 @@ def test_worker_prompt_keeps_assigned_returns_evidence_and_overflow_page_reachab
     assert not {'configured_delivery', 'formal_review_capability'} & brief.keys()
 
 
+@pytest.mark.parametrize('asked',['conclusion','Why?\nWhat changes?'])
+def test_consultation_question_keeps_original_author_words_and_path(scene,asked):
+    from scidiscovery.research_loop import native
+    original_worker(scene)
+    finish(scene,3,'W',[1,2],stage_intent='extract',consultation_question=asked)
+    job=c.read_job(scene/'jobs/003.json')
+    reason='Keep this verbatim. What W wants to know: '+asked
+    payload=dict(handoff_state.read_sealed(scene,3),route_reason=reason)
+    route=controller._route(scene,3,'W',payload,job,1,None)
+    task_job=c.build_job(scene,4,route.role,list(route.parents),instruction=route.instruction,
+        evidence_return=route.evidence_return)
+    task=c.read(c.workspace(scene,4)/'science-task.json')
+    view=native._direct_task_brief(task_job,task)
+    assert view['consultation']['question']==asked
+    assert view['question'].count('What W wants to know: ')==1
+    assert reason in view['question'] and 'inputs/parents/003/conclusion.json' in view['question']
+
+
 def test_consultation_prompt_states_the_exact_question_once_and_keeps_frozen_binding(scene):
     import json
     from scidiscovery.research_loop import native

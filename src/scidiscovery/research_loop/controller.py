@@ -1158,7 +1158,8 @@ def _route(root, step, role, result, job, current_h, current_w, *, audit_unavail
             if not isinstance(consultation,str) or not consultation.strip():
                 raise ValueError('W consultation requires its explicit decision-changing information question')
             return Route(role={'revise_h':'H','review':'A','extract':'E'}[intent],parents=_parents(current_h,step),
-                instruction=guidance.worker_consultation(step,instruction,question=consultation,intent=intent,
+                instruction=guidance.worker_consultation(step,instruction,
+                    question=None if job.get('task_view_version')==contracts.TASK_VIEW_VERSION else consultation,intent=intent,
                     same_session=job.get('worker_continuity_version') in (1,2)),
                 evidence_return=dict(role='W',step=step),current_h=current_h,current_w=current_w)
         if intent=='continue':

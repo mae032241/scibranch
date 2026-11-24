@@ -1156,9 +1156,10 @@ def _task_execution_facts(value, *, final=False):
         # Missing/invalid science and process diagnoses still need exact-call
         # attention even when the process itself succeeded.
         if row.get('public_error') or row.get('scientific_result')!='available':return False
-        if row.get('native_state') not in (None,'succeeded'):return False
-        # A known failure stays visible to research roles; final A reads it from the index.
-        return row['status']=='known_success' or final
+        if row.get('observation_basis')!='accepted_terminal':return False
+        if row['status']=='known_success':return row.get('native_state') in (None,'succeeded')
+        return (final and bool(value.get('navigation')) and value.get('scope',{}).get('kind')=='accepted_sources'
+            and row.get('native_state') in (None,'failed'))
     retained=[row for row in rows if not completed(row)]
     value=copy.deepcopy(value if len(retained)==len(rows) else execution_facts.with_rows(value,retained))
     calls=[]
@@ -1351,12 +1352,6 @@ def _whitelist_task_view(job, view, *, select_keys=True):
         if role=='H' and scenario!='consultation':allowed.add('experiment_execution')
     if role is None or not select_keys:
         allowed=set(view)  # Value rules only.
-    consultation=view.get('consultation') if isinstance(view.get('consultation'),dict) else {}
-    asked=consultation.get('question')
-    if (not select_keys and isinstance(asked,str) and asked and isinstance(view.get('question'),str)
-            and asked in view['question']):
-        # The frozen task keeps both texts; the prompt states the exact question once.
-        view=dict(view,question=view['question'].replace(asked,'(consultation.question)',1))
     parent_rows=[row for row in view.get('parents',[]) if isinstance(row,dict)]
     parent_paths={row.get('conclusion') for row in parent_rows}
     authored_parents={row.get('conclusion') for row in parent_rows
@@ -1371,7 +1366,7 @@ def _whitelist_task_view(job, view, *, select_keys=True):
         if key=='formal_review_capability':
             if not isinstance(value,dict) or value.get('choices') is None or not _review_action_allowed(job):continue
         elif key=='formal_review_feedback':
-            if not value or not _review_action_allowed(job):continue
+            if not value:continue
         elif key=='audit_capability':
             if isinstance(value,dict) and value.get('available') is False:continue
         elif key=='configured_delivery':

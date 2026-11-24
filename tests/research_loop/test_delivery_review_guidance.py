@@ -113,6 +113,31 @@ def test_task_projection_retains_unresolved_and_diagnosed_calls_and_note_uncerta
     assert retained['unavailable_notes']==unknown['unavailable_notes']
 
 
+@pytest.mark.parametrize('feedback',[dict(status='unavailable',reason='identity_unavailable'),
+    dict(status='completed',verdict='revise',independence='verified')])
+def test_final_a_sees_acquired_feedback_with_review_action_closed(feedback):
+    job=dict(role='A',step=3,final_only=True)
+    projected=c._whitelist_task_view(job,dict(formal_review_feedback=feedback,
+        formal_review_capability=dict(choices=None)))
+    assert projected==dict(formal_review_feedback=feedback)
+
+
+def test_final_a_omits_only_indexed_accepted_terminal_failures_without_diagnostics():
+    def fact(identity,**changes):
+        values=dict(call_id=identity,status='known_failed',accepted=dict(call_id=identity),
+            observed=None,outputs=['result'],observation_basis='accepted_terminal',native_state='failed')
+        return execution_facts.accepted_fact(**dict(values,**changes))
+    rows=[fact('routine'),fact('no-output',outputs=[]),fact('no-proof',observation_basis='accepted_call'),
+        fact('diagnosed',public_error=dict(code='example',diagnostic='review this failure'))]
+    view=execution_facts.render(facts=rows,scope=dict(kind='accepted_sources',node='W001'),
+        public_refs={},coverage='accepted_scope')
+    assert len(c._task_execution_facts(view,final=True)['calls'])==4
+    indexed=dict(view,navigation=['inputs/history/nodes/W001/execution-facts.json'])
+    assert [row['call_id'] for row in c._task_execution_facts(indexed,final=True)['calls']]==[
+        'no-output','no-proof','diagnosed']
+    assert len(c._task_execution_facts(indexed,final=False)['calls'])==4
+
+
 @pytest.mark.parametrize('scope',['final_only','delivery_review'])
 def test_final_finish_preference_requires_same_output_repair(scope):
     job=dict(role='A',step=2,research_strategy_version=3,
