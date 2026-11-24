@@ -313,7 +313,7 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             or isinstance(intent.get('session'),dict)))
     first_delivery_correction=(job.get('worker_continuity_version')==2 and job['role']=='W'
         and delivery_review.scope(job)=='delivery_correction'
-        and (not same_context or intent.get('worker_continuation') and not intent.get('attempt')))
+        and (not same_context or intent.get('worker_continuation')))
     brief=None if author or same_context else _direct_task_brief(job,task)
     schema=c.result_schema(job['role'],job.get('handoff_protocol',c.HANDOFF_PROTOCOL),
         'selection' in job,**c.response_options(job,author_closeout=bool(author)))
@@ -346,7 +346,7 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             additions={}
         elif ((codex_thread or job.get('worker_continuity_version')==2)
                 and same_context and intent.get('worker_continuation')
-                and not intent.get('attempt') and not author):
+                and not author):
             # W's previous thread has the original task. Supply the successor's
             # namespace and references even when its own task file has current rules.
             replacements.update(implementation_navigation=c.implementation_navigation(job))
@@ -979,8 +979,10 @@ def run_native(root: Path, step: int, attempt=0):
                 lambda: continuation.validate_repair(root, step, intent))
         session = intent['session']
         resume_home=execution.home(root,step,attempt)
+        from . import continuation
+        resume_source_work=continuation.consultation_resume_workspace(root,step,intent=intent)
         _resume_session_preflight(root,job,record,intent,settings,
-            lambda: backend.validate_resume_session(session,work,resume_home),
+            lambda: backend.validate_resume_session(session,resume_source_work,resume_home),
             direct=True)
         resume_session=session
     elif attempt and intent.get('continuation_kind') == 'repair':
@@ -1162,6 +1164,8 @@ def run_native(root: Path, step: int, attempt=0):
             context_state = read(prior_record / 'usage-observation.json').get('context_windows')
             if isinstance(context_state, dict):
                 context_state = dict(context_state, coverage='unknown', reason='context_history_unavailable')
+        if intent.get('worker_continuation') and origin_intent.get('worker_context_state') is not None:
+            context_state=origin_intent['worker_context_state']
         if context_state is None and not empty_predecessor_context:
             context_state = dict(coverage='unknown', windows_started=0, reason='context_history_unavailable')
     live_meter = backend.meter(meter_home, work,

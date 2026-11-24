@@ -695,6 +695,151 @@ def test_same_thread_historical_consultation_without_inline_advice_keeps_origina
     assert 'Consultation advice:' not in prompt
 
 
+def _unsubmitted_consultation_outcome(session):
+    return dict(stop_reason='native_launch_failed',native_started=False,returncode=None,
+        terminal_observed=False,native_activity_observed=False,native_thread_event=None,
+        native_failure=None,cleanup=None,raw_ref=None,thread_id=session['thread_id'],
+        native_identity=dict(path=session['path'],home=session['home'],session=session),
+        native_stream=dict(size_bytes=0),shared_inputs=dict(enforcement='not_started'),
+        metering=dict(has_observation=False,tokens=dict(input_tokens=0,cached_input_tokens=0,output_tokens=0)),
+        technical_diagnostic=dict(phase='launch_or_declaration',code='native_execution_stopped',
+            original_call_state='not_submitted',thread_bound=True,turn_bound=False))
+
+
+@pytest.mark.parametrize('owner_shape',['inherited_thread','runner_prelaunch','native_launch_failed'])
+def test_pending_first_handoff_recovers_real_requester_session_across_workspaces(tmp_path,owner_shape):
+    root,job,settings,session,state=original(tmp_path)
+    backend=backends.selected(settings)
+    plan=continuation.consultation_launch(root,job,settings=settings,backend=backend,profile=PROFILE)
+    initial=dict(step=3,**plan)
+    outcome=_unsubmitted_consultation_outcome(session)
+    if owner_shape!='inherited_thread':
+        # runtime._prelaunch_outcome and failed native launch both describe
+        # this empty slot without claiming to have attached the inherited W.
+        outcome.update(thread_id=None,native_identity=dict(path=None,session=None))
+        outcome['technical_diagnostic']['thread_bound']=False
+        if owner_shape=='runner_prelaunch':outcome['stop_reason']='watchdog_launch_failed'
+    source_work=c.workspace(root,1);current_work=c.workspace(root,3)
+    assert source_work!=current_work and session['workspace']==str(source_work)
+    with pytest.raises(ValueError,match='session binding'):
+        backend.validate_resume_session(session,current_work,session['home'])
+    retained=continuation._automatic_session_from_facts(root,3,outcome,original=initial,policy=settings)
+    assert retained==session
+    successor=dict(step=3,attempt=1,continuation_kind='reentry',context_mode='same_session',session=retained)
+    continuation._propagate_narrow_scope(initial,successor,last_record=None,new_record=None,source_outcome=outcome)
+    # This is the same pure selection consumed by native's attempt>0 preflight.
+    source=continuation.consultation_resume_workspace(root,3,intent=successor)
+    assert source==source_work
+    assert backend.validate_resume_session(retained,source,session['home'])==session
+    assert Path(session['path']).read_bytes()==b'opaque original native transcript\n'
+
+
+@pytest.mark.parametrize('delivered',[False,True])
+def test_requester_workspace_is_not_reused_after_unknown_or_delivered_first_turn(tmp_path,delivered):
+    root,job,settings,session,state=original(tmp_path)
+    backend=backends.selected(settings)
+    initial=dict(step=3,**continuation.consultation_launch(root,job,settings=settings,backend=backend,profile=PROFILE))
+    outcome=_unsubmitted_consultation_outcome(session)
+    if delivered:
+        current=dict(session,workspace=str(c.workspace(root,3)))
+        outcome.update(native_started=True,returncode=1,cleanup='observed_group_cleaned',
+            stop_reason='native_failure_event',native_activity_observed=True,
+            native_identity=dict(path=current['path'],home=current['home'],session=current),
+            native_thread_event=dict(type='thread.started',thread_id=current['thread_id']))
+        outcome['technical_diagnostic'].update(original_call_state='terminal',turn_bound=True)
+    else:
+        outcome['technical_diagnostic']['original_call_state']='unknown'
+    successor=dict(step=3,attempt=1,context_mode='same_session')
+    continuation._propagate_narrow_scope(initial,successor,last_record=None,new_record=None,source_outcome=outcome)
+    assert continuation.consultation_resume_workspace(root,3,intent=successor)==c.workspace(root,3)
+    if delivered:
+        assert continuation._automatic_session_from_facts(root,3,outcome,original=initial,policy=settings)==current
+    else:
+        with pytest.raises(continuation.ResumeUnavailable):
+            continuation._automatic_session_from_facts(root,3,outcome,original=initial,policy=settings)
+
+
+@pytest.mark.parametrize('action',['resume_research','continue_w'])
+@pytest.mark.parametrize('kind',['reentry','automatic_recovery'])
+@pytest.mark.parametrize('submission',['not_submitted','initialization_refused','unknown','sent','legacy_unattested'])
+def test_recovery_request_delivers_initial_consultation_only_with_non_submission_proof(
+        action,kind,submission):
+    from copy import deepcopy
+    from scidiscovery.research_loop import guidance
+    session=dict(thread_id='original-worker',path='/native/session',home='/native/home')
+    handoff=dict(version=1,requester_step=1,advice_step=2,mode='resume_requested',fallback_reason=None)
+    original=dict(step=3,context_mode='same_context',session=session,worker_continuation=handoff,
+        task_ref=dict(path='/instance/jobs/003.json'),native_profile=PROFILE,
+        budget_slice=dict(previous_tokens=71,previous_seconds=8))
+    outcome=_unsubmitted_consultation_outcome(session)
+    if submission=='initialization_refused':
+        from scidiscovery.research_loop import native_recovery
+        outcome.update(native_started=True,returncode=1,cleanup='observed_group_cleaned',
+            stop_reason='native_failure_event',
+            native_failure=native_recovery.classify(dict(type='turn.failed',code='connection_error',request_started=False)))
+        assert native_recovery.recoverable_source(outcome)
+        decision=native_recovery.decision(outcome,native_recovery.policy({}),
+            dict(retries=0,continues=0,wait_seconds=0.),session_available=True)
+        assert decision['action']=='retry' and not decision['startup_retry']
+    if submission=='unknown':outcome['technical_diagnostic']['original_call_state']='unknown'
+    if submission=='sent':
+        outcome.update(native_started=True,native_activity_observed=True,stop_reason='native_failure_event')
+        outcome['technical_diagnostic'].update(original_call_state='terminal',turn_bound=True)
+    if submission=='legacy_unattested':outcome.pop('technical_diagnostic')
+    originals=deepcopy((original,outcome))
+    intent=dict(step=3,attempt=1,continuation_kind=kind,context_mode='same_session',session=session,
+        task_ref=original['task_ref'],native_profile=PROFILE,budget_slice=dict(previous_tokens=71,previous_seconds=8))
+    continuation._propagate_narrow_scope(original,intent,last_record=None,new_record=None,
+        source_outcome=outcome)
+    continuation._validate_consultation_handoff(original,intent,outcome)
+    pending=submission in {'not_submitted','initialization_refused'}
+    assert intent.get('worker_continuation')==(handoff if pending else None)
+    assert (original,outcome)==originals and 'scope_source_ref' not in intent
+    for field in ('session','task_ref','native_profile','budget_slice'):
+        assert intent[field]==original[field]
+    mechanism=dict(ordinal=4,mechanism_ref='w001.retained')
+    job=dict(role='W',step=3,handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,
+        worker_continuity_version=2,advisory_scope_version=1,worker_view_version=1,
+        native_role_instruction=guidance.ADVISORY_WORKER_FIRST['W'],
+        scientific_response_fields=[],search=dict(breadth=dict(mechanisms=[mechanism])))
+    if action=='continue_w':job['evidence_return']=dict(kind='delivery_correction',step=2,corrections_used=1)
+    job['role_purpose_instruction']=guidance.role_contract(job)
+    rules=c.response_instructions(job)
+    advice=dict(conclusion='inputs/parents/002/conclusion.json',role='A',relation='consultation_advice',
+        scientific_result='Retained original A advice.',
+        decision_request=dict(question='Exact delivery question.',change_criterion='Exact evidence criterion.'))
+    task=dict(rules,parents=[advice])
+    prompt,_,_=native.render_scientific_request(job,task,intent,
+        backend_name='codex',instruction_transport='developer',remaining={},
+        execution_interface=dict(capabilities={},result_protocol='local-result-v1'),managed_command=['exp'])
+    assert ('Retained original A advice.' in prompt)==pending
+    assert ('Exact delivery question.' in prompt)==pending
+    assert ('"stage_response":' in prompt)==pending
+    assert ('"role_contract":' in prompt)==pending
+    if action=='continue_w':
+        assert ('"frozen_mechanisms":[{"number":4,"mechanism_ref":"w001.retained"}]' in prompt)==pending
+
+
+def test_pending_consultation_handoff_is_exact_and_legacy_omission_is_readable():
+    session=dict(thread_id='original-worker',path='/native/session',home='/native/home')
+    original=dict(session=session,worker_continuation=dict(mode='resume_requested',advice_step=2))
+    outcome=_unsubmitted_consultation_outcome(session)
+    old=dict(attempt=1,context_mode='same_session')
+    continuation._validate_consultation_handoff(original,old,outcome,accepted_intent=old)
+    accepted=dict(old,worker_continuation=dict(original['worker_continuation']))
+    continuation._validate_consultation_handoff(original,accepted,None,accepted_intent=accepted)
+    with pytest.raises(ValueError,match='consultation handoff'):
+        continuation._validate_consultation_handoff(original,old,outcome)
+    changed=dict(old,worker_continuation=dict(mode='resume_requested',advice_step=1))
+    with pytest.raises(ValueError,match='consultation handoff'):
+        continuation._validate_consultation_handoff(original,changed,outcome)
+    with pytest.raises(ValueError,match='consultation handoff'):
+        continuation._validate_consultation_handoff(original,changed,None,accepted_intent=changed)
+    fresh=dict(old,context_mode='new_context')
+    continuation._propagate_narrow_scope(original,fresh,last_record=None,new_record=None,source_outcome=outcome)
+    assert 'worker_continuation' not in fresh
+
+
 @pytest.mark.parametrize('mode',['same_context','new_context'])
 @pytest.mark.parametrize('summary',[
     pytest.param('Authored advice. '+'測'*550,id='authored'),

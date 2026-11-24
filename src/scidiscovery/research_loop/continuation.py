@@ -656,6 +656,15 @@ def _automatic_session_from_facts(root, step, outcome, *, original, policy):
     if backend.recovery_capability('resume').get('status')!='supported':
         raise ResumeUnavailable('worker_resume_unsupported_backend')
     retained = original.get('session') or {}
+    if _pending_consultation_handoff(original,outcome) is not None:
+        # This task's first turn never attached. Its accepted resume still
+        # names the requester W's session, even if this slot has no thread ID.
+        source_work=consultation_resume_workspace(root,step,intent=original)
+        try:
+            backend.validate_resume_session(retained,source_work,retained['home'])
+        except (MetadataUnavailable, OSError, ValueError) as error:
+            raise ResumeUnavailable('worker_resume_metadata_unavailable') from error
+        return retained
     # The stopped writer owns the current session facts; a resumed invocation
     # can advance them beyond the session retained in its launch intent.
     if (identity.get('session') is None and retained
@@ -869,7 +878,91 @@ def _repair_source_projection_spec(root, step, paths, original, *, settings=None
     return _acquire_repair_source_projection(root, step, paths, original, settings=settings)[0]
 
 
-def _propagate_narrow_scope(original, intent, *, last_record, new_record, set_context_mode=None, inherit_repairs=True):
+def _pending_consultation_handoff(original, outcome):
+    """Carry an undelivered first turn only with positive native-owner proof.
+
+    A retained thread does not prove that this task's initial advice reached
+    it. Conversely, absent or uncertain transport evidence never permits
+    repeating that handoff, including for historical accepted attempts.
+    """
+    from . import native_recovery
+    handoff=original.get('worker_continuation')
+    if (not isinstance(handoff,dict) or handoff.get('mode')!='resume_requested'
+            or not isinstance(original.get('session'),dict) or not isinstance(outcome,dict)):
+        return None
+    if (native_recovery.attempt_not_submitted(outcome,intent=original)
+            or native_recovery.quota_launch_refused(outcome,intent=original)):
+        return handoff
+    # A launched transport can positively reject initialization before the
+    # resumed turn is submitted. The ordinary automatic-recovery gates still
+    # decide whether any successor is admissible; this only carries its first
+    # handoff when the exact inherited thread has no new turn or activity.
+    from .native_usage import transport_diagnostic
+    diagnostic=transport_diagnostic(outcome.get('technical_diagnostic'))
+    retained=original['session'];identity=outcome.get('native_identity') or {}
+    meter=outcome.get('metering') or {}
+    if not isinstance(meter,dict):return None
+    tokens=meter.get('tokens') or {};calls=meter.get('calls') or {}
+    terminal=outcome.get('terminal_evidence') or {};failure=outcome.get('native_failure')
+    if (any(not isinstance(value,dict) for value in (identity,tokens,calls,terminal,failure))
+            or any(not isinstance(retained.get(key),str) or not retained[key]
+                for key in ('thread_id','path','home'))):
+        return None
+    if (diagnostic is not None and diagnostic['original_call_state']=='not_submitted'
+            and diagnostic['thread_bound'] and not diagnostic['turn_bound']
+            and outcome.get('native_started') is True
+            and type(outcome.get('returncode')) is int and outcome['returncode']!=0
+            and outcome.get('stop_reason') in {None,'native_failure_event'}
+            and outcome.get('terminal_observed') is False
+            and outcome.get('cleanup')=='observed_group_cleaned'
+            and outcome.get('native_activity_observed') is False
+            and failure.get('not_accepted') is True
+            and outcome.get('thread_id')==retained.get('thread_id')
+            and identity.get('path')==retained.get('path')
+            and identity.get('home')==retained.get('home') and identity.get('session') in (None,retained)
+            and outcome.get('raw_ref') is None and outcome.get('output_status') in (None,'missing')
+            and meter.get('has_observation') is False and meter.get('turn_id') is None
+            and meter.get('thread_id',retained['thread_id'])==retained['thread_id']
+            and meter.get('session_binding') in (None,retained)
+            and all(type(tokens.get(key)) is int and tokens[key]==0
+                for key in ('input_tokens','cached_input_tokens','output_tokens'))
+            and not any(calls.values())
+            and not terminal.get('activity') and not terminal.get('ambiguous')
+            and terminal.get('thread',retained['thread_id'])==retained['thread_id']
+            and all(terminal.get(key) is None for key in ('terminal','final','completed_before'))):
+        return handoff
+    return None
+
+
+def _validate_consultation_handoff(original, intent, outcome, *, accepted_intent=None):
+    if intent==accepted_intent:
+        # Admission already qualified this exact immutable ledger original.
+        # Retained reads check inheritance without repeating that acceptance.
+        # Older recoveries omitted the field; absence makes no delivery claim.
+        if 'worker_continuation' not in intent:return
+        expected=(original.get('worker_continuation')
+            if intent.get('context_mode')!='new_context' else None)
+    else:
+        expected=(_pending_consultation_handoff(original,outcome)
+            if intent.get('context_mode')!='new_context' else None)
+    if intent.get('worker_continuation')!=expected:
+        raise ValueError('Recovery changed its undelivered Worker consultation handoff')
+
+
+def consultation_resume_workspace(root, step, *, intent):
+    """Select the requester from the original or accepted pending binding."""
+    handoff=intent.get('worker_continuation')
+    if handoff is None:return c.workspace(root,step)
+    requester,advice=handoff.get('requester_step'),handoff.get('advice_step')
+    if (handoff.get('version')!=1 or intent.get('step')!=step
+            or type(requester) is not int or type(advice) is not int
+            or not 0<requester<advice<step):
+        raise ValueError('Pending Worker consultation changed its exact requester')
+    return c.workspace(root,requester)
+
+
+def _propagate_narrow_scope(original, intent, *, last_record, new_record, set_context_mode=None, inherit_repairs=True,
+        source_outcome=None):
     from . import author_closeout
     narrow = False
     if inherit_repairs:
@@ -892,6 +985,9 @@ def _propagate_narrow_scope(original, intent, *, last_record, new_record, set_co
         narrow = True
     if narrow and last_record is not None:
         intent['scope_source_ref'] = copy.deepcopy(original.get('scope_source_ref')) or c.record_ref(last_record / 'native-intent.json')
+    handoff=_pending_consultation_handoff(original,source_outcome)
+    if handoff is not None and intent.get('context_mode',set_context_mode)!='new_context':
+        intent['worker_continuation']=copy.deepcopy(handoff)
     return narrow
 
 
@@ -1076,6 +1172,7 @@ def validate_automatic(root, step, intent, *, prior_record=None, prior_intents=N
     if job is None:
         job = c.read(c.regular(Path(root) / 'jobs' / f'{step:03d}.json'))
     prior_intent = prior_intents[-1]
+    _validate_consultation_handoff(prior_intent,intent,outcome,accepted_intent=accepted_intent)
     boundary, same_scope = (final_boundary if final_boundary is not None
         else _final_boundary_same_scope(root, step, job, prior_intent))
     if boundary and not same_scope:
@@ -1254,6 +1351,7 @@ def _automatic_start_locked(root, step, decision, *, inventory=None, recovery_wa
             native_intent_ref=dict(path=str(last / 'native-intent.json')), new_context=True,
             automatic=request, context_reason=current['new_context'], inventory=inventory, job=job)
     original = c.read(c.regular(last / 'native-intent.json'))
+    source_outcome=c.native_outcome(last)
     projection_spec = None
     if request['startup_retry']:
         repair_source = (dict(work_repair=current['work_repair'])
@@ -1278,7 +1376,7 @@ def _automatic_start_locked(root, step, decision, *, inventory=None, recovery_wa
         intent['work_repair'] = current['work_repair']
     _propagate_narrow_scope(original, intent, last_record=last, new_record=record,
         set_context_mode=('new_context' if request['startup_retry'] else 'same_session'),
-        inherit_repairs=(current.get('work_repair') is None))
+        inherit_repairs=(current.get('work_repair') is None),source_outcome=source_outcome)
     if request['startup_retry']:
         intent['context_mode'] = 'new_context'
         stopped = None if author_closeout.author_intent(original) else stopped_checkpoint(last)
@@ -1288,7 +1386,7 @@ def _automatic_start_locked(root, step, decision, *, inventory=None, recovery_wa
         intent.update(execution.fresh_context_home(root, step, number,
             policy=settings.get('resume_policy') or {}))
     if not request['startup_retry']:
-        intent['session'] = _automatic_session(root, step, last, c.read(last / 'native-outcome.json'))
+        intent['session'] = _automatic_session_from_facts(root,step,source_outcome,original=original,policy=settings)
     validate_automatic(root, step, intent, prior_record=last,
         prior_intents=[c.read(c.regular(path / 'native-intent.json')) for path in paths], inventory=inventory,
         settings=settings, job=job, repair_projection=(projection_spec if request['startup_retry'] else _UNSET))
@@ -1542,9 +1640,10 @@ def _validate_new_context_brief(intent, saved_checkpoint, *, accepted_intent=Non
 def validate_reentry_from_facts(root, job, intent, prior, *, saved, original, settings, source_session,
         accepted_anchor, saved_checkpoint=None, accepted_intent=None, final_boundary=None,
         author_verified=None, prior_paths=None, prior_intents=None, repair_valid=None,
-        repair_projection=_UNSET):
+        repair_projection=_UNSET, source_outcome=None):
     """Pure retained reentry validation; the operation owner acquires facts."""
     from . import author_closeout
+    _validate_consultation_handoff(original,intent,source_outcome,accepted_intent=accepted_intent)
     anchor = intent.get('budget_slice', {})
     expected = dict(original['budget_slice'], boot_id=anchor.get('boot_id'),
         advance_seconds=saved['advance_seconds'],
@@ -1651,7 +1750,9 @@ def validate_reentry(root, job, intent, prior, *, saved, original, settings, sou
         if author_closeout.author_intent(original) else None)
     return validate_reentry_from_facts(root, job, intent, prior, saved=saved, original=original,
         settings=settings, source_session=source_session, accepted_anchor=accepted_anchor,
-        saved_checkpoint=saved_checkpoint, accepted_intent=accepted_intent, author_verified=author_verified)
+        saved_checkpoint=saved_checkpoint, accepted_intent=accepted_intent, author_verified=author_verified,
+        source_outcome=(c.native_outcome(prior)
+            if intent.get('worker_continuation') is not None and intent!=accepted_intent else None))
 
 
 def reenter(root, step, *, explicit=False, expected_attempt=None, native_intent_ref=None, new_context=False):
@@ -1876,7 +1977,8 @@ def _reenter_locked(root, step, *, explicit=False, expected_attempt=None, native
         root_intent_ref=c.record_ref(paths[0] / 'native-intent.json'), previous=execution.proof(prior),
         context_mode=mode,budget_slice=anchor,interruption=c.record_ref(marker),
         **(dict(explicit_recovery=True,recovery_new_context=bool(new_context)) if explicit else {}))
-    _propagate_narrow_scope(original, intent, last_record=prior, new_record=record, inherit_repairs=True)
+    _propagate_narrow_scope(original, intent, last_record=prior, new_record=record, inherit_repairs=True,
+        source_outcome=original_outcome)
     if repair_projection is not _UNSET and repair_projection is not None:
         intent['repair_source_projection'] = repair_projection
     if session_ref is not None:intent['session']=session_ref
@@ -1890,7 +1992,8 @@ def _reenter_locked(root, step, *, explicit=False, expected_attempt=None, native
     validate_reentry_from_facts(root,job,intent,prior,saved=saved,original=original,settings=settings,
         source_session=session_ref,accepted_anchor=anchor,saved_checkpoint=stopped,
         final_boundary=(boundary, same_scope),author_verified=author_verified,
-        prior_paths=paths,repair_valid=repair_valid,repair_projection=repair_projection)
+        prior_paths=paths,repair_valid=repair_valid,repair_projection=repair_projection,
+        source_outcome=original_outcome)
     from . import accepted_budget
     # A reboot ends this local writer without producing a native outcome.
     # Close its accepted accounting with the retained observed lower bound;
