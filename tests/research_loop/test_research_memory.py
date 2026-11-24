@@ -215,10 +215,7 @@ def test_research_publication_keeps_one_complete_memory_and_removes_legacy_dupli
     monkeypatch.setattr(c,'regular',no_reads)
     navigation=lineage.research_navigation(prior,dict(role=role,purpose=purpose,step=2,research_strategy_version=3),
         science,node_path='nodes/002')
-    assert navigation['candidate_memory']==memory
-    assert navigation['candidate_memory']['candidates']==memory['candidates']
-    assert navigation['candidate_memory']['clues']==memory['clues']
-    assert navigation['candidate_memory']['source']==memory['source']
+    assert research_memory.expand(navigation['candidate_memory'])==memory
     assert 'direction_supervision' not in navigation and 'research_notes' not in navigation
     assert 'unresolved_questions' not in navigation
     assert all('handoff' not in row for key,row in navigation.items() if key.startswith('latest_') and row is not None)
@@ -460,7 +457,7 @@ def public_candidate_memory(root,job,view):
     public=accepted_prefix.visibility(root,job['history']['prefix'])
     index=view['lineage']['indexes']['research']
     assert index.startswith('inputs/history/')
-    return c.read(public/index.removeprefix('inputs/history/'))['candidate_memory']
+    return accepted_prefix.navigation(root,job['history']['prefix'])['research']['candidate_memory']
 
 
 def assert_compact_memory_preview(preview,memory):
@@ -953,7 +950,7 @@ def test_declared_managed_candidate_and_artifact_memory_reach_successor(
     job=c.build_job(root,3,'W',[2]);view=c.science_view(job,root)
     public=accepted_prefix.visibility(root,job['history']['prefix'])
     research_index=view['lineage']['indexes']['research']
-    retained=c.read(public/research_index.removeprefix('inputs/history/'))['candidate_memory']['candidates'][0]
+    retained=public_candidate_memory(root,job,view)['candidates'][0]
     assert retained['candidate']=='W002-C001/artifacts/model.bin'
     assert [item['ref'] for item in retained['evidence']]==expected
     assert [item['relation'] for item in retained['evidence']]==['supports','opposes']
@@ -965,3 +962,113 @@ def test_declared_managed_candidate_and_artifact_memory_reach_successor(
     assert (public/expected[1].removeprefix('inputs/history/')).read_bytes()==result_bytes
     assert original_result.read_bytes()==result_bytes and (record/'science-output.json').read_bytes()==raw_bytes
     assert c.read(record/'science-output.json')['research_memory']==memory
+
+
+def test_compact_memory_round_trip_keeps_mixed_sources_and_exact_evidence():
+    value=selected_memory()
+    value['clues']=[dict(observed_fact='A limited negative',applicability='Only this public split',
+        limited_negative='No broader failure is established',evidence=value['candidates'][0]['evidence'])]
+    memory=research_memory.project(value,**memory_facts(),source=dict(source_step=1,source_role='W',original='original.json'))
+    memory['clues'][0]['source']=dict(source_step=9,source_role='W',original='other.json',pointer='/research_memory/clues/2')
+    before=copy.deepcopy(memory)
+    encoded=research_memory.compact(memory)
+    assert 'source' not in encoded['candidates'][0]
+    assert encoded['candidates'][0]['pointer']=='/research_memory/candidates/0'
+    assert encoded['clues'][0]['source']==memory['clues'][0]['source']
+    assert encoded['evidence_base']=='inputs/history/'
+    assert encoded['clues'][0]['evidence'][0]['ref']=='observation.json'
+    assert research_memory.expand(encoded)==before and memory==before
+    assert research_memory.compact(research_memory.expand(encoded))==encoded
+
+
+def test_compact_navigation_keeps_complete_differently_scoped_claims_and_author_bindings():
+    memory=research_memory.project(selected_memory(),**memory_facts(),source={'original':'old.json'})
+    navigation={}
+    for step,role,purpose in ((1,'W',None),(2,'A','worker_consultation'),(3,'A',None)):
+        navigation=lineage.research_navigation(navigation,dict(step=step,role=role,purpose=purpose,research_strategy_version=3),
+            dict(summary=f'Distinct {purpose or role} claim',limitations=[f'Scope of step {step}']),
+            node_path=f'nodes/goal/{step:03d}',retained_memory=memory)
+    before=copy.deepcopy(navigation)
+    compact=research_memory.compact_navigation(navigation)
+    assert compact['navigation_base']=='inputs/history/nodes/goal/'
+    assert compact['current_author_ref']==dict(pointer='/latest_assessment')
+    assert compact['previous_ref']==dict(pointer='/latest_consultation_a')
+    assert compact['latest_assessment']['summary']!=compact['latest_consultation_a']['summary']
+    assert research_memory.expand_navigation(compact)==navigation==before
+    assert research_memory.resolve(compact,load=lambda ref:pytest.fail('Inline memory'))['current_author']==navigation['current_author']
+
+
+def test_memory_reference_is_direct_and_changed_rejection_publishes_a_snapshot():
+    memory=research_memory.project(selected_memory(),**memory_facts(),source=dict(source_step=1,source_role='W'))
+    science=dict(summary='Retain the conditional finding',limitations=[])
+    first=lineage.research_navigation({},dict(role='W',step=1,research_strategy_version=3),science,
+        node_path='nodes/goal/001',retained_memory=memory)
+    reference=dict(path='inputs/history/nodes/goal/001/research.json',pointer='/candidate_memory')
+    accepted=research_memory.resolve(first,load=lambda ref:pytest.fail('Inline memory must not reopen a page'),current_ref=reference)
+    second=lineage.research_navigation(accepted,dict(role='H',step=2,research_strategy_version=3),science,node_path='nodes/goal/002')
+    assert 'candidate_memory' not in second and second['candidate_memory_ref']==reference
+    loaded=[]
+    resolved=research_memory.resolve(second,load=lambda ref:(loaded.append(ref) or first))
+    third=lineage.research_navigation(resolved,dict(role='A',step=3,research_strategy_version=3),science,node_path='nodes/goal/003')
+    assert third['candidate_memory_ref']==reference and loaded==[reference]
+    with pytest.raises(ValueError,match='directly'):
+        research_memory.resolve(third,load=lambda ref:second)
+    rejected=lineage.research_navigation(resolved,dict(role='W',step=3,research_strategy_version=3),
+        dict(science,research_memory='invalid'),node_path='nodes/goal/003',memory_facts=memory_facts())
+    assert 'candidate_memory_ref' not in rejected
+    updated=research_memory.expand(rejected['candidate_memory'])
+    assert updated['candidates']==memory['candidates'] and updated['source']==memory['source']
+    assert updated['update_source']['source_step']==3 and updated['update_diagnostics']
+
+
+def test_compact_empty_failed_and_unsubmitted_memory_remain_distinct():
+    empty=research_memory.project(dict(question='',candidates=[],clues=[]),**memory_facts(),source={'original':'clear.json'})
+    failed=research_memory.project('invalid',**memory_facts(),source={'original':'failed.json'})
+    assert research_memory.expand(research_memory.compact(empty))==empty
+    assert research_memory.expand(research_memory.compact(failed))==failed
+    omitted=lineage.research_navigation({},dict(role='H',step=1,research_strategy_version=3),
+        dict(summary='No selected memory',limitations=[]),node_path='nodes/goal/001')
+    assert 'candidate_memory' not in omitted and 'candidate_memory_ref' not in omitted
+
+
+def test_direct_memory_reference_can_read_a_frozen_legacy_inline_index():
+    memory=research_memory.project(selected_memory(),**memory_facts(),source={'original':'old.json'})
+    old=dict(research=dict(candidate_memory=memory))
+    before=copy.deepcopy(old)
+    reference=dict(path='inputs/history/nodes/001/index.json',pointer='/research/candidate_memory')
+    research=research_memory.resolve(dict(candidate_memory_ref=reference),load=lambda ref:old)
+    assert research['candidate_memory']==memory and old==before
+    assert research['candidate_memory_ref']==reference
+
+
+def test_accepted_memory_references_reach_ui_and_fork_without_chains(tmp_path):
+    from scidiscovery.research_loop import controller,fork_runtime,fork_service,instance_display
+    from test_history_handoff import finish
+    from test_scientific_guidance import prepare
+    root=prepare(tmp_path,None,research_strategy_version=3)
+    finish_memory(root,1,[],artifact_memory('artifacts/residual.txt'),files={'residual.txt':'conditional evidence'})
+    finish(root,2,'H',[1],action='analyze')
+    finish(root,3,'A',[1,2],action='continue_w')
+    selected=c.build_job(root,4,'W',[3])
+    prefix=selected['history']['prefix'];public=accepted_prefix.visibility(root,prefix)
+    first=accepted_prefix.member(root,prefix,1)
+    content_path=Path(first['navigation']['path']).with_name('research.json')
+    expected=dict(path='inputs/history/'+content_path.as_posix(),pointer='/candidate_memory')
+    assert selected['history']['view']['indexes']['research']==expected['path']
+    for step in (2,3):
+        owner=accepted_prefix.member(root,prefix,step)
+        page=c.read(public/Path(owner['navigation']['path']).with_name('research.json'))
+        assert page['candidate_memory_ref']==expected and 'candidate_memory' not in page
+        assert owner['research_ref']['size_bytes']==len(research_memory.publication_bytes(page))
+    retained=accepted_prefix.navigation(root,prefix)['research']['candidate_memory']
+    displayed=instance_display.node(root,3)
+    assert displayed['research']['candidate_memory']==retained
+    assert public/content_path in displayed['navigation_paths']
+    assert displayed['navigation_fingerprint'] is not None
+    with controller._writer(root):pass
+    child=tmp_path/'child';allowance=dict(max_tokens=200,max_seconds=30,max_steps=1)
+    planned=fork_service.preview(root,4,child,budget=allowance)
+    fork_service.create(root,4,child,budget=allowance,expected_preview_id=planned['preview_id'],operation_id='memory-direct-reference')
+    fork_runtime.build_selected_job(child,4)
+    inherited=accepted_prefix.navigation(child,accepted_prefix.current(child))['research']['candidate_memory']
+    assert inherited==retained

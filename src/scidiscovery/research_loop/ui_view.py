@@ -1486,7 +1486,8 @@ def candidate_projection(root, before_step, *, job=None, reader=None, history_on
 
 def candidate_memory(node, clean, *, loaded_nodes=()):
     """Bounded W-selected navigation from one already loaded accepted view."""
-    memory=(node.get('research') or {}).get('candidate_memory')
+    from . import research_memory
+    memory=research_memory.expand((node.get('research') or {}).get('candidate_memory'))
     if not isinstance(memory,dict):return dict(coverage='unknown',candidates=[],clues=[])
     source=memory.get('source') or {}
     step=source.get('source_step')

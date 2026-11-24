@@ -927,9 +927,10 @@ def inspect_source(parent_root, selected_job_ref):
         if frozen_prefix!=request['prefix']:
             raise ValueError('Fork review history differs from its immutable requested prefix')
     if frozen_prefix is not None:
-        from . import accepted_prefix
+        from . import accepted_prefix,research_memory
         namespace=accepted_prefix._view_key(frozen_prefix)
         owner=o.source_for_ref(prefix_source,dict(origin_identity=frozen_prefix['branch'],path='settings.json'))
+        research_pages={};research_views=[]
         for ordinal in range(1,frozen_prefix['count']+1):
             ordinal_ref=closure.add(owner,f'{accepted_prefix.MEMBERS}/{namespace}/ordinals/{ordinal:09d}.json')
             binding=_json(o.resolve_ref(owner,ordinal_ref))
@@ -941,6 +942,8 @@ def inspect_source(parent_root, selected_job_ref):
                 raise ValueError('Fork history member crosses its frozen input cut')
             nav_ref=closure.add(owner,frozen_prefix['visibility_root']['path']+'/'+member['navigation']['path'])
             navigation=_json(o.resolve_ref(owner,nav_ref))
+            public_index='inputs/history/'+member['navigation']['path']
+            research_pages[public_index]=navigation
             inventory=accepted_prefix.navigation_manifest(navigation,member)
             research_ref=accepted_prefix.research_file(navigation,member)
             if research_ref is not None:
@@ -948,7 +951,10 @@ def inspect_source(parent_root, selected_job_ref):
                 # alongside the raw index rather than reconstructed from it.
                 path=(Path(nav_ref['path']).parent/research_ref['path']).as_posix()
                 reference=closure.reference(owner,path,proof=research_ref,visibility='historical_science')
-                o.resolve_ref(owner,reference)
+                research=_json(o.resolve_ref(owner,reference))
+                research_pages['inputs/history/'+str(Path(member['navigation']['path']).parent/'research.json')]=research
+            else:research=navigation.get('research')
+            if isinstance(research,dict):research_views.append(research)
             for view_ref in accepted_prefix.navigation_files(navigation,member).values():
                 path=(Path(nav_ref['path']).parent/view_ref['path']).as_posix()
                 reference=closure.reference(owner,path,proof=view_ref,visibility='historical_science')
@@ -966,6 +972,13 @@ def inspect_source(parent_root, selected_job_ref):
             science_nodes.append(dict(step=member['step'],seal_ref=dict(member['seal_ref'],
                 origin_identity=member['origin_identity']),member_ref=member_ref,navigation_ref=nav_ref,
                 scientific_event=event_ref))
+        def selected_memory_page(reference):
+            try:return research_pages[reference['path']]
+            except KeyError:raise ValueError('Fork memory reference is outside its selected input closure') from None
+        for research in research_views:
+            # Accepted pages are collected once above. Verify direct bindings
+            # from that exact closure without following arbitrary science text.
+            research_memory.resolve(research,load=selected_memory_page)
     else:
         raise ValueError('Fork task lacks its exact accepted input prefix')
     for row in science_nodes:

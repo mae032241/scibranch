@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from scidiscovery.research_loop import accepted_prefix, contracts as c, history, lineage, shared_input_views
+from scidiscovery.research_loop import accepted_prefix, contracts as c, history, lineage, research_memory, shared_input_views
 from test_history_handoff import finish
 from test_lineage_view import scene
 
@@ -60,12 +60,12 @@ def test_current_research_index_links_complete_accepted_original(tmp_path):
     assert any(argv[index:index+3]==['--ro-bind',str(public),str(logical_history)]
         for index in range(len(argv)-2))
     research_path=public/(work/job['history']['view']['indexes']['research']).relative_to(logical_history)
-    research=c.read(research_path)
+    research=research_memory.expand_navigation(c.read(research_path))
     source=research['latest_h']
     assert source['source_step']==1 and source['source_role']=='H'
     assert c.read(public/(work/source['original']).relative_to(logical_history))['scientific_result']==original
     assert c.read(public/(work/source['science']).relative_to(logical_history))['scientific_result']==original
-    assert research['latest_w'] is None and research['latest_assessment'] is None
+    assert not {'latest_w','latest_assessment'} & research.keys()
     assert (public/(work/source['original']).relative_to(logical_history)).stat().st_mode & 0o222 == 0
 
 
@@ -104,7 +104,7 @@ def test_accepted_recent_excerpt_is_explicit_and_complete_original_is_readable_f
     parent=view['parents'][0]
     public=accepted_prefix.visibility(root,accepted_prefix.for_job(job))
     logical_history=work/'inputs/history'
-    research=c.read(public/(work/view['lineage']['indexes']['research']).relative_to(logical_history))
+    research=research_memory.expand_navigation(c.read(public/(work/view['lineage']['indexes']['research']).relative_to(logical_history)))
     source=research['latest_h']
     if role=='W':
         # W receives the assigned H return itself; the same-node excerpt is not repeated.
@@ -151,7 +151,7 @@ print(json.dumps(dict(candidates=rows,current_candidate=None,actual_submission=N
     def read_logical(path):
         assert path.startswith('inputs/history/')
         return c.read(public/path.removeprefix('inputs/history/'))
-    research=read_logical(view['indexes']['research'])
+    research=research_memory.expand_navigation(read_logical(view['indexes']['research']))
     assert research['candidates']==view['indexes']['candidates']
     current=read_logical(research['candidates'])
     assert current['step']==2 and not any(row['kind']=='candidate' for row in current['entities'])
@@ -164,7 +164,7 @@ print(json.dumps(dict(candidates=rows,current_candidate=None,actual_submission=N
     assert not {'evidence','proofs','snapshot','binding','origin_identity','source_ref'} & retained.keys()
     assert str(root) not in json.dumps(retained)
     nominations=read_logical('inputs/history/breadth-table.json')['nominations']
-    assert not nominations['representatives'] and not nominations['extras']
+    assert 'representatives' not in nominations and 'extras' not in nominations
 
 
 def test_consultation_recommendation_text_does_not_enter_candidate_admission(monkeypatch):
@@ -175,3 +175,25 @@ def test_consultation_recommendation_text_does_not_enter_candidate_admission(mon
     assert history.validate_recommendation(
         dict(role='A',purpose='worker_consultation',handoff_protocol=30),
         dict(candidate_recommendation='unavailable-author-text'))==[]
+
+def test_breadth_navigation_shares_defaults_and_keeps_foreign_originals(tmp_path):
+    branch=dict(goal_id='local',settings_ref=dict(path='/local/settings.json'))
+    foreign=dict(goal_id='parent',settings_ref=dict(path='/parent/settings.json'))
+    mechanisms={}
+    for n,origin in enumerate((branch,foreign),1):
+        ref=f'w{n:03d}.local'
+        mechanisms[ref]=dict(source_origin_identity=origin,source_step=n,source_role='W',ordinal=n,
+            label='Check',minimal_test='Check' if n==1 else 'Measure noise',status='pending',
+            origin_ref=dict(goal_id=origin['goal_id'],source_step=n,source_role='W',mechanism_ref=ref),
+            participated_cycles=0)
+    summary=dict(table=dict(ordinals=list(mechanisms),mechanisms=mechanisms,
+        nominations=dict(source_step=None,by_mechanism_ref={},latest_extras=[])))
+    accepted_prefix._publish_breadth(tmp_path,summary,branch=branch)
+    page=c.read(tmp_path/'breadth-table.json')
+    left,right=page['mechanisms']
+    assert page['mechanism_defaults']==dict(source_role='W',participated_cycles=0)
+    assert 'origin_ref' not in left and 'minimal_test' not in left and 'scope' not in left
+    assert right['origin_ref']==mechanisms['w002.local']['origin_ref'] and right['minimal_test']=='Measure noise'
+    for name,n,row in [('local',1,left),('parent',2,right)]:
+        assert page['original_base']+row['original']==f'inputs/history/nodes/{name}/{n:03d}/scientific-original.json'
+    assert page['nominations']==dict(pending_mechanisms=list(mechanisms))

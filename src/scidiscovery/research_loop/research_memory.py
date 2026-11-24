@@ -7,6 +7,189 @@ from __future__ import annotations
 
 import copy
 import json
+import posixpath
+import re
+
+NAVIGATION_SCOPE=('Authored navigation; linked originals retain complete claims and limitations. '
+    'Consultation is not a completed A assessment. No ranking, execution permission or qualification.')
+_COMPACT_NAVIGATION_SCOPE='Authored excerpts; see originals for full claims and limitations.'
+
+
+def _navigation_paths(research):
+    """Only control-defined locator slots; authored prose is never traversed."""
+    for field in ('latest_w','latest_h','latest_assessment','latest_consultation_a','current_author','previous'):
+        row=research.get(field)
+        if not isinstance(row,dict):continue
+        for key in ('science','original'):
+            if isinstance(row.get(key),str):yield row,key
+        result=row.get('scientific_result')
+        if isinstance(result,dict) and isinstance(result.get('path'),str):yield result,'path'
+    if isinstance(research.get('candidates'),str):yield research,'candidates'
+
+
+def compact_navigation(research):
+    """Share exact navigation prefixes without shortening scientific claims."""
+    result=copy.deepcopy(research)
+    paths=list(_navigation_paths(result))
+    if not paths:return result
+    originals=[row[key] for row,key in paths]
+    if all(path.startswith('inputs/history/nodes/') for path in originals):
+        base=posixpath.commonpath([posixpath.dirname(path) for path in originals])+'/'
+        if base.startswith('inputs/history/nodes/'):
+            result['navigation_base']=base
+            for row,key in paths:row[key]=row[key][len(base):]
+            if result.get('scope')==NAVIGATION_SCOPE:result['scope']=_COMPACT_NAVIGATION_SCOPE
+            excerpts=[]
+            roles=dict(latest_w='W',latest_h='H',latest_assessment='A',latest_consultation_a='A')
+            for field,role in roles.items():
+                row=result.get(field)
+                if not isinstance(row,dict):continue
+                defaults=dict(summary_truncated=False,limitations_truncated=False,limitations_omitted_count=0,limitations=[])
+                if row.get('source_role')==role and all(key in row for key in defaults):
+                    excerpts.append(field);row.pop('source_role')
+                    for key,value in defaults.items():
+                        if row[key]==value:row.pop(key)
+                locator=row.get('scientific_result')
+                if locator==dict(path=row.get('science'),pointer='/scientific_result'):
+                    row['scientific_result']='/scientific_result'
+            if excerpts:result['excerpt_defaults']=excerpts
+            for field in ('current_author','previous'):
+                source=result.get(field)
+                if not isinstance(source,dict):continue
+                for name,role in roles.items():
+                    row=result.get(name)
+                    if isinstance(row,dict) and source==dict(source_step=row.get('source_step'),
+                            source_role=role,science=row.get('science'),original=row.get('original')):
+                        result.pop(field);result[field+'_ref']=dict(pointer='/'+name);break
+    return result
+
+
+def expand_navigation(research):
+    result=copy.deepcopy(research)
+    base=result.pop('navigation_base',None)
+    if base is None:return result
+    if (not isinstance(base,str) or not base.startswith('inputs/history/nodes/') or not base.endswith('/')
+            or any(part in ('.','..','') for part in base[:-1].split('/'))):
+        raise ValueError('Exact research navigation base required')
+    if result.get('scope')==_COMPACT_NAVIGATION_SCOPE:result['scope']=NAVIGATION_SCOPE
+    for row,key in _navigation_paths(result):
+        path=row[key]
+        if path.startswith('inputs/history/'):continue
+        if path.startswith('/') or any(part in ('.','..','') for part in path.split('/')):
+            raise ValueError('Exact relative research navigation required')
+        row[key]=base+path
+    roles=dict(latest_w='W',latest_h='H',latest_assessment='A',latest_consultation_a='A')
+    for field in result.pop('excerpt_defaults',[]):
+        if field not in roles or not isinstance(result.get(field),dict):
+            raise ValueError('Exact research excerpt defaults required')
+        row=result[field]
+        for key,value in dict(source_role=roles[field],summary_truncated=False,limitations_truncated=False,
+                limitations_omitted_count=0,limitations=[]).items():row.setdefault(key,value)
+    for name in roles:
+        row=result.get(name)
+        if isinstance(row,dict) and row.get('scientific_result')=='/scientific_result':
+            row['scientific_result']=dict(path=row['science'],pointer='/scientific_result')
+    for field in ('current_author','previous'):
+        ref=result.pop(field+'_ref',None)
+        if ref is None:continue
+        if (field in result or not isinstance(ref,dict) or set(ref)!={'pointer'}
+                or ref['pointer'] not in {'/'+name for name in roles}):
+            raise ValueError('Exact local research author pointer required')
+        source=result.get(ref['pointer'][1:])
+        if not isinstance(source,dict):raise ValueError('Research author pointer is unavailable')
+        result[field]={key:copy.deepcopy(source[key]) for key in ('source_step','source_role','science','original')}
+    return result
+
+
+def publication_bytes(research):
+    """The research publisher and manifest share these exact public bytes."""
+    return (json.dumps(research,ensure_ascii=False,allow_nan=False,separators=(',',':'))+'\n').encode()
+
+
+def compact(memory):
+    """Encode one snapshot; relative evidence stays directly usable with its base."""
+    result=copy.deepcopy(memory)
+    result['format']='compact-v1'
+    source=result.get('source')
+    evidence=[]
+    for field in ('candidates','clues'):
+        for row in rows(result,field):
+            origin=row.get('source')
+            if isinstance(origin,dict) and 'pointer' in origin and {key:value for key,value in origin.items() if key!='pointer'}==source:
+                row['pointer']=origin['pointer'];row.pop('source')
+            evidence.extend(item for item in row.get('evidence',[]) if isinstance(item.get('ref'),str))
+            for key in ('evidence','limitations'):
+                if row.get(key)==[]:row.pop(key)
+            if field=='candidates' and row.get('open_question')=='':row.pop('open_question')
+        if result.get(field)==[]:result.pop(field)
+    if result.get('diagnostics')==[]:result.pop('diagnostics')
+    references=[item['ref'] for item in evidence]
+    if references and all(path.startswith('inputs/history/') for path in references):
+        base=posixpath.commonpath([posixpath.dirname(path) for path in references])+'/'
+        if base.startswith('inputs/history/'):
+            result['evidence_base']=base
+            for item in evidence:item['ref']=item['ref'][len(base):]
+    return result
+
+
+def expand(memory):
+    """Restore complete host facts while preserving frozen legacy snapshots."""
+    if not isinstance(memory,dict):return memory
+    result=copy.deepcopy(memory)
+    if result.get('format')!='compact-v1':return result
+    result.pop('format')
+    base=result.pop('evidence_base',None)
+    if base is not None and (not isinstance(base,str) or not base.startswith('inputs/history/')
+            or not base.endswith('/') or any(part in ('.','..','') for part in base[:-1].split('/'))):
+        raise ValueError('Exact memory evidence base required')
+    result.setdefault('candidates',[])
+    if 'question' in result:
+        result.setdefault('clues',[]);result.setdefault('diagnostics',[])
+    for field in ('candidates','clues'):
+        for row in rows(result,field):
+            if 'pointer' in row:
+                if 'source' in row or not isinstance(result.get('source'),dict):
+                    raise ValueError('Exact memory row source required')
+                row['source']=dict(copy.deepcopy(result['source']),pointer=row.pop('pointer'))
+            row.setdefault('evidence',[])
+            if field=='candidates':
+                row.setdefault('limitations',[]);row.setdefault('open_question','')
+            if base is not None:
+                for item in row['evidence']:
+                    ref=item.get('ref')
+                    if isinstance(ref,str) and not ref.startswith('inputs/'):
+                        if ref.startswith('/') or any(part in ('.','..','') for part in ref.split('/')):
+                            raise ValueError('Exact relative memory evidence required')
+                        item['ref']=base+ref
+    return result
+
+
+def reference(value):
+    """Validate a direct accepted content-page pointer without acquiring files."""
+    if (not isinstance(value,dict) or set(value)!={'path','pointer'}
+            or not isinstance(value['path'],str)
+            or re.fullmatch(r'inputs/history/nodes/(?:[A-Za-z0-9._-]+/)?[0-9]{3,}/(?:research|index)\.json',value['path']) is None
+            or value['pointer']!=('/research/candidate_memory' if value['path'].endswith('/index.json') else '/candidate_memory')):
+        raise ValueError('Exact direct accepted memory reference required')
+    return value
+
+
+def resolve(research, *, load, current_ref=None):
+    """Resolve at most one direct reference using the acquisition owner's loader."""
+    result=expand_navigation(research)
+    if 'candidate_memory_ref' in result:
+        if 'candidate_memory' in result:raise ValueError('Memory snapshot and reference are ambiguous')
+        ref=reference(result['candidate_memory_ref'])
+        page=load(ref)
+        content=page.get('research') if ref['pointer'].startswith('/research/') else page
+        if (not isinstance(content,dict) or 'candidate_memory_ref' in content
+                or not isinstance(content.get('candidate_memory'),dict)):
+            raise ValueError('Memory reference must point directly to its accepted snapshot')
+        result['candidate_memory']=expand(content['candidate_memory'])
+    elif isinstance(result.get('candidate_memory'),dict):
+        result['candidate_memory']=expand(result['candidate_memory'])
+        if current_ref is not None:result['candidate_memory_ref']=copy.deepcopy(reference(current_ref))
+    return result
 
 
 def experiment_question(value):
@@ -121,7 +304,7 @@ def preview(science, *, memory, source):
     caller labels it once as unverified instead of binding its references.
     """
     from .contracts import result_summary
-    science=science or {};memory=memory or {}
+    science=science or {};memory=expand(memory) or {}
     summary=result_summary(science)
     if 'summary' not in science and not summary:summary=None
     update_notice=''
@@ -196,7 +379,7 @@ def fit_preview(value, *, max_bytes, build=lambda value:value):
 
 def retain(prior, job, payload, *, source, facts):
     """Carry W's selected memory through consultations and new contexts."""
-    previous=copy.deepcopy(prior.get('candidate_memory'))
+    previous=expand(prior.get('candidate_memory'))
     if job.get('research_strategy_version') != 3 or job['role'] != 'W' or payload.get('research_memory') is None:
         return previous
     if facts is None:

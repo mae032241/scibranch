@@ -95,7 +95,7 @@ def test_fork_worker_overview_uses_current_source_h_goal_not_child_goal(tmp_path
     assert mechanism['source_origin_identity']==originals.local_identity(root)
     published=c.read(accepted_prefix.visibility(child,head['prefix'])/'breadth-table.json')
     assert published['mechanisms'][0]['ordinal']==1
-    assert published['mechanisms'][0]['original']==f'inputs/history/nodes/{originals.local_identity(root)["goal_id"]}/001/scientific-original.json'
+    assert published['original_base']+published['mechanisms'][0]['original']==f'inputs/history/nodes/{originals.local_identity(root)["goal_id"]}/001/scientific-original.json'
     assert str(root) not in json.dumps(published)
     link=c._role_lineage(job)['mechanisms']['overview'][0]['original']
     assert link==f'inputs/history/nodes/{originals.local_identity(root)["goal_id"]}/001/science.json'

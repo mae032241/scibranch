@@ -103,7 +103,7 @@ def initialize(root, *, search_seed, identity_root=None):
     (Path(root)/MEMBERS/_view_key(prefix)/'logical').mkdir(parents=True,exist_ok=True)
     snapshot=Path(root)/'host-history/breadth-initial.json'
     _write_once(snapshot,search_seed)
-    _publish_breadth(path,search_seed)
+    _publish_breadth(path,search_seed,branch=prefix['branch'])
     origin=dict(goal_id=c.settings(root)['goal_id'],settings_ref=dict(path=str(
         Path(identity_root if identity_root is not None else root).absolute()/'settings.json')))
     return dict(origin_identity=origin,path='host-history/breadth-initial.json',size_bytes=snapshot.stat().st_size)
@@ -206,8 +206,8 @@ def navigation(root, prefix, step=None, *, origin=None):
     node=c.read(c.regular(index))
     result=navigation_manifest(node,accepted)
     references=navigation_files(node,accepted)
-    reference=research_file(node,accepted)
-    if reference is not None:references['research']=reference
+    research_reference=research_file(node,accepted)
+    if research_reference is not None:references['research']=research_reference
     # The private manifest already holds the complete implementation list;
     # its public overflow page is for scientific readers, not host selection.
     for field,reference in references.items():
@@ -216,7 +216,37 @@ def navigation(root, prefix, step=None, *, origin=None):
         if path.stat().st_size!=reference['size_bytes']:
             raise ValueError('Accepted navigation sidecar changed its declared size')
         result[field]=c.read(path)
+    if isinstance(result.get('research'),dict):
+        current_ref=dict(path='inputs/history/'+(Path(accepted['navigation']['path']).parent/'research.json').as_posix(),
+            pointer='/candidate_memory') if research_reference is not None else dict(
+                path='inputs/history/'+accepted['navigation']['path'],pointer='/research/candidate_memory')
+        result['research']=resolve_research(root,prefix,result['research'],current_ref=current_ref)
     return result
+
+
+def resolve_research(root, prefix, research, *, current_ref=None, observe=None):
+    """Acquire the one exact content page from this already selected prefix."""
+    from . import contracts as c,research_memory
+    def load(reference):
+        path=reference['path'].removeprefix('inputs/history/')
+        step=int(Path(path).parent.name)
+        accepted=member(root,prefix,step)
+        index=accepted['navigation']['path']
+        expected=(Path(index).parent/'research.json').as_posix()
+        if path==expected:
+            proof=accepted.get('research_ref')
+            if (not isinstance(proof,dict) or set(proof)!={'path','size_bytes'}
+                    or proof['path']!='research.json' or type(proof['size_bytes']) is not int):
+                raise ValueError('Memory content page has no accepted exact sidecar')
+        elif path==index:
+            proof=accepted['navigation']
+        else:raise ValueError('Memory reference is outside its exact accepted member')
+        target=c.regular(visibility(root,prefix)/_relative(path))
+        if observe is not None:observe(target)
+        if target.stat().st_size!=proof['size_bytes']:
+            raise ValueError('Accepted memory content page changed its declared size')
+        return c.read(target)
+    return research_memory.resolve(research,load=load,current_ref=current_ref)
 
 
 def _key_file(base, value):
@@ -399,6 +429,17 @@ def _write_once(path, value):
         c.write(path,value);path.chmod(0o400)
 
 
+def _write_research_once(path, value, *, encoding=None):
+    if encoding is None:return _write_once(path,value)
+    if encoding!='compact-v1':raise ValueError('Unknown prepared research encoding')
+    from . import atomic_files,contracts as c,research_memory
+    data=research_memory.publication_bytes(value)
+    if path.exists() or path.is_symlink():
+        if c.regular(path).read_bytes()!=data:raise ValueError('Accepted public research bytes changed')
+    else:
+        atomic_files.replace_bytes(path,data);path.chmod(0o400)
+
+
 def _public_entity(kind,row):
     fields={'mechanism':('mechanism_ref','ordinal','origin_ref','label','minimal_test','status',
         'source_step','source_role','original','planned_step','accepted_calls','remaining','next_remaining','participated_cycles'),
@@ -536,20 +577,42 @@ def fork_seed(root,settings,*,search_seed,identity_root):
     return prefix,inherited,search_seed
 
 
-def _publish_breadth(directory,summary,*,candidate_references=None):
-    from . import contracts as c,candidate_nominations
-    table=summary['table']
+def _publish_breadth(directory,summary,*,branch,candidate_references=None):
+    from . import atomic_files,candidate_nominations,originals
+    mechanisms=summary['table']['mechanisms']
     rows=[]
-    for ref in table['ordinals']:
-        row=table['mechanisms'][ref]
-        from . import originals
-        source_key=originals.identity_key(row['source_origin_identity'])
-        rows.append(_public_entity('mechanism',dict(row,mechanism_ref=ref,
-            original=f'inputs/history/nodes/{source_key}/{row["source_step"]:03d}/scientific-original.json')))
+    base='inputs/history/nodes/'
+    if mechanisms and all(row['source_origin_identity']==branch for row in mechanisms.values()):
+        base+=originals.identity_key(branch)+'/'
+    for ref in summary['table']['ordinals']:
+        row=mechanisms[ref]
+        origin=row['source_origin_identity']
+        key=originals.identity_key(origin)
+        original=f'inputs/history/nodes/{key}/{row["source_step"]:03d}/scientific-original.json'
+        value=_public_entity('mechanism',dict(row,mechanism_ref=ref,original=original.removeprefix(base)))
+        del value['scope']
+        if value.get('minimal_test')==value.get('label'):value.pop('minimal_test',None)
+        if origin==branch and value.get('origin_ref')==dict(goal_id=key,mechanism_ref=ref,
+                source_step=row['source_step'],source_role=row['source_role']):
+            del value['origin_ref']
+        rows.append(value)
+    page=dict(version=2)
+    if rows:page['original_base']=base
+    # These repeated fields are identical across the entire table, including
+    # zero counts. Keep a single explicit value instead of implying a default.
+    shared={}
+    if len(rows)>1:
+        for field in ('source_role','participated_cycles'):
+            if field in rows[0] and all(field in row and row[field]==rows[0][field] for row in rows):
+                shared[field]=rows[0][field]
+                for row in rows:del row[field]
+    if shared:page['mechanism_defaults']=shared
+    page['mechanisms']=rows
     references={} if candidate_references is None else candidate_references
-    c.write(Path(directory)/'breadth-table.json',dict(version=1,mechanisms=rows,
-        nominations=candidate_nominations.source_table_projection(summary,
-            lambda identity:references.get(identity,identity))))
+    nominations=candidate_nominations.source_table_projection(summary,lambda identity:references.get(identity,identity))
+    page['nominations']={key:value for key,value in nominations.items() if value is not None and value!=[]}
+    data=json.dumps(page,ensure_ascii=False,allow_nan=False,separators=(',',':'))+'\n'
+    atomic_files.replace_bytes(Path(directory)/'breadth-table.json',data.encode('utf-8'))
 
 
 def _validate_publication_prefix(job, admitted, prefix, *, review_binding):
@@ -858,7 +921,8 @@ def prepare_node(root, job, payload, seal, *, inventory):
         public=row.get('public_reference',parts[2])
         page=_key_file(Path('entities')/parts[1],public).as_posix()
         node['entities'].append(dict(kind=parts[1],reference=public,page='inputs/history/'+page))
-    research=node['research']
+    from . import research_memory
+    research=research_memory.compact_navigation(node['research'])
     navigation_facts={field:node.pop(field) for field in
         ('recent','implementations','research_note_files') if field in node}
     navigation_views={field:node.pop(field) for field in ('execution_facts','research_notes')}
@@ -887,8 +951,7 @@ def prepare_node(root, job, payload, seal, *, inventory):
     membership=dict(branch=prefix['branch'],origin_identity=origin,step=job['step'],
         ordinal=updated['count'],original_root=str(root),storage_root=str(root),
         seal_ref=tip['seal_ref'],navigation=nav_ref,navigation_facts=navigation_facts,
-        research_ref=dict(path='research.json',size_bytes=len((json.dumps(
-            research,ensure_ascii=False,indent=2,allow_nan=False)+'\n').encode())))
+        research_ref=dict(path='research.json',size_bytes=len(research_memory.publication_bytes(research))))
     for field,value in navigation_views.items():
         if value is not None:
             reference=dict(path=node.get(field,field),size_bytes=len((json.dumps(
@@ -903,7 +966,7 @@ def prepare_node(root, job, payload, seal, *, inventory):
         result_ref=seal['result_ref'],search_ref=snapshot_ref,
         terminal_job=slot,previous_search_ref=state['search_ref'],prepared_seal=dict(seal),
         candidate_aliases=aliases,implementation_candidates=implementation_candidates,
-        research=research,navigation_views=navigation_views,
+        research=research,research_encoding='compact-v1',navigation_views=navigation_views,
         research_note_publications=note_publications,
         implementation_publications=[dict(source=row['source'],path=f'{base}/'+public['path'],
             size_bytes=row['size_bytes']) for row,public in zip(
@@ -979,7 +1042,8 @@ def commit_node_from_facts(root, pending, *, base, head, seal):
             else:os.link(source,target,follow_symlinks=False)
         _write_once(directory/'index.json',pending['node'])
         # Older prepared publications retain the complete inline node.
-        _write_once(directory/'research.json',pending.get('research',pending['node']['research']))
+        _write_research_once(directory/'research.json',pending.get('research',pending['node']['research']),
+            encoding=pending.get('research_encoding'))
         for field,reference in navigation_files(pending['node'],member_value).items():
             _write_once(directory/reference['path'],pending['navigation_views'][field])
         for public,canonical in pending['candidate_aliases'].items():
@@ -995,7 +1059,8 @@ def commit_node_from_facts(root, pending, *, base, head, seal):
         references={row['observation']['id']:row['public_reference']
             for name,row in pending['search_delta']['rows'].items()
             if name.startswith('search/candidate/') and row.get('public_reference') is not None}
-        _publish_breadth(visibility(root,prefix),pending['search_delta']['summary'],candidate_references=references)
+        _publish_breadth(visibility(root,prefix),pending['search_delta']['summary'],
+            branch=prefix['branch'],candidate_references=references)
         committed=accepted_budget._publish_scientific_seal(root,step,state,job=job,prefix=prefix,
             result_ref=seal['result_ref'],search_delta=pending['search_delta'],search_ref=pending['search_ref'])
         accepted=committed.current_job

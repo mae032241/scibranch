@@ -27,6 +27,30 @@ def completed_source(tmp_path):
     return root
 
 
+def test_fork_rejects_memory_content_reference_outside_selected_closure(tmp_path,monkeypatch):
+    from scidiscovery.research_loop import accepted_prefix
+    from test_research_memory import artifact_memory,finish_memory
+    from test_scientific_guidance import prepare as prepare_memory
+    root=prepare_memory(tmp_path,None,research_strategy_version=3)
+    finish_memory(root,1,[],artifact_memory('artifacts/residual.txt'),files={'residual.txt':'conditional evidence'})
+    finish(root,2,'H',[1],action='analyze')
+    selected=c.build_job(root,3,'W',[2])
+    prefix=selected['history']['prefix']
+    second=accepted_prefix.member(root,prefix,2)
+    page=accepted_prefix.visibility(root,prefix)/second['navigation']['path']
+    sidecar=page.with_name('research.json')
+    with controller._writer(root):pass
+    read=fork_sources._json
+    def foreign_memory(path):
+        value=read(path)
+        if path==sidecar:
+            value['candidate_memory_ref']=dict(path='inputs/history/nodes/foreign/001/research.json',pointer='/candidate_memory')
+        return value
+    monkeypatch.setattr(fork_sources,'_json',foreign_memory)
+    with pytest.raises(ValueError,match='outside its selected input closure'):
+        fork_sources.inspect_source(root,3)
+
+
 @pytest.mark.parametrize('latest_finished', [True, False])
 def test_parent_quiescence_does_not_require_latest_finished_step(tmp_path, monkeypatch, latest_finished):
     root = completed_source(tmp_path)

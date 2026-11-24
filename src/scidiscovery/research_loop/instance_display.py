@@ -207,6 +207,20 @@ def _node(root, step):
                     navigation_paths.append(sidecar)
                     before.append(file_identity(sidecar))
                     research=_json(sidecar)
+                if isinstance(research,dict):
+                    from . import accepted_prefix
+                    saved_research=research
+                    research=None
+                    prefix=None
+                    if 'candidate_memory_ref' in saved_research:
+                        prefix=(job.get('history') or {}).get('prefix')
+                        if not isinstance(prefix,dict):
+                            raise ValueError('External research memory requires its exact accepted prefix')
+                    def observe(path):
+                        navigation_paths.append(path)
+                        before.append(file_identity(path))
+                    research=accepted_prefix.resolve_research(root if isinstance(record,str) else Path(record.original_root),
+                        prefix,saved_research,observe=observe)
         except (OSError,ValueError):pass
         try:
             if before==[file_identity(path) for path in navigation_paths]:

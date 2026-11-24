@@ -108,7 +108,8 @@ def test_public_index_stays_small_with_complete_private_exact_inventory(instance
         assert hydrated[field]==c.read(sidecar)
         assert hydrated[field]['navigation']==['inputs/history/'+str(Path(accepted['navigation']['path']).parent/reference['path'])]
         assert field not in accepted['navigation_facts']
-    assert hydrated['research']==c.read(path.parent/'research.json')
+    from scidiscovery.research_loop import research_memory
+    assert hydrated['research']==research_memory.expand_navigation(c.read(path.parent/'research.json'))
     assert (path.parent/'research.json').stat().st_size==accepted['research_ref']['size_bytes']
 
 

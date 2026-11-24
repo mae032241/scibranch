@@ -281,6 +281,7 @@ def research_navigation(prior, job, payload, *, node_path, memory_facts=None,
     The producer supplies the preceding accepted navigation and current original.
     No history is loaded, scientific field inferred or mutable ledger introduced.
     """
+    from . import research_memory
     latest={key:copy.deepcopy(prior.get(key)) for key in
         ('latest_w','latest_h','latest_assessment','latest_consultation_a')}
     # Older public nodes embedded another complete memory preview here. New
@@ -305,15 +306,19 @@ def research_navigation(prior, job, payload, *, node_path, memory_facts=None,
     elif role=='A' and purpose=='worker_consultation':latest['latest_consultation_a']=authored
     elif role=='A' and purpose!='formal_review' and payload.get('next_action') not in {'audit','formal_review'}:
         latest['latest_assessment']=authored
-    result=dict(version=1,**latest,
+    result=dict(version=1,**{key:value for key,value in latest.items() if value is not None},
         current_author=dict(source_step=job['step'],source_role=role,science=science,original=original),
         candidates='inputs/history/'+node_path+'/index.json',
         previous=prior.get('current_author'),
-        scope='Authored navigation; linked originals retain complete claims and limitations. Consultation is not a completed A assessment. No ranking, execution permission or qualification.')
+        scope=research_memory.NAVIGATION_SCOPE)
     if job.get('research_strategy_version')==3 or prior.get('candidate_memory') is not None:
         memory=(retained_research_memory(prior,job,payload,node_path=node_path,memory_facts=memory_facts)
             if retained_memory is _MEMORY_UNPRODUCED else retained_memory)
-        if memory is not None:result['candidate_memory']=memory
+        if memory is not None:
+            memory=research_memory.expand(memory)
+            if memory==research_memory.expand(prior.get('candidate_memory')) and prior.get('candidate_memory_ref') is not None:
+                result['candidate_memory_ref']=copy.deepcopy(prior['candidate_memory_ref'])
+            else:result['candidate_memory']=research_memory.compact(memory)
     return result
 
 
@@ -916,11 +921,16 @@ def bind_from_facts(root, step, role, protocol, *, base, head, policy,
             remaining=[],omitted_count=summary['remaining_count'],index=index,**search.planning_view(state)))
     research_index=('inputs/history/'+str(Path(prefix['tip']['navigation']['path']).parent/'research.json')
         if prefix['tip'] is not None else None)
+    research=(tip or {}).get('research') or {}
+    memory_ref=research.get('candidate_memory_ref') if role=='W' else None
+    if memory_ref is not None and memory_ref['pointer']=='/candidate_memory':
+        research_index=memory_ref['path']
     view=dict(indexes=dict(nodes=index,candidates=index,mechanisms=index,relations=index,research=research_index),
         node_count=prefix['count'],recent=recent,recent_omitted_count=max(0,prefix['count']-len(recent)),
         mechanisms=mechanisms,candidates=candidates,
         relationships=dict(count=summary['relation_count'],coverage=summary['coverage']))
-    research=(tip or {}).get('research') or {}
+    if memory_ref is not None and memory_ref['pointer']!='/candidate_memory':
+        view['candidate_memory_ref']=dict(memory_ref)
     binding=dict(prefix=prefix,breadth_snapshot=head['search_ref'],inputs=[],
         view=bounded_brief(view,research_preview=research_preview(research)))
     if tip is not None and tip.get('execution_facts') is not None:
