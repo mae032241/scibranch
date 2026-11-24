@@ -5,6 +5,7 @@ point lookup; historical science is opened only when its exact key is requested.
 Public files contain science and logical navigation, never private proof rows.
 """
 from pathlib import Path
+import json
 import os
 import re
 from urllib.parse import quote
@@ -179,6 +180,18 @@ def navigation_files(node, accepted):
                 or type(reference['size_bytes']) is not int or reference['size_bytes']<0):
             raise ValueError('Exact accepted navigation sidecar required')
         result[field]=reference
+    if 'implementation_page_count' in node or 'implementation_page_refs' in accepted:
+        count=node.get('implementation_page_count')
+        pages=accepted.get('implementation_page_refs')
+        if (type(count) is not int or count<2 or 'implementations_next_page' not in result
+                or not isinstance(pages,list) or len(pages)!=count-1):
+            raise ValueError('Incomplete accepted implementation page manifest')
+        for number,ref in enumerate(pages,2):
+            name=f'implementations-{number}.json'
+            if (not isinstance(ref,dict) or set(ref)!={'path','size_bytes'} or ref['path']!=name
+                    or type(ref['size_bytes']) is not int or ref['size_bytes']<=0):
+                raise ValueError('Invalid accepted implementation page reference')
+            result[name]=ref
     return result
 
 
@@ -197,8 +210,8 @@ def navigation(root, prefix, step=None, *, origin=None):
     if reference is not None:references['research']=reference
     # The private manifest already holds the complete implementation list;
     # its public overflow page is for scientific readers, not host selection.
-    references.pop('implementations_next_page',None)
     for field,reference in references.items():
+        if field not in ('execution_facts','research_notes','research'):continue
         path=c.regular(index.parent/reference['path'])
         if path.stat().st_size!=reference['size_bytes']:
             raise ValueError('Accepted navigation sidecar changed its declared size')
@@ -628,6 +641,27 @@ def _key_implementations(implementations, *, rows, summary, retained_memory, bas
     return visible,omitted
 
 
+def _implementation_pages(rows, node_label):
+    """Keep each whole authored row reachable; size against the actual publication encoding."""
+    remaining=[]
+    pages=[]
+    for row in rows:
+        candidate=[*remaining,row]
+        # Reserve the actual next link even for a page that may become the last.
+        value=dict(version=VERSION,node=node_label,implementations=candidate,
+            next_page=f'implementations-{len(pages)+2}.json')
+        if remaining and (len(candidate)>INDEX_IMPLEMENTATIONS or
+                len((json.dumps(value,ensure_ascii=False,indent=2)+'\n').encode())>8192):
+            pages.append(remaining)
+            remaining=[]
+        remaining.append(row)
+    if remaining:pages.append(remaining)
+    for number,items in enumerate(pages,1):
+        page=dict(version=VERSION,node=node_label,implementations=items)
+        if number<len(pages):page['next_page']=f'implementations-{number+1}.json'
+        yield page
+
+
 def prepare_node(root, job, payload, seal, *, inventory):
     """Prepare this node's mechanical publication before its acceptance marker."""
     from . import accepted_budget, accepted_search, contracts as c, originals,history,candidate_refs,lineage,budget
@@ -838,13 +872,14 @@ def prepare_node(root, job, payload, seal, *, inventory):
     if omitted:
         node['implementations_omitted_count']=len(omitted)
         node['implementations_next_page']=IMPLEMENTATION_PAGE
-        navigation_views['implementations_next_page']=dict(version=VERSION,
-            node=f'{job["role"]}{job["step"]:03d}',implementations=omitted,
-            scope='Authored artifacts omitted from index.json, in original order; paths are relative to this node.')
+        pages=list(_implementation_pages(omitted,f'{job["role"]}{job["step"]:03d}'))
+        navigation_views['implementations_next_page']=pages[0]
+        if len(pages)>1:
+            node['implementation_page_count']=len(pages)
+            navigation_views.update({f'implementations-{n}.json':page for n,page in enumerate(pages[1:],2)})
     node['scope']='Accepted navigation; read original science for conclusions and limitations.'
     nav_ref=dict(path=base+'/index.json')
     # Size is the normal JSON publication size, not a new digest or authority.
-    import json
     nav_ref['size_bytes']=len((json.dumps(node,ensure_ascii=False,indent=2,allow_nan=False)+'\n').encode())
     tip=dict(origin_identity=origin,step=job['step'],
         seal_ref=dict(path=str(root/'native-evidence'/f'{job["step"]:03d}'/'result-identity.json')),navigation=nav_ref)
@@ -856,8 +891,10 @@ def prepare_node(root, job, payload, seal, *, inventory):
             research,ensure_ascii=False,indent=2,allow_nan=False)+'\n').encode())))
     for field,value in navigation_views.items():
         if value is not None:
-            membership[field+'_ref']=dict(path=node[field],size_bytes=len((json.dumps(
+            reference=dict(path=node.get(field,field),size_bytes=len((json.dumps(
                 value,ensure_ascii=False,indent=2,allow_nan=False)+'\n').encode()))
+            if field in node:membership[field+'_ref']=reference
+            else:membership.setdefault('implementation_page_refs',[]).append(reference)
     snapshot_size=len((json.dumps(search_delta['summary'],ensure_ascii=False,indent=2,allow_nan=False)+'\n').encode())
     snapshot_ref=dict(origin_identity=origin,path=snapshot.relative_to(root).as_posix(),size_bytes=snapshot_size)
     seal['breadth_snapshot']=snapshot_ref

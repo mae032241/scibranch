@@ -473,9 +473,9 @@ New node indexes list candidate entities, the node's own authored non-experiment
 artifacts (every role may write `artifacts/`) and nominated or evidence-linked
 outputs. Nominated and evidenced rows are always listed; ordinary authored rows
 keep their original order up to 32. On overflow the index records
-`implementations_omitted_count` and `implementations_next_page`, a write-once
-`implementations.json` page with the remaining exact IDs, paths, sizes and
-labels; the member record binds its exact size. Indexes also link to
+`implementations_omitted_count` and `implementations_next_page`, starting at
+`implementations.json`. Follow `next_page` for the remaining exact IDs, paths, sizes and
+labels. New pages contain up to 32 rows and target 8 KiB, keeping each path whole. The member record binds every page and its size. Indexes also link to
 `research.json`, available `execution-facts.json` and `research-notes.json`
 views, and the original notes directory when present. The host keeps the full
 implementation inventory in the accepted member record and selects from it, not

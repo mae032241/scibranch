@@ -64,7 +64,7 @@ def test_public_index_stays_small_with_complete_private_exact_inventory(instance
     assert len(raw)<8192
     assert index['research']=='research.json'
     assert index['implementation_count']==257
-    # E authors artifacts/ like every role: 32 first-screen rows, then one page.
+    # E authors artifacts/ like every role: 32 first-screen rows, then bounded pages.
     assert [row['id'] for row in index['implementations']]==[f'E001-I{number:03d}' for number in range(1,33)]
     assert index['implementations_omitted_count']==225
     assert index['implementations_next_page']=='implementations.json'
@@ -82,7 +82,15 @@ def test_public_index_stays_small_with_complete_private_exact_inventory(instance
     page=path.parent/page_ref['path']
     assert page_ref['path']=='implementations.json' and page.stat().st_size==page_ref['size_bytes']
     assert not page.stat().st_mode&0o222
-    overflow=c.read(page)['implementations']
+    overflow=[]
+    refs=[page_ref,*accepted['implementation_page_refs']]
+    for i,ref in enumerate(refs):
+        raw=(page.parent/ref['path']).read_bytes()
+        assert len(raw)==ref['size_bytes']<=8192
+        data=json.loads(raw)
+        assert len(data['implementations'])<=32
+        assert data.get('next_page')==(refs[i+1]['path'] if i+1<len(refs) else None)
+        overflow.extend(data['implementations'])
     assert overflow==[dict({key:row[key] for key in ('id','path','size_bytes')},label=row['label'])
         for row in complete[32:]]
     assert overflow[0]['id']=='E001-I033'
@@ -142,6 +150,31 @@ def test_external_navigation_sidecar_is_exact_in_navigation_and_fork_closure(ins
     from scidiscovery.research_loop import fork_sources
     with pytest.raises((OSError,ValueError)):
         fork_sources.inspect_source(instance,2)
+
+
+@pytest.mark.parametrize('damage',['missing','size_changed'])
+def test_fork_rejects_damaged_last_implementation_page(instance, damage):
+    from scidiscovery.research_loop import fork_sources
+    seal(instance,1,extra_artifacts=78)
+    c.build_job(instance,2,'E',[1])
+    prefix=accepted_budget.read(instance)['prefix']
+    member=accepted_prefix.member(instance,prefix,1)
+    directory=accepted_prefix.visibility(instance,prefix)/Path(member['navigation']['path']).parent
+    path=directory/member['implementation_page_refs'][-1]['path']
+    if damage=='missing':path.unlink()
+    else:
+        path.chmod(0o600)
+        with path.open('ab') as stream:stream.write(b'\n')
+    with pytest.raises((OSError,ValueError)):fork_sources.inspect_source(instance,2)
+
+
+def test_long_authored_paths_limit_page_bytes_before_the_row_limit():
+    rows=[dict(id=f'W001-I{i:03d}',path='artifacts/'+('測試/'*160)+str(i),size_bytes=1)
+        for i in range(1,49)]
+    pages=list(accepted_prefix._implementation_pages(rows,'W001'))
+    assert all(len(page['implementations'])<32 and
+        len((json.dumps(page,ensure_ascii=False,indent=2)+'\n').encode())<=8192 for page in pages)
+    assert [row for page in pages for row in page['implementations']]==rows
 
 
 @pytest.mark.parametrize('stored_format',['inline','private_previews'])
@@ -284,8 +317,9 @@ def test_fork_uses_selected_task_input_snapshot_and_freezes_public_members(insta
 
 
 def test_fork_hardlinks_the_exact_authored_overflow_page(instance,tmp_path):
-    seal(instance,1,extra_artifacts=33)
-    for step in (2,3):seal(instance,step,parents=[step-1])
+    seal(instance,1,extra_artifacts=75)
+    seal(instance,2,parents=[1],selection=['E001-I076'])
+    seal(instance,3,parents=[2])
     parent_prefix=accepted_budget.read(instance)['prefix']
     member=accepted_prefix.member(instance,parent_prefix,1)
     reference=member['implementations_next_page_ref']
@@ -305,6 +339,14 @@ def test_fork_hardlinks_the_exact_authored_overflow_page(instance,tmp_path):
     assert c.read(child_page)['implementations'][0]['id']=='E001-I033'
     inherited=accepted_prefix.member(child,head,1)
     assert inherited['implementations_next_page_ref']==reference
+    for ref in member['implementation_page_refs']:
+        extra=relative.parent/ref['path']
+        assert (accepted_prefix.visibility(child,head)/extra).samefile(
+            accepted_prefix.visibility(instance,parent_prefix)/extra)
+    last=c.read(child_page.parent/member['implementation_page_refs'][-1]['path'])['implementations'][-1]
+    assert last['id']=='E001-I076' and (child_page.parent/last['path']).is_file()
+    rebuilt=fork_runtime.build_selected_job(child,3)
+    assert rebuilt['selected_inputs'][0]['label']==last['id']
     retained=next(row for row in originals._manifest(child)['entries']
         if row['path']==parent_prefix['visibility_root']['path']+'/'+relative.as_posix())
     assert retained['visibility']=='historical_science' and retained['size_bytes']==reference['size_bytes']
