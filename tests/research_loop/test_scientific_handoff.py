@@ -202,6 +202,10 @@ def test_seventeenth_implementation_is_visible_selected_and_bound_to_original(sc
     objects = index['implementations']
     assert len(objects) == 17 and objects[-1]['id'] == 'W002-I017'
     assert objects[-1]['label'] == 'a16.py'
+    assert objects[-1]['path'] == 'artifacts/a16.py'
+    assert navigation(job['history']['view']['indexes']['nodes']).parent.joinpath(
+        objects[-1]['path']).read_text() == 'ORIGINAL_IMPLEMENTATION_16'
+    assert all(set(row) == {'id', 'label', 'path', 'size_bytes'} for row in objects)
     finish(scene, 3, 'W', [1, 2], stage_intent='handoff', selection=['W002-I017'])
     successor = c.build_job(scene, 4, 'W', [3])
     selected = 'inputs/parents/002/artifacts/a16.py'

@@ -64,7 +64,9 @@ def test_public_index_stays_small_with_complete_private_exact_inventory(instance
     assert len(raw)<2048
     assert index['research']=='research.json'
     assert index['implementation_count']==257 and index['implementations']==[]
-    assert not {'recent','execution_facts','research_notes','research_note_files'} & index.keys()
+    assert not {'recent','research_note_files','navigation_facts'} & index.keys()
+    assert index['execution_facts']=='execution-facts.json'
+    assert index['research_notes']=='research-notes.json'
     complete=accepted['navigation_facts']['implementations']
     assert len(complete)==257
     assert [row['id'] for row in complete]==[f'E001-I{number:03d}' for number in range(1,258)]
@@ -75,18 +77,34 @@ def test_public_index_stays_small_with_complete_private_exact_inventory(instance
     hydrated=accepted_prefix.navigation(instance,prefix)
     assert hydrated['implementations']==complete
     assert hydrated['recent'][0]['step']==1
-    assert hydrated['execution_facts']==accepted['navigation_facts']['execution_facts']
-    assert hydrated['research_notes']==accepted['navigation_facts']['research_notes']
+    for field in ('execution_facts','research_notes'):
+        reference=accepted[field+'_ref']
+        sidecar=path.parent/reference['path']
+        assert sidecar.stat().st_size==reference['size_bytes']<=4096
+        assert hydrated[field]==c.read(sidecar)
+        assert hydrated[field]['navigation']==['inputs/history/'+str(Path(accepted['navigation']['path']).parent/reference['path'])]
+        assert field not in accepted['navigation_facts']
     assert hydrated['research']==c.read(path.parent/'research.json')
     assert (path.parent/'research.json').stat().st_size==accepted['research_ref']['size_bytes']
 
 
+def test_navigation_keeps_authored_worker_artifacts_without_routine_experiment_logs(instance):
+    artifacts=[dict(id='W001-I001',label='analysis.py',path='artifacts/analysis.py',size_bytes=12),
+        dict(id='W001-I002',label='stdout.log',
+            path='artifacts/experiments/call-1/artifacts/stdout.log',size_bytes=9000),
+        dict(id='E002-I001',label='attachment.txt',path='artifacts/attachment.txt',size_bytes=8)]
+    visible=accepted_prefix._key_implementations(artifacts,rows={},
+        summary=accepted_budget.read(instance)['search'],retained_memory=None,base='nodes/source/001')
+    assert visible==[artifacts[0]]
+
+
 @pytest.mark.parametrize('damage',['missing','size_changed'])
-def test_external_research_sidecar_is_exact_in_navigation_and_fork_closure(instance,tmp_path,damage):
+@pytest.mark.parametrize('filename',['research.json','execution-facts.json','research-notes.json'])
+def test_external_navigation_sidecar_is_exact_in_navigation_and_fork_closure(instance,tmp_path,damage,filename):
     seal(instance,1)
     c.build_job(instance,2,'E',[1])
     prefix=accepted_budget.read(instance)['prefix']
-    path=accepted_prefix.visibility(instance,prefix)/Path(prefix['tip']['navigation']['path']).parent/'research.json'
+    path=accepted_prefix.visibility(instance,prefix)/Path(prefix['tip']['navigation']['path']).parent/filename
     if damage=='missing':path.unlink()
     else:
         path.chmod(0o600)
@@ -96,6 +114,52 @@ def test_external_research_sidecar_is_exact_in_navigation_and_fork_closure(insta
     from scidiscovery.research_loop import fork_sources
     with pytest.raises((OSError,ValueError)):
         fork_sources.inspect_source(instance,2)
+
+
+@pytest.mark.parametrize('stored_format',['inline','private_previews'])
+def test_fork_preserves_immutable_historical_navigation_formats(instance,tmp_path,monkeypatch,stored_format):
+    prepare=accepted_prefix.prepare_node
+    def historical_publication(*args,**kwargs):
+        pending=prepare(*args,**kwargs)
+        if 'navigation_views' not in pending:return pending
+        node=pending['node'];member=pending['member']
+        previews=pending.pop('navigation_views')
+        for field,value in previews.items():
+            node.pop(field,None);member.pop(field+'_ref',None)
+            member['navigation_facts'][field]=value
+        if stored_format=='inline':
+            node.update(member.pop('navigation_facts'))
+            node['research']=pending['research']
+            member.pop('research_ref')
+        member['navigation']['size_bytes']=len((json.dumps(
+            node,ensure_ascii=False,indent=2,allow_nan=False)+'\n').encode())
+        c.write(Path(args[0])/accepted_prefix.PENDING,pending)
+        return pending
+    with monkeypatch.context() as patch:
+        patch.setattr(accepted_prefix,'prepare_node',historical_publication)
+        seal(instance,1)
+    c.build_job(instance,2,'E',[1])
+    prefix=accepted_budget.read(instance)['prefix']
+    member=accepted_prefix.member(instance,prefix,1)
+    public=accepted_prefix.visibility(instance,prefix)
+    index=public/member['navigation']['path']
+    original=index.read_bytes()
+    expected=accepted_prefix.navigation(instance,prefix)
+    with controller._writer(instance):pass
+    child=tmp_path/'historical-fork'
+    limits=dict(max_tokens=10000,max_seconds=60,max_steps=8)
+    preview=fork_service.preview(instance,2,child,budget=limits)
+    assert preview['status']=='fork_preview_ready',preview
+    created=fork_service.create(instance,2,child,budget=limits,
+        expected_preview_id=preview['preview_id'],operation_id='historical-'+stored_format)
+    assert created['state']=='paused',created
+    inherited=accepted_budget.read(child)['prefix']
+    assert (accepted_prefix.visibility(child,inherited)/member['navigation']['path']).read_bytes()==original
+    assert index.read_bytes()==original
+    actual=accepted_prefix.navigation(child,inherited)
+    for field in ('research','execution_facts','research_notes','implementations'):
+        assert actual[field]==expected[field]
+    assert accepted_prefix.navigation_files(c.read(index),member)=={}
 
 
 def test_exact_old_implementation_remains_selectable_without_full_history_arrays(instance):
@@ -166,12 +230,23 @@ def test_fork_uses_selected_task_input_snapshot_and_freezes_public_members(insta
         parent_public/member['navigation']['path']).read_bytes()
     assert (public/Path(member['navigation']['path']).parent/'research.json').samefile(
         parent_public/Path(member['navigation']['path']).parent/'research.json')
+    for field in ('execution_facts','research_notes'):
+        reference=member[field+'_ref']
+        relative=Path(member['navigation']['path']).parent/reference['path']
+        assert (public/relative).samefile(parent_public/relative)
+        assert nav[field]==c.read(public/relative)
     assert len(member['navigation_facts']['implementations'])==1
     manifest=originals._manifest(child)
     research_path=parent_prefix['visibility_root']['path']+'/'+str(Path(member['navigation']['path']).parent/'research.json')
     retained=next(row for row in manifest['entries'] if row['path']==research_path)
     assert retained['visibility']=='historical_science'
     assert retained['size_bytes']==member['research_ref']['size_bytes']
+    for reference in accepted_prefix.navigation_files(c.read(public/member['navigation']['path']),member).values():
+        relative=Path(member['navigation']['path']).parent/reference['path']
+        retained=next(row for row in manifest['entries']
+            if row['path']==parent_prefix['visibility_root']['path']+'/'+relative.as_posix())
+        assert retained['visibility']=='historical_science'
+        assert retained['size_bytes']==reference['size_bytes']
     assert (public/member['navigation']['path']).parent.joinpath('scientific-original.json').samefile(
         instance/'native-evidence/002/science-output.json')
     assert nav['step']==2

@@ -948,6 +948,10 @@ def inspect_source(parent_root, selected_job_ref):
                 path=(Path(nav_ref['path']).parent/research_ref['path']).as_posix()
                 reference=closure.reference(owner,path,proof=research_ref,visibility='historical_science')
                 o.resolve_ref(owner,reference)
+            for view_ref in accepted_prefix.navigation_files(navigation,member).values():
+                path=(Path(nav_ref['path']).parent/view_ref['path']).as_posix()
+                reference=closure.reference(owner,path,proof=view_ref,visibility='historical_science')
+                o.resolve_ref(owner,reference)
             for note in accepted_prefix.research_note_files(inventory):
                 closure.reference(owner,(Path(nav_ref['path']).parent/note['path']).as_posix(),
                     proof=note,visibility='historical_science')
