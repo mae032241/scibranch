@@ -2945,7 +2945,7 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
     from . import author_closeout, budget_notice, checkpoint
     review=publish_review(root,job,intent,limits,meter,facts=facts,observed=observed,
         context_observation=context_observation)
-    settings=facts['settings'];shared=facts['shared'];mode=review['mode']
+    settings=facts['settings'];shared=facts['shared']
     direction_review=review['direction_review']
     fragment_enabled=checkpoint.enabled_for_policy(job,settings=settings)
     context_max=(settings.get('worker_fragment_policy') or {}).get('max_context_windows') if fragment_enabled else None
@@ -2993,67 +2993,30 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
             available_seconds=budget_limits.minimum(available_seconds,max(0.,targets['max_seconds']-duration))
     state=('reached' if targets and ((consumed is not None and consumed>=targets['max_observed_tokens']) or duration is not None and duration>=targets['max_seconds'])
            else 'near' if targets and ((consumed is not None and consumed>=.8*targets['max_observed_tokens']) or duration is not None and duration>=.8*targets['max_seconds']) else 'within')
-    hint=dict(scope='advice_only_not_authorization_or_scientific_evidence',updated_at_unix=time.time(),mode=mode,
+    # A replaceable dynamic projection for the hook and explicit feedback.
+    # Targets, counters and static guidance remain in their existing originals.
+    hint=dict(scope=budget_notice.SCOPE,updated_at_unix=time.time(),
         notification_channel=notice_channel or dict(status='unavailable',reason='not_preflighted'),
-        target_state=state,targets=targets,active_seconds=duration,observed_tokens_lower_bound=consumed,
-        metering='observed_lower_bound' if observed else 'inflight_unknown',
-        input_accounting='input_includes_cached_input_once; observed_total=input+output',
-        inflight_usage_unknown=True,reporting_delay_unmeasured=True,per_request_admission='unavailable',
-        final_response_allowance='not_guaranteed',current_work_boundary=boundary,
+        target_state=state,inflight_usage_unknown=True,current_work_boundary=boundary,
         target_kind='soft_target' if targets is not None else 'context_window_only' if ordinary_w else 'unavailable',
-        unknown_usage=not observed or bool(shared.get('unknown_steps')),
-        shared_remaining_basis='configured_ceiling_minus_reported_usage',
         shared_observed_tokens_remaining_upper_bound=remaining,shared_active_seconds_remaining=shared_seconds,
         reserve_state='reached' if budget_limits.reached(remaining,reserve['tokens'])
             or budget_limits.reached(limits['seconds_remaining'],reserve['seconds']) else 'within',
-        reserve_scope='external_closeout_floor' if closeout else 'minimal_closeout_reserve',
         current_work_observed_tokens_remaining_upper_bound=available_tokens,
-        current_work_active_seconds_available=available_seconds,
-        instruction='Targets and reserve are advisory; they do not end accepted work. Unknown usage is not zero; remaining upper bounds grant no budget. Shared admission and original call/resource limits hold.')
-    if ordinary_w:
-        hint['instruction'] = ('Retain progress/best/residuals; reconcile originals and never replay unknown calls. '
-            'Soft targets grant no budget; unknown usage is not zero. At shared exhaustion, return scientific JSON. '
-            'Original permissions, call/resource limits and control review requests hold.')
-        if context_max is not None:
-            from . import native_usage
-            hint['worker_context_windows'] = dict(maximum=context_max, advice_ratio=(.90 if settings['worker_fragment_policy'].get('context_handoff_version')==2 else .85),
-                **(dict(context_handoff_version=2,handoff_ratio=.70,complete_windows=context_max)
-                    if settings['worker_fragment_policy'].get('context_handoff_version')==2 else {}),
-                **native_usage.context_windows((context_observation or {}).get('context_windows')))
-            current_context=native_usage.context((context_observation or {}).get('context'))
-            hint['worker_context'] = {key:current_context[key] for key in ('status','total_tokens',
-                'model_context_window','ratio','reported_at','observed_at','current_window') if key in current_context}
-            hint['instruction'] += (f' Context: handoff after {context_max} observed windows or lost event coverage; '
-                'prepare at 85% of the final allowed window. Missing occupancy adds no stop. '
-                'Context handoff and control direction reviews have separate triggers.')
-    if ordinary_w and context_max is not None and settings['worker_fragment_policy'].get('context_handoff_version')==2:
-        hint['instruction']=(f'Context: allow {context_max} complete windows; prepare at 90%, hand off above 70% in the next window. '
-            'Compaction alone adds no handoff; missing occupancy remains unknown. Preserve progress/best/residuals. '
-            'Reconcile originals; never replay unknown calls. Soft targets grant no budget; unknown usage is not zero. '
-            'Shared budgets, control reviews and original permissions/call/resource limits hold.')
-    if followup_tokens:
-        hint['instruction'] += (' Follow-up token targets: '
-            +', '.join(f'{role}={tokens}' for role,tokens in followup_tokens.items())
-            +'; advisory, unreserved.')
-    if ordinary and job['role']=='A':
-        if contracts.guidance.advisory_assessment(job):
-            hint['instruction'] += (' Return fallible advice with continue_w and decision_request=null. '
-                'W chooses its response; no material issue adds no constraint. Control handles shared exhaustion and separate Final A.')
-        elif job.get('research_strategy_version') in (1,2,3):
-            hint['instruction'] += (' Assess evidence/shared balance; productive work may use continue_w and decision_request=null. '
-                'At shared exhaustion, summarize results/gaps and request protected Final A with finish/deliver; no new H/W/E or adapter submission.')
-        else:
-            hint['instruction'] += (' Choose next_action by evidence/shared balance. At shared exhaustion, '
-                'deliver an eligible existing candidate or finish with gaps; no new H/W/E or extra FINAL.')
-    if author:
-        hint['instruction'] = ('Finish the original scientific response. Author tokens are a soft target; the verified permit time remains enforced. '
-            'No new experiment; retain all actual usage, including unknown coverage.')
+        current_work_active_seconds_available=available_seconds)
+    if ordinary_w and context_max is not None:
+        from . import native_usage
+        hint['worker_context_windows'] = dict(maximum=context_max, advice_ratio=(.90 if settings['worker_fragment_policy'].get('context_handoff_version')==2 else .85),
+            **(dict(context_handoff_version=2,handoff_ratio=.70,complete_windows=context_max)
+                if settings['worker_fragment_policy'].get('context_handoff_version')==2 else {}),
+            **native_usage.context_windows((context_observation or {}).get('context_windows')))
+        current_context=native_usage.context((context_observation or {}).get('context'))
+        hint['worker_context'] = {key:current_context[key] for key in ('status','total_tokens',
+            'model_context_window','ratio','reported_at','observed_at','current_window') if key in current_context}
     if final_return is not None:
         hint.update(target_kind='final_a_token_target', final_response_allowance='original_final_a_token_overrun_authorized',
             current_work_observed_tokens_remaining_upper_bound=None,
-            current_work_active_seconds_available=budget_limits.minimum(node_seconds,limits.get('final_wall_seconds_remaining')),
-            instruction='Complete this final return with results, unfinished work and evidence gaps. Tokens are advisory; retain actual usage. '
-                'Shared time/steps do not revoke this completion. Original call/resource/transport limits hold; no further scientific turn.')
+            current_work_active_seconds_available=budget_limits.minimum(node_seconds,limits.get('final_wall_seconds_remaining')))
     notices={}
     for dimension,used,target,shared_reached,shared_risk in (
             ('time',duration,targets['max_seconds'] if targets else None,budget_limits.reached(shared_seconds),
@@ -3075,8 +3038,6 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
             author=author,final_return=final_return is not None,
             wall_deadline=wall_worker)
         if notice is not None:notices[dimension]=notice
-    if notices and not (ordinary_w or author or final_return is not None):
-        hint['instruction'] += ' See closeout_notices for the current action.'
     progress_notice=budget_notice.worker_progress_notice(job,intent,active_seconds=duration,
         target_seconds=targets['max_seconds'] if targets else None,
         fragment_enabled=fragment_enabled,
@@ -3091,16 +3052,11 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
         hint['direction_review']=direction_review
         hint['target_state']='reached'
         notices['review']=budget_notice.worker_direction_notice(direction_review)
-        hint['instruction']='Return for the requested direction review. See closeout_notices.'
-    if review.get('research_investment') is not None:
-        hint['research_investment']=review['research_investment']
+    investment=review.get('research_investment')
+    if investment is not None and (investment.get('due') is True or review.get('investment_notice')):
+        hint['research_investment']=investment
     if review.get('investment_notice'):
         notices['investment']=budget_notice.worker_investment_notice()
-    if ordinary and hint['reserve_state']=='reached':
-        hint['instruction'] += ' Reserve reached: consider returning results/gaps; advisory, does not end accepted work.'
-    if (settings.get('wall_deadline') is not None and not closeout and final_return is None
-            and not job.get('final_only') and not job.get('final_report')):
-        hint['instruction'] += ' Research wall deadline applies: return scientific output before shared time reaches zero.'
     if notices:
         hint['closeout_notices']=notices
     if notices and ordinary_w:
@@ -3110,9 +3066,7 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
         keys=' '.join(budget_notice.notice_key(dimension,notices[dimension],shared_exhausted=exhausted.get(dimension,False))
             for dimension in ('time','token','review','progress','investment') if dimension in notices)
         hint=dict(notice_keys=keys,**hint)
-    data=(json.dumps(hint,ensure_ascii=False,indent=2,allow_nan=False)+'\n').encode()
-    if len(data)>4096:
-        data=(json.dumps(hint,ensure_ascii=False,separators=(',',':'),allow_nan=False)+'\n').encode()
+    data=(json.dumps(hint,ensure_ascii=False,separators=(',',':'),allow_nan=False)+'\n').encode()
     if len(data)>4096:
         # Optional detail can grow independently of the fresh budget facts.
         # Keep the fields needed to validate every already-rendered notice.
@@ -3120,11 +3074,6 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
                 ('research_investment',('mode','due'))):
             if isinstance(hint.get(key),dict):
                 hint[key]={field:hint[key][field] for field in fields if field in hint[key]}
-        data=(json.dumps(hint,ensure_ascii=False,separators=(',',':'),allow_nan=False)+'\n').encode()
-    if len(data)>4096:
-        # Readers require the fresh facts and notices, not this extra prose.
-        # Retain typed receipt identity instead of switching to legacy names.
-        hint.pop('instruction',None)
         data=(json.dumps(hint,ensure_ascii=False,separators=(',',':'),allow_nan=False)+'\n').encode()
     if len(data)>4096:return  # Optional advice must not interrupt accepted native work.
     directory=contracts.workspace(root,job['step'])/'work'
