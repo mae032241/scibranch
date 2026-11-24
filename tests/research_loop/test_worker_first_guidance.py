@@ -190,8 +190,9 @@ def test_execution_resume_keeps_binding_and_only_fresh_context_repeats_procedure
         assert facts==dict(command=['exp'],lifecycle={},result_protocol='local-result-v1',
             **({'blocking_tool':tool} if tool else {'launcher':str(launcher)}))
     assert intent['work_repair']['diagnostic'] in prompt
-    # This task has no unresolved original to query.
+    # Query is unsupported; bridge receipt recovery remains available.
     assert 'exp query --call-id' not in prompt
+    assert ('exp resume --submission-ref <Snnn>' in prompt) is (not accepted)
     assert ('work/research.json' in prompt) is (not accepted)
     assert 'write_stdin' not in prompt
 
@@ -588,28 +589,28 @@ def test_same_context_increments_carry_changes_and_reconcilable_unknown_calls():
         reconcile='inputs/history/own/0007/index.json',query='exp')
     assert calls['calls'][1]['query']=='original_entry' and calls['calls'][1]['status']=='running'
     assert (calls['unresolved_calls'],calls['unresolved_omitted'],calls['unresolved_id_access'])==(3,1,'limited')
-    assert 'Never resubmit' in prompt and 'exp query --call-id <original-call-id>' in prompt
+    assert 'Never resubmit' in prompt and 'exp query --call-id <call-id>' in prompt
     # Unchanged static procedure is not repeated on the resumed thread.
     for static in ('Capture freezes code/','--wait-seconds 0','Example JSON','Use capabilities or describe'):
         assert static not in prompt
-    # An ordinary same-node resume sends no unchanged binding or rows.
+    # An ordinary same-node recovery retains the exact unresolved snapshot.
     plain,_,_=native.render_scientific_request(job,task,dict(thread,continuation_kind='reentry',attempt=1),
         backend_name='codex',instruction_transport='developer',resume_session_accepted=True,
         remaining=dict(previous_consumed_observed_tokens=10),requester_job=job,
         requester_facts_delivered=True,execution_binding_unchanged=True,**_managed(5))
-    assert '\nExecution: ' not in plain and '\nUnresolved calls: ' not in plain and 'Required: ' not in plain
-    assert plain.count('exp query --call-id <original-call-id>')==1
+    assert '\nExecution: ' not in plain and '\nUnresolved calls: ' in plain and 'Required: ' not in plain
+    assert plain.count('exp query --call-id <call-id>')==1
     assert plain.count('Do not rerun')==1
     # A wake refreshes results and reuses the proven binding and handoff meaning.
     wake,_,_=native.render_scientific_request(job,task,dict(thread,execution_wake=dict(observations=[])),
         backend_name='codex',instruction_transport='developer',resume_session_accepted=True,
-        wake_results=dict(calls=[dict(call_id='0007-own',status='known_success')]),
+        wake_results=dict(executions=[dict(call_id='0007-own',status='known_success')]),
         requester_job=job,requester_facts_delivered=True,execution_binding_unchanged=True,**_managed(5))
     assert '\nExecution: ' not in wake and '"0007-own"' in wake and 'return_control' not in wake
-    # A fresh context sees the facts once in Task and the reconciliation rule.
+    # A sparse frozen task still supplies exact unresolved navigation inline.
     fresh,_,_=native.render_scientific_request(job,task,{},backend_name='codex',
         instruction_transport='developer',**_managed(5))
-    assert '\nUnresolved calls: ' not in fresh and fresh.count('Never resubmit')==1
+    assert '\nUnresolved calls: ' in fresh and fresh.count('Never resubmit')==1
 
 
 def test_manual_execution_without_reconciling_tool_offers_no_exp_query():
@@ -621,3 +622,95 @@ def test_manual_execution_without_reconciling_tool_offers_no_exp_query():
         managed_command=['experiment'])
     assert 'exp query' not in prompt and 'exp resume' not in prompt
     assert '"query":"exp"' not in prompt and 'assigned original entries' in prompt
+
+
+@pytest.mark.parametrize('query',[False,True])
+def test_fresh_managed_worker_learns_recovery_before_any_call(query,monkeypatch):
+    from scidiscovery.research_loop import native
+    managed=_managed(5)
+    managed['execution_interface']=dict(managed['execution_interface'],capabilities=dict(query=query))
+    monkeypatch.setattr(native,'read',lambda *args,**kwargs:pytest.fail('Rendering must not acquire recovery records'))
+    prompt,_,_=native.render_scientific_request(_worker(5),{}, {},backend_name='codex',
+        instruction_transport='developer',**managed)
+    assert ('exp query --call-id <call-id>' in prompt) is query
+    assert 'exp resume --submission-ref <Snnn>' in prompt
+    assert 'known submission_ref or blocking_submission_ref' in prompt and PRIVATE_HOST not in prompt
+    assert '\nUnresolved calls: ' not in prompt
+
+
+@pytest.mark.parametrize('kind',['repair','operator_resume','reentry'])
+def test_same_node_recovery_retains_scoped_ids_receipts_and_omissions(kind):
+    from scidiscovery.research_loop import native
+    job=_worker(5)
+    facts=_unresolved_facts(5)
+    facts['calls'][0].update(submission_ref='S017',blocking_submission_ref='S019')
+    facts['navigation']='inputs/history/index.json'
+    intent=dict(context_mode='same_session',session=dict(thread_id='original'),continuation_kind=kind)
+    if kind=='repair':intent['work_repair']=dict(code='gap',diagnostic='Retain the original.')
+    if kind=='reentry':intent['explicit_recovery']=True
+    prompt,_,_=native.render_scientific_request(job,dict(execution_facts=facts),intent,
+        backend_name='codex',instruction_transport='developer',resume_session_accepted=True,
+        requester_job=job,requester_facts_delivered=True,execution_binding_unchanged=True,**_managed(5))
+    view,_=json.JSONDecoder().raw_decode(prompt.split('\nUnresolved calls: ',1)[1])
+    assert view['scope']==facts['scope'] and view['navigation']==facts['navigation']
+    assert (view['unresolved_calls'],view['unresolved_omitted'],view['unresolved_id_access'])==(3,1,'limited')
+    assert view['calls'][0]['submission_ref']=='S017' and view['calls'][0]['blocking_submission_ref']=='S019'
+    assert view['calls'][1]['query']=='original_entry'
+    assert 'exp resume --submission-ref <Snnn>' in prompt and 'exp query --call-id <call-id>' in prompt
+    assert '\nExecution: ' not in prompt and PRIVATE_HOST not in prompt
+
+
+@pytest.mark.parametrize('facts',[None,dict(unresolved_calls=0,calls=[]),dict(unresolved_calls=1,
+    calls=[dict(call_id='0003-other',node='W001',status='unknown')])])
+def test_retained_handle_hint_does_not_treat_frozen_negative_as_live_state(facts):
+    from scidiscovery.research_loop import native
+    job=_worker(5)
+    for kind,expected in [('reentry',True),('fragment',True),(None,False)]:
+        intent=dict(context_mode='same_session',session=dict(thread_id='original'),continuation_kind=kind)
+        task={} if facts is None else dict(execution_facts=facts)
+        prompt,_,_=native.render_scientific_request(job,task,intent,backend_name='codex',
+            instruction_transport='developer',resume_session_accepted=True,requester_job=job,
+            requester_facts_delivered=True,execution_binding_unchanged=True,**_managed(5))
+        assert ('exp query --call-id <call-id>' in prompt) is expected
+        assert ('exp resume --submission-ref <Snnn>' in prompt) is expected
+        assert ('\nUnresolved calls: ' in prompt) is bool(facts and facts['calls'])
+
+
+def test_missing_id_and_unsupported_custom_client_use_original_entries():
+    from scidiscovery.research_loop import native
+    facts=dict(unresolved_calls=1,calls=[dict(node='W005',status='unknown')])
+    prompt,_,_=native.render_scientific_request(_worker(5),dict(execution_facts=facts),{},
+        backend_name='codex',instruction_transport='developer',execution_interface=dict(
+            capabilities=dict(query=False),result_protocol='local-result-v1'),managed_command=['custom'])
+    view,_=json.JSONDecoder().raw_decode(prompt.split('\nUnresolved calls: ',1)[1])
+    assert view['calls']==[dict(node='W005',status='unknown',query='original_entry')]
+    assert 'Reconcile these calls at their assigned original entries.' in prompt
+    assert 'historical' not in prompt and 'exp query' not in prompt and 'exp resume' not in prompt
+
+
+def test_terminal_wake_suppresses_only_current_original_recovery():
+    from scidiscovery.research_loop import native
+    job=_worker(5)
+    thread=dict(context_mode='same_session',session=dict(thread_id='original'),execution_wake=dict(observations=[]))
+    facts=dict(scope=dict(kind='accepted_sources'),unresolved_calls=1,unresolved_omitted=0,
+        calls=[dict(call_id='0007-own',node='W005',status='running')])
+    terminal=dict(executions=[dict(call_id='0007-own',status='known_success',
+        result_path='work/execution-results/0007-own/result.json')])
+    def render(facts,results=terminal):
+        return native.render_scientific_request(job,dict(execution_facts=facts),thread,
+            backend_name='codex',instruction_transport='developer',resume_session_accepted=True,
+            wake_results=results,requester_job=job,requester_facts_delivered=True,
+            execution_binding_unchanged=True,**_managed(5))[0]
+    prompt=render(facts)
+    assert '\nUnresolved calls: ' not in prompt
+    assert 'exp query --call-id' not in prompt and 'exp resume --submission-ref' not in prompt
+    assert 'Reconcile historical calls' not in prompt
+    assert 'work/execution-results/0007-own/result.json' in prompt
+    mixed=render(dict(facts,calls=[*facts['calls'],dict(call_id='0007-own',node='W001',status='unknown')]))
+    foreign,_=json.JSONDecoder().raw_decode(mixed.split('\nUnresolved calls: ',1)[1])
+    assert foreign['calls']==[dict(call_id='0007-own',node='W001',status='unknown',query='original_entry')]
+
+    for still_uncertain in (render(dict(facts,unresolved_calls=2,unresolved_omitted=1)),
+            render(facts,{'executions':[{'call_id':'0007-own','status':'unknown'}]})):
+        assert 'exp query --call-id' in still_uncertain
+    assert 'exp query --call-id' not in mixed

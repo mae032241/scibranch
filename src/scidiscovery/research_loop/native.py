@@ -323,27 +323,34 @@ def _thread_instruction(base):
 AUTHOR_THREAD_INSTRUCTION = _thread_instruction(AUTHOR_INSTRUCTION)
 
 
-def _unresolved_call_view(job, task, *, queryable):
+def _unresolved_call_view(job, task, *, queryable, terminal=()):
     """Compact unresolved rows already frozen in the task; no record reads."""
     from scidiscovery.operations.execution import PENDING_EXECUTION_STATES
     facts=task.get('execution_facts')
     if not isinstance(facts,dict):return None
     current={'current',f'{job["role"]}{job["step"]:03d}'}
-    rows=[]
+    # Verified results delivered by this owner supersede the frozen task's
+    # older status. Do not turn a terminal wake into another polling request.
+    rows=[];superseded=0
     for row in facts.get('calls') or []:
         if not isinstance(row,dict) or row.get('status') not in {*PENDING_EXECUTION_STATES,'unknown'}:continue
-        entry={key:row[key] for key in ('call_id','node','status') if key in row}
+        if row.get('node') in current and row.get('call_id') in terminal:
+            superseded+=1;continue
+        entry={key:row[key] for key in ('call_id','node','status','submission_ref','blocking_submission_ref') if key in row}
         navigation=row.get('navigation')
         if isinstance(navigation,dict) and navigation.get('reconcile'):entry['reconcile']=navigation['reconcile']
         # Only this task's own tool can query its own original call.
-        entry['query']='exp' if queryable and row.get('node') in current else 'original_entry'
+        entry['query']=('exp' if queryable and row.get('node') in current
+            and isinstance(row.get('call_id'),str) and row['call_id'] else 'original_entry')
         rows.append(entry)
     total=facts.get('unresolved_calls')
-    if not rows and total==0:return None
+    if not rows and total==superseded and not facts.get('unresolved_omitted'):return None
     if not rows and 'unresolved_calls' not in facts:return None
-    view=dict(calls=rows,unresolved_calls=total)
-    for key in ('unresolved_omitted','unresolved_id_access'):
+    view=dict(calls=rows)
+    for key in ('scope','navigation','source_cutoff','unresolved_calls','unresolved_omitted','unresolved_id_access'):
         if key in facts:view[key]=facts[key]
+    if superseded:
+        view['counts_scope']='Frozen task snapshot; supplied verified terminal results supersede its unresolved counts.'
     return view
 
 
@@ -584,10 +591,6 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
                 prompt+=(' Complete the judgment you were asked for and follow role_contract. Advisory targets do not end the research. '
                     'If the shared token or time balance is zero or below, keep the originals and gaps as they are; '
                     'the final-return admission and permissions still hold.')
-            if job['role']=='W' and execution_interface is not None:
-                from . import experiment_client
-                if managed_launcher is None and not experiment_client.supports_same_turn_wait(execution_interface):
-                    prompt+=' While original calls require manual polling, wait 10-30 seconds between checks, within their deadlines.'
     if brief is not None:
         objective_text=brief.pop('objective_text',None)
         if 'user_guidance' in brief:
@@ -606,10 +609,12 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
         from . import experiment_client
         bounded_client=managed_launcher is not None or experiment_client.supports_same_turn_wait(execution_interface)
         exp_available=managed_tool is not None or managed_launcher is not None or managed_command==['exp']
+        bridge_available=managed_tool is not None or managed_launcher is not None
         queryable=exp_available and execution_interface['capabilities'].get('query') is True
-        if ((not same_context or continuation or prior is not None and not execution_binding_unchanged)
+        binding_introduced=((not same_context or continuation or prior is not None and not execution_binding_unchanged)
                 and not (prior is not None and execution_binding_unchanged
-                    and delivery_review.scope(prior)==delivery_review.scope(job))):
+                    and delivery_review.scope(prior)==delivery_review.scope(job)))
+        if binding_introduced:
             # A fresh context, or a resumed thread now bound to another node.
             tool_binding=_execution_request_binding(job,intent,execution_interface,managed_command,
                 managed_launcher,managed_tool)
@@ -649,14 +654,39 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
                         'using only its returned original session_id while it remains running. Set the wrapper\'s '
                         'own supported wait long enough; if it yields, resume its original cell. Never repeat exp run '
                         'to recover a pending response.')
-        unresolved=_unresolved_call_view(job,task,queryable=queryable)
+        wake_rows=(wake_results or {}).get('executions',[]) if intent.get('execution_wake') else []
+        terminal={row['call_id'] for row in wake_rows if isinstance(row,dict)
+            and isinstance(row.get('call_id'),str) and row['call_id']
+            and row.get('status') in {'known_success','known_failed'}}
+        unresolved=_unresolved_call_view(job,task,queryable=queryable,terminal=terminal)
+        rows=unresolved['calls'] if unresolved is not None else []
         if unresolved is not None:
-            if same_context and continuation:
+            if same_context or brief is None:
                 prompt+='\nUnresolved calls: '+json.dumps(unresolved,ensure_ascii=False,separators=(',',':'))
-            if any(row['query']=='exp' for row in unresolved['calls']):
-                prompt+=' Use `exp query --call-id <original-call-id>` for this task’s pending or unknown calls.'
-            if not same_context or continuation:
-                prompt+=' Reconcile historical calls at their assigned original entries. Never resubmit an unresolved call.'
+            original_entries=[row for row in rows if row['query']=='original_entry']
+            if original_entries:
+                historical=any(row.get('node') not in {None,'current',f'{job["role"]}{job["step"]:03d}'} for row in original_entries)
+                prompt+=(' Reconcile historical calls at their assigned original entries.' if historical else
+                    ' Reconcile these calls at their assigned original entries.')
+            if rows or unresolved.get('unresolved_omitted'):
+                prompt+=' Never resubmit an unresolved call.'
+        # Interrupted same-node work can retain live IDs only in its native
+        # context; an earlier frozen task cannot supply those new originals.
+        retained_recovery=(same_context and (prior is None or prior.get('step')==job['step'])
+            and intent.get('continuation_kind') in {'reentry','operator_resume','automatic_recovery','fragment'})
+        introduce=binding_introduced or retained_recovery
+        if intent.get('execution_wake'):
+            # The inline result can cover only part of the frozen snapshot.
+            introduce=(not terminal or len(terminal)!=len(wake_rows) or bool(unresolved is not None
+                and (not rows or unresolved.get('unresolved_omitted',0)!=0)))
+        if job['role']=='W':
+            if queryable and (introduce or any(row['query']=='exp' for row in rows)):
+                prompt+=" For this task's pending or unknown call: `exp query --call-id <call-id>`."
+            current={'current',f'{job["role"]}{job["step"]:03d}'}
+            if bridge_available and (introduce or any(row.get('node') in current
+                    and (row.get('submission_ref') or row.get('blocking_submission_ref')) for row in rows)):
+                prompt+=(' For a missing or busy receipt: `exp resume --submission-ref <Snnn>` '
+                    'with its known submission_ref or blocking_submission_ref.')
         if not same_context:
             prompt+=' Use capabilities or describe when you need an option or error explained.'
     if (job['role']=='W' and not author and not output_repair
