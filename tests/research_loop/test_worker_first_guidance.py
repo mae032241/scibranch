@@ -54,7 +54,8 @@ def test_first_request_refuses_unassigned_goal_and_keeps_frozen_task_fallback():
     ('execution_wake','same_session',None),('automatic_recovery','same_session',None),
     ('fragment','same_context',None),
 ])
-def test_real_same_session_intents_render_only_continuation_deltas(kind,context_mode,repair):
+@pytest.mark.parametrize('prior_delivered',[False,True])
+def test_real_same_session_intents_render_only_continuation_deltas(kind,context_mode,repair,prior_delivered):
     from scidiscovery.research_loop import native
     job=dict(role='W',step=1,goal_text='Exact original objective.',
         global_materials=[dict(path='inputs/global/objective.md')])
@@ -65,8 +66,11 @@ def test_real_same_session_intents_render_only_continuation_deltas(kind,context_
     if repair:intent[repair]=dict(code='retained_gap',diagnostic='Repair only this retained gap.')
     if kind=='execution_wake':intent['execution_wake']=dict(reason='original_results_available')
     prompt,_,_=native.render_scientific_request(job,task,intent,
-        backend_name='codex',instruction_transport='prompt')
-    assert job['goal_text'] not in prompt and '\nTask: ' not in prompt
+        backend_name='codex',instruction_transport='prompt',
+        requester_job=job if prior_delivered else None,
+        requester_facts_delivered=prior_delivered,execution_binding_unchanged=prior_delivered)
+    assert (job['goal_text'] in prompt) is (not prior_delivered)
+    assert '\nTask: ' not in prompt
     if repair:assert intent[repair]['diagnostic'] in prompt
     if kind=='execution_wake':assert 'work/execution-results.json' in prompt
 
@@ -116,7 +120,7 @@ def test_execution_guidance_binds_real_launcher_and_supported_blocking_tool(back
     shell_wait=backend_name=='codex' and not blocking_tool
     for marker in ('exec_command','write_stdin','yield_time_ms:30000'):
         assert (marker in prompt) is shell_wait
-    assert '--wait-seconds 0' in prompt and 'original-call-id' in prompt
+    assert '--wait-seconds 0' in prompt and 'original-call-id' not in prompt
     assert 'output_preview' in prompt and 'output_dir' in prompt
     assert 'wait 10-30 seconds' not in prompt
     example,_=json.JSONDecoder().raw_decode(prompt.split('Example JSON: ',1)[1])
@@ -156,8 +160,8 @@ def test_execution_resume_keeps_binding_and_only_fresh_context_repeats_procedure
         assert facts==dict(command=['exp'],lifecycle={},result_protocol='local-result-v1',
             **({'blocking_tool':tool} if tool else {'launcher':str(launcher)}))
     assert intent['work_repair']['diagnostic'] in prompt
-    # Same-call reconciliation remains actionable on every turn.
-    assert prompt.count('exp query --call-id <original-call-id>')==1
+    # This task has no unresolved original to query.
+    assert 'exp query --call-id' not in prompt
     assert ('work/research.json' in prompt) is (not accepted)
     assert 'write_stdin' not in prompt
 
@@ -448,7 +452,7 @@ def _managed(step):
     from pathlib import Path
     from scidiscovery.research_loop import experiment_client
     item=experiment_client.same_turn_wait_capability()
-    interface=dict(capabilities={},result_protocol='local-result-v1',public_capabilities=[dict(
+    interface=dict(capabilities={'query':True},result_protocol='local-result-v1',public_capabilities=[dict(
         key=item.key,kind=item.kind,schema_id=item.schema_id,payload_schema_version=item.payload_schema_version,
         media_type=item.media_type,public_summary=dict(item.public_summary),size_bytes=len(item.content))])
     return dict(execution_interface=interface,managed_command=['exp'],
@@ -561,15 +565,17 @@ def test_same_context_increments_carry_changes_and_reconcilable_unknown_calls():
     # An ordinary same-node resume sends no unchanged binding or rows.
     plain,_,_=native.render_scientific_request(job,task,dict(thread,continuation_kind='reentry',attempt=1),
         backend_name='codex',instruction_transport='developer',resume_session_accepted=True,
-        remaining=dict(previous_consumed_observed_tokens=10),**_managed(5))
+        remaining=dict(previous_consumed_observed_tokens=10),requester_job=job,
+        requester_facts_delivered=True,execution_binding_unchanged=True,**_managed(5))
     assert '\nExecution: ' not in plain and '\nUnresolved calls: ' not in plain and 'Required: ' not in plain
     assert plain.count('exp query --call-id <original-call-id>')==1
     assert plain.count('Do not rerun')==1
-    # A wake delivers results and the handoff meaning, not the binding.
+    # A wake refreshes results and reuses the proven binding and handoff meaning.
     wake,_,_=native.render_scientific_request(job,task,dict(thread,execution_wake=dict(observations=[])),
         backend_name='codex',instruction_transport='developer',resume_session_accepted=True,
-        wake_results=dict(calls=[dict(call_id='0007-own',status='known_success')]),**_managed(5))
-    assert '\nExecution: ' not in wake and '"0007-own"' in wake and 'return_control' in wake
+        wake_results=dict(calls=[dict(call_id='0007-own',status='known_success')]),
+        requester_job=job,requester_facts_delivered=True,execution_binding_unchanged=True,**_managed(5))
+    assert '\nExecution: ' not in wake and '"0007-own"' in wake and 'return_control' not in wake
     # A fresh context sees the facts once in Task and the reconciliation rule.
     fresh,_,_=native.render_scientific_request(job,task,{},backend_name='codex',
         instruction_transport='developer',**_managed(5))
@@ -581,7 +587,7 @@ def test_manual_execution_without_reconciling_tool_offers_no_exp_query():
     job=_worker(5,worker_view_version=None)
     task=dict(c.response_instructions(job),execution_facts=_unresolved_facts(5))
     prompt,_,_=native.render_scientific_request(job,task,{},backend_name='codex',
-        instruction_transport='developer',execution_interface=dict(capabilities={},result_protocol='local-result-v1'),
+        instruction_transport='developer',execution_interface=dict(capabilities={'query':True},result_protocol='local-result-v1'),
         managed_command=['experiment'])
     assert 'exp query' not in prompt and 'exp resume' not in prompt
-    assert '"query":"exp"' not in prompt and 'original reconcile entry' in prompt
+    assert '"query":"exp"' not in prompt and 'assigned original entries' in prompt

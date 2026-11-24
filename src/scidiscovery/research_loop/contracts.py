@@ -445,6 +445,7 @@ def response_instructions(job):
                 if job.get('final_only') else 'This is closeout: choose deliver, audit, finish or wait. No new exploration is possible.')
     elif job['role']=='W':
         fields.pop('implementation_reuse')
+        fields['implementation_navigation']=implementation_navigation(job)
         context=(job.get('worker_fragment_policy') or {}).get('context')
         ordinary_research=response_options(job)['worker_evidence_consultation']
         fields['stage_response']=(STAGE_INTENT_HEADER
@@ -453,7 +454,7 @@ def response_instructions(job):
             +'decision=final A before delivery. '
             +('revise_h/review/extract' if ordinary_research else 'revise_h/review')
             +' require a nonblank consultation_question. Replies return as advice.\n'
-            +implementation_guidance(job)+'\n'+RESEARCH_MEMORY_RULE+'\n'
+            +IMPLEMENTATION_REUSE+'\n'+RESEARCH_MEMORY_RULE+'\n'
             'Continuation context: '+(context if isinstance(context,str) else json.dumps(context,ensure_ascii=False,separators=(',',':'))
                 if job.get('worker_fragment_policy') else 'unavailable')
             +'.'
@@ -1195,7 +1196,7 @@ def _task_research_notes(value):
 
 
 _TASK_RULE_KEYS = ('implementation_reuse','role_contract','final_response','breadth_response','delivery_selection',
-    'closeout_response','stage_response','mechanism_identity')
+    'closeout_response','stage_response','mechanism_identity','implementation_navigation')
 # Keys added by the first-request brief from the same frozen producer values.
 _TASK_BRIEF_KEYS = ('objective_text','objective_original','global_update_texts')
 _TASK_COMMON_KEYS = ('role','question','global','parents','lineage','execution_facts','research_notes',

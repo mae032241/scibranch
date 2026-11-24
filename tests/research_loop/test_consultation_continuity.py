@@ -640,6 +640,178 @@ def test_only_ordinary_advice_binds_the_exact_requester(tmp_path,purpose,role,ac
     assert continuation.consultation_binding(root,dict(job,worker_continuity_version=None),parents=facts) is None
 
 
+def delta_worker(step, *, statements=(), correction=False, options=()):
+    from scidiscovery.research_loop import guidance
+    job=dict(role='W',step=step,handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,
+        worker_continuity_version=2,advisory_scope_version=1,worker_view_version=1,
+        native_role_instruction=guidance.ADVISORY_WORKER_FIRST['W'],scientific_response_fields=[],
+        global_materials=[dict(path='inputs/global/objective.md')],goal_text='Retain the exact objective.',
+        global_update_texts=[],user_guidance=list(statements),search={},
+        history=dict(view=dict(implementation_options=[dict(id=identity) for identity in options])))
+    if correction:job['evidence_return']=dict(kind='delivery_correction',step=step-1,corrections_used=1)
+    job['role_purpose_instruction']=guidance.role_contract(job)
+    return job
+
+
+def delta_guidance(identity, *, text='Exact user advice.', scope='research', revision=1, kind='advice'):
+    return dict(guidance_id=identity*32,revision=revision,text=text,scope=scope,kind=kind,
+        target='global',effective_step=1)
+
+
+def render_delta(job, requester, *, received=(), intent=None, binding=True):
+    intent=intent or dict(context_mode='same_context',worker_continuation=dict(
+        mode='resume_requested',requester_step=requester['step'],advice_step=job['step']-1))
+    return native.render_scientific_request(job,dict(c.response_instructions(job)),intent,
+        backend_name='codex',instruction_transport='developer',requester_job=requester,
+        delivered_guidance=received,execution_binding_unchanged=binding)
+
+
+def test_same_thread_worker_rules_reuse_static_stage_and_field_menu_with_new_ids():
+    first=delta_worker(1,options=['I-old']);third=delta_worker(3,options=['I-new'])
+    prompt,instruction,_=render_delta(third,first)
+    assert '"mechanism_identity":' in prompt and 'w003.' in prompt
+    assert '"implementation_navigation":' in prompt and 'I-new' in prompt
+    assert '"stage_response":' not in prompt and '"role_contract":' not in prompt
+    assert 'Required: ' not in prompt and 'Task updates:' not in prompt
+    assert c.response_instructions(first)['stage_response']==c.response_instructions(third)['stage_response']
+    assert c.response_instructions(first)['implementation_navigation']!=c.response_instructions(third)['implementation_navigation']
+
+
+@pytest.mark.parametrize('before,after',[(False,True),(True,False)])
+def test_same_thread_scope_transition_refreshes_full_rules_and_schema(before,after):
+    prompt,_,_=render_delta(delta_worker(5,correction=after),delta_worker(3,correction=before))
+    assert '"stage_response":' in prompt and '"role_contract":' in prompt
+    assert 'Required: ' in prompt
+    assert ('one bounded focused check' in prompt)==after
+
+
+@pytest.mark.parametrize('remaining',[[],['a']])
+def test_same_thread_guidance_revocations_are_explicit_and_retained_text_is_not_repeated(remaining):
+    rows=[delta_guidance('a',text='Research advice A.'),delta_guidance('b',text='Research advice B.')]
+    first=delta_worker(1,statements=rows)
+    third=delta_worker(3,statements=[row for row in rows if row['guidance_id'][0] in remaining])
+    updates=native._same_thread_updates(third,first,[])
+    assert [row['guidance_id'][0] for row in updates['user_guidance']['expired']]==[
+        identity for identity in 'ab' if identity not in remaining]
+    assert updates['user_guidance']['statements']==[]
+    assert native._same_thread_updates(delta_worker(5,statements=third['user_guidance']),third,[])=={}
+
+
+def test_expired_legacy_frozen_guidance_identifies_only_the_withdrawn_public_statement():
+    from scidiscovery.research_loop import user_guidance
+    kept=delta_guidance('a',text='Keep this instruction.')
+    withdrawn=delta_guidance('b',text='Withdraw this exact instruction. '+'長'*2000)
+    first=delta_worker(1,statements=[kept,withdrawn]);third=delta_worker(3,statements=[kept])
+    [expired]=native._same_thread_updates(third,first,[])['user_guidance']['expired']
+    assert expired['guidance_id']=='b'*32
+    assert expired['previous_statement']==dict(node='W001',path='science-task.json',pointer='/user_guidance/statements/1')
+    assert expired['text_preview'].startswith('Withdraw this exact instruction.')
+    assert expired['text_omitted'] and len(expired['text_preview'].encode())<=512
+    assert expired['size_bytes']==len(withdrawn['text'].encode())
+    frozen_view=user_guidance.public(first)['user_guidance']
+    assert all('guidance_id' not in row and 'revision' not in row for row in frozen_view['statements'])
+    public=native._identified_guidance_view(first,frozen_view)['statements']
+    assert [(row['guidance_id'],row['revision']) for row in public]==[('a'*32,1),('b'*32,1)]
+    historical=dict(kept);historical.pop('guidance_id');historical.pop('revision')
+    assert user_guidance.public(dict(user_guidance=[historical]))['user_guidance']['statements'][0]['text']==kept['text']
+
+
+def test_uncalibrated_prior_runtime_resends_current_facts_and_identifies_prior_expiries():
+    kept=delta_guidance('a',text='Current retained instruction.')
+    old=delta_guidance('b',scope='next',text='Previous one-task instruction.')
+    first=delta_worker(1,statements=[kept,old]);third=delta_worker(3,statements=[kept])
+    prompt,_,_=native.render_scientific_request(third,c.response_instructions(third),dict(
+        context_mode='same_context',worker_continuation=dict(mode='resume_requested',advice_step=2)),
+        backend_name='codex',instruction_transport='developer',requester_job=first,
+        requester_facts_delivered=False)
+    assert kept['text'] in prompt and third['goal_text'] in prompt
+    assert '"global_materials":[{"path":"inputs/global/objective.md"}]' in prompt
+    assert old['text'] in prompt and '"pointer":"/user_guidance/statements/1"' in prompt
+
+
+def test_exact_live_receipts_reuse_research_and_expire_next_once_across_w1_w3_w5():
+    live=[dict(delta_guidance('a',scope='next'),input_id='1'*32),
+        dict(delta_guidance('b',scope='research'),input_id='2'*32)]
+    first=delta_worker(1);third=delta_worker(3,statements=[live[1]])
+    updates=native._same_thread_updates(third,first,live)['user_guidance']
+    assert updates['statements']==[] and updates['expired']==[dict(guidance_id='a'*32,revision=1,input_id='1'*32)]
+    assert native._same_thread_updates(first,first,live)=={}
+    uncalibrated=native._same_thread_updates(third,first,live,reuse_prior=False)
+    assert uncalibrated['user_guidance']['statements']==[]
+    assert uncalibrated['user_guidance']['expired']==updates['expired']
+    assert native._same_thread_updates(delta_worker(5,statements=[live[1]]),third,[])=={}
+    unknown=native._same_thread_updates(third,first,[])['user_guidance']
+    assert [row['guidance_id'] for row in unknown['statements']]==['b'*32]
+    assert unknown['expired']==[]
+
+
+def test_new_guidance_revisions_goal_changes_and_frozen_material_updates_are_bounded():
+    old=delta_guidance('a',revision=1)
+    changed=delta_guidance('a',revision=2,kind='goal_change',text='New required target.')
+    long=delta_guidance('b',text='界'*2000)
+    first=delta_worker(1,statements=[old]);third=delta_worker(3,statements=[changed,long])
+    third['global_materials'].append(dict(path='inputs/global/updated.md'))
+    third['global_update_texts']=[dict(path='inputs/global/updated.md',text='字'*2000)]
+    updates=native._same_thread_updates(third,first,[])
+    assert updates['user_guidance']['statements'][0]['kind']=='goal_change'
+    assert updates['user_guidance']['statements'][0]['text']=='New required target.'
+    omitted=updates['user_guidance']['statements'][1]
+    assert omitted['text_omitted'] and omitted['original']==dict(
+        path='science-task.json',pointer='/user_guidance/statements/1/text')
+    expired=updates['user_guidance']['expired']
+    assert expired[0]['guidance_id']=='a'*32 and expired[0]['revision']==1
+    assert expired[0]['previous_statement']==dict(node='W001',path='science-task.json',pointer='/user_guidance/statements/0')
+    assert updates['global_update_texts']==[dict(path='inputs/global/updated.md',text_omitted=True,size_bytes=6000)]
+    assert native._same_thread_updates(third,third,[])=={}
+
+
+def test_missing_predecessor_proof_and_changed_tool_binding_send_current_constraints():
+    first=delta_worker(1);third=delta_worker(3,statements=[delta_guidance('a',text='Current required advice.')])
+    for prior,binding in [(None,True),(first,False)]:
+        prompt,_,_=native.render_scientific_request(third,c.response_instructions(third),dict(
+            context_mode='same_context',worker_continuation=dict(mode='resume_requested',advice_step=2)),
+            backend_name='codex',instruction_transport='developer',requester_job=prior,
+            execution_binding_unchanged=binding)
+        assert '"stage_response":' in prompt and '"role_contract":' in prompt and 'Required: ' in prompt
+        assert 'Current required advice.' in prompt
+        if prior is None:
+            assert third['goal_text'] in prompt and 'inputs/global/objective.md' in prompt
+
+
+def test_execution_reuse_requires_actual_delivered_calibration_and_preserves_tool_changes():
+    from scidiscovery.research_loop import turn_input
+    first=delta_worker(1);third=delta_worker(3)
+    interface=dict(capabilities=dict(query=True),result_protocol='original-v1')
+    binding=native._execution_request_binding(third,{},interface,['exp'],None,dict(name='blocking-exp'))
+    digest=turn_input.digest(binding)
+    outcome=dict(native_started=True,native_activity_observed=True,thread_id='exact-thread',
+        request_execution_binding_sha256=digest)
+    session=dict(thread_id='exact-thread')
+    assert native._delivered_execution_binding_unchanged(third,first,outcome,session,digest)
+    for change in (dict(request_execution_binding_sha256=None),dict(native_started=False),
+            dict(native_activity_observed=False),dict(thread_id='foreign-thread'),
+            dict(technical_diagnostic=dict(original_call_state='not_submitted'))):
+        assert not native._delivered_execution_binding_unchanged(third,first,dict(outcome,**change),session,digest)
+    for changed in (None,native._execution_request_binding(third,dict(output_repair={}),interface,['exp'],None,None),
+            native._execution_request_binding(third,{},interface,['exp'],None,None)):
+        assert not native._delivered_execution_binding_unchanged(third,first,outcome,session,turn_input.digest(changed))
+    third['configuration_revision']=dict(revision=2)
+    assert not native._delivered_execution_binding_unchanged(third,first,outcome,session,digest)
+
+
+def test_same_thread_inline_update_content_has_one_total_ceiling():
+    rows=[delta_guidance(str(number),text='x'*4000) for number in range(5)]
+    job=delta_worker(3,statements=rows)
+    job['global_update_texts']=[dict(path='inputs/global/new.md',text='y'*4000)]
+    job['goal_text']='z'*4000
+    updates=native._same_thread_updates(job,delta_worker(1),[])
+    texts=[row.get('text','') for row in updates['user_guidance']['statements']]
+    texts.extend(row.get('text','') for row in updates.get('global_update_texts',[]))
+    texts.append(updates.get('objective',{}).get('text',''))
+    assert sum(len(text.encode()) for text in texts)<=8192
+    assert updates['objective']['text_omitted']
+
+
 def test_prompt_distinguishes_requested_resume_and_explicit_fallback(tmp_path):
     # Rendering is pure; no provider invocation or model defaults are needed.
     job=dict(role='W',step=3,handoff_protocol=c.HANDOFF_PROTOCOL,scientific_response_fields=[],
@@ -811,7 +983,8 @@ def test_recovery_request_delivers_initial_consultation_only_with_non_submission
     task=dict(rules,parents=[advice])
     prompt,_,_=native.render_scientific_request(job,task,intent,
         backend_name='codex',instruction_transport='developer',remaining={},
-        execution_interface=dict(capabilities={},result_protocol='local-result-v1'),managed_command=['exp'])
+        execution_interface=dict(capabilities={},result_protocol='local-result-v1'),managed_command=['exp'],
+        requester_job=None if pending else job,execution_binding_unchanged=not pending)
     assert ('Retained original A advice.' in prompt)==pending
     assert ('Exact delivery question.' in prompt)==pending
     assert ('"stage_response":' in prompt)==pending

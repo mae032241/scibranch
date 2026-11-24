@@ -111,7 +111,8 @@ def _offer(root, value):
     guidance = {key: value[key] for key in ('guidance_id', 'revision', 'text', 'target',
         'kind', 'scope', 'effective_step', 'sequence')}
     input_id = uuid.uuid4().hex
-    payload = ('Supplemental user advice (' + input_id + '). This grants no execution permission, '
+    payload = ('Supplemental user advice (' + input_id + '; guidance ' + guidance['guidance_id']
+        + ' revision ' + str(guidance['revision']) + '). This grants no execution permission, '
         'budget change or scientific qualification. Preserve the original task and use your scientific judgment.\n'
         + guidance['text'])
     request = dict(input_id=input_id, guidance=guidance,
@@ -263,6 +264,60 @@ def request_for_receipt(context, event):
         return None
     expected = Inbox.receipt(request, event.get('status'))
     return request if all(event.get(key) == value for key, value in expected.items()) else None
+
+
+def delivered_guidance(root, current, *, requester_step, task_ref, session):
+    """Acquire optional exact delivery originals for one already qualified W task.
+
+    Each guidance record owns its channel/input locator, including inputs sent
+    during different attempts. No active queue or attempt-directory scan is
+    needed. A missing optional original proves nothing about delivery.
+    """
+    from . import contracts
+    output = []
+    if not isinstance(session, dict) or not session.get('thread_id'):
+        return output
+    for value in current.values():
+        try:
+            with _artifacts():
+                claim = value.get('turn_input') or {}
+                if not isinstance(claim,dict):
+                    raise ValueError('Turn input locator must be an object')
+                if claim.get('status') != 'accepted':
+                    continue
+                channel, identity = claim['channel_id'], claim['input_id']
+                if any(not isinstance(key, str) or len(key) != 32
+                        or any(char not in '0123456789abcdef' for char in key)
+                        for key in (channel, identity)):
+                    continue
+                directory = _directory(root) / channel
+                request = contracts.read(contracts.regular(directory / (identity + '.json')))
+                if not isinstance(request,dict):
+                    raise ValueError('Turn input request must be an object')
+                binding = request['binding']
+                guidance = request['guidance']
+                if not isinstance(binding,dict) or not isinstance(guidance,dict) or not isinstance(request['payload'],str):
+                    raise ValueError('Turn input request has invalid binding or payload')
+                if (set(binding) != set(BINDING_FIELDS) or request['input_id'] != identity
+                        or binding['channel_id'] != channel or binding['step'] != requester_step
+                        or binding['thread'] != session['thread_id'] or not binding['turn']
+                        or binding['role'] != 'W' or type(binding['attempt']) is not int or binding['attempt'] < 0
+                        or binding['task_ref_sha256'] != digest(task_ref)
+                        or any(guidance[key] != value[key] for key in ('guidance_id', 'revision',
+                            'text', 'target', 'kind', 'scope', 'effective_step', 'sequence'))
+                        or request['payload_sha256'] != hashlib.sha256(request['payload'].encode('utf-8')).hexdigest()):
+                    continue
+                receipt = contracts.read(contracts.regular(directory / (identity + '-accepted.json')))
+                if not isinstance(receipt,dict):
+                    raise ValueError('Turn input receipt must be an object')
+                if any(receipt.get(key) != expected for key, expected
+                        in Inbox.receipt(request, 'accepted').items()):
+                    continue
+                output.append(dict(guidance,input_id=identity))
+        except QueueArtifactError:
+            # This optional proof never alters queued/unknown submission state.
+            continue
+    return output
 
 
 class Inbox:

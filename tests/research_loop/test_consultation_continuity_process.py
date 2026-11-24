@@ -13,7 +13,7 @@ import sys
 import pytest
 
 from scidiscovery.research_loop import backends, budget_notice, continuation, contracts as c, native
-from test_consultation_continuity import PROFILE, original
+from test_consultation_continuity import PROFILE, original, delta_worker, delta_guidance, render_delta
 from test_native_app_server import started
 
 
@@ -60,7 +60,7 @@ def invoke(backend, profile, work, home, *, thread, turn, tokens, compactions,
            session=None, context_state=None, reported_cwd=None,
            prompt='Current task and independent advice',instruction='Current consultation role instructions'):
     """Submit once through the actual adapter, and consume its public events."""
-    (work/'work').mkdir(parents=True)
+    (work/'work').mkdir(parents=True,exist_ok=True)
     schema=work/'schema.json';schema.write_text('{}')
     pending=work/'pending.json'
     meter=backend.meter(home,work,session=session,context_state=context_state)
@@ -74,6 +74,7 @@ def invoke(backend, profile, work, home, *, thread, turn, tokens, compactions,
     transcript=Path(session['path']) if session is not None else home/'sessions/advisor.jsonl'
     if session is None:transcript.write_bytes(b'opaque independent advice transcript\n')
     requests=work/'requests.jsonl';launch=work/'launch.json'
+    requests.unlink(missing_ok=True)
     fixture=dict(requests=str(requests),launch=str(launch),started=response,thread=thread,turn=turn,
         metadata=str(budget_notice.metadata_path(work,0)),transcript=str(transcript),
         tokens=tokens,compactions=compactions,reject=reported_cwd is not None)
@@ -96,6 +97,111 @@ def invoke(backend, profile, work, home, *, thread, turn, tokens, compactions,
     return dict(code=process.returncode,errors=errors,events=events,meter=meter,observation=observation,
         requests=[json.loads(line) for line in requests.read_text().splitlines()],
         launch=json.loads(launch.read_text()),pending=pending)
+
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize('scenario',['ordinary','reentry','not_submitted','new_context','wake','to_correction','from_correction'])
+def test_same_thread_fact_deltas_and_scope_rules_cross_actual_user_and_developer_requests(tmp_path,scenario):
+    root,_,settings,session,state=original(tmp_path)
+    launcher=tmp_path/'codex';launcher.write_text('#!'+sys.executable+'\n'+FAKE_NATIVE);launcher.chmod(0o700)
+    backend=backends.selected(dict(settings,native_launcher_argv=[str(launcher)]))
+    home=Path(session['home'])
+    next_advice=dict(delta_guidance('a',scope='next',text='Live next-stage direction.'),input_id='1'*32)
+    research_advice=dict(delta_guidance('b',text='Live research advice retained.'),input_id='2'*32)
+    first=delta_worker(3 if scenario=='from_correction' else 1,options=['I-first'],
+        correction=scenario=='from_correction')
+    third=delta_worker(5 if scenario=='from_correction' else 3,statements=[research_advice],
+        options=['I-third'],correction=scenario=='to_correction')
+    current=third;requester=first;received=[next_advice,research_advice]
+    intent=dict(context_mode='same_context',worker_continuation=dict(mode='resume_requested',
+        requester_step=first['step'],advice_step=third['step']-1))
+    if scenario in {'reentry','wake'}:
+        requester=third;received=[]
+        intent=dict(context_mode='same_session',session=session)
+        if scenario=='wake':intent['execution_wake']=dict(kind='retained')
+    elif scenario=='not_submitted':
+        intent.update(continuation_kind='reentry',explicit_recovery=True)
+    elif scenario=='new_context':
+        intent=dict(context_mode='new_context',worker_continuation=dict(mode='new_context',requester_step=1,advice_step=2))
+    task=dict(c.response_instructions(current),**{'global':dict(objective='inputs/global/objective.md')})
+    if scenario=='new_context':task.update(user_guidance=dict(statements=[dict(text=research_advice['text'])]))
+    prompt,instruction,_=native.render_scientific_request(current,task,intent,
+        backend_name='codex',instruction_transport='developer',requester_job=requester,
+        delivered_guidance=received,execution_binding_unchanged=True)
+    result=invoke(backend,PROFILE,c.workspace(root,3),home,thread=session['thread_id'],turn='third-turn',
+        tokens=dict(input_tokens=7,cached_input_tokens=2,output_tokens=3),compactions=1,
+        session=None if scenario=='new_context' else session,
+        context_state=None if scenario=='new_context' else state,prompt=prompt,instruction=instruction)
+    assert result['code']==0,result['errors']
+    thread_request=result['requests'][2]['params']
+    user_request=result['requests'][3]['params']
+    sent=''.join(row['text'] for row in user_request['input'] if row['type']=='text')
+    assert thread_request['developerInstructions']==instruction
+    assert prompt in sent
+    scoped=scenario in {'to_correction','from_correction','new_context'}
+    assert ('"stage_response":' in sent)==scoped
+    assert ('Required: ' in sent)==scoped
+    assert ('"expired":[{"guidance_id":"'+('a'*32)+'"' in sent)==(scenario in {
+        'ordinary','not_submitted','to_correction','from_correction'})
+    if scenario=='wake':assert 'Read work/execution-results.json' in sent
+    if scenario=='new_context':
+        assert result['requests'][2]['method']=='thread/start' and research_advice['text'] in sent
+    if scenario in {'reentry','wake'}:assert 'Task updates:' not in sent
+    if scenario=='ordinary':
+        fifth=delta_worker(5,statements=[research_advice],options=['I-fifth'])
+        next_prompt,next_instruction,_=render_delta(fifth,third)
+        next_result=invoke(backend,PROFILE,c.workspace(root,5),home,thread=session['thread_id'],turn='fifth-turn',
+            tokens=dict(input_tokens=7,cached_input_tokens=2,output_tokens=3),compactions=1,
+            session=session,context_state=state,prompt=next_prompt,instruction=next_instruction)
+        assert next_result['code']==0,next_result['errors']
+        fifth_sent=''.join(row['text'] for row in next_result['requests'][3]['params']['input'] if row['type']=='text')
+        assert 'Task updates:' not in fifth_sent and '"expired":' not in fifth_sent
+        assert '"stage_response":' not in fifth_sent and 'Required: ' not in fifth_sent
+        assert next_instruction==instruction
+
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize('proof',['accepted','missing','corrupt','wrong_step','wrong_task','unknown'])
+def test_native_preparation_uses_turn_input_receipt_for_live_next_guidance_missing_both_frozen_jobs(
+        tmp_path,monkeypatch,proof):
+    from scidiscovery.research_loop import configuration_updates,turn_input,user_guidance
+    from test_native_resume_transport_process import owner_scene
+    from test_native_transport_stall import _transport_guard
+    root,job,record,intent,session,requests,_=owner_scene(tmp_path,monkeypatch,'delivered')
+    source=c.read_job(root/'jobs/001.json')
+    # Produce queue originals and its accepted receipt through their real owner.
+    # This next-scope input intentionally occurs after both tasks were frozen,
+    # so neither job alone can explain that the prior thread received it.
+    frozen={path:path.read_bytes() for path in (root/'jobs/001.json',root/'jobs/003.json')}
+    context=turn_input.begin(root,source,c.workspace(root,1),0,
+        task_ref=c.record_ref(root/'jobs/001.json'),base=configuration_updates.for_job(root,source))
+    turn_input.poll(context,thread=session['thread_id'],turn='requester-live-turn')
+    advice=user_guidance.submit(root,'Live next-only advice must expire once.',target='W',scope='next')
+    request=c.read(context['inbox']/'inbox.json')[-1]
+    if proof!='unknown':
+        turn_input.poll(context,event=turn_input.Inbox.receipt(request,'accepted'))
+        turn_input.retire(context)
+    else:turn_input.end(context)
+    receipt=context['inbox']/(request['input_id']+'-accepted.json')
+    if proof=='missing':receipt.unlink()
+    elif proof=='corrupt':receipt.write_text('{invalid')
+    elif proof in {'wrong_step','wrong_task'}:
+        request['binding']['step' if proof=='wrong_step' else 'task_ref_sha256']=3 if proof=='wrong_step' else 'wrong'
+        c.write(context['inbox']/(request['input_id']+'.json'),request)
+    before=user_guidance.list_guidance(root)
+    assert not source.get('user_guidance') and not job.get('user_guidance')
+    with _transport_guard(),pytest.raises((ValueError,RuntimeError)):
+        native.run_native(root,3)
+    calls=[json.loads(line) for line in requests.read_text().splitlines()]
+    turns=[row for row in calls if row['method']=='turn/start']
+    assert len(turns)==1 and turns[0]['params']['threadId']==session['thread_id']
+    text=''.join(row['text'] for row in turns[0]['params']['input'] if row['type']=='text')
+    assert (advice['guidance_id'] in text)==(proof=='accepted')
+    if proof=='accepted':
+        assert '"expired":[{"guidance_id":"'+advice['guidance_id']+'","revision":1,"input_id":"'+request['input_id']+'"}]' in text
+    assert advice['text'] not in text
+    assert user_guidance.list_guidance(root)==before
+    assert {path:path.read_bytes() for path in frozen}==frozen
 
 
 @pytest.mark.process_e2e

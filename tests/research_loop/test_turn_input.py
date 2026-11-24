@@ -37,6 +37,7 @@ def test_accepted_queue_is_consumed_once_and_has_no_scientific_verdict(queue):
     root, context = queue
     advice = user_guidance.submit(root, 'Compare alternatives', target='global')
     request = _request(context)
+    assert advice['guidance_id'] in request['payload'] and 'revision 1' in request['payload']
     inbox = turn_input.Inbox(context['inbox'])
     assert inbox.requests('another-thread', 'turn') == []
     assert inbox.requests('thread', 'turn') == [request]
@@ -48,6 +49,64 @@ def test_accepted_queue_is_consumed_once_and_has_no_scientific_verdict(queue):
     assert value['turn_input']['status'] == 'accepted'
     assert value['status'] == 'applied'
     assert user_guidance.select_binding(5, 'W', None, current={value['guidance_id']: value}, revocations={}) == []
+
+
+def _delivered(root, context, *, step=4, task_ref=None, thread='thread'):
+    current={row['guidance_id']:row for row in user_guidance.list_guidance(root)}
+    return turn_input.delivered_guidance(root,current,requester_step=step,
+        task_ref=context['task_ref'] if task_ref is None else task_ref,session=dict(thread_id=thread))
+
+
+def test_delivered_guidance_uses_exact_receipt_across_requester_attempts(queue):
+    root,first=queue
+    contexts=[first]
+    for number in (0,1):
+        context=contexts[-1]
+        value=user_guidance.submit(root,f'Exact live advice {number}',target='W',scope='research')
+        turn_input.poll(context,event=turn_input.Inbox.receipt(_request(context),'accepted'))
+        turn_input.retire(context)
+        if number==0:
+            context=turn_input.begin(root,dict(step=4,role='W'),root/'workspace',1,
+                task_ref=first['task_ref'],base={})
+            turn_input.poll(context,thread='thread',turn='second-turn');contexts.append(context)
+    delivered=_delivered(root,first)
+    assert [row['text'] for row in delivered]==['Exact live advice 0','Exact live advice 1']
+    assert _delivered(root,first,step=5)==[]
+    assert _delivered(root,first,thread='other-thread')==[]
+    assert _delivered(root,first,task_ref=dict(first['task_ref'],sha256='b'*64))==[]
+
+
+@pytest.mark.parametrize('failure',['missing','corrupt','channel','turn','payload','revision','role','step','task'])
+def test_optional_delivery_proof_failure_preserves_guidance_and_frozen_fallback(queue,failure):
+    root,context=queue
+    user_guidance.submit(root,'Retain exact advice',target='W')
+    request=_request(context)
+    turn_input.poll(context,event=turn_input.Inbox.receipt(request,'accepted'))
+    receipt=context['inbox']/(request['input_id']+'-accepted.json')
+    if failure=='missing':receipt.unlink()
+    elif failure=='corrupt':receipt.write_text('{invalid')
+    elif failure in {'channel','turn','payload'}:
+        value=contracts.read(receipt)
+        value[dict(channel='channel_id',turn='turn',payload='payload_sha256')[failure]]='changed'
+        contracts.write(receipt,value)
+    else:
+        if failure=='revision':request['guidance']['revision']+=1
+        else:request['binding'][dict(role='role',step='step',task='task_ref_sha256')[failure]]='changed'
+        contracts.write(context['inbox']/(request['input_id']+'.json'),request)
+    before=user_guidance.list_guidance(root)
+    assert _delivered(root,context)==[]
+    assert user_guidance.list_guidance(root)==before
+
+
+@pytest.mark.parametrize('status',['queued','unknown'])
+def test_unconfirmed_live_delivery_is_never_promoted_or_resent(queue,status):
+    root,context=queue
+    user_guidance.submit(root,'Unconfirmed live advice',target='W')
+    if status=='unknown':turn_input.end(context)
+    before=user_guidance.list_guidance(root)
+    assert before[0]['turn_input']['status']==status
+    assert _delivered(root,context)==[]
+    assert user_guidance.list_guidance(root)==before
 
 
 def test_unknown_is_frozen_and_not_resent_at_new_stage(queue):
