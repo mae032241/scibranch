@@ -868,7 +868,7 @@ def _stopped_process_failure(*, native_started, process_id, returncode, terminal
 
 
 def _presubmission_rpc_rejection(*, process_started, launch_failed, thread_reported, native_thread_event,
-        native_activity_observed, native_failures, technical_diagnostic):
+        native_activity_observed, native_failures, native_failure, technical_diagnostic):
     """Positive stage 1/2 app-server refusal before any thread was reported.
 
     The caller supplies only facts this invocation observed. An inherited
@@ -883,8 +883,13 @@ def _presubmission_rpc_rejection(*, process_started, launch_failed, thread_repor
         and native_thread_event is None and native_activity_observed is False
         and diagnostic is not None and diagnostic['original_call_state']=='not_submitted'
         and diagnostic['thread_bound'] is False and diagnostic['turn_bound'] is False
-        and rejections and all(item.get('submission_stage') in (1,2) for item in rejections)
-        and all(isinstance(item,dict) and item.get('not_accepted') is True for item in native_failures))
+        and rejections and len(rejections)==len(native_failures)
+        and isinstance(native_failure,dict)
+        and 'native_rpc_rejected' in (native_failure.get('codes') or ())
+        and native_failure.get('submission_stage') in (1,2)
+        and native_failure.get('not_accepted') is True
+        and all(item.get('submission_stage')==native_failure['submission_stage']
+            and item.get('not_accepted') is True for item in rejections))
 
 
 def _resume_session_preflight(root, job, record, intent, settings, validate, *, direct=False):
@@ -1804,7 +1809,7 @@ def run_native(root: Path, step: int, attempt=0):
         outcome['final_a_completion'] = control_budget.final_a_receipt(final_return, intent, meter if observed else None, outcome['usage'])
     rpc_refused=_presubmission_rpc_rejection(process_started=process is not None,
         launch_failed=launch_failed,thread_reported=thread_reported,native_thread_event=native_thread_event,
-        native_activity_observed=native_activity_observed,native_failures=native_failures,
+        native_activity_observed=native_activity_observed,native_failures=native_failures,native_failure=native_failure,
         technical_diagnostic=technical_diagnostic)
     if (resume_session is not None and (attempt or process is not None) and not launch_failed
             and thread_id != resume_session['thread_id'] and not rpc_refused):

@@ -280,6 +280,13 @@ def combine(failures, *, completed_before=None):
     retry = [item['retry_after_seconds'] for item in failures if item.get('retry_after_seconds') is not None]
     result=dict(selected, retry_after_seconds=max(retry, default=None),
                 not_accepted=all(item.get('not_accepted') is True for item in failures))
+    if 'submission_stage' in result and not all(
+            'native_rpc_rejected' in (item.get('codes') or ())
+            and item.get('submission_stage')==result['submission_stage']
+            and item.get('not_accepted') is result['not_accepted'] for item in failures):
+        # One selected rejection cannot establish non-submission for mixed
+        # failures or incompatible RPC stages from the same invocation.
+        result.pop('submission_stage')
     messages=list(dict.fromkeys(redact(item['message']) for item in failures
         if isinstance(item.get('message'),str) and item['message']))
     if messages:

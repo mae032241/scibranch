@@ -129,6 +129,36 @@ def test_explicit_operator_resume_preserves_missing_billing_and_exact_original(t
         continuation.start(root,1,**resume_options(target,new_context=True))
 
 
+@pytest.mark.parametrize('change',['wrong_attempt','extra_fact','extra_reference','bad_version','bad_position',
+    'list_position','dict_position','quota'])
+def test_malformed_interrupt_witness_is_rejected_before_any_admission_mutation(tmp_path,monkeypatch,change):
+    root,record,target=stopped_original(tmp_path,monkeypatch)
+    outcome=c.read(record/'native-outcome.json')
+    facts=outcome['operator_interrupt']
+    if change=='wrong_attempt':facts['request']['native_intent_ref']['path']=str(record/'continuations/001/native-intent.json')
+    elif change=='extra_fact':facts['unaccepted']=True
+    elif change=='extra_reference':facts['request']['native_intent_ref']['extra']='ignored'
+    elif change=='bad_version':facts['version']=True
+    elif change=='bad_position':facts['position']='after_launch'
+    elif change=='list_position':facts['position']=[]
+    elif change=='dict_position':facts['position']={}
+    else:
+        outcome['stop_reason']='provider_quota_exhausted'
+        facts['request']['attempt']=1
+        monkeypatch.setattr(native_recovery,'quota_launch_refused',lambda *args,**kwargs:True)
+    c.write(record/'native-outcome.json',outcome)
+    keys=('dispatch_count','continuation_count','usage','current_native','current_job')
+    before={key:copy.deepcopy(accepted_budget.read(root)[key]) for key in keys}
+    originals={path:path.read_bytes() for path in (record/'native-intent.json',record/'native-outcome.json',record/'interrupt.request')}
+    monkeypatch.setattr(runtime,'start',lambda *args:pytest.fail('malformed interrupted original launched'))
+    with pytest.raises(ValueError,match='exact interrupt request'):
+        continuation._start_operator_resume(root,1,expected_attempt=0,native_intent_ref=target['native_intent_ref'])
+    assert {key:accepted_budget.read(root)[key] for key in keys}==before
+    assert {path:path.read_bytes() for path in originals}==originals
+    assert not (record/'continuations').exists()
+    assert not (record/'interruption.json').exists()
+
+
 @pytest.mark.parametrize('legacy_source_home', [False, True])
 def test_operator_new_context_retains_frozen_home_and_original_accounting(
         tmp_path, monkeypatch, legacy_source_home):

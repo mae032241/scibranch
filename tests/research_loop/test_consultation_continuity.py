@@ -1096,6 +1096,7 @@ def native_transport_facts(backend, events):
         if event.get('failure') is not None:facts['native_failures'].append(event['failure'])
         facts['native_activity_observed']=facts['native_activity_observed'] or bool(event.get('activity'))
         if 'session' in event:facts['thread_reported']=True
+    facts['native_failure']=backend.combine_failures(facts['native_failures'])
     return facts
 
 

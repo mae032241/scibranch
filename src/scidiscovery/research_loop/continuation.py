@@ -969,7 +969,9 @@ def _presubmission_operator_interrupt(original, outcome):
     report=outcome.get('budget_slice')
     position=facts.get('position') if isinstance(facts,dict) else None
     retained=original['session'];identity=outcome.get('native_identity') or {}
-    return (isinstance(request,dict) and facts.get('version')==1
+    return (isinstance(request,dict) and type(facts.get('version')) is int and facts['version']==1
+        and set(facts)=={'version','position','request'}
+        and all(type(request.get(key)) is int for key in ('version','step','attempt'))
         and outcome.get('thread_id') in (None,retained['thread_id'])
         and identity.get('path') in (None,retained['path'])
         and identity.get('home') in (None,retained['home'])
@@ -977,6 +979,7 @@ def _presubmission_operator_interrupt(original, outcome):
             attempt=original.get('attempt',0),task_ref=original.get('task_ref'),
             native_intent_ref=request.get('native_intent_ref'))
         and isinstance(request.get('native_intent_ref'),dict)
+        and set(request['native_intent_ref'])=={'path'}
         and isinstance(request['native_intent_ref'].get('path'),str)
         and request['native_intent_ref']['path'].endswith('/native-intent.json')
         and (position=='before_native_logs' and stream is None
@@ -1697,12 +1700,29 @@ def _validate_new_context_brief(intent, saved_checkpoint, *, accepted_intent=Non
         raise ValueError('New-context resume brief differs from its stopped original checkpoint')
 
 
+def _validate_operator_interrupt(outcome, prior, step, original):
+    """Bind any retained interrupt witness to the exact accepted attempt."""
+    if not isinstance(outcome,dict) or 'operator_interrupt' not in outcome:return
+    facts=outcome['operator_interrupt']
+    request=facts.get('request') if isinstance(facts,dict) else None
+    ref=request.get('native_intent_ref') if isinstance(request,dict) else None
+    if (not isinstance(facts,dict) or set(facts)!={'version','position','request'}
+            or type(facts['version']) is not int or facts['version']!=1
+            or not isinstance(facts['position'],str)
+            or facts['position'] not in {'before_native_logs','before_native_launch'}
+            or not isinstance(ref,dict) or set(ref)!={'path'}
+            or any(type(request.get(key)) is not int for key in ('version','step','attempt'))
+            or request!=native.interrupt_binding(Path(prior),step,original.get('attempt',0),original)):
+        raise ValueError('Interrupted native outcome changed its exact interrupt request')
+
+
 def validate_reentry_from_facts(root, job, intent, prior, *, saved, original, settings, source_session,
         accepted_anchor, saved_checkpoint=None, accepted_intent=None, final_boundary=None,
         author_verified=None, prior_paths=None, prior_intents=None, repair_valid=None,
         repair_projection=_UNSET, source_outcome=None):
     """Pure retained reentry validation; the operation owner acquires facts."""
     from . import author_closeout
+    _validate_operator_interrupt(source_outcome,prior,job['step'],original)
     _validate_consultation_handoff(original,intent,source_outcome,accepted_intent=accepted_intent)
     anchor = intent.get('budget_slice', {})
     expected = dict(original['budget_slice'], boot_id=anchor.get('boot_id'),
@@ -1812,8 +1832,8 @@ def validate_reentry(root, job, intent, prior, *, saved, original, settings, sou
         settings=settings, source_session=source_session, accepted_anchor=accepted_anchor,
         saved_checkpoint=saved_checkpoint, accepted_intent=accepted_intent, author_verified=author_verified,
         source_outcome=(c.native_outcome(prior)
-            if (original.get('worker_continuation') is not None or intent.get('worker_continuation') is not None)
-                and intent!=accepted_intent and (Path(prior)/'native-outcome.json').exists() else None))
+            if intent!=accepted_intent and ((Path(prior)/'native-outcome.json').exists()
+                or (Path(prior)/'native-outcome.json').is_symlink()) else None))
 
 
 def reenter(root, step, *, explicit=False, expected_attempt=None, native_intent_ref=None, new_context=False):
@@ -1906,7 +1926,8 @@ def _reenter_locked(root, step, *, explicit=False, expected_attempt=None, native
                 raise ResumeUnavailable('unexpected_recovery_source_changed')
             return accepted
     state = runtime.node_state(root, step)
-    original_outcome=c.native_outcome(prior) if (prior/'native-outcome.json').exists() else None
+    original_outcome=(c.native_outcome(prior)
+        if (prior/'native-outcome.json').exists() or (prior/'native-outcome.json').is_symlink() else None)
     completed=bool(original_outcome and original_outcome.get('returncode')==0
         and original_outcome.get('terminal_observed') is True and not original_outcome.get('stop_reason')
         and original_outcome.get('cleanup')=='observed_group_cleaned')
@@ -1925,13 +1946,7 @@ def _reenter_locked(root, step, *, explicit=False, expected_attempt=None, native
     accepted_source=accepted_budget.native_attempt(root,step,prior,head=head)
     if accepted_source is None or accepted_source['intent']!=original:
         raise ValueError('Interrupted native intent differs from its accepted original')
-    if (isinstance(original_outcome,dict) and 'operator_interrupt' in original_outcome
-            and (not isinstance(original_outcome['operator_interrupt'],dict)
-                or original_outcome['operator_interrupt'].get('request')
-                    != native.interrupt_binding(prior,step,len(paths)-1,original))):
-        # The pending-handoff predicate is pure; this owner binds the
-        # recorded pre-submission interrupt to this exact original attempt.
-        raise ValueError('Interrupted native outcome changed its exact interrupt request')
+    _validate_operator_interrupt(original_outcome,prior,step,original)
     from . import native_recovery
     if (original_outcome is not None and original_outcome.get('stop_reason') in native_recovery.PRELAUNCH_REASONS
             and not _prelaunch_reentry_scope(job,original)):
@@ -2622,6 +2637,7 @@ def validate_operator_resume(root, step, intent, prior, *, source, outcome, inte
         policy, accepted_intent=None):
     """Pure validation of facts acquired once by the operation owner."""
     from . import author_closeout
+    _validate_operator_interrupt(outcome,prior,step,source)
     if (intent.get('continuation_kind') != 'operator_resume'
             or not operator_resume_source(prior, source, outcome, intent.get('operator_resume'))
             or intent.get('attempt') != source.get('attempt', 0) + 1
@@ -2635,11 +2651,7 @@ def validate_operator_resume(root, step, intent, prior, *, source, outcome, inte
             or intent.get('context_mode') == 'same_session' and (
                 not isinstance(intent.get('session'),dict) or intent.get('operator_new_context') is not False)
             or interrupt != native.interrupt_binding(
-                prior, step, source.get('attempt', 0), source)
-            or outcome.get('stop_reason') == 'operator_interrupt'
-                and 'operator_interrupt' in outcome
-                and (not isinstance(outcome['operator_interrupt'],dict)
-                    or outcome['operator_interrupt'].get('request') != interrupt)):
+                prior, step, source.get('attempt', 0), source)):
         raise ValueError('Operator continuation changed its exact interrupted original')
     _validate_consultation_handoff(source, intent, outcome, accepted_intent=accepted_intent)
     _validate_new_context_brief(intent, saved_checkpoint, accepted_intent=accepted_intent)
@@ -2670,6 +2682,7 @@ def _start_operator_resume(root, step, *, expected_attempt, native_intent_ref, n
     intents = [c.read(c.regular(path/'native-intent.json')) for path in paths]
     original = intents[-1]
     outcome = c.read(c.regular(source/'native-outcome.json'))
+    _validate_operator_interrupt(outcome,source,step,original)
     request = operator_resume_binding(source, expected_attempt)
     if not operator_resume_source(source, original, outcome, request):
         raise ResumeUnavailable('operator_resume_original_not_cleanly_interrupted')

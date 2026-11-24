@@ -114,6 +114,49 @@ def test_reentry_acquires_session_once_and_retained_validation_has_no_reads(tmp_
             settings=settings,source_session=saved['source_session'],accepted_anchor=intent['budget_slice'])
 
 
+@pytest.mark.parametrize('entry',['owner','validator'])
+def test_dangling_native_outcome_is_rejected_as_an_abnormal_original_path(tmp_path,monkeypatch,entry):
+    root,record,target=stopped_same_boot(tmp_path,monkeypatch)
+    (record/'native-outcome.json').symlink_to(record/'missing-outcome.json')
+    keys=('dispatch_count','continuation_count','usage','current_native','current_job')
+    before={key:copy.deepcopy(accepted_budget.read(root)[key]) for key in keys}
+    monkeypatch.setattr(runtime,'start',lambda *args:pytest.fail('dangling original launched'))
+    with pytest.raises((ValueError,OSError)):
+        if entry=='owner':
+            continuation.reenter(root,1,explicit=True,expected_attempt=0,native_intent_ref=target['native_intent_ref'])
+        else:
+            continuation.validate_reentry(root,c.read(root/'jobs/001.json'),{},record,saved={},
+                original=c.read(record/'native-intent.json'),settings=c.settings(root),source_session=None,accepted_anchor={})
+    assert {key:accepted_budget.read(root)[key] for key in keys}==before
+    assert not (record/'interruption.json').exists() and not (record/'continuations').exists()
+
+
+@pytest.mark.parametrize('entry',['owner','facts'])
+@pytest.mark.parametrize('change',['wrong_attempt','extra_fact','extra_reference','bad_position'])
+def test_reentry_validates_any_interrupt_witness_even_with_another_stop_reason(tmp_path,monkeypatch,entry,change):
+    root,record,target=stopped_same_boot(tmp_path,monkeypatch)
+    original=c.read(record/'native-intent.json')
+    facts=dict(version=1,position='before_native_launch',request=native.interrupt_binding(record,1,0,original))
+    if change=='wrong_attempt':facts['request']['native_intent_ref']['path']=str(record/'continuations/001/native-intent.json')
+    elif change=='extra_fact':facts['extra']=True
+    elif change=='extra_reference':facts['request']['native_intent_ref']['extra']=True
+    else:facts['position']='after_launch'
+    outcome=dict(native_started=False,returncode=None,terminal_observed=False,cleanup=None,
+        stop_reason='provider_quota_exhausted',operator_interrupt=facts)
+    c.write(record/'native-outcome.json',outcome)
+    keys=('dispatch_count','continuation_count','usage','current_native','current_job')
+    before={key:copy.deepcopy(accepted_budget.read(root)[key]) for key in keys}
+    monkeypatch.setattr(runtime,'start',lambda *args:pytest.fail('malformed reentry launched'))
+    with pytest.raises(ValueError,match='exact interrupt request'):
+        if entry=='owner':
+            continuation.reenter(root,1,explicit=True,expected_attempt=0,native_intent_ref=target['native_intent_ref'])
+        else:
+            continuation.validate_reentry_from_facts(root,c.read(root/'jobs/001.json'),{},record,saved={},
+                original=original,settings={},source_session=None,accepted_anchor={},source_outcome=outcome)
+    assert {key:accepted_budget.read(root)[key] for key in keys}==before
+    assert not (record/'interruption.json').exists() and not (record/'continuations').exists()
+
+
 @pytest.mark.parametrize('case',['omitted_with_outcome','forged_without_outcome','forged_with_outcome'])
 def test_reentry_entry_checks_pending_handoff_from_either_side(tmp_path,case):
     from test_consultation_continuity import _unsubmitted_consultation_outcome

@@ -88,6 +88,29 @@ def test_hard_quota_survives_other_permanent_errors_but_verified_completion_can_
     assert recovery.combine([intermediate],completed_before=1) is None
 
 
+@pytest.mark.parametrize('other',['ordinary_rejection','accepted_error','different_stage'])
+def test_mixed_failure_aggregate_cannot_inherit_a_presubmission_rpc_stage(other):
+    from scidiscovery.research_loop import native
+    rejection=dict(category='temporary',event_type='error',codes=['native_rpc_rejected'],
+        statuses=[],retry_after_seconds=None,not_accepted=True,submission_stage=1)
+    second=dict(rejection)
+    if other=='ordinary_rejection':second.update(codes=['connection_error']);second.pop('submission_stage')
+    elif other=='accepted_error':second['not_accepted']=False
+    else:second['submission_stage']=2
+    failures=[rejection,second]
+    original=copy.deepcopy(failures)
+    combined=recovery.combine(failures)
+    assert 'submission_stage' not in combined and failures==original
+    diagnostic=dict(phase='initialization_response',code='rpc_response_unavailable',
+        original_call_state='not_submitted',thread_bound=False,turn_bound=False)
+    assert native._presubmission_rpc_rejection(process_started=True,launch_failed=False,
+        thread_reported=False,native_thread_event=None,native_activity_observed=False,
+        native_failures=[rejection],native_failure=recovery.combine([rejection]),technical_diagnostic=diagnostic)
+    assert not native._presubmission_rpc_rejection(process_started=True,launch_failed=False,
+        thread_reported=False,native_thread_event=None,native_activity_observed=False,
+        native_failures=failures,native_failure=combined,technical_diagnostic=diagnostic)
+
+
 @pytest.mark.parametrize('event', [dict(type='error',status=429),
     dict(type='error',message='Quota may be exhausted; try billing.'),
     dict(type='error',code='rate_limit_exceeded'),dict(type='error',code='server_overloaded'),
@@ -161,7 +184,7 @@ def test_stage_rpc_refusal_reaches_same_session_recovery_and_stage_three_reconci
     diagnostic=next(item['transport_diagnostic'] for item in mapped if 'transport_diagnostic' in item)
     refused=native._presubmission_rpc_rejection(process_started=True,launch_failed=False,thread_reported=False,
         native_thread_event=None,native_activity_observed=False,native_failures=failures,
-        technical_diagnostic=diagnostic)
+        native_failure=recovery.combine(failures),technical_diagnostic=diagnostic)
     # Only the explicit stage 1/2 refusal keeps its stop instead of becoming
     # native_thread_changed; the common source and decision gates still apply.
     assert refused is (stage<3)
