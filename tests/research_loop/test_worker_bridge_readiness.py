@@ -1149,6 +1149,48 @@ def test_worker_stdout_compacts_validated_retained_receipt_without_mutating_host
     assert accepted==before and (directory/'response.json').read_bytes()==host_bytes
 
 
+@pytest.mark.parametrize('status',['known_success','known_failed',None])
+def test_fast_verified_stdout_keeps_original_status_and_compacts_complete_navigation(tmp_path,status):
+    directory,response=display_receipt(tmp_path,status=status)
+    result=response['result'];row=result['execution_facts']['calls'][0]
+    terminal='known_failed' if status=='known_failed' else 'known_success'
+    row.update(status=terminal,scientific_result='missing',observation_basis='accepted_terminal',
+        native_attempt=2,native_state='failed' if terminal=='known_failed' else 'succeeded')
+    row['selected_code']['entry']='code/original.py'
+    if status is None:
+        result.pop('status');result['state']='succeeded'
+    original=json.loads(json.dumps(response))
+    shown=bridge._stdout_result(response,directory)
+    assert shown.get('status')==status
+    assert shown['state']==('succeeded' if status is None else terminal)
+    assert shown['native_attempt']==2 and shown['observation_basis']=='accepted_terminal'
+    assert shown['scientific_result_status']=='missing' and shown['code_entry']=='code/original.py'
+    assert shown['output_dir']=='work/retained-experiments/call-A/outputs'
+    assert shown['output_preview'] and 'execution_facts' not in shown
+    assert shown['handoff']['action']=='consume_terminal' and response==original
+
+
+@pytest.mark.parametrize('case',['no_outputs','empty_outputs','missing_preview','binary_preview'])
+def test_verified_terminal_instruction_names_only_available_navigation(tmp_path,case):
+    directory,response=display_receipt(tmp_path,status='known_success')
+    result=response['result'];row=result['execution_facts']['calls'][0]
+    if case in {'no_outputs','empty_outputs'}:
+        result.pop('outputs');row['navigation']={}
+        if case=='empty_outputs':result['outputs']=[]
+    else:
+        for item in result['outputs']:
+            path=Path(item['path'])
+            if case=='missing_preview':path.unlink()
+            else:path.write_bytes(b'\0'*item['size_bytes'])
+    original=json.loads(json.dumps(response))
+    shown=bridge._stdout_result(response,directory)
+    instruction=shown['handoff']['instruction']
+    assert 'output_preview' not in shown and 'output_preview' not in instruction
+    assert ('output_dir' in instruction)==('output_dir' in shown)
+    assert ('output_dir' in shown)==(case in {'missing_preview','binary_preview'})
+    assert shown['status']=='known_success' and response==original
+
+
 @pytest.mark.parametrize('change',['foreign_workspace','legacy_public_run','relative_path','traversal_name','invalid_call','unexpected_field'])
 def test_worker_stdout_never_invents_retained_alias_for_unsupported_layout(tmp_path,change):
     directory,response=display_receipt(tmp_path)

@@ -474,6 +474,27 @@ def _run_view(value):
     return result
 
 
+def _recorded_public_outputs(observation, *, work, call_id):
+    """Project already accepted descriptors in the owner's existing public slot."""
+    if work is None:return []
+    output_root=work/'work/retained-experiments'/call_id/'outputs'
+    result=[]
+    for item in observation.get('scientific_outputs',[]):
+        descriptor=item.get('descriptor')
+        name=item.get('name');size=item.get('size_bytes')
+        if (not isinstance(descriptor,dict) or not isinstance(name,str)
+                or descriptor.get('name')!=name or type(size) is not int or size<0
+                or descriptor.get('size_bytes')!=size):continue
+        relative=Path(name)
+        if (not name or relative.is_absolute() or relative.as_posix()!=name
+                or any(part in {'','.','..'} for part in name.split('/'))
+                or '\\' in name or any(ord(char)<32 or ord(char)==127 for char in name)
+                or item.get('path')!=str(output_root/relative)):continue
+        result.append(dict(name=name,path=item['path'],media_type=descriptor.get('media_type'),
+            size_bytes=size,retention='retained_original'))
+    return result
+
+
 def _execution_feedback(result, *, accepted, observed, command, operation_started, work):
     """Project this operation's acquired originals without another provider read."""
     if accepted is None:return result
@@ -500,6 +521,11 @@ def _execution_feedback(result, *, accepted, observed, command, operation_starte
             # native owner. Other absolute originals gain no invented alias.
             alias=Path('work/retained-experiments')/call_id/'outputs'/item['name']
             if item['path']==str(work/alias):aliases.append(alias.as_posix())
+        # A fast terminal already owns a verified full observation. Reuse its
+        # frozen descriptors instead of asking the provider to collect again.
+        if 'outputs' not in result:
+            retained=_recorded_public_outputs(frozen,work=work,call_id=call_id)
+            if retained:result=dict(result,outputs=retained)
     scope=dict(kind='single_call',node='current')
     attempt=(accepted.get('native_attempt') or {}).get('number')
     if type(attempt) is int and attempt>=0:scope['attempt']=attempt

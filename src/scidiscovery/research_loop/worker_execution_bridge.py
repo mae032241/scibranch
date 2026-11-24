@@ -1627,9 +1627,14 @@ def _stdout_execution_facts(result):
     from .managed_wait import _handoff_state
     status=row.get('status')
     handoff=result.get('handoff');handoff=handoff if isinstance(handoff,dict) else {}
-    terminal=(result.get('status')=='collected'
-        and handoff.get('action')=='consume_terminal'
-        and status in {'known_success','known_failed'})
+    terminal=(handoff.get('action')=='consume_terminal'
+        and handoff.get('reason')=='original_terminal_verified'
+        and handoff.get('call_id',result.get('call_id'))==result.get('call_id')
+        and status in {'known_success','known_failed'}
+        and result.get('status') in {None,'collected',status}
+        and (result.get('status')=='collected'
+            or _handoff_state(result.get('state',result.get('status')))==status))
+    if status in {'known_success','known_failed'} and not terminal:return
     if terminal and (facts.get('unresolved_calls',0)!=0
             or facts.get('unresolved_shown',0)!=0 or facts.get('unresolved_omitted',0)!=0):return
     if (status=='unknown' or not terminal
@@ -1708,9 +1713,10 @@ def _stdout_result(response,directory,*,wait_facts=None):
                 call_id=call_id,research_wall_deadline=cutoff))
         feedback.pop('qualification',None)
         if isinstance(feedback.get('review'),dict):feedback['review'].pop('research_wall_deadline',None)
+        from .managed_wait import _handoff_state
         success=(isinstance(call_id,str) and handoff.get('call_id',call_id)==call_id
-            and result.get('status') in {'collected','known_success'}
-            and result.get('state',result.get('status'))=='known_success'
+            and result.get('status') in {None,'collected','known_success'}
+            and _handoff_state(result.get('state',result.get('status')))=='known_success'
             and handoff.get('action')=='consume_terminal' and handoff.get('reason')=='original_terminal_verified')
         routine_result=(response.get('code')==0 and (result.get('status')=='running'
                 and _client_polling_handoff(handoff,same_turn_wait=True) or success)
@@ -1722,8 +1728,6 @@ def _stdout_result(response,directory,*,wait_facts=None):
     handoff=result.get('handoff')
     if isinstance(handoff,dict):
         routine={
-            ('consume_terminal','original_terminal_verified'):
-                'Use output_preview first; read more at output_dir relative paths as needed. Interpret scientific meaning and limitations. Do not resubmit.',
             ('poll_original','same_turn_wait'):
                 'Continue with exp query --call-id '+str(result.get('call_id',''))+'. Use --wait-seconds 0 for an immediate receipt. Never rerun or resubmit.',
             ('return_control','host_wait_authorized'):
@@ -1732,13 +1736,23 @@ def _stdout_result(response,directory,*,wait_facts=None):
         instruction=routine.get((handoff.get('action'),handoff.get('reason')))
         if instruction is not None:handoff['instruction']=instruction
         if outputs is not None and handoff.get('action')=='consume_terminal':
+            from .managed_wait import _handoff_state
             returncode=result.get('returncode')
-            failed=(result.get('state',result.get('status'))=='known_failed'
+            failed=(_handoff_state(result.get('state',result.get('status')))=='known_failed'
                 or type(returncode) is int and returncode!=0)
             preview_bytes=FAILED_OUTPUT_PREVIEW_BYTES if failed else OUTPUT_PREVIEW_BYTES
             previews=_stdout_preview(work,result['output_dir'],outputs,
                 failed=failed,max_bytes=preview_bytes)
             if previews:result['output_preview']=previews
+        if (handoff.get('action'),handoff.get('reason'))==('consume_terminal','original_terminal_verified'):
+            navigation=('Use output_preview first; read more at output_dir relative paths as needed. '
+                if result.get('output_preview') and result.get('output_dir') else
+                'Read the listed outputs at output_dir relative paths as needed. '
+                if result.get('output_dir') else
+                'Use the listed retained output paths as needed. '
+                if result.get('outputs') else 'Use this verified terminal receipt. ')
+            handoff['instruction']=navigation+'Interpret scientific meaning and limitations. Do not resubmit.'
+        if outputs is not None and handoff.get('action')=='consume_terminal':
             _stdout_output_space(result,max_bytes=2500+preview_bytes-OUTPUT_PREVIEW_BYTES)
     return result
 

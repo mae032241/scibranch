@@ -101,6 +101,8 @@ def test_local_bridge_distinguishes_current_query_from_frozen_collection(
 
     reply=worker_execution_bridge._execute(server,['query','--call-id',call])
     assert _fact(reply['result'])['observation_basis']=='accepted_terminal'
+    assert any(item['name']=='result.txt' for item in reply['result']['outputs'])
+    assert reply['result']['state']=='succeeded' and 'status' not in reply['result']
     assert counts==dict(status_details=3,collect_original=1)
     assert (row['directory']/'execution-observation.json').read_bytes()==saved
     assert all((row['directory']/name).read_bytes()==raw for name,raw in before.items())
@@ -207,6 +209,47 @@ def test_projection_preserves_arbitrary_adapter_values_and_performs_no_reads(mon
     assert all(value[key]==item for key,item in original.items()) and result==original
     assert _fact(value)['selected_code']['commit']=='a'*40
     assert '/private' not in json.dumps(value['execution_facts'])
+
+
+@pytest.mark.parametrize('command',['run','query'])
+@pytest.mark.parametrize('status',['known_success','known_failed'])
+def test_fast_terminal_reuses_verified_public_descriptors_without_reacquisition(monkeypatch,command,status):
+    work=Path('/public/exact-task');call='accepted-original'
+    name='execution-logs-2/stderr.txt';path=str(work/'work/retained-experiments'/call/'outputs'/name)
+    descriptor=dict(name=name,local_path=path,size_bytes=31,media_type='text/plain')
+    item=dict(name=name,path=path,size_bytes=31,source=dict(path=path,size_bytes=31),descriptor=descriptor)
+    observed=dict(status=status,scientific_outputs=[item],public_result=dict(status=status))
+    accepted=dict(call_id=call)
+    result=dict(call_id=call,**(dict(status=status) if command=='run' else
+        dict(state='succeeded' if status=='known_success' else 'failed')))
+    original=deepcopy(result);saved=deepcopy(observed)
+    def forbidden(*args,**options):pytest.fail('Fast terminal feedback reacquired an accepted original')
+    for method in ('open','stat','resolve'):monkeypatch.setattr(Path,method,forbidden)
+    for method in ('read','proof','verify_observation','scientific_outputs'):monkeypatch.setattr(e,method,forbidden)
+    value=e._execution_feedback(result,accepted=accepted,observed=observed,
+        command=command,operation_started=True,work=work)
+    assert all(value[key]==item for key,item in original.items())
+    assert value['outputs']==[dict(name=name,path=path,size_bytes=31,
+        media_type='text/plain',retention='retained_original')]
+    assert _fact(value)['navigation']['result']==[f'work/retained-experiments/{call}/outputs/{name}']
+    assert result==original and observed==saved
+
+
+@pytest.mark.parametrize('missing',['proof_size','descriptor_size','outside_slot','unverified'])
+def test_fast_terminal_never_invents_output_size_or_public_slot(monkeypatch,missing):
+    work=Path('/public/exact-task');call='accepted-original';name='result.txt'
+    path=str(work/'work/retained-experiments'/call/'outputs'/name)
+    item=dict(name=name,path=path,size_bytes=31,
+        descriptor=dict(name=name,local_path=path,size_bytes=31,media_type='text/plain'))
+    if missing=='proof_size':item.pop('size_bytes')
+    elif missing=='descriptor_size':item['descriptor'].pop('size_bytes')
+    elif missing=='outside_slot':item['path']='/private/retained-original'
+    observed=None if missing=='unverified' else dict(status='known_success',scientific_outputs=[item])
+    def forbidden(*args,**options):pytest.fail('A missing frozen size triggered IO')
+    for method in ('open','stat','resolve'):monkeypatch.setattr(Path,method,forbidden)
+    value=e._execution_feedback(dict(status='known_success',call_id=call),
+        accepted=dict(call_id=call),observed=observed,command='run',operation_started=True,work=work)
+    assert 'outputs' not in value and value['status']=='known_success'
 
 
 def test_registered_progress_keeps_original_provider_error_without_requery(
