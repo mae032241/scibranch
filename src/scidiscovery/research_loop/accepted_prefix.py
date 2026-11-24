@@ -809,6 +809,7 @@ def prepare_node(root, job, payload, seal, *, inventory):
     navigation_views={field:node.pop(field) for field in ('execution_facts','research_notes')}
     for field,value in navigation_views.items():
         if value is not None:node[field]=field.replace('_','-')+'.json'
+    if note_publications:node['research_note_directory']='research-notes'
     node['research']='research.json'
     node['implementation_count']=len(implementations)
     node['implementations']=_key_implementations(implementations,rows=search_delta['rows'],

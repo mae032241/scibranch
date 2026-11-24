@@ -43,6 +43,23 @@ def _published(root, job, locator):
     return accepted_prefix.visibility(root,accepted_prefix.for_job(job))/locator.removeprefix('inputs/history/')
 
 
+def _assert_complete_task_notes(projected, accepted):
+    """Task compaction may omit empty fields, but preserves every note binding."""
+    for field in ('version','scope','source_cutoff','node_count','note_count',
+            'coverage','revision_coverage','navigation'):
+        assert projected[field]==accepted[field]
+    assert projected.get('omitted_rows',0)==accepted['omitted_rows']==0
+    assert projected.get('unavailable_note_count',0)==accepted['unavailable_note_count']==0
+    assert projected.get('unavailable_notes',[])==accepted['unavailable_notes']==[]
+    assert len(projected['notes'])==projected['note_count']
+    assert [row['note_id'] for row in projected['notes']]==[row['note_id'] for row in accepted['notes']]
+    for shown, original in zip(projected['notes'],accepted['notes']):
+        for field in ('version','note_id','call_id','author','supersedes','original','preview','navigation'):
+            assert shown[field]==original[field]
+        assert shown.get('superseded_by',[])==original['superseded_by']
+        assert shown.get('superseded_by_omitted',0)==original['superseded_by_omitted']
+
+
 def test_real_notes_publish_into_memory_new_worker_and_protected_final(
         live_fragment,live_terminal_code,monkeypatch):
     root,job,record=live_fragment
@@ -66,14 +83,23 @@ def test_real_notes_publish_into_memory_new_worker_and_protected_final(
     task_path=c.workspace(root,2)/'science-task.json'
     task=c.read(task_path)
     notes=task['research_notes']
-    assert notes==second['history']['research_notes']
+    _assert_complete_task_notes(notes,second['history']['research_notes'])
+    [note_index]=notes['navigation']
+    accepted_notes=c.read(_published(root,second,note_index))
+    assert accepted_notes==second['history']['research_notes']
+    assert notes['directory']==accepted_notes['directory']
     assert notes['note_count']==1 and notes['source_cutoff']==1
     retained=notes['notes'][0]
     assert retained['preview']['text']==body
     assert not retained['preview']['truncated']
-    assert 'work/execution-results/research-notes/index.json' in task['reading_order']
     assert retained['author']==dict(node='W001',attempt=0)
     assert retained['call_id']==row['accepted']['call_id']
+    directory=notes['directory']['path']
+    assert retained['navigation']==dict(record=f'{directory}/reading-1/note.json',
+        original=f'{directory}/reading-1/original.raw')
+    metadata=c.read(_published(root,second,retained['navigation']['record']))
+    for field in ('note_id','call_id','author'):
+        assert metadata[field]==retained[field]
     for locator in retained['navigation'].values():
         assert _published(root,second,locator).is_file()
         assert not locator.startswith('work/')
@@ -136,7 +162,6 @@ def test_missing_final_science_keeps_acknowledged_notes_and_abnormal_resume_disc
     assert not (record/'science-output.json').exists()
     assert not (record/'result-identity.json').exists()
     task=c.read(c.workspace(root,1)/'science-task.json')
-    assert task['research_note_recording']['index']=='work/execution-results/research-notes/index.json'
     for intent in (dict(continuation_kind='operator_resume',context_mode='new_context'),
             dict(continuation_kind='reentry',explicit_recovery=True,context_mode='new_context')):
         prompt,_,_=native.render_scientific_request(job,task,intent,
@@ -184,8 +209,10 @@ def test_optional_note_projection_failure_preserves_allowed_seal(
     manifests=accepted_prefix.research_note_files(node)
     assert len(manifests)==2
     base=accepted_prefix.for_job(successor)['tip']['navigation']['path']
+    index=c.read(_published(root,successor,'inputs/history/'+base))
     original=next(value for value in manifests if value['path'].endswith('/original.raw'))
     from pathlib import Path
+    assert Path(original['path']).parts[0]==index['research_note_directory']
     locator='inputs/history/'+(Path(base).parent/original['path']).as_posix()
     assert _published(root,successor,locator).read_text()=='A scoped author interpretation.'
 
@@ -214,8 +241,10 @@ def test_stopped_note_access_composite_stays_bounded_through_checkpoint(
     assert view['omitted_rows']>0
     assert view['navigation']==['work/execution-results/research-notes/index.json']
     assert len(execution_facts.serialized_bytes(view))<=research_notes.MAX_BYTES
-    unbounded=research_notes.render(inventory.research_note_records,
-        scope=view['scope'],public_refs={value['note_id']:value['public'] for value in inventory.research_note_records})
+    with monkeypatch.context() as patch:
+        patch.setattr(research_notes,'fit_view',lambda value, **_: value)
+        unbounded=research_notes.render(inventory.research_note_records,
+            scope=view['scope'],public_refs={value['note_id']:value['public'] for value in inventory.research_note_records})
     unbounded['navigation']=view['navigation'];unbounded['access']=view['access']
     assert len(execution_facts.serialized_bytes(unbounded))>research_notes.MAX_BYTES
     saved=checkpoint._capture(root,job,record,inventory=inventory)
@@ -260,10 +289,9 @@ def _instrument_fragments(root):
     anchor="        call=(work/'work/original-call').read_text()"
     assert program.count(anchor)==1
     program=program.replace(anchor,anchor+'''
-        assert 'science-task.json' in prompt
-        task=json.loads((work/'science-task.json').read_text())
-        assert task['research_note_recording']['index']=='work/execution-results/research-notes/index.json'
-        notes=json.loads((work/'work/execution-results/research-notes/index.json').read_text())
+        resumed=json.loads((work/'work/science-resume.json').read_text())
+        [note_index]=resumed['research_notes']['navigation']
+        notes=json.loads((work/note_index).read_text())
         assert notes['notes'][0]['note_id']=='reading-1'
         assert notes['notes'][0]['preview']['text']=='First authored interpretation; target limits remain unknown.'
         note=work/'work/reading-2.txt';note.write_text('Revised authored interpretation with the same original call.')
@@ -277,7 +305,8 @@ def test_real_fragment_notes_freeze_then_publish_both_revisions(internal_fragmen
     root=internal_fragment_instance(context='new_context')
     _instrument_fragments(root)
     result=fragment_run(root,'research-note-continuity')
-    assert result['status']=='finish',result
+    stderr=execution.record(root,1,1)/'native.stderr'
+    assert result['status']=='finish',(result,stderr.read_text() if stderr.is_file() else None)
     chain=execution.records(root,1)
     assert len(chain)==2
     saved=c.read(chain[0]/'checkpoint.json')
@@ -380,6 +409,6 @@ def test_current_fork_retains_exact_published_notes_from_its_input_prefix(
         expected_preview_id=preview['preview_id'],operation_id='authored-notes-input-prefix')
     inherited=fork_runtime.build_selected_job(child,2)
     notes=c.read(c.workspace(child,2)/'science-task.json')['research_notes']
-    assert notes==selected['history']['research_notes']
+    _assert_complete_task_notes(notes,selected['history']['research_notes'])
     original=notes['notes'][0]['navigation']['original']
     assert _published(child,inherited,original).read_text()=='An exact original retained through the selected fork input.'

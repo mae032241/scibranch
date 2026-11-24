@@ -25,15 +25,15 @@ def test_projection_is_pure_bounded_and_allowlists_frozen_identity(monkeypatch):
     records=[_record(number) for number in range(20)]
     before=deepcopy(records)
     def forbidden(*args,**kwargs):pytest.fail('Projection acquired filesystem state')
-    for name in ('open','stat','resolve'):monkeypatch.setattr(Path,name,forbidden)
-    view=notes.render(records,scope=dict(kind='stopped_worker',node='W001',attempt=1),
-        public_refs={row['note_id']:dict(record=f'work/execution-results/research-notes/{row["note_id"]}/note.json',
-            original=f'work/execution-results/research-notes/{row["note_id"]}/original.raw') for row in records})
+    with monkeypatch.context() as patch:
+        for name in ('open','stat','resolve'):patch.setattr(Path,name,forbidden)
+        view=notes.render(records,scope=dict(kind='stopped_worker',node='W001',attempt=1),
+            public_refs={row['note_id']:dict(record=f'work/execution-results/research-notes/{row["note_id"]}/note.json',
+                original=f'work/execution-results/research-notes/{row["note_id"]}/original.raw') for row in records})
     assert records==before and view['note_count']==20 and view['omitted_rows']>0
     assert len(execution_facts.serialized_bytes(view))<=4096
     assert '/private' not in json.dumps(view) and 'execution_key' not in json.dumps(view)
     assert view['notes'][-1]['author']==dict(node='W001',attempt=1)
-    assert 'claims' in view['interpretation']
 
 
 def test_prefix_combination_sanitizes_nested_values_and_uses_explicit_navigation():

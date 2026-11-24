@@ -289,7 +289,7 @@ def test_host_review_overrides_continuation_without_rewriting_science():
 FRAGMENT_FAKE = r'''import json,os,pathlib,sys,subprocess
 from scidiscovery.research_loop import contracts as c
 from scidiscovery.research_loop.worker_execution_bridge import SUBMISSION_DIRECTORY
-args=sys.argv[1:];prompt=sys.stdin.read()
+args=sys.argv[1:];sys.stdin.read()
 work=pathlib.Path(os.environ['THIN_HWA_WORKSPACE']);home=pathlib.Path(os.environ['THIN_HWA_NATIVE_HOME'])
 jobpath=pathlib.Path(os.environ['THIN_HWA_JOB_MANIFEST']);job=json.loads(jobpath.read_text());root=jobpath.parent.parent
 role=job['role'];resumed='resume' in args
@@ -328,9 +328,10 @@ if role=='W':
         assert exp(['query','--call-id',call])['state']=='succeeded'
         assert exp(['collect','--call-id',call])['status']=='collected'
         (work/'artifacts/current.txt').write_text('later fragment result')
-        assert 'work/science-resume.json' in prompt or case in {'missing','failure'}
-        if 'work/science-resume.json' in prompt:
-            packet=work/'work/science-resume.json';assert len(packet.read_bytes())<=16384
+        packet=work/'work/science-resume.json'
+        if not resumed:assert packet.is_file()
+        if packet.is_file():
+            assert len(packet.read_bytes())<=16384
             # A fragment brief follows authored science; a new-context reentry
             # after a failure carries the stopped attempt's missing science.
             assert json.loads(packet.read_text())['science_status']==(

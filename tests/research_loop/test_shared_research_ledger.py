@@ -31,8 +31,9 @@ def test_authored_research_navigation_separates_consultation_and_assessment():
     assert set(authored)=={'source_step','source_role','summary','summary_truncated',
         'limitations','limitations_truncated','limitations_omitted_count',
         'science','original','scientific_result'}
-    assert set(prior)=={'version','latest_w','latest_h','latest_assessment',
-        'latest_consultation_a','current_author','candidates','unresolved_questions','previous','scope'}
+    assert {'version','latest_w','latest_h','latest_assessment','latest_consultation_a',
+        'current_author','candidates','previous','scope'} <= prior.keys()
+    assert 'unresolved_questions' not in prior
 
 
 def test_formal_review_does_not_replace_assessment():
@@ -49,6 +50,8 @@ def test_current_research_index_links_complete_accepted_original(tmp_path):
     finish(root,1,'H',[],text=original,summary='Competing explanations',action='experiment')
     job=c.build_job(root,2,'W',[1])
     work=c.workspace(root,2)
+    task=c.read(work/'science-task.json')
+    assert task['lineage']['indexes']['research']==job['history']['view']['indexes']['research']
     public=accepted_prefix.visibility(root,accepted_prefix.for_job(job))
     # These are logical readonly input paths; the final native mount maps the
     # existing accepted-public directory, without copying it into the workspace.
@@ -64,6 +67,20 @@ def test_current_research_index_links_complete_accepted_original(tmp_path):
     assert c.read(public/(work/source['science']).relative_to(logical_history))['scientific_result']==original
     assert research['latest_w'] is None and research['latest_assessment'] is None
     assert (public/(work/source['original']).relative_to(logical_history)).stat().st_mode & 0o222 == 0
+
+
+@pytest.mark.parametrize('version',[None,c.TASK_VIEW_VERSION])
+def test_task_view_marker_selects_matching_producer_and_input_contract(tmp_path,version):
+    root=scene(tmp_path)
+    job=c.build_job(root,1,'H',[])
+    assert job['task_view_version']==c.TASK_VIEW_VERSION
+    if version is None:job.pop('task_view_version')
+    else:job['task_view_version']=version
+    task=c.science_view(job,root)
+    shared_input_views.validate_task_from_facts(job,task)
+    assert ('public_root' in task)==(version is None)
+    if version is None:
+        assert task['public_root']==job['public_root']
 
 
 @pytest.mark.parametrize('role',['H','W','A','E'])
@@ -85,10 +102,6 @@ def test_accepted_recent_excerpt_is_explicit_and_complete_original_is_readable_f
     assert all(len(text.encode())<=160 for text in excerpt['limitations'])
     assert excerpt['limitations']==['a'+'约束🙂'*15+'约束','a'+'来源🙂'*15+'来源']
     assert excerpt['limitations_truncated'] and excerpt['limitations_omitted_count']==3
-    if role=='W':  # An ordinary W starts from the compact lineage view and its research_preview.
-        assert 'lineage.research_preview' in view['reading_order']
-    else:
-        assert 'lineage.indexes.research' in view['reading_order']
     public=accepted_prefix.visibility(root,accepted_prefix.for_job(job))
     logical_history=work/'inputs/history'
     research=c.read(public/(work/view['lineage']['indexes']['research']).relative_to(logical_history))

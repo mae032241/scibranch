@@ -469,10 +469,12 @@ generic required scientific fields. Candidate availability grants no qualificati
 budgets, bindings, cursors and tokens stay outside these scientific pages. Formal
 independent review retains its neutral exact-subject inputs.
 
-New node indexes link to `research.json` and list candidate entities and
-selected artifact entries. The host keeps the full implementation inventory
-in the accepted member record. Experiment logs remain readable at their exact
-original paths. Forks retain those bindings and the research sidecar. Successor
+New node indexes list candidate entities, W-authored artifacts and evidence-linked
+outputs. They link to `research.json`, available `execution-facts.json` and
+`research-notes.json` views, and the original notes directory when present. The
+host keeps the full implementation inventory in the accepted member record.
+Experiment logs remain readable at their exact original paths. Forks retain those
+bindings and public views. Successor
 previews use the single candidate-memory snapshot in that sidecar, with
 whole limitations and counts for omitted entries. A's task includes a bounded
 set of directly linked candidate entities from the latest accepted node.

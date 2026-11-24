@@ -1375,7 +1375,9 @@ def _science_view(job, root, *, parent_sources, policy, qualified_materials, exe
         'outputs': 'artifacts/', 'scratch': 'work/',
     }.items() if value}
     if job.get('task_view_version')==TASK_VIEW_VERSION:
-        view['reading_order']=reading[job['role']]+(
+        indexes=(view.get('lineage') or {}).get('indexes',{})
+        research_navigation=' Follow lineage.indexes.research for retained research.' if indexes.get('research') else ''
+        view['reading_order']=reading[job['role']]+research_navigation+(
             ' Follow lineage.indexes/next_page for omitted history; aliases name the same original. '
             'Use only assigned inputs; reuse unchanged evidence already read in this session. '
             'Historical originals remain readable without client query support.')
@@ -2281,7 +2283,8 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
                instruction=instruction, direct_refs=refs, direct_materials=materials, direct_entry_points=entry_points, global_materials=globals_,
                evidence_return=evidence_return, **(dict(selected_inputs=selected) if selected else {}),
                handoff_protocol=protocol, worker_view_version=1, lineage_projection_version=1)
-    if review_binding is None:job['task_view_version']=TASK_VIEW_VERSION
+    if review_binding is None and (retained is None or 'task_view_version' in retained):
+        job['task_view_version']=retained['task_view_version'] if retained is not None else TASK_VIEW_VERSION
     if update_texts:job['global_update_texts']=update_texts
     if retained is None or retained.get('managed_output_view')==1:
         job['managed_output_view']=1
