@@ -171,6 +171,11 @@ else:
    question='Does the exact declared terminal mechanism preserve the observable in one corrected input?',
    change_criterion='Retain or reject the existing terminal evidence according to this bounded observation.'))
  if CORRECTION and step==6:
+  reassessment=task['assessment_handoff']['reassessment']
+  assert reassessment['previous_a']['step']==4
+  assert reassessment['previous_a']['next_action']=='continue_w'
+  assert reassessment['previous_a']['decision_request']['change_criterion'] in request['prompt']
+  assert reassessment['comparison']['status']=='unknown'
   assert 'continue_w' not in properties['next_action']['enum'],properties
  catalog=json.loads((work/task['lineage']['mechanisms']['catalog']['path']).read_text())
  coverage=catalog['mechanisms']

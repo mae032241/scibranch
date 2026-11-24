@@ -1030,9 +1030,61 @@ def _assessment_reassessment(job, current, *, sources, members):
                 result['previous_a']['scientific_result_truncated'] = True
         limitations, omitted = _whole_limitations(science.get('limitations', []), byte_limit=512)
         result['previous_a'].update(limitations=limitations, limitations_omitted_count=omitted)
-        result['comparison'] = _assessment_comparison(job, reviewed, source(current['step']))
+        returned = source(current['step'])
+        result['comparison'] = _assessment_comparison(job, reviewed, returned)
+        changes = _assessment_authored_changes(reviewed, returned, members=members)
+        if changes is not None:
+            result['authored_changes'] = changes
         return result
     return None
+
+
+def _assessment_authored_changes(before, after, *, members):
+    """Compare accepted authored file slots without reopening scientific originals."""
+    excluded = {'history', 'retained', 'retained-experiments', 'experiments', 'execution-logs', 'logs',
+        'control', 'control-ledger', 'native-evidence', 'host-history', '__pycache__', '.git'}
+
+    def authored(facts):
+        prefix = f'inputs/parents/{facts["job"]["step"]:03d}/artifacts/'
+        grouped = {}
+        for row in facts['seal'].get('materials', []):
+            path = row.get('path')
+            if not isinstance(path, str) or not path.startswith(prefix):
+                continue  # Relayed or historical producers are not this W's authored slot.
+            relative = path[len(prefix):]
+            parts = relative.split('/')
+            if (not relative or PurePosixPath(relative).as_posix() != relative
+                    or any(not part or part in {'.', '..'} for part in parts)
+                    or parts[0].lower() in excluded
+                    or '\\' in relative or any(ord(char) < 32 or ord(char) == 127 for char in relative)
+                    or PurePosixPath(relative).suffix.lower() in {'.log', '.pyc'}
+                    or parts[-1].lower() in {'stdout', 'stderr', 'stdout.txt', 'stderr.txt'}
+                    or type(row.get('size_bytes')) is not int or row['size_bytes'] < 0):
+                continue
+            grouped.setdefault(relative, []).append(row)
+        return {path: rows[0] for path, rows in grouped.items() if len(rows) == 1}
+
+    old, new = authored(before), authored(after)
+    changes = []
+    shared = sorted(old.keys() & new.keys())
+    for path in shared:
+        previous, current = old[path], new[path]
+        if previous['size_bytes'] != current['size_bytes']:
+            changes.append(dict(path='artifacts/' + path, basis='different_sealed_sizes',
+                previous_size_bytes=previous['size_bytes'], current_size_bytes=current['size_bytes']))
+    if not changes:
+        return None
+    view = dict(previous_w=dict(step=before['job']['step'],
+            index='inputs/history/' + members[before['job']['step']]['navigation']['path']),
+        current_w=dict(step=after['job']['step'],
+            index='inputs/history/' + members[after['job']['step']]['navigation']['path']),
+        interpretation='Comparable authored file paths only; changed bytes do not establish candidate identity or scientific improvement.',
+        files=[], omitted_count=len(changes))
+    for row in changes:
+        candidate = dict(view, files=[*view['files'], row], omitted_count=view['omitted_count'] - 1)
+        if len(view['files']) < 3 and len(json.dumps(candidate, ensure_ascii=False).encode()) <= 1536:
+            view = candidate
+    return view if view['files'] else None
 
 
 def _assessment_comparison(job, before, after):

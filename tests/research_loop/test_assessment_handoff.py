@@ -279,3 +279,88 @@ def test_reassessment_feedback_is_bounded_with_full_public_read_path():
     assert previous['decision_request']['change_criterion_truncated']
     assert len(str(handoff).encode()) < 4000
     assert previous['original'].endswith('/002/science.json')
+
+
+def authored_material(step, path, size, **extra):
+    return dict(path=f'inputs/parents/{step:03d}/artifacts/{path}',
+        source=f'/private/originals/{step:03d}/artifacts/{path}', size_bytes=size,
+        file_stat={'private': 'accepted by producer'}, **extra)
+
+
+def test_reassessment_without_nominations_shows_exact_authored_repair_changes(monkeypatch):
+    job, sources, members = reassessment_facts()
+    sources[1]['seal']['materials'] = [
+        authored_material(1, 'candidate/sparse_equilibrium.py', 13902),
+        authored_material(1, 'package.json', 689)]
+    sources[3]['seal']['materials'] = [
+        authored_material(3, 'candidate/sparse_equilibrium.py', 16542),
+        authored_material(3, 'package.json', 688)]
+    def unexpected_read(*args, **kwargs):
+        raise AssertionError('Comparison must use already accepted seal materials')
+    monkeypatch.setattr(c, 'read', unexpected_read)
+    monkeypatch.setattr(c, 'regular', unexpected_read)
+    handoff = c._assessment_handoff(job, sources=sources, members=members, policy=None)
+    reassessment = handoff['reassessment']
+    assert reassessment['comparison']['status'] == 'unknown'
+    changes = reassessment['authored_changes']
+    assert changes['previous_w'] == dict(step=1, index='inputs/history/nodes/goal/001/index.json')
+    assert changes['current_w'] == dict(step=3, index='inputs/history/nodes/goal/003/index.json')
+    assert changes['files'][0] == dict(path='artifacts/candidate/sparse_equilibrium.py',
+        basis='different_sealed_sizes', previous_size_bytes=13902, current_size_bytes=16542)
+    assert 'candidate identity or scientific improvement' in changes['interpretation']
+    assert '/private/' not in str(changes) and 'file_stat' not in str(changes)
+    assert 'sha256' not in str(changes)
+
+
+def test_authored_changes_exclude_other_producers_logs_history_and_ambiguous_paths():
+    _, sources, members = reassessment_facts()
+    excluded = ['retained-experiments/result.json', 'experiments/result.json',
+        'execution-logs/run.txt', 'logs/run.txt', 'control/state.json',
+        'history/candidate.py', 'retained/candidate.py', 'run.log',
+        'stdout.txt', '.git/config', '../outside.py', 'nested//invalid.py']
+    for step in (1, 3):
+        rows = [authored_material(step, path, step) for path in excluded]
+        rows += [authored_material(99, 'foreign.py', step),
+            authored_material(step, 'duplicate.py', step),
+            authored_material(step, 'duplicate.py', step + 1),
+            authored_material(step, 'equal.py', 100)]
+        sources[step]['seal']['materials'] = rows
+    assert c._assessment_authored_changes(sources[1], sources[3], members=members) is None
+    job, _, _ = reassessment_facts()
+    assert 'authored_changes' not in c._assessment_handoff(
+        job, sources=sources, members=members, policy=None)['reassessment']
+
+
+def test_authored_changes_equal_sizes_remain_unknown_without_a_hash_contract():
+    _, sources, members = reassessment_facts()
+    sources[1]['seal']['materials'] = [authored_material(1, 'model.bin', 100, sha256='a' * 64),
+        authored_material(1, 'unknown.bin', 100, sha256='invalid')]
+    sources[3]['seal']['materials'] = [authored_material(3, 'model.bin', 100, sha256='b' * 64),
+        authored_material(3, 'unknown.bin', 100, sha256='c' * 64)]
+    assert c._assessment_authored_changes(sources[1], sources[3], members=members) is None
+
+
+def test_authored_changes_keep_generic_scientific_paths_eligible():
+    _, sources, members = reassessment_facts()
+    for step in (1, 3):
+        sources[step]['seal']['materials'] = [authored_material(step, path, step)
+            for path in ('inputs/conditions.json', 'trajectory.jsonl', 'custom.model')]
+    changes = c._assessment_authored_changes(sources[1], sources[3], members=members)
+    assert {row['path'] for row in changes['files']} == {
+        'artifacts/inputs/conditions.json', 'artifacts/trajectory.jsonl', 'artifacts/custom.model'}
+
+
+def test_authored_changes_are_bounded_and_deterministic():
+    _, sources, members = reassessment_facts()
+    names = ['000-package.json', *[f'candidate/model-{index}.py' for index in range(8)]]
+    for step in (1, 3):
+        sources[step]['seal']['materials'] = [authored_material(step, path, step) for path in reversed(names)]
+    changes = c._assessment_authored_changes(sources[1], sources[3], members=members)
+    assert [row['path'] for row in changes['files']] == [
+        'artifacts/000-package.json', 'artifacts/candidate/model-0.py', 'artifacts/candidate/model-1.py']
+    assert changes['omitted_count'] == 6
+    import json
+    assert len(json.dumps(changes, ensure_ascii=False).encode()) <= 1536
+    for step in (1, 3):
+        sources[step]['seal']['materials'].reverse()
+    assert c._assessment_authored_changes(sources[1], sources[3], members=members) == changes

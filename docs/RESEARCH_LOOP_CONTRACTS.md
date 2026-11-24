@@ -246,7 +246,12 @@ descriptions to `delivery_selection`; W receives the exact requested criterion,
 and reassessment first applies it to the retained originals, then compares changes
 and already confirmed controls against the original objectives, focusing on
 unresolved material evidence and credible uncovered requirements within the
-review budget. A negative result
+review budget. When a sealed return chain identifies the previous delivery assessment,
+A receives its question, criterion and a link to its findings. A short list of
+changed authored files identifies where to inspect the two W versions. Candidate
+metrics require verified identities and comparable evaluation conditions.
+
+A negative result
 applies to the variant and conditions actually tested; feasible worthwhile
 material work remaining within the original budget and permissions calls for
 `resume_research`. `resume_research` remains available before or after
@@ -1401,7 +1406,9 @@ The Worker CLI can group verified retained outputs under a single relative
 `output_dir` and include a bounded `output_preview` of the result or logs. A W
 woken by the host can receive verified result summaries in its next turn, with
 full results available through `work/execution-results.json`. The host keeps
-the original receipts and retained file identities.
+the original receipts and retained file identities. A run that finishes on its first
+response can return this preview immediately when verified output descriptors exist.
+Process exit and the availability of a scientific result are reported separately.
 New tasks use `inputs/parents/<step>/experiments/<call_id>/outputs/` for
 historical managed outputs. Published node artifact and experiment roots can
 be mounted read-only for the assigned inputs. Task bindings and older frozen
