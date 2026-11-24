@@ -981,6 +981,67 @@ def test_compact_memory_round_trip_keeps_mixed_sources_and_exact_evidence():
     assert research_memory.compact(research_memory.expand(encoded))==encoded
 
 
+@pytest.mark.parametrize('relative',['inputs/train.csv','inputs/history/calibration.csv','train.csv'])
+def test_compact_memory_restores_input_named_artifacts_from_the_shared_base(relative):
+    base='inputs/history/nodes/goal/001/artifacts/'
+    references=[base+relative,base+'control.csv']
+    value=selected_memory()
+    value['candidates'][0]['evidence']=[dict(ref=ref,relation='supports',note='Exact retained artifact')
+        for ref in references]
+    facts=dict(memory_facts(),references={ref:ref for ref in references})
+    memory=research_memory.project(value,**facts,source=dict(source_step=1,source_role='W',original='original.json'))
+    before=copy.deepcopy(memory)
+    encoded=research_memory.compact(memory)
+    frozen=copy.deepcopy(encoded)
+    assert encoded['evidence_base']==base
+    assert encoded['candidates'][0]['evidence'][0]['ref']==relative
+    assert research_memory.expand(encoded)==memory==before
+    assert encoded==frozen
+    assert research_memory.compact(research_memory.expand(encoded))==encoded
+
+
+@pytest.mark.parametrize('base,ref',[
+    ('inputs/history/','observation.json'),
+    ('inputs/history/nodes/goal/001/artifacts/','inputs/train.csv'),
+    ('inputs/history/nodes/goal/001/artifacts/','inputs/history/calibration.csv'),
+    (None,'inputs/history/nodes/goal/001/artifacts/inputs/train.csv'),
+    (None,'inputs/train.csv'),
+])
+def test_frozen_compact_memory_uses_only_its_explicit_evidence_base(base,ref):
+    encoded=dict(format='compact-v1',source={},question='A retained question',
+        clues=[dict(observed_fact='A retained observation',
+            evidence=[dict(ref=ref,relation='unknown',note='Exact original')])])
+    if base is not None:encoded['evidence_base']=base
+    before=copy.deepcopy(encoded)
+    result=research_memory.expand(encoded)
+    assert result==dict(source={},question='A retained question',candidates=[],diagnostics=[],
+        clues=[dict(observed_fact='A retained observation',
+            evidence=[dict(ref=(base or '')+ref,relation='unknown',note='Exact original')])])
+    assert encoded==before
+
+
+@pytest.mark.parametrize('ref',['/absolute.csv','../train.csv','inputs/../train.csv','inputs//train.csv'])
+def test_compact_memory_rejects_invalid_relative_evidence_with_a_base(ref):
+    encoded=dict(format='compact-v1',evidence_base='inputs/history/nodes/goal/001/artifacts/',
+        candidates=[dict(evidence=[dict(ref=ref)])])
+    before=copy.deepcopy(encoded)
+    with pytest.raises(ValueError,match='Exact relative memory evidence'):
+        research_memory.expand(encoded)
+    assert encoded==before
+
+
+@pytest.mark.parametrize('collections',[{},dict(clues=[]),dict(diagnostics=[]),dict(clues=[],diagnostics=[])])
+def test_compact_memory_without_question_preserves_explicit_empty_collections(collections):
+    memory=dict(source={'original':'legacy.json'},candidates=[],**collections)
+    before=copy.deepcopy(memory)
+    encoded=research_memory.compact(memory)
+    assert research_memory.expand(encoded)==memory==before
+    assert {key:encoded[key] for key in collections}==collections
+    # Frozen omitted fields carry no evidence that they ever existed.
+    assert research_memory.expand(dict(format='compact-v1',source=memory['source']))==dict(
+        source=memory['source'],candidates=[])
+
+
 def test_compact_navigation_keeps_complete_differently_scoped_claims_and_author_bindings():
     memory=research_memory.project(selected_memory(),**memory_facts(),source={'original':'old.json'})
     navigation={}
@@ -1046,7 +1107,8 @@ def test_accepted_memory_references_reach_ui_and_fork_without_chains(tmp_path):
     from test_history_handoff import finish
     from test_scientific_guidance import prepare
     root=prepare(tmp_path,None,research_strategy_version=3)
-    finish_memory(root,1,[],artifact_memory('artifacts/residual.txt'),files={'residual.txt':'conditional evidence'})
+    finish_memory(root,1,[],artifact_memory('artifacts/inputs/train.csv','artifacts/control.txt'),
+        files={'inputs/train.csv':'conditional evidence','control.txt':'retained control'})
     finish(root,2,'H',[1],action='analyze')
     finish(root,3,'A',[1,2],action='continue_w')
     selected=c.build_job(root,4,'W',[3])
@@ -1061,6 +1123,9 @@ def test_accepted_memory_references_reach_ui_and_fork_without_chains(tmp_path):
         assert page['candidate_memory_ref']==expected and 'candidate_memory' not in page
         assert owner['research_ref']['size_bytes']==len(research_memory.publication_bytes(page))
     retained=accepted_prefix.navigation(root,prefix)['research']['candidate_memory']
+    assert [item['ref'] for item in retained['clues'][0]['evidence']]==[
+        'inputs/history/'+content_path.parent.as_posix()+'/artifacts/'+path
+        for path in ('inputs/train.csv','control.txt')]
     displayed=instance_display.node(root,3)
     assert displayed['research']['candidate_memory']==retained
     assert public/content_path in displayed['navigation_paths']

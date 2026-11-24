@@ -121,8 +121,9 @@ def compact(memory):
             for key in ('evidence','limitations'):
                 if row.get(key)==[]:row.pop(key)
             if field=='candidates' and row.get('open_question')=='':row.pop('open_question')
-        if result.get(field)==[]:result.pop(field)
-    if result.get('diagnostics')==[]:result.pop('diagnostics')
+        # Only question snapshots imply a clues collection when expanded.
+        if result.get(field)==[] and (field=='candidates' or 'question' in result):result.pop(field)
+    if result.get('diagnostics')==[] and 'question' in result:result.pop('diagnostics')
     references=[item['ref'] for item in evidence]
     if references and all(path.startswith('inputs/history/') for path in references):
         base=posixpath.commonpath([posixpath.dirname(path) for path in references])+'/'
@@ -155,9 +156,11 @@ def expand(memory):
             if field=='candidates':
                 row.setdefault('limitations',[]);row.setdefault('open_question','')
             if base is not None:
+                # The encoder strips this base from every ref, even when an
+                # artifact's remaining name starts with inputs/ or inputs/history/.
                 for item in row['evidence']:
                     ref=item.get('ref')
-                    if isinstance(ref,str) and not ref.startswith('inputs/'):
+                    if isinstance(ref,str):
                         if ref.startswith('/') or any(part in ('.','..','') for part in ref.split('/')):
                             raise ValueError('Exact relative memory evidence required')
                         item['ref']=base+ref
