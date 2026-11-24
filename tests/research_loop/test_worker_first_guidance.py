@@ -1,4 +1,5 @@
 """V3 purpose contracts and actual fixed wire guidance remain bounded."""
+import json
 import pytest
 
 from scidiscovery.research_loop import backends,contracts as c,guidance
@@ -107,7 +108,11 @@ def test_execution_guidance_binds_real_launcher_and_supported_blocking_tool(back
         managed_tool=tool)
     facts,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
     assert facts['command']==['exp'] and facts.get('blocking_tool')==tool
-    assert facts['launcher']=='/task/work/.task-bin/exp'
+    # With the blocking tool, no launcher host path reaches the request; the
+    # PATH fallback keeps it only where no tool exists (known exception).
+    assert ('launcher' in facts) is (tool is None)
+    assert ('/task/work/.task-bin/exp' in prompt) is (tool is None)
+    if tool is not None:assert 'scid_experiment.exp' in prompt and '`exp` on PATH' in prompt
     shell_wait=backend_name=='codex' and not blocking_tool
     for marker in ('exec_command','write_stdin','yield_time_ms:30000'):
         assert (marker in prompt) is shell_wait
@@ -142,11 +147,17 @@ def test_execution_resume_keeps_binding_and_only_fresh_context_repeats_procedure
     prompt,_,_=native.render_scientific_request(job,{},intent,backend_name=backend_name,
         instruction_transport='prompt',execution_interface=interface,managed_command=['exp'],
         managed_launcher=launcher,managed_tool=tool,resume_session_accepted=accepted)
-    facts,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
-    assert facts==dict(command=['exp'],lifecycle={},result_protocol='local-result-v1',
-        launcher=str(launcher),**({'blocking_tool':tool} if tool else {}))
+    if accepted:
+        # The same thread already holds the unchanged binding and procedure.
+        assert '\nExecution: ' not in prompt and str(launcher) not in prompt
+        assert 'Capture freezes code/' not in prompt and '--wait-seconds 0' not in prompt
+    else:
+        facts,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
+        assert facts==dict(command=['exp'],lifecycle={},result_protocol='local-result-v1',
+            **({'blocking_tool':tool} if tool else {'launcher':str(launcher)}))
     assert intent['work_repair']['diagnostic'] in prompt
-    assert 'original-call-id' in prompt
+    # Same-call reconciliation remains actionable on every turn.
+    assert prompt.count('exp query --call-id <original-call-id>')==1
     assert ('work/research.json' in prompt) is (not accepted)
     assert 'write_stdin' not in prompt
 
@@ -428,3 +439,149 @@ def test_worker_first_actual_fixed_wire_contract_fits(tmp_path,backend_name,role
         fixed_size,_,_,_=rendered_contract(tmp_path,job,task,empty,backend,**context)
         assert fixed_size+512<=c.MAX_FIXED_RESPONSE_BYTES,(role,scope,backend_name,fixed_size)
     assert size<=c.MAX_FIXED_RESPONSE_BYTES,(role,scope,backend_name,branch,size)
+
+
+PRIVATE_HOST='/private-host-marker-91c2/instance/project/nodes'
+
+
+def _managed(step):
+    from pathlib import Path
+    from scidiscovery.research_loop import experiment_client
+    item=experiment_client.same_turn_wait_capability()
+    interface=dict(capabilities={},result_protocol='local-result-v1',public_capabilities=[dict(
+        key=item.key,kind=item.kind,schema_id=item.schema_id,payload_schema_version=item.payload_schema_version,
+        media_type=item.media_type,public_summary=dict(item.public_summary),size_bytes=len(item.content))])
+    return dict(execution_interface=interface,managed_command=['exp'],
+        managed_launcher=Path(f'{PRIVATE_HOST}/{step:03d}/work/.task-bin/exp'),
+        managed_tool=dict(server='scid_experiment',tool='exp'))
+
+
+def _worker(step,**extra):
+    from scidiscovery.research_loop import delivery_review
+    job=dict(role='W',step=step,handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,
+        advisory_scope_version=1,worker_view_version=1,worker_continuity_version=2,
+        native_role_instruction=guidance.ADVISORY_WORKER_FIRST['W'])
+    job.update(extra)
+    if extra.get('correction'):
+        job.pop('correction')
+        job.update(evidence_return=delivery_review.make('delivery_correction',step-1,1),
+            search=dict(breadth=dict(mechanisms=[dict(ordinal=1,mechanism_ref='w001.m1')])))
+    return job
+
+
+def _unresolved_facts(step):
+    return dict(scope=dict(kind='accepted_sources',node=f'A{step-1:03d}'),unresolved_calls=3,
+        unresolved_omitted=1,unresolved_id_access='limited',calls=[
+            dict(call_id='0007-own',node=f'W{step:03d}',status='unknown',
+                navigation=dict(reconcile='inputs/history/own/0007/index.json')),
+            dict(call_id='0003-other',node='W001',status='running',
+                navigation=dict(reconcile='inputs/history/nodes/001/index.json')),
+            dict(call_id='0001-done',node='W001',status='known_success')])
+
+
+def test_codex_developer_prefix_is_identical_across_w_nodes_scopes_and_author_turns():
+    """A same-thread W resume never sees a different developer instruction."""
+    from scidiscovery.research_loop import native
+    thread=dict(context_mode='same_session',session=dict(thread_id='original'))
+    cases=[(_worker(3),{},False,None),
+        (_worker(5),dict(thread,worker_continuation=dict(mode='resume_requested',advice_step=4)),True,None),
+        (_worker(6,correction=True),dict(thread,worker_continuation=dict(mode='resume_requested',advice_step=5)),True,None),
+        (_worker(6),dict(thread,continuation_kind='reentry',attempt=1),True,None),
+        (_worker(6),dict(thread,continuation_kind='author_closeout'),True,dict(facts='work/author.json',limits={}))]
+    instructions=set();prompts=[]
+    for job,intent,accepted,author in cases:
+        task=c.response_instructions(job)
+        prompt,instruction,_=native.render_scientific_request(job,task,intent,backend_name='codex',
+            instruction_transport='developer',resume_session_accepted=accepted,author=author,
+            **({} if author else _managed(job['step'])))
+        instructions.add(instruction);prompts.append(prompt)
+    assert len(instructions)==1
+    instruction,=instructions
+    # Static rules and conventions are stated once, in the developer channel.
+    assert instruction.count(guidance.REQUEST_CONVENTIONS)==1
+    assert instruction.count(c.RESEARCH_MEMORY_RULE)==1 and instruction.count(c.MECHANISM_NAMING_RULE)==1
+    for prompt in prompts:
+        assert guidance.REQUEST_CONVENTIONS not in prompt and c.RESEARCH_MEMORY_RULE not in prompt
+        assert PRIVATE_HOST not in prompt
+    assert PRIVATE_HOST not in instruction
+    # The per-task mechanism prefix and frozen correction menu stay in the turn.
+    assert 'w005.' in prompts[1]
+    assert '--mechanism N' in prompts[2] and '"frozen_mechanisms":[{"number":1' in prompts[2]
+    assert native.AUTHOR_THREAD_INSTRUCTION!=instruction
+
+
+@pytest.mark.parametrize('role',['A','H'])
+def test_codex_non_worker_task_rules_live_in_developer_text_once(role):
+    from scidiscovery.research_loop import native
+    job=dict(role=role,step=4,handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,
+        advisory_scope_version=1,native_role_instruction=guidance.ADVISORY_WORKER_FIRST[role])
+    rules=c.response_instructions(job)
+    for intent,accepted in (({},False),(dict(context_mode='same_session',session=dict(thread_id='t'),
+            output_repair=dict(code='invalid_json',diagnostic='Close the object.')),True)):
+        prompt,instruction,_=native.render_scientific_request(job,dict(rules),intent,backend_name='codex',
+            instruction_transport='developer',resume_session_accepted=accepted)
+        assert instruction.count(json.dumps(rules,ensure_ascii=False,separators=(',',':')))==1
+        assert '"role_contract"' not in prompt and 'Required: ' not in prompt
+        assert guidance.REQUEST_CONVENTIONS not in prompt
+    # Other backends still deliver the same rules through their own transport.
+    prompt,instruction,_=native.render_scientific_request(job,dict(rules),{},backend_name='pi',
+        instruction_transport='prompt')
+    assert instruction.count(guidance.REQUEST_CONVENTIONS)==1 and 'role_contract' in instruction
+
+
+def test_same_context_increments_carry_changes_and_reconcilable_unknown_calls():
+    import json
+    from scidiscovery.research_loop import native
+    thread=dict(context_mode='same_session',session=dict(thread_id='original'))
+    job=_worker(5)
+    task=dict(c.response_instructions(job),execution_facts=_unresolved_facts(5),parents=[dict(
+        conclusion='inputs/parents/004/conclusion.json',relation='consultation_advice',role='A',
+        scientific_result='Check the dense allocation.',decision_request=dict(decision='mechanism',
+            question='Does it fit?',change_criterion='It completes under the limit.'))])
+    # First effective delivery after a proven-undelivered reentry: full increment.
+    intent=dict(thread,continuation_kind='reentry',attempt=1,
+        worker_continuation=dict(mode='resume_requested',advice_step=4))
+    prompt,_,_=native.render_scientific_request(job,task,intent,backend_name='codex',
+        instruction_transport='developer',resume_session_accepted=True,
+        remaining=dict(previous_consumed_observed_tokens=10),**_managed(5))
+    assert 'Check the dense allocation.' in prompt and '"decision_request"' in prompt
+    binding,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
+    assert binding['blocking_tool']==dict(server='scid_experiment',tool='exp') and 'launcher' not in binding
+    assert 'w005.' in prompt
+    calls,_=json.JSONDecoder().raw_decode(prompt.split('\nUnresolved calls: ',1)[1])
+    assert [row['call_id'] for row in calls['calls']]==['0007-own','0003-other']
+    assert calls['calls'][0]==dict(call_id='0007-own',node='W005',status='unknown',
+        reconcile='inputs/history/own/0007/index.json',query='exp')
+    assert calls['calls'][1]['query']=='original_entry' and calls['calls'][1]['status']=='running'
+    assert (calls['unresolved_calls'],calls['unresolved_omitted'],calls['unresolved_id_access'])==(3,1,'limited')
+    assert 'Never resubmit' in prompt and 'exp query --call-id <original-call-id>' in prompt
+    # Unchanged static procedure is not repeated on the resumed thread.
+    for static in ('Capture freezes code/','--wait-seconds 0','Example JSON','Use capabilities or describe'):
+        assert static not in prompt
+    # An ordinary same-node resume sends no unchanged binding or rows.
+    plain,_,_=native.render_scientific_request(job,task,dict(thread,continuation_kind='reentry',attempt=1),
+        backend_name='codex',instruction_transport='developer',resume_session_accepted=True,
+        remaining=dict(previous_consumed_observed_tokens=10),**_managed(5))
+    assert '\nExecution: ' not in plain and '\nUnresolved calls: ' not in plain and 'Required: ' not in plain
+    assert plain.count('exp query --call-id <original-call-id>')==1
+    assert plain.count('Do not rerun')==1
+    # A wake delivers results and the handoff meaning, not the binding.
+    wake,_,_=native.render_scientific_request(job,task,dict(thread,execution_wake=dict(observations=[])),
+        backend_name='codex',instruction_transport='developer',resume_session_accepted=True,
+        wake_results=dict(calls=[dict(call_id='0007-own',status='known_success')]),**_managed(5))
+    assert '\nExecution: ' not in wake and '"0007-own"' in wake and 'return_control' in wake
+    # A fresh context sees the facts once in Task and the reconciliation rule.
+    fresh,_,_=native.render_scientific_request(job,task,{},backend_name='codex',
+        instruction_transport='developer',**_managed(5))
+    assert '\nUnresolved calls: ' not in fresh and fresh.count('Never resubmit')==1
+
+
+def test_manual_execution_without_reconciling_tool_offers_no_exp_query():
+    from scidiscovery.research_loop import native
+    job=_worker(5,worker_view_version=None)
+    task=dict(c.response_instructions(job),execution_facts=_unresolved_facts(5))
+    prompt,_,_=native.render_scientific_request(job,task,{},backend_name='codex',
+        instruction_transport='developer',execution_interface=dict(capabilities={},result_protocol='local-result-v1'),
+        managed_command=['experiment'])
+    assert 'exp query' not in prompt and 'exp resume' not in prompt
+    assert '"query":"exp"' not in prompt and 'original reconcile entry' in prompt

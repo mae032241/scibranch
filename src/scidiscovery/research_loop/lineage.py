@@ -884,7 +884,7 @@ def bind_from_facts(root, step, role, protocol, *, base, head, policy,
     tip=accepted_prefix.navigation(root,prefix)
     recent=[] if tip is None else tip.get('recent',[])[-2:]
     index=('inputs/history/'+prefix['tip']['navigation']['path'] if prefix['tip'] else None)
-    candidates=dict(selection_protocol=selection_protocol,scope='Accepted public facts; not scientific qualification.',
+    candidates=dict(selection_protocol=selection_protocol,
         count=summary['candidate_count'],candidate_count=summary['candidate_count'],
         coverage=summary['coverage'],current_candidate=summary['current_candidate'],
         a_recommended=summary['a_recommended'],historical_a_recommendation=summary['historical_a_recommendation'],
@@ -919,9 +919,7 @@ def bind_from_facts(root, step, role, protocol, *, base, head, policy,
     view=dict(indexes=dict(nodes=index,candidates=index,mechanisms=index,relations=index,research=research_index),
         node_count=prefix['count'],recent=recent,recent_omitted_count=max(0,prefix['count']-len(recent)),
         mechanisms=mechanisms,candidates=candidates,
-        relationships=dict(count=summary['relation_count'],coverage=summary['coverage'],
-            scope='Declared relationships; read exact node navigation for original facts.'),
-        access='Read the indexed node and its previous links for complete history; exact public entity pages support point choices. Unread history remains unknown.')
+        relationships=dict(count=summary['relation_count'],coverage=summary['coverage']))
     research=(tip or {}).get('research') or {}
     binding=dict(prefix=prefix,breadth_snapshot=head['search_ref'],inputs=[],
         view=bounded_brief(view,research_preview=research_preview(research)))

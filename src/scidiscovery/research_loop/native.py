@@ -23,7 +23,7 @@ from . import budget_limits, configuration_updates
 from . import budget as control_budget, execution, runtime, search, checkpoint, profiles, backends, native_recovery
 from .output_repair import OutputRepairRequired
 from .native_usage import terminal_attempt_tokens, metadata_stop, transport_diagnostic
-from .guidance import role_contract, purpose
+from .guidance import role_contract, purpose, REQUEST_CONVENTIONS
 from .contracts import (ACTIONS, actions, ROLE_INSTRUCTIONS, record_ref, file_ref, host_record, read,
                         seal_result, workspace, write, NATIVE_TASK_INSTRUCTION, decode_scientific_output,
                         native_outcome)
@@ -130,7 +130,7 @@ def _direct_task_brief(job, task):
     else:
         brief['objective_original']=dict(path=objective,size_bytes=len(goal.encode('utf-8')),
             instruction='Read this complete assigned objective before work; all requirements apply.')
-    return c._compact_task_view(job,brief)
+    return c._whitelist_task_view(job,brief,select_keys=False)
 
 
 class _NativeProgress:
@@ -298,31 +298,70 @@ def _legacy_thread_instruction(text, role, rules, delta, schema):
     return sorted(expanded)==sorted(required.split('; '))
 
 
+def _thread_instruction(base):
+    """The Codex developer text: one fixed prefix per role thread, never per turn."""
+    return base+'\n'+CODEX_TURN_SCOPE+'\n'+REQUEST_CONVENTIONS
+
+
+AUTHOR_THREAD_INSTRUCTION = _thread_instruction(AUTHOR_INSTRUCTION)
+
+
+def _unresolved_call_view(job, task, *, queryable):
+    """Compact unresolved rows already frozen in the task; no record reads."""
+    from scidiscovery.operations.execution import PENDING_EXECUTION_STATES
+    facts=task.get('execution_facts')
+    if not isinstance(facts,dict):return None
+    current={'current',f'{job["role"]}{job["step"]:03d}'}
+    rows=[]
+    for row in facts.get('calls') or []:
+        if not isinstance(row,dict) or row.get('status') not in {*PENDING_EXECUTION_STATES,'unknown'}:continue
+        entry={key:row[key] for key in ('call_id','node','status') if key in row}
+        navigation=row.get('navigation')
+        if isinstance(navigation,dict) and navigation.get('reconcile'):entry['reconcile']=navigation['reconcile']
+        # Only this task's own tool can query its own original call.
+        entry['query']='exp' if queryable and row.get('node') in current else 'original_entry'
+        rows.append(entry)
+    total=facts.get('unresolved_calls')
+    if not rows and total==0:return None
+    if not rows and 'unresolved_calls' not in facts:return None
+    view=dict(calls=rows,unresolved_calls=total)
+    for key in ('unresolved_omitted','unresolved_id_access'):
+        if key in facts:view[key]=facts[key]
+    return view
+
+
 def render_scientific_request(job, task, intent, *, backend_name, instruction_transport,
         budget_status=None, remaining=None, execution_interface=None, managed_command=None,
         author=None, final_return=False, wake_results=None, resume_session_accepted=None,
         managed_launcher=None, managed_tool=None, retained_instruction=None):
-    """Pure rendering of the complete request; no later response-format appends."""
+    """Pure rendering of the complete request; no later response-format appends.
+
+    Static conventions and rules fixed for the whole native thread go to the
+    instruction channel once; the user turn carries only task facts and changes.
+    """
     from . import budget_notice, contracts as c, delivery_review
     ordinary_w=budget_notice.ordinary_worker(job,intent,author=bool(author),final_return=final_return)
     formal=bool(job.get('formal_review'))
     output_repair=intent.get('output_repair') is not None
+    repairs=bool(intent.get('output_repair') or intent.get('work_repair'))
+    continuation=bool(intent.get('worker_continuation'))
     same_context=(intent.get('context_mode')!='new_context' and
         (resume_session_accepted if resume_session_accepted is not None else
             intent.get('context_mode') in {'same_context','same_session'}
             or isinstance(intent.get('session'),dict)))
     first_delivery_correction=(job.get('worker_continuity_version')==2 and job['role']=='W'
         and delivery_review.scope(job)=='delivery_correction'
-        and (not same_context or intent.get('worker_continuation')))
+        and (not same_context or continuation))
     brief=None if author or same_context else _direct_task_brief(job,task)
     schema=c.result_schema(job['role'],job.get('handoff_protocol',c.HANDOFF_PROTOCOL),
         'selection' in job,**c.response_options(job,author_closeout=bool(author)))
     instruction=job.get('native_role_instruction',ROLE_INSTRUCTIONS[job['role']])
     codex_thread=backend_name=='codex' and instruction_transport=='developer'
+    author_base=False
     if author:
         if 'stage_intent' in schema['properties']:
             schema['properties']['stage_intent']['enum']=['decision']
-        if not (codex_thread and same_context):instruction=AUTHOR_INSTRUCTION
+        if not (codex_thread and same_context):instruction=AUTHOR_INSTRUCTION;author_base=True
     if formal:
         instruction=task['review_instruction']
         contract=job.get('role_purpose_instruction',role_contract(job))
@@ -345,8 +384,7 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             replacements=rules
             additions={}
         elif ((codex_thread or job.get('worker_continuity_version')==2)
-                and same_context and intent.get('worker_continuation')
-                and not author):
+                and same_context and continuation and not author):
             # W's previous thread has the original task. Supply the successor's
             # namespace and references even when its own task file has current rules.
             replacements.update(implementation_navigation=c.implementation_navigation(job))
@@ -359,80 +397,112 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
                 additions.pop('stage_response',None)
             if job.get('worker_fragment_policy'):
                 replacements['continuation_context']=job['worker_fragment_policy'].get('context')
-        format_rule=('Current response rules; scope binds: '+json.dumps(replacements,ensure_ascii=False,separators=(',',':'))
-            if replacements else '')
-        if additions:
-            format_rule+='\nAppend task rules:\n'+'\n'.join(key+': '+value for key,value in additions.items())
+            if isinstance(replacements.get('stage_response'),str):
+                # The bound ordinary stage_response already states both facts.
+                for key,marker in (('implementation_navigation',replacements['implementation_navigation']),
+                        ('continuation_context','Continuation context: '+str(replacements.get('continuation_context'))+'.')):
+                    if isinstance(marker,str) and marker in replacements['stage_response']:replacements.pop(key,None)
+
+        def rule_text(replacements,additions):
+            text=('Current response rules; scope binds: '+json.dumps(replacements,ensure_ascii=False,separators=(',',':'))
+                if replacements else '')
+            if additions:
+                text+='\nAppend task rules:\n'+'\n'.join(key+': '+value for key,value in additions.items())
+            return text
+        menu=backends.renderer(backend_name).response_guidance(schema)
+        retained=(codex_thread and same_context and not continuation and (
+            author and retained_instruction==AUTHOR_THREAD_INSTRUCTION
+            or not author and _legacy_thread_instruction(retained_instruction,instruction,rules,
+                rule_text(replacements,additions),schema)))
+        # Rules fixed for this whole thread go to the developer text: all rules
+        # of a non-W task (its thread never changes task), and only the
+        # role-wide memory rule of W, whose thread may change node or scope.
+        thread_rules=codex_thread and not retained and not author
+        moved=thread_rules and job['role']!='W'
+        # W_STANDING_RULES is identical for every W task, so a thread that
+        # changes node or scope keeps one developer prefix.
+        w_standing=job['role']=='W' and not author_base and not retained
+        if w_standing:
+            def strip(value):
+                return value.replace(c.RESEARCH_MEMORY_RULE+'\n','') if isinstance(value,str) else value
+            replacements={key:strip(value) for key,value in replacements.items()}
+            additions={key:strip(value) for key,value in additions.items() if strip(value)}
+        if moved:replacements={};additions={}
+        format_rule=rule_text(replacements,additions)
         if codex_thread:
-            if (same_context and not intent.get('worker_continuation') and (
-                    author and retained_instruction==AUTHOR_INSTRUCTION+'\n'+CODEX_TURN_SCOPE
-                    or not author and _legacy_thread_instruction(retained_instruction,instruction,rules,format_rule,schema))):
-                instruction=retained_instruction
-            else:instruction+='\n'+CODEX_TURN_SCOPE
-        format_rule+=backends.renderer(backend_name).response_guidance(schema)
-        if not codex_thread:
-            instruction+='\n'+format_rule
-        entry=('Use the author-closeout facts below. ' if author else
-            'Continue from the existing task and the updates below. ' if same_context else
+            if retained:instruction=retained_instruction
+            else:
+                instruction=_thread_instruction(instruction)
+                if w_standing:instruction+='\n'+c.W_STANDING_RULES
+                if moved:
+                    instruction+=('\nResponse rules for this task; scope binds: '
+                        +json.dumps(rules,ensure_ascii=False,separators=(',',':'))+menu)
+            # A resumed turn with unchanged rules needs no repeated field menu.
+            if not moved and (retained or author or not same_context or format_rule or repairs or continuation):
+                format_rule+=menu
+        else:
+            instruction+=('\n'+REQUEST_CONVENTIONS+('\n'+c.W_STANDING_RULES if w_standing else '')
+                +('\n'+format_rule if format_rule else '')+menu)
+        prompt=('Use the author-closeout facts below.' if author else
+            'Continue from the existing task and the updates below.' if same_context else
             'Work from the task below; open linked originals when a decision needs them. '
-            'science-task.json and work/budget-status.json remain diagnostic and recovery entries. '
-            if brief is not None else 'Read science-task.json and the inputs it names. ')
-        prompt=(entry+'Your final response must be a single JSON object, '
-            'and you may write only to the declared directories. work/budget-status.json shows budget use: it can be '
-            'stale or partial, an unknown value does not mean zero, input tokens already include cached tokens, '
-            'and it grants nothing.')
-        if codex_thread:prompt+=format_rule if format_rule.startswith('\n') else '\n'+format_rule
+            'science-task.json and work/budget-status.json remain diagnostic and recovery entries.'
+            if brief is not None else 'Read science-task.json and the inputs it names.')
+        if codex_thread and format_rule:prompt+=format_rule if format_rule.startswith('\n') else '\n'+format_rule
         if final_return:
             prompt+=(' This is the protected final return: conclude now, without starting a new role, audit or experiment. '
                 'Reaching the reference token, time or step ceilings does not cancel this return, but the original call limits, '
                 'permissions and delivery qualification still apply.')
-        else:
-            prompt+=' Budget targets are advisory. The original limits and permissions apply.'
-            if (job['role'] in {'A','H','W'} and not author
-                    and not intent.get('output_repair') and not intent.get('work_repair')
-                    and purpose(job) not in {'closeout','worker_consultation','delivery_review','delivery_correction'} and not job.get('final_report') and not job.get('final_only')):
-                prompt+=' The research goals are unchanged.'
-                if job['role']=='H':
-                    prompt+=' Follow-up targets are advice; they grant nothing and do not require a handoff.'
-                elif job['role']=='A':
-                    prompt+=(' Complete the judgment you were asked for and follow role_contract. Advisory targets do not end the research. '
-                        'If the shared token or time balance is zero or below, keep the originals and gaps as they are; '
-                        'the final-return admission and permissions still hold.')
-                if job['role']=='W' and execution_interface is not None:
-                    from . import experiment_client
-                    if managed_launcher is None and not experiment_client.supports_same_turn_wait(execution_interface):
-                        prompt+=' While original calls require manual polling, wait 10-30 seconds between checks, within their deadlines.'
+        elif (job['role'] in {'A','H','W'} and not author and not repairs
+                and purpose(job) not in {'closeout','worker_consultation','delivery_review','delivery_correction'}
+                and not job.get('final_report') and not job.get('final_only')):
+            if job['role']=='H':
+                prompt+=' Follow-up targets are advice; they grant nothing and do not require a handoff.'
+            elif job['role']=='A':
+                prompt+=(' Complete the judgment you were asked for and follow role_contract. Advisory targets do not end the research. '
+                    'If the shared token or time balance is zero or below, keep the originals and gaps as they are; '
+                    'the final-return admission and permissions still hold.')
+            if job['role']=='W' and execution_interface is not None:
+                from . import experiment_client
+                if managed_launcher is None and not experiment_client.supports_same_turn_wait(execution_interface):
+                    prompt+=' While original calls require manual polling, wait 10-30 seconds between checks, within their deadlines.'
     if brief is not None:
         objective_text=brief.pop('objective_text',None)
         prompt+='\nTask: '+json.dumps(brief,ensure_ascii=False,separators=(',',':'))
         if objective_text is not None:
             prompt+='\nOriginal objective ('+brief['global']['objective']+'):\n'+objective_text
     if budget_status:
-        if any(key in budget_status and budget_status[key] is None for key in (
-                'shared_seconds_remaining', 'shared_observed_tokens_remaining')):
-            prompt+=' A null balance means that dimension is unlimited.'
         prompt+='\n'+json.dumps(budget_status,ensure_ascii=False,separators=(',',':'))
     if execution_interface is not None and not author and not output_repair:
-        tool_binding=dict(command=managed_command,lifecycle=execution_interface['capabilities'],
-            result_protocol=execution_interface['result_protocol'])
-        if first_delivery_correction:
-            tool_binding['frozen_mechanisms']=[dict(number=row['ordinal'],mechanism_ref=row['mechanism_ref'])
-                for row in ((job.get('search') or {}).get('breadth') or {}).get('mechanisms',[])]
-        if managed_tool is not None:tool_binding['blocking_tool']=managed_tool
-        if managed_launcher is not None:tool_binding['launcher']=str(managed_launcher)
-        prompt+='\nExecution: '+json.dumps(tool_binding,ensure_ascii=False,separators=(',',':'))
-        prompt+=' Refer to calls by their exact IDs. Capture freezes code/ and retains outputs and logs.'
-        if managed_launcher is not None and not same_context:
-            prompt+=(' `exp` is the task-bound executable on PATH. If a login shell resets PATH, use '
-                'the launcher path above with the same arguments. '
-                'Write new scripts under task-root code/, then pass code/<entry>; paths are relative to the task, '
-                'including when the shell changes directory.')
-        if managed_tool is not None and not same_context:
-            prompt+=(' Use the named blocking tool for experiments. Pass the tokens after exp as the arguments array. '
-                'One call waits for a bounded helper segment and returns its receipt. '
-                'The same arguments also work with the bound launcher.')
+        from . import experiment_client
+        queryable=managed_launcher is not None or experiment_client.supports_same_turn_wait(execution_interface)
+        if not same_context or continuation:
+            # A fresh context, or a resumed thread now bound to another node.
+            tool_binding=dict(command=managed_command,lifecycle=execution_interface['capabilities'],
+                result_protocol=execution_interface['result_protocol'])
+            if first_delivery_correction:
+                tool_binding['frozen_mechanisms']=[dict(number=row['ordinal'],mechanism_ref=row['mechanism_ref'])
+                    for row in ((job.get('search') or {}).get('breadth') or {}).get('mechanisms',[])]
+            if managed_tool is not None:tool_binding['blocking_tool']=managed_tool
+            elif managed_launcher is not None:
+                # Known exception: no backend exports a task-root variable to
+                # child shells, so the PATH fallback keeps this exact path.
+                tool_binding['launcher']=str(managed_launcher)
+            prompt+='\nExecution: '+json.dumps(tool_binding,ensure_ascii=False,separators=(',',':'))
+        if not same_context:
+            prompt+=' Refer to calls by their exact IDs. Capture freezes code/ and retains outputs and logs.'
+            if managed_tool is not None:
+                prompt+=(' Use the blocking tool scid_experiment.exp for experiments: pass the tokens after exp as its '
+                    'arguments array. `exp` on PATH takes the same arguments. One tool call waits for a bounded helper '
+                    'segment and returns its receipt.')
+            elif managed_launcher is not None:
+                prompt+=(' `exp` is the task-bound executable on PATH. If a login shell resets PATH, use '
+                    'the launcher path above with the same arguments.')
+            if managed_launcher is not None:
+                prompt+=(' Write new scripts under task-root code/, then pass code/<entry>; paths are relative to the task, '
+                    'including when the shell changes directory.')
         if job['role']=='W':
-            from . import delivery_review, experiment_client, worker_research
+            from . import worker_research
             if first_delivery_correction and not tool_binding['frozen_mechanisms']:
                 prompt+=' Use retained evidence only; this correction has no frozen mechanism for new execution.'
             elif delivery_review.scope(job)=='delivery_correction' and (not same_context or first_delivery_correction):
@@ -447,34 +517,46 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
                     +' For subsequent runs use `exp run --script code/<entry> --mechanism <mechanism_ref>` '
                     'with the exact declared ID. To update only the experiment question or criterion, '
                     'use --research with that same mechanism_ref and experiment_question; omit declarations.')
-            if managed_launcher is not None or experiment_client.supports_same_turn_wait(execution_interface):
+            if queryable and not same_context:
                 from .worker_execution_bridge import CLIENT_WAIT_SECONDS
-                if not same_context:
-                    prompt+=(' If the edits and validation are already clear, save the code/ edits and validation '
-                        'script in one shell call, then use the blocking experiment tool. ' if managed_tool is not None else
-                        ' If the edits and validation are already clear, use one shell tool call to save the code/ '
-                        'edits and validation script, then invoke exp run through the configured workflow. ')
+                prompt+=(' If the edits and validation are already clear, save the code/ edits and validation '
+                    'script in one shell call, then use the blocking experiment tool.' if managed_tool is not None else
+                    ' If the edits and validation are already clear, use one shell tool call to save the code/ '
+                    'edits and validation script, then invoke exp run through the configured workflow.')
                 prompt+=(f' The helper waits up to {int(CLIENT_WAIT_SECONDS)} seconds by default. Use '
                     '`--wait-seconds 0` only if the executor acknowledges submission before finishing. '
-                    'For poll_original use `exp query --call-id <original-call-id>`. If only the submission '
-                    'reference is available, use `exp resume --submission-ref <ref>`. Read output_preview '
-                    'when present before opening originals from output_dir.')
-                if backend_name=='codex' and managed_tool is None and not same_context:
+                    'Read output_preview when present before opening originals from output_dir.')
+                if backend_name=='codex' and managed_tool is None:
                     prompt+=(' For Codex shell fallback use exec_command with yield_time_ms:30000 '
                         '(the supported outer maximum). In a compatible JavaScript tool wrapper, await the command '
                         'and at most five write_stdin resumes with yield_time_ms:30000 in that same outer call, '
                         'using only its returned original session_id while it remains running. Set the wrapper\'s '
                         'own supported wait long enough; if it yields, resume its original cell. Never repeat exp run '
                         'to recover a pending response.')
-        prompt+=' Use capabilities or describe when you need an option or error explained.'
-    if job['role']=='W' and not author and not output_repair and ('managed_execution_wait' in job or execution_interface is not None or intent.get('execution_wake')):
+        if queryable:
+            # Same-call reconciliation stays actionable on every turn.
+            prompt+=(' For a pending or unknown call of this task use `exp query --call-id <original-call-id>`, or '
+                '`exp resume --submission-ref <ref>` when only the submission reference is known.')
+        unresolved=_unresolved_call_view(job,task,queryable=queryable) if not same_context or continuation else None
+        if unresolved is not None:
+            if same_context:
+                prompt+='\nUnresolved calls: '+json.dumps(unresolved,ensure_ascii=False,separators=(',',':'))
+            prompt+=(' Reconcile each unresolved call by its exact call_id: query:exp means this task\'s exp can query it; '
+                'otherwise use its original reconcile entry. Never resubmit it.')
+        if not same_context:
+            prompt+=' Use capabilities or describe when you need an option or error explained.'
+    if (job['role']=='W' and not author and not output_repair
+            and ('managed_execution_wait' in job or execution_interface is not None or intent.get('execution_wake'))
+            and (not same_context or continuation or intent.get('execution_wake'))):
         prompt+=(' In an execution result, handoff.action finalize_response means return your final JSON now, and '
             'return_control means end this turn so the host can wait for the pending call and wake you.')
+    recovery=(intent.get('continuation_kind')=='operator_resume'
+        or intent.get('continuation_kind')=='reentry' and intent.get('explicit_recovery'))
     if remaining is not None:
         prompt+='\n'+json.dumps(remaining,separators=(',',':'))
-        if not intent.get('output_repair') and not intent.get('work_repair'):
+        if not repairs and not recovery:
             prompt+='\n'+RESUME_INSTRUCTION
-    if intent.get('output_repair') or intent.get('work_repair'):
+    if repairs:
         request=intent.get('work_repair') or intent['output_repair']
         prompt+='\n'+(WORK_REPAIR_INSTRUCTION if intent.get('work_repair') else OUTPUT_REPAIR_INSTRUCTION)
         prompt+=json.dumps({key:request[key] for key in ('code','diagnostic')},ensure_ascii=False,separators=(',',':'))
@@ -485,7 +567,7 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             prompt+=(' Continue your original work from the execution data below. Use work/execution-results.json '
                 'when you need full results or more calls. Never rerun an accepted call.\n'
                 +json.dumps(wake_results,ensure_ascii=False,separators=(',',':'))+'\n')
-    if intent.get('worker_continuation'):
+    if continuation:
         continuity=intent['worker_continuation']
         prompt+=(' This continues the same W session; judge the advice within the current task and permissions.'
             if continuity['mode']=='resume_requested' else
@@ -506,8 +588,8 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
                 prompt+='\nConsultation advice: '+json.dumps(c._compact_model_view(public),
                     ensure_ascii=False,separators=(',',':'))+'\n'
         # Repair instructions already prohibit rerun/resubmit or unknown-call
-        # replay; ordinary continuation still needs its explicit prohibition.
-        if not intent.get('output_repair') and not intent.get('work_repair'):
+        # replay; ordinary continuation states it once unless resumed above.
+        if not repairs and remaining is None:
             prompt+=' Do not rerun a call whose outcome is unknown.'
     resumed_brief=intent.get('science_resume')
     has_resumed_brief=(isinstance(resumed_brief,dict) and resumed_brief.get('version')==1
@@ -1021,7 +1103,7 @@ def run_native(root: Path, step: int, attempt=0):
         # New ordinary launches reconstruct their stable role from the frozen
         # job. Old managed launches retained the exact -c values in preparation.
         source=retained_launch[2].get('codex_thread_instruction',retained_launch[0])
-        if source=='author' and is_author:retained_instruction=AUTHOR_INSTRUCTION+'\n'+CODEX_TURN_SCOPE
+        if source=='author' and is_author:retained_instruction=AUTHOR_THREAD_INSTRUCTION
         elif type(source) is int and 0<=source<attempt and not is_author:
             snapshot=execution.record(root,step,source)/'native-execution-permissions.json'
             if snapshot.exists():
@@ -1701,7 +1783,7 @@ def run_native(root: Path, step: int, attempt=0):
         # Never copy a developer instruction into the outcome or public views.
         outcome['codex_thread_instruction']=(instruction_source if instruction_source is not None
             and role_instruction==retained_instruction else 'author'
-            if role_instruction==AUTHOR_INSTRUCTION+'\n'+CODEX_TURN_SCOPE else 'role')
+            if role_instruction==AUTHOR_THREAD_INSTRUCTION else 'role')
     if (record / 'native.jsonl').exists():
         from .native_usage import stream_binding
         outcome['native_stream'] = stream_binding(record / 'native.jsonl')

@@ -578,16 +578,12 @@ def validate_task_from_facts(job, task):
     """
     if job.get('formal_review'):return
     from . import contracts as c
+    c.require_task_view_version(job)
     expected_global=dict(objective='inputs/global/objective.md',
         updates=[row['path'] for row in job['global_materials'][1:]])
-    version=job.get('task_view_version')
-    if version is not None and (type(version) is not int or version!=c.TASK_VIEW_VERSION):
-        raise ValueError('Unsupported frozen scientific task view version')
     parents=task.get('parents',[]) if isinstance(task,dict) else None
     if (not isinstance(task,dict) or task.get('role')!=job['role']
-            or task.get('global')!=expected_global
-            or (('public_root' in task) if version==c.TASK_VIEW_VERSION else
-                task.get('public_root')!=job['public_root'])
+            or task.get('global')!=expected_global or 'public_root' in task
             or not isinstance(parents,list) or any(not isinstance(row,dict) for row in parents)):
         raise ValueError('Frozen scientific task changed its input binding')
     expected={row['path'] for row in job['direct_refs']}

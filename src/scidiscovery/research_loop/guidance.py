@@ -30,6 +30,17 @@ BACKGROUND = (
     'experiment call is unknown, look it up through its original handle; never submit it again.\n'
     'When the task\'s role_contract narrows this job, the narrower scope applies.')
 
+# Request conventions shared by every scientific request. Native rendering puts
+# them once in the backend's instruction channel, never in the per-turn text.
+REQUEST_CONVENTIONS = (
+    'Request conventions: return one JSON object as your final response and write only to the declared directories. '
+    'work/budget-status.json may be stale or partial, its input tokens include cached tokens, and it grants nothing. '
+    'Budget targets are advisory; the research '
+    'goals, original call limits and permissions are unchanged. Unknown is not zero: zero is exhausted, null is '
+    'unlimited, and an unavailable action or permission is not granted. Omitted or unread history, files and calls are '
+    'unknown, not absent. Native reads beyond the declared inputs and writes near host records are a same-user soft '
+    'isolation boundary, not a sandbox; they grant no permission or evidence status.')
+
 # Current scientific advice is frozen once; per-task subagent/E guidance lives in role_contract.
 ADVISORY_WORKER_FIRST = {
     'H': BACKGROUND+'\n\n'
@@ -233,12 +244,10 @@ def policy(value):
 
 _W_RESPONSE=('You judge the advice against the evidence and choose: fix the problem yourself, ask H for alternatives, '
     'ask E for missing evidence, or disagree with reasons. If the advice raises no material problem, it adds no '
-    'constraints. Direction, methods and allocation stay yours. The original permissions, materials and consumed '
-    'budgets are unchanged.')
-_W_COMPACT_START=('Continue your research toward the original objective. Start from the compact task and lineage view, '
-    'including lineage.research_preview when it is provided, and from what you have already read that has not changed. ')
-_W_EXPAND=('Open linked views and originals only where a decision depends on a gap, a conflict or a precise detail, '
-    'then carry on once you have enough. ')
+    'constraints. Direction, methods and allocation stay yours.')
+_W_COMPACT_START=('Continue your research toward the original objective from the compact task view and what you have '
+    'already read that has not changed. ')
+_W_EXPAND='Open originals only where a decision depends on a gap, a conflict or a precise detail. '
 
 
 def continue_wait():
@@ -258,19 +267,16 @@ def delivery_correction(step, request, instruction, *, include_request=True):
     question=('Question: '+request['question']+' Requested criterion for this work: '+request['change_criterion']+'. '
         if include_request else 'Use that A\'s exact decision_request in the task advice pane. ')
     return (f'The final A in inputs/parents/{step:03d}/conclusion.json asked for one bounded focused check before reassessment. '
-        +question+
-        'Address only this question. You choose the methods, within the authorisation that remains from the original task. '+instruction)
+        +question+instruction)
 
 
 def resume_research(step, request, instruction, *, include_request=True):
     question=('Its unresolved question: '+request['question']+' Requested criterion for the next work: '+request['change_criterion']+'. '
         if include_request else 'Use that A\'s exact decision_request in the task advice pane. ')
-    return (_W_COMPACT_START+f'The final A in inputs/parents/{step:03d}/conclusion.json returned to ordinary research. '
+    return (f'The final A in inputs/parents/{step:03d}/conclusion.json returned to ordinary research. '
         +question+
-        'Use the original W question, evidence and counterevidence to choose your direction and methods; H/A/E consultations '
-        'are available under the ordinary rules. You are not limited to one correction gap. '
-        'You may request a fresh final assessment later; no candidate gains qualification from this return. '
-        'The instance, original calls, consumed budgets and permissions remain unchanged. Reconcile unknown calls; never replay them. '
+        'You choose direction and methods and are not limited to this gap; H/A/E consultation and a later final '
+        'assessment remain available. No candidate gains qualification from this return. '
         +instruction)
 
 
@@ -285,8 +291,7 @@ def delivery_reassessment(instruction):
 def pre_delivery_assessment(instruction, *, ordinary_request=False):
     context=('This is the independent assessment before delivery, requested by an earlier assessment. '
         if ordinary_request else 'This is the independent assessment before delivery. ')
-    return (context+'Use delivery_selection for action choices and decision_request. '
-        'It grants no new authorisation or budget. '+instruction)
+    return (context+'Use delivery_selection for action choices and decision_request. '+instruction)
 
 
 def worker_assessment(step, instruction, *, ending, control_outcome):
@@ -311,18 +316,12 @@ def worker_assessment(step, instruction, *, ending, control_outcome):
 
 def worker_handoff(step, instruction):
     request=(' The previous W\'s request: '+instruction) if instruction else ''
-    return ('You are continuing research that a previous W started. The original objective and constraints still apply. '
-        'Start from the compact task and lineage view, including lineage.research_preview when it is provided. '
-        'It carries the previous W\'s understanding and where it applies, the counterevidence and open questions, '
-        'and its suggested next step if it left one.'+request+' '
-        f'Then read inputs/parents/{step:03d}/conclusion.json in full: it is the previous W\'s complete final output, '
-        'and the preview is a shortened view of it. Open the other lineage views only where a decision needs them. '
-        'Once you have enough, continue the work; you do not need to restate the '
-        'history or hand off again. '
-        'You decide whether to continue, revise or stop the previous direction. Keep the original evidence, the '
-        'unfinished questions, the candidates, the materials and the mechanism history. Budgets and opportunities '
-        'already consumed stay consumed, and the original permissions are unchanged. '
-        'The previous W\'s sealed output was not reviewed by A, and a sealed stage does not mean a mechanism is finished.')
+    return ('You are continuing research that a previous W started. Start from lineage.research_preview when it is '
+        'provided: the previous W\'s understanding, counterevidence, open questions and suggested next step.'+request+' '
+        f'Then read inputs/parents/{step:03d}/conclusion.json in full: it is the previous W\'s complete final output. '
+        'You decide whether to continue, revise or stop the previous direction, and need not restate the history or '
+        'hand off again. Keep its evidence, unfinished questions, candidates, materials and mechanism history. '
+        'Its sealed output was not reviewed by A, and a sealed stage does not mean a mechanism is finished.')
 
 
 def final_report():
@@ -380,7 +379,7 @@ def unavailable_advice(requester_step, *, role, advice_step):
     return (f'Continue your original work from inputs/parents/{requester_step:03d}/conclusion.json. '
         f'The {role} consultation you asked for at step {advice_step} could not be completed after bounded recovery, '
         'so there is no advice or conclusion from it. Continue from your own retained evidence and unfinished questions. '
-        'Direction, methods and allocation stay yours. The original permissions, materials and consumed budgets are unchanged.')
+        'Direction, methods and allocation stay yours.')
 
 
 def correction_reconsideration(reason, step):

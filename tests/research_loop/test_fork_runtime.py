@@ -1,5 +1,6 @@
 """Fork accounting and frozen recovery validation; no model or solver runs."""
 import copy
+import json
 import shutil
 from pathlib import Path
 
@@ -274,3 +275,41 @@ def test_local_job_enumeration_refuses_ambiguous_namespace(tmp_path, name):
     c.write(root / 'jobs' / name, {'step': 200, 'role': 'H'})
     with pytest.raises(ValueError, match='namespace'):
         fork_runtime.local_steps(root)
+
+
+def test_current_fork_projects_the_selected_current_task_without_host_root(tmp_path):
+    parent = high_source(tmp_path)
+    root = tmp_path / 'child'
+    allowance = dict(max_tokens=100, max_seconds=20, max_steps=2)
+    preview = fork_service.preview(parent, 200, root, budget=allowance)
+    fork_service.create(parent, 200, root, budget=allowance,
+        expected_preview_id=preview['preview_id'], operation_id='current-task-view')
+    fork_runtime.bootstrap(root)
+    job = fork_runtime.build_selected_job(root, 200)
+    selected = c.read(c.workspace(parent, 200) / 'science-task.json')
+    task = c.read(c.workspace(root, 200) / 'science-task.json')
+    assert job['task_view_version'] == c.TASK_VIEW_VERSION == 3
+    assert 'public_root' not in task and 'public_root' not in selected
+    assert str(parent) not in json.dumps(task) and str(root) not in json.dumps(task)
+    # Only fork-authorized overrides differ from the selected current original.
+    assert {key: value for key, value in task.items() if key not in {'user_guidance', 'execution_authority',
+        'source_restrictions'}} == {key: value for key, value in selected.items()
+            if key not in {'user_guidance', 'execution_authority', 'source_restrictions'}}
+    from scidiscovery.research_loop import shared_input_views
+    shared_input_views.validate_task_from_facts(job, task)
+    fork_runtime.validate_selected_job(root, c.workspace(root, 200), job)
+
+
+@pytest.mark.parametrize('field', ['job', 'source'])
+def test_fork_view_diagnoses_unsupported_selected_task_before_projection(field):
+    job = dict(role='H', task_view_version=c.TASK_VIEW_VERSION)
+    selected = dict(job=dict(job), science_task=dict(role='H'))
+    if field == 'job':
+        job['task_view_version'] = 2
+    else:
+        selected['job'].pop('task_view_version')
+    with pytest.raises(ValueError, match='Unsupported frozen scientific task view version'):
+        fork_runtime._selected_science_view(job, selected=selected, policy={}, qualified=[])
+    selected = dict(job=dict(job, task_view_version=3), science_task=dict(role='H', public_root='/private/host'))
+    with pytest.raises(ValueError, match='host task root'):
+        fork_runtime._selected_science_view(dict(job, task_view_version=3), selected=selected, policy={}, qualified=[])

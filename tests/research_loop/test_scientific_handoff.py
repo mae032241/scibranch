@@ -263,3 +263,58 @@ def test_a_authored_artifacts_reach_previous_a_index_with_overflow_page(scene):
     assert selected_paths(successor) == [selected]
     material = next(row for row in successor['direct_materials'] if row['path'] == selected)
     assert originals.material_path(scene, material).read_text() == 'A_AUTHORED_32'
+
+
+def test_worker_prompt_keeps_assigned_returns_evidence_and_overflow_page_reachable(scene):
+    import json
+    from scidiscovery.research_loop import accepted_budget, accepted_prefix, native
+    finish(scene, 1, 'H', [], action='experiment', search_choice=plan(), text='H names the decisive comparator.')
+    finish(scene, 2, 'W', [1], files={'w.py': 'W_IMPLEMENTATION'}, mechanism_findings=PENDING_FINDINGS)
+    finish(scene, 3, 'A', [1, 2], files={f'a{i:02d}.md': f'A_AUTHORED_{i}' for i in range(34)},
+        text='A flags one unresolved control.')
+    job = c.build_job(scene, 4, 'W', [1, 2, 3])
+    task = c.read(c.workspace(scene, 4) / 'science-task.json')
+    shared_input_views.validate_task_from_facts(job, task)
+    prompt, instruction, _ = native.render_scientific_request(job, task, {}, backend_name='codex',
+        instruction_transport='developer')
+    brief = json.loads(next(line.removeprefix('Task: ') for line in prompt.splitlines() if line.startswith('Task: ')))
+    assert str(scene) not in prompt + instruction and 'public_root' not in prompt
+    by_path = {row['conclusion']: row for row in brief['parents']}
+    # The assigned A return carries its authored result with whole limitations,
+    # once, beside W's own exact originals.
+    assert by_path['inputs/parents/003/conclusion.json']['scientific_result'] == 'A flags one unresolved control.'
+    assert prompt.count('A flags one unresolved control.') == 1
+    assert all(row['limitations'] for row in brief['parents'])
+    # Deduplicated navigation keeps one exact node index whose overflow page stays readable.
+    indexes = brief['lineage']['indexes']
+    assert len(set(indexes.values())) == len(indexes) and 'relationships' not in brief['lineage']
+    prefix = accepted_budget.read(scene)['prefix']
+    public = accepted_prefix.visibility(scene, prefix)
+    index_path = public / Path(indexes['nodes']).relative_to('inputs/history')
+    index = c.read(index_path)
+    assert index['step'] == 3 and index['implementations_omitted_count'] == 2
+    overflow = c.read(index_path.parent / index['implementations_next_page'])['implementations']
+    assert overflow[0]['id'] == 'A003-I033'
+    assert index_path.parent.joinpath(overflow[0]['path']).read_text() == 'A_AUTHORED_32'
+    assert not {'configured_delivery', 'formal_review_capability'} & brief.keys()
+
+
+def test_consultation_prompt_states_the_exact_question_once_and_keeps_frozen_binding(scene):
+    import json
+    from scidiscovery.research_loop import native
+    original_worker(scene)
+    question = 'Which retained counterevidence changes the unfinished fixture question?'
+    finish(scene, 3, 'W', [1, 2], stage_intent='extract', consultation_question=question)
+    job = consultation(scene, 3, 4)
+    task = c.read(c.workspace(scene, 4) / 'science-task.json')
+    assert task['consultation']['question'] == question == job['consultation_question']
+    assert task['consultation']['requester'] == 'inputs/parents/003/conclusion.json'
+    shared_input_views.validate_task_from_facts(job, task)
+    prompt, instruction, _ = native.render_scientific_request(job, task, {}, backend_name='codex',
+        instruction_transport='developer')
+    assert prompt.count(question) == 1
+    brief = json.loads(next(line.removeprefix('Task: ') for line in prompt.splitlines() if line.startswith('Task: ')))
+    requester = next(row for row in brief['parents'] if row['conclusion'] == 'inputs/parents/003/conclusion.json')
+    assert requester['role'] == 'W' and requester['scientific_result']
+    assert not {'configured_delivery', 'formal_review_capability', 'experiment_execution'} & brief.keys()
+    assert 'candidates' not in brief['lineage'] and 'unfinished_plan' not in brief['lineage'].get('mechanisms', {})

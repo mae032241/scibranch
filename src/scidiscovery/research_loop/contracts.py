@@ -28,7 +28,7 @@ from . import atomic_files
 from . import guidance, delivery_review
 HANDOFF_PROTOCOL = CURRENT
 AUDIT_PROJECTION_VERSION = 1
-TASK_VIEW_VERSION = 2
+TASK_VIEW_VERSION = 3
 ACTIONS = {
     'H': ('experiment', 'analyze', 'extract', 'wait'),
     'A': ('continue_w', 'revise_h', 'extract', 'wait', 'finish', 'deliver'),
@@ -48,6 +48,30 @@ IMPLEMENTATION_REUSE = (
     'implementation_selection: null keeps resolved inputs; [] clears; exact ID lists replace. '
     'Selection is atomic: any unresolved ID refuses the whole selection.')
 STAGE_INTENT_HEADER = 'stage_intent says what happens after this response:\n'
+# The same text for every ordinary W task. A Codex developer instruction carries
+# it once per thread; the per-task stage_response remains the binding copy.
+RESEARCH_MEMORY_RULE = (
+    'At handoff, consultation or conclusion, save a complete working summary with key findings and conditional '
+    'negatives in optional research_memory; a successor reads it first. It replaces the prior snapshot; '
+    'omitted/null keeps it. Shape: '
+    '{question,candidates?:[{candidate,data,evaluation,evidence:[{ref,relation:supports|opposes|unknown,note}],'
+    'failure_condition,open_question,limitations:[]}],'
+    'clues?:[{observed_fact?,applicability?,limited_negative?,open_question?,evidence:[{ref,relation,note}]}],'
+    'next_step?:{action,reason}}. Omitted candidates/clues=[]; each clue needs a fact, negative or question '
+    'and nonempty evidence; a negative also needs applicability. '
+    'Evidence ref accepts the returned retained path for a managed output (output_dir plus the name when shown), '
+    'an exact artifacts/ or experiments/ output, a listed I ID, or an assigned inputs/ file; '
+    'unavailable, ambiguous or wrong-source refs reject the complete evidence row. '
+    'Keep newly authored scripts and summaries a successor needs under artifacts/; other work/ paths are '
+    'local scratch. The framework carries those originals to successors. '
+    'When assigned, read accepted full memory at /candidate_memory in lineage.indexes.research.')
+MECHANISM_NAMING_RULE = (
+    'A new declare/merge mechanism_ref is the mechanism_identity prefix, an ASCII letter, then only ASCII letters, '
+    'digits, underscore or hyphen. Reuse an existing exact ID for revise/retire/resume; merge requires explicit exact '
+    'predecessors. IDs and predecessors are never filled in or renamed for you.')
+# Role-wide W rules, carried once by the instruction channel of every W request.
+W_STANDING_RULES = ('Standing W rules. research_memory, whenever stage_response offers it: '+RESEARCH_MEMORY_RULE
+    +'\nMechanism IDs, whenever mechanism_identity is given: '+MECHANISM_NAMING_RULE)
 
 
 ROLE_INSTRUCTIONS = guidance.ADVISORY_WORKER_FIRST
@@ -429,30 +453,19 @@ def response_instructions(job):
             +'decision=final A before delivery. '
             +('revise_h/review/extract' if ordinary_research else 'revise_h/review')
             +' require a nonblank consultation_question. Replies return as advice.\n'
-            +implementation_guidance(job)+'\n'
-            'At handoff, consultation or conclusion, save a complete working summary with key findings and conditional '
-            'negatives in optional research_memory; a successor reads it first. It replaces the prior snapshot; '
-            'omitted/null keeps it. Shape: '
-            '{question,candidates?:[{candidate,data,evaluation,evidence:[{ref,relation:supports|opposes|unknown,note}],'
-            'failure_condition,open_question,limitations:[]}],'
-            'clues?:[{observed_fact?,applicability?,limited_negative?,open_question?,evidence:[{ref,relation,note}]}],'
-            'next_step?:{action,reason}}. Omitted candidates/clues=[]; each clue needs a fact, negative or question '
-            'and nonempty evidence; a negative also needs applicability. '
-            'Evidence ref accepts the returned retained path for a managed output (output_dir plus the name when shown), '
-            'an exact artifacts/ or experiments/ output, a listed I ID, or an assigned inputs/ file; '
-            'unavailable, ambiguous or wrong-source refs reject the complete evidence row. '
-            'Keep newly authored scripts and summaries a successor needs under artifacts/; other work/ paths are '
-            'local scratch. The framework carries those originals to successors. '
-            'When assigned, read accepted full memory at /candidate_memory in lineage.indexes.research.\n'
+            +implementation_guidance(job)+'\n'+RESEARCH_MEMORY_RULE+'\n'
             'Continuation context: '+(context if isinstance(context,str) else json.dumps(context,ensure_ascii=False,separators=(',',':'))
                 if job.get('worker_fragment_policy') else 'unavailable')
-            +'. Original usage and permissions remain bound to this task.'
+            +'.'
             +(' For decision or abandoning a direction, state the preferred candidate and intended use and decisive '
                 'comparisons with conditions and metrics. Preserve the strongest unresolved clue with exact '
                 'evidence; use its concrete gap as the consultation_question when asking direction advice.' if ordinary_research else ''))
         from . import worker_research
         if worker_research.applicable(job):
-            fields['mechanism_identity']=worker_research.identity_instructions(job)
+            prefix=f'w{job["step"]:03d}.'
+            # The naming rule itself is role-wide: MECHANISM_NAMING_RULE.
+            fields['mechanism_identity']=('New declare/merge mechanism_ref prefix: '+prefix
+                +' then an ASCII letter (for example '+prefix+'m1 or '+prefix+'control_test).')
     scoped=delivery_review.binding(job)
     if scoped is not None and scoped['kind']=='delivery_review':
         fields['delivery_selection']=('deliver accepts one exact existing candidate: give candidate_recommendation as its ID string and your rationale. '
@@ -481,8 +494,7 @@ def response_instructions(job):
             'Address only the requesting A\'s decision_request with one bounded focused check and report against its exact criterion; '
             'you choose methods within the existing authorisation. '
             'No H/A/E consultation or new search: leave search_plan null or omitted.\n'
-            'implementation_selection: null keeps the current inputs, [] clears them, and a list of IDs selects those. '
-            'The original budgets still apply, and a call whose outcome is unknown must be reconciled, not rerun.')
+            'implementation_selection: null keeps the current inputs, [] clears them, and a list of IDs selects those.')
     if guidance.advisory_assessment(job):
         fields.pop('delivery_selection',None)
     return fields
@@ -637,6 +649,16 @@ def _parent_view(job, ref, *, source=None, limitation_bytes=1024):
         fields=()
         if view['role']=='W' and job['role']=='A':
             fields=(('summary',384),('scientific_result',1536))
+        elif (view['role']=='W' and job['role'] in {'H','E'} and job.get('purpose')=='worker_consultation'
+                and ref['path']==f'inputs/parents/{(job.get("evidence_return") or {}).get("step",0):03d}/conclusion.json'):
+            # The requester's own conclusion frames the exact consultation question.
+            fields=(('scientific_result',1536),)
+        elif (view['role']=='A' and job['role']=='A' and delivery_review.scope(job)=='delivery_review'):
+            # A final reassessment carries the prior final A request and result.
+            fields=(('scientific_result',1536),)
+            view['next_action']=payload.get('next_action')
+            if payload.get('decision_request') is not None:
+                view['decision_request']=copy.deepcopy(payload['decision_request'])
         elif job['role']=='W' and view['role'] in {'H','A','E'}:
             advice_step=(job.get('worker_continuation') or {}).get('advice_step')
             delivery_advice=False
@@ -661,6 +683,10 @@ def _parent_view(job, ref, *, source=None, limitation_bytes=1024):
                 if delivery_advice:
                     view['next_action']=payload['next_action']
                     view['decision_request']=copy.deepcopy(payload['decision_request'])
+            elif advice_step is None and delivery_review.scope(job) is None:
+                # An assigned H/A/E return reaches W with its authored result.
+                # A bound advice relation above is the only advice text shown once.
+                fields=(('scientific_result',1536),)
         for key,capacity in fields:
             text=payload.get(key)
             if isinstance(text,str):
@@ -1030,6 +1056,19 @@ def _assessment_original(handoff, *, sources):
     return dict(path=prior['original'], source=str(raw), size_bytes=seal['raw_ref']['size_bytes'], kind='scientific_original')
 
 
+def require_task_view_version(job):
+    """Diagnose an unsupported frozen non-review task before any consumer or model starts.
+
+    Sealed historical originals stay readable by their original identity; a
+    replay builds a new current task from them instead of running this record.
+    """
+    if job.get('formal_review'):return
+    version=job.get('task_view_version')
+    if type(version) is not int or version!=TASK_VIEW_VERSION:
+        raise ValueError(f'Unsupported frozen scientific task view version {version!r}: this runtime runs only '
+            f'version {TASK_VIEW_VERSION}. The frozen record is unchanged; build a new task from its sealed originals.')
+
+
 def _role_lineage(job, parents=()):
     """Select role material from the same frozen view; indexes retain all facts."""
     import copy
@@ -1102,27 +1141,42 @@ def _compact_model_view(value):
     return result
 
 
-def _task_execution_facts(value):
-    """Shorten disposable task navigation without changing accepted evidence."""
+def _task_execution_facts(value, *, final=False):
+    """Keep unresolved calls and diagnostics; completed history stays at its index.
+
+    Counts, scope, coverage, omissions and the index locator are recomputed by
+    with_rows, so excluded completed rows remain explicitly accounted for.
+    """
     if not isinstance(value,dict):return copy.deepcopy(value)
     from . import execution_facts
     rows=value.get('calls')
     if not isinstance(rows,list):return copy.deepcopy(value)
-    def routine(row):
-        if not isinstance(row,dict) or row.get('status')!='known_success':return False
+    def completed(row):
+        if not isinstance(row,dict) or row.get('status') not in {'known_success','known_failed'}:return False
         # Missing/invalid science and process diagnoses still need exact-call
         # attention even when the process itself succeeded.
         if row.get('public_error') or row.get('scientific_result')!='available':return False
-        navigation=row.get('navigation') or {}
-        if not isinstance(navigation,dict):return False
-        if (row.get('result_access')=='directly_readable' or any(navigation.values())
-                or row.get('output_dir') or row.get('outputs')):return False
-        return True
-    retained=[row for row in rows if not routine(row)]
-    if len(retained)==len(rows):return copy.deepcopy(value)
-    # with_rows retains counts, scope, public index pointers, unknown coverage
-    # and unresolved identities, and accounts for the excluded success rows.
-    return copy.deepcopy(execution_facts.with_rows(value,retained))
+        if row.get('native_state') not in (None,'succeeded'):return False
+        # A known failure stays visible to research roles; final A reads it from the index.
+        return row['status']=='known_success' or final
+    retained=[row for row in rows if not completed(row)]
+    value=copy.deepcopy(value if len(retained)==len(rows) else execution_facts.with_rows(value,retained))
+    calls=[]
+    for row in value['calls']:
+        if isinstance(row,dict) and row.get('status') in {'known_success','known_failed'}:
+            # A terminal diagnostic keeps identity, node, basis and cause; its
+            # code version and locators stay in the exact indexed original.
+            row={key:item for key,item in row.items() if key not in {'selected_code','native_attempt'}
+                and not (key=='native_state' and item=='succeeded')
+                and not (key=='navigation_availability' and item=='unavailable')
+                and not (key=='result_access' and item=='not_directly_readable')}
+        calls.append(row)
+    value['calls']=calls
+    value.pop('version',None)  # Producer format marker; scope and cutoff stay with the facts.
+    if value.get('unresolved_calls')==0:
+        for key in ('unresolved_shown','unresolved_omitted','unresolved_id_access'):
+            value.pop(key,None)
+    return value
 
 
 def _task_research_notes(value):
@@ -1139,40 +1193,215 @@ def _task_research_notes(value):
     return copy.deepcopy(value)
 
 
-def _compact_task_view(job, view):
-    """Project only supplied public facts; never acquire originals here."""
-    view=copy.deepcopy(view)
-    view.pop('public_root',None)
-    capability=view.get('formal_review_capability')
-    if isinstance(capability,dict) and capability.get('choices') is None:
-        view.pop('formal_review_capability')
-    capability=view.get('audit_capability')
-    if isinstance(capability,dict) and capability.get('available') is False:
-        view.pop('audit_capability')
-    comparison=view.get('delivery_comparison')
-    if isinstance(comparison,dict) and comparison.get('rows')==[]:
-        view.pop('delivery_comparison')
-    closeout=view.get('closeout')
-    if isinstance(closeout,dict) and isinstance(closeout.get('comparison'),dict) and closeout['comparison'].get('rows')==[]:
-        closeout.pop('comparison')
-    lineage=view.get('lineage')
-    candidates=lineage.get('candidates') if isinstance(lineage,dict) else None
-    nominations=candidates.get('nominations') if isinstance(candidates,dict) else None
-    if (isinstance(nominations,dict) and nominations.get('distinct_candidate_count')==0
-            and not any(nominations.get(key) for key in ('representatives','extras','gaps',
-                'pending_mechanisms','diagnostics'))):
-        candidates.pop('nominations')
-    if isinstance(lineage,dict):view['lineage']=_compact_model_view(lineage)
-    if job.get('role')=='A':
-        for key in ('experiment_execution','managed_execution_wait'):
-            view.pop(key,None)
-    if 'execution_facts' in view:
-        view['execution_facts']=_compact_model_view(_task_execution_facts(view['execution_facts']))
-    if 'research_notes' in view:
-        notes=_task_research_notes(view['research_notes'])
-        if notes is None:view.pop('research_notes')
-        else:view['research_notes']=_compact_model_view(notes)
-    return view
+_TASK_RULE_KEYS = ('implementation_reuse','role_contract','final_response','breadth_response','delivery_selection',
+    'closeout_response','stage_response','mechanism_identity')
+# Keys added by the first-request brief from the same frozen producer values.
+_TASK_BRIEF_KEYS = ('objective_text','objective_original','global_update_texts')
+_TASK_COMMON_KEYS = ('role','question','global','parents','lineage','execution_facts','research_notes',
+    'reading_order','user_guidance','supervision_request','execution_authority','engineering_repair',
+    'repair_observation','control_request','control_diagnostics','input_selection_status',
+    'reused_implementations','project','outputs','scratch',*_TASK_RULE_KEYS,*_TASK_BRIEF_KEYS)
+
+
+def _task_scenario(job):
+    """Interpret existing frozen task flags; no new control state."""
+    if job.get('purpose')=='worker_consultation':return 'consultation'
+    role=job.get('role')
+    if role=='A' and (job.get('purpose')=='closeout' or job.get('final_only') or job.get('final_report')
+            or delivery_review.scope(job)=='delivery_review'):
+        return 'final'
+    return {'W':'worker','A':'assessment'}.get(role,'ordinary')
+
+
+def _review_action_allowed(job):
+    """formal_review is projected only when this role's frozen schema offers it."""
+    if job.get('role')!='A':return False
+    if 'handoff_protocol' not in job:return True  # Sparse projection input: keep supplied capability facts.
+    schema=result_schema(job['role'],job['handoff_protocol'],'selection' in job,**response_options(job))
+    return 'formal_review' in ((schema['properties'].get('next_action') or {}).get('enum') or ())
+
+
+def public_source_restrictions(job, value):
+    """Restriction facts without the repeated boundary prose; None omits the field."""
+    if not isinstance(value,dict):return None
+    result={key:copy.deepcopy(item) for key,item in value.items() if key!='scope'}
+    if (_task_scenario(job) in {'consultation','final'} or job.get('role') in {'H','E'}) and \
+            result.get('restriction') in {'unknown','clear'}:
+        return None  # No restriction applies to this role's scientific answer.
+    return result
+
+
+def _task_parent(row, *, question=''):
+    if not isinstance(row,dict):return row
+    row={key:copy.deepcopy(item) for key,item in row.items() if key!='history_alias'}
+    request=row.get('decision_request')
+    if (isinstance(request,dict) and question and all(isinstance(request.get(key),str) and request[key] in question
+            for key in ('question','change_criterion'))):
+        # The frozen question already quotes this request verbatim; keep its kind.
+        row['decision_request']=dict(decision=request.get('decision'),text_in='question')
+    if (isinstance(row.get('summary'),str) and row['summary']==row.get('scientific_result')
+            and not row.get('summary_truncated') and not row.get('scientific_result_truncated')):
+        row.pop('summary')
+    return _compact_model_view(row)
+
+
+def _task_lineage(job, lineage, *, scenario, parent_paths, parent_limitations, authored_parents, rendered=False):
+    """Whitelisted lineage navigation: one entry per original, role-needed state only."""
+    if not isinstance(lineage,dict):return lineage
+    value=copy.deepcopy(lineage)
+    for key in ('relationships','access'):
+        value.pop(key,None)  # Declared graph counts and generic access prose are index facts.
+    indexes=value.get('indexes')
+    nodes=indexes.get('nodes') if isinstance(indexes,dict) else None
+    if isinstance(indexes,dict) and (rendered or scenario=='final'):
+        # The prompt follows one node index; the frozen task keeps named aliases
+        # for planners and existing locator consumers.
+        deduplicated={}
+        for key,path in indexes.items():
+            if path is None or key!='nodes' and path==nodes:continue
+            if key not in deduplicated:deduplicated[key]=path
+        value['indexes']=deduplicated
+    mechanisms=value.get('mechanisms')
+    if isinstance(mechanisms,dict):
+        breadth=mechanisms.get('index')
+        catalog=mechanisms.get('catalog')
+        if isinstance(catalog,dict) and rendered:
+            # The frozen catalog keeps its locator for task-file consumers.
+            catalog={key:item for key,item in catalog.items()
+                if key!='count' and not (key=='path' and catalog.get('path')==breadth)}
+            if not catalog.get('max_ordinal'):catalog=None
+            if catalog:mechanisms['catalog']=catalog
+            else:mechanisms.pop('catalog')
+        if mechanisms.get('availability')=='unavailable' and not mechanisms.get('count'):
+            mechanisms.pop('index',None)
+        if mechanisms.get('focus') is None:mechanisms.pop('focus',None)
+        plan=mechanisms.get('unfinished_plan')
+        if scenario in {'final','consultation','worker'}:
+            # Queue/planning detail belongs to H and ordinary A planning.
+            mechanisms.pop('unfinished_plan',None)
+            if scenario!='worker':mechanisms.pop('overview',None);mechanisms.pop('overview_omitted_count',None)
+        elif isinstance(plan,dict) and nodes is not None and plan.get('index')==nodes:
+            plan.pop('index')
+    candidates=value.get('candidates')
+    if isinstance(candidates,dict):
+        candidates.pop('scope',None)
+        if job.get('role')!='A':candidates.pop('selection_protocol',None)
+        if candidates.get('candidate_count')==candidates.get('count'):candidates.pop('candidate_count',None)
+        if nodes is not None and candidates.get('index')==nodes:candidates.pop('index')
+        for key in ('current_candidate','current','a_recommended','historical_a_recommendation',
+                'actual_submission','actual','observed_actual_submission'):
+            if key in candidates and candidates[key] is None:candidates.pop(key)
+        nominations=candidates.get('nominations')
+        if (isinstance(nominations,dict) and nominations.get('distinct_candidate_count') in (0,None)
+                and not nominations.get('preview_in_index')
+                and not any(nominations.get(key) for key in ('representatives','extras','gaps',
+                    'pending_mechanisms','diagnostics'))):
+            candidates.pop('nominations')
+        if isinstance(candidates.get('nominations'),dict) and job.get('role')!='A':
+            candidates['nominations'].pop('scope',None)  # A selects across nominations; others navigate.
+        if scenario=='consultation':value.pop('candidates')
+    preview=value.get('research_preview')
+    if isinstance(preview,dict):
+        source=preview.get('source') if isinstance(preview.get('source'),dict) else {}
+        step=source.get('source_step')
+        diagnosed=any(preview.get(key) for key in ('update_diagnostics','diagnostics'))
+        if (scenario=='final' and type(step) is int and not diagnosed
+                and f'inputs/parents/{step:03d}/conclusion.json' in parent_paths):
+            value.pop('research_preview')  # The same reviewed W conclusion is a direct parent.
+        else:
+            # memory_source stays: the renderer omits it when it names the same original.
+            preview.pop('interpretation',None)
+            for key in ('update_source','scientific_summary','current_understanding','question','next_step'):
+                if key in preview and preview[key] is None:preview.pop(key)
+            if (scenario=='worker' and type(step) is int and preview.get('limitations')
+                    and parent_limitations.get(f'inputs/parents/{step:03d}/conclusion.json')==preview['limitations']):
+                preview.pop('limitations')  # The same W's whole caveats are shown on its parent row.
+                preview['limitations_in']=f'inputs/parents/{step:03d}/conclusion.json'
+    recent=value.get('recent')
+    if isinstance(recent,list):
+        # An excerpt of a parent whose authored result is already shown is the same original.
+        value['recent']=[row for row in recent if not (isinstance(row,dict) and row.get('original') in authored_parents)]
+    if scenario=='final':
+        value.pop('implementation_options',None);value.pop('implementation_options_omitted_count',None)
+    return _compact_model_view(value)
+
+
+def _whitelist_task_view(job, view, *, select_keys=True):
+    """Role/scenario whitelist over already supplied public facts; never acquires originals.
+
+    The task producer selects keys. A renderer passes select_keys=False: the
+    frozen task was already selected, so only the same value rules apply.
+
+    Kept semantics: unknown coverage, null balances, explicit zero counts used as
+    call facts, nonzero omissions, binding fields (global.updates, parents,
+    consultation, assessment_handoff) and unresolved call reconciliation.
+    """
+    scenario=_task_scenario(job)
+    role=job.get('role')
+    allowed=set(_TASK_COMMON_KEYS)
+    if scenario=='consultation':allowed.add('consultation')
+    if role=='A':
+        allowed|={'assessment_handoff','closeout','candidate_audit','delivery_comparison','audit_capability',
+            'formal_review_capability','formal_review_feedback','configured_delivery','source_restrictions'}
+    elif role=='W':
+        allowed|={'candidate_nomination_policy','candidate_nomination_mechanisms','experiment_execution',
+            'managed_execution_wait','source_restrictions'}
+    elif role in {'H','E'}:
+        allowed.add('source_restrictions')
+        if role=='H' and scenario!='consultation':allowed.add('experiment_execution')
+    if role is None or not select_keys:
+        allowed=set(view)  # Value rules only.
+    consultation=view.get('consultation') if isinstance(view.get('consultation'),dict) else {}
+    asked=consultation.get('question')
+    if (not select_keys and isinstance(asked,str) and asked and isinstance(view.get('question'),str)
+            and asked in view['question']):
+        # The frozen task keeps both texts; the prompt states the exact question once.
+        view=dict(view,question=view['question'].replace(asked,'(consultation.question)',1))
+    parent_rows=[row for row in view.get('parents',[]) if isinstance(row,dict)]
+    parent_paths={row.get('conclusion') for row in parent_rows}
+    authored_parents={row.get('conclusion') for row in parent_rows
+        if any(isinstance(row.get(key),str) for key in ('summary','scientific_result'))}
+    parent_limitations={row.get('conclusion'):row.get('limitations') for row in parent_rows
+        if not row.get('limitations_omitted_count')}
+    question=view.get('question') if isinstance(view.get('question'),str) else ''
+    result={}
+    for key,value in view.items():
+        if key not in allowed or key=='public_root':continue
+        value=copy.deepcopy(value)
+        if key=='formal_review_capability':
+            if not isinstance(value,dict) or value.get('choices') is None or not _review_action_allowed(job):continue
+        elif key=='formal_review_feedback':
+            if not value or not _review_action_allowed(job):continue
+        elif key=='audit_capability':
+            if isinstance(value,dict) and value.get('available') is False:continue
+        elif key=='configured_delivery':
+            if not isinstance(value,dict) or value.get('configured') is not True:continue
+        elif key=='source_restrictions':
+            value=public_source_restrictions(job,value)
+            if value is None:continue
+        elif key=='delivery_comparison':
+            if isinstance(value,dict) and value.get('rows')==[]:continue
+        elif key=='closeout':
+            if isinstance(value,dict) and isinstance(value.get('comparison'),dict) and value['comparison'].get('rows')==[]:
+                value.pop('comparison')
+        elif key=='input_selection_status':
+            if value=='applied':continue  # Only a non-applied selection changes the task.
+        elif key=='parents' and isinstance(value,list) and not select_keys:
+            # The frozen rows stay exact for binding consumers; the prompt omits aliases and zeros.
+            value=[_task_parent(row,question=question) for row in value]
+        elif key=='lineage':
+            value=_task_lineage(job,value,scenario=scenario,parent_paths=parent_paths,
+                parent_limitations=parent_limitations,authored_parents=authored_parents,rendered=not select_keys)
+        elif key=='execution_facts':
+            value=_compact_model_view(_task_execution_facts(value,final=scenario=='final'))
+        elif key=='research_notes':
+            value=_task_research_notes(value)
+            if value is None:continue
+            value=_compact_model_view(value)
+        elif key in {'control_diagnostics','reused_implementations'} and not value:
+            continue
+        result[key]=value
+    return result
 
 
 def science_view(job, root=None):
@@ -1227,15 +1456,15 @@ def _validate_worker_consultation(job, requester):
 
 
 def consultation_view(job):
-    """Project the existing purpose and exact return binding, without new state."""
+    """Project the existing purpose and exact return binding, without new state.
+
+    Advice/extraction scope is stated once by the role guidance and question.
+    """
     if job.get('purpose')!='worker_consultation':return None
     return dict(purpose='worker_consultation',
         question=job['consultation_question'],
         requester=f'inputs/parents/{job["evidence_return"]["step"]:03d}/conclusion.json',
-        return_role='W',scope=('Find the evidence for W\'s exact question and return it to the requesting W, with the original '
-            'materials and a statement of what is missing. This is not a scientific decision.' if job['role']=='E' else
-            'Give advice on W\'s exact question. It can be wrong; W judges it and continues its own research. '
-            'This is not a formal review verdict.'))
+        return_role='W')
 
 
 def _science_view(job, root, *, parent_sources, policy, qualified_materials, execution_fact_view):
@@ -1290,11 +1519,6 @@ def _science_view(job, root, *, parent_sources, policy, qualified_materials, exe
     priorities={
         'H':('W','A','E','H'), 'W':('W','H','A','E'),
         'A':('W','E','H','A'), 'E':('A','H','W','E')}
-    reading={
-        'H':"Answer W's question; open the linked observations and prior suggestions that bear on it.",
-        'W':'Use the objective, current question and lineage.research_preview; follow its exact originals only for missing decision details.',
-        'A':"Inspect the decisive evidence originals, then assess W's claims and limitations independently. Recheck observations only where this decision depends on them.",
-        'E':"Answer the requester's exact question from the named evidence originals; report missing evidence."}
     parents=[_parent_view(job,ref,source=parent_sources[int(Path(ref['path']).parts[2])] if root is not None else None,
         limitation_bytes=1024//max(1,len(job['direct_refs']))) for ref in job['direct_refs']]
     order=priorities[job['role']]
@@ -1335,7 +1559,6 @@ def _science_view(job, root, *, parent_sources, policy, qualified_materials, exe
         **(dict(assessment_handoff=job['assessment_handoff']) if 'assessment_handoff' in job else {}),
         'global': dict(objective='inputs/global/objective.md',
                        updates=[row['path'] for row in job['global_materials'][1:]]),
-        'public_root': job['public_root'],
         **(dict(project=dict(base_root=job['project']['base_root'],
             editable=job['project']['editable'], scratch=job['project']['scratch'], outputs=job['project']['outputs'],
             base_view='Whole base directory is readonly, including untracked and ignored files; root .git is masked. Declared editable, scratch and output directories receive explicit task mounts.',
@@ -1348,14 +1571,9 @@ def _science_view(job, root, *, parent_sources, policy, qualified_materials, exe
            if job.get('project') is not None else {}),
         **(dict(configured_delivery=job['configured_delivery']) if 'configured_delivery' in job else {}),
         'parents': parents,
-        **(dict(execution_facts=execution_fact_view if job.get('task_view_version')==TASK_VIEW_VERSION else
-            _compact_model_view(execution_fact_view)) if execution_fact_view is not None else {}),
+        **(dict(execution_facts=execution_fact_view) if execution_fact_view is not None else {}),
         **(dict(research_notes=job['history']['research_notes'])
            if job.get('history',{}).get('research_notes') is not None else {}),
-        'reading_order':reading[job['role']]
-            +' Use lineage.indexes and next_page for omitted history; aliases of one conclusion are the same source. '
-            'Open only assigned inputs and reuse unchanged evidence already read in this session. '
-            'Historical call originals can be read even when the current client cannot query them.',
         'reused_implementations':[dict(label=row['label'],path=row['material']['path']) for row in job.get('selected_inputs',[])],
         'lineage': _role_lineage(job,parents),
         'input_selection_status': job['input_selection_status'], 'control_diagnostics': job['control_diagnostics'],
@@ -1374,16 +1592,12 @@ def _science_view(job, root, *, parent_sources, policy, qualified_materials, exe
             if 'managed_execution_wait' in job else {}),
         'outputs': 'artifacts/', 'scratch': 'work/',
     }.items() if value}
-    if job.get('task_view_version')==TASK_VIEW_VERSION:
-        indexes=(view.get('lineage') or {}).get('indexes',{})
-        research_navigation=' Follow lineage.indexes.research for retained research.' if indexes.get('research') else ''
-        view['reading_order']=reading[job['role']]+research_navigation+(
-            ' Follow lineage.indexes/next_page for omitted history; aliases name the same original. '
-            'Use only assigned inputs; reuse unchanged evidence already read in this session. '
-            'Historical originals remain readable without client query support.')
+    indexes=(view.get('lineage') or {}).get('indexes',{})
+    view['reading_order']=(('Retained research: lineage.indexes.research. ' if indexes.get('research') else '')
+        +'Omitted history: lineage.indexes and next_page; aliases name one original, readable without client query support.')
     from . import candidate_refs
     view=candidate_refs.public_fields(view,candidate_refs.for_job(job))
-    return _compact_task_view(job,view) if job.get('task_view_version')==TASK_VIEW_VERSION else view
+    return _whitelist_task_view(job,view)
 
 
 @dataclass

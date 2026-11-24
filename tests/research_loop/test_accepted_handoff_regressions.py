@@ -159,15 +159,19 @@ def test_key_artifact_navigation_uses_exact_nominations_and_validated_evidence_o
     from scidiscovery.research_loop import research_memory
     summary=accepted_search.empty()
     summary['current_candidate']=dict(candidate_id='accepted-candidate')
-    artifacts=[dict(id=f'W001-I{number:03d}',path=f'artifacts/{number}.txt',size_bytes=number)
-        for number in range(1,5)]
+    paths=['artifacts/experiments/a/artifacts/1.txt','artifacts/experiments/b/artifacts/2.txt',
+        'artifacts/experiments/c/artifacts/3.txt','artifacts/notes.md']
+    artifacts=[dict(id=f'W001-I{number:03d}',path=path,size_bytes=number,label=Path(path).name)
+        for number,path in enumerate(paths,1)]
     rows={accepted_search.key('candidate','accepted-candidate'):dict(
         observation=dict(id='accepted-candidate'),binding=dict(implementation_id='W001-I001'))}
     memory=research_memory.project(dict(question='Exact evidence only',clues=[
         dict(observed_fact='Accepted evidence',evidence=[dict(ref='accepted-alias',relation='supports',note='Exact original')]),
         dict(observed_fact='Unqualified evidence',evidence=[dict(ref='unaccepted-alias',relation='supports',note='Unavailable')]),
-        dict(observed_fact='Candidate W001-I004 is the best result',evidence=None)]),
-        candidates={},references={'accepted-alias':'inputs/history/nodes/owner/001/artifacts/2.txt'},source={})
-    selected=accepted_prefix._key_implementations(artifacts,rows=rows,summary=summary,retained_memory=memory,
+        dict(observed_fact='Candidate W001-I003 is the best result',evidence=None)]),
+        candidates={},references={'accepted-alias':'inputs/history/nodes/owner/001/'+paths[1]},source={})
+    visible,omitted=accepted_prefix._key_implementations(artifacts,rows=rows,summary=summary,retained_memory=memory,
         base='nodes/owner/001')
-    assert selected==artifacts[:2]
+    # Nominated and validated-evidence experiment outputs plus authored files are
+    # listed; an experiment output named only in unvalidated text is not.
+    assert visible==[artifacts[0],artifacts[1],artifacts[3]] and omitted==[]

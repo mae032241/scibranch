@@ -23,26 +23,32 @@ def backend(name):
 
 
 @pytest.mark.parametrize('role',['H','W','A','E'])
-def test_task_view_version_binds_public_root_omission_and_legacy_original(tmp_path,role):
-    root=prepare(tmp_path,None,research_strategy_version=3)
+def test_current_task_view_binds_inputs_without_host_paths_and_diagnoses_old_versions(tmp_path,role):
+    private=tmp_path/'private-host-marker-5d1c';private.mkdir()
+    root=prepare(private,None,research_strategy_version=3)
     job=c.build_job(root,1,role,[])
     work=c.workspace(root,1);task=c.read(work/'science-task.json')
-    assert job['task_view_version']==c.TASK_VIEW_VERSION==2
+    assert job['task_view_version']==c.TASK_VIEW_VERSION==3
     assert job['worker_view_version']==1
     assert job['public_root']==c.settings(root)['public_root']
-    assert 'public_root' not in task
     assert c._validate_task_view(root,work,job)==task
+    brief=native._direct_task_brief(job,task)
+    prompt,instruction,_=native.render_scientific_request(job,task,{},backend_name='codex',
+        instruction_transport='developer')
+    for text in ((work/'science-task.json').read_text(),json.dumps(brief),prompt,instruction):
+        assert 'private-host-marker-5d1c' not in text and str(private) not in text
+    assert task['global']==dict(objective='inputs/global/objective.md',updates=[])
     with pytest.raises(ValueError,match='input binding'):
         shared_input_views.validate_task_from_facts(job,dict(task,public_root=job['public_root']))
-    legacy=dict(job);legacy.pop('task_view_version')
-    original_task=dict(task,public_root=job['public_root'])
-    c.write(work/'science-task.json',original_task)
     frozen=(work/'science-task.json').read_bytes()
-    assert c._validate_task_view(root,work,legacy)==original_task
-    with pytest.raises(ValueError,match='input binding'):
-        shared_input_views.validate_task_from_facts(legacy,dict(original_task,public_root='different'))
-    brief=native._direct_task_brief(legacy,original_task)
-    assert 'public_root' not in brief
+    for version in (None,2,True):
+        old=dict(job)
+        if version is None:old.pop('task_view_version')
+        else:old['task_view_version']=version
+        with pytest.raises(ValueError,match='Unsupported frozen scientific task view version'):
+            shared_input_views.validate_task_from_facts(old,task)
+        with pytest.raises(ValueError,match='Unsupported frozen scientific task view version'):
+            c._validate_task_view(root,work,old)
     assert (work/'science-task.json').read_bytes()==frozen
     if role=='A':
         assert 'experiment_execution' not in task
@@ -51,14 +57,16 @@ def test_task_view_version_binds_public_root_omission_and_legacy_original(tmp_pa
         assert 'formal_review_capability' not in task
 
 
-def test_task_projection_retains_exact_decisive_call_facts_and_note_uncertainty():
+def test_task_projection_retains_unresolved_and_diagnosed_calls_and_note_uncertainty():
     rows=[dict(call_id=call,status=status,observation_basis='accepted_terminal',
-        scientific_result='available',selected_code=None) for call,status in (
-            ('routine','known_success'),('readable','known_success'),
-            ('failed','known_failed'),('uncertain','unknown'))]
+        scientific_result=science,selected_code=None) for call,status,science in (
+            ('routine','known_success','available'),('readable','known_success','available'),
+            ('invalid','known_success','invalid'),('failed','known_failed','available'),
+            ('uncertain','unknown','available'))]
     rows[-1]['public_error']=dict(code='terminal_evidence_missing',diagnostic='Reconcile this same call')
     facts=execution_facts.render(facts=rows,scope=dict(kind='accepted_sources',node='current'),
-        public_refs={'readable':dict(result=['inputs/parents/001/experiments/readable/outputs/result.txt'])},
+        public_refs={'readable':dict(result=['inputs/parents/001/experiments/readable/outputs/result.txt']),
+            'uncertain':dict(reconcile=['inputs/history/001/calls/uncertain.json'])},
         coverage='accepted_scope')
     facts['navigation']=['inputs/history/001/index.json']
     notes=dict(version=1,scope=dict(kind='accepted_sources',node='current'),note_count=0,
@@ -71,20 +79,27 @@ def test_task_projection_retains_exact_decisive_call_facts_and_note_uncertainty(
         lineage=dict(candidates=dict(nominations=dict(distinct_candidate_count=0,
             representatives=[],extras=[],gaps=[],pending_mechanisms=[],diagnostics=[]))))
     original=json.loads(json.dumps(task))
-    projected=c._compact_task_view(dict(role='W'),task)
-    shown=projected['execution_facts']
-    assert [row['call_id'] for row in shown['calls']]==['readable','failed','uncertain']
-    for actual,expected in zip(shown['calls'],facts['calls'][1:]):
-        assert actual==c._compact_model_view(expected)
-    assert shown['observed_calls']==4 and shown['omitted_rows']==1
-    assert shown['status_counts']['known_success']==2
-    assert shown['navigation']==facts['navigation']
-    assert not set(projected)&{'research_notes','formal_review_capability','audit_capability','delivery_comparison'}
-    assert 'nominations' not in projected.get('lineage',{}).get('candidates',{})
+    for role,final in (('W',False),('A',True)):
+        job=dict(role=role,step=2)
+        if final:job.update(final_only=True)
+        projected=c._whitelist_task_view(job,task)
+        shown=projected['execution_facts']
+        # Completed history stays at its exact index; diagnosed and unknown
+        # calls keep their exact IDs, causes and same-call reconciliation.
+        expected=['invalid','uncertain'] if final else ['invalid','failed','uncertain']
+        assert [row['call_id'] for row in shown['calls']]==expected
+        uncertain=shown['calls'][-1]
+        assert uncertain==c._compact_model_view(facts['calls'][-1])
+        assert uncertain['navigation']['reconcile']==['inputs/history/001/calls/uncertain.json']
+        assert shown['observed_calls']==5 and shown['omitted_rows']==5-len(expected)
+        assert shown['status_counts']['known_success']==3 and shown['unresolved_calls']==1
+        assert shown['navigation']==facts['navigation'] and shown['coverage']=='accepted_scope'
+        assert not set(projected)&{'research_notes','formal_review_capability','audit_capability','delivery_comparison'}
+        assert 'nominations' not in projected.get('lineage',{}).get('candidates',{})
     assert task==original
     unknown=dict(notes,coverage='partial',revision_coverage='partial',unavailable_note_count=1,
         unavailable_notes=[dict(note_id='N1',diagnostic='research_note_original_unavailable')])
-    retained=c._compact_task_view(dict(role='W'),dict(research_notes=unknown))['research_notes']
+    retained=c._whitelist_task_view(dict(role='W'),dict(research_notes=unknown))['research_notes']
     assert retained['coverage']=='partial' and retained['unavailable_note_count']==1
     assert retained['unavailable_notes']==unknown['unavailable_notes']
 
@@ -202,7 +217,7 @@ def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backen
     assert json.dumps(task['parents'][0]['summary'],ensure_ascii=False) in prompt
     assert task['parents'][0]['scientific_result']
     assert task['parents'][0]['conclusion'] in prompt
-    assert 'Inspect the decisive evidence originals' in prompt
+    assert 'Omitted history: lineage.indexes' in prompt
     assert guidance.purpose(first)=='delivery_review'
     assert 'evidence_return' not in task
     assert {'scientific_result','limitations'}<=set(schema['required'])
@@ -210,6 +225,13 @@ def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backen
     assert guidance.DELIVERY_JUDGMENT not in task['role_contract']
     assert guidance.DELIVERY_JUDGMENT not in prompt+instruction
     assert task['role_contract']==first['role_purpose_instruction']
+    # Final A whitelist: the reviewed W conclusion is the direct parent, so its
+    # duplicate preview, unusable capabilities and generic graph prose are omitted.
+    assert task['parents'][0]['limitations'] and 'research_preview' not in task['lineage']
+    assert not {'configured_delivery','formal_review_capability','audit_capability','source_restrictions',
+        'public_root'}&task.keys()
+    assert not {'relationships','access','implementation_options'}&task['lineage'].keys()
+    assert task['lineage']['indexes']['nodes'] and len(set(task['lineage']['indexes'].values()))==len(task['lineage']['indexes'])
     originals={path:path.read_bytes() for path in (root/'jobs/002.json',c.workspace(root,2)/'science-task.json')}
     assert reviewed(root,2,1,0)==first
     assert all(path.read_bytes()==data for path,data in originals.items())
@@ -253,7 +275,7 @@ def test_delivery_return_packet_binds_exact_request_and_current_correction(tmp_p
     assert advice['next_action']==source['next_action']
     assert advice['scientific_result_truncated'] is True
     assert advice['limitations']==source['limitations']
-    assert advice['limitations_omitted_count']==0
+    assert advice.get('limitations_omitted_count',0)==0
     binding=job['worker_continuation']
     assert (binding['version'],binding['requester_step'],binding['advice_step'])==(1,1,2)
     intent=dict(context_mode='same_context' if same_context else 'new_context',
@@ -278,9 +300,10 @@ def test_delivery_return_packet_binds_exact_request_and_current_correction(tmp_p
     assert pane['decision_request']==source['decision_request']
     assert pane['conclusion']==advice['conclusion']
     assert pane['artifacts']==advice['artifacts']
-    execution=json.loads(next(line.removeprefix('Execution: ') for line in prompt.splitlines()
-        if line.startswith('Execution: ')).split(' Refer to calls',1)[0])
+    execution,_=json.JSONDecoder().raw_decode(next(line.removeprefix('Execution: ') for line in prompt.splitlines()
+        if line.startswith('Execution: ')))
     assert execution['frozen_mechanisms']==[]
+    assert prompt.count('no frozen mechanism for new execution')==1
     assert set(schema['properties']['stage_intent']['enum'])=={'continue','handoff','decision'}
     assert schema['properties']['search_plan']==dict(type='null')
 
@@ -386,7 +409,10 @@ def test_retained_worker_packet_transports_only_current_stage_rule_delta(tmp_pat
     original=path.read_bytes()
     prompt,_,schema=native.render_scientific_request(job,task,{},backend_name=backend_name,
         instruction_transport='prompt')
-    assert prompt.count('stage_response: '+delta)==1
+    # The role-wide memory rule travels once in the standing W rules; the
+    # task-specific remainder of the delta is the appended stage rule.
+    assert prompt.count(c.RESEARCH_MEMORY_RULE)==1
+    assert prompt.count('stage_response: '+delta.replace(c.RESEARCH_MEMORY_RULE+'\n',''))==1
     assert prefix not in prompt
     assert schema==c.result_schema(job['role'],job['handoff_protocol'],False,**c.response_options(job))
     assert task==c.read(path)
@@ -501,3 +527,20 @@ def test_scoped_notice_survives_actual_staged_stdlib_hook(tmp_path,scope,used,ex
     value=json.loads(result.stdout)
     assert value['hookSpecificOutput']['additionalContext']==alert['text']
     assert budget_notice.hook_output(tmp_path,1) is None
+
+
+def test_final_reassessment_parent_carries_prior_final_request_and_result():
+    request=dict(decision='candidate',question='Does the bounded check close the gap?',
+        change_criterion='The retained check meets the original tolerance.')
+    prior=dict(step=2,role='A',research_strategy_version=3,evidence_return=delivery_review.make('delivery_review',1,0))
+    ref=dict(path='inputs/parents/002/conclusion.json',size_bytes=1)
+    source=dict(facts=dict(job=prior),public=dict(scientific_result='Prior final assessment',
+        limitations=['Retained caveat'],next_action='continue_w',decision_request=request),
+        member=dict(navigation=dict(path='nodes/fixture/002/index.json')))
+    job=dict(step=4,role='A',research_strategy_version=3,direct_refs=[ref],direct_entry_points=[],
+        evidence_return=delivery_review.make('delivery_review',3,1))
+    view=c._parent_view(job,ref,source=source)
+    assert view['scientific_result']=='Prior final assessment' and view['next_action']=='continue_w'
+    assert view['decision_request']==request and view['limitations']==['Retained caveat']
+    ordinary=c._parent_view(dict(job,evidence_return=None),ref,source=source)
+    assert 'decision_request' not in ordinary and 'scientific_result' not in ordinary

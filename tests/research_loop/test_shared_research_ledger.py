@@ -69,18 +69,20 @@ def test_current_research_index_links_complete_accepted_original(tmp_path):
     assert (public/(work/source['original']).relative_to(logical_history)).stat().st_mode & 0o222 == 0
 
 
-@pytest.mark.parametrize('version',[None,c.TASK_VIEW_VERSION])
-def test_task_view_marker_selects_matching_producer_and_input_contract(tmp_path,version):
+@pytest.mark.parametrize('version',[None,2,c.TASK_VIEW_VERSION])
+def test_task_view_marker_selects_current_producer_and_diagnoses_unsupported_versions(tmp_path,version):
     root=scene(tmp_path)
     job=c.build_job(root,1,'H',[])
     assert job['task_view_version']==c.TASK_VIEW_VERSION
+    task=c.science_view(job,root)
+    assert 'public_root' not in task
     if version is None:job.pop('task_view_version')
     else:job['task_view_version']=version
-    task=c.science_view(job,root)
-    shared_input_views.validate_task_from_facts(job,task)
-    assert ('public_root' in task)==(version is None)
-    if version is None:
-        assert task['public_root']==job['public_root']
+    if version==c.TASK_VIEW_VERSION:
+        shared_input_views.validate_task_from_facts(job,task)
+    else:
+        with pytest.raises(ValueError,match='Unsupported frozen scientific task view version'):
+            shared_input_views.validate_task_from_facts(job,dict(task,public_root=job['public_root']))
 
 
 @pytest.mark.parametrize('role',['H','W','A','E'])
@@ -94,21 +96,27 @@ def test_accepted_recent_excerpt_is_explicit_and_complete_original_is_readable_f
     work=c.workspace(root,2)
     view=c.read(work/'science-task.json')
     assert len((json.dumps(view['lineage'],ensure_ascii=False,indent=2)+'\n').encode())<=history.MAX_BRIEF_BYTES
-    recent=view['lineage']['recent']
-    assert len(recent)==1
-    excerpt=recent[0]
-    assert excerpt['summary']=='a'+'科学视图🙂'*23+'科学视图'
-    assert len(excerpt['summary'].encode())<=384 and excerpt['summary_truncated']
-    assert all(len(text.encode())<=160 for text in excerpt['limitations'])
-    assert excerpt['limitations']==['a'+'约束🙂'*15+'约束','a'+'来源🙂'*15+'来源']
-    assert excerpt['limitations_truncated'] and excerpt['limitations_omitted_count']==3
+    parent=view['parents'][0]
     public=accepted_prefix.visibility(root,accepted_prefix.for_job(job))
     logical_history=work/'inputs/history'
     research=c.read(public/(work/view['lineage']['indexes']['research']).relative_to(logical_history))
-    # The same producer publishes the compact default and research excerpts.
     source=research['latest_h']
-    for field in ('summary','summary_truncated','limitations','limitations_truncated','limitations_omitted_count'):
-        assert excerpt[field]==source[field]
+    if role=='W':
+        # W receives the assigned H return itself; the same-node excerpt is not repeated.
+        assert parent['scientific_result']==original and 'recent' not in view['lineage']
+        assert parent['limitations']
+    else:
+        recent=view['lineage']['recent']
+        assert len(recent)==1
+        excerpt=recent[0]
+        assert excerpt['summary']=='a'+'科学视图🙂'*23+'科学视图'
+        assert len(excerpt['summary'].encode())<=384 and excerpt['summary_truncated']
+        assert all(len(text.encode())<=160 for text in excerpt['limitations'])
+        assert excerpt['limitations']==['a'+'约束🙂'*15+'约束','a'+'来源🙂'*15+'来源']
+        assert excerpt['limitations_truncated'] and excerpt['limitations_omitted_count']==3
+        # The same producer publishes the compact default and research excerpts.
+        for field in ('summary','summary_truncated','limitations','limitations_truncated','limitations_omitted_count'):
+            assert excerpt[field]==source[field]
     for field in ('science','original'):
         complete=c.read(public/(work/source[field]).relative_to(logical_history))
         assert complete['summary']==summary and complete['limitations']==limitations

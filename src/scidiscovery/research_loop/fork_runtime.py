@@ -261,9 +261,13 @@ def selected_science_view(root, job):
 
 def _selected_science_view(job, *, selected, policy, qualified):
     from . import contracts, user_guidance
+    # The selected original and this child share one current task contract;
+    # an unsupported frozen source is diagnosed before any child task exists.
+    contracts.require_task_view_version(job)
+    contracts.require_task_view_version(selected['job'])
     view = copy.deepcopy(selected['science_task'])
-    if job.get('task_view_version') != contracts.TASK_VIEW_VERSION:
-        view['public_root'] = job['public_root']
+    if not job.get('formal_review') and 'public_root' in view:
+        raise ValueError('Fork scientific original exposes a host task root')
     view.pop('user_guidance', None)
     view.update(user_guidance.public(job))
     view.pop('execution_authority', None)
@@ -274,7 +278,10 @@ def _selected_science_view(job, *, selected, policy, qualified):
             qualified_materials_omitted_count=max(0, len(job.get('execution_qualifications', [])) - 3),
             instruction='Choose scientific materials through the existing selection. Control binds exact review and execution identities; ordinary pass text grants nothing. Decisions alone do not dispatch or add budget.')
     if 'source_restrictions' in job:
-        view['source_restrictions'] = job['source_restrictions']
+        view.pop('source_restrictions', None)
+        restrictions = contracts.public_source_restrictions(job, job['source_restrictions'])
+        if restrictions is not None:
+            view['source_restrictions'] = restrictions
     return view
 
 
