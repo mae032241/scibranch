@@ -1,5 +1,6 @@
 """Pure live declaration admission; no backend, model or solver execution."""
 import copy
+import json
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -254,6 +255,39 @@ def test_bridge_and_cli_accept_exact_reference_and_keep_research_mutually_exclus
     assert parser.parse_args(['run','--script','code/main.py','--mechanism','w001.m1']).mechanism=='w001.m1'
     with pytest.raises(experiments.CallerError):parser.parse_args([
         'run','--script','code/main.py','--mechanism','w001.m1','--research','work/research.json'])
+
+
+def test_run_help_research_json_examples_follow_real_admission_schema(tmp_path,capsys):
+    from scidiscovery.research_loop import experiments, worker_execution_bridge as bridge
+    assert bridge.main(['--submission-directory',str(tmp_path),'help','run'])==0
+    output=capsys.readouterr().out
+    assert len(output.encode('utf-8'))<6500
+    response=json.loads(output)
+    assert response['status']=='help'
+    help=response['research_file']
+    assert help==experiments.cli_help('research-declare')['research_file']
+    assert 'research_file' not in experiments.cli_help('query')
+    assert help['path']=='work/research.json' and 'never inline JSON' in help['format']
+    # Round-trip the same authored objects a cold Worker receives in CLI help.
+    example=help['example'];rows={row['action']:row for row in help['declaration_rows']}
+    selected=config(tmp_path);initial=research.initial(selected)
+    state,original=research.prepare(selected,initial,example)
+    state,revised=research.prepare(selected,state,dict(example,declarations=[rows['revise']]))
+    assert revised['research_binding']['question']!=original['research_binding']['question']
+    question=help['question_update']
+    question['experiment_question']['question']='What should the next experiment learn?'
+    state,updated=research.prepare(selected,state,question)
+    assert updated['research_binding']['question']==revised['research_binding']['question']
+    assert updated['research_binding']['experiment_question']==question['experiment_question']
+    retired=research.declare(selected,state,dict(declarations=[rows['retire']]))
+    assert retired['mechanisms']['w001.m1']['status']=='retired'
+    state=research.declare(selected,retired,dict(declarations=[rows['resume']]))
+    assert state['mechanisms']['w001.m1']['status']=='active'
+    state,_=research.prepare(selected,state,batch('w001.m2'))
+    state,merged=research.prepare(selected,state,dict(example,declarations=[rows['merge']],mechanism_ref='w001.merged'))
+    assert merged['research_binding']['predecessors']==['w001.m1','w001.m2']
+    assert all(state['mechanisms'][ref]['status']=='retired' for ref in merged['research_binding']['predecessors'])
+    assert not Path(selected['record_dir']).exists()
 
 
 def test_rename_requires_explicit_revision_and_retired_requires_resume(tmp_path):

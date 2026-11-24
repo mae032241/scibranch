@@ -185,7 +185,9 @@ def test_fresh_worker_with_bound_seed_offers_exact_choices_without_registration_
     assert '--mechanism <mechanism_ref>' in prompt
     assert '--mechanism w001.control' not in prompt and '--mechanism w003.alternative' not in prompt
     assert 'Example JSON' not in prompt and 'w005.baseline' not in prompt
-    assert 'Register a new mechanism' in prompt and 'revise a question' in prompt
+    assert 'Register a new mechanism' in prompt and 'revise a mechanism or experiment question' in prompt
+    assert prompt.count('exp help run')==1 and 'merge mechanisms' in prompt
+    assert '"declarations"' not in prompt and '"predecessors"' not in prompt
     assert '--research work/research.json' in prompt
     assert 'w002.retired' not in prompt
 

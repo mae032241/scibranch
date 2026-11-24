@@ -2686,8 +2686,35 @@ def cli_help(command=None):
     if command is not None:
         if command not in commands.choices:raise CallerError('Choose an existing command with exp help.')
         parser=commands.choices[command]
-    return dict(status='help',usage=parser.format_help(),
+    result=dict(status='help',usage=parser.format_help(),
         note='Write ordinary science files, then use the declared command. Control retains originals; never repeat an unknown call.')
+    if command in {'run','research-declare'}:
+        question=dict(question='<what this experiment should learn>',change_criterion='<what result changes your next step>')
+        result['research_file']=dict(
+            path='work/research.json',
+            format='Write ordinary JSON to this file; --research takes its path, never inline JSON. '
+                'run requires mechanism_ref and experiment_question with nonempty question/change_criterion strings; '
+                'declarations defaults to []. Run: exp run --script code/<entry> --research work/research.json. '
+                'Declarations alone use exp research-declare --research work/research.json.',
+            identity='New declare/merge IDs use the current W prefix wNNN. followed by an ASCII letter, '
+                'then ASCII letters, digits, underscore or hyphen. Examples below use W001; replace the prefix '
+                'for the current W. revise/retire/resume use existing exact refs. merge retires its nonempty, distinct '
+                'existing predecessors. The run mechanism_ref must be active after declarations.',
+            example=dict(declarations=[dict(action='declare',mechanism_ref='w001.m1',question='<mechanism question>')],
+                mechanism_ref='w001.m1',experiment_question=question),
+            question_update=dict(mechanism_ref='w001.m1',experiment_question=question),
+            questions='question_update changes only the experiment question; declaration question describes the mechanism. '
+                'Changing mechanism question requires revise and clears its saved experiment question unless replaced.',
+            declaration_rows=[
+                dict(action='revise',mechanism_ref='w001.m1',question='<revised mechanism question>'),
+                dict(action='merge',mechanism_ref='w001.merged',question='<combined mechanism question>',
+                    predecessors=['w001.m1','w001.m2']),
+                dict(action='retire',mechanism_ref='w001.m1'),dict(action='resume',mechanism_ref='w001.m1')],
+            rows='Put these rows in declarations; run must also select the resulting active mechanism_ref and experiment_question. '
+                'declare/revise/merge require question. Optional exploration is boolean (defaults false for those actions); '
+                'predecessors is a list (prior value preserved if omitted). Rows may include experiment_question. '
+                'Use each mechanism_ref at most once per declarations list.')
+    return result
 
 
 def main(argv=None):

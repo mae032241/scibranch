@@ -635,8 +635,9 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
                     prompt+=(' Frozen mechanism choices: '
                         +json.dumps(dict(refs=refs,omitted_count=active_count-len(refs)),ensure_ascii=False,separators=(',',':'))
                         +'. Choose an exact ref with `exp run --script code/<entry> --mechanism <mechanism_ref>`; '
-                        'execution checks its current state. Register a new mechanism or revise a question in '
-                        'work/research.json, then run `exp run --script code/<entry> --research work/research.json`.')
+                        'execution checks its current state. Register a new mechanism, revise a mechanism or experiment '
+                        'question, or merge mechanisms via work/research.json; `exp help run` gives the JSON format. '
+                        'Then run `exp run --script code/<entry> --research work/research.json`.')
                 else:
                     ref=f'w{job["step"]:03d}.baseline'
                     example=dict(declarations=[dict(action='declare',mechanism_ref=ref,question='<mechanism question>')],
@@ -646,7 +647,7 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
                         'For a new mechanism, write work/research.json and run '
                         '`exp run --script code/<entry> --research work/research.json`. Example JSON: '
                         +json.dumps(example,separators=(',',':'))
-                        +' To revise the question, pass --research with the same '
+                        +' To change only the experiment question, pass --research with the same '
                         'mechanism_ref and experiment_question.')
             if bounded_client and not same_context:
                 prompt+=' Group ready edits and validation in one shell call before running the experiment.'
