@@ -85,14 +85,13 @@ async def _await_boottime(awaitable, cutoff):
         raise
 
 
+# Shared task facts belong here; the native W execution pane supplies the CLI tutorial.
 _TASK_NAVIGATION_COMMON = ("Absolute task paths refer to the original scientific container. "
-    "The host public files are exact originals named in this navigation. "
-    "Use the existing experiment interface with --script code/<entry> and optional arguments "
-    "to execute authored code in the original runtime. Its cwd is separate scratch work/; "
-    "read original public materials by their absolute container paths, and keep intermediate "
-    "code and outputs in scratch. Frozen authored sibling files are in the entry's code directory. "
-    "The existing optional artifacts/result.json protocol declares retained observations and files. "
-    "Do not modify final task artifact paths during experiments; final confirmed delivery publishes them. ")
+    "The host public files are the named originals. "
+    "Experiments run in a separate scratch work/ directory. Keep intermediate code and outputs there. "
+    "Frozen authored siblings are in the entry's code directory. "
+    "The optional artifacts/result.json declares retained observations and files. "
+    "Leave final task artifact paths untouched during experiments. Confirmed delivery publishes them. ")
 
 
 # Immutable declarations pair each original transport shape with its authored navigation.

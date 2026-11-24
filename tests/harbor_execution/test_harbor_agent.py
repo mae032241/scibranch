@@ -74,6 +74,17 @@ def test_unconfirmed_cleanup_never_exports(entry, tmp_path):
         entry.confirmed_artifact(status, tmp_path)
 
 
+def test_task_navigation_retains_harbor_facts_without_duplicate_cli_tutorial(entry):
+    for profile in entry._TASK_PROFILES:
+        navigation = entry.task_navigation(profile)
+        for fact in ("original scientific container", "host public files", "scratch work/",
+                     "entry's code directory", "optional artifacts/result.json",
+                     "final task artifact paths untouched during experiments", "Confirmed delivery"):
+            assert fact in navigation, profile
+        assert "--script code/<entry>" not in navigation, profile
+        assert "Use the existing experiment interface" not in navigation, profile
+
+
 def test_template_keeps_frozen_first_trial_profile_and_budget(entry, tmp_path):
     bindings = dict(INSTANCE_ROOT=str(tmp_path / "instance"), OBJECTIVE=str(tmp_path / "objective"),
         PUBLIC_ROOT=str(tmp_path / "public"), NAVIGATION=str(tmp_path / "navigation"),
