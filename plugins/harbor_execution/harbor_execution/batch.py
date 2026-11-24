@@ -148,6 +148,11 @@ def load_plan(path):
     document['run_root'] = str(run_root)
     jobs, names = [], set()
     for case in document['cases']:
+        if 'worker_guidance' in case:
+            if mode != 'framework':
+                raise ValueError('worker_guidance requires framework mode')
+            from .harbor_agent import validate_worker_guidance
+            validate_worker_guidance(case['worker_guidance'])
         name = case['trial_name']
         if not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,47}', name) or name in names:
             raise ValueError('each trial requires a unique safe short name')
@@ -183,6 +188,8 @@ def load_plan(path):
                 kwargs=dict(config_template=template_path, config_template_text=template, task_profile=case['id'],
                     scid_argv=scid_argv, max_seconds=budget['max_seconds'], poll_seconds=5,
                     closeout_seconds=closeout_reservation(budget['max_seconds'])))
+            if 'worker_guidance' in case:
+                agent['kwargs']['worker_guidance'] = case['worker_guidance']
         config = TrialConfig.model_validate(dict(task=dict(path=str(task_path)),
             trial_name=name, trials_dir=str(case_root / 'trials'),
             agent=dict(**agent, model_name=profile['model'], skip_model_parsing=True,

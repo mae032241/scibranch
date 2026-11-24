@@ -8,7 +8,9 @@ import os
 from pathlib import Path
 import sys
 import time
+import tomllib
 import types
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -83,6 +85,65 @@ def test_task_navigation_retains_harbor_facts_without_duplicate_cli_tutorial(ent
             assert fact in navigation, profile
         assert "--script code/<entry>" not in navigation, profile
         assert "Use the existing experiment interface" not in navigation, profile
+
+
+@pytest.mark.parametrize('guidance,refused', [(None, False), ('Wait for the original call.\nKeep its identity.', False),
+    ('--wait-seconds 0\nKeep the original call identity.', False), ('Explicit W advice', True)])
+def test_worker_guidance_uses_existing_cli_after_prepare_before_run(
+        entry, monkeypatch, tmp_path, guidance, refused):
+    import scidiscovery.research_loop.generic_delivery as generic_delivery
+    monkeypatch.setattr(generic_delivery, 'descriptor', lambda path: {'target': {'directory': str(path)}})
+    agent = entry.SciDiscoveryHarborAgent(logs_dir=tmp_path/'logs', config_template=TEMPLATE,
+        scid_argv=['original-cli'], worker_guidance=guidance)
+    agent.binding = dict(container_id='a'*64, docker_argv=['docker'], environment={}, user='0')
+    calls, rendered = [], {}
+    class RunReached(Exception):
+        pass
+    async def command(argv, **kwargs):
+        calls.append(argv)
+        assert kwargs['env'] == agent._host_env
+        assert 0 < kwargs['timeout'] <= 60
+        if argv[1] == 'config-check':
+            rendered.update(tomllib.loads(Path(argv[-1]).read_text()))
+        elif argv[1] == 'prepare':
+            (agent.private_root/'instance').mkdir()
+        elif argv[1] == 'guidance-submit':
+            assert (agent.private_root/'instance').is_dir()
+            assert kwargs['output'] == agent.private_root/'worker-guidance.log'
+            if refused:
+                raise RuntimeError('existing guidance admission refused')
+        else:
+            raise AssertionError(argv)
+        return ''
+    async def spawn(*argv, **kwargs):
+        calls.append(['run'])
+        assert argv[-4:] == ('original-cli', 'run', '--root', str(agent.private_root/'instance'))
+        raise RunReached
+    async def download(source, destination):
+        Path(destination).write_bytes(b'public original')
+    monkeypatch.setattr(entry, '_command', command)
+    monkeypatch.setattr(entry.asyncio, 'create_subprocess_exec', spawn)
+    monkeypatch.setattr(agent, '_cleanup', AsyncMock())
+    expected = RuntimeError if refused else RunReached
+    with pytest.raises(expected):
+        asyncio.run(agent.run('original objective', types.SimpleNamespace(download_file=download),
+            types.SimpleNamespace()))
+    verbs = [argv[1] if len(argv) > 1 else argv[0] for argv in calls]
+    assert verbs == ['config-check', 'prepare'] + (['guidance-submit'] if guidance else []) + (
+        [] if refused else ['run'])
+    if guidance:
+        assert calls[2] == ['original-cli', 'guidance-submit', '--root', str(agent.private_root/'instance'),
+            '--target', 'W', '--scope', 'research', '--text=' + guidance]
+    assert rendered['research']['user_updates'] == [str(agent.private_root/'navigation.md')]
+    assert (agent.private_root/'objective.md').read_text() == 'original objective'
+
+
+@pytest.mark.parametrize('guidance', ['', ' \n', 4, 'bad\x00text'])
+def test_agent_refuses_invalid_worker_guidance_before_private_root(entry, tmp_path, guidance):
+    logs = tmp_path/'logs'
+    with pytest.raises(ValueError, match='worker_guidance'):
+        entry.SciDiscoveryHarborAgent(logs_dir=logs, config_template=TEMPLATE, worker_guidance=guidance)
+    assert not logs.exists()
 
 
 def test_template_keeps_frozen_first_trial_profile_and_budget(entry, tmp_path):

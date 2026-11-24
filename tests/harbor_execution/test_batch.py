@@ -204,6 +204,7 @@ def test_plan_uses_maintained_two_mode_dependencies_and_original_resources(batch
     config = jobs[0]['config']
     assert config.agent.import_path.startswith('harbor_execution.')
     assert config.agent.kwargs['max_seconds'] == 1800
+    assert 'worker_guidance' not in config.agent.kwargs
     assert config.environment.override_cpus is None and config.environment.env == {}
     assert [role['original_config']['cpus'] for role in jobs[0]['roles'].values()] == [2, 1]
     assert all(role['declared_config'] == role['original_config'] for role in jobs[0]['roles'].values())
@@ -218,6 +219,48 @@ def test_plan_uses_maintained_two_mode_dependencies_and_original_resources(batch
         assert jobs[0]['framework_contract']['runtime_total_seconds'] == 1800
         assert config.agent.kwargs['config_template_text'] == template.read_text()
         assert jobs[0]['framework_contract']['permissions']['effective'] == document['profile']['native_permissions']
+    batch.Trial.create.assert_not_awaited()
+
+
+def test_framework_plan_binds_explicit_worker_guidance_text(batch, tmp_path, capsys):
+    path, _ = _document(tmp_path)
+    original = json.loads(path.read_text())
+    guidance = 'Wait for the original experiment.\nKeep its call identity.'
+    original['cases'][0]['worker_guidance'] = guidance
+    path.write_text(json.dumps(original))
+    _, jobs = batch.load_plan(path)
+    config = jobs[0]['config']
+    assert config.agent.kwargs['worker_guidance'] == guidance
+    original['cases'][0]['worker_guidance'] = 'later mutation'
+    path.write_text(json.dumps(original))
+    assert config.agent.kwargs['worker_guidance'] == guidance
+    original['cases'][0]['worker_guidance'] = guidance
+    path.write_text(json.dumps(original))
+    assert asyncio.run(batch.main(['--config', str(path), '--plan'])) == 0
+    planned = json.loads(capsys.readouterr().out)
+    assert planned['jobs'][0]['config']['agent']['kwargs']['worker_guidance'] == guidance
+    batch.Trial.create.assert_not_awaited()
+
+
+@pytest.mark.parametrize('guidance', [None, '', ' \n', 12, {}, 'bad\x00text'])
+def test_framework_plan_rejects_invalid_worker_guidance(batch, tmp_path, guidance):
+    path, _ = _document(tmp_path)
+    original = json.loads(path.read_text())
+    original['cases'][0]['worker_guidance'] = guidance
+    path.write_text(json.dumps(original))
+    with pytest.raises(ValueError, match='worker_guidance'):
+        batch.load_plan(path)
+    batch.Trial.create.assert_not_awaited()
+
+
+@pytest.mark.parametrize('guidance', ['explicit advice', None])
+def test_native_plan_refuses_worker_guidance(batch, tmp_path, guidance):
+    path, _ = _document(tmp_path, 'native')
+    original = json.loads(path.read_text())
+    original['cases'][0]['worker_guidance'] = guidance
+    path.write_text(json.dumps(original))
+    with pytest.raises(ValueError, match='worker_guidance requires framework mode'):
+        batch.load_plan(path)
     batch.Trial.create.assert_not_awaited()
 
 

@@ -283,6 +283,21 @@ and their original `native_version`. Framework permissions remain the explicit
 `workspace-write`, network false, web disabled and subagents false declaration. This migration
 does not make the entry an arbitrary-backend or arbitrary-task launcher.
 
+For a framework A/B batch, the default synchronous group needs only global
+`NAVIGATION`: the blocking tool already gives W its usage instructions, so a
+duplicate wait-mode update can be omitted. For an asynchronous group, put its
+approved early-return instructions in the case's optional nonempty
+`worker_guidance` text, for example
+`"worker_guidance": "Use --wait-seconds 0 for the approved asynchronous calls; retain each original call identity."`.
+The asynchronous group's existing `same_turn_wait = false` setting remains in
+its research configuration.
+The exact text is bound in the plan and submitted after fresh `prepare`, before
+`run`, through `guidance-submit --root <instance> --target W --scope research
+--text=<text>`. Existing advice gates and research lifetime apply; refusal stops
+the launch. Updates intended for all participants retain their original global
+assignment in `research.user_updates`. An absent field preserves the old launch
+sequence; native batches reject the field.
+
 Framework batches also declare `framework.runtime_root`, `pythonpath` and
 `scid_argv`. Launch this module from that exact accepted runtime snapshot and its
 explicit dependency environment. The entry retains origin checks for the CLI

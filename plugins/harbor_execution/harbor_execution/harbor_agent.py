@@ -41,6 +41,11 @@ PREPARE_SECONDS = 15.
 WORKER_STOP_SECONDS = 15.
 
 
+def validate_worker_guidance(text):
+    if not isinstance(text, str) or not text.strip() or '\x00' in text:
+        raise ValueError("worker_guidance must be nonempty text without NUL characters")
+
+
 def closeout_reservation(max_seconds):
     """Reserve the end of the original adapter wall for bounded closeout."""
     if type(max_seconds) not in (int, float) or not math.isfinite(max_seconds) or max_seconds <= 0:
@@ -745,7 +750,7 @@ class SciDiscoveryHarborAgent(BaseAgent):
 
     def __init__(self, logs_dir, model_name=None, *, config_template, config_template_text=None,
                  scid_argv=None, max_seconds=1800, poll_seconds=2,
-                 task_profile="symbolic-regression", closeout_seconds=None, **kwargs):
+                 task_profile="symbolic-regression", closeout_seconds=None, worker_guidance=None, **kwargs):
         super().__init__(logs_dir=logs_dir, model_name=model_name, **kwargs)
         overlay = self.extra_env
         if any(key in overlay and overlay[key] != os.environ.get(key)
@@ -766,6 +771,9 @@ class SciDiscoveryHarborAgent(BaseAgent):
         elif not isinstance(config_template_text, str):
             raise ValueError("config_template_text must be the accepted TOML original text")
         self.config_template_text = config_template_text
+        if worker_guidance is not None:
+            validate_worker_guidance(worker_guidance)
+        self.worker_guidance = worker_guidance
         self.scid_argv = ["scid-research"] if scid_argv is None else list(scid_argv)
         if not self.scid_argv or any(not isinstance(part, str) or not part for part in self.scid_argv):
             raise ValueError("scid_argv must be an explicit command argument list")
@@ -1064,6 +1072,11 @@ class SciDiscoveryHarborAgent(BaseAgent):
             for verb in ("config-check", "prepare"):
                 await _command([*self.scid_argv, verb, "--config", str(config)],
                     timeout=transport_timeout(60), output=self.private_root / "prepare.log",
+                    env=self._host_env)
+            if self.worker_guidance is not None:
+                await _command([*self.scid_argv, "guidance-submit", "--root", str(root),
+                    "--target", "W", "--scope", "research", "--text=" + self.worker_guidance],
+                    timeout=transport_timeout(60), output=self.private_root / "worker-guidance.log",
                     env=self._host_env)
             receipt = self.private_root / "host-terminal.json"
             run_log = self.private_root / "run.log"
