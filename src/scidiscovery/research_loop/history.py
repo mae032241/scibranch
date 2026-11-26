@@ -623,7 +623,7 @@ def _observe_managed_calls_from_facts(root,job,*,chain,scope,context=None,call_i
                 interface=interface,context=context,verify_files=False)
             terminal=_managed_proof(root,terminal_path,observed['native_terminal'],context=context)
         if metadata is not None:
-            metadata[directory.name]=dict(accepted=accepted,observed=observed,
+            metadata[directory.name]=dict(accepted=accepted,completed=value,observed=observed,
                 **(dict(public_error=value['public_error']) if isinstance(value.get('public_error'),dict) else {}))
         retired_path=directory/'submission-retirement.json'
         if retired_path.exists() or retired_path.is_symlink():

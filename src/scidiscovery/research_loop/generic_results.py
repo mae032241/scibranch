@@ -95,6 +95,12 @@ def sources(root, fact, candidate_id, *, source=None):
         raise ValueError('Managed candidate differs from declared sealed result')
     accepted = c.read(retained(row['accepted']))
     completed = c.read(retained(row['completed']))
+    return source_from_originals(row, declaration, candidate_id, accepted, completed,
+        original_root=source.original_root)
+
+
+def source_from_originals(row, declaration, candidate_id, accepted, completed, *, original_root):
+    """Build delivery slots from owner-loaded originals, without additional IO."""
     if 'entry' not in accepted and 'code_version' not in accepted:
         raise ValueError('Managed delivery requires retained experiment inputs')
     def proof(item):
@@ -105,7 +111,7 @@ def sources(root, fact, candidate_id, *, source=None):
     # Input names come from the accepted snapshot inventory, never basename matching.
     objects = {}
     for item in accepted['snapshot_files']:
-        matches = [p for p in row['originals'] if Path(source.original_root) / p['path'] == (Path(item['path']) if 'code_version' in accepted
+        matches = [p for p in row['originals'] if Path(original_root) / p['path'] == (Path(item['path']) if 'code_version' in accepted
                 else Path(accepted['cwd']) / item['name'])]
         if len(matches) != 1 or any(matches[0][key] != item[key] for key in ('size_bytes',)):
             raise ValueError('Managed delivery input differs from accepted snapshot')

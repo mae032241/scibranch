@@ -2138,7 +2138,7 @@ def _final_a_result(root, job, result):
     if result.get('next_action') != 'deliver' or policy is None or policy['adapter'] is None:
         from . import originals
         frozen=contracts.read(originals.resolve_root_ref(root,job['history']['breadth_snapshot']))
-        has_worker = frozen['last_w'] is not None
+        has_worker = frozen['last_w'] is not None or bool((job.get('stopped_candidates') or {}).get('items'))
         reason = ('accepted_worker_evidence_unavailable' if not has_worker else
                   'delivery_unavailable' if policy is None or policy['adapter'] is None else 'candidate_originals_unavailable')
         if begin is not None:
@@ -2278,19 +2278,39 @@ def _run_final(root, begin, *, sources=None):
             if number > begin['source_cutoff']:
                 after_cutoff.add(number)
             nodes.append(dict(step=number, seal_ref=seal_ref))
+        stopped_candidates = None
+        stopped_original = begin.get('stopped_original')
+        policy = settings.get('delivery_policy')
+        handoff_unavailable = False
+        if stopped_original is not None and policy is not None and policy['adapter'] is not None:
+            from . import stopped_candidates as stopped_sources
+            try:
+                seconds = min(delivery.SOURCE_SECONDS, policy['cleanup_seconds'])
+                deadline = delivery._Deadline(time.clock_gettime(time.CLOCK_BOOTTIME) + seconds)
+                stopped_candidates = stopped_sources.freeze_for_final(root, step, stopped_original, context=deadline)
+            except (ValueError, OSError):
+                handoff_unavailable = True
         has_worker = 'W' in last_roles
+        has_stopped_candidates = bool((stopped_candidates or {}).get('items'))
         # Keep all accepted closeout science in the exact final history.
         parents = sorted(set(last_roles.values()) | after_cutoff)
         instruction = guidance.final_report()
-        policy = settings.get('delivery_policy')
+        if handoff_unavailable:
+            instruction += ' The stopped experiment originals could not be verified for this handoff.'
         sources = None
-        if not has_worker:
+        if not has_worker and not has_stopped_candidates:
             instruction += ' No accepted W evidence exists: give the explicit missing-input conclusion and unsubmitted reason without inventing scientific results.'
         # Execution safety was checked above. Billing uncertainty cannot remove
         # accepted W originals or the final author's submission choice.
-        if has_worker and policy is not None and policy['adapter'] is not None:
+        if (has_worker or has_stopped_candidates) and policy is not None and policy['adapter'] is not None:
             try:
                 sources = delivery.catalogue_sources(root, nodes, job=prospective_job)
+                if has_stopped_candidates:
+                    public = stopped_sources.public_view(stopped_candidates,max_candidates=None)['candidates']
+                    sources['items'].extend(dict(candidate_id=row['candidate_id'],status='available',
+                        source_step=stopped_candidates['source_step'],
+                        **{key:value for key,value in view.items() if key not in {'candidate','status'}})
+                        for row,view in zip(stopped_candidates['candidates'],public))
             except delivery.DeliveryUnresolved as error:
                 instruction += ' Candidate originals are unavailable: ' + error.code + '.'
                 if getattr(error,'diagnostic',None) is not None:
@@ -2298,11 +2318,11 @@ def _run_final(root, begin, *, sources=None):
         try:
             if sources is not None:
                 if settings.get('selection_policy') is not None:
-                    stopped = shortlist.screen(root, begin, before_step=step)
+                    stopped = shortlist.screen(root, begin, before_step=step, stopped_candidates=stopped_candidates)
                     if stopped is not None:
                         return _closeout_result(root, 'exported_unsubmitted', reason=stopped, step=step)
                 job = contracts.build_job(root, step, 'A', parents, instruction=instruction, purpose='closeout',
-                    source_cutoff=begin['source_cutoff'], delivery_sources=sources)
+                    source_cutoff=begin['source_cutoff'], delivery_sources=sources, stopped_candidates=stopped_candidates)
             else:
                 job = contracts.build_job(root, step, 'A', parents, instruction=instruction,
                     final_report=dict(source_cutoff=begin['source_cutoff'], stopped_original=begin.get('stopped_original')))

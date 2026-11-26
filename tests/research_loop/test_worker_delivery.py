@@ -61,9 +61,9 @@ def test_unknown_native_terminal_and_invalid_json_keep_original_unsealed(tmp_pat
     assert not (record/'result-identity.json').exists() and not (record/worker_delivery.FACT_NAME).exists()
 
 
-def stopped_native(root,record):
+def stopped_native(root,record, *, step=2):
     """Exact known native originals without an optional node-budget slice."""
-    identity=execution.identity(root,2)
+    identity=execution.identity(root,step)
     for index,name in enumerate(('runner-process.json','native-process.json')):
         process_id=os.getpid()+10000+index
         c.write(record/name,dict(task_ref=identity,boot_id=budget.clock_stamp()['boot_id'],

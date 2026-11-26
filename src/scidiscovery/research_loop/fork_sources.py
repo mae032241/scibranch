@@ -679,6 +679,11 @@ class _Closure:
         if selected:
             from . import handoff_state
             job = handoff_state.material_inputs(o.context_root(source), job, sources={}, source=source)
+            if job.get('stopped_candidates'):
+                # The child can rebind sealed producer nodes. This W never
+                # supplied a seal, so its local call archive is outside that cut.
+                self.blocked.append(dict(code='fork_input_missing', input='stopped_candidates',
+                    reason='stopped_call_originals_outside_fork_prefix', path=f'jobs/{step:03d}.json'))
         key = (o.identity_key(source.origin_identity), step)
         if key in self.tasks:
             return self.tasks[key]

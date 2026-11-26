@@ -249,11 +249,41 @@ def rebind_sources(root, refs, *, job=None):
 
 def candidate_source_nodes(root, job, candidate_id):
     """Address only the selected candidate's already accepted producer."""
+    from . import candidate_refs
+    if candidate_refs.stopped_reference(job,candidate_id) is not None:return []
     from . import accepted_prefix
     prefix=accepted_prefix.for_job(job)
     candidate=accepted_prefix.candidate(root,prefix,candidate_id)
     member=accepted_prefix.member(root,prefix,candidate['first_step'],origin=candidate.get('origin_identity'))
     return [dict(step=candidate['first_step'],seal_ref=member['seal_ref'])]
+
+
+def _freeze_stopped_source(root, job, candidate_id):
+    """Prepare a stopped call for the same immutable delivery resolution as a sealed W."""
+    from . import stopped_candidates
+    settings = _settings(root, job)
+    seconds = min(SOURCE_SECONDS, settings['delivery_policy']['cleanup_seconds'])
+    if seconds <= 0:
+        raise DeliveryUnresolved('delivery_source_preparation_unavailable')
+    deadline = _Deadline(time.clock_gettime(time.CLOCK_BOOTTIME) + seconds)
+    bundle = job['stopped_candidates']
+    stopped_candidates.verify_originals(root, bundle, candidate_id=candidate_id, context=deadline)
+    item = copy.deepcopy(next(row for row in bundle['items'] if row['candidate_id'] == candidate_id))
+    def adapter_ref(proof):
+        return dict(path=proof['path'], size_bytes=proof['size_bytes'])
+    item['ledger'] = adapter_ref(item['ledger'])
+    item['artifact_origin'] = adapter_ref(item['artifact_origin'])
+    item['objects'] = {label: adapter_ref(proof) for label, proof in item['objects'].items()}
+    spec = _adapter_from_settings(root, settings, context=deadline)
+    for proof in spec['inputs']:
+        label = proof['label']
+        if label == 'runtime-python':
+            continue
+        if label in item['objects']:
+            raise ValueError('Provider input collides with candidate original')
+        item['objects'][label] = adapter_ref(proof)
+    item['audit_required'] = 'audit' in spec.get('capabilities', ['audit'])
+    return dict(items=[item], omitted_count=0, source_nodes=[])
 
 
 def selected_sources(root, refs, candidate_id, *, prepare=False, job=None):
@@ -280,7 +310,12 @@ def selected_sources(root, refs, candidate_id, *, prepare=False, job=None):
         if preparation_blocked(root) or budget.closeout_state(root)['unresolved_operations']:
             raise DeliveryUnresolved('delivery_original_execution_unresolved')
         try:
-            value = freeze_sources(root, refs['source_nodes'], candidate_id=candidate_id, job=job)
+            if job is not None and candidate_refs.stopped_reference(job, candidate_id) is not None:
+                if not any(row['candidate_id'] == candidate_id for row in refs['items']):
+                    raise DeliveryUnresolved('delivery_source_unavailable')
+                value = _freeze_stopped_source(root, job, candidate_id)
+            else:
+                value = freeze_sources(root, refs['source_nodes'], candidate_id=candidate_id, job=job)
         except DeliveryUnresolved as error:
             preparation_failure(root, error.code, refs['source_nodes'], candidate_id=candidate_id)
             raise
@@ -676,8 +711,13 @@ def _selected_code(root, context_value, *, context=None, materialize=False):
     return result
 
 
-def _verify_selected_originals(root, item, source_nodes, *, context=None):
+def _verify_selected_originals(root, item, source_nodes, *, context=None, job=None):
     """Compare selected wire2 paths with the saved producer descriptors only."""
+    if job is not None:
+        from . import candidate_refs
+        if candidate_refs.stopped_reference(job,item['candidate_id']) is not None:
+            from . import stopped_candidates
+            stopped_candidates.verify_originals(root,job['stopped_candidates'],candidate_id=item['candidate_id'],context=context)
     wanted={proof['path']:proof for proof in item['objects'].values()}
     for receipt in source_nodes:
         job,_,seal,seal_ref=history._source(root,receipt['step'])
@@ -719,7 +759,7 @@ def validate_sources(root, refs, *, job=None):
                     or candidate_refs.origin_candidate(item['origin_identity'],item['original_candidate_id'])!=item['candidate_id']):
                 raise ValueError('Adapter candidate differs from its exact original instance')
         if item['status'] == 'audit_pending':
-            _verify_selected_originals(root,item,refs['source_nodes'])
+            _verify_selected_originals(root,item,refs['source_nodes'],job=job)
             for proof in [item['ledger'], *item['objects'].values()]:
                 identity = (proof['path'], proof['size_bytes'])
                 if proof['path'] in seen:
@@ -1095,7 +1135,7 @@ def _staged(root, spec, source, operation_id, stage, *, job=None, context=None):
     (stage/'inputs/harness').mkdir(parents=True)
     (stage/'scratch').mkdir()
     nodes=candidate_source_nodes(root,job,source['candidate_id']) if job is not None else []
-    _verify_selected_originals(root,source,nodes,context=context)
+    _verify_selected_originals(root,source,nodes,context=context,job=job)
     objects={}
     for name,proof in source['objects'].items():
         _label(name);inventory.entry();inventory.file(proof['size_bytes'])

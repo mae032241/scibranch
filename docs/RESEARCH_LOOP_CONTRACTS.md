@@ -1660,8 +1660,15 @@ token, time or step budgets cannot veto this A or its original authorized host
 submission and same-operation confirmation. The A gives its conclusion, explicit
 candidate selection and unmet objectives; the host supplies the actual submission
 receipt. No new scientific work, dedicated audit or correction node follows within that FINAL cycle.
-Missing W, candidate originals or delivery permission produce an explicit
-unsubmitted result, with the final A still reporting its evidence limitations.
+If the research wall deadline stops W before its final response, an explicitly
+declared candidate from a successfully collected managed experiment can still
+reach Final A. The handoff binds the declaration and retained artifact to the
+original W task and call. A sees that W's final assessment is missing and can
+select the candidate or decline delivery. Delivery still requires the configured
+permissions, qualifications and confirmation. When eligible evidence or
+permission is missing, A reports the limitation and the outcome is unsubmitted.
+A fork of a final task that depends on a stopped W reports the missing call
+archive binding because the fork prefix covers sealed producer nodes.
 Without an optional node policy, the original frozen global token/time settings
 supply the final call's advisory token target and finite duration. Shared ceilings
 stay unchanged. An explicit later threshold increase may reopen the saved pending normal route when its admission is affordable and all original effects are known and quiescent. `budget-amend` records the increase; the next run resumes with a new monotone physical step ID. Prior final A outputs, submissions and all consumption remain immutable; a later budget denial starts a new FINAL cycle with its own single A. A decrease or insufficient increase cannot reopen or repeat the final A. Operator closeout without a pending normal route remains terminal. Frozen settings missing this required policy are unsupported.

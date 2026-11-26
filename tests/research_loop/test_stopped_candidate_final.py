@@ -1,0 +1,264 @@
+"""A final author can use exact completed calls without inventing a W conclusion."""
+import json
+from pathlib import Path
+import shutil
+import sys
+
+import pytest
+
+from execution_fixtures import execution_registry
+from test_direct_delivery_final import publish
+from test_local_result_contract import declaration
+from test_worker_delivery import stopped_native
+from scidiscovery.research_loop import (accepted_budget, budget, candidate_refs,
+    contracts as c, controller, delivery, execution, experiments as e,
+    generic_delivery, native, runtime, shared_input_views, worker_execution_bridge as bridge)
+from scidiscovery.research_loop.local_experiments import artifact_directory
+
+
+def stopped_candidate(tmp_path, monkeypatch, *, fault=None, action='deliver', required_audit=False):
+    """Produce one real local terminal call and a W with no scientific output.
+
+    The local callback is the existing explicit trusted fixture seam. It does
+    not claim namespace isolation or scientific qualification.
+    """
+    public = tmp_path / 'public'
+    public.mkdir()
+    objective = public / 'objective.md'
+    objective.write_text('Read retained original observations and preserve the unanswered scientific question.')
+    target = tmp_path / 'delivered'
+    target.mkdir()
+    root = tmp_path / 'instance'
+    fixture_clock = [budget.clock_stamp()]
+    monkeypatch.setattr(budget, 'clock_stamp', lambda: dict(fixture_clock[0]))
+    adapter = generic_delivery.descriptor(target)
+    if required_audit:
+        # Only the audit-gate test supplies this provider, at the existing leaf
+        # seam. Its declared requirement must remain effective for stopped W.
+        provider = tmp_path / 'audit-provider.py'
+        provider.write_text('# Deterministic required-audit provider fixture.\n')
+        adapter.update(adapter=str(provider), launcher_argv=[sys.executable, str(provider)], capabilities=['audit'])
+    controller.prepare(root, objective, public, ['fixture-no-native-launch'],
+        max_tokens=100000, max_seconds=600, max_steps=8,
+        wall_deadline=dict(boot_id=fixture_clock[0]['boot_id'], at_boottime=fixture_clock[0]['at_boottime'] + 600),
+        model='fixture-no-model', reasoning_effort='high', search_policy=None,
+        experiment_mode='local', selection_policy=dict(version=2),
+        execution_config=dict(executor='local_execution:command',
+            configuration=dict(run_argv=[sys.executable], max_seconds=10)),
+        node_budget_policy={role: dict(max_observed_tokens=1000, max_seconds=30) for role in 'HWAE'},
+        candidate_audit_policy=dict(version=1) if required_audit else None,
+        delivery_policy=dict(closeout_a=dict(max_observed_tokens=1000, max_seconds=30),
+            inflight_tokens=100, cleanup_seconds=5, submit_seconds=20, confirm_seconds=10,
+            adapter=adapter))
+    job = c.build_job(root, 1, 'W', [])
+    record = execution.origin(root, 1)
+    intent = dict(step=1, task_ref=c.record_ref(root / 'jobs/001.json'),
+        budget_slice=budget.accept_node(root, job))
+    c.write(record / 'native-intent.json', intent)
+    accepted_budget.accept_native(root, 1, record, intent)
+    work = c.workspace(root, 1)
+    config = e.configure(root, 1, 'local_execution:command',
+        dict(run_argv=[sys.executable], max_seconds=10), work / 'work/experiment-config.json')
+    experiment = work / 'experiments/retained'
+    experiment.mkdir(parents=True)
+    script = work / 'code/run.py'
+    script.parent.mkdir(parents=True)
+    declared = declaration()
+    if fault == 'undeclared':
+        declared.pop('candidates')
+    script.write_text('import json,pathlib\n'
+        'pathlib.Path("artifacts").mkdir(exist_ok=True)\n'
+        'pathlib.Path("artifacts/model.bin").write_bytes(b"exact completed experiment candidate")\n'
+        'pathlib.Path("artifacts/result.json").write_text(' + repr(json.dumps(declared)) + ')\n')
+
+    def trusted_callback(body, accepted, command, cwd):
+        assert body == accepted['interface']['config_record']
+        frozen = dict(body, execution_interface=accepted['interface'])
+        assert e.Records(frozen).accepted(accepted['call_id']) == accepted
+        # Simulate only the runtime artifact bind from the production launcher;
+        # the backend still owns its detached output root and its exact seal.
+        artifacts = Path(cwd) / 'artifacts'
+        artifacts.symlink_to(artifact_directory(frozen, accepted['call_id']), target_is_directory=True)
+        return command, cwd, lambda *args: artifacts.unlink()
+
+    token = bridge._LOCAL_LAUNCH.set(trusted_callback)
+    try:
+        result = e.dispatch(config, script, new=True,
+            command_options=dict(experiment_directory=str(experiment), arguments=[]), mechanism=dict(
+                declarations=[dict(mechanism_ref='w001.m1', action='declare', exploration=False,
+                    question='Does the retained implementation reproduce the public observation?')],
+                mechanism_ref='w001.m1', experiment_question=dict(question='Run the declared check',
+                    change_criterion='Revise the implementation if its output differs.')))
+    finally:
+        bridge._LOCAL_LAUNCH.reset(token)
+    call = e.Records(config).directory(result['call_id'])
+    assert result['status'] == 'known_success', json.dumps(dict(result=result,
+        stderr=(call / 'stderr.raw').read_text() if (call / 'stderr.raw').is_file() else 'missing'), indent=2)
+    artifact = Path(next(row['path'] for row in result['outputs'] if row['name'] == 'model.bin'))
+    if fault == 'unverified':
+        (call / 'execution-observation.json').unlink()
+    elif fault == 'missing':
+        artifact.unlink()
+    meter = dict(input_tokens=7, cached_input_tokens=2, output_tokens=3)
+    c.write(record / 'usage.json', meter)
+    c.write(record / 'usage-observation.json', dict(source='fixture_terminal', coverage='terminal', tokens=meter))
+    c.write(record / 'native-outcome.json', dict(returncode=-15, stop_reason='wall_limit',
+        terminal_observed=False, native_started=True, cleanup='observed_group_cleaned',
+        usage=native.usage(root)))
+    stopped_native(root, record, step=1)
+    c.write(root / 'host-started.json', budget.clock_stamp())
+    stamp = fixture_clock[0]
+    fixture_clock[0] = dict(stamp, at_unix=stamp['at_unix'] + 1000, at_boottime=stamp['at_boottime'] + 1000)
+    assert budget.snapshot(root)['seconds_remaining'] == 0
+    monkeypatch.setattr(runtime, 'node_state', lambda *args: 'terminal')
+    launches = []
+
+    def final_author(root, step):
+        final = c.read_job(root / 'jobs' / f'{step:03d}.json')
+        assert step == 2 and final['role'] == 'A' and final['final_only']
+        assert budget.closeout_state(root)['begin']['stopped_original']['step'] == 1
+        # The author consumes the normal frozen public task and its exact files.
+        c._validate_inputs(root, c.workspace(root, step), final)
+        task = c.read(c.workspace(root, step) / 'science-task.json')
+        assert task['role'] == 'A'
+        launches.append(step)
+        candidate = f'local-001-{result["call_id"]}-001' if fault is None else None
+        if candidate is not None:
+            assert candidate_refs.is_available(root, final, candidate)
+            assert candidate_refs.public_reference(root, final, candidate) == 'W001-C001/artifacts/model.bin'
+            visible = task['closeout']['stopped_worker']
+            choice, = visible['candidates']
+            assert visible['source'] == 'W001' and choice['candidate'] == 'W001-C001/artifacts/model.bin'
+            assert choice['artifact_path'].startswith('inputs/stopped-worker/')
+            assert choice['result_path'].endswith('/artifacts/result.json')
+            assert 'completed.json' not in json.dumps(visible)
+            source = next(row for row in final['stopped_candidates']['items'] if row['candidate_id'] == candidate)
+            assert Path(source['objects']['artifact']['path']).read_bytes() == b'exact completed experiment candidate'
+            assert any(row['candidate_id'] == candidate for row in final['delivery_sources']['items'])
+        else:
+            assert final.get('stopped_candidates', {}).get('candidates', []) == []
+            assert final.get('delivery_sources', {}).get('items', []) == []
+        chosen_action = action if candidate is not None else 'finish'
+        recommendation = 'W001-C001/artifacts/model.bin' if candidate is not None and chosen_action == 'deliver' else None
+        publish(root, final, action=chosen_action, recommendation=recommendation)
+        if candidate is not None:
+            # Use the real namespace producer to resolve both public locators.
+            # Mountpoint holders alone are not evidence that A can read bytes.
+            mounts = shared_input_views.load_mount_facts(root, final, c.workspace(root, step), include_skills=False)
+            artifact_source = mounts['mappings'][str(c.workspace(root, step) / choice['artifact_path'])]
+            result_source = mounts['mappings'][str(c.workspace(root, step) / choice['result_path'])]
+            assert artifact_source.samefile(artifact)
+            assert artifact_source.read_bytes() == b'exact completed experiment candidate'
+            assert c.read(result_source) == declared
+            stopped_inputs = [row for row in final['history']['inputs'] if row.get('kind') == 'stopped_experiment_original']
+            assert {row['path'] for row in stopped_inputs} == {choice['artifact_path'], choice['result_path']}
+            assert all(not row['path'].endswith(('accepted.json', 'completed.json')) for row in stopped_inputs)
+        return c.read(record.parent / '002/result-identity.json')
+
+    monkeypatch.setattr(native, 'execute_native', final_author)
+    monkeypatch.setattr(runtime, 'start', lambda *args, **kwargs:
+        pytest.fail('Stopped W must never be relaunched'))
+    return root, record, call, target, launches, artifact
+
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize('transport', ['fixture', 'isolated'])
+def test_final_a_delivers_declared_collected_candidate_without_w_final_output(tmp_path, monkeypatch, execution_registry, transport):
+    if transport == 'isolated' and shutil.which('bwrap') is None:
+        pytest.skip('Actual built-in directory adapter isolation required')
+    root, record, call, target, launches, artifact = stopped_candidate(tmp_path, monkeypatch)
+    if transport == 'fixture':
+        # Keep the full source-resolution, staging, qualification and action
+        # path runnable where namespaces are unavailable. Only the isolated
+        # adapter process is replaced with this deterministic transport fact.
+        def exact_leaf(spec, request, seconds, **kwargs):
+            assert request['phase'] in {'promote', 'confirm'} and seconds > 0
+            assert request['context']['kind'] == 'managed_local_result'
+            assert request['object_refs']['artifact'] == request['artifact_ref']
+            assert Path(request['artifact_ref']['path']).read_bytes() == b'exact completed experiment candidate'
+            destination = target / request['operation_id']
+            if request['phase'] == 'promote':
+                destination.mkdir()
+                (destination / 'artifact').write_bytes(Path(request['artifact_ref']['path']).read_bytes())
+                c.write(destination / 'manifest.json', dict(qualification='Fixture transport only; no scientific qualification.'))
+            assert (destination / 'artifact').read_bytes() == b'exact completed experiment candidate'
+            return dict(operation_id=request['operation_id'], candidate_id=request['candidate_id'],
+                artifact_ref=request['artifact_ref'], status='confirmed', note='deterministic_fixture_transport')
+        monkeypatch.setattr(delivery, '_call', exact_leaf)
+    originals = {path: path.read_bytes() for path in (root / 'settings.json', root / 'jobs/001.json',
+        record / 'native-intent.json', record / 'native-outcome.json', call / 'accepted.json',
+        call / 'completed.json', call / 'execution-observation.json', artifact)}
+    result = controller.run(root)
+    assert result['status'] == 'delivery_confirmed', json.dumps(result, indent=2)
+    final = c.read(root / 'jobs/002.json')
+    assert c.validate(c.workspace(root, 2))['next_action'] == 'deliver'
+    assert final['history']['prefix']['cutoff'] == 0
+    assert not any(ref['path'] == 'inputs/parents/001/conclusion.json' for ref in final['direct_refs'])
+    actions = budget.closeout_state(root)['actions']
+    assert [row['intent']['action_kind'] for row in actions] == ['submit', 'confirm']
+    selected = actions[0]['intent']['binding']['source']
+    assert selected['audit_required'] is False
+    assert selected['context']['kind'] == 'managed_local_result'
+    destination = target / actions[0]['intent']['operation_id']
+    assert (destination / 'artifact').read_bytes() == b'exact completed experiment candidate'
+    assert 'no scientific' in c.read(destination / 'manifest.json')['qualification']
+    assert launches == [2]
+    assert all(path.read_bytes() == raw for path, raw in originals.items())
+    for name in ('science-output.json', 'result-identity.json', 'stage-end.json'):
+        assert not (record / name).exists()
+    assert not (record / 'continuations').exists() and not (root / 'jobs/003.json').exists()
+    assert controller.run(root)['status'] == 'delivery_confirmed'
+    assert launches == [2] and budget.closeout_state(root)['actions'] == actions
+
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize('fault', ['missing', 'unverified', 'undeclared'])
+def test_stopped_worker_artifacts_never_invent_an_available_candidate(tmp_path, monkeypatch, execution_registry, fault):
+    root, record, _, target, launches, _ = stopped_candidate(tmp_path, monkeypatch, fault=fault)
+    result = controller.run(root)
+    if fault == 'missing':
+        assert result['status'] == 'native_outcome_unsealed', json.dumps(result, indent=2)
+        assert result['reason'] == 'Original execution lost its verified completion; preserved without replay'
+        assert launches == [] and not (root / 'jobs/002.json').exists()
+    else:
+        assert result['status'] == 'final_a_completed', json.dumps(result, indent=2)
+        assert c.validate(c.workspace(root, 2))['candidate_recommendation'] is None
+        assert launches == [2]
+    assert budget.closeout_state(root)['actions'] == [] and list(target.iterdir()) == []
+    for name in ('science-output.json', 'result-identity.json', 'stage-end.json'):
+        assert not (record / name).exists()
+    assert not (record / 'continuations').exists() and not (root / 'jobs/003.json').exists()
+
+
+@pytest.mark.process_e2e
+def test_final_a_may_decline_stopped_workers_available_candidate(tmp_path, monkeypatch, execution_registry):
+    root, record, _, target, launches, _ = stopped_candidate(tmp_path, monkeypatch, action='finish')
+    result = controller.run(root)
+    assert result['status'] == 'final_a_completed', json.dumps(result, indent=2)
+    final = c.read_job(root / 'jobs/002.json')
+    assert len(final['stopped_candidates']['candidates']) == 1
+    assert c.validate(c.workspace(root, 2))['candidate_recommendation'] is None
+    assert budget.closeout_state(root)['actions'] == [] and list(target.iterdir()) == []
+    assert launches == [2] and not (record / 'result-identity.json').exists()
+
+
+@pytest.mark.process_e2e
+def test_stopped_worker_source_does_not_bypass_required_delivery_audit(tmp_path, monkeypatch, execution_registry):
+    root, record, _, target, launches, artifact = stopped_candidate(tmp_path, monkeypatch, required_audit=True)
+    phases = []
+    def reject(spec, request, seconds, **kwargs):
+        phases.append(request['phase'])
+        assert request['phase'] == 'audit' and seconds > 0
+        assert Path(request['artifact_ref']['path']).samefile(artifact)
+        return dict(operation_id=request['operation_id'], candidate_id=request['candidate_id'],
+            artifact_ref=request['artifact_ref'], status='rejected', note='fixture_audit_rejection')
+    monkeypatch.setattr(delivery, '_call', reject)
+    result = controller.run(root)
+    assert result['status'] == 'delivery_rejected', json.dumps(result, indent=2)
+    actions = budget.closeout_state(root)['actions']
+    assert len(actions) == 1 and actions[0]['intent']['binding']['source']['audit_required'] is True
+    assert actions[0]['outcome']['result']['failure_phase'] == 'audit'
+    assert phases == ['audit'] and list(target.iterdir()) == []
+    assert controller.run(root)['status'] == 'delivery_rejected'
+    assert phases == ['audit'] and launches == [2]
+    assert not (record / 'result-identity.json').exists() and not (root / 'jobs/003.json').exists()

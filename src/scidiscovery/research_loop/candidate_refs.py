@@ -185,7 +185,16 @@ def available_ids(root, job, *, source=None):
     raise ValueError('Candidate membership requires an exact point identity')
 
 
+def stopped_reference(job, identity):
+    """Resolve only the explicitly frozen stopped call's candidate slots."""
+    rows=(job.get('stopped_candidates') or {}).get('candidates',[])
+    matches=[row for row in rows if identity in (row['candidate_id'],row['reference'])]
+    if len(matches)>1:raise ValueError('Stopped candidate reference is ambiguous')
+    return matches[0] if matches else None
+
+
 def is_available(root,job,identity):
+    if stopped_reference(job,identity) is not None:return True
     from . import accepted_prefix
     try:accepted_prefix.candidate(root,accepted_prefix.for_job(job),identity)
     except FileNotFoundError:return False
@@ -224,10 +233,14 @@ def references(records):
 
 
 def for_job(job):
-    return (job.get('history') or {}).get('candidate_references',{}) if job.get('worker_view_version')==1 else {}
+    if job.get('worker_view_version')!=1:return {}
+    return {**(job.get('history') or {}).get('candidate_references',{}),
+        **(job.get('stopped_candidates') or {}).get('candidate_references',{})}
 
 
 def public_reference(root, job, identity):
+    stopped=stopped_reference(job,identity)
+    if stopped is not None:return stopped['reference']
     if isinstance(identity,str) and root is not None and 'prefix' in job.get('history',{}):
         from . import accepted_prefix
         try:return accepted_prefix.candidate(root,accepted_prefix.for_job(job),identity).get('public_reference',identity)
@@ -286,6 +299,10 @@ def resolve_reference(root, job, identity, *, source=None):
     if identity is not None and not isinstance(identity,str):
         raise ValueError('Candidate reference must name one exact scientific object')
     if job.get('worker_view_version')!=1:return identity
+    stopped=stopped_reference(job,identity)
+    if stopped is not None:
+        if identity!=stopped['reference']:raise ValueError('Use the listed scientific candidate reference')
+        return stopped['candidate_id']
     if root is not None and isinstance(identity,str) and 'prefix' in job.get('history',{}):
         from . import accepted_prefix
         try:return accepted_prefix.candidate(root,accepted_prefix.for_job(job),identity)['observation']['id']

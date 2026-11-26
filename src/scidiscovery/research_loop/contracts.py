@@ -1773,6 +1773,10 @@ def _science_view(job, root, *, parent_sources, policy, qualified_materials, exe
                 nominated_ids=job['history'].get('candidate_nomination_ids')))
         if job['delivery_sources'].get('catalogue'):
             closeout['sources']['catalogue'] = 'inputs/delivery-candidates.json'
+        if job.get('stopped_candidates') is not None:
+            from . import stopped_candidates
+            closeout['stopped_worker']=dict(stopped_candidates.public_view(job['stopped_candidates']),
+                catalogue='inputs/delivery-candidates.json')
         if job.get('selection') is not None:
             from . import shortlist
             closeout['comparison']={key:value for key,value in shortlist.public_table(root,job['selection']).items() if key!='fields'}
@@ -2531,7 +2535,7 @@ def _seed_project_code(root, job, work, *, context):
 
 @owner_effect
 def build_job(root: Path, step: int, role: str, parents: list[int], instruction='', evidence_return=None,
-              correction_request=None, author_correction=None, *, purpose=None, source_cutoff=None, delivery_sources=None, engineering_repair=None, final_report=None, supervision_request=None):
+              correction_request=None, author_correction=None, *, purpose=None, source_cutoff=None, delivery_sources=None, engineering_repair=None, final_report=None, supervision_request=None, stopped_candidates=None):
     if role not in ROLE_INSTRUCTIONS or type(step) is not int or step < 1:
         raise ValueError('Invalid scientific node')
     if len(parents) != len(set(parents)) or any(type(p) is not int or not 0 < p < step for p in parents):
@@ -2570,7 +2574,8 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
                 or retained.get('purpose')!=expected_purpose or retained.get('source_cutoff')!=source_cutoff
                 or retained.get('delivery_sources')!=delivery_sources
                 or supervision_request is not None and retained.get('supervision_request')!=supervision_request
-                or retained.get('final_report')!=final_report):
+                or retained.get('final_report')!=final_report
+                or retained.get('stopped_candidates')!=stopped_candidates):
             raise ValueError('Frozen scientific task changed')
         from . import accepted_budget
         accepted_budget.accept_job_from_base(root,step,retained,base=base)
@@ -2591,6 +2596,15 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
         budget.validate_final_report_inputs(root, dict(step=step, role=role, purpose=purpose,
             final_only=phase is not None and phase['mode'] == 'final' and step == phase['first_step'],
             final_report=final_report, direct_refs=[dict(path=f'inputs/parents/{parent:03d}/conclusion.json') for parent in parents]))
+    if stopped_candidates is not None:
+        from . import stopped_candidates as stopped_sources
+        stopped_sources.validate(root,stopped_candidates)
+        stopped = (phase or {}).get('stopped_original')
+        if (role!='A' or purpose!='closeout' or phase is None or phase['mode']!='final'
+                or step!=phase['first_step'] or stopped is None
+                or stopped_candidates['source_step']!=stopped['step']
+                or dict(path=stopped_candidates['job_ref']['path'])!=stopped['job_ref']):
+            raise ValueError('Stopped candidates require their exact protected final boundary')
     consultation=(evidence_return or {}).get('role')=='W'
     if supervision_request is not None:
         supervision_request=supervision_binding(supervision_request,step=step,
@@ -2787,6 +2801,8 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
         job['configured_delivery'] = delivery.public_configuration(policy.get('delivery_policy'))
     elif 'configured_delivery' in retained:
         job['configured_delivery'] = retained['configured_delivery']
+    if stopped_candidates is not None:
+        job['stopped_candidates']=stopped_candidates
     if final_report is not None:
         job['final_report'] = final_report
         if retained is None and phase is not None:
@@ -2889,6 +2905,17 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
             audit_projection_version=audit_projection_version,adjacent_audit=job.get('candidate_audit'),
             worker_view_version=1,assessment_job=job if role=='A' else None,source_rows=parent_sources)
         options = []
+    if stopped_candidates is not None:
+        from . import stopped_candidates as stopped_sources
+        for item in stopped_sources.inputs(stopped_candidates):
+            if any(row['path']==item['path'] for row in job['history']['inputs']):
+                raise ValueError('Stopped experiment input collides with frozen history')
+            input_inventory.entry();input_inventory.file(item['size_bytes'])
+            job['history']['inputs'].append(item)
+        mapping=job['history'].get('candidate_references',{})
+        for row in stopped_candidates['candidates']:
+            if row['candidate_id'] in mapping or row['reference'] in mapping.values():
+                raise ValueError('Stopped candidate identity collides with accepted history')
     if retained is None and role == 'A':
         job['assessment_handoff_version'] = 2
     elif retained is not None and 'assessment_handoff_version' in retained:
@@ -3397,6 +3424,18 @@ def load_validated_input_facts(root,work,job,*,base,policy,head,sources=None):
                 or job.get('source_cutoff') != begin['source_cutoff'] or job['step'] < begin['first_step']
                 or job.get('closeout_begin') != dict(seq=begin['seq'],record=record_ref(root/'control-ledger'/f'{begin["seq"]:06d}.json'))):
             raise ValueError('Closeout task boundary changed')
+        if job.get('stopped_candidates') is not None:
+            from . import stopped_candidates
+            stopped_candidates.validate(root,job['stopped_candidates'],job=job)
+            expected=stopped_candidates.inputs(job['stopped_candidates'])
+            actual=[row for row in job['history']['inputs'] if row.get('kind')=='stopped_experiment_original']
+            if actual!=expected:raise ValueError('Stopped experiment inputs changed their frozen originals')
+            stopped_candidates.verify_originals(root,job['stopped_candidates'],job=job)
+            stopped=begin.get('stopped_original')
+            if (not job.get('final_only') or begin['mode']!='final' or job['step']!=begin['first_step']
+                    or stopped is None or job['stopped_candidates']['source_step']!=stopped['step']
+                    or dict(path=job['stopped_candidates']['job_ref']['path'])!=stopped['job_ref']):
+                raise ValueError('Stopped candidate input boundary changed')
         from . import engineering
         if not job.get('final_only'):
             expected_sources = begin['delivery_sources']

@@ -5,6 +5,8 @@ Qualification is obtained only for an explicitly requested audit or delivery.
 """
 from __future__ import annotations
 
+from scidiscovery import execution_security as security
+
 from . import configuration_updates
 from . import budget, contracts as c, delivery, history, originals, selection
 from .candidate_audit import _save
@@ -88,7 +90,7 @@ def _members(root, begin, before_step=None):
         members=members,rule=selection.SHORTLIST_RULE,source_prefix=prefix)
 
 
-def screen(root, begin, before_step=None):
+def screen(root, begin, before_step=None, *, stopped_candidates=None):
     """Freeze every candidate without starting any external action."""
     from .protocol import require_current
     require_current(root)
@@ -96,14 +98,29 @@ def screen(root, begin, before_step=None):
     directory = _directory(root,before_step)
     final = directory / 'screen.json'
     if final.exists():
+        value=c.read(c.regular(directory/'shortlist.json'))
+        if value.get('stopped_candidate_binding') != (security.request_digest(stopped_candidates) if stopped_candidates is not None else None):
+            raise ValueError('Frozen stopped candidate catalogue changed')
         return None
     path = directory / 'shortlist.json'
     if path.exists():
         computed=c.read(c.regular(path))
-        if computed.get('closeout_begin')!=_boundary(root,begin):
+        if (computed.get('closeout_begin')!=_boundary(root,begin)
+                or computed.get('stopped_candidate_binding')!=(security.request_digest(stopped_candidates) if stopped_candidates is not None else None)):
             raise ValueError('Control catalogue differs from its sealed public prefix')
     else:
         computed = dict(_members(root, begin,before_step), closeout_begin=_boundary(root, begin))
+        if stopped_candidates is not None:
+            known={row['candidate_id'] for row in computed['members']}
+            for row in stopped_candidates['candidates']:
+                if row['candidate_id'] in known:raise ValueError('Stopped candidate catalogue identity is ambiguous')
+                known.add(row['candidate_id'])
+                computed['members'].append(dict(candidate_id=row['candidate_id'],metric=row.get('metric'),
+                    evaluation_key=row.get('evaluation_key'),direction=row.get('direction'),
+                    status=row['status'],first_step=stopped_candidates['source_step']))
+            computed['candidate_count']=len(computed['members'])
+            computed['unassessed_count']+=len(stopped_candidates['candidates'])
+            computed['stopped_candidate_binding']=security.request_digest(stopped_candidates)
         _save(path, computed)
     # Do not prepare catalogue sources or qualify a candidate before A names it.
     # Existing bound receipts remain available in the frozen history audit index.
@@ -206,6 +223,10 @@ def _screen(root, mark, *, job=None):
         original=originals.resolve_ref(source,dict(path=original.relative_to(root).as_posix()))
     if value['shortlist_ref'] != (history.source_control_ref(source,(directory/'shortlist.json').relative_to(root).as_posix()) if source is not None else c.record_ref(c.regular(original))):
         raise ValueError('Control candidate catalogue source changed')
+    if job is not None and job.get('stopped_candidates') is not None:
+        catalogue=c.read(original)
+        if catalogue.get('stopped_candidate_binding')!=security.request_digest(job['stopped_candidates']):
+            raise ValueError('Stopped candidate comparison differs from its exact final input')
     if source is not None:
         from . import candidate_refs
         value=candidate_refs.public_fields(value,candidate_refs.source_input_mapping(source,originals.source_job(source)))
