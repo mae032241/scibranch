@@ -1,14 +1,77 @@
 import json
 from io import BytesIO
+from pathlib import Path
 import subprocess
 import sys
 import time
+import tomllib
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from scidiscovery.research_loop import experiment_tool, shared_input_views
+from scidiscovery.research_loop import backends, experiment_tool, shared_input_views
 from scidiscovery.research_loop import worker_execution_bridge as bridge
+
+
+@pytest.mark.parametrize(('settings', 'seconds'), [
+    ({}, bridge.WAIT_SECONDS + 30),
+    (dict(max_seconds=7200), 7230),
+    (dict(max_seconds=None, execution_config=dict(configuration=dict(
+        max_seconds=7200, collection_seconds=300))), 7530),
+    (dict(max_seconds=8000, execution_config=dict(configuration=dict(
+        max_seconds=7200, collection_seconds=300))), 8030),
+])
+def test_transport_guard_covers_declared_execution_and_shared_budget(settings, seconds):
+    assert experiment_tool.client_timeout_seconds(settings) == seconds
+    assert seconds > 360
+
+
+@pytest.mark.parametrize('seconds', [10**1000, experiment_tool.MAX_TIMEOUT_SECONDS])
+def test_transport_guard_caps_extreme_budget_without_rejecting_the_trial(seconds):
+    client = experiment_tool.client_timeout_seconds(dict(max_seconds=seconds))
+    assert client + experiment_tool.TOOL_TIMEOUT_MARGIN_SECONDS == experiment_tool.MAX_TIMEOUT_SECONDS
+
+
+def test_large_transport_guard_uses_bounded_poll_intervals_without_losing_receipt(monkeypatch):
+    clock = iter((0., 0., float(bridge.WAIT_SECONDS), float(bridge.WAIT_SECONDS)))
+    monkeypatch.setattr(experiment_tool.time, 'monotonic', lambda: next(clock))
+    receipt = b'{"status":"collected","call_id":"original"}'
+    class Process:
+        args = ['exp', 'run']
+        waits = []
+        def communicate(self, *, timeout):
+            self.waits.append(timeout)
+            if len(self.waits) == 1:
+                raise subprocess.TimeoutExpired(self.args, timeout, output=b'{"status":')
+            return receipt, b''
+    process = Process()
+    assert experiment_tool._communicate(process, bridge.WAIT_SECONDS + 1000) == (receipt, b'')
+    assert process.waits == [bridge.WAIT_SECONDS, 1000]
+
+
+def test_codex_active_repair_and_resume_keep_the_same_bound_tool_registration(monkeypatch):
+    monkeypatch.setattr(shared_input_views, 'experiment_python_command',
+        lambda module: ['python', '-m', module])
+    monkeypatch.setattr(shared_input_views, 'experiment_python_environment', lambda: {})
+    backend = backends.Codex(dict(native_launcher_argv=['codex'], native_options={},
+        max_seconds=7200, execution_config=dict(configuration=dict(max_seconds=8000, collection_seconds=300))))
+    args = ['codex', 'exec', '-']
+    active = backend.experiment_tool_path(args, '/managed-path', launcher=Path('/task/work/.task-bin/exp'))
+    repair = backend.output_repair_experiment_tool(args)
+    registrations = []
+    for argv in (active, repair):
+        definition = next(value for value in argv if value.startswith('mcp_servers.scid_experiment='))
+        server = tomllib.loads(definition)['mcp_servers']['scid_experiment']
+        registrations.append(server)
+        assert server['tool_timeout_sec'] == 8360
+        position = server['args'].index('--client-timeout-seconds')
+        assert server['args'][position + 1] == '8330'
+        resumed, _ = backend.resume(argv, dict(model='test'), Path('/task'), Path('/pending'),
+            Path('/schema'), dict(thread_id='original-thread'))
+        assert definition in resumed
+        assert backends._CODEX_EXPERIMENT_DIRECT_ONLY in resumed
+    assert '--launcher' in registrations[0]['args']
+    assert '--output-repair' in registrations[1]['args']
 
 
 def test_output_repair_lists_identical_tool_and_refuses_calls_without_client(monkeypatch):

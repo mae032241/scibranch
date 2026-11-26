@@ -1383,12 +1383,13 @@ handoff explanation literally; existing task and call originals remain unchanged
 The task-bound `exp` helper waits and queries verified originals in one W tool
 call. The frozen `same_turn_wait` / `scidiscovery.same-turn-wait.v1` capability
 lets Harbor publish a recoverable receipt before execution finishes. Each short
-query releases its locks before the next sleep. A segment includes the first
-RPC, defaults to 180 seconds, and accepts `--wait-seconds 0..300`. Zero skips
-polling and waits up to five seconds for the initial receipt. Use it with an
-executor that acknowledges submission early. If a synchronous operation
-outlasts the segment, it keeps the original slot until it responds. Recover
-that submission reference with `exp resume`. While the host returns
+query releases its locks before the next sleep. By default the helper keeps
+querying the same pending call and collects its terminal observation in the
+original tool invocation. An operator can enable `allow_early_receipt = true`
+in the trial's `[executor]` table. Only then can the Worker request a bounded
+receipt with `--wait-seconds 0..300`. Zero allows up to five seconds for the
+initial receipt. Omitting the option still waits for completion. An unconfirmed
+submission retains its exact reference for `exp resume`. While the host returns
 `poll_original`, continue with `exp query --call-id`. The helper bounds its waits and
 follow-up RPCs by the verified same-boot research cutoff, leaving time to
 return the current receipt. At an enforced review boundary or when the next

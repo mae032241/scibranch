@@ -29,6 +29,51 @@ max_steps = 8
     return path
 
 
+@pytest.mark.parametrize('allowed', [False, True])
+def test_early_receipt_permission_requires_explicit_operator_opt_in(tmp_path, allowed):
+    path = declaration(tmp_path, '\n[executor]\nmode = "local"\nallow_early_receipt = '
+        + str(allowed).lower() + '\n')
+    settings = research_config.prepare(path, validate_only=True)
+    assert settings.get('allow_early_receipt', False) is allowed
+    document = research_config.to_document(tmp_path / 'instance', settings)
+    assert document['executor'].get('allow_early_receipt', False) is allowed
+    assert research_config.load(path)['allow_early_receipt'] is allowed
+
+
+def test_early_receipt_defaults_off_without_amending_historical_settings(tmp_path):
+    settings = research_config.prepare(declaration(tmp_path), validate_only=True)
+    assert 'allow_early_receipt' not in settings
+    document = research_config.to_document(tmp_path / 'instance', settings)
+    assert 'allow_early_receipt' not in document['executor']
+
+
+@pytest.mark.parametrize('value', ['1', '"true"', '[]'])
+def test_early_receipt_rejects_non_boolean_declarations(tmp_path, value):
+    path = declaration(tmp_path, '\n[executor]\nallow_early_receipt = ' + value + '\n')
+    with pytest.raises(ValueError, match='allow_early_receipt must be boolean'):
+        research_config.prepare(path, validate_only=True)
+
+
+def test_early_receipt_configuration_revision_keeps_sealed_node_permission(tmp_path):
+    from scidiscovery.research_loop import configuration_updates
+    from test_history_handoff import finish
+    root = tmp_path / 'instance'
+    research_config.prepare(declaration(tmp_path, '\n[executor]\nmode = "local"\n'))
+    first, _, _ = finish(root, 1, 'W', [])
+    document = research_config.to_document(root)
+    document['executor']['allow_early_receipt'] = True
+    configuration_updates.submit(root, document, expected_revision=0)
+    second, _, _ = finish(root, 2, 'W', [1])
+    assert configuration_updates.for_job(root, first).get('allow_early_receipt', False) is False
+    assert configuration_updates.for_job(root, second)['allow_early_receipt'] is True
+    document = research_config.to_document(root, configuration_updates.for_job(root, second))
+    document['executor']['allow_early_receipt'] = False
+    configuration_updates.submit(root, document, expected_revision=1)
+    third = c.build_job(root, 3, 'W', [2])
+    assert configuration_updates.for_job(root, second)['allow_early_receipt'] is True
+    assert configuration_updates.for_job(root, third).get('allow_early_receipt', False) is False
+
+
 def worker_capability_declaration(tmp_path, monkeypatch, extra=''):
     launcher = tmp_path / 'codex'
     launcher.write_text('# synthetic launcher identity; never executed\n')

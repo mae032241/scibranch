@@ -7,17 +7,24 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
+import time
 
-from .worker_execution_bridge import MAX_BYTES, MAX_CLIENT_WAIT_SECONDS
+from . import experiment_client
+from .worker_execution_bridge import MAX_BYTES, WAIT_SECONDS
 
 
 MAX_FRAME_BYTES = 64 * 1024
 MAX_ARGUMENTS = 128
-CLIENT_TIMEOUT_SECONDS = MAX_CLIENT_WAIT_SECONDS + 30
+CLIENT_TIMEOUT_MARGIN_SECONDS = experiment_client.RECEIPT_GRACE_SECONDS
+TOOL_TIMEOUT_MARGIN_SECONDS = experiment_client.RECEIPT_GRACE_SECONDS
+# Keep both the native numeric encoder and platform duration arithmetic within
+# a supported finite range. The host enforces the scientific budget.
+MAX_TIMEOUT_SECONDS = experiment_client.MAX_TRANSPORT_SECONDS
+CLIENT_TIMEOUT_SECONDS = WAIT_SECONDS + CLIENT_TIMEOUT_MARGIN_SECONDS
 TOOL = dict(
     name='exp',
     description=('Invoke the current task’s managed experiment command. Pass argument tokens after exp. '
-        'The call waits for its bounded receipt. Use query or resume for the original handle.'),
+        'The call waits for the original result by default. Use query or resume to recover an original handle.'),
     inputSchema=dict(
         type='object',
         properties=dict(arguments=dict(type='array', items=dict(type='string'), maxItems=MAX_ARGUMENTS)),
@@ -26,6 +33,25 @@ TOOL = dict(
     ),
 )
 PROTOCOLS = {'2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'}
+
+
+def client_timeout_seconds(settings):
+    return experiment_client.rpc_timeout_seconds(settings) + CLIENT_TIMEOUT_MARGIN_SECONDS
+
+
+def _communicate(process, timeout):
+    # subprocess's poll timeout has a smaller platform range than our accepted
+    # duration. Retrying communicate preserves its original buffered output.
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(process.args, timeout)
+        try:
+            return process.communicate(timeout=min(remaining, WAIT_SECONDS))
+        except subprocess.TimeoutExpired:
+            if time.monotonic() >= deadline:
+                raise
 
 
 def _text(value, *, error=False):
@@ -41,7 +67,7 @@ def _unknown_receipt(reason, **facts):
         'Reconcile only a known original submission reference. Never replay an uncertain run.', **facts)
 
 
-def _call(launcher, params, *, output_repair=False):
+def _call(launcher, params, *, output_repair=False, client_timeout=None):
     if output_repair:
         return _client_error('known_not_started', 'output_repair_only',
             'Output repair permits original results only; no experiment client was started.')
@@ -62,7 +88,8 @@ def _call(launcher, params, *, output_repair=False):
             error_type=type(error).__name__, errno=error.errno)
     with process:
         try:
-            stdout, stderr = process.communicate(timeout=CLIENT_TIMEOUT_SECONDS)
+            stdout, stderr = _communicate(process,
+                CLIENT_TIMEOUT_SECONDS if client_timeout is None else client_timeout)
         except (OSError, subprocess.TimeoutExpired) as error:
             process.kill()
             return _unknown_receipt('client_timeout' if isinstance(error, subprocess.TimeoutExpired)
@@ -83,7 +110,7 @@ def _call(launcher, params, *, output_repair=False):
         **(dict(stderr_type=error_type) if error_type else dict(stderr_present=bool(stderr))))
 
 
-def serve(launcher, requests, responses, *, output_repair=False):
+def serve(launcher, requests, responses, *, output_repair=False, client_timeout=None):
     """Reply on the same tool request after the bound client returns."""
     for raw in iter(lambda: requests.readline(MAX_FRAME_BYTES + 1), b''):
         if len(raw) > MAX_FRAME_BYTES:
@@ -108,7 +135,8 @@ def serve(launcher, requests, responses, *, output_repair=False):
         elif method == 'tools/list':
             reply['result'] = dict(tools=[TOOL])
         elif method == 'tools/call':
-            reply['result'] = _call(launcher, params, output_repair=output_repair)
+            reply['result'] = _call(launcher, params, output_repair=output_repair,
+                client_timeout=client_timeout)
         else:
             reply['error'] = dict(code=-32601, message='Unknown method')
         responses.write((json.dumps(reply, ensure_ascii=True, allow_nan=False) + '\n').encode())
@@ -120,7 +148,10 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--launcher', type=Path)
     mode.add_argument('--output-repair', action='store_true')
+    parser.add_argument('--client-timeout-seconds', type=int, default=CLIENT_TIMEOUT_SECONDS)
     options = parser.parse_args()
+    if not 0 < options.client_timeout_seconds <= MAX_TIMEOUT_SECONDS - TOOL_TIMEOUT_MARGIN_SECONDS:
+        parser.error('expected a supported positive finite experiment client timeout')
     if options.output_repair:
         serve(None, sys.stdin.buffer, sys.stdout.buffer, output_repair=True)
         return
@@ -131,7 +162,7 @@ def main():
     mode = launcher.stat().st_mode
     if not stat.S_ISREG(mode) or mode & 0o222 or not mode & stat.S_IXUSR:
         parser.error('expected a read-only executable launcher')
-    serve(launcher, sys.stdin.buffer, sys.stdout.buffer)
+    serve(launcher, sys.stdin.buffer, sys.stdout.buffer, client_timeout=options.client_timeout_seconds)
 
 
 if __name__ == '__main__':

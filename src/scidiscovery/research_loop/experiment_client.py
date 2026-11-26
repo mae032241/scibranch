@@ -4,6 +4,7 @@ This is a default presentation boundary, not protection from same-user access.
 """
 from pathlib import Path
 import json
+import math
 import re
 import stat
 
@@ -12,6 +13,28 @@ FROZEN_CODE_DIRECTORY_KEY = 'frozen_code_directory'
 FROZEN_CODE_DIRECTORY_SCHEMA = 'scidiscovery.frozen-code-directory.v1'
 SAME_TURN_WAIT_KEY = 'same_turn_wait'
 SAME_TURN_WAIT_SCHEMA = 'scidiscovery.same-turn-wait.v1'
+
+
+# A silent bridge may have already submitted the call. Recover its original
+# receipt after this window. Known pending calls can span many healthy RPCs.
+DEFAULT_RPC_TIMEOUT_SECONDS = 3600
+MAX_TRANSPORT_SECONDS = 2**31 - 1
+RECEIPT_GRACE_SECONDS = 30
+
+
+def rpc_timeout_seconds(settings):
+    """Cover the frozen research allowance and any declared run/collection window."""
+    def seconds(value):
+        if type(value) not in (float, int) or value <= 0:
+            return 0
+        if isinstance(value, float) and not math.isfinite(value):
+            return 0
+        # Clamp the transport duration only. Budget ownership stays with the host.
+        return min(math.ceil(value), MAX_TRANSPORT_SECONDS - 2 * RECEIPT_GRACE_SECONDS)
+
+    configuration = (settings.get('execution_config') or {}).get('configuration') or {}
+    execution = seconds(configuration.get('max_seconds')) + seconds(configuration.get('collection_seconds'))
+    return max(DEFAULT_RPC_TIMEOUT_SECONDS, seconds(settings.get('max_seconds')), seconds(execution))
 
 
 def same_turn_wait_capability():

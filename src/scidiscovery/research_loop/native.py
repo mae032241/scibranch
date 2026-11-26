@@ -401,11 +401,14 @@ def _same_thread_updates(job, requester_job, delivered_guidance, *, reuse_prior=
     return update
 
 
-def _execution_request_binding(job, intent, interface, command, launcher, tool, *, author=False):
+def _execution_request_binding(job, intent, interface, command, launcher, tool, *, author=False,
+        allow_early_receipt=False):
     """The exact execution instructions this invocation can actually deliver."""
     if interface is None or author or intent.get('output_repair') is not None:return None
     from . import delivery_review
     binding=dict(command=command,lifecycle=interface['capabilities'],result_protocol=interface['result_protocol'])
+    if allow_early_receipt:
+        binding['allow_early_receipt'] = True
     if delivery_review.scope(job)=='delivery_correction':
         binding['frozen_mechanisms']=[dict(number=row['ordinal'],mechanism_ref=row['mechanism_ref'])
             for row in ((job.get('search') or {}).get('breadth') or {}).get('mechanisms',[])]
@@ -485,7 +488,8 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
         author=None, final_return=False, wake_results=None, resume_session_accepted=None,
         managed_launcher=None, managed_tool=None, retained_instruction=None,
         requester_job=None, delivered_guidance=None, execution_binding_unchanged=False,
-        requester_facts_delivered=None, response_rules_delivered=False, response_delivery=None):
+        requester_facts_delivered=None, response_rules_delivered=False, response_delivery=None,
+        allow_early_receipt=False):
     """Pure rendering of the complete request; no later response-format appends.
 
     Static conventions and rules fixed for the whole native thread go to the
@@ -657,7 +661,7 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
         if binding_introduced:
             # A fresh context, or a resumed thread now bound to another node.
             tool_binding=_execution_request_binding(job,intent,execution_interface,managed_command,
-                managed_launcher,managed_tool)
+                managed_launcher,managed_tool,allow_early_receipt=allow_early_receipt)
             prompt+='\nExecution: '+json.dumps(tool_binding,ensure_ascii=False,separators=(',',':'))
         if not same_context:
             if managed_tool is not None:
@@ -705,8 +709,7 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
                 if not bridge_available:
                     # The task-bound bridge's help and receipts supply these
                     # details. Other clients may not carry that guidance.
-                    from .worker_execution_bridge import CLIENT_WAIT_SECONDS
-                    prompt+=(f' Default wait {int(CLIENT_WAIT_SECONDS)}s. Use `--wait-seconds 0` only with submission receipts. '
+                    prompt+=(' Keep the original call identity while waiting and collecting its terminal result. '
                         'Read output_preview first, then output_dir as needed.')
                 if backend_name=='codex' and managed_tool is None:
                     prompt+=(' For Codex shell fallback use exec_command with yield_time_ms:30000 '
@@ -1376,10 +1379,19 @@ def run_native(root: Path, step: int, attempt=0):
     if experiment_config is not None:
         interface=experiment_config['execution_interface']
         if job.get('worker_view_version')==1:
+            from . import experiment_client
             from .worker_execution_bridge import SUBMISSION_DIRECTORY
             command=[sys.executable,'-m','scidiscovery.research_loop.worker_execution_bridge','--submission-directory',str(work/SUBMISSION_DIRECTORY)]
             # Local helper waiting does not grant adapter host-handoff support.
             command.append('--same-turn-wait')
+            if settings.get('allow_early_receipt') is True:
+                command.append('--allow-early-receipt')
+            # Scientific arguments follow this private launcher prefix. They
+            # cannot reinterpret the host-bound submission path or permissions.
+            rpc_timeout = experiment_client.rpc_timeout_seconds(settings)
+            if rpc_timeout > experiment_client.DEFAULT_RPC_TIMEOUT_SECONDS:
+                command.append(f'--rpc-timeout-seconds={rpc_timeout}')
+            command.append('--')
             if job['role']=='W' and not is_author:
                 managed_launcher=shared_input_views.prepare_experiment_launcher(work,command)
                 native_facts=dict(native_facts,experiment_launcher=managed_launcher)
@@ -1425,8 +1437,11 @@ def run_native(root: Path, step: int, attempt=0):
         status['exploration']=dict(observed_tokens_remaining_upper_bound=available['tokens'],
             active_seconds_available=available['seconds'],token_usage_unknown=bool(budget.get('unknown_steps')))
     from . import turn_input
+    allow_early_receipt=(settings.get('allow_early_receipt') is True
+        and job.get('worker_view_version')==1)
     request_execution_binding_sha256=turn_input.digest(_execution_request_binding(job,intent,interface,
-        command,managed_launcher,managed_tool,author=is_author))
+        command,managed_launcher,managed_tool,author=is_author,
+        allow_early_receipt=allow_early_receipt))
     requester_job=None;requester_outcome=None;delivered_guidance=[];execution_binding_unchanged=False
     response_rules_delivered=False
     if resume_session is not None and job['role']=='W' and not is_author:
@@ -1471,6 +1486,7 @@ def run_native(root: Path, step: int, attempt=0):
         resume_session_accepted=resume_session is not None,managed_launcher=managed_launcher,
         managed_tool=managed_tool,retained_instruction=retained_instruction,
         requester_job=requester_job,delivered_guidance=delivered_guidance,
+        allow_early_receipt=allow_early_receipt,
         execution_binding_unchanged=execution_binding_unchanged,
         response_rules_delivered=response_rules_delivered,response_delivery=response_delivery,
         requester_facts_delivered=(requester_outcome is not None

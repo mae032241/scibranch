@@ -190,11 +190,16 @@ def from_document(document, *, base):
             result[target] = budgets[source]
     if 'portfolio_review_after_cycles' in budgets:
         result['portfolio_policy'] = dict(review_after_cycles=budgets['portfolio_review_after_cycles'])
-    executor = _table(document.get('executor', {}), {'mode', 'config', 'resource_policy'}, 'executor')
+    executor = _table(document.get('executor', {}),
+        {'mode', 'config', 'resource_policy', 'allow_early_receipt'}, 'executor')
     for source, target in (('mode', 'experiment_mode'), ('config', 'execution_config'),
                            ('resource_policy', 'execution_resource_policy')):
         if source in executor:
             result[target] = executor[source]
+    if 'allow_early_receipt' in executor:
+        if type(executor['allow_early_receipt']) is not bool:
+            raise ValueError('executor.allow_early_receipt must be boolean')
+        result['allow_early_receipt'] = executor['allow_early_receipt']
     if isinstance(result.get('execution_config'), dict) and 'config_file' in result['execution_config']:
         from scidiscovery.plugin_configuration import configuration_path
         result['execution_config']['config_file'] = str(configuration_path(
@@ -474,6 +479,8 @@ def to_document(root, settings=None):
     executor = {target: copy.deepcopy(value[source]) for source, target in
                 (('experiment_mode', 'mode'), ('execution_config', 'config'), ('execution_resource_policy', 'resource_policy'))
                 if value.get(source) is not None}
+    if value.get('allow_early_receipt') is True:
+        executor['allow_early_receipt'] = True
     if isinstance(executor.get('config'), dict):
         executor['config'].pop('implementation', None)
     policies = {target: value.get(source) is not None for source, target in

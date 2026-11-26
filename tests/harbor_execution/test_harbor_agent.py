@@ -226,6 +226,23 @@ max_observed_tokens = 300000
 '''
 
 
+@pytest.mark.parametrize('allowed', [None, False, True])
+def test_render_preserves_operator_early_receipt_permission_without_inferring_it(entry, allowed):
+    template = _split_template()
+    if allowed is not None:
+        template = template.replace('[executor.config]',
+            '[executor]\nallow_early_receipt = ' + str(allowed).lower() + '\n[executor.config]', 1)
+    cutoff = dict(boot_id='original-host-boot', at_boottime=5800.)
+    text, parsed = entry.render_configuration(template, {}, max_seconds=5400,
+        model_name=None, closeout_seconds=600, wall_deadline=cutoff)
+    assert parsed['executor'].get('allow_early_receipt') is allowed
+    assert ('allow_early_receipt' in parsed['executor']) is (allowed is not None)
+    # Remote Docker's existing capability stays independent of permission to
+    # expose an early receipt through the host's task-bound bridge.
+    assert parsed['executor']['config']['configuration']['same_turn_wait'] is False
+    assert tomllib.loads(text) == parsed
+
+
 def test_render_split_preserves_profile_and_roundtrips_original_toml(entry):
     import tomllib
 

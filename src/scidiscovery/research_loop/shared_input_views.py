@@ -127,7 +127,17 @@ def prepare_experiment_launcher(work, command):
     work=_exact(work)
     expected=[sys.executable,'-m','scidiscovery.research_loop.worker_execution_bridge',
         '--submission-directory',str(work/SUBMISSION_DIRECTORY)]
-    if command not in (expected,[*expected,'--same-turn-wait']):
+    same_turn = [*expected, '--same-turn-wait']
+    fixed = command
+    if command[-1:] == ['--']:
+        fixed = command[:-1]
+        if fixed and fixed[-1].startswith('--rpc-timeout-seconds='):
+            value = fixed[-1].partition('=')[2]
+            if not (value.isascii() and value.isdecimal() and 0 < int(value) <= 2**31-1):
+                raise ValueError('Invalid task-bound bridge transport timeout')
+            fixed = fixed[:-1]
+    if (fixed not in (expected, same_turn)
+            and not (command[-1:] == ['--'] and fixed == [*same_turn, '--allow-early-receipt'])):
         raise ValueError('Experiment launcher requires its exact task-bound bridge command')
     directory=_exact(work/EXPERIMENT_BIN)
     directory.mkdir(mode=0o700,exist_ok=True)
@@ -138,6 +148,8 @@ def prepare_experiment_launcher(work, command):
         raise _unsupported('experiment launcher is not ordinary')
     environment=experiment_python_environment()
     launch=[*experiment_python_command(expected[2]),*command[3:]]
+    if launch[-1] != '--':
+        launch.append('--')
     content=('#!/bin/sh\nexport PYTHONPATH='+shlex.quote(environment['PYTHONPATH'])+
         '\nexec '+shlex.join(launch)+' "$@"\n').encode('utf-8')
     descriptor,temporary=tempfile.mkstemp(prefix='.exp-',dir=directory)

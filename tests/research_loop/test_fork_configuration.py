@@ -25,6 +25,13 @@ def budget_transactions(root):
         'resource_reserve','resource_rebind','resource_bind','resource_settle','resource_release'}]
 
 
+def test_selected_fork_freezes_early_receipt_permission():
+    enabled = dict(allow_early_receipt=True)
+    assert fork_runtime.changed_task_settings({}, {}) == []
+    assert fork_runtime.changed_task_settings({}, enabled) == ['allow_early_receipt']
+    assert fork_runtime.changed_task_settings(enabled, {}) == ['allow_early_receipt']
+
+
 def test_fork_freezes_exact_project_declaration_and_base_identity(tmp_path):
     project=dict(base_root=str(tmp_path/'base'),editable=['src'],scratch=['build'],outputs=['out'],
         base_identity=dict(object_format='sha1',commit='a'*40))

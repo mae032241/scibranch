@@ -244,10 +244,28 @@ def test_custom_same_turn_client_keeps_guidance_without_bound_bridge_receipts(ba
     prompt,_,_=native.render_scientific_request(_worker(1),{}, {},backend_name=backend_name,
         instruction_transport='prompt',execution_interface=interface,managed_command=['custom'])
     execution_text=prompt.split('\nExecution: ',1)[1]
-    assert 'Default wait' in execution_text and '--wait-seconds 0' in execution_text
+    assert 'Default wait' not in execution_text and '--wait-seconds 0' not in execution_text
+    assert 'Keep the original call identity' in execution_text
     assert 'output_preview' in execution_text and 'output_dir' in execution_text
     assert 'handoff.action finalize_response' in execution_text and 'return_control means' in execution_text
     assert 'exp query --call-id' not in prompt and 'exp resume --submission-ref' not in prompt
+
+
+@pytest.mark.parametrize('allowed', [False, True])
+def test_delivered_execution_binding_records_operator_early_receipt_permission(allowed):
+    from scidiscovery.research_loop import native, turn_input
+    job = _worker(1)
+    managed = _managed(1)
+    prompt, _, _ = native.render_scientific_request(job, {}, {}, backend_name='codex',
+        instruction_transport='prompt', allow_early_receipt=allowed, **managed)
+    binding, _ = json.JSONDecoder().raw_decode(prompt.split('\nExecution: ', 1)[1])
+    assert binding.get('allow_early_receipt', False) is allowed
+    denied = native._execution_request_binding(job, {}, managed['execution_interface'],
+        managed['managed_command'], managed.get('managed_launcher'), managed.get('managed_tool'))
+    assert (turn_input.digest(binding) == turn_input.digest(denied)) is (not allowed)
+    # The selected bridge publishes the available wait option through its own
+    # bound help, instead of an unconditional prompt-level permission.
+    assert '--wait-seconds 0' not in prompt
 
 
 @pytest.mark.parametrize('has_mechanism',[False,True])
@@ -356,11 +374,14 @@ def test_codex_tool_path_is_retained_in_actual_launch_and_resume_argv(tmp_path):
         assert command[command.index('--sandbox')+1]=='workspace-write'
         definition=next(item for item in command if item.startswith('mcp_servers.scid_experiment='))
         server=tomllib.loads(definition)['mcp_servers']['scid_experiment']
-        from scidiscovery.research_loop import shared_input_views
+        from scidiscovery.research_loop import experiment_tool, shared_input_views
+        client_timeout = experiment_tool.client_timeout_seconds(backend.settings)
         assert server['args']==[*shared_input_views.experiment_python_command(
-            'scidiscovery.research_loop.experiment_tool')[1:],'--launcher',str(launcher)]
+            'scidiscovery.research_loop.experiment_tool')[1:],'--launcher',str(launcher),
+            '--client-timeout-seconds', str(client_timeout)]
         assert server['env']==shared_input_views.experiment_python_environment()
-        assert server['startup_timeout_sec']==10 and server['tool_timeout_sec']==360
+        assert server['startup_timeout_sec']==10
+        assert server['tool_timeout_sec']==client_timeout+experiment_tool.TOOL_TIMEOUT_MARGIN_SECONDS
     assert backend.experiment_tool()==dict(server='scid_experiment',tool='exp')
     assert backends.Protocol(dict(native_launcher_argv=['fixture'])).experiment_tool_path(argv,path)==argv
 

@@ -57,6 +57,7 @@ def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str],
             worker_profiles: dict | None = None, skills: dict | None = None,
             project: dict | None = None,
             experiment_mode: str | None = None, execution_config: dict | None = None,
+            allow_early_receipt: bool = False,
             source_restrictions: list[dict] | None = None, formal_review_policy: dict | None = None,
             execution_authority_policy: dict | None = None,
             execution_resource_policy: dict | None = None,
@@ -227,6 +228,10 @@ def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str],
         experiment_mode = agent_backends.selected(backend_settings).default_experiment_mode()
     if experiment_mode not in {'local', 'external'}:
         raise ValueError('Experiment mode must be local or external')
+    if type(allow_early_receipt) is not bool:
+        raise ValueError('executor.allow_early_receipt must be boolean')
+    if allow_early_receipt and experiment_mode != 'local':
+        raise ValueError('Early experiment receipts require registered local execution')
     frozen_execution=None
     if experiment_mode=='local':
         from . import experiments
@@ -372,6 +377,9 @@ def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str],
     settings['research_strategy_version'] = 3
     settings['advisory_scope_version'] = 1
     settings['experiment_mode'] = experiment_mode
+    # Omission keeps historical settings identities unchanged and means denied.
+    if allow_early_receipt:
+        settings['allow_early_receipt'] = True
     if frozen_execution is not None:
         settings['execution_config']=frozen_execution
     if resource_policy is not None:

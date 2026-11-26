@@ -621,9 +621,11 @@ reconcile 再消费；unknown 或不可用事实须核对或明确报告障碍�
 
 任务绑定的 `exp` 在一次 W 工具调用内等待并续查已核验的原调用。冻结执行接口的
 `same_turn_wait`／`scidiscovery.same-turn-wait.v1` 能力让 Harbor 在实验完成前发布可恢复回执。
-每次短查询都在休眠前释放锁。每段默认 180 秒，包含首次 RPC，可用 `--wait-seconds` 设为 0–300。
-设为 0 时跳过轮询，最多等 5 秒取得首次回执，适用于可提前确认提交的执行器。同步操作若超过等待
-窗口，会继续占用原槽，直到发布回执。用 `exp resume` 恢复原提交编号。宿主返回 `poll_original` 时，
+每次短查询都在休眠前释放锁。默认由同一次工具调用持续查询原实验并收集终态结果。
+操作者可在试次研究 TOML 的 `[executor]` 中开启 `allow_early_receipt = true`，
+允许 W 对具体调用显式指定 `--wait-seconds 0..300`。0 表示最多等待 5 秒取得首个回执；
+省略该参数时仍等原实验完成。未能确认的提交保留原编号，用 `exp resume` 恢复。
+宿主返回 `poll_original` 时，
 用 `exp query --call-id` 续查。helper 按同 boot 核验的研究截止限制休眠和后续 RPC，并留出返回回执的时间。
 到达强制复核边界，或剩余时间已不够再查询时，W 返回科学 JSON 并保留原调用和最近观测状态。
 软目标和预留线继续为已接受工作提供建议。提交响应中断时，`exp resume --submission-ref Snnn`

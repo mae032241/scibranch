@@ -947,15 +947,18 @@ class Codex(Backend):
 
     def _experiment_tool_registration(self, args, *, launcher=None, output_repair=False):
         if self.standard:
-            from . import shared_input_views
+            from . import experiment_tool, shared_input_views
             command=shared_input_views.experiment_python_command('scidiscovery.research_loop.experiment_tool')
+            client_timeout=experiment_tool.client_timeout_seconds(self.settings)
+            tool_timeout=client_timeout+experiment_tool.TOOL_TIMEOUT_MARGIN_SECONDS
             mode=['--output-repair'] if output_repair else ['--launcher',str(launcher)]
-            server=dict(command=command[0],args=[*command[1:],*mode],
+            server=dict(command=command[0],args=[*command[1:],*mode,
+                    '--client-timeout-seconds',str(client_timeout)],
                 env=shared_input_views.experiment_python_environment(),
                 tools=dict(exp=dict(approval_mode='approve')))
             # The common native permission encoder intentionally accepts no
-            # numbers; these are fixed transport bounds, not native grants.
-            definition=_toml(server)[:-1]+', startup_timeout_sec=10.0, tool_timeout_sec=360}'
+            # numbers; these are transport durations, not native grants.
+            definition=_toml(server)[:-1]+', startup_timeout_sec=10.0, tool_timeout_sec='+str(tool_timeout)+'}'
             position=len(self.launcher)+1
             configs=['-c','mcp_servers.scid_experiment='+definition]
             if self.app_server_transport:

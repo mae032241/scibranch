@@ -49,8 +49,10 @@ def require_mounts():
     except UnsupportedExecution as error:pytest.skip(str(error))
 
 
-@pytest.mark.parametrize('same_turn',[False,True])
-def test_task_launcher_executes_real_bridge_help_with_clear_environment_and_changed_cwd(tmp_path,monkeypatch,same_turn):
+@pytest.mark.parametrize('fixed_options', [[], ['--same-turn-wait'], ['--same-turn-wait', '--'],
+    ['--same-turn-wait', '--rpc-timeout-seconds=7500', '--'],
+    ['--same-turn-wait', '--allow-early-receipt', '--rpc-timeout-seconds=7500', '--']])
+def test_task_launcher_executes_real_bridge_help_with_clear_environment_and_changed_cwd(tmp_path,monkeypatch,fixed_options):
     import shlex
     work=tmp_path/'task with spaces';(work/'work').mkdir(parents=True)
     external=tmp_path/'startup bundle';external.mkdir()
@@ -59,12 +61,14 @@ def test_task_launcher_executes_real_bridge_help_with_clear_environment_and_chan
     monkeypatch.setenv('PYTHONPATH',os.pathsep.join(('',external.name,source,str(external),'')))
     prefix=[sys.executable,'-m','scidiscovery.research_loop.worker_execution_bridge',
         '--submission-directory',str(work/'work/experiment')]
-    if same_turn:prefix.append('--same-turn-wait')
+    prefix.extend(fixed_options)
     launcher=views.prepare_experiment_launcher(work,prefix)
     assert launcher==work/views.EXPERIMENT_BIN/'exp'
     lines=launcher.read_text().splitlines()
     assert shlex.split(lines[1])==['export','PYTHONPATH='+os.pathsep.join((source,str(external)))]
-    assert shlex.split(lines[2])[1:-1]==[*views.experiment_python_command(prefix[2]),*prefix[3:]]
+    expected=[*views.experiment_python_command(prefix[2]),*prefix[3:]]
+    if expected[-1]!='--':expected.append('--')
+    assert shlex.split(lines[2])[1:-1]==expected
     # The model's cwd and shell environment cannot select another installation.
     shadow=tmp_path/'scidiscovery';shadow.mkdir()
     (shadow/'__init__.py').write_text("raise RuntimeError('Caller cwd package was imported')\n")
@@ -75,6 +79,7 @@ def test_task_launcher_executes_real_bridge_help_with_clear_environment_and_chan
         value=json.loads(result.stdout)
         assert value.get('status')!='caller_error'
         assert 'run' in json.dumps(value)
+        assert ('--wait-seconds' in value['helper_wait']) == ('--allow-early-receipt' in fixed_options)
     # An absolute invocation remains usable when a login shell resets PATH.
     result=subprocess.run(['/bin/bash','--noprofile','--norc','-lc',shlex.quote(str(launcher))+' help'],
         cwd=tmp_path,env=dict(environment,PATH='/usr/bin:/bin'),capture_output=True,text=True,timeout=10)

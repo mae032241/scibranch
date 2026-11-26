@@ -533,7 +533,7 @@ def _worker_command_stdout(monkeypatch, capsys, work, arguments, response):
         return response
 
     monkeypatch.setattr(bridge,'_client_rpc',reply)
-    code=bridge.main(['--submission-directory',str(directory),'--same-turn-wait',
+    code=bridge.main(['--submission-directory',str(directory),'--same-turn-wait','--allow-early-receipt','--',
         *arguments,'--wait-seconds','0'])
     captured=capsys.readouterr()
     assert code==response['code'] and not captured.err

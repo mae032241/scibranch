@@ -23,12 +23,12 @@ import threading
 import traceback
 import uuid
 
+from .experiment_client import DEFAULT_RPC_TIMEOUT_SECONDS as WAIT_SECONDS
+
 MAX_BYTES = 256_000
 MAX_REQUEST_BYTES = 64_000
 SUBMISSION_DIRECTORY = 'work/experiment'
 SUBMISSION_REF = re.compile(r'S[0-9]{3,6}\Z')
-WAIT_SECONDS = 3600
-CLIENT_WAIT_SECONDS = 180.
 MAX_CLIENT_WAIT_SECONDS = 300.
 CLIENT_RECEIPT_SECONDS = 5.
 OUTPUT_PREVIEW_BYTES = 1500
@@ -1329,18 +1329,28 @@ def _client_polling_handoff(handoff,*,same_turn_wait):
             and handoff.get('reason')=='host_wait_authorized')
 
 
-def client(directory, arguments, *, wait_seconds=None, same_turn_wait=False, wait_facts=None):
-    """Consume confirmed original calls within one bounded turn segment."""
+def client(directory, arguments, *, wait_seconds=None, same_turn_wait=False,
+        allow_early_receipt=False, rpc_timeout=WAIT_SECONDS, wait_facts=None):
+    """Consume safe original-call polling until terminal or an actual boundary."""
     from scidiscovery.operations.execution import PENDING_EXECUTION_STATES
     from .managed_wait import _handoff_state
+    if type(rpc_timeout) is not int or rpc_timeout<=0:
+        from . import experiments as e
+        raise e.CallerError('The fixed helper transport timeout requires a positive integer.')
+    if wait_seconds is not None:
+        from . import experiments as e
+        if not allow_early_receipt:
+            raise e.CallerError('--wait-seconds requires an explicitly enabled early-receipt trial.')
+        if type(wait_seconds) not in (int,float) or not 0<=wait_seconds<=MAX_CLIENT_WAIT_SECONDS:
+            raise e.CallerError('Choose --wait-seconds from 0 through '+str(int(MAX_CLIENT_WAIT_SECONDS))+'.')
     if wait_facts is not None:wait_facts.clear()
     started=time.monotonic()
-    # Task-bound segments also bound the first RPC, including synchronous
-    # executors. A long operation may return only its original reference.
-    # Zero skips polling with a short receipt RPC; immediate return requires
-    # an executor that supplies an early submission receipt.
-    first_wait=(CLIENT_WAIT_SECONDS if same_turn_wait else None) if wait_seconds is None else (CLIENT_RECEIPT_SECONDS if wait_seconds==0 else wait_seconds)
-    first_deadline=None if first_wait is None else started+first_wait
+    # Normal first receipts retain the existing transport bound. A short
+    # receipt window is permitted only by the frozen trial opt-in plus the
+    # Worker's explicit request; no 180/300-second default may split a run.
+    first_wait=(rpc_timeout if wait_seconds is None else
+        min(rpc_timeout,CLIENT_RECEIPT_SECONDS if wait_seconds==0 else wait_seconds))
+    first_deadline=started+first_wait
     response=_client_rpc(directory,arguments,deadline=first_deadline)
     result=response['result'];handoff=result.get('handoff',{})
     recovery=result.get('recovery',{})
@@ -1350,7 +1360,7 @@ def client(directory, arguments, *, wait_seconds=None, same_turn_wait=False, wai
     original_ref=recovery.get('submission_ref',result.get('submission_ref'))
     call_id=result.get('call_id',handoff.get('call_id'))
     if not isinstance(call_id,str):return response
-    deadline=started+(CLIENT_WAIT_SECONDS if wait_seconds is None else wait_seconds)
+    deadline=float('inf') if wait_seconds is None else started+wait_seconds
     interval=1.;recovering=(arguments[:1]==['resume']
         and recovery.get('current_attempt_match') is True
         and recovery.get('original_call_bound') is True
@@ -1403,8 +1413,9 @@ def client(directory, arguments, *, wait_seconds=None, same_turn_wait=False, wai
             return _wall_closeout(response,call_id)
         now=time.monotonic()
         if deadline-now<CLIENT_RECEIPT_SECONDS:break
-        rpc_deadline=(deadline if wall_remaining is None else
-            min(deadline,now+wall_remaining-CLIENT_RECEIPT_SECONDS))
+        rpc_deadline=min(deadline,now+rpc_timeout)
+        if wall_remaining is not None:
+            rpc_deadline=min(rpc_deadline,now+wall_remaining-CLIENT_RECEIPT_SECONDS)
         applied_wall(wall_remaining)
         terminal=response if operation=='collect' else None
         try:next_response=_client_rpc(directory,[operation,'--call-id',call_id],deadline=rpc_deadline)
@@ -1770,26 +1781,61 @@ def main(argv=None):
     try:
         if len(arguments)<2 or arguments[0]!='--submission-directory':
             raise e.CallerError('Use exp help from the assigned task; the tool selects its own submission directory.')
-        same_turn_wait=arguments[2:3]==['--same-turn-wait']
-        scientific,wait_seconds=_client_options(arguments[3 if same_turn_wait else 2:])
+        # New launchers delimit the fixed private prefix. Never consume an
+        # opt-in flag from the Worker's scientific argv. Historical launchers
+        # retain only their existing --same-turn-wait marker.
+        prefix_end=2
+        while arguments[prefix_end:prefix_end+1] and (arguments[prefix_end] in {
+                '--same-turn-wait','--allow-early-receipt'}
+                or arguments[prefix_end].startswith('--rpc-timeout-seconds=')):
+            prefix_end+=1
+        delimited=arguments[prefix_end:prefix_end+1]==['--']
+        if delimited:
+            prefix=arguments[2:prefix_end]
+            keys=[item.partition('=')[0] for item in prefix]
+            if len(keys)!=len(set(keys)):
+                raise e.CallerError('Ordinary fixed helper prefix required.')
+            same_turn_wait='--same-turn-wait' in prefix
+            allow_early_receipt='--allow-early-receipt' in prefix
+            rpc_timeout=WAIT_SECONDS
+            for item in prefix:
+                if item.startswith('--rpc-timeout-seconds='):
+                    value=item.partition('=')[2]
+                    if re.fullmatch(r'[1-9][0-9]*',value) is None:
+                        raise e.CallerError('The fixed helper transport timeout requires a positive integer.')
+                    rpc_timeout=int(value)
+            scientific_start=prefix_end+1
+        else:
+            same_turn_wait=arguments[2:3]==['--same-turn-wait']
+            allow_early_receipt=False
+            rpc_timeout=WAIT_SECONDS
+            scientific_start=3 if same_turn_wait else 2
+        scientific,wait_seconds=_client_options(arguments[scientific_start:])
+        if wait_seconds is not None and not allow_early_receipt:
+            raise e.CallerError('--wait-seconds requires an explicitly enabled early-receipt trial.')
         control=scientific[:scientific.index('--')] if '--' in scientific else scientific
         if not scientific or scientific[0] in {'help','--help','-h'} or '--help' in control or '-h' in control:
             command=(scientific[1] if scientific and scientific[0]=='help' and len(scientific)==2 else
                 scientific[0] if scientific and scientific[0] in COMMANDS else None)
             if command=='resume':
-                response=dict(code=0,result=dict(status='help',usage='exp resume [--submission-ref Snnn] [--wait-seconds 0..300]',
+                response=dict(code=0,result=dict(status='help',usage='exp resume [--submission-ref Snnn]'+(
+                    ' [--wait-seconds 0..300]' if allow_early_receipt else ''),
                     note='Recover the exact original submission response without replay. Without a reference, use the exact current submit.json slot; it is published before execution even if the helper dies before a reply.'))
             else:response=dict(code=0,result=e.cli_help(command))
             response['result']['helper_wait']=(
-                f'Task-bound wait segments default to {int(CLIENT_WAIT_SECONDS)} seconds, including the first RPC. '
-                f'Use --wait-seconds to set a limit up to {int(MAX_CLIENT_WAIT_SECONDS)}. '
-                f'Pass 0 to skip polling and wait up to {int(CLIENT_RECEIPT_SECONDS)} seconds for an early receipt. '
-                'Synchronous work may outlast the segment and still own the slot. Follow the receipt to query '
-                'by original call ID, recover by submission reference, or return control. Never repeat exp run.')
+                'The helper waits for the exact original call to reach a terminal state on safely queryable paths. '
+                'It returns when reconciliation, cancellation, an enforced review, the research wall deadline, '
+                'or another real execution boundary requires control. Never repeat exp run.')
+            if allow_early_receipt:
+                response['result']['helper_wait']+=(
+                    f' This trial permits an explicit --wait-seconds limit from 0 through {int(MAX_CLIENT_WAIT_SECONDS)}; '
+                    f'0 skips polling with a {int(CLIENT_RECEIPT_SECONDS)}-second early-receipt window. '
+                    'Without that explicit option the helper still waits for terminal. '
+                    'Follow an early receipt by original call ID or exact submission reference.')
             if command is None:response['result']['helper_recovery']='exp resume [--submission-ref Snnn]'
         else:
             response=client(arguments[1],scientific,wait_seconds=wait_seconds,same_turn_wait=same_turn_wait,
-                wait_facts=wait_facts)
+                allow_early_receipt=allow_early_receipt,rpc_timeout=rpc_timeout,wait_facts=wait_facts)
     except e.CallerError as error:response=dict(code=2,result=e.caller_feedback(error))
     except _SubmissionSlotBusy as error:
         response=_unknown(reason='original_submission_slot_blocked',note=str(error))
