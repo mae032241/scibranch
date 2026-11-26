@@ -1640,3 +1640,118 @@ def test_consultation_launch_does_not_guess_when_context_telemetry_is_absent_or_
     else:
         assert plan['context_mode'] == 'same_context' and plan['session'] == session
         assert plan['worker_continuation']['mode'] == 'resume_requested'
+
+
+def _self_contained_delivery_scene(tmp_path):
+    """Latest Masked async W1 -> A2 -> W3 shape, without private trial inputs."""
+    from scidiscovery.research_loop import delivery_review
+    root,job,settings,session,state=original(tmp_path)
+    job.update(worker_continuity_version=2,research_strategy_version=3,
+        evidence_return=delivery_review.make('delivery_correction',2,1))
+    subject=dict(path='inputs/parents/001/artifacts/submission.tar',size_bytes=10240)
+    job['direct_materials']=[subject]
+    # Compact history deliberately omits candidate facts. Its count is not an
+    # identity, and a rejected candidate-memory projection grants no verdict.
+    job['history']=dict(view=dict(candidates=dict(count=1,current_candidate=None,
+        candidate_facts=[],candidate_facts_omitted_count=1),research_preview=dict(
+        candidates=[],diagnostics=[dict(reason='candidate_original_unavailable')])))
+    advisor=dict(step=2,role='A',research_strategy_version=3,
+        evidence_return=delivery_review.make('delivery_review',1,0),
+        assessment_handoff=dict(current_w='inputs/parents/001/conclusion.json'),
+        direct_refs=[dict(path='inputs/parents/001/conclusion.json')])
+    c.write(root/'jobs/002.json',advisor)
+    parents={1:dict(job=dict(step=1,role='W',research_strategy_version=3),
+        payload=dict(stage_intent='decision',scientific_result='Retained packaged implementation and controls.',
+            limitations=['Hidden score unavailable.'],research_memory=dict(candidates=[
+                dict(candidate='artifacts/submission.tar',limitations=['Finite controls only.'])])),
+        seal=dict(c.read(root/'native-evidence/001/result-identity.json'),materials=[subject])),
+        2:dict(job=advisor,payload=dict(next_action='continue_w',
+            scientific_result='One geometric restriction needs a bounded check.',limitations=['Case not yet executed.'],
+            decision_request=dict(decision='candidate',question='Check a valid wide polynomial pocket.',
+                change_criterion='A valid accuracy failure requires repair; agreement resolves this concern.')),
+            seal=c.read(root/'native-evidence/002/result-identity.json'))}
+    job['worker_continuation']=continuation.consultation_binding(root,job,parents=parents)
+    return root,job,parents,settings,session,state,subject
+
+
+def test_new_self_contained_delivery_correction_uses_fresh_context_and_exact_public_subject(tmp_path,monkeypatch):
+    root,job,parents,settings,session,state,subject=_self_contained_delivery_scene(tmp_path)
+    with monkeypatch.context() as accepted:
+        def forbidden(*args,**kwargs):raise AssertionError('Context classification reopened an original')
+        accepted.setattr(c,'read',forbidden)
+        job['delivery_context']=continuation.delivery_context_from_facts(job,parents=parents)
+    assert job['delivery_context']==dict(version=1,subject=subject)
+    backend=backends.selected(settings)
+    plan=continuation.consultation_launch(root,job,settings=settings,backend=backend,profile=PROFILE)
+    assert plan['context_mode']=='new_context' and 'session' not in plan
+    assert plan['worker_continuation']['fallback_reason']=='delivery_correction_self_contained'
+    with monkeypatch.context() as accepted:
+        accepted.setattr(c,'read',forbidden)
+        consumed=continuation.consultation_intent(job,plan,settings=settings,backend=backend)
+    assert consumed==dict(worker_continuation=plan['worker_continuation'])
+    advisor=parents[2]
+    view=c._parent_view(job,job['direct_refs'][1],source=dict(facts=advisor,public=advisor['payload'],
+        member=dict(navigation=dict(path='nodes/example/002/index.json'))))
+    assert view['correction_subject']==subject
+    assert view['decision_request']==advisor['payload']['decision_request']
+    assert view['relation']=='consultation_advice'
+
+
+@pytest.mark.parametrize('change',[
+    'research_return','ordinary_consultation','missing_question','missing_criterion','noncandidate',
+    'missing_summary','no_declaration','multiple_candidates','prose_candidate','missing_material',
+    'unbound_material','changed_size','consumed_correction','historical_version','extra_request_field',
+    'conflicting_nomination','same_name_candidate_reference','malformed_nominations','recommendation_conflict',
+])
+def test_selective_delivery_context_requires_exact_self_contained_facts(tmp_path,change):
+    root,job,parents,settings,session,state,subject=_self_contained_delivery_scene(tmp_path)
+    if change=='research_return':
+        job.pop('evidence_return');parents[2]['payload']['next_action']='resume_research'
+    if change=='ordinary_consultation':
+        job.pop('evidence_return');parents[2]['job'].pop('evidence_return')
+    if change=='missing_question':parents[2]['payload']['decision_request']['question']=' '
+    if change=='missing_criterion':parents[2]['payload']['decision_request'].pop('change_criterion')
+    if change=='extra_request_field':parents[2]['payload']['decision_request']['subject']='another object'
+    if change=='noncandidate':parents[2]['payload']['decision_request']['decision']='direction'
+    if change=='missing_summary':parents[1]['payload']['scientific_result']=''
+    if change=='no_declaration':parents[1]['payload'].pop('research_memory')
+    if change=='multiple_candidates':parents[1]['payload']['research_memory']['candidates'].append(
+        dict(candidate='artifacts/other.tar'))
+    if change=='prose_candidate':parents[1]['payload']['research_memory']['candidates'][0]['candidate']='use submission.tar'
+    if change=='missing_material':parents[1]['seal']['materials']=[]
+    if change=='unbound_material':job['direct_materials']=[]
+    if change=='changed_size':job['direct_materials']=[dict(subject,size_bytes=999)]
+    if change=='consumed_correction':parents[2]['job']['evidence_return']['corrections_used']=1
+    if change=='historical_version':job['worker_continuity_version']=1
+    if change in {'conflicting_nomination','same_name_candidate_reference'}:
+        candidate='W001-C013/artifacts/other.tar' if change=='conflicting_nomination' else 'W001-C013/artifacts/submission.tar'
+        parents[1]['payload']['candidate_nominations']=dict(
+            representatives=[dict(candidate=candidate,mechanism_ref='M1')],extras=[])
+    if change=='malformed_nominations':parents[1]['payload']['candidate_nominations']=dict(representatives='unknown')
+    if change=='recommendation_conflict':parents[1]['payload']['candidate_recommendation']='W001-C013/artifacts/other.tar'
+    assert continuation.delivery_context_from_facts(job,parents=parents) is None
+
+
+def test_empty_nomination_lists_do_not_invent_a_conflicting_subject(tmp_path):
+    root,job,parents,settings,session,state,subject=_self_contained_delivery_scene(tmp_path)
+    parents[1]['payload']['candidate_nominations']=dict(representatives=[],extras=[])
+    assert continuation.delivery_context_from_facts(job,parents=parents)==dict(version=1,subject=subject)
+
+
+def test_historical_bounded_correction_retains_session_and_fresh_plan_still_checks_source(tmp_path):
+    root,job,parents,settings,session,state,subject=_self_contained_delivery_scene(tmp_path)
+    backend=backends.selected(settings)
+    # Existing frozen W3 has no selective marker, even when equivalent new jobs qualify.
+    assert continuation.consultation_launch(root,job,settings=settings,backend=backend,
+        profile=PROFILE)['session']==session
+    job['delivery_context']=continuation.delivery_context_from_facts(job,parents=parents)
+    path=root/'native-evidence/001/native-outcome.json';outcome=c.read(path)
+    outcome['stop_reason']='cancelled';c.write(path,outcome)
+    with pytest.raises(continuation.ResumeUnavailable):
+        continuation.consultation_launch(root,job,settings=settings,backend=backend,profile=PROFILE)
+
+
+def test_candidate_count_without_an_exact_declaration_never_selects_fresh_context(tmp_path):
+    root,job,parents,settings,session,state,subject=_self_contained_delivery_scene(tmp_path)
+    parents[1]['payload'].pop('research_memory')
+    assert continuation.delivery_context_from_facts(job,parents=parents) is None

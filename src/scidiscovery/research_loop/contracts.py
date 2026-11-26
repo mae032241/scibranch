@@ -701,6 +701,8 @@ def _parent_view(job, ref, *, source=None, limitation_bytes=1024):
                 if delivery_advice:
                     view['next_action']=payload['next_action']
                     view['decision_request']=copy.deepcopy(payload['decision_request'])
+                    if job.get('delivery_context') is not None:
+                        view['correction_subject']=copy.deepcopy(job['delivery_context']['subject'])
             elif advice_step is None and delivery_review.scope(job) is None:
                 # An assigned H/A/E return reaches W with its authored result.
                 # A bound advice relation above is the only advice text shown once.
@@ -3019,11 +3021,16 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
     if retained is not None:
         if 'worker_continuation' in retained:
             job['worker_continuation']=retained['worker_continuation']
+        if 'delivery_context' in retained:
+            job['delivery_context']=retained['delivery_context']
     else:
         from . import continuation
         worker_continuation=continuation.consultation_binding(root,job,parents=parent_facts)
         if worker_continuation is not None:
             job['worker_continuation']=worker_continuation
+            delivery_context=continuation.delivery_context_from_facts(job,parents=parent_facts)
+            if delivery_context is not None:
+                job['delivery_context']=delivery_context
     if purpose == 'closeout' and delivery_sources.get('catalogue'):
         catalogue_path = work / 'inputs/delivery-candidates.json'
         catalogue = dict(items=delivery_sources['items'], omitted_count=delivery_sources['omitted_count'])
@@ -3415,6 +3422,10 @@ def load_validated_input_facts(root,work,job,*,base,policy,head,sources=None):
         from . import continuation
         if job.get('worker_continuation')!=continuation.consultation_binding(root,job,parents=sources):
             raise ValueError('Worker continuation changed its exact consultation originals')
+        if ('delivery_context' in job and (job.get('worker_continuation') is None
+                or job['delivery_context'] is None
+                or job['delivery_context']!=continuation.delivery_context_from_facts(job,parents=sources))):
+            raise ValueError('Delivery correction context changed its exact retained subject')
     if job.get('purpose') == 'closeout':
         from . import budget, delivery
         boundary = job.get('closeout_begin') or {}

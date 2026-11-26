@@ -15,10 +15,76 @@ class ResumeUnavailable(ValueError):
 
 
 # Bounded carryover for pre-delivery A `resume_research` thread reuse.
-# `continue_w` / consultation / `delivery_correction` keep the verified session;
-# only reopening an open-ended research stage rotates when the reviewed W's
+# Ordinary `continue_w` / consultation keep the verified session. A newly frozen
+# self-contained delivery correction can explicitly select fresh context below;
+# reopening an open-ended research stage rotates when the reviewed W's
 # reliably reported current window occupies at least half its model context.
 RESUME_RESEARCH_MAX_CONTEXT_RATIO_PERCENT = 50
+
+
+def delivery_context_from_facts(job, *, parents):
+    """Select a cold bounded correction from accepted facts, never prose or IO.
+
+    A declared artifact here identifies only the retained subject of the check.
+    It grants no candidate acceptance, scientific qualification or permission.
+    """
+    from . import delivery_review
+    if job.get('worker_continuity_version') != 2 or delivery_review.scope(job) != 'delivery_correction':
+        return None
+    current=delivery_review.binding(job)
+    advice=parents.get(current['step'])
+    if advice is None or current['step'] != job['step']-1:
+        return None
+    bound=delivery_review.binding(advice['job'])
+    if (bound is None or bound['kind']!='delivery_review' or bound['corrections_used']!=0
+            or advice['payload'].get('next_action')!='continue_w'):
+        return None
+    continuity=job.get('worker_continuation')
+    if (not isinstance(continuity,dict) or continuity.get('version')!=1
+            or continuity.get('advice_step')!=current['step']):
+        return None
+    requester=continuity.get('requester_step')
+    source=parents.get(requester)
+    request=advice['payload'].get('decision_request')
+    if (source is None or source['job'].get('role')!='W' or not isinstance(request,dict)
+            or set(request)!={'decision','question','change_criterion'} or request.get('decision')!='candidate'
+            or any(not isinstance(request.get(key),str) or not request[key].strip()
+                for key in ('question','change_criterion'))
+            or any(not isinstance(facts['payload'].get('scientific_result'),str)
+                or not facts['payload']['scientific_result'].strip() for facts in (source,advice))
+            or any(not any(ref.get('path')==f'inputs/parents/{step:03d}/conclusion.json'
+                for ref in job.get('direct_refs',[])) for step in (requester,current['step']))):
+        return None
+    memory=source['payload'].get('research_memory')
+    candidates=memory.get('candidates') if isinstance(memory,dict) else None
+    if not isinstance(candidates,list) or len(candidates)!=1 or not isinstance(candidates[0],dict):
+        return None
+    declared=candidates[0].get('candidate')
+    if not isinstance(declared,str):
+        return None
+    local=Path(declared)
+    if (local.is_absolute() or '..' in local.parts or '\\' in declared
+            or local.as_posix()!=declared or len(local.parts)<2 or local.parts[0]!='artifacts'):
+        return None
+    # Candidate references and local artifact names are different identity
+    # domains. Do not privilege memory over another structured nomination, or
+    # equate a candidate-reference suffix with the same retained artifact.
+    nominations=source['payload'].get('candidate_nominations')
+    if nominations is not None and (not isinstance(nominations,dict)
+            or any(not isinstance(nominations.get(field,[]),list) or nominations.get(field)
+                for field in ('representatives','extras'))):
+        return None
+    recommendation=source['payload'].get('candidate_recommendation')
+    if recommendation is not None and recommendation!=declared:
+        return None
+    path=f'inputs/parents/{requester:03d}/{declared}'
+    retained=[row for row in source['seal'].get('materials',[]) if row.get('path')==path]
+    available=[row for row in job.get('direct_materials',[]) if row.get('path')==path]
+    if (len(retained)!=1 or len(available)!=1
+            or type(retained[0].get('size_bytes')) is not int or retained[0]['size_bytes']<=0
+            or available[0].get('size_bytes')!=retained[0]['size_bytes']):
+        return None
+    return dict(version=1,subject=dict(path=path,size_bytes=retained[0]['size_bytes']))
 
 
 def _consultation_context_exceeds_resume_bound(job, advice_job, outcome):
@@ -135,6 +201,18 @@ def consultation_launch(root, job, *, settings, backend, profile):
             or any(not any(ref['path']==f'inputs/parents/{step:03d}/conclusion.json'
                 for ref in job.get('direct_refs',[])) for step in (source,advice))):
         raise ValueError('Worker consultation continuation changed its exact originals')
+    delivery_context=job.get('delivery_context')
+    if delivery_context is not None:
+        from . import delivery_review
+        subject=delivery_context.get('subject') if isinstance(delivery_context,dict) else None
+        if (job.get('worker_continuity_version')!=2
+                or delivery_review.scope(job)!='delivery_correction'
+                or not isinstance(delivery_context,dict) or set(delivery_context)!={'version','subject'}
+                or type(delivery_context.get('version')) is not int or delivery_context['version']!=1
+                or not isinstance(subject,dict) or set(subject)!={'path','size_bytes'}
+                or not any(subject=={key:row.get(key) for key in ('path','size_bytes')}
+                    for row in job.get('direct_materials',[]))):
+            raise ValueError('Delivery correction context lost its frozen public subject')
     public=dict(version=1,requester_step=source,advice_step=advice)
     def fresh(reason):
         return dict(context_mode='new_context',worker_continuation=dict(public,
@@ -179,6 +257,8 @@ def consultation_launch(root, job, *, settings, backend, profile):
     advice_job=c.read(c.regular(Path(binding['advice_job']['path'])))
     if _consultation_context_exceeds_resume_bound(job,advice_job,outcome):
         return fresh('consultation_resume_context_size_exceeded')
+    if delivery_context is not None:
+        return fresh('delivery_correction_self_contained')
     if (original.get('native_profile')!=profile
             or ('native_subagents' in original)!=('native_subagents' in job)
             or original.get('native_subagents')!=job.get('native_subagents')):

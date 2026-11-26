@@ -335,8 +335,13 @@ assessment cycle, update main-line judgment, recommend a candidate or grant qual
 
 With version 2, a pre-delivery A returning `resume_research` or its one bounded
 `continue_w` can also resume the verified session of the exact reviewed W.
-An ambiguous or unavailable original uses a new context. When a pre-delivery A
-returns `resume_research`, the successor starts in a new context if the reviewed
+For newly prepared bounded candidate corrections, a fresh W window is used when
+the accepted review supplies a question and a change criterion and the handoff
+identifies a single retained candidate artifact from the reviewed W. The new W
+receives its input path alongside the review. Separate representative or extra
+nominations leave the correction on the usual session-selection path. A fresh
+context is also needed when the original session cannot be identified or resumed.
+When a pre-delivery A returns `resume_research`, the successor starts in a new context if the reviewed
 W's last reported usage for its current window is at least 50% of that window's
 capacity. The launch records `consultation_resume_context_size_exceeded`. If
 current-window usage is unavailable, the usual session checks apply. The successor receives
