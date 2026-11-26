@@ -524,6 +524,73 @@ def _routine_receipt_feedback(work):
         budget=feedback.budget_hint(work))
 
 
+def _worker_command_stdout(monkeypatch, capsys, work, arguments, response):
+    from scidiscovery.research_loop import worker_execution_bridge as bridge
+    directory=work/'work/experiment'
+
+    def reply(selected, scientific, *, deadline=None):
+        assert Path(selected)==directory and scientific==arguments
+        return response
+
+    monkeypatch.setattr(bridge,'_client_rpc',reply)
+    code=bridge.main(['--submission-directory',str(directory),'--same-turn-wait',
+        *arguments,'--wait-seconds','0'])
+    captured=capsys.readouterr()
+    assert code==response['code'] and not captured.err
+    return json.loads(captured.out)
+
+
+@pytest.mark.parametrize('arguments,public', [
+    (['capabilities','--start','0'],dict(executor='local_execution:command',
+        lifecycle=dict(query=True,collect=True),contracts=[])),
+    (['describe','--key','public-contract','--output','work/public-contract.txt'],
+        dict(key='public-contract',kind='public_contract',
+            contract=dict(path='work/public-contract.txt',size_bytes=12))),
+    (['lineage-status'],dict(version=1,calls=[],counts={},coverage='complete'))])
+def test_worker_auxiliary_command_folds_neutral_feedback_with_wall(tmp_path, monkeypatch, capsys, arguments, public):
+    from scidiscovery.research_loop import budget
+    work=tmp_path/'node';advisory=_routine_receipt_feedback(work)
+    advisory['review']['research_wall_deadline']=dict(boot_id='host-private-boot',at_boottime=1100.)
+    response=dict(code=0,result=dict(public,feedback=advisory))
+    original=json.loads(json.dumps(response))
+
+    def forbidden_clock():raise AssertionError('Auxiliary rendering must not resample the host clock')
+
+    monkeypatch.setattr(budget,'clock_stamp',forbidden_clock)
+    assert _worker_command_stdout(monkeypatch,capsys,work,arguments,response)==public
+    assert response==original
+
+
+@pytest.mark.parametrize('variation', ['unknown','pending','other_command','failed_command',
+    'malformed_wall','forced_review','reserve_risk','shared_notice','unknown_review'])
+def test_worker_auxiliary_command_keeps_unknown_pending_warning_or_risk_feedback(tmp_path, monkeypatch, capsys, variation):
+    work=tmp_path/'node';advisory=_routine_receipt_feedback(work)
+    advisory['review']['research_wall_deadline']=dict(boot_id='host-private-boot',at_boottime=1100.)
+    arguments=['capabilities'];result=dict(executor='local_execution:command',feedback=advisory);code=0
+    if variation=='unknown':result['status']='unknown'
+    elif variation=='pending':
+        result.update(state='running',call_id='call-A',handoff=dict(action='poll_original',reason='same_turn_wait'))
+    elif variation=='other_command':arguments=['query','--call-id','call-A']
+    elif variation=='failed_command':code=3
+    elif variation=='malformed_wall':advisory['review']['research_wall_deadline']['at_boottime']='unknown'
+    elif variation=='forced_review':
+        advisory['review'].update(requested=True,enforced=True,reason='worker_direction_review_due')
+    elif variation=='reserve_risk':
+        advisory['budget'].update(reserve_state='reached',
+            review_request=dict(requested=True,reason='reserve_reached',enforced=False))
+    elif variation=='shared_notice':
+        advisory['budget']['closeout_notices']=dict(time=dict(cause='shared',text='Keep shared time risk.'))
+    else:advisory['review']['extra_fact']='Keep unknown review fact.'
+    response=dict(code=code,result=result)
+    shown=_worker_command_stdout(monkeypatch,capsys,work,arguments,response)
+    expected=json.loads(json.dumps(advisory))
+    expected['review'].pop('research_wall_deadline')
+    assert shown['feedback']==expected
+    assert shown['feedback']['budget']['shared_active_seconds_remaining']==100.
+    assert 'host-private-boot' not in json.dumps(shown)
+    assert 'research_wall_deadline' in advisory['review']
+
+
 @pytest.mark.parametrize('status,code,extra', [
     ('error',3,dict(diagnostic='Keep diagnostic.',public_error=dict(code='AdapterError'),returncode=5)),
     ('collected',0,dict(scientific_result_status='invalid')),
@@ -566,15 +633,18 @@ def test_worker_keeps_consumed_shared_notice_numeric_risk_and_new_notices(tmp_pa
     assert result['feedback']['budget']['closeout_notices']['token']==notices['token']
 
 
-@pytest.mark.parametrize('consumed', [False,True])
-def test_worker_pending_cutoff_keeps_visible_budget_until_exact_consumption(tmp_path, monkeypatch, consumed):
+@pytest.mark.parametrize('consumption', ['none','exact','different_call','different_cutoff'])
+def test_worker_pending_cutoff_keeps_visible_budget_until_exact_consumption(tmp_path, monkeypatch, consumption):
     from scidiscovery.research_loop import budget, worker_execution_bridge as bridge
     advisory=_routine_receipt_feedback(tmp_path/'node')
     cutoff=dict(boot_id='host-private-boot',at_boottime=1100.)
     advisory['review']['research_wall_deadline']=cutoff
     result=dict(status='running',call_id='call-A',feedback=advisory,
         handoff=dict(action='poll_original',reason='same_turn_wait',same_turn_wait=True))
-    facts=dict(wall=dict(call_id='call-A',research_wall_deadline=cutoff)) if consumed else {}
+    consumed=consumption=='exact'
+    facts={} if consumption=='none' else dict(wall=dict(call_id='call-A',research_wall_deadline=cutoff))
+    if consumption=='different_call':facts['wall']['call_id']='call-B'
+    elif consumption=='different_cutoff':facts['wall']['research_wall_deadline']=dict(cutoff,at_boottime=1101.)
     def forbidden_clock():raise AssertionError('The projection must not resample the host clock')
     monkeypatch.setattr(budget,'clock_stamp',forbidden_clock)
     shown=bridge._stdout_result(dict(code=0,result=result),tmp_path/'not-a-submission-directory',wait_facts=facts)

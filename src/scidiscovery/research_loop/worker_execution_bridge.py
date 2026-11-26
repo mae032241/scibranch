@@ -1706,8 +1706,8 @@ def _stdout_result(response,directory,*,wait_facts=None,command=None):
     _stdout_execution_facts(result)
     feedback=result.get('feedback')
     if isinstance(feedback,dict):
-        # Feedback is independent of result diagnostics and command kind.
-        # Pending calls still retain any wall cutoff the helper has not consumed.
+        # Pending calls retain any wall cutoff the helper has not consumed.
+        # Successful auxiliary commands have no original-call wait to bound.
         handoff=result.get('handoff');handoff=handoff if isinstance(handoff,dict) else {}
         cutoff=_research_wall_deadline(result)
         call_id=result.get('call_id')
@@ -1720,11 +1720,14 @@ def _stdout_result(response,directory,*,wait_facts=None,command=None):
             and result.get('status') in {None,'collected',state}
             and state in {'known_success','known_failed'}
             and handoff.get('action')=='consume_terminal' and handoff.get('reason')=='original_terminal_verified')
+        auxiliary=(response.get('code')==0 and cutoff is not None
+            and command in {'capabilities','describe','lineage-status'}
+            and not {'status','state','call_id','handoff'} & result.keys())
         candidate=dict(feedback)
         candidate.pop('qualification',None)
         if isinstance(candidate.get('review'),dict):
             candidate['review']=dict(candidate['review'])
-            if terminal or wall_consumed:candidate['review'].pop('research_wall_deadline',None)
+            if terminal or wall_consumed or auxiliary:candidate['review'].pop('research_wall_deadline',None)
         feedback.pop('qualification',None)
         if isinstance(feedback.get('review'),dict):feedback['review'].pop('research_wall_deadline',None)
         if _stdout_routine_feedback(candidate,consumed_soft_target=True):result.pop('feedback')
@@ -1732,7 +1735,7 @@ def _stdout_result(response,directory,*,wait_facts=None,command=None):
     if isinstance(handoff,dict):
         routine={
             ('poll_original','same_turn_wait'):
-                'Query the original call with exp query --call-id '+str(result.get('call_id',''))+'.',
+                'Query the original call with exp query --call-id '+str(result.get('call_id',''))+'. Never rerun.',
             ('return_control','host_wait_authorized'):
                 'Return scientific JSON with the pending call and limitations; the host waits.',
         }
