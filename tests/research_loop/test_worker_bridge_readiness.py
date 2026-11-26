@@ -1776,3 +1776,25 @@ def test_query_display_keeps_zero_metrics_and_unknown_status_without_mutating_re
     shown=bridge._stdout_result({'code':0,'result':result},tmp_path,command='query')
     assert shown==dict(state='unknown',direction='minimize',metric=0,returncode=None,result={'metric':None})
     assert 'candidate_id' in result
+
+
+def test_stdout_only_preview_uses_full_preview_budget_without_400b_truncation(tmp_path):
+    directory,response=display_receipt(tmp_path)
+    output_dir=directory.parent.parent/'work/retained-experiments/call-A/outputs'
+    stdout_text='profile line: '+'x'*950+'\ndone\n'
+    stdout_path=output_dir/'execution-logs/stdout.txt'
+    stdout_path.write_text(stdout_text)
+    stderr_path=output_dir/'execution-logs/stderr.txt'
+    stderr_path.write_text('')
+    response['result']['outputs']=[
+        dict(name='execution-logs/stdout.txt',path=str(stdout_path),
+            size_bytes=len(stdout_text.encode()),media_type='text/plain',retention='retained_original'),
+        dict(name='execution-logs/stderr.txt',path=str(stderr_path),
+            size_bytes=0,media_type='text/plain',retention='retained_original'),
+    ]
+    shown=bridge._stdout_result(response,directory)
+    assert len(shown['output_preview'])==1
+    preview=shown['output_preview'][0]
+    assert preview['name']=='execution-logs/stdout.txt'
+    assert preview['text']==stdout_text and preview['truncated'] is False
+    assert len(bridge._encoded(shown['output_preview']))<=bridge.OUTPUT_PREVIEW_BYTES

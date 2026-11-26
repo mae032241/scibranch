@@ -1537,6 +1537,7 @@ def _preview_kind(name):
 def _output_previews(outputs,read,render,*,failed=False,max_bytes=OUTPUT_PREVIEW_BYTES):
     """Shared, serialized-byte-bounded handoff of verified public text slices."""
     candidates=[];previews=[];remaining=min(2200,max(0,max_bytes))-2;attempts=0
+    has_result=any(_preview_kind(item['name'])=='result' for item in outputs)
     order=({'stderr':0,'result':1,'stdout':2,'text':3} if failed else
         {'result':0,'stderr':1,'stdout':2,'text':3})
     for item in sorted(outputs,key=lambda item:order[_preview_kind(item['name'])]):
@@ -1546,7 +1547,9 @@ def _output_previews(outputs,read,render,*,failed=False,max_bytes=OUTPUT_PREVIEW
                 or kind=='text' and (not name.endswith(('.txt','.log'))
                     or item.get('media_type') not in {None,'text/plain','application/json'})):continue
         attempts+=1;tail=kind!='result'
-        limit=min(1100 if kind=='result' or failed and kind=='stderr' else 400,remaining)
+        limit=min(1400 if kind=='stdout' and not has_result else
+            1100 if kind=='result' or failed and kind=='stderr' else
+            900 if kind=='stdout' else 400,remaining)
         observed=read(item,limit,tail)
         if observed is None:continue
         text,truncated=observed;preview=render(item,text,truncated)
