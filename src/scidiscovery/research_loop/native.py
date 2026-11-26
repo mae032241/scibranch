@@ -429,7 +429,9 @@ def _execution_request_binding(job, intent, interface, command, launcher, tool, 
             facts.append('Optionally write artifacts/result.json to declare metrics, outputs and candidates.')
         if facts:binding['task_container']=' '.join(facts)
     if tool is not None:binding['blocking_tool']=tool
-    elif launcher is not None:binding['launcher']=str(launcher)
+    if launcher is not None:
+        from .shared_input_views import EXPERIMENT_BIN
+        binding['launcher']=(EXPERIMENT_BIN/'exp').as_posix()
     return binding
 
 
@@ -652,6 +654,10 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
     if execution_interface is not None and not author and not output_repair:
         from . import experiment_client
         bounded_client=managed_launcher is not None or experiment_client.supports_same_turn_wait(execution_interface)
+        combined_shell=(job['role']=='W' and managed_launcher is not None and not final_return
+            and not job.get('final_only') and not job.get('final_report')
+            and not (delivery_review.scope(job)=='delivery_correction'
+                and not ((job.get('search') or {}).get('breadth') or {}).get('mechanisms',[])))
         exp_available=managed_tool is not None or managed_launcher is not None or managed_command==['exp']
         bridge_available=managed_tool is not None or managed_launcher is not None
         queryable=exp_available and execution_interface['capabilities'].get('query') is True
@@ -664,13 +670,12 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
                 managed_launcher,managed_tool,allow_early_receipt=allow_early_receipt)
             prompt+='\nExecution: '+json.dumps(tool_binding,ensure_ascii=False,separators=(',',':'))
         if not same_context:
-            if managed_tool is not None:
-                prompt+=' Call scid_experiment.exp directly.'
+            if managed_tool is not None and not combined_shell:
+                prompt+=' For a standalone experiment already prepared elsewhere, scid_experiment.exp is an option.'
             elif managed_launcher is not None:
-                prompt+=(' `exp` is the task-bound executable on PATH. If a login shell resets PATH, use '
-                    'the launcher path above with the same arguments.')
+                prompt+=' `exp` is the task-bound executable on PATH.'
             if managed_launcher is not None:
-                prompt+=' Script paths use task-root code/<entry>.'
+                prompt+=' The launcher and code/<entry> paths are relative to the task root.'
         if job['role']=='W':
             from . import worker_research
             if first_delivery_correction and not ((job.get('search') or {}).get('breadth') or {}).get('mechanisms',[]):
@@ -705,7 +710,18 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
                         +' To change only the experiment question, pass --research with the same '
                         'mechanism_ref and experiment_question.')
             if bounded_client and not same_context:
-                prompt+=' Group ready edits and validation in one shell call before running the experiment.'
+                if combined_shell:
+                    prompt+=(' When the edit and check are known, use one non-login shell call to edit, submit and review. '
+                        'Submit only after the edit succeeds: `<edits> && work/.task-bin/exp run <assigned arguments>`. '
+                        'Use the assigned mechanism and wait options. In that call, check the terminal receipt or retained '
+                        'output against the criterion and return the call ID and observed result. '
+                        'For an early receipt, follow its handoff and review the original call when it finishes.')
+                    if backend_name=='codex':prompt+=' Set login:false.'
+                    if managed_tool is not None:
+                        prompt+=(' If the shell yields, wait on the same session.'
+                            ' For a standalone experiment already prepared elsewhere, scid_experiment.exp is an option.')
+                else:
+                    prompt+=' Batch known local preparation in one shell call.'
                 if not bridge_available:
                     # The task-bound bridge's help and receipts supply these
                     # details. Other clients may not carry that guidance.

@@ -143,15 +143,24 @@ def test_execution_guidance_binds_real_launcher_and_supported_blocking_tool(back
         managed_tool=tool)
     facts,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
     assert facts['command']==['exp'] and facts.get('blocking_tool')==tool
-    # With the blocking tool, no launcher host path reaches the request; the
-    # PATH fallback keeps it only where no tool exists (known exception).
-    assert ('launcher' in facts) is (tool is None)
-    assert ('/task/work/.task-bin/exp' in prompt) is (tool is None)
+    # Both transports use the same task binding; only the portable launcher
+    # alias reaches the model, including when the blocking tool is available.
+    assert facts['launcher']=='work/.task-bin/exp'
+    assert '/task/work/.task-bin/exp' not in prompt
+    assert 'one non-login shell call to edit, submit and review' in prompt
+    assert 'Submit only after the edit succeeds' in prompt
+    assert '<edits> && work/.task-bin/exp run <assigned arguments>' in prompt
+    assert 'against the criterion' in prompt and 'call ID and observed result' in prompt
+    assert 'review the original call when it finishes' in prompt
+    assert ('standalone experiment already prepared elsewhere' in prompt) is blocking_tool
+    assert prompt.count('scid_experiment.exp')==int(blocking_tool)
     if tool is not None:
-        assert 'scid_experiment.exp' in prompt and '`exp` on PATH' not in prompt
+        assert prompt.index('<edits> &&')<prompt.index('scid_experiment.exp is an option')
     shell_wait=backend_name=='codex' and not blocking_tool
     for marker in ('exec_command','write_stdin','yield_time_ms:30000'):
         assert (marker in prompt) is shell_wait
+    assert ('login:false' in prompt) is (backend_name=='codex')
+    assert ('If the shell yields, wait on the same session' in prompt) is blocking_tool
     # The bound bridge supplies wait options in optional help and actionable
     # output/handoff instructions in each receipt, when they become relevant.
     execution_text=prompt.split('\nExecution: ',1)[1]
@@ -268,6 +277,63 @@ def test_delivered_execution_binding_records_operator_early_receipt_permission(a
     assert '--wait-seconds 0' not in prompt
 
 
+@pytest.mark.parametrize('context',['fresh','unchanged'])
+@pytest.mark.parametrize('allowed',[False,True])
+def test_combined_shell_recipe_is_delivered_once_without_changing_wait_permission(context,allowed):
+    from scidiscovery.research_loop import native
+    job=_worker(5)
+    same=context=='unchanged'
+    intent=dict(context_mode='same_session',session=dict(thread_id='original')) if same else {}
+    prompt,_,schema=native.render_scientific_request(job,{},intent,backend_name='codex',
+        instruction_transport='developer',allow_early_receipt=allowed,
+        requester_job=job if same else None,execution_binding_unchanged=same,
+        response_rules_delivered=same,**_managed(5))
+    assert ('one non-login shell call' in prompt) is (not same)
+    assert ('Submit only after the edit succeeds' in prompt) is (not same)
+    assert ('against the criterion' in prompt) is (not same)
+    assert ('review the original call when it finishes' in prompt) is (not same)
+    assert ('<edits> && work/.task-bin/exp run <assigned arguments>' in prompt) is (not same)
+    assert ('login:false' in prompt) is (not same)
+    assert ('standalone experiment already prepared elsewhere' in prompt) is (not same)
+    assert '--wait-seconds 0' not in prompt and PRIVATE_HOST not in prompt
+    assert schema==c.result_schema('W',**c.response_options(job))
+    if not same:
+        binding,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
+        assert binding.get('allow_early_receipt',False) is allowed
+
+
+@pytest.mark.parametrize('restriction',[
+    'output_repair','author','final_return','final_only','final_report','empty_correction','no_launcher','reviewer'])
+def test_combined_shell_recipe_requires_available_launcher_and_permitted_work(restriction):
+    from scidiscovery.research_loop import native
+    job=_worker(5,correction=restriction=='empty_correction')
+    intent={};kwargs={};managed=_managed(5)
+    if restriction=='output_repair':
+        intent['output_repair']=dict(code='invalid_json',diagnostic='Retain the original findings.')
+    elif restriction=='author':kwargs['author']=dict(facts='work/author-facts.json',limits={})
+    elif restriction=='final_return':kwargs['final_return']=True
+    elif restriction in {'final_only','final_report'}:job[restriction]=True
+    elif restriction=='empty_correction':job['search']['breadth']['mechanisms']=[]
+    elif restriction=='no_launcher':managed['managed_launcher']=None
+    elif restriction=='reviewer':job['role']='A'
+    prompt,_,_=native.render_scientific_request(job,{},intent,backend_name='codex',
+        instruction_transport='developer',**managed,**kwargs)
+    assert 'one non-login shell call' not in prompt and '<edits> &&' not in prompt
+    assert 'Submit only after the edit succeeds' not in prompt
+    assert 'against the criterion' not in prompt
+    assert PRIVATE_HOST not in prompt
+    if restriction=='empty_correction':
+        assert 'Use retained evidence only' in prompt
+        assert '--research work/research.json' not in prompt
+    elif restriction=='no_launcher':
+        assert 'standalone experiment already prepared elsewhere' in prompt
+        assert 'scid_experiment.exp is an option' in prompt
+        binding,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
+        assert 'launcher' not in binding
+    elif restriction in {'output_repair','author'}:
+        assert '\nExecution: ' not in prompt
+
+
 @pytest.mark.parametrize('has_mechanism',[False,True])
 def test_first_correction_recipe_uses_only_its_frozen_mechanisms(has_mechanism):
     from scidiscovery.research_loop import native
@@ -278,6 +344,7 @@ def test_first_correction_recipe_uses_only_its_frozen_mechanisms(has_mechanism):
     assert 'Example JSON' not in prompt and '--research work/research.json' not in prompt
     assert ('exp run --script code/<entry> --mechanism N' in prompt) is has_mechanism
     assert ('Use retained evidence only' in prompt) is (not has_mechanism)
+    assert ('one non-login shell call' in prompt) is has_mechanism
 
 
 @pytest.mark.parametrize('accepted',[True,False])
@@ -307,7 +374,7 @@ def test_execution_resume_keeps_binding_and_only_fresh_context_repeats_procedure
     else:
         facts,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
         assert facts==dict(command=['exp'],lifecycle={},result_protocol='local-result-v1',
-            **({'blocking_tool':tool} if tool else {'launcher':str(launcher)}))
+            launcher='work/.task-bin/exp',**({'blocking_tool':tool} if tool else {}))
     assert intent['work_repair']['diagnostic'] in prompt
     # Query is unsupported; bridge receipt recovery remains available.
     assert 'exp query --call-id' not in prompt
@@ -769,7 +836,8 @@ def test_same_context_increments_carry_changes_and_reconcilable_unknown_calls():
         remaining=dict(previous_consumed_observed_tokens=10),**_managed(5))
     assert 'Check the dense allocation.' in prompt and '"decision_request"' in prompt
     binding,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
-    assert binding['blocking_tool']==dict(server='scid_experiment',tool='exp') and 'launcher' not in binding
+    assert binding['blocking_tool']==dict(server='scid_experiment',tool='exp')
+    assert binding['launcher']=='work/.task-bin/exp' and PRIVATE_HOST not in prompt
     assert 'w005.' in prompt
     calls,_=json.JSONDecoder().raw_decode(prompt.split('\nUnresolved calls: ',1)[1])
     assert [row['call_id'] for row in calls['calls']]==['0007-own','0003-other']

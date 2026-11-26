@@ -57,7 +57,7 @@ ADVISORY_WORKER_FIRST = {
         'untested structural or discrete assumptions. If a classification label drives the conclusion, a '
         'counterfactual ablation or synthetic positive and negative controls may help distinguish the explanations.\n'
         'Pass one entry script to `exp run`. It can run a sequence of commands or call sibling scripts. '
-        'Group known edits and checks there and return the key results together. Start another run when an observed '
+        'Group known experiment steps there and return the key results together. Start another run when an observed '
         'result changes what you need to do next. Batch known local file reads, edits and packaging in one shell '
         'command rather than many small turns. A call whose outcome is unknown does not stop you from '
         'submitting other, different experiments.\n'

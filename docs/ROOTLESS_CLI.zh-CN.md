@@ -1490,7 +1490,9 @@ owner 报告的错误，会在回执 `diagnostic` 中给出唯一 `reference`、
 实验、作者科学证据或资格判断；客户端保留宿主 `handoff`。
 当前任务绑定的 `exp` 默认在一次工具调用内等待可查询的原实验结束。使用框架冻结原生权限的标准 Codex 将
 `scid_experiment.exp` 注册为模型直接调用的阻塞 MCP 工具，包括开启 Code Mode 时。
-Pi 通过原生阻塞 shell 运行同一入口。
+若修改和结果判据均已确定，W 在同一次非登录 Shell 调用中完成修改、提交和结果审查。例如，
+`python work/edit.py && work/.task-bin/exp run --script code/check.py --mechanism w001.m1`
+复用已登记的机制，编辑成功后才提交。`code/check.py` 可直接比较实测值和目标并输出两者；也可以在同一次 Shell 调用内处理该次终态回执。W 据此取得调用 ID、实际观测及是否满足判据。提前回执按原调用续查或交回，外层 Shell 提前返回时续等原会话。单独运行已准备好的实验时可直调已绑定的 MCP。Pi 通过原生阻塞 Shell 运行同一实验入口。
 工具在内部续查并收集结果。希望并发派发的试次，可在研究 TOML 的 `[executor]` 中设置
 `allow_early_receipt = true`，再由 W 在具体调用传入 `--wait-seconds 0..300`。
 设为 0 时最多等 5 秒拿首次回执。省略该参数时仍等原结果。

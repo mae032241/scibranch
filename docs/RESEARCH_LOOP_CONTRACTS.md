@@ -1389,6 +1389,16 @@ facts require reconciliation or an explicit obstacle instead of blind polling.
 This is a Worker handoff contract, not a forced scheduler or an added execution grant. New tasks freeze the
 handoff explanation literally; existing task and call originals remain unchanged.
 
+When the edit and how to assess its result are known, W uses one non-login
+shell invocation to edit, submit the managed experiment and check its result.
+With `edit && exp run …`, submission follows a successful edit and freezes
+the edited code. Put the known check in the experiment script or apply it to
+that call’s terminal receipt or retained output in the same invocation. Return
+the call ID, the observed evidence and how it compares with the criterion.
+For an early receipt, follow its handoff and assess the original call when its
+result arrives. If the shell yields, W resumes that shell session. A standalone,
+already prepared experiment can use the blocking MCP tool when available.
+
 The task-bound `exp` helper waits and queries verified originals in one W tool
 call. The frozen `same_turn_wait` / `scidiscovery.same-turn-wait.v1` capability
 lets Harbor publish a recoverable receipt before execution finishes. Each short
