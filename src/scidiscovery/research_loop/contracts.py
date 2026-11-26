@@ -1031,6 +1031,8 @@ def _assessment_reassessment(job, current, *, sources, members):
         limitations, omitted = _whole_limitations(science.get('limitations', []), byte_limit=512)
         result['previous_a'].update(limitations=limitations, limitations_omitted_count=omitted)
         returned = source(current['step'])
+        if 'payload' not in returned:
+            raise KeyError(current['step'])
         result['comparison'] = _assessment_comparison(job, reviewed, returned)
         changes = _assessment_authored_changes(reviewed, returned, members=members)
         if changes is not None:

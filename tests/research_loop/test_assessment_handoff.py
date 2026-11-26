@@ -203,6 +203,33 @@ def test_reassessment_keeps_prior_request_without_candidate_correspondence():
     assert c._assessment_original(handoff, sources=sources) is None
 
 
+@pytest.mark.parametrize('missing_steps,expected_loads', [((3,), [3]), ((1, 2, 3), [2, 1, 3])])
+def test_load_reassessment_acquires_each_missing_payload_through_its_step(
+        tmp_path, monkeypatch, missing_steps, expected_loads):
+    job, sources, members = reassessment_facts()
+    expected = c._assessment_handoff(job, sources=sources, members=members, policy=None)
+    payloads = {step: sources[step].pop('payload') for step in missing_steps}
+    loaded = []
+    head = object()
+
+    def source_facts(root, facts, *, head, resolve_choices):
+        assert root == tmp_path
+        assert head is expected_head
+        assert resolve_choices is False
+        step = facts['job']['step']
+        assert step not in loaded
+        loaded.append(step)
+        facts['payload'] = payloads[step]
+
+    expected_head = head
+    monkeypatch.setattr(handoff_state, 'source_facts_from_sealed', source_facts)
+    handoff = c._load_assessment_handoff(tmp_path, job, base=None, head=head,
+        sources=sources, members=members, policy=None)
+    assert loaded == expected_loads
+    assert handoff == expected
+    assert handoff['reassessment']['comparison']['status'] == 'unknown'
+
+
 def test_retained_handoff_without_new_private_version_keeps_exact_old_view():
     job, sources, members = reassessment_facts(version=None)
     assert c._assessment_handoff(job, sources=sources, members=members, policy=None) == {
