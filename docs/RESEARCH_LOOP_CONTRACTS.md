@@ -335,7 +335,11 @@ assessment cycle, update main-line judgment, recommend a candidate or grant qual
 
 With version 2, a pre-delivery A returning `resume_research` or its one bounded
 `continue_w` can also resume the verified session of the exact reviewed W.
-An ambiguous or unavailable original uses a new context. The successor receives
+An ambiguous or unavailable original uses a new context. When a pre-delivery A
+returns `resume_research`, the successor starts in a new context if the reviewed
+W's last reported usage for its current window is at least 50% of that window's
+capacity. The launch records `consultation_resume_context_size_exceeded`. If
+current-window usage is unavailable, the usual session checks apply. The successor receives
 the exact request and a bounded excerpt of the accepted A advice, with links
 to the complete original and evidence. A bounded correction retains its
 current response choices and previously frozen eligible mechanisms, including

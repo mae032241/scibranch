@@ -1555,3 +1555,88 @@ def test_operator_resume_without_exact_interrupt_facts_does_not_resume_requester
     with pytest.raises((continuation.ResumeUnavailable,ValueError)):
         continuation._start_operator_resume(root,3,expected_attempt=0,native_intent_ref=ref)
     assert accepted==[]
+
+
+@pytest.mark.parametrize('route_kind,used,capacity,windows_started,expect_fresh', [
+    ('resume_research', 133_300, 475_000, 1, False),
+    ('resume_research', 237_499, 475_000, 1, False),
+    ('resume_research', 237_500, 475_000, 1, True),
+    ('resume_research', 64_000, 128_000, 1, True),
+    # Historical compaction does not rotate a lightly occupied current window.
+    ('resume_research', 40_000, 475_000, 2, False),
+    ('resume_research', 237_500, 475_000, 2, True),
+    ('delivery_correction', 427_500, 475_000, 2, False),
+    ('worker_consultation', 427_500, 475_000, 2, False),
+    ('ordinary_continue_w', 427_500, 475_000, 2, False),
+])
+def test_consultation_launch_rotates_only_heavy_resume_research_without_reopening_in_intent(
+        tmp_path, monkeypatch, route_kind, used, capacity, windows_started, expect_fresh):
+    from scidiscovery.research_loop import delivery_review
+    root, job, settings, session, state = original(tmp_path)
+    job['worker_continuity_version'] = 2
+    job['research_strategy_version'] = 3
+    advice_job = dict(step=2, role='A', research_strategy_version=3)
+    if route_kind in {'resume_research', 'delivery_correction'}:
+        advice_job['evidence_return'] = delivery_review.make('delivery_review', 1, 0)
+    elif route_kind == 'worker_consultation':
+        advice_job['purpose'] = 'worker_consultation'
+        advice_job['evidence_return'] = dict(role='W', step=1)
+    c.write(root / 'jobs/002.json', advice_job)
+    if route_kind == 'delivery_correction':
+        job['evidence_return'] = delivery_review.make('delivery_correction', 2, 1)
+    outcome_path = root / 'native-evidence/001/native-outcome.json'
+    outcome = c.read(outcome_path)
+    outcome['metering']['context_windows']['windows_started'] = windows_started
+    outcome['metering']['context'] = dict(status='last_reported', current_window=True,
+        total_tokens=used, model_context_window=capacity, ratio=used / capacity, observed_at=100.)
+    c.write(outcome_path, outcome)
+    backend = backends.selected(settings)
+    plan = continuation.consultation_launch(root, job, settings=settings, backend=backend, profile=PROFILE)
+    if expect_fresh:
+        assert plan['context_mode'] == 'new_context' and 'session' not in plan
+        assert plan['worker_continuation'] == dict(version=1, requester_step=1, advice_step=2,
+            mode='new_context', fallback_reason='consultation_resume_context_size_exceeded')
+    else:
+        assert plan['context_mode'] == 'same_context' and plan['session'] == session
+        assert plan['worker_continuation']['mode'] == 'resume_requested'
+    with monkeypatch.context() as accepted:
+        def forbidden(*args, **kwargs):
+            raise AssertionError('Accepted intent reopened its source')
+        accepted.setattr(c, 'read', forbidden)
+        consumed = continuation.consultation_intent(job, plan, settings=settings, backend=backend)
+    assert consumed['worker_continuation'] == plan['worker_continuation']
+    assert ('session' in consumed) is (not expect_fresh)
+
+
+@pytest.mark.parametrize('context,windows_started,expect_fresh', [
+    (None, 1, False),
+    (None, 2, False),
+    (dict(status='unavailable', current_window=True, total_tokens=400_000, model_context_window=475_000), 1, False),
+    (dict(status='last_reported', current_window=False, total_tokens=400_000, model_context_window=475_000), 1, False),
+    (dict(status='last_reported', current_window=True, total_tokens=400_000, model_context_window=0), 1, False),
+    # Historical compaction cannot substitute for reliable current-window data.
+    (dict(status='unavailable', current_window=True, total_tokens=400_000, model_context_window=475_000), 2, False),
+    (dict(status='last_reported', current_window=False, total_tokens=400_000, model_context_window=475_000), 2, False),
+])
+def test_consultation_launch_does_not_guess_when_context_telemetry_is_absent_or_stale(
+        tmp_path, context, windows_started, expect_fresh):
+    from scidiscovery.research_loop import delivery_review
+    root, job, settings, session, _ = original(tmp_path)
+    job['worker_continuity_version'] = 2
+    job['research_strategy_version'] = 3
+    c.write(root / 'jobs/002.json', dict(step=2, role='A', research_strategy_version=3,
+        evidence_return=delivery_review.make('delivery_review', 1, 0)))
+    outcome_path = root / 'native-evidence/001/native-outcome.json'
+    outcome = c.read(outcome_path)
+    outcome['metering']['context_windows']['windows_started'] = windows_started
+    if context is not None:
+        outcome['metering']['context'] = context
+    c.write(outcome_path, outcome)
+    plan = continuation.consultation_launch(root, job, settings=settings,
+        backend=backends.selected(settings), profile=PROFILE)
+    if expect_fresh:
+        assert plan['context_mode'] == 'new_context' and 'session' not in plan
+        assert plan['worker_continuation']['fallback_reason'] == 'consultation_resume_context_size_exceeded'
+    else:
+        assert plan['context_mode'] == 'same_context' and plan['session'] == session
+        assert plan['worker_continuation']['mode'] == 'resume_requested'

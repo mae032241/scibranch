@@ -14,6 +14,34 @@ class ResumeUnavailable(ValueError):
     pass
 
 
+# Bounded carryover for pre-delivery A `resume_research` thread reuse.
+# `continue_w` / consultation / `delivery_correction` keep the verified session;
+# only reopening an open-ended research stage rotates when the reviewed W's
+# reliably reported current window occupies at least half its model context.
+RESUME_RESEARCH_MAX_CONTEXT_RATIO_PERCENT = 50
+
+
+def _consultation_context_exceeds_resume_bound(job, advice_job, outcome):
+    """Current-window ratio carryover bound on pre-delivery resume_research."""
+    from . import delivery_review
+    if (delivery_review.scope(advice_job) != 'delivery_review'
+            or delivery_review.scope(job) is not None):
+        return False
+    metering = outcome.get('metering')
+    if not isinstance(metering, dict):
+        return False
+    context = metering.get('context')
+    if (not isinstance(context, dict) or context.get('status') != 'last_reported'
+            or context.get('current_window') is not True):
+        return False
+    used = context.get('total_tokens')
+    capacity = context.get('model_context_window')
+    if (type(used) is not int or used < 0
+            or type(capacity) is not int or capacity <= 0):
+        return False
+    return used * 100 >= capacity * RESUME_RESEARCH_MAX_CONTEXT_RATIO_PERCENT
+
+
 def consultation_binding(root, job, *, parents):
     """Bind advice to its exact W from the producer's loaded parent facts."""
     version=job.get('worker_continuity_version')
@@ -148,6 +176,9 @@ def consultation_launch(root, job, *, settings, backend, profile):
     if (seal.get('control_outcome') or {}).get('stage_end_reason') in {
             'worker_context_review_due','worker_context_observation_unknown'}:
         return fresh('consultation_resume_context_rotation_required')
+    advice_job=c.read(c.regular(Path(binding['advice_job']['path'])))
+    if _consultation_context_exceeds_resume_bound(job,advice_job,outcome):
+        return fresh('consultation_resume_context_size_exceeded')
     if (original.get('native_profile')!=profile
             or ('native_subagents' in original)!=('native_subagents' in job)
             or original.get('native_subagents')!=job.get('native_subagents')):

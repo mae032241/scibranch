@@ -115,7 +115,7 @@ A 区分任务请求的当前科学估计、交付材料完整性，以及经验
 
 新 H 咨询任务冻结 `worker_consultation_action=wait`，回答后直接交回 W，无须编造计划或派发工作；旧冻结任务保留原 Schema。E 返回时提示 W 核对准确来源、范围、数值单位、缺失与限制。上下文轮换拒绝反馈指向 `stage_intent=handoff`；方向反思反馈指向 `continue` 的既有评估路线，主动 `review` 仍由 W 提供具体咨询问题。
 
-版本 2 也允许提交前 A 的 `resume_research` 和一次有界的 `continue_w` 续接准确受审 W 的原生会话。来源不明确或无法续接时开启新上下文。后继 W 收到准确请求、A 已接受意见的有界摘录及完整原件和证据入口。续用原会话时，补正仍限于当前回答选项和已冻结的可用机制。Pi 的提交前返回也走新上下文，旧版本沿用原冻结路由。
+版本 2 也允许提交前 A 的 `resume_research` 和一次有界的 `continue_w` 续接准确受审 W 的原生会话。来源不明确或无法续接时开启新上下文。提交前 A 返回 `resume_research` 时，若受审 W 的当前窗口最近报告的占用量达到窗口容量的 50%，后继 W 开启新上下文，启动记录注明 `consultation_resume_context_size_exceeded`。缺少有效的当前窗口数据时，按原有会话条件判断是否续接。后继 W 收到准确请求、A 已接受意见的有界摘录及完整原件和证据入口。续用原会话时，补正仍限于当前回答选项和已冻结的可用机制。Pi 的提交前返回也走新上下文，旧版本沿用原冻结路由。
 
 新准备在配置了 `max_context_windows` 时另冻结 `worker_fragment_policy.context_handoff_version=2`（公开声明为 `policies.worker_context_handoff_version=2`），独立于 A 职责标记。已启动窗口数为一个初始窗口加已接受的完成压缩次数；同 session 续接保留计数并去重压缩事件。最后一个允许完整使用的窗口占用达到 90% 时只提示准备安全 checkpoint。压缩后继续在新窗口工作，只有已启动窗口数超过 `max_context_windows` 且当前有效窗口占用严格大于 70% 时才要求交新 W。因此 max=1 可用一个完整窗口及压缩后窗口的 70% 空间，max=2 可用两个完整窗口及下个压缩窗口的 70%；压缩事件或计数本身不直接触发交接。缺失或过期占比保持未知，不新增停止条件。实际交接在下一受支持可观察边界封存 W 部分结果，不自动 A；新调用暂停，原调用仍可查询、收集和核对。仅支持版本 2；旧版本或缺失 handoff 标记的冻结策略明确拒绝。标准 Codex 的既有原生 helper 通过必需的 `PostCompact`、`PostModelRequest` hooks 接收小型控制事实，native stdout 只提供这些事实与有界助手文字，不观察工具、输入或输出正文，也不扫描私有 rollout。Pi 由前述受控 observer 提供持久化边界元数据。缺少必需 hooks 时在启动前明确 unsupported，不能在未知覆盖下反复新建 W；这是受支持启动路径的能力，不保证任意后端均具备。时间和原调用状态沿用既有 owner。新 W 不重置共享 token、活动时间、步骤、执行消费、权限或 unknown 原调用。W 时间和累计 token 目标仍为建议，真实共享和单实验限制继续有效。直接 API 显式 `worker_fragment_policy=None` 可禁用普通 fragment。协议 29、30、31、32 实例保留匹配旧 runtime；协议 33 在科学解释前拒绝旧原件，不迁移或修改旧设置。旧 A 规划权限和咨询输入选择不能按当前 W 主导合同重新解释，历史试验保持不变。
 
