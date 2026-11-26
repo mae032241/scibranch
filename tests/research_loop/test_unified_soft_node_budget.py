@@ -152,3 +152,44 @@ def test_author_token_hint_is_soft_while_finite_author_time_stays_bounded(tmp_pa
     assert hint['target_kind'] == 'soft_target' and hint['target_state'] == 'reached'
     assert hint['current_work_observed_tokens_remaining_upper_bound'] == 935
     assert hint['current_work_active_seconds_available'] == 3
+
+
+@pytest.mark.parametrize('input_tokens, reached', [(100_000, False), (5_200_000, True)])
+def test_w_node_hint_exposes_node_soft_target_numbers_when_shared_tokens_unlimited(tmp_path, input_tokens, reached):
+    from scidiscovery.research_loop import feedback, worker_execution_bridge as bridge
+    root = scene(tmp_path, tokens=5_000_000, seconds=3600, total_tokens=None, total_seconds=3000, search_policy=None)
+    finish(root, 1, 'H', [], action='experiment')
+    job = c.build_job(root, 2, 'W', [1])
+    start_clock(root, 'Expose node soft target counters under unlimited shared tokens')
+    record = execution.record(root, 2)
+    intent = dict(task_ref=c.record_ref(root / 'jobs/002.json'), budget_slice=budget.accept_node(root, job))
+    accepted_budget.accept_native(root, 2, record, intent)
+    meter = dict(input_tokens=input_tokens, cached_input_tokens=input_tokens - 10_000, output_tokens=40_000)
+    c.write(record / 'usage.json', meter)
+    head = accepted_budget.read(root)
+    used = input_tokens + 40_000
+    shared = dict(observed_tokens=used, accounted_tokens=used, unknown_steps=[])
+    facts = dict(settings=c.settings(root), head=head, shared=shared, stamp=budget.clock_stamp(),
+        task=intent['task_ref'], scope=protocol.stage_scope(root, job),
+        native_attempt=dict(number=0, execution_key=intent['task_ref']),
+        final_return=None, closeout_preparation_seconds=None)
+    limits = dict(budget.snapshot(root),
+        advance_seconds=intent['budget_slice']['advance_seconds'] + 125.4)
+    budget.write_node_hint(root, job, intent, limits, meter, facts=facts, observed=True)
+    work = c.workspace(root, 2)
+    raw_hint = c.read(work / 'work/budget-status.json')
+    assert raw_hint['shared_observed_tokens_remaining_upper_bound'] is None
+    assert raw_hint['current_work_observed_tokens_remaining_upper_bound'] is None
+    assert raw_hint['node_soft_target'] == dict(
+        observed_tokens=used, target_tokens=5_000_000, active_seconds=125.4, target_seconds=3600)
+    advisory = feedback.budget_hint(work)
+    assert advisory['node_soft_target'] == raw_hint['node_soft_target']
+    def receipt():
+        report = dict(version=1, review=dict(requested=False, reason=None, enforced=False),
+                      budget=feedback.budget_hint(work))
+        return bridge._stdout_result(dict(code=0, result=dict(feedback=report)), tmp_path, command='capabilities')
+
+    if reached:
+        assert '(5.2M/5.0M)' in receipt()['feedback']['budget']['closeout_notices']['token']['text']
+        (work / 'work' / '.budget-notice-token-node').touch()
+    assert 'feedback' not in receipt()

@@ -1689,7 +1689,7 @@ def _stdout_routine_feedback(feedback, *, consumed_soft_target=False):
     fields={'status','observed_at','inflight_usage_unknown','shared_observed_tokens_remaining_upper_bound',
         'shared_active_seconds_remaining','current_work_observed_tokens_remaining_upper_bound',
         'current_work_active_seconds_available','target_state','reserve_state','review_request',
-        'scope','notification_channel','soft_target_notice_consumed'}
+        'scope','notification_channel','soft_target_notice_consumed','node_soft_target'}
     soft=(consumed_soft_target and isinstance(budget,dict)
         and budget.get('soft_target_notice_consumed') is True and budget.get('target_state') in {'near','reached'})
     target=budget.get('target_state') if isinstance(budget,dict) else None
@@ -1698,6 +1698,9 @@ def _stdout_routine_feedback(feedback, *, consumed_soft_target=False):
     if (not isinstance(budget,dict) or set(budget)-fields or budget.get('status')!='observed_advice'
             or (not soft and (target!='within' or 'soft_target_notice_consumed' in budget))
             or budget.get('reserve_state')!='within' or budget.get('review_request')!=request):return False
+    if 'node_soft_target' in budget:
+        from .feedback import valid_node_soft_target
+        if not valid_node_soft_target(budget['node_soft_target']):return False
     channel=budget.get('notification_channel')
     return (isinstance(channel,dict) and not set(channel)-{'status','mechanism','reason','limitation'}
         and (channel.get('status')=='available' and channel.get('mechanism') in {'codex_post_tool_use','pi_tool_result'}

@@ -709,3 +709,31 @@ def test_worker_soft_target_escalation_stays_visible_across_near_reached_and_ove
     assert advisory['budget']['soft_target_notice_consumed'] is True
     assert 'feedback' not in bridge._stdout_result(dict(code=0, result=dict(status='capabilities', feedback=advisory)),
         tmp_path / 'not-a-submission-directory')
+
+
+def test_budget_hint_forwards_valid_node_soft_target_even_with_unlimited_shared_tokens(tmp_path):
+    work = tmp_path / 'node'
+    path = hint(work, target='reached')
+    soft_target = dict(observed_tokens=5_240_000, target_tokens=5_000_000, active_seconds=2052.8, target_seconds=3600)
+    value = dict(c.read(path),
+        shared_observed_tokens_remaining_upper_bound=None,
+        current_work_observed_tokens_remaining_upper_bound=None,
+        node_soft_target=soft_target)
+    c.write(path, value)
+    result = feedback.budget_hint(work)
+    assert result['status'] == 'observed_advice'
+    assert result['shared_observed_tokens_remaining_upper_bound'] is None
+    assert result['current_work_observed_tokens_remaining_upper_bound'] is None
+    assert result['node_soft_target'] == soft_target
+
+    for bad in (
+        dict(soft_target, extra='secret'),
+        dict(soft_target, observed_tokens=-1),
+        dict(soft_target, target_tokens=0),
+        dict(soft_target, target_tokens=True),
+        'not-a-dict',
+    ):
+        c.write(path, dict(value, node_soft_target=bad))
+        filtered = feedback.budget_hint(work)
+        assert filtered['status'] == 'observed_advice'
+        assert 'node_soft_target' not in filtered

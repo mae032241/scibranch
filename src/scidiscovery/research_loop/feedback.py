@@ -23,6 +23,16 @@ def _finite(value):
         return False
 
 
+def valid_node_soft_target(soft_target):
+    return (isinstance(soft_target, dict)
+            and set(soft_target) == {'observed_tokens', 'target_tokens', 'active_seconds', 'target_seconds'}
+            and type(soft_target['observed_tokens']) is int and soft_target['observed_tokens'] >= 0
+            and type(soft_target['target_tokens']) is int and soft_target['target_tokens'] > 0
+            and (soft_target['active_seconds'] is None
+                 or (_finite(soft_target['active_seconds']) and soft_target['active_seconds'] >= 0))
+            and _finite(soft_target['target_seconds']) and soft_target['target_seconds'] > 0)
+
+
 def budget_hint(work):
     """Read only the host's fixed work/budget-status.json; unknown is never zero."""
     work = Path(work)
@@ -71,6 +81,9 @@ def budget_hint(work):
     if final:
         result.update(current_work_boundary=value['current_work_boundary'],
                       final_response_allowance=value['final_response_allowance'], target_kind=value['target_kind'])
+    soft_target = value.get('node_soft_target')
+    if valid_node_soft_target(soft_target):
+        result['node_soft_target'] = dict(soft_target)
     from . import budget_notice
     result['notification_channel']=budget_notice.public_channel(value.get('notification_channel'))
     notices=budget_notice.published_notices(value)

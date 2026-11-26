@@ -43,9 +43,17 @@ WORKER_SHARED_TOKEN_NEAR_TEXT = ('Shared cumulative tokens >=90% of configured t
 WORKER_SHARED_TIME_NEAR_TEXT = ('Shared time <=10% remaining. The host stops this turn at the research wall deadline. '
     'Save candidate, evidence and gaps for A handoff. Return scientific JSON before cutoff. Never replay unknown calls.')
 _WORKER_NODE_NEAR_SUFFIX = (
+    ' Near node soft target: compare progress vs shared balance; choose useful next work. '
+    'No forced handoff/delivery; permissions hold; unknown usage != 0.')
+_WORKER_NODE_OVERRUN_SUFFIX = (
+    ' >=2x node soft target. Wrap up once objective/review is met or hand off to a fresh W; '
+    'no forced stop. Permissions hold; unknown usage != 0.')
+# Retained current hints can outlive the producer's wording. Keep their typed
+# receipt levels and state validation when this newer helper consumes them.
+_LEGACY_WORKER_NODE_NEAR_SUFFIX = (
     ' Approaching node soft target: compare retained progress and shared balance. '
     'Choose useful next work; no forced handoff/delivery. Permissions hold; unknown usage != 0.')
-_WORKER_NODE_OVERRUN_SUFFIX = (
+_LEGACY_WORKER_NODE_OVERRUN_SUFFIX = (
     ' >=2x node soft target. Wrap up once current objective or review request is met, '
     'or hand off to a fresh W; no forced stop. Permissions hold; unknown usage != 0.')
 HELPER = '.scid-budget-notice.py'
@@ -76,9 +84,25 @@ def ordinary_worker(job, intent, *, author=False, final_return=False):
         and not job.get('final_report') and not job.get('final_only'))
 
 
+def _format_node_usage(dimension, used, target):
+    if not (_finite(used) and _finite(target) and target > 0):
+        return None
+    if dimension == 'time':
+        text = f'{int(round(used))}s/{int(round(target))}s'
+    else:
+        def _compact(value):
+            if value >= 1_000_000:
+                return f'{value / 1_000_000:.1f}M'
+            if value >= 1_000:
+                return f'{value / 1_000:.0f}k'
+            return str(int(value))
+        text = f'{_compact(used)}/{_compact(target)}'
+    return text if len(text) <= 24 else None
+
+
 def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, target_near=False,
         target_overrun=False, shared_risk=False, shared_expired=False, shared_exhausted=False, followup_tokens=None,
-        author=False, final_return=False, wall_deadline=False):
+        author=False, final_return=False, wall_deadline=False, used=None, target=None):
     """Render only already-loaded observations; unknown usage is never zero."""
     if dimension not in {'token', 'time'}:
         raise ValueError('Unknown budget advice dimension')
@@ -163,13 +187,15 @@ def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, t
     elif (job['role'] == 'W' and not (job.get('purpose') == 'closeout'
             or job.get('final_report') or job.get('final_only'))
             and not (shared_reached or shared_risk or shared_expired or shared_exhausted)):
+        usage = _format_node_usage(dimension, used, target)
+        node_risk = f'{dimension.capitalize()} budget risk ({usage}).' if usage else risk
         if target_overrun:
-            text = risk + _WORKER_NODE_OVERRUN_SUFFIX
+            text = node_risk + _WORKER_NODE_OVERRUN_SUFFIX
         elif target_reached:
-            text = (risk+' W: compare retained progress with this soft target and shared balance. '
-                'Choose useful next work; no forced handoff/delivery. Permissions hold; unknown usage != 0.')
+            text = (node_risk+' W: node soft target reached; wrap up for A if goals are met or pick high-value next work. '
+                'No forced stop; permissions hold; unknown usage != 0.')
         else:
-            text = risk + _WORKER_NODE_NEAR_SUFFIX
+            text = node_risk + _WORKER_NODE_NEAR_SUFFIX
     elif followup_tokens:
         roles = '+'.join(followup_tokens)
         text = (risk+f' Wrap up for suggested {roles} token targets. '
@@ -312,9 +338,9 @@ def worker_investment_notice():
 def _node_notice_level(notice):
     text = notice.get('text') if isinstance(notice, dict) else None
     if isinstance(text, str):
-        if text.endswith(_WORKER_NODE_OVERRUN_SUFFIX):
+        if text.endswith((_WORKER_NODE_OVERRUN_SUFFIX, _LEGACY_WORKER_NODE_OVERRUN_SUFFIX)):
             return 'overrun'
-        if text.endswith(_WORKER_NODE_NEAR_SUFFIX):
+        if text.endswith((_WORKER_NODE_NEAR_SUFFIX, _LEGACY_WORKER_NODE_NEAR_SUFFIX)):
             return 'near'
     return 'reached'
 
@@ -383,7 +409,7 @@ def published_notices(value):
         if notice['cause'] == 'node' and dimension!='investment' and value.get('target_state') not in {'near', 'reached'}:
             return None
         if (notice['cause'] == 'node' and dimension in {'time', 'token'}
-                and notice['text'].endswith(_WORKER_NODE_OVERRUN_SUFFIX)
+                and _node_notice_level(notice) == 'overrun'
                 and value.get('target_state') != 'reached'):
             return None
         if dimension=='investment' and (notice!=worker_investment_notice()

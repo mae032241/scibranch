@@ -3004,6 +3004,13 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
             or budget_limits.reached(limits['seconds_remaining'],reserve['seconds']) else 'within',
         current_work_observed_tokens_remaining_upper_bound=available_tokens,
         current_work_active_seconds_available=available_seconds)
+    if targets is not None and boundary == 'node_slice':
+        hint['node_soft_target'] = dict(
+            observed_tokens=consumed,
+            target_tokens=targets['max_observed_tokens'],
+            active_seconds=round(duration, 1) if duration is not None else None,
+            target_seconds=targets['max_seconds'],
+        )
     if ordinary_w and context_max is not None:
         from . import native_usage
         hint['worker_context_windows'] = dict(maximum=context_max, advice_ratio=(.90 if settings['worker_fragment_policy'].get('context_handoff_version')==2 else .85),
@@ -3037,7 +3044,7 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
                 budget_limits.reached(remaining) or budget_limits.reached(shared_seconds)),
             followup_tokens=followup_tokens if dimension=='token' else None,
             author=author,final_return=final_return is not None,
-            wall_deadline=wall_worker)
+            wall_deadline=wall_worker,used=used,target=target)
         if notice is not None:notices[dimension]=notice
     progress_notice=budget_notice.worker_progress_notice(job,intent,active_seconds=duration,
         target_seconds=targets['max_seconds'] if targets else None,

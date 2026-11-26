@@ -197,3 +197,55 @@ def test_overrun_notice_requires_reached_target_state(tmp_path):
     bad = dict(notice_keys='token-node-overrun', scope=notice.SCOPE, updated_at_unix=123.,
         inflight_usage_unknown=True, target_state='near', closeout_notices=dict(token=alert))
     assert notice.published_notices(bad) is None
+
+
+@pytest.mark.parametrize('dimension', ['token', 'time'])
+@pytest.mark.parametrize('level,target_state,suffix', [
+    ('near', 'near',
+        ' Approaching node soft target: compare retained progress and shared balance. '
+        'Choose useful next work; no forced handoff/delivery. Permissions hold; unknown usage != 0.'),
+    ('overrun', 'reached',
+        ' >=2x node soft target. Wrap up once current objective or review request is met, '
+        'or hand off to a fresh W; no forced stop. Permissions hold; unknown usage != 0.'),
+])
+def test_legacy_node_notice_retains_typed_level_and_receipt(tmp_path, dimension, level, target_state, suffix):
+    # Frozen HEAD 36af629d wording: a retained hint is not rewritten by the new helper.
+    declared, marker = prepare(tmp_path)
+    alert = dict(cause='node', text=dimension.capitalize() + ' budget risk.' + suffix)
+    key = dimension + '-node-' + level
+    value = publish(tmp_path, indent=2, alert=alert, keys=key, dimension=dimension)
+    value['target_state'] = target_state
+    (tmp_path / 'work/budget-status.json').write_text(json.dumps(value, indent=2))
+
+    assert notice.notice_key(dimension, alert) == key
+    assert notice.published_notices(value) == {dimension: alert}
+    assert notice.typed_notice_keys(value, {dimension: alert}) == {dimension: key}
+    assert json.loads(run_hook(declared).stdout)['hookSpecificOutput']['additionalContext'] == alert['text']
+    assert run_hook(declared).stdout == ''
+    assert marker.read_text().splitlines() == ['run']
+    assert (tmp_path / 'work' / ('.budget-notice-' + key)).is_file()
+
+    wrong_key = dict(value, notice_keys=dimension + '-node')
+    assert notice.published_notices(wrong_key) is None
+    if level == 'overrun':
+        assert notice.published_notices(dict(value, target_state='near')) is None
+
+
+@pytest.mark.parametrize('dimension,used,target,options,expected_key,expected_fragment', [
+    ('token', 4_150_000, 5_000_000, dict(target_near=True, target_reached=False, target_overrun=False), 'token-node-near', '(4.2M/5.0M)'),
+    ('token', 5_240_000, 5_000_000, dict(target_near=True, target_reached=True, target_overrun=False), 'token-node', '(5.2M/5.0M)'),
+    ('token', 10_100_000, 5_000_000, dict(target_near=True, target_reached=True, target_overrun=True), 'token-node-overrun', '(10.1M/5.0M)'),
+    ('time', 2053.4, 3600, dict(target_near=True, target_reached=False, target_overrun=False), 'time-node-near', '(2053s/3600s)'),
+])
+def test_worker_node_soft_target_notice_embeds_compact_usage_and_stays_within_byte_bound(
+        dimension, used, target, options, expected_key, expected_fragment):
+    alert = notice.closeout_notice(dict(role='W'), {}, dimension=dimension,
+        shared_reached=False, used=used, target=target, **options)
+    assert expected_fragment in alert['text']
+    assert len(alert['text'].encode('utf-8')) <= notice.MAX_NOTICE_BYTES
+    assert notice.notice_key(dimension, alert) == expected_key
+    target_state = 'reached' if options['target_reached'] else 'near'
+    published = notice.published_notices(dict(notice_keys=expected_key, scope=notice.SCOPE,
+        updated_at_unix=123., inflight_usage_unknown=True, target_state=target_state,
+        closeout_notices={dimension: alert}))
+    assert published == {dimension: alert}
