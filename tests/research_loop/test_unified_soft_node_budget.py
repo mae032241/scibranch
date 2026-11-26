@@ -82,7 +82,7 @@ def test_w_token_crossing_keeps_review_optional_without_stopping_original_node(t
     assert experiments.review_status(config)['reason'] is None
     assert experiments.review_status(config)['requested'] is False
     assert projection['targets'] is None
-    assert experiments.review_status(config)['enforced'] is True  # Host channel remains enforced even with no review due.
+    assert experiments.review_status(config)['enforced'] is False
     assert budget.stop_node(root, job, intent, budget.snapshot(root), meter) is None
 
 

@@ -163,3 +163,37 @@ def test_current_receipt_uncertainty_keeps_python_validation(tmp_path, uncertain
         (tmp_path/'work/.budget-notice-token-node').symlink_to(target)
     run_hook(declared)
     assert marker.read_text().splitlines()==['run']
+
+
+@pytest.mark.parametrize('indent', [None, 2])
+def test_node_soft_target_escalates_distinctly_across_near_reached_and_overrun(tmp_path, indent):
+    declared, marker = prepare(tmp_path)
+    stages = (
+        ('token-node-near', 'near', dict(target_near=True, target_reached=False, target_overrun=False)),
+        ('token-node', 'reached', dict(target_near=True, target_reached=True, target_overrun=False)),
+        ('token-node-overrun', 'reached', dict(target_near=True, target_reached=True, target_overrun=True)),
+        ('token-shared-risk', 'reached', dict(target_near=True, target_reached=True, target_overrun=True, shared_risk=True)),
+    )
+    for index, (expected_key, target_state, options) in enumerate(stages, 1):
+        alert = notice.closeout_notice(dict(role='W'), {}, dimension='token', shared_reached=False, **options)
+        key = notice.notice_key('token', alert)
+        assert key == expected_key
+        value = dict(notice_keys=key, scope=notice.SCOPE, updated_at_unix=123.,
+            inflight_usage_unknown=True, target_state=target_state, closeout_notices=dict(token=alert))
+        temporary = tmp_path / 'work/.budget-status.tmp'
+        temporary.write_text(json.dumps(value, indent=indent,
+            separators=(',', ':') if indent is None else None) + '\n')
+        os.replace(temporary, tmp_path / 'work/budget-status.json')
+        assert json.loads(run_hook(declared).stdout)['hookSpecificOutput']['additionalContext'] == alert['text']
+        assert len(marker.read_text().splitlines()) == index
+        assert run_hook(declared).stdout == ''
+        assert len(marker.read_text().splitlines()) == index
+        assert (tmp_path / 'work' / ('.budget-notice-' + key)).is_file()
+
+
+def test_overrun_notice_requires_reached_target_state(tmp_path):
+    alert = notice.closeout_notice(dict(role='W'), {}, dimension='token',
+        target_near=True, target_reached=True, target_overrun=True, shared_reached=False)
+    bad = dict(notice_keys='token-node-overrun', scope=notice.SCOPE, updated_at_unix=123.,
+        inflight_usage_unknown=True, target_state='near', closeout_notices=dict(token=alert))
+    assert notice.published_notices(bad) is None

@@ -42,6 +42,12 @@ WORKER_SHARED_TOKEN_NEAR_TEXT = ('Shared cumulative tokens >=90% of configured t
     'continue useful work within original permissions/shared limits. No handoff required; unknown usage != 0.')
 WORKER_SHARED_TIME_NEAR_TEXT = ('Shared time <=10% remaining. The host stops this turn at the research wall deadline. '
     'Save candidate, evidence and gaps for A handoff. Return scientific JSON before cutoff. Never replay unknown calls.')
+_WORKER_NODE_NEAR_SUFFIX = (
+    ' Approaching node soft target: compare retained progress and shared balance. '
+    'Choose useful next work; no forced handoff/delivery. Permissions hold; unknown usage != 0.')
+_WORKER_NODE_OVERRUN_SUFFIX = (
+    ' >=2x node soft target. Wrap up once current objective or review request is met, '
+    'or hand off to a fresh W; no forced stop. Permissions hold; unknown usage != 0.')
 HELPER = '.scid-budget-notice.py'
 EMPTY_CONFIG = '.scid-budget-notice-empty-config.toml'
 METADATA = '.native-metadata-'
@@ -71,11 +77,12 @@ def ordinary_worker(job, intent, *, author=False, final_return=False):
 
 
 def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, target_near=False,
-        shared_risk=False, shared_expired=False, shared_exhausted=False, followup_tokens=None,
+        target_overrun=False, shared_risk=False, shared_expired=False, shared_exhausted=False, followup_tokens=None,
         author=False, final_return=False, wall_deadline=False):
     """Render only already-loaded observations; unknown usage is never zero."""
     if dimension not in {'token', 'time'}:
         raise ValueError('Unknown budget advice dimension')
+    target_overrun = bool(target_overrun and target_reached)
     author = author or intent.get('continuation_kind') == 'author_closeout' or intent.get('author_closeout') is not None
     ordinary_w = ordinary_worker(job, intent, author=author, final_return=final_return)
     if ordinary_w:
@@ -156,8 +163,13 @@ def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, t
     elif (job['role'] == 'W' and not (job.get('purpose') == 'closeout'
             or job.get('final_report') or job.get('final_only'))
             and not (shared_reached or shared_risk or shared_expired or shared_exhausted)):
-        text = (risk+' W: compare retained progress with this soft target and shared balance. '
-            'Choose useful next work; no forced handoff/delivery. Permissions hold; unknown usage != 0.')
+        if target_overrun:
+            text = risk + _WORKER_NODE_OVERRUN_SUFFIX
+        elif target_reached:
+            text = (risk+' W: compare retained progress with this soft target and shared balance. '
+                'Choose useful next work; no forced handoff/delivery. Permissions hold; unknown usage != 0.')
+        else:
+            text = risk + _WORKER_NODE_NEAR_SUFFIX
     elif followup_tokens:
         roles = '+'.join(followup_tokens)
         text = (risk+f' Wrap up for suggested {roles} token targets. '
@@ -297,11 +309,27 @@ def worker_investment_notice():
     return dict(cause='node',text=WORKER_INVESTMENT_TEXT)
 
 
-def notice_key(dimension, notice, *, shared_exhausted=False):
+def _node_notice_level(notice):
+    text = notice.get('text') if isinstance(notice, dict) else None
+    if isinstance(text, str):
+        if text.endswith(_WORKER_NODE_OVERRUN_SUFFIX):
+            return 'overrun'
+        if text.endswith(_WORKER_NODE_NEAR_SUFFIX):
+            return 'near'
+    return 'reached'
+
+
+def notice_key(dimension, notice, *, shared_exhausted=False, node_level=None):
     """One bounded receipt identity, retaining escalation within a dimension."""
     if dimension in {'time', 'token'}:
-        return dimension + ('-node' if notice['cause'] == 'node' else
-            '-shared-exhausted' if shared_exhausted else '-shared-risk')
+        if notice['cause'] == 'node':
+            level = _node_notice_level(notice) if node_level is None else node_level
+            if level == 'near':
+                return dimension + '-node-near'
+            if level == 'overrun':
+                return dimension + '-node-overrun'
+            return dimension + '-node'
+        return dimension + ('-shared-exhausted' if shared_exhausted else '-shared-risk')
     if dimension == 'progress':
         kind = {WORKER_PROGRESS_TEXT: 'time', WORKER_CONTEXT_TEXT: 'context',
             WORKER_CONTEXT_UNKNOWN_TEXT: 'context-unknown', WORKER_CONTEXT_NEAR_TEXT: 'context-near',
@@ -353,6 +381,10 @@ def published_notices(value):
         if len(notice['text'].encode('utf-8')) > MAX_NOTICE_BYTES:
             return None
         if notice['cause'] == 'node' and dimension!='investment' and value.get('target_state') not in {'near', 'reached'}:
+            return None
+        if (notice['cause'] == 'node' and dimension in {'time', 'token'}
+                and notice['text'].endswith(_WORKER_NODE_OVERRUN_SUFFIX)
+                and value.get('target_state') != 'reached'):
             return None
         if dimension=='investment' and (notice!=worker_investment_notice()
                 or not isinstance(value.get('research_investment'),dict)
@@ -602,8 +634,8 @@ def definition(work, attempt, *, python=None):
     prefixes = ('{"notice_keys":"', '{\n  "notice_keys": "')
     key_prefixes = ' '.join(shlex.quote(prefix) + '*) scid_budget_tail=${scid_budget_payload#'
         + shlex.quote(prefix) + "}; scid_budget_keys=${scid_budget_tail%%'\"'*};;" for prefix in prefixes)
-    known_keys = ('time-node|time-shared-risk|time-shared-exhausted|'
-        'token-node|token-shared-risk|token-shared-exhausted|'
+    known_keys = ('time-node|time-node-near|time-node-overrun|time-shared-risk|time-shared-exhausted|'
+        'token-node|token-node-near|token-node-overrun|token-shared-risk|token-shared-exhausted|'
         'review-reflection|review-direction|progress-time|progress-context|'
         'progress-context-unknown|progress-context-near|progress-context-90|investment')
     post_tool_command = (

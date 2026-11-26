@@ -655,3 +655,57 @@ def test_worker_pending_cutoff_keeps_visible_budget_until_exact_consumption(tmp_
         assert shown['feedback']['budget']['shared_active_seconds_remaining']==100.
         assert 'research_wall_deadline' not in shown['feedback']['review']
     assert result['feedback']['review']['research_wall_deadline']==cutoff
+
+
+def test_worker_soft_target_escalation_stays_visible_across_near_reached_and_overrun(tmp_path):
+    from scidiscovery.research_loop import budget_notice as notice, worker_execution_bridge as bridge
+    work = tmp_path / 'node'
+    near = notice.closeout_notice(dict(role='W'), {}, dimension='token',
+        target_near=True, target_reached=False, shared_reached=False)
+    reached = notice.closeout_notice(dict(role='W'), {}, dimension='token',
+        target_near=True, target_reached=True, shared_reached=False)
+    overrun = notice.closeout_notice(dict(role='W'), {}, dimension='token',
+        target_near=True, target_reached=True, target_overrun=True, shared_reached=False)
+
+    def write_stage(target_state, alert):
+        path = hint(work, target=target_state)
+        key = notice.notice_key('token', alert)
+        value = dict(c.read(path), notice_keys=key, inflight_usage_unknown=True,
+            closeout_notices=dict(token=alert), current_work_boundary='node_slice', target_kind='soft_target')
+        c.write(path, value)
+        return path.parent, key
+
+    work_dir, near_key = write_stage('near', near)
+    assert near_key == 'token-node-near'
+    (work_dir / ('.budget-notice-' + near_key)).touch()
+    advisory = dict(version=1, review=dict(requested=False, reason=None, enforced=False, inflight_usage_unknown=True),
+        budget=feedback.budget_hint(work))
+    assert advisory['budget']['soft_target_notice_consumed'] is True
+    assert 'feedback' not in bridge._stdout_result(dict(code=0, result=dict(status='capabilities', feedback=advisory)),
+        tmp_path / 'not-a-submission-directory')
+
+    # Escalating from near (80%) to reached (100%) must NOT be silenced by the near marker.
+    _, reached_key = write_stage('reached', reached)
+    assert reached_key == 'token-node'
+    advisory['budget'] = feedback.budget_hint(work)
+    assert 'soft_target_notice_consumed' not in advisory['budget']
+    assert advisory['budget']['closeout_notices'] == dict(token=reached)
+    shown = bridge._stdout_result(dict(code=0, result=dict(status='capabilities', feedback=advisory)),
+        tmp_path / 'not-a-submission-directory')
+    assert shown['feedback']['budget']['closeout_notices'] == dict(token=reached)
+
+    # Once reached is consumed, escalating to >=2x overrun must surface again until its marker exists.
+    (work_dir / ('.budget-notice-' + reached_key)).touch()
+    _, overrun_key = write_stage('reached', overrun)
+    assert overrun_key == 'token-node-overrun'
+    advisory['budget'] = feedback.budget_hint(work)
+    assert 'soft_target_notice_consumed' not in advisory['budget']
+    assert advisory['budget']['closeout_notices'] == dict(token=overrun)
+    shown = bridge._stdout_result(dict(code=0, result=dict(status='capabilities', feedback=advisory)),
+        tmp_path / 'not-a-submission-directory')
+    assert shown['feedback']['budget']['closeout_notices'] == dict(token=overrun)
+    (work_dir / ('.budget-notice-' + overrun_key)).touch()
+    advisory['budget'] = feedback.budget_hint(work)
+    assert advisory['budget']['soft_target_notice_consumed'] is True
+    assert 'feedback' not in bridge._stdout_result(dict(code=0, result=dict(status='capabilities', feedback=advisory)),
+        tmp_path / 'not-a-submission-directory')

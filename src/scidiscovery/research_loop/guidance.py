@@ -283,7 +283,9 @@ def resume_research(step, request, instruction, *, include_request=True):
     return (f'The final A in inputs/parents/{step:03d}/conclusion.json returned to ordinary research. '
         +question+
         'You choose direction and methods and are not limited to this gap; H/A/E consultation and a later final '
-        'assessment remain available. No candidate gains qualification from this return. '
+        'assessment remain available. Once the requested criterion and stated material objectives are addressed, '
+        'return for final assessment rather than expanding optional scope after soft targets are reached. '
+        'No candidate gains qualification from this return. '
         +instruction)
 
 
