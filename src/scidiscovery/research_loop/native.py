@@ -409,6 +409,22 @@ def _execution_request_binding(job, intent, interface, command, launcher, tool, 
     if delivery_review.scope(job)=='delivery_correction':
         binding['frozen_mechanisms']=[dict(number=row['ordinal'],mechanism_ref=row['mechanism_ref'])
             for row in ((job.get('search') or {}).get('breadth') or {}).get('mechanisms',[])]
+    if job.get('role')=='W':
+        from scidiscovery.operations.execution import LOCAL_RESULT_PROTOCOL
+        container=next((row.get('public_summary',{}) for row in interface.get('public_capabilities',[])
+            if row.get('key')=='task_container' and row.get('schema_id')=='scidiscovery.task-container.v1'
+            and row.get('kind')=='execution' and row.get('payload_schema_version')==1
+            and row.get('media_type')=='application/json' and isinstance(row.get('public_summary'),dict)),{})
+        facts=[]
+        if container.get('cwd')=='per_call_scratch_outside_app':
+            facts.append('Each call runs in its own scratch directory outside /app.')
+        if container.get('code')=='complete_host_frozen_code_directory':
+            facts.append('The complete frozen code/ directory, including sibling files, is available.')
+        optional=container.get('optional_result')
+        if (isinstance(optional,dict) and optional.get('path')=='artifacts/result.json'
+                and optional.get('protocol')==interface['result_protocol']==LOCAL_RESULT_PROTOCOL):
+            facts.append('Optionally write artifacts/result.json to declare metrics, outputs and candidates.')
+        if facts:binding['task_container']=' '.join(facts)
     if tool is not None:binding['blocking_tool']=tool
     elif launcher is not None:binding['launcher']=str(launcher)
     return binding

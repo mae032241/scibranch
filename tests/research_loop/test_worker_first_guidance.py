@@ -605,6 +605,72 @@ def _worker(step,**extra):
     return job
 
 
+def _task_container_managed(step):
+    from scidiscovery.operations.execution import LOCAL_RESULT_PROTOCOL
+    from scidiscovery.research_loop.local_experiments import RESULT_SCHEMA
+    managed=_managed(step)
+    managed['execution_interface']['result_protocol']=LOCAL_RESULT_PROTOCOL
+    managed['execution_interface']['public_capabilities'].append(dict(key='task_container',kind='execution',
+        schema_id='scidiscovery.task-container.v1',payload_schema_version=1,media_type='application/json',
+        public_summary=dict(cwd='per_call_scratch_outside_app',code='complete_host_frozen_code_directory',
+            optional_result=dict(protocol=LOCAL_RESULT_PROTOCOL,path='artifacts/result.json',schema=RESULT_SCHEMA),
+            private_marker=PRIVATE_HOST)))
+    return managed
+
+
+@pytest.mark.parametrize('backend_name',['codex','pi'])
+@pytest.mark.parametrize('context',['fresh','rebound','unchanged'])
+def test_worker_task_container_facts_follow_delivered_execution_binding(backend_name,context,monkeypatch):
+    from scidiscovery.research_loop import native
+    job=_worker(5)
+    same=context!='fresh'
+    intent=dict(context_mode='same_session',session=dict(thread_id='original')) if same else {}
+    managed=_task_container_managed(5)
+    monkeypatch.setattr(native,'read',lambda *args,**kwargs:pytest.fail('Renderer must not acquire container facts'))
+    prompt,_,_=native.render_scientific_request(job,{},intent,backend_name=backend_name,
+        instruction_transport='prompt',resume_session_accepted=same,requester_job=job if same else None,
+        execution_binding_unchanged=context=='unchanged',**managed)
+    if context=='unchanged':
+        assert '\nExecution: ' not in prompt and 'scratch directory outside /app' not in prompt
+    else:
+        binding,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
+        assert binding['task_container']==('Each call runs in its own scratch directory outside /app. '
+            'The complete frozen code/ directory, including sibling files, is available. '
+            'Optionally write artifacts/result.json to declare metrics, outputs and candidates.')
+        assert binding==native._execution_request_binding(job,intent,managed['execution_interface'],
+            managed['managed_command'],managed['managed_launcher'],managed['managed_tool'])
+    assert PRIVATE_HOST not in prompt
+
+
+@pytest.mark.parametrize('case',['absent','other_capability','future_version','malformed_summary',
+    'H','A','E','output_repair','author'])
+def test_task_container_facts_require_selected_worker_execution_contract(case):
+    from scidiscovery.research_loop import native
+    managed=_task_container_managed(5)
+    interface=managed['execution_interface']
+    if case=='absent':interface['public_capabilities'].pop()
+    if case=='other_capability':interface['public_capabilities'][-1]['key']='other_container'
+    if case=='future_version':interface['public_capabilities'][-1]['payload_schema_version']=2
+    if case=='malformed_summary':interface['public_capabilities'][-1]['public_summary']='unknown'
+    job=_worker(5) if case not in {'H','A','E'} else dict(role=case,step=5)
+    intent=dict(output_repair=dict(code='invalid_json')) if case=='output_repair' else {}
+    binding=native._execution_request_binding(job,intent,interface,managed['managed_command'],
+        managed['managed_launcher'],managed['managed_tool'],author=case=='author')
+    assert binding is None or 'task_container' not in binding
+
+
+@pytest.mark.parametrize('optional',[None,'future result shape',['artifacts/result.json']])
+def test_worker_container_optional_result_hint_ignores_unknown_shapes(optional):
+    from scidiscovery.research_loop import native
+    managed=_task_container_managed(5)
+    interface=managed['execution_interface']
+    interface['public_capabilities'][-1]['public_summary']['optional_result']=optional
+    binding=native._execution_request_binding(_worker(5),{},interface,managed['managed_command'],
+        managed['managed_launcher'],managed['managed_tool'])
+    assert 'scratch directory outside /app' in binding['task_container']
+    assert 'artifacts/result.json' not in binding['task_container']
+
+
 def _unresolved_facts(step):
     return dict(scope=dict(kind='accepted_sources',node=f'A{step-1:03d}'),unresolved_calls=3,
         unresolved_omitted=1,unresolved_id_access='limited',calls=[
