@@ -484,6 +484,18 @@ def _identified_guidance_view(job, view):
     return dict(view,statements=identified)
 
 
+def _delivery_return_advice(job, advice):
+    """Attach repair advice to the rendered request, never to its frozen original."""
+    if not isinstance(advice,dict):return advice
+    # Only a validated final-review return projects next_action and its exact
+    # decision_request onto W's consultation-advice row.
+    if (job.get('role')!='W' or advice.get('relation')!='consultation_advice'
+            or advice.get('next_action')!='resume_research'):
+        return advice
+    from .guidance import DELIVERY_RETURN_REPAIR
+    return dict(advice,repair_guidance=DELIVERY_RETURN_REPAIR)
+
+
 def render_scientific_request(job, task, intent, *, backend_name, instruction_transport,
         budget_status=None, remaining=None, execution_interface=None, managed_command=None,
         author=None, final_return=False, wake_results=None, resume_session_accepted=None,
@@ -520,6 +532,8 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
         and delivery_review.scope(job)=='delivery_correction'
         and (not same_context or continuation))
     brief=None if author or same_context else _direct_task_brief(job,task)
+    if brief is not None and not repairs and not final_return and isinstance(brief.get('parents'),list):
+        brief=dict(brief,parents=[_delivery_return_advice(job,row) for row in brief['parents']])
     schema=c.result_schema(job['role'],job.get('handoff_protocol',c.HANDOFF_PROTOCOL),
         'selection' in job,**c.response_options(job,author_closeout=bool(author)))
     instruction=job.get('native_role_instruction',ROLE_INSTRUCTIONS[job['role']])
@@ -814,10 +828,12 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
                     for key in ('scientific_result','summary'))),None)
             if advice is None:
                 prompt+=f' Read the new advice in {path}.'
-            elif same_context:
+            elif same_context or brief is None:
                 # The new task already binds this public view. Append it to
                 # the resumed user turn; a fresh turn gets it in Task above.
                 public={key:value for key,value in advice.items() if key!='history_alias'}
+                if not repairs and not author and not final_return:
+                    public=_delivery_return_advice(job,public)
                 prompt+='\nConsultation advice: '+json.dumps(c._compact_model_view(public),
                     ensure_ascii=False,separators=(',',':'))+'\n'
         # Repair instructions already prohibit rerun/resubmit or unknown-call

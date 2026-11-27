@@ -119,7 +119,7 @@ def finish(root, step, role, parents, text='A bounded scientific finding', actio
         payload.update(decision_request=(dict(decision='mechanism',
             question='Does the retained fixture evidence address the original scientific question?',
             change_criterion='A relevant retained observation resolving the stated evidence gap changes the assessment.')
-            if action in {'continue_w','revise_h','extract'} and job.get('purpose') is None
+            if action in {'continue_w','resume_research','revise_h','extract'} and job.get('purpose') is None
             and not guidance.advisory_assessment(job) else None),portfolio_review=None)
     if role in {'H', 'A'}:
         payload.update(next_action=action, route_reason='Exact scientific question')

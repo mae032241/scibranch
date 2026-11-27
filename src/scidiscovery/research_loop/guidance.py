@@ -152,9 +152,20 @@ DELIVERY_HARD_REQUIREMENT_PATHS = (
 
 
 DELIVERY_REPAIR_CRITERION = (
-    'When returning work, bundle all actionable open task concerns, including concrete ones noted in '
-    'limitations, into one decision_request; do not include routine unverifiable caveats. W tests '
-    'suspicions, fixes and retests flaws, and explains anything dismissed or still open. ')
+    'Bundle actionable concerns and concrete limitations in one decision_request tied to original requirements; '
+    'omit routine unverifiable caveats. When permitted inputs are rejected or use fallback, check sibling guards '
+    'on that path for other exclusions. W explains dismissed or open concerns. ')
+
+
+DELIVERY_RETURN_REPAIR = (
+    'For rejected or fallback inputs, follow the path to final output. Compare each rejection condition with the '
+    'original requirement; fix violations together. Test a permitted input across each disputed boundary and compare '
+    'its output to the expected result. '
+    'Answer every decision_request criterion with evidence or a concrete limitation. Continue only when work on '
+    'an unanswered actionable criterion or a test or fix likely to change the candidate choice fits the remaining '
+    'budget, including time to prepare, run and return findings for independent final assessment. Otherwise nominate '
+    'the exact validated artifact and return to final A now, citing evidence including adverse results, timeouts '
+    'and specific concerns left untested for lack of time.')
 
 
 def purpose(job):

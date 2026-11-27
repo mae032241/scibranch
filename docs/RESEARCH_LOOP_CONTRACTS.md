@@ -215,7 +215,7 @@ highest-risk independent original requirements for the same candidate, rather
 than stopping at the first flaw. This is not an exhaustive audit. When the evidence flags several execution paths under one hard limit, A checks each implicated path against the limit or identifies it as unchecked. A groups
 demonstrated concerns by priority, gives feasible discriminating checks, and
 states evidence gaps and limitations without generalizing unverified static
-concerns. Only in this pre-delivery
+concerns. When a valid input is rejected or takes a fallback, A ties the repair criterion to the original requirement and checks other conditions along that path. On `resume_research`, W traces the affected input class to its final output, repairs related violations of that requirement together, and validates a case that distinguishes the fixes. W answers every `decision_request` criterion with evidence or a concrete limitation. W continues only when work on an unanswered actionable criterion or a test or fix likely to change the candidate choice fits the remaining budget, including time to prepare, run and return findings for independent final assessment. Otherwise W nominates the exact validated artifact and returns to Final A immediately, citing evidence including adverse results, timeouts and specific concerns left untested for lack of time. Only in this pre-delivery
 assessment where further work is available, A continues by default when a stated
 material objective is unmet or unverified and feasible next work within the original
 remaining budget and permissions could materially improve a stated objective,

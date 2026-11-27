@@ -200,12 +200,13 @@ def test_prepared_current_preserves_worker_led_roles(tmp_path,role,backend_name)
     root=prepare(tmp_path,None,research_strategy_version=3)
     job=c.build_job(root,1,role,[])
     task=c.read(c.workspace(root,1)/'science-task.json')
-    prompt,_,schema=native.render_scientific_request(job,task,{},backend_name=backend_name,
+    prompt,instruction,schema=native.render_scientific_request(job,task,{},backend_name=backend_name,
         instruction_transport='prompt')
     assert job['research_strategy_version']==c.settings(root)['research_strategy_version']==3
     assert job['native_role_instruction']==guidance.ADVISORY_WORKER_FIRST[role]
     assert prompt.count(guidance.ADVISORY_WORKER_FIRST[role])==1
     assert job['goal_text'] in prompt
+    assert guidance.DELIVERY_RETURN_REPAIR not in prompt+instruction
     if 'question' in task:
         assert json.dumps(task['question'],ensure_ascii=False) in prompt
     assert 'Read science-task.json' not in prompt
@@ -342,16 +343,19 @@ def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backen
 
 @pytest.mark.parametrize('backend_name',['codex','protocol'])
 @pytest.mark.parametrize('same_context',[False,True])
-def test_delivery_return_packet_binds_exact_request_and_current_correction(tmp_path,backend_name,same_context):
+@pytest.mark.parametrize('action',['continue_w','resume_research'])
+def test_delivery_return_packet_binds_exact_request_and_current_correction(tmp_path,backend_name,same_context,action):
     root=prepare(tmp_path,None,research_strategy_version=3)
     finish(root,1,'W',[],stage_intent='decision')
     reviewed(root,2,1,0)
-    finish(root,2,'A',[1],action='continue_w',text='Observation '*400,
+    finish(root,2,'A',[1],action=action,text='Observation '*400,
         limitations=['Retained fixture caveat'])
     source=c.read(c.host_record(c.workspace(root,2))/'science-output.json')
-    job=c.build_job(root,3,'W',[1,2],
-        evidence_return=delivery_review.make('delivery_correction',2,1))
+    options=dict(evidence_return=delivery_review.make('delivery_correction',2,1)) if action=='continue_w' else {}
+    job=c.build_job(root,3,'W',[1,2],**options)
     task=c.read(c.workspace(root,3)/'science-task.json')
+    originals={path:path.read_bytes() for path in (root/'jobs/003.json',
+        c.workspace(root,3)/'science-task.json',c.host_record(c.workspace(root,2))/'science-output.json')}
     advice=next(row for row in task['parents'] if row['conclusion']=='inputs/parents/002/conclusion.json')
     assert job['worker_continuity_version']==2
     assert advice['relation']=='consultation_advice'
@@ -382,14 +386,33 @@ def test_delivery_return_packet_binds_exact_request_and_current_correction(tmp_p
             if line.startswith('Task: ')))
         pane=next(row for row in brief['parents'] if row.get('relation')=='consultation_advice')
     assert pane['decision_request']==source['decision_request']
+    repair=guidance.DELIVERY_RETURN_REPAIR
+    assert pane.get('repair_guidance')==(repair if action=='resume_research' else None)
+    assert (prompt+'\n'+instruction).count(repair)==(action=='resume_research')
+    assert 'repair_guidance' not in advice
+    assert all(path.read_bytes()==data for path,data in originals.items())
     assert pane['conclusion']==advice['conclusion']
     assert pane['artifacts']==advice['artifacts']
     execution,_=json.JSONDecoder().raw_decode(next(line.removeprefix('Execution: ') for line in prompt.splitlines()
         if line.startswith('Execution: ')))
-    assert execution['frozen_mechanisms']==[]
-    assert prompt.count('no frozen mechanism for new execution')==1
-    assert set(schema['properties']['stage_intent']['enum'])=={'continue','handoff','decision'}
-    assert schema['properties']['search_plan']==dict(type='null')
+    if action=='continue_w':
+        assert execution['frozen_mechanisms']==[]
+        assert prompt.count('no frozen mechanism for new execution')==1
+        assert set(schema['properties']['stage_intent']['enum'])=={'continue','handoff','decision'}
+        assert schema['properties']['search_plan']==dict(type='null')
+    else:
+        for text in ('Answer every decision_request criterion with evidence or a concrete limitation.',
+                'Continue only when work on an unanswered actionable criterion or a test or fix likely to change the candidate choice fits the remaining budget',
+                'including time to prepare, run and return findings for independent final assessment.',
+                'Otherwise nominate the exact validated artifact and return to final A now',
+                'citing evidence including adverse results, timeouts and specific concerns left untested for lack of time.'):
+            assert text in pane['repair_guidance']
+        for field in ('output_repair','work_repair'):
+            repair_intent=dict(intent,**{field:OutputRepairRequired('fixture','Preserve the original result.').request()})
+            repair_prompt,repair_instruction,_=native.render_scientific_request(job,task,repair_intent,
+                backend_name=backend_name,instruction_transport='developer' if backend_name=='codex' else 'prompt',
+                resume_session_accepted=same_context)
+            assert repair not in repair_prompt+repair_instruction
 
 
 def test_delivery_advice_fallback_preserves_long_request_from_loaded_exact_parent():
@@ -685,9 +708,12 @@ def test_repair_criterion_advice_is_frozen_only_for_final_delivery_review(backen
     prompt,instruction,_=native.render_scientific_request(job,task,{},backend_name=backend_name,
         instruction_transport=transport)
     advice=guidance.DELIVERY_REPAIR_CRITERION
-    assert 'actionable open task concerns' in advice
-    assert 'concrete ones noted in limitations' in advice
-    assert 'do not include routine unverifiable caveats' in advice
+    assert 'actionable concerns and concrete limitations' in advice
+    assert 'decision_request tied to original requirements' in advice
+    assert 'omit routine unverifiable caveats' in advice
+    assert 'permitted inputs are rejected or use fallback' in advice
+    assert 'check sibling guards on that path for other exclusions' in advice
+    assert 'W explains dismissed or open concerns' in advice
     expected=scope in {'review','reassessment'}
     assert contract.count(advice)==expected
     rendered=instruction+'\n'+prompt if transport=='developer' else prompt
