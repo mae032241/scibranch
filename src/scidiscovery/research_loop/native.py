@@ -421,7 +421,11 @@ def _execution_request_binding(job, intent, interface, command, launcher, tool, 
         optional=container.get('optional_result')
         if (isinstance(optional,dict) and optional.get('path')=='artifacts/result.json'
                 and optional.get('protocol')==interface['result_protocol']==LOCAL_RESULT_PROTOCOL):
-            facts.append('Optionally write artifacts/result.json to declare metrics, outputs and candidates.')
+            facts.append('Optionally write artifacts/result.json to declare metrics, outputs and candidates. '
+                'To edit or reuse a public container file, copy it to artifacts/<name>. A file-only declaration is '
+                '{"version":1,"metrics":[],"outputs":[{"path":"artifacts/<name>"}]}. '
+                'After collection, copy <name> from output_dir into code/ with cp --no-preserve=mode. '
+                'Keep whole files out of stdout. For inspection, print only relevant symbols, line numbers or short excerpts.')
         if facts:binding['task_container']=' '.join(facts)
     if tool is not None:binding['blocking_tool']=tool
     if launcher is not None:

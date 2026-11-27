@@ -755,7 +755,11 @@ def test_worker_task_container_facts_follow_delivered_execution_binding(backend_
         binding,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
         assert binding['task_container']==('Each call runs in its own scratch directory outside /app. '
             'The complete frozen code/ directory, including sibling files, is available. '
-            'Optionally write artifacts/result.json to declare metrics, outputs and candidates.')
+            'Optionally write artifacts/result.json to declare metrics, outputs and candidates. '
+            'To edit or reuse a public container file, copy it to artifacts/<name>. A file-only declaration is '
+            '{"version":1,"metrics":[],"outputs":[{"path":"artifacts/<name>"}]}. '
+            'After collection, copy <name> from output_dir into code/ with cp --no-preserve=mode. '
+            'Keep whole files out of stdout. For inspection, print only relevant symbols, line numbers or short excerpts.')
         assert binding==native._execution_request_binding(job,intent,managed['execution_interface'],
             managed['managed_command'],managed['managed_launcher'],managed['managed_tool'])
     assert PRIVATE_HOST not in prompt
@@ -788,6 +792,21 @@ def test_worker_container_optional_result_hint_ignores_unknown_shapes(optional):
         managed['managed_launcher'],managed['managed_tool'])
     assert 'scratch directory outside /app' in binding['task_container']
     assert 'artifacts/result.json' not in binding['task_container']
+
+
+@pytest.mark.parametrize('mismatch',['optional_protocol','interface_protocol'])
+def test_worker_container_file_export_hint_requires_matching_local_result_protocol(mismatch):
+    from scidiscovery.research_loop import native
+    managed=_task_container_managed(5)
+    interface=managed['execution_interface']
+    if mismatch=='optional_protocol':
+        interface['public_capabilities'][-1]['public_summary']['optional_result']['protocol']='future-result-v2'
+    else:
+        interface['result_protocol']='future-result-v2'
+    binding=native._execution_request_binding(_worker(5),{},interface,managed['managed_command'],
+        managed['managed_launcher'],managed['managed_tool'])
+    assert binding['task_container']==('Each call runs in its own scratch directory outside /app. '
+        'The complete frozen code/ directory, including sibling files, is available.')
 
 
 def _unresolved_facts(step):
