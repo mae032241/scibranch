@@ -53,8 +53,10 @@ def test_codex_active_repair_and_resume_keep_the_same_bound_tool_registration(mo
     monkeypatch.setattr(shared_input_views, 'experiment_python_command',
         lambda module: ['python', '-m', module])
     monkeypatch.setattr(shared_input_views, 'experiment_python_environment', lambda: {})
-    backend = backends.Codex(dict(native_launcher_argv=['codex'], native_options={},
+    backend = backends.Codex(dict(native_launcher_argv=['codex'],
+        native_options=dict(workspace='workspace-write', network=False),
         max_seconds=7200, execution_config=dict(configuration=dict(max_seconds=8000, collection_seconds=300))))
+    assert backend.experiment_tool() == dict(server='scid_experiment', tool='exp', shell_tool='shell')
     args = ['codex', 'exec', '-']
     active = backend.experiment_tool_path(args, '/managed-path', launcher=Path('/task/work/.task-bin/exp'))
     repair = backend.output_repair_experiment_tool(args)
@@ -66,12 +68,52 @@ def test_codex_active_repair_and_resume_keep_the_same_bound_tool_registration(mo
         assert server['tool_timeout_sec'] == 8360
         position = server['args'].index('--client-timeout-seconds')
         assert server['args'][position + 1] == '8330'
+        assert '--workspace-shell' in server['args']
+        assert server['tools'] == dict(exp=dict(approval_mode='approve'), shell=dict(approval_mode='approve'))
         resumed, _ = backend.resume(argv, dict(model='test'), Path('/task'), Path('/pending'),
             Path('/schema'), dict(thread_id='original-thread'))
         assert definition in resumed
         assert backends._CODEX_EXPERIMENT_DIRECT_ONLY in resumed
     assert '--launcher' in registrations[0]['args']
     assert '--output-repair' in registrations[1]['args']
+
+
+@pytest.mark.parametrize('options', [None, {},
+    dict(workspace='read-only', network=False),
+    dict(workspace='workspace-write', network=True),
+    dict(workspace='danger-full-access', network=False),
+])
+def test_direct_workspace_shell_requires_declared_supported_native_permissions(monkeypatch, options):
+    monkeypatch.setattr(shared_input_views, 'experiment_python_command',
+        lambda module: ['python', '-m', module])
+    monkeypatch.setattr(shared_input_views, 'experiment_python_environment', lambda: {})
+    backend = backends.Codex(dict(native_launcher_argv=['codex'], native_options=options))
+    assert backend.experiment_tool() == dict(server='scid_experiment', tool='exp')
+    for argv in (backend.experiment_tool_path(['codex', 'exec', '-'], '/managed-path',
+            launcher=Path('/task/work/.task-bin/exp')),
+            backend.output_repair_experiment_tool(['codex', 'exec', '-'])):
+        definition = next(value for value in argv if value.startswith('mcp_servers.scid_experiment='))
+        server = tomllib.loads(definition)['mcp_servers']['scid_experiment']
+        assert '--workspace-shell' not in server['args']
+        assert server['tools'] == dict(exp=dict(approval_mode='approve'))
+
+
+def test_output_repair_can_retain_legacy_exp_only_inventory(monkeypatch):
+    monkeypatch.setattr(shared_input_views, 'experiment_python_command',
+        lambda module: ['python', '-m', module])
+    monkeypatch.setattr(shared_input_views, 'experiment_python_environment', lambda: {})
+    backend = backends.Codex(dict(native_launcher_argv=['codex'],
+        native_options=dict(workspace='workspace-write', network=False)))
+    assert backend.experiment_tool()['shell_tool'] == 'shell'
+    argv = backend.output_repair_experiment_tool(['codex', 'exec', '-'], workspace_shell=False)
+    definition = next(value for value in argv if value.startswith('mcp_servers.scid_experiment='))
+    server = tomllib.loads(definition)['mcp_servers']['scid_experiment']
+    assert '--output-repair' in server['args']
+    assert '--workspace-shell' not in server['args']
+    assert server['tools'] == dict(exp=dict(approval_mode='approve'))
+    resumed, _ = backend.resume(argv, dict(model='test'), Path('/task'), Path('/pending'),
+        Path('/schema'), dict(thread_id='legacy-original-thread'))
+    assert definition in resumed
 
 
 def test_output_repair_lists_identical_tool_and_refuses_calls_without_client(monkeypatch):

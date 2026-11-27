@@ -658,6 +658,7 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             and not job.get('final_only') and not job.get('final_report')
             and not (delivery_review.scope(job)=='delivery_correction'
                 and not ((job.get('search') or {}).get('breadth') or {}).get('mechanisms',[])))
+        direct_shell=combined_shell and (managed_tool or {}).get('shell_tool')=='shell'
         exp_available=managed_tool is not None or managed_launcher is not None or managed_command==['exp']
         bridge_available=managed_tool is not None or managed_launcher is not None
         queryable=exp_available and execution_interface['capabilities'].get('query') is True
@@ -669,6 +670,9 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             tool_binding=_execution_request_binding(job,intent,execution_interface,managed_command,
                 managed_launcher,managed_tool,allow_early_receipt=allow_early_receipt)
             prompt+='\nExecution: '+json.dumps(tool_binding,ensure_ascii=False,separators=(',',':'))
+        if direct_shell and (not same_context or not execution_binding_unchanged):
+            prompt+=(' For shell commands containing exp run, pass the whole command directly to '
+                'scid_experiment.shell. It waits for shell exit and returns the output.')
         if not same_context:
             if managed_tool is not None and not combined_shell:
                 prompt+=' For a standalone experiment already prepared elsewhere, scid_experiment.exp is an option.'
@@ -716,10 +720,11 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
                         'Use the assigned mechanism and wait options. In that call, check the terminal receipt or retained '
                         'output against the criterion and return the call ID and observed result. '
                         'For an early receipt, follow its handoff and review the original call when it finishes.')
-                    if backend_name=='codex':prompt+=' Set login:false.'
+                    if not direct_shell:
+                        if backend_name=='codex':prompt+=' Set login:false.'
+                        if managed_tool is not None:prompt+=' If the shell yields, wait on the same session.'
                     if managed_tool is not None:
-                        prompt+=(' If the shell yields, wait on the same session.'
-                            ' For a standalone experiment already prepared elsewhere, scid_experiment.exp is an option.')
+                        prompt+=' For a standalone experiment already prepared elsewhere, scid_experiment.exp is an option.'
                 else:
                     prompt+=' Batch known local preparation in one shell call.'
                 if not bridge_available:
@@ -1174,7 +1179,10 @@ def _output_repair_tool(job, session, tool, outcome, *, legacy_argv=None):
             or outcome.get('thread_id') != session.get('thread_id')):
         return None
     if 'managed_experiment_tool' in outcome:
-        return tool if outcome['managed_experiment_tool'] == tool else None
+        original=outcome['managed_experiment_tool']
+        if original==tool:return tool
+        exp_only={key:value for key,value in tool.items() if key!='shell_tool'}
+        return exp_only if original==exp_only else None
     # Legacy managed preparation retained the exact argv. Older launch
     # conditions alone cannot prove that this invocation had the MCP tool.
     if isinstance(legacy_argv,list):
@@ -1189,7 +1197,9 @@ def _output_repair_tool(job, session, tool, outcome, *, legacy_argv=None):
                 return None
             if (isinstance(server,dict) and server.get('enabled') is not False
                     and isinstance(server.get('args'),list) and '--launcher' in server['args']):
-                return tool
+                if '--workspace-shell' in server['args']:
+                    return tool if tool.get('shell_tool')=='shell' else None
+                return {key:value for key,value in tool.items() if key!='shell_tool'}
     return None
 
 
@@ -1524,7 +1534,7 @@ def run_native(root: Path, step: int, attempt=0):
         args=backend.experiment_tool_path(args,_experiment_child_path(managed_launcher),
             launcher=managed_launcher if managed_tool is not None else None)
     elif repair_tool is not None:
-        args=backend.output_repair_experiment_tool(args)
+        args=backend.output_repair_experiment_tool(args,workspace_shell=repair_tool.get('shell_tool')=='shell')
     if resume_session is not None:
         args,resume_position=backend.resume(args,profile,work,pending,schema_path,resume_session)
     env = {**os.environ, 'THIN_HWA_ROLE': job['role'], 'THIN_HWA_WORKSPACE': str(work),

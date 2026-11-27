@@ -46,7 +46,7 @@ class Backend(ABC):
         """Optional blocking transport; it adds no scientific operation."""
         return None
 
-    def output_repair_experiment_tool(self, args):
+    def output_repair_experiment_tool(self, args, *, workspace_shell=None):
         """Retain an original tool's metadata without an execution client."""
         return args
 
@@ -945,17 +945,21 @@ class Codex(Backend):
             args=self._experiment_tool_registration(args, launcher=launcher)
         return [*args[:position],*extra,*args[position:]]
 
-    def _experiment_tool_registration(self, args, *, launcher=None, output_repair=False):
+    def _experiment_tool_registration(self, args, *, launcher=None, output_repair=False, workspace_shell=None):
         if self.standard:
             from . import experiment_tool, shared_input_views
             command=shared_input_views.experiment_python_command('scidiscovery.research_loop.experiment_tool')
             client_timeout=experiment_tool.client_timeout_seconds(self.settings)
             tool_timeout=client_timeout+experiment_tool.TOOL_TIMEOUT_MARGIN_SECONDS
             mode=['--output-repair'] if output_repair else ['--launcher',str(launcher)]
+            tools=dict(exp=dict(approval_mode='approve'))
+            if self._workspace_shell_supported() and workspace_shell is not False:
+                mode.append('--workspace-shell')
+                tools['shell']=dict(approval_mode='approve')
             server=dict(command=command[0],args=[*command[1:],*mode,
                     '--client-timeout-seconds',str(client_timeout)],
                 env=shared_input_views.experiment_python_environment(),
-                tools=dict(exp=dict(approval_mode='approve')))
+                tools=tools)
             # The common native permission encoder intentionally accepts no
             # numbers; these are transport durations, not native grants.
             definition=_toml(server)[:-1]+', startup_timeout_sec=10.0, tool_timeout_sec='+str(tool_timeout)+'}'
@@ -963,16 +967,25 @@ class Codex(Backend):
             configs=['-c','mcp_servers.scid_experiment='+definition]
             if self.app_server_transport:
                 # Prepared Codex sessions own their tool routing. Expose the
-                # blocking tool directly even in Code Mode.
+                # blocking tools directly even in Code Mode.
                 configs.extend(['-c',_CODEX_EXPERIMENT_DIRECT_ONLY])
             return [*args[:position],*configs,*args[position:]]
         return args
 
-    def output_repair_experiment_tool(self, args):
-        return self._experiment_tool_registration(args, output_repair=True)
+    def output_repair_experiment_tool(self, args, *, workspace_shell=None):
+        return self._experiment_tool_registration(args, output_repair=True, workspace_shell=workspace_shell)
 
     def experiment_tool(self):
-        return dict(server='scid_experiment',tool='exp') if self.standard else None
+        if not self.standard:return None
+        capability=dict(server='scid_experiment',tool='exp')
+        if self._workspace_shell_supported():capability['shell_tool']='shell'
+        return capability
+
+    def _workspace_shell_supported(self):
+        # The direct shell requires the prepared native sandbox state supplied
+        # by Codex. Other declarations retain their existing native tool path.
+        return (self.app_server_transport and self.options.get('workspace')=='workspace-write'
+            and self.options.get('network') is False)
 
     def resume(self, args, profile, work, pending, schema, session):
         configs = [item for index,item in enumerate(args) if index>len(self.launcher) and args[index-1]=='-c']

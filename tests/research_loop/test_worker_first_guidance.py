@@ -302,6 +302,37 @@ def test_combined_shell_recipe_is_delivered_once_without_changing_wait_permissio
         assert binding.get('allow_early_receipt',False) is allowed
 
 
+@pytest.mark.parametrize('early_receipt',[False,True])
+@pytest.mark.parametrize('resumed',[False,True])
+def test_codex_worker_uses_direct_shell_for_compound_experiment(early_receipt,resumed):
+    from scidiscovery.research_loop import native
+    managed=_managed(5)
+    managed['managed_tool']=dict(server='scid_experiment',tool='exp',shell_tool='shell')
+    job=_worker(5)
+    intent=dict(context_mode='same_session',session=dict(thread_id='original')) if resumed else {}
+    prompt,_,_=native.render_scientific_request(job,{},intent,backend_name='codex',
+        requester_job=job if resumed else None,execution_binding_unchanged=False,
+        instruction_transport='developer',allow_early_receipt=early_receipt,**managed)
+    assert 'pass the whole command directly to scid_experiment.shell' in prompt
+    assert ('<edits> && work/.task-bin/exp run' in prompt) is (not resumed)
+    assert 'If the shell yields' not in prompt and 'yield_time_ms' not in prompt
+    binding,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
+    assert binding.get('allow_early_receipt',False) is early_receipt
+
+
+def test_repair_of_older_codex_thread_keeps_the_original_exp_only_inventory():
+    from scidiscovery.research_loop import native
+    job=dict(role='W',experiment_mode='local',worker_view_version=1)
+    session=dict(thread_id='thread')
+    original=dict(server='scid_experiment',tool='exp')
+    current=dict(**original,shell_tool='shell')
+    outcome=dict(native_started=True,native_backend='codex',thread_id='thread')
+    assert native._output_repair_tool(job,session,current,
+        dict(outcome,managed_experiment_tool=original))==original
+    assert native._output_repair_tool(job,session,current,outcome,legacy_argv=[
+        '-c','mcp_servers.scid_experiment={args=["--launcher","/task/work/.task-bin/exp"]}'])==original
+
+
 @pytest.mark.parametrize('restriction',[
     'output_repair','author','final_return','final_only','final_report','empty_correction','no_launcher','reviewer'])
 def test_combined_shell_recipe_requires_available_launcher_and_permitted_work(restriction):
