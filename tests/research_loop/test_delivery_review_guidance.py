@@ -582,29 +582,62 @@ def test_final_reassessment_parent_carries_prior_final_request_and_result():
 
 
 @pytest.mark.parametrize('backend_name',['codex','protocol'])
-@pytest.mark.parametrize('frozen_contract',['current','legacy','partial'])
+@pytest.mark.parametrize('frozen_contract',['current','coverage_only','legacy','partial'])
 def test_review_coverage_has_one_owner_and_legacy_contracts_keep_route_guidance(backend_name,frozen_contract):
     job=dict(role='A',step=2,handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,
         advisory_scope_version=1,evidence_return=delivery_review.make('delivery_review',1,0),
         native_role_instruction=guidance.ADVISORY_WORKER_FIRST['A'])
     contract=guidance.role_contract(job)
     if frozen_contract!='current':
+        contract=contract.replace(guidance.DELIVERY_REPAIR_CRITERION,'')
+    if frozen_contract in {'legacy','partial'}:
         contract=contract.replace(guidance.DELIVERY_REVIEW_COVERAGE,
             'Inspect the highest-risk independent requirements. ' if frozen_contract=='partial' else '')
     job['role_purpose_instruction']=contract
     objective='inputs/global/objective.md'
     job.update(goal_text='Verify the candidate.',global_materials=[dict(path=objective)])
     task={**c.response_instructions(job),'global':dict(objective=objective)}
+    originals=json.loads(json.dumps(dict(job=job,task=task)))
     fallback='Before returning work, use available review time'
-    assert (fallback in task['delivery_selection'])==(frozen_contract!='current')
+    assert (fallback in task['delivery_selection'])==(frozen_contract in {'legacy','partial'})
     assert task['role_contract']==contract
     transport='developer' if backend_name=='codex' else 'prompt'
     prompt,instruction,_=native.render_scientific_request(job,task,{},backend_name=backend_name,
         instruction_transport=transport)
     rendered=instruction+'\n'+prompt if transport=='developer' else prompt
-    assert rendered.count('Do not stop at the first flaw')==(frozen_contract=='current')
-    assert rendered.count(fallback)==(frozen_contract!='current')
+    assert rendered.count('Do not stop at the first flaw')==(frozen_contract in {'current','coverage_only'})
+    assert rendered.count(fallback)==(frozen_contract in {'legacy','partial'})
+    assert rendered.count(guidance.DELIVERY_REPAIR_CRITERION)==(frozen_contract=='current')
     assert 'Combine prioritized findings' in rendered or 'Group demonstrated concerns by priority' in rendered
+    assert dict(job=job,task=task)==originals
+
+
+@pytest.mark.parametrize('backend_name',['codex','protocol'])
+@pytest.mark.parametrize('scope',['review','reassessment','ordinary','consultation','formal','research','correction','protected'])
+def test_repair_criterion_advice_is_frozen_only_for_final_delivery_review(backend_name,scope):
+    role='W' if scope in {'research','correction'} else 'A'
+    job=dict(role=role,step=3,handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,
+        advisory_scope_version=1,native_role_instruction=guidance.ADVISORY_WORKER_FIRST[role])
+    if scope in {'review','reassessment','correction'}:
+        job['evidence_return']=delivery_review.make('delivery_correction' if role=='W' else 'delivery_review',
+            2,0 if scope=='review' else 1)
+    if scope=='consultation':job['purpose']='worker_consultation'
+    if scope=='formal':job['formal_review']=True
+    if scope=='protected':job.update(purpose='closeout',final_only=True,delivery_sources=dict(items=[{}]))
+    contract=guidance.role_contract(job)
+    job['role_purpose_instruction']=contract
+    objective='inputs/global/objective.md'
+    job.update(goal_text='Verify the candidate.',global_materials=[dict(path=objective)])
+    task={**c.response_instructions(job),'global':dict(objective=objective)}
+    if scope=='formal':task['review_instruction']='Judge the retained formal subject.'
+    transport='developer' if backend_name=='codex' else 'prompt'
+    prompt,instruction,_=native.render_scientific_request(job,task,{},backend_name=backend_name,
+        instruction_transport=transport)
+    advice=guidance.DELIVERY_REPAIR_CRITERION
+    expected=scope in {'review','reassessment'}
+    assert contract.count(advice)==expected
+    rendered=instruction+'\n'+prompt if transport=='developer' else prompt
+    assert rendered.count(advice)==expected
 
 
 def test_worker_stage_rule_keeps_response_deliverables_and_scoped_direction_question():

@@ -138,6 +138,11 @@ DELIVERY_REVIEW_COVERAGE = (
     'discriminating checks and explicit gaps or limitations; do not generalize unverified static concerns. ')
 
 
+DELIVERY_REPAIR_CRITERION = (
+    'Send all open task concerns, even in limitations, in one decision_request. W tests suspicions, fixes '
+    'and retests flaws, and explains anything dismissed or still open. ')
+
+
 def purpose(job):
     """Interpret existing task flags only; no scheduling or new control state."""
     if job.get('formal_review') or job.get('purpose')=='formal_review':return 'formal_review'
@@ -185,6 +190,7 @@ def role_contract(job):
             'If evaluation samples influenced feature selection, model selection or tuning, treat the score as a '
             'conditional diagnostic. Check decisive comparisons against intended use and the task metric. '
             +DELIVERY_REVIEW_COVERAGE+
+            DELIVERY_REPAIR_CRITERION+
             'When further work is available, continue by default if a stated material objective is unmet or '
             'unverified and feasible next work within the original remaining budget and permissions could materially '
             'improve a stated objective, resolve a material evidence gap, or change which candidate the evidence '
