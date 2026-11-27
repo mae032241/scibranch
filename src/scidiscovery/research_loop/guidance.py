@@ -160,13 +160,16 @@ DELIVERY_REPAIR_CRITERION = (
 
 
 DELIVERY_HIGH_LEVERAGE_GAPS = (
-    'Missing hidden labels do not excuse flagged high-leverage ambiguities or single-pass recall blind spots; '
-    'with budget for an independent check that could change the outcome, return work. ')
+    'On the initial review, missing hidden labels do not excuse flagged high-leverage ambiguities or single-pass recall blind spots. '
+    'With budget for an independent check that could change the outcome, return work. ')
 
 
 DELIVERY_REASSESSMENT_CONVERGENCE = (
-    'On later reassessments, verify requested repairs and core contract gaps first; avoid escalating synthetic '
-    'edge cases or host-runtime mismatches that exhaust budget. ')
+    'On later reviews, check requested fixes and remaining material gaps first. Compare changes and confirmed '
+    'controls with original standards and weight proxies by relevance and independence. Reopen a new concern only with '
+    'evidence that it violates an original task requirement or could change candidate selection or delivery or '
+    'overturn a key conclusion, and a feasible action with time to return findings within remaining permissions '
+    'and budget. Otherwise record the limitation and decide. ')
 
 
 DELIVERY_RETURN_REPAIR = (
@@ -232,6 +235,14 @@ def role_contract(job):
             'Return next_action continue_w with decision_request null and put your advice in scientific_result. '
             'It is not a work order and does not end the research; the pre-delivery assessment happens separately.')
     if scope=='delivery_review':
+        handoff=job.get('assessment_handoff') or {}
+        bound=job['evidence_return']  # purpose() already validated this immutable binding.
+        if handoff.get('reassessment') or bound['corrections_used']==1:
+            phase=DELIVERY_REASSESSMENT_CONVERGENCE
+        elif bound['step']==1:
+            phase=DELIVERY_HIGH_LEVERAGE_GAPS
+        else:
+            phase='Review phase is unknown. '+DELIVERY_HIGH_LEVERAGE_GAPS+DELIVERY_REASSESSMENT_CONVERGENCE
         return ('Before delivery, assess material objectives, including performance, accuracy, transfer and edge cases. '
             'Check claims against original criteria, data roles and independence. Where permitted, recompute '
             'headline results from retained artifacts. '
@@ -241,13 +252,10 @@ def role_contract(job):
             DELIVERY_HARD_REQUIREMENT_PATHS+
             DELIVERY_REPAIR_CRITERION+
             'Continue when feasible work within remaining budget and permissions could materially improve an '
-            'objective, close an evidence gap or change the supported candidate. Skip non-material polish. '
+            'unmet or unverified objective, close a material evidence gap or change the supported candidate. Skip non-material polish. '
             'Without a hidden grader, use accessible baselines, scaling, counterfactual or profiling checks. '
-            +DELIVERY_HIGH_LEVERAGE_GAPS+
+            +phase+
             'Blocked gaps or unused budget alone do not warrant reopening. Avoid unchanged repeats. '
-            'On reassessment, compare changes and confirmed controls against the task standards, weighting proxies '
-            'by target relevance and independence. '
-            +DELIVERY_REASSESSMENT_CONVERGENCE+
             'When stopping, deliver the best usable retained candidate under original conditions with limitations, '
             'or finish if none is deliverable; for each open material gap, state what checks show or miss and why '
             'no feasible work remains. See delivery_selection for action choices and request format.')

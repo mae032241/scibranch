@@ -289,7 +289,8 @@ def test_final_review_routes_confirming_checks_with_known_repair_back_to_worker_
 
 
 @pytest.mark.parametrize('backend_name',['codex','protocol'])
-def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backend_name):
+@pytest.mark.parametrize('action',['continue_w','resume_research'])
+def test_prepared_readiness_then_return_and_reassessment(tmp_path,backend_name,action):
     root=prepare(tmp_path,None,research_strategy_version=3)
     finish(root,1,'W',[],stage_intent='decision')
     first=reviewed(root,2,1,0)
@@ -308,6 +309,9 @@ def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backen
     assert set(schema['properties']['next_action']['enum'])=={'deliver','finish','continue_w','resume_research'}
     assert guidance.DELIVERY_JUDGMENT not in task['role_contract']
     assert guidance.DELIVERY_JUDGMENT not in prompt+instruction
+    assert prompt.count(guidance.DELIVERY_HIGH_LEVERAGE_GAPS)==1
+    assert guidance.DELIVERY_REASSESSMENT_CONVERGENCE not in prompt+instruction
+    assert 'materially improve an unmet or unverified objective' in task['role_contract']
     assert task['role_contract']==first['role_purpose_instruction']
     # Final A whitelist: the reviewed W conclusion is the direct parent, so its
     # duplicate preview, unusable capabilities and generic graph prose are omitted.
@@ -319,26 +323,34 @@ def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backen
     originals={path:path.read_bytes() for path in (root/'jobs/002.json',c.workspace(root,2)/'science-task.json')}
     assert reviewed(root,2,1,0)==first
     assert all(path.read_bytes()==data for path,data in originals.items())
-    finish(root,2,'A',[1],action='continue_w')
-    correction=c.build_job(root,3,'W',[2],
-        evidence_return=delivery_review.make('delivery_correction',2,1))
-    task=c.read(c.workspace(root,3)/'science-task.json')
-    correction_prompt,_,schema=native.render_scientific_request(correction,task,{},
-        backend_name=backend_name,instruction_transport='prompt')
-    assert correction_prompt.count('exact call ID and frozen code version')==1
-    assert guidance.purpose(correction)=='delivery_correction'
-    assert set(schema['properties']['stage_intent']['enum'])=={'continue','handoff','decision'}
-    assert schema['properties']['search_plan']==dict(type='null')
-    correction_return(root,correction)
-    final=reviewed(root,4,3,1)
+    finish(root,2,'A',[1],action=action)
+    if action=='continue_w':
+        correction=c.build_job(root,3,'W',[2],
+            evidence_return=delivery_review.make('delivery_correction',2,1))
+        task=c.read(c.workspace(root,3)/'science-task.json')
+        correction_prompt,_,schema=native.render_scientific_request(correction,task,{},
+            backend_name=backend_name,instruction_transport='prompt')
+        assert correction_prompt.count('exact call ID and frozen code version')==1
+        assert guidance.purpose(correction)=='delivery_correction'
+        assert set(schema['properties']['stage_intent']['enum'])=={'continue','handoff','decision'}
+        assert schema['properties']['search_plan']==dict(type='null')
+        correction_return(root,correction)
+    else:
+        finish(root,3,'W',[1,2],stage_intent='decision')
+    final=reviewed(root,4,3,int(action=='continue_w'))
     task=c.read(c.workspace(root,4)/'science-task.json')
-    _,_,schema=native.render_scientific_request(final,task,{},backend_name=backend_name,
+    prompt,instruction,schema=native.render_scientific_request(final,task,{},backend_name=backend_name,
         instruction_transport='prompt')
     assert 'evidence_return' not in task
     assert {'scientific_result','limitations'}<=set(schema['required'])
     assert guidance.DELIVERY_JUDGMENT not in task['role_contract']
-    assert set(schema['properties']['next_action']['enum'])=={'deliver','finish','resume_research'}
-    assert 'continue_w' not in schema['properties']['next_action']['enum']
+    expected={'deliver','finish','resume_research'}|({'continue_w'} if action=='resume_research' else set())
+    assert set(schema['properties']['next_action']['enum'])==expected
+    assert prompt.count(guidance.DELIVERY_REASSESSMENT_CONVERGENCE)==1
+    assert guidance.DELIVERY_HIGH_LEVERAGE_GAPS not in prompt+instruction
+    if action=='resume_research':
+        assert final['evidence_return']['corrections_used']==0
+        assert final['assessment_handoff']['reassessment']['previous_a']['next_action']==action
 
 
 @pytest.mark.parametrize('backend_name',['codex','protocol'])
@@ -565,15 +577,15 @@ def test_protected_current_uses_shared_delivery_judgment_without_new_work(tmp_pa
 
 
 @pytest.mark.parametrize('backend_name',['codex','protocol'])
-@pytest.mark.parametrize('scope',['ordinary','research','review','reassessment','correction','protected'])
+@pytest.mark.parametrize('scope',['ordinary','research','review','unknown_review','reassessment','correction','protected'])
 @pytest.mark.parametrize('repair',[False,True])
 def test_current_fixed_contract_with_enabled_fields_keeps_existing_bound(tmp_path,backend_name,scope,repair):
     role='W' if scope in {'research','correction'} else 'A'
     job=dict(role=role,step=3,handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,advisory_scope_version=1,
         native_role_instruction=guidance.ADVISORY_WORKER_FIRST[role],formal_review_version=1)
-    if scope in {'review','reassessment','correction'}:
+    if scope in {'review','unknown_review','reassessment','correction'}:
         job['evidence_return']=delivery_review.make('delivery_correction' if role=='W' else 'delivery_review',
-            2,0 if scope=='review' else 1)
+            1 if scope=='review' else 2,0 if scope in {'review','unknown_review'} else 1)
     if scope=='protected':job.update(purpose='closeout',final_only=True,delivery_sources=dict(items=[{}]))
     if role=='W':job.update(search={},worker_fragment_policy=dict(version=2,context='same_session'),
         scientific_work_unit=max(guidance.WORK_UNITS.values(),key=lambda value:len(value.encode())))
@@ -687,14 +699,17 @@ def test_review_coverage_has_one_owner_and_legacy_contracts_keep_route_guidance(
 
 
 @pytest.mark.parametrize('backend_name',['codex','protocol'])
-@pytest.mark.parametrize('scope',['review','reassessment','ordinary','consultation','formal','research','correction','protected'])
+@pytest.mark.parametrize('scope',['review','unknown_review','reassessment','ordinary','consultation','formal','research','correction','protected'])
 def test_repair_criterion_advice_is_frozen_only_for_final_delivery_review(backend_name,scope):
     role='W' if scope in {'research','correction'} else 'A'
     job=dict(role=role,step=3,handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,
         advisory_scope_version=1,native_role_instruction=guidance.ADVISORY_WORKER_FIRST[role])
-    if scope in {'review','reassessment','correction'}:
+    if scope in {'review','unknown_review','reassessment','correction'}:
         job['evidence_return']=delivery_review.make('delivery_correction' if role=='W' else 'delivery_review',
-            2,0 if scope=='review' else 1)
+            1 if scope=='review' else 2,0 if scope in {'review','unknown_review'} else 1)
+    if scope=='unknown_review':
+        # Consultation boundaries or bounded lineage traversal may leave only current_w.
+        job['assessment_handoff']=dict(current_w='inputs/parents/002/conclusion.json')
     if scope=='consultation':job['purpose']='worker_consultation'
     if scope=='formal':job['formal_review']=True
     if scope=='protected':job.update(purpose='closeout',final_only=True,delivery_sources=dict(items=[{}]))
@@ -714,16 +729,33 @@ def test_repair_criterion_advice_is_frozen_only_for_final_delivery_review(backen
     assert 'permitted inputs are rejected or use fallback' in advice
     assert 'check sibling guards on that path for other exclusions' in advice
     assert 'W explains dismissed or open concerns' in advice
-    expected=scope in {'review','reassessment'}
+    expected=scope in {'review','unknown_review','reassessment'}
     assert contract.count(advice)==expected
     rendered=instruction+'\n'+prompt if transport=='developer' else prompt
     assert rendered.count(advice)==expected
     path_rule=guidance.DELIVERY_HARD_REQUIREMENT_PATHS
     assert 'name the path and its evidence against the limit, or mark it unchecked' in path_rule
     assert rendered.count(path_rule)==expected
-    for extra in (guidance.DELIVERY_HIGH_LEVERAGE_GAPS, guidance.DELIVERY_REASSESSMENT_CONVERGENCE):
-        assert contract.count(extra)==expected
-        assert rendered.count(extra)==expected
+    initial=guidance.DELIVERY_HIGH_LEVERAGE_GAPS
+    repeat=guidance.DELIVERY_REASSESSMENT_CONVERGENCE
+    assert initial.startswith('On the initial review, ')
+    for fact in ('requested fixes and remaining material gaps first',
+            'Compare changes and confirmed controls with original standards',
+            'weight proxies by relevance and independence',
+            'Reopen a new concern only with evidence',
+            'violates an original task requirement',
+            'could change candidate selection or delivery',
+            'overturn a key conclusion',
+            'feasible action with time to return findings within remaining permissions and budget',
+            'Otherwise record the limitation and decide'):
+        assert fact in repeat
+    # Only an original source at step 1 proves there could not have been a prior A.
+    assert contract.count(initial)==(scope in {'review','unknown_review'})
+    assert rendered.count(initial)==(scope in {'review','unknown_review'})
+    # The immutable bounded-correction return also identifies a repeat without a handoff.
+    assert contract.count(repeat)==(scope in {'reassessment','unknown_review'})
+    assert rendered.count(repeat)==(scope in {'reassessment','unknown_review'})
+    assert ('Review phase is unknown.' in rendered)==(scope=='unknown_review')
 
 
 def test_worker_and_extraction_guidance_cover_high_leverage_ambiguity_and_recall_checks():

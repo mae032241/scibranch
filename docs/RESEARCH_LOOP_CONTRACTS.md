@@ -229,10 +229,12 @@ between competing classes) or a single-pass extraction recall blind spot
 flagged in the evidence: with budget remaining, both W before requesting final
 assessment and A on initial delivery review prioritize an independent
 discriminator or verification pass rather than only listing it as a limitation.
-On later reassessments, A verifies requested repairs and core unmet contract
-requirements first and avoids inventing ever-more-extreme synthetic stress
-cases or host-runtime mismatches that exhaust remaining budget before a
-validated candidate can return and close. That same A
+On reassessment, A first verifies the requested repairs against their original criteria.
+A returns a newly identified concern to W only when evidence shows a violation of an
+original task requirement or could change the delivery decision, candidate choice, or
+a key conclusion. The proposed check or repair must fit the remaining permissions
+and budget, including time for W to report back. Otherwise A records the limitation
+and decides on the retained candidates. If a consultation or a bounded history lookup leaves the review phase uncertain, the instructions describe both cases conditionally. That same A
 may accept exact `deliver`, reject every candidate with `finish` and no
 recommendation, request one bounded discriminating check within the existing
 correction scope with `continue_w`, or return to ordinary W research with
