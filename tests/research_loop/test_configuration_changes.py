@@ -62,12 +62,12 @@ def test_changed_launcher_values_are_explicit_without_private_paths_or_arguments
 def test_native_free_text_is_opaque_even_with_innocuous_known_field_names():
     fields = [Field('agent.native.endpoint', 'endpoint'), Field('agent.native.note', 'note'),
         Field('agent.native.resource_mode', 'mode', choices=('closed', 'configured'))]
-    old = dict(agent=dict(native=dict(endpoint='/home/private/old-auth-token', note='Old research prompt', resource_mode='closed')))
-    new = dict(agent=dict(native=dict(endpoint='/home/private/auth-token?key=secret', note='Ordinary scientific prompt about samples', resource_mode='configured')))
+    old = dict(agent=dict(native=dict(endpoint='/home/user/old-auth-token', note='Old research prompt', resource_mode='closed')))
+    new = dict(agent=dict(native=dict(endpoint='/home/user/auth-token?key=secret', note='Ordinary scientific prompt about samples', resource_mode='configured')))
     result = rows(old, new, fields=fields)
     assert [item['path'] for item in result] == [field.path for field in fields]
     assert result[2]['active'] == 'closed' and result[2]['draft'] == 'configured'
-    assert all(private not in str(result) for private in ('/home/private', 'auth-token', 'secret', 'research prompt', 'scientific prompt'))
+    assert all(private not in str(result) for private in ('/home/user', 'auth-token', 'secret', 'research prompt', 'scientific prompt'))
 
 
 def test_missing_current_budget_is_unknown_not_the_frozen_node_limit():

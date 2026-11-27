@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md) | English
 
-`install.sh` publishes `scid-research` and `scid-experiment` from local source and
+`install.sh` publishes `scid`, `scid-research` and `scid-experiment` from local source and
 selected plugins. `install` requires absent targets; `reinstall` updates the same
 existing paths. Neither creates an instance, budget or service.
 `SCID_DEPLOY_MODE` accepts only `thin`.

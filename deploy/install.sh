@@ -47,7 +47,7 @@ validate_thin_paths() {
 require_thin_sources() {
     local path plugin_ids plugin_distributions
     validate_thin_paths
-    for path in pyproject.toml README.md deploy/plugin_selection.py deploy/python_dependencies.py deploy/install_transaction.py src/scidiscovery/app_cli.py src/scidiscovery/research_loop/cli.py skills/sentaurus-tcad-code/SKILL.md skills/curve-analysis/SKILL.md skills/scientific-paper-evidence/SKILL.md; do
+    for path in pyproject.toml LICENSE README.md deploy/plugin_selection.py deploy/python_dependencies.py deploy/install_transaction.py src/scidiscovery/app_cli.py src/scidiscovery/research_loop/cli.py skills/sentaurus-tcad-code/SKILL.md skills/curve-analysis/SKILL.md skills/scientific-paper-evidence/SKILL.md; do
         [[ -f "$SOURCE_ROOT/$path" ]] || die "missing thin source: ${path}"
     done
     if [[ -n "$PLUGIN_SPECIFICATION" ]]; then
@@ -172,7 +172,7 @@ install_packages() {
     source_stage="$SOURCE_STAGE"
     source_root="${source_stage}/scidiscovery"
     install -d "$source_root/src"
-    cp -a "$SOURCE_ROOT/pyproject.toml" "$SOURCE_ROOT/README.md" \
+    cp -a "$SOURCE_ROOT/pyproject.toml" "$SOURCE_ROOT/LICENSE" "$SOURCE_ROOT/README.md" \
         "$SOURCE_ROOT/deploy" "$SOURCE_ROOT/skills" \
         "$source_root/"
     [[ ! -f "$SOURCE_ROOT/README.zh-CN.md" ]] || \

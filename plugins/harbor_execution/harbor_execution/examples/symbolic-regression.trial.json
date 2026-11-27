@@ -1,6 +1,6 @@
 {
   "task": {
-    "path": "/home/da/benchmarks/terminal-bench-science/tasks/mathematical-sciences/statistics/symbolic-regression"
+    "path": "/absolute/host/terminal-bench-science/tasks/mathematical-sciences/statistics/symbolic-regression"
   },
   "trial_name": "symbolic-regression-scid-first",
   "trials_dir": "/absolute/host/harbor-trials",

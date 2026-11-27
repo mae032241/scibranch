@@ -546,9 +546,10 @@ def test_deployment_sources_are_machine_neutral() -> None:
         re.IGNORECASE,
     )
     assert 'SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"' in rendered
-    assert "-name build" in (project_root / "deploy/install.sh").read_text(
-        encoding="utf-8"
-    )
+    install_script = (project_root / "deploy/install.sh").read_text(encoding="utf-8")
+    assert "-name build" in install_script
+    assert "pyproject.toml LICENSE README.md" in install_script
+    assert '"$SOURCE_ROOT/pyproject.toml" "$SOURCE_ROOT/LICENSE" "$SOURCE_ROOT/README.md"' in install_script
 
 
 @pytest.mark.parametrize("content", ["/home/" + "private-person/state",

@@ -2,7 +2,7 @@
 
 简体中文 | [English](README.md)
 
-`install.sh` 从本地源码与选定插件发布 `scid-research`、`scid-experiment`。
+`install.sh` 从本地源码与选定插件发布 `scid`、`scid-research`、`scid-experiment`。
 `install` 要求目标不存在；`reinstall` 更新原安装路径。两者都不创建实例、预算或服务。
 `SCID_DEPLOY_MODE` 仅接受 `thin`。
 默认将 `site/` 和 `skills/` 发布到 `$HOME/.local/share/scidiscovery`，命令发布到

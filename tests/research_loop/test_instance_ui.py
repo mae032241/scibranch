@@ -127,7 +127,7 @@ def test_execution_descriptions_and_validated_metrics_reach_collapsed_panel(tmp_
     scope=execution_scope(tmp_path)
     accepted=dict(call_id='random-original-id',scope=scope,native_attempt=dict(number=3),
         code_version=dict(entry='experiments/check.py'),source_script='/private/host/check.py',
-        change_intent=r'compare <baseline> from /private/host/input 对比/home/private/input.csv \\server\share\file',
+        change_intent=r'compare <baseline> from /private/host/input 对比/home/user/input.csv \\server\share\file',
         mechanism_binding=dict(mechanism_ref='h001.m1'))
     experiments.write(directory/'accepted.json',accepted)
     monkeypatch.setattr(protocol,'require_scope',lambda value:None)
@@ -156,7 +156,7 @@ def test_execution_descriptions_and_validated_metrics_reach_collapsed_panel(tmp_
     assert 'error &lt;mean&gt; = 0.25 a.u.' in foreground and 'reported zero = 0 count' in foreground
     assert 'random-original-id' not in foreground and 'response &lt;model&gt;' not in foreground
     assert '/private/host' not in markup and '<baseline>' not in markup
-    assert '/home/private' not in markup and r'\\server\share\file' not in markup
+    assert '/home/user' not in markup and r'\\server\share\file' not in markup
     details=markup.split('<details class="execution-original"',1)[1]
     assert 'random-original-id' in details and 'attempt：3' in details
     assert 'data-details-key="w-execution-2-random-original-id"' in markup
