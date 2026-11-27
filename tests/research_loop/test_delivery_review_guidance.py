@@ -239,6 +239,55 @@ def test_mid_research_direction_advice_returns_to_worker(backend_name,scope):
 
 
 @pytest.mark.parametrize('backend_name',['codex','protocol'])
+@pytest.mark.parametrize('question',[
+    'For the nominated complete candidate, audit the whole package and answer whether its reported metric is supported.',
+    'Answer whether the reported metric is supported.',
+])
+def test_advisory_candidate_audit_is_conditional_advice_with_ordinary_consultation_route(tmp_path,backend_name,question):
+    root=prepare(tmp_path,None,research_strategy_version=3)
+    finish(root,1,'W',[],stage_intent='review',consultation_question=question)
+    job=c.build_job(root,2,'A',[1],evidence_return=dict(role='W',step=1))
+    work=c.workspace(root,2)
+    paths=(root/'jobs/002.json',work/'science-task.json',c.host_record(work)/'science-result.schema.json')
+    originals={path:path.read_bytes() for path in paths}
+    task=c.read(work/'science-task.json')
+    prompt,instruction,schema=native.render_scientific_request(job,task,{},backend_name=backend_name,
+        instruction_transport='developer' if backend_name=='codex' else 'prompt')
+    rendered=prompt+'\n'+instruction if backend_name=='codex' else prompt
+    assert job['task_view_version']==c.TASK_VIEW_VERSION
+    assert task['role_contract']==job['role_purpose_instruction']
+    assert rendered.count(guidance.ADVISORY_CANDIDATE_AUDIT)==1
+    assert 'When W nominates a complete candidate and asks for a whole-package audit' in task['role_contract']
+    assert 'Otherwise keep the consultation to its requested scope' in task['role_contract']
+    for item in ('answer the named question','highest-risk independent original requirements',
+            'branch predicates and algorithm assumptions through the actual implementation',
+            'exact path/line and a distinguishing input','supporting evidence',
+            'feasible discriminating checks and uncovered scopes together in scientific_result'):
+        assert item in task['role_contract']
+    assert 'For direction diagnosis, suggest at most one' in task['role_contract']
+    assert task['consultation']['question']==question
+    assert question in prompt
+    assert schema['properties']['next_action']['enum']==['continue_w']
+    assert 'decision_request null' in task['role_contract']
+    assert 'delivery_selection' not in task
+    assert all(path.read_bytes()==data for path,data in originals.items())
+
+
+@pytest.mark.parametrize('corrections_used',[0,1])
+def test_final_review_routes_confirming_checks_with_known_repair_back_to_worker_authority(corrections_used):
+    job=dict(role='A',step=2,research_strategy_version=3,advisory_scope_version=1,
+        evidence_return=delivery_review.make('delivery_review',1,corrections_used))
+    route=c.response_instructions(job)['delivery_selection']
+    assert 'confirming a suspicion would require repair or implementation work' in route
+    assert 'W chooses directions and methods, including testing suspicions, repair and retesting' in route
+    if corrections_used==0:
+        assert 'Reserve continue_w for one bounded evidence check whose result A must assess before choosing further work' in route
+        assert 'only already-frozen active mechanisms; no declarations or H/A/E' in route
+    else:
+        assert 'The one bounded correction has been used; worthwhile work remaining requires resume_research' in route
+
+
+@pytest.mark.parametrize('backend_name',['codex','protocol'])
 def test_prepared_readiness_then_one_correction_and_reassessment(tmp_path,backend_name):
     root=prepare(tmp_path,None,research_strategy_version=3)
     finish(root,1,'W',[],stage_intent='decision')
@@ -634,6 +683,9 @@ def test_repair_criterion_advice_is_frozen_only_for_final_delivery_review(backen
     prompt,instruction,_=native.render_scientific_request(job,task,{},backend_name=backend_name,
         instruction_transport=transport)
     advice=guidance.DELIVERY_REPAIR_CRITERION
+    assert 'actionable open task concerns' in advice
+    assert 'concrete ones noted in limitations' in advice
+    assert 'do not include routine unverifiable caveats' in advice
     expected=scope in {'review','reassessment'}
     assert contract.count(advice)==expected
     rendered=instruction+'\n'+prompt if transport=='developer' else prompt

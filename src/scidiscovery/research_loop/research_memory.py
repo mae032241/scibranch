@@ -13,6 +13,7 @@ import re
 NAVIGATION_SCOPE=('Authored navigation; linked originals retain complete claims and limitations. '
     'Consultation is not a completed A assessment. No ranking, execution permission or qualification.')
 _COMPACT_NAVIGATION_SCOPE='Authored excerpts; see originals for full claims and limitations.'
+MAX_RETAINED_NEGATIVES=16
 
 
 def _navigation_paths(research):
@@ -112,7 +113,7 @@ def compact(memory):
     result['format']='compact-v1'
     source=result.get('source')
     evidence=[]
-    for field in ('candidates','clues'):
+    for field in ('candidates','clues','retained_negatives'):
         for row in rows(result,field):
             origin=row.get('source')
             if isinstance(origin,dict) and 'pointer' in origin and {key:value for key,value in origin.items() if key!='pointer'}==source:
@@ -122,7 +123,8 @@ def compact(memory):
                 if row.get(key)==[]:row.pop(key)
             if field=='candidates' and row.get('open_question')=='':row.pop('open_question')
         # Only question snapshots imply a clues collection when expanded.
-        if result.get(field)==[] and (field=='candidates' or 'question' in result):result.pop(field)
+        if field in ('candidates','clues') and result.get(field)==[] and (field=='candidates' or 'question' in result):
+            result.pop(field)
     if result.get('diagnostics')==[] and 'question' in result:result.pop('diagnostics')
     references=[item['ref'] for item in evidence]
     if references and all(path.startswith('inputs/history/') for path in references):
@@ -146,7 +148,8 @@ def expand(memory):
     result.setdefault('candidates',[])
     if 'question' in result:
         result.setdefault('clues',[]);result.setdefault('diagnostics',[])
-    for field in ('candidates','clues'):
+    fields=('candidates','clues')+(() if 'retained_negatives' not in result else ('retained_negatives',))
+    for field in fields:
         for row in rows(result,field):
             if 'pointer' in row:
                 if 'source' in row or not isinstance(result.get('source'),dict):
@@ -232,6 +235,12 @@ def _evidence(value, references, *, required=False):
     return result,None
 
 
+def _negative_reference(value):
+    return (isinstance(value,dict) and set(value)=={'original','pointer'}
+        and _text(value['original']) and isinstance(value['pointer'],str)
+        and re.fullmatch(r'/research_memory/clues/[0-9]+',value['pointer']) is not None)
+
+
 def project(value, *, candidates, references, source):
     """Validate selected entries against already-produced exact public facts.
 
@@ -280,11 +289,13 @@ def project(value, *, candidates, references, source):
         for index,row in enumerate(value['clues']):
             pointer=f'/research_memory/clues/{index}'
             reason=None
-            if (not isinstance(row,dict) or set(row)-statements-{'evidence'}
+            if (not isinstance(row,dict) or set(row)-statements-{'evidence','supersedes'}
                     or not any(_text(row.get(key)) for key in statements-{'applicability'})
                     or any(not _text(row[key]) for key in statements if key in row)
                     or 'limited_negative' in row and not _text(row.get('applicability'))):
                 reason='invalid_clue_memory_shape'
+            if reason is None and 'supersedes' in row and not _negative_reference(row['supersedes']):
+                reason='invalid_negative_correction_shape'
             if reason is None:
                 evidence,reason=_evidence(row.get('evidence'),references,required=True)
             if reason is not None:
@@ -298,7 +309,7 @@ def _next_step(value):
     return isinstance(value,dict) and set(value)=={'action','reason'} and all(_text(item) for item in value.values())
 
 
-def preview(science, *, memory, source):
+def preview(science, *, memory, source, accepted=True):
     """Package authored claims and already-bound memory without reading originals.
 
     A summary or full understanding travels with every limitation. Candidate and
@@ -307,7 +318,13 @@ def preview(science, *, memory, source):
     caller labels it once as unverified instead of binding its references.
     """
     from .contracts import result_summary
-    science=science or {};memory=expand(memory) or {}
+    science=science or {}
+    if not accepted:
+        # An unsealed author cannot supply host provenance, history, compact
+        # encodings or omission counts. Keep only their authored snapshot slots.
+        memory={key:copy.deepcopy(memory[key]) for key in ('question','candidates','clues','next_step')
+            if isinstance(memory,dict) and key in memory}
+    else:memory=expand(memory) or {}
     summary=result_summary(science)
     if 'summary' not in science and not summary:summary=None
     update_notice=''
@@ -321,6 +338,11 @@ def preview(science, *, memory, source):
         projection=dict(diagnostics=copy.deepcopy(rows(memory,'diagnostics')),omitted_diagnostics=0)
         update_notice+=('Memory projection is partial. Invalid entries remain in memory_source at /research_memory. '
             'See diagnostics. ')
+    if 'retained_negatives' in memory or 'omitted_retained_negatives' in memory:
+        projection['retained_negatives']=copy.deepcopy(rows(memory,'retained_negatives'))
+        projection['omitted_retained_negatives']=_negative_omissions(memory)
+        if any(isinstance(row,dict) and 'superseded_by' in row for row in projection['retained_negatives']):
+            update_notice+='Retained negatives marked superseded_by are historical claims corrected by the linked clue, not active negatives. '
     return dict(source=copy.deepcopy(source),memory_source=copy.deepcopy(memory.get('source')),
         update_source=copy.deepcopy(memory.get('update_source')),
         update_diagnostics=copy.deepcopy(rows(memory,'update_diagnostics')),omitted_update_diagnostics=0,
@@ -344,6 +366,7 @@ def preview_rows(value):
         if value.get(field) is not None:result.append((kind,value[field]))
     result.extend(('clue',row) for row in value['clues'])
     result.extend(('candidate',row) for row in value['candidates'])
+    result.extend(('retained_negative',row) for row in value.get('retained_negatives',[]))
     if value.get('current_understanding') is not None:result.append(('understanding',value['current_understanding']))
     return result
 
@@ -352,7 +375,7 @@ def with_preview_rows(value, selected):
     """Retain whole claims and count every omitted authored unit."""
     kinds={kind for kind,_ in selected}
     result=copy.deepcopy({key:item for key,item in value.items()
-        if key not in {'candidates','clues','limitations','update_diagnostics','diagnostics'}})
+        if key not in {'candidates','clues','retained_negatives','limitations','update_diagnostics','diagnostics'}})
     for field,kind,omitted in (('scientific_summary','summary','omitted_summary'),
             ('current_understanding','understanding','omitted_understanding'),
             ('question','question','omitted_question'),('next_step','next_step','omitted_next_step')):
@@ -365,6 +388,11 @@ def with_preview_rows(value, selected):
     for field,kind in (('candidates','candidate'),('clues','clue')):
         result[field]=[copy.deepcopy(row) for selected_kind,row in selected if selected_kind==kind]
         result['omitted_'+field]+=len(value[field])-len(result[field])
+    if 'retained_negatives' in value:
+        result['retained_negatives']=[copy.deepcopy(row) for selected_kind,row in selected if selected_kind=='retained_negative']
+        omitted=_negative_omissions(value)
+        result['omitted_retained_negatives']=(omitted+len(value['retained_negatives'])-len(result['retained_negatives'])
+            if omitted is not None else None)
     for field,kind in (('update_diagnostics','update_diagnostic'),('diagnostics','diagnostic')):
         if field in value:
             result[field]=[copy.deepcopy(row) for selected_kind,row in selected if selected_kind==kind]
@@ -380,6 +408,85 @@ def fit_preview(value, *, max_bytes, build=lambda value:value):
         build=lambda selected:build(with_preview_rows(value,selected)),max_bytes=max_bytes)
 
 
+def _negative_identity(row):
+    return (row.get('limited_negative'), row.get('applicability'), _identity(row.get('evidence', [])))
+
+
+def _negative_omissions(memory):
+    value=memory.get('omitted_retained_negatives',0)
+    return value if type(value) is int and value>=0 else None
+
+
+def _negative_target(row):
+    source=row.get('source')
+    if not isinstance(source,dict):return None
+    target={key:source.get(key) for key in ('original','pointer')}
+    return _identity(target) if _negative_reference(target) else None
+
+
+def _prior_negatives(previous):
+    return [row for field in ('retained_negatives','clues') for row in rows(previous,field)
+        if isinstance(row,dict) and _text(row.get('limited_negative'))
+        and _text(row.get('applicability')) and row.get('evidence')]
+
+
+def _correction_identity(row):
+    return _identity({key:value for key,value in row.items() if key!='source'})
+
+
+def _bind_corrections(previous, result):
+    """Only an authored evidence-bearing clue can close one exact prior claim."""
+    negatives=_prior_negatives(previous)
+    targets={_negative_target(row) for row in negatives if 'superseded_by' not in row}
+    closed={_negative_target(row) for row in negatives if 'superseded_by' in row}
+    # A complete snapshot may repeat its immediate predecessor's correction.
+    # Comparing the whole authored unit preserves evidence and conditional scope.
+    repeated={_correction_identity(row) for row in rows(previous,'clues') if 'supersedes' in row}
+    seen=set()
+    selected=[]
+    for row in rows(result,'clues'):
+        if 'supersedes' not in row:
+            selected.append(row);continue
+        target=_identity(row['supersedes'])
+        reason=('duplicate_negative_correction' if target in seen else
+            None if target in targets or target in closed and _correction_identity(row) in repeated else
+            'conflicting_negative_correction' if target in closed else 'negative_original_unavailable')
+        if reason:
+            result['diagnostics'].append(dict(pointer=row['source']['pointer'],reason=reason))
+        else:selected.append(row)
+        seen.add(target)
+    if 'clues' in result:result['clues']=selected
+
+
+def _carry_negatives(previous, current_clues):
+    """Preserve earlier bound limited_negative clues omitted by a newer snapshot."""
+    if not isinstance(previous, dict):
+        return [], 0
+    covered = {_negative_identity(row) for row in current_clues if _text(row.get('limited_negative'))}
+    corrections={_identity(row['supersedes']):row['source'] for row in current_clues if 'supersedes' in row}
+    carried = []
+    histories=set()
+    for row in _prior_negatives(previous):
+        identity = _negative_identity(row)
+        target=_negative_target(row)
+        replacement=corrections.get(target)
+        historical='superseded_by' in row or replacement is not None
+        if historical:
+            if target in histories:continue
+            histories.add(target)
+        elif identity in covered:
+            continue
+        if not historical:covered.add(identity)
+        retained=copy.deepcopy(row)
+        if replacement is not None and 'superseded_by' not in retained:
+            retained['superseded_by']=copy.deepcopy(replacement)
+        carried.append(retained)
+    overflow = max(0, len(carried) - MAX_RETAINED_NEGATIVES)
+    prior_omitted=_negative_omissions(previous)
+    omitted = prior_omitted + overflow if prior_omitted is not None else None
+    return carried[-MAX_RETAINED_NEGATIVES:], omitted
+
+
 def retain(prior, job, payload, *, source, facts):
     """Carry W's selected memory through consultations and new contexts."""
     previous=expand(prior.get('candidate_memory'))
@@ -391,6 +498,7 @@ def retain(prior, job, payload, *, source, facts):
         result['update_source']=copy.deepcopy(source)
         return result
     result=project(payload['research_memory'],candidates=facts['candidates'],references=facts['references'],source=source)
+    _bind_corrections(previous,result)
     # Preserve legacy partial candidate updates. Once clues participate, an
     # invalid optional update must not silently discard usable clue context.
     # An unavailable candidate stays row-local when complete new clues were
@@ -407,10 +515,18 @@ def retain(prior, job, payload, *, source, facts):
         if previous is not None and not (
                 (result['candidates'] or result.get('clues'))
                 and (previous.get('diagnostics') or previous.get('source') is None)
-                and not (previous.get('candidates') or previous.get('clues'))
+                and not (previous.get('candidates') or previous.get('clues') or previous.get('retained_negatives'))
                 and not _text(previous.get('question')) and not _next_step(previous.get('next_step'))):
             previous['update_diagnostics']=result['diagnostics']
             previous['update_source']=copy.deepcopy(source)
             return previous
+    intentional_clear=(not result['diagnostics'] and not result['candidates'] and not result['clues']
+        and not _text(result.get('question')) and not _next_step(result.get('next_step')))
+    if not intentional_clear:
+        carried, omitted = _carry_negatives(previous, rows(result, 'clues'))
+        if carried or omitted != 0:
+            result['retained_negatives'] = carried
+            if omitted != 0:
+                result['omitted_retained_negatives'] = omitted
     result['scope']='W-selected scientific claims and exact originals; applicability and limited negatives remain authored claims, never global rejection, ranking, execution permission or qualification.'
     return result

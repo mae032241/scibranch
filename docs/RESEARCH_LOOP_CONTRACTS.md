@@ -195,7 +195,7 @@ lock-in. Ordinary A returns meaningful `scientific_result`, `continue_w` and
 `decision_request:null`. Control recognizes this return without requiring the
 redundant `supervision_result` code or filling it into the original answer;
 an explicit conflicting code or route still requires correction. Returning advice
-does not endorse or confirm the scientific direction.
+does not endorse or confirm the scientific direction. When W nominates a complete candidate and asks for a package-wide review, A also examines other high-risk requirements and returns the evidence, discriminating checks and uncovered areas together in its advice.
 The successor W task does not promote A's `route_reason` into its main question
 or require preservation of the preceding local focus. The diagnostic scope is
 independent of supervision trigger settings.
@@ -248,13 +248,18 @@ and already confirmed controls against the original objectives, focusing on
 unresolved material evidence and credible uncovered requirements within the
 review budget. When a sealed return chain identifies the previous delivery assessment,
 A receives its question, criterion and a link to its findings. A short list of
-changed authored files identifies where to inspect the two W versions. Candidate
+changed authored files identifies where to inspect the two W versions. For newly
+prepared version-3 assessment handoffs (`assessment_handoff_version=3`) in
+multi-round delivery-review chains, A also receives a bounded `prior_assessments`
+trail (up to 6 entries within 2048 serialized bytes, with an explicit omission
+count) linking earlier delivery-review A steps preceding `previous_a`. A traversal cutoff marks the omission count as a lower bound. Earlier
+frozen v1/v2 jobs retain their exact handoff shape. Candidate
 metrics require verified identities and comparable evaluation conditions.
 
 A negative result
 applies to the variant and conditions actually tested; feasible worthwhile
 material work remaining within the original budget and permissions calls for
-`resume_research`. `resume_research` remains available before or after
+`resume_research`. If a positive check would already require repair, use this route to let W check, repair and retest within the original permissions. `resume_research` remains available before or after
 the one correction; it does not bind W to one gap or a prescribed method.
 Multiple blocked gaps alone do not warrant reopening research. The
 ordinary W can choose directions and H/A/E consultations, and request a fresh
@@ -342,7 +347,7 @@ receives its input path alongside the review. Separate representative or extra
 nominations leave the correction on the usual session-selection path. A fresh
 context is also needed when the original session cannot be identified or resumed.
 When a pre-delivery A returns `resume_research`, the successor starts in a new context if the reviewed
-W's last reported usage for its current window is at least 50% of that window's
+W's last reported usage for its current window reaches at least 100,000 tokens or 50% of that window's
 capacity. The launch records `consultation_resume_context_size_exceeded`. If
 current-window usage is unavailable, the usual session checks apply. The successor receives
 the exact request and a bounded excerpt of the accepted A advice, with links
@@ -533,7 +538,11 @@ The framework neither ranks these selections nor reads evidence paths supplied a
 scientific text. Invalid optional entries receive diagnostics and remain in the
 complete original. A malformed update cannot erase the last usable memory. If an update is rejected, the handoff preview identifies the retained memory and the submitted snapshot, exposes a representative diagnostic and counts omitted diagnostics. Scientific rows keep their existing priority after that notice; evidence references and their complete claims remain indivisible. A first or partially projected snapshot can instead have invalid optional rows: its preview separately reports projection diagnostics against the submitted memory source, without labelling the whole update rejected. Both diagnostic kinds retain bounded representative rows and omission counts. An unprojected or diagnostic-bearing prior state with no candidate, clue, nonblank question or valid next step is a failed empty navigation, not fallback content: a new partial projection containing complete valid rows follows the first-projection path. A clean empty snapshot still represents an intentional clear. An update with verified new clues and only unresolved candidate references publishes the new snapshot with its projection diagnostics. Other rejected updates retain usable prior memory and diagnostics, including when facts are missing, an update is malformed or no valid rows remain.
 Consultation returns, compaction and a fresh W retain the chosen question,
-conditional negative results and original locators. Full scientific originals and
+conditional negative results and original locators. When a non-clear `research_memory`
+update omits earlier bound `limited_negative` clues, up to 16 distinct prior
+limited negatives (with their original `source` and evidence refs, plus an
+omission count on overflow) are carried forward in `retained_negatives` across
+snapshot replacements. An evidence-backed clue may identify a prior negative by its exact source `original` and `pointer` in `supersedes`. The retained historical row links to that correction through `superseded_by`. An intentional clean empty snapshot clears the history. Unsealed checkpoint previews accept only authored memory fields. Full scientific originals and
 the complete candidate pool remain in their existing indexes; this view adds no
 independent database or execution permission.
 

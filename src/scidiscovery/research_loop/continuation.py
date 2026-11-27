@@ -18,8 +18,10 @@ class ResumeUnavailable(ValueError):
 # Ordinary `continue_w` / consultation keep the verified session. A newly frozen
 # self-contained delivery correction can explicitly select fresh context below;
 # reopening an open-ended research stage rotates when the reviewed W's
-# reliably reported current window occupies at least half its model context.
+# reliably reported current window reaches either the absolute token ceiling or
+# half of its model context capacity.
 RESUME_RESEARCH_MAX_CONTEXT_RATIO_PERCENT = 50
+RESUME_RESEARCH_MAX_CONTEXT_TOKENS = 100_000
 
 
 def delivery_context_from_facts(job, *, parents):
@@ -88,7 +90,7 @@ def delivery_context_from_facts(job, *, parents):
 
 
 def _consultation_context_exceeds_resume_bound(job, advice_job, outcome):
-    """Current-window ratio carryover bound on pre-delivery resume_research."""
+    """Current-window carryover bound on pre-delivery resume_research."""
     from . import delivery_review
     if (delivery_review.scope(advice_job) != 'delivery_review'
             or delivery_review.scope(job) is not None):
@@ -105,7 +107,8 @@ def _consultation_context_exceeds_resume_bound(job, advice_job, outcome):
     if (type(used) is not int or used < 0
             or type(capacity) is not int or capacity <= 0):
         return False
-    return used * 100 >= capacity * RESUME_RESEARCH_MAX_CONTEXT_RATIO_PERCENT
+    return (used >= RESUME_RESEARCH_MAX_CONTEXT_TOKENS
+        or used * 100 >= capacity * RESUME_RESEARCH_MAX_CONTEXT_RATIO_PERCENT)
 
 
 def consultation_binding(root, job, *, parents):

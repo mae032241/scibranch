@@ -391,3 +391,159 @@ def test_authored_changes_are_bounded_and_deterministic():
     for step in (1, 3):
         sources[step]['seal']['materials'].reverse()
     assert c._assessment_authored_changes(sources[1], sources[3], members=members) == changes
+
+
+def _multi_round_reassessment_facts(*, rounds=2, version=3):
+    """Build W1 -> A2 -> W3 -> A4 -> ... -> W(2r+1) -> A(2r+2) delivery-review chain."""
+    sources, members = {}, {}
+    total_w_a = rounds * 2 + 1
+    for step in range(1, total_w_a + 1):
+        is_w = (step % 2 == 1)
+        role = 'W' if is_w else 'A'
+        if step == 1:
+            parents = []
+        elif is_w:
+            parents = [step - 2, step - 1]
+        else:
+            parents = [step - 1]
+        job = dict(step=step, role=role, research_strategy_version=3,
+            direct_refs=[dict(path=f'inputs/parents/{parent:03d}/conclusion.json') for parent in parents],
+            evidence_return=(dict(kind='delivery_review', step=step - 1, corrections_used=0) if not is_w else None))
+        payload = (dict(next_action='resume_research',
+            summary=f'Round {step // 2} summary',
+            scientific_result=f'Round {step // 2} concrete finding.',
+            limitations=[f'Round {step // 2} limitation.'],
+            decision_request=dict(decision='mechanism',
+                question=f'Round {step // 2} question?',
+                change_criterion=f'Round {step // 2} criterion.'))
+            if not is_w else dict(stage_intent='decision'))
+        sources[step] = dict(job=job, payload=payload, seal_ref={'path': f'seal-{step}'}, seal={})
+        members[step] = dict(seal_ref=sources[step]['seal_ref'],
+            navigation={'path': f'nodes/goal/{step:03d}/index.json'})
+    final_step = total_w_a + 1
+    job = dict(step=final_step, role='A', instruction='Independent delivery assessment', research_strategy_version=3,
+        evidence_return=dict(kind='delivery_review', step=total_w_a, corrections_used=0),
+        direct_refs=[dict(path=f'inputs/parents/{total_w_a:03d}/conclusion.json')],
+        history={'view': {'indexes': {'candidates': f'inputs/history/nodes/goal/{total_w_a:03d}/index.json'}}})
+    if version is not None:
+        job['assessment_handoff_version'] = version
+    return job, sources, members
+
+
+def test_v3_reassessment_includes_prior_assessments_trail_and_preserves_v2():
+    # Single-round A2 -> W3 -> A4 has no earlier A before previous_a, so prior_assessments is omitted.
+    job_single, sources_single, members_single = reassessment_facts(version=3)
+    single = c._assessment_handoff(job_single, sources=sources_single, members=members_single, policy=None)
+    assert 'prior_assessments' not in single['reassessment']
+
+    # Multi-round A2 -> W3 -> A4 -> W5 -> A6 exposes A2 in prior_assessments for v3, not v2.
+    job_v3, sources, members = _multi_round_reassessment_facts(rounds=2, version=3)
+    handoff_v3 = c._assessment_handoff(job_v3, sources=sources, members=members, policy=None)
+    reassessment = handoff_v3['reassessment']
+    assert reassessment['previous_a']['step'] == 4
+    assert reassessment['prior_assessments'] == [dict(
+        step=2,
+        original='inputs/history/nodes/goal/002/science.json',
+        next_action='resume_research',
+        decision='mechanism',
+        question='Round 1 question?',
+        summary='Round 1 summary',
+    )]
+    assert reassessment['prior_assessments_omitted_count'] == 0
+
+    job_v2 = dict(job_v3, assessment_handoff_version=2)
+    handoff_v2 = c._assessment_handoff(job_v2, sources=sources, members=members, policy=None)
+    assert 'prior_assessments' not in handoff_v2['reassessment']
+    assert 'prior_assessments_omitted_count' not in handoff_v2['reassessment']
+
+
+def test_v3_load_reassessment_lazily_acquires_earlier_prior_assessment_steps(tmp_path, monkeypatch):
+    job, sources, members = _multi_round_reassessment_facts(rounds=2, version=3)
+    expected = c._assessment_handoff(job, sources=sources, members=members, policy=None)
+    payloads = {step: sources[step].pop('payload') for step in (1, 2, 3, 4, 5)}
+    loaded = []
+    head = object()
+
+    def source_facts(root, facts, *, head, resolve_choices):
+        assert root == tmp_path and resolve_choices is False
+        step = facts['job']['step']
+        assert step not in loaded
+        loaded.append(step)
+        facts['payload'] = payloads[step]
+
+    monkeypatch.setattr(handoff_state, 'source_facts_from_sealed', source_facts)
+    handoff = c._load_assessment_handoff(tmp_path, job, base=None, head=head,
+        sources=sources, members=members, policy=None)
+    assert handoff == expected
+    assert set(loaded) == {1, 2, 3, 4, 5}
+
+
+def test_v3_prior_assessments_respects_count_and_byte_bounds():
+    import json
+    job, sources, members = _multi_round_reassessment_facts(rounds=9, version=3)
+    handoff = c._assessment_handoff(job, sources=sources, members=members, policy=None)
+    prior = handoff['reassessment']['prior_assessments']
+    omitted = handoff['reassessment']['prior_assessments_omitted_count']
+    assert 1 <= len(prior) <= c.MAX_PRIOR_ASSESSMENTS
+    assert len(prior) + omitted == 8
+    assert omitted >= 2
+    assert len(json.dumps(prior, ensure_ascii=False).encode()) <= c.MAX_PRIOR_ASSESSMENTS_BYTES
+    # Most recent earlier A appears first.
+    assert [row['step'] for row in prior] == sorted((row['step'] for row in prior), reverse=True)
+
+
+@pytest.mark.parametrize('rounds', [9, 33])
+def test_v3_prior_assessments_reports_exact_omissions_at_known_chain_head(rounds):
+    job, sources, members = _multi_round_reassessment_facts(rounds=rounds)
+    reassessment = c._assessment_handoff(job, sources=sources, members=members, policy=None)['reassessment']
+    assert len(reassessment['prior_assessments']) + reassessment['prior_assessments_omitted_count'] == rounds - 1
+    assert 'prior_assessments_omitted_count_is_lower_bound' not in reassessment
+
+
+def test_v3_forty_prior_reviews_marks_capped_omissions_as_lower_bound(monkeypatch):
+    job, sources, members = _multi_round_reassessment_facts(rounds=40)
+    # The 32 retained traversal results end at A16/W15. Counting beyond that
+    # cap must not acquire A14, even when its original is not already loaded.
+    del sources[14], members[14]
+
+    def unexpected_read(*args, **kwargs):
+        raise AssertionError('Bounded assessment projection must use accepted facts only')
+
+    monkeypatch.setattr(c, 'read', unexpected_read)
+    monkeypatch.setattr(c, 'regular', unexpected_read)
+    reassessment = c._assessment_handoff(job, sources=sources, members=members, policy=None)['reassessment']
+    assert reassessment['previous_a']['step'] == 80
+    assert reassessment['prior_assessments_omitted_count_is_lower_bound'] is True
+    assert len(reassessment['prior_assessments']) + reassessment['prior_assessments_omitted_count'] == 32
+    assert reassessment['prior_assessments_omitted_count'] < 39 - len(reassessment['prior_assessments'])
+
+
+def test_v3_prior_assessments_marks_worker_hop_cap_as_lower_bound():
+    job, sources, members = _multi_round_reassessment_facts()
+    for step in range(4, 23):
+        role = 'A' if step == 21 else 'W'
+        parents = [20, 21] if step == 22 else [step - 1]
+        prior = dict(step=step, role=role, research_strategy_version=3,
+            direct_refs=[dict(path=f'inputs/parents/{parent:03d}/conclusion.json') for parent in parents],
+            evidence_return=(dict(kind='delivery_review', step=20, corrections_used=0) if role == 'A' else None))
+        sources[step] = dict(job=prior,
+            payload=sources[2]['payload'] if role == 'A' else dict(stage_intent='decision'),
+            seal_ref={'path': f'seal-{step}'}, seal={})
+        members[step] = dict(seal_ref=sources[step]['seal_ref'],
+            navigation={'path': f'nodes/goal/{step:03d}/index.json'})
+    job.update(step=23, direct_refs=[dict(path='inputs/parents/022/conclusion.json')],
+        evidence_return=dict(kind='delivery_review', step=22, corrections_used=0))
+    del sources[3], members[3]  # Beyond the W20 -> W4 traversal cap.
+    reassessment = c._assessment_handoff(job, sources=sources, members=members, policy=None)['reassessment']
+    assert reassessment['previous_a']['step'] == 21
+    assert reassessment['prior_assessments'] == []
+    assert reassessment['prior_assessments_omitted_count'] == 0
+    assert reassessment['prior_assessments_omitted_count_is_lower_bound'] is True
+
+
+def test_new_delivery_review_job_stamps_assessment_handoff_version_3(tmp_path, monkeypatch):
+    root, _ = direct_instance(tmp_path)
+    stopped_seals(monkeypatch)
+    finish(root, 1, 'W', [], stage_intent='decision')
+    job = c.build_job(root, 2, 'A', [1], evidence_return=dict(kind='delivery_review', step=1, corrections_used=0))
+    assert job['assessment_handoff_version'] == 3

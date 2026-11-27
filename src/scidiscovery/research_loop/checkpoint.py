@@ -349,7 +349,7 @@ def _make_brief(job, value, *, science, execution_view,research_note_view=None,d
     memory=(science or {}).get('research_memory')
     preview=research_memory.preview(science,memory=memory if isinstance(memory,dict) else None,
         source=dict(source_step=job['step'],source_role=job['role'],attempt=value['binding']['attempt'],
-            task='science-task.json'))
+            task='science-task.json'),accepted=False)
     if isinstance(memory,dict):
         preview['memory_scope']='Unsealed W memory; candidate, clue and evidence references are unverified.'
     if science is not None:result['stage_intent']=science['stage_intent']

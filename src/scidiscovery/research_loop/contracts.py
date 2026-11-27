@@ -52,13 +52,18 @@ STAGE_INTENT_HEADER = 'stage_intent says what happens after this response:\n'
 # it once per thread; the per-task stage_response remains the binding copy.
 RESEARCH_MEMORY_RULE = (
     'At handoff, consultation or conclusion, save a complete working summary with key findings and conditional '
-    'negatives in optional research_memory; a successor reads it first. It replaces the prior snapshot; '
-    'omitted/null keeps it. Shape: '
+    'negatives in optional research_memory; a successor reads it first. It replaces the active snapshot; '
+    'omitted/null keeps it. Omitted limited negatives retain bounded history and provenance. '
+    'Empty question, no rows or next_step clears all memory. Shape: '
     '{question,candidates?:[{candidate,data,evaluation,evidence:[{ref,relation:supports|opposes|unknown,note}],'
     'failure_condition,open_question,limitations:[]}],'
-    'clues?:[{observed_fact?,applicability?,limited_negative?,open_question?,evidence:[{ref,relation,note}]}],'
+    'clues?:[{observed_fact?,applicability?,limited_negative?,open_question?,evidence:[{ref,relation,note}],'
+    'supersedes?:{original,pointer}}],'
     'next_step?:{action,reason}}. Omitted candidates/clues=[]; each clue needs a fact, negative or question '
     'and nonempty evidence; a negative also needs applicability. '
+    'Correct one negative: an evidence-backed clue sets supersedes to its exact source original and pointer. '
+    'Its retained row links the correction via superseded_by; others remain. Marked rows are history. '
+    'Unchanged active corrections may repeat. '
     'Evidence ref accepts the returned retained path for a managed output (output_dir plus the name when shown), '
     'an exact artifacts/ or experiments/ output, a listed I ID, or an assigned inputs/ file; '
     'unavailable, ambiguous or wrong-source refs reject the complete evidence row. '
@@ -489,18 +494,18 @@ def response_instructions(job):
             'Only deliver authorises that exact candidate. '
             'finish declines every candidate: give no recommendation and state the limits truthfully. '
             'When worthwhile material work remains within the original remaining budget and permissions, prefer resume_research. '
-            'Use it when multiple actionable gaps remain or a gap requires open-ended or iterative investigation, a new mechanism, or consultation. '
+            'Use it when multiple actionable gaps remain, confirming a suspicion would require repair or implementation work, '
+            'or a gap requires iterative investigation, a new mechanism, or consultation. '
             'It returns to ordinary W research, including from a single retained candidate. '
-            'W chooses directions and methods. '
-            'Give decision_request {decision: candidate|mechanism|compliance, question, change_criterion} with a nonblank question and change_criterion. '
-            'The criterion states what would resolve the gap, show material progress, or change the next research step or supported candidate. '
+            'W chooses directions and methods, including testing suspicions, repair and retesting. '
+            'Give decision_request {decision:candidate|mechanism|compliance,question,change_criterion}; both texts nonblank. '
+            'The criterion states what resolves the gap, advances research or changes the supported candidate. '
             +('Before returning work, use available review time to check the highest-risk independent requirements '
               'for the same candidate. Combine prioritized findings, feasible checks and material gaps in one request. '
               if guidance.DELIVERY_REVIEW_COVERAGE not in contract else '')
             +'An empty eligible set prevents only new managed execution. '
-            +('continue_w asks W, once only, for one bounded discriminating check within the existing correction scope '
-              'that can settle a material uncertainty or explicitly determine the next candidate or research choice: give '
-              'the same decision_request shape. A bounded check may address related doubts, read retained evidence and use '
+            +('Reserve continue_w for one bounded evidence check whose result A must assess before choosing further work. '
+              'Use the same decision_request shape and existing correction scope. W may read retained evidence and use '
               'only already-frozen active mechanisms; no declarations or H/A/E.' if scoped['corrections_used']==0 else
               'The one bounded correction has been used; worthwhile work remaining requires resume_research.'))
     elif scoped is not None:
@@ -961,29 +966,34 @@ def _material_options(materials, *, sources):
     return options
 
 
-def _assessment_reassessment(job, current, *, sources, members):
-    """Follow frozen direct W returns; feedback never depends on candidate matching."""
-    if delivery_review.scope(job) != 'delivery_review' or current['role'] != 'W':
-        return None
+MAX_PRIOR_ASSESSMENTS = 6
+MAX_PRIOR_ASSESSMENTS_BYTES = 2048
 
+
+def _prior_delivery_review(worker, *, sources, members, seen, traversal=None, hop_limit=16):
+    """Follow one frozen direct W return back to its preceding delivery-review A."""
     def source(step):
         facts = sources[step]
         if members[step]['seal_ref'] != facts['seal_ref']:
             raise ValueError('Assessment source is outside its exact frozen history')
         return facts
 
-    worker = current
-    seen = set()
-    while worker['role'] == 'W' and len(seen) < 16:
+    hops = 0
+    while worker['role'] == 'W':
         if worker['step'] in seen or any(worker.get(key) for key in (
                 'purpose', 'formal_review', 'final_only', 'final_report',
                 'engineering_repair', 'author_correction', 'correction_request')):
             return None
-        seen.add(worker['step'])
         previous = worker['step'] - 1
-        if not any(ref['path'] == f'inputs/parents/{previous:03d}/conclusion.json'
+        if previous <= 0 or not any(ref['path'] == f'inputs/parents/{previous:03d}/conclusion.json'
                 for ref in worker.get('direct_refs', [])):
             return None
+        if hops >= hop_limit:
+            if traversal is not None:
+                traversal['truncated'] = True
+            return None
+        seen.add(worker['step'])
+        hops += 1
         facts = source(previous)
         prior = facts['job']
         if prior['role'] == 'W':
@@ -1011,36 +1021,101 @@ def _assessment_reassessment(job, current, *, sources, members):
         if not any(ref['path'] == f'inputs/parents/{bound["step"]:03d}/conclusion.json'
                 for ref in worker.get('direct_refs', [])):
             return None
-        directory = str(Path(members[previous]['navigation']['path']).parent)
-        original = 'inputs/history/' + directory + '/science.json'
-        result = dict(previous_a=dict(step=previous, original=original, next_action=action),
-            interpretation='Prior A findings remain open questions. Current W repair claims are authored claims, not independent assessment proof.')
-        request = scientific_field(prior, science, 'decision_request')
-        if request is not None:
-            result['previous_a']['decision_request'] = dict(decision=request['decision'])
-            for key, capacity in (('question', 512), ('change_criterion', 768)):
-                text = request[key]
-                excerpt = text.encode()[:capacity].decode('utf-8', errors='ignore')
-                result['previous_a']['decision_request'][key] = excerpt
-                if excerpt != text:
-                    result['previous_a']['decision_request'][key + '_truncated'] = True
-        text = science.get('scientific_result')
-        if isinstance(text, str):
-            excerpt = text.encode()[:768].decode('utf-8', errors='ignore')
-            result['previous_a']['scientific_result'] = excerpt
-            if excerpt != text:
-                result['previous_a']['scientific_result_truncated'] = True
-        limitations, omitted = _whole_limitations(science.get('limitations', []), byte_limit=512)
-        result['previous_a'].update(limitations=limitations, limitations_omitted_count=omitted)
-        returned = source(current['step'])
-        if 'payload' not in returned:
-            raise KeyError(current['step'])
-        result['comparison'] = _assessment_comparison(job, reviewed, returned)
-        changes = _assessment_authored_changes(reviewed, returned, members=members)
-        if changes is not None:
-            result['authored_changes'] = changes
-        return result
+        return previous, prior, science, action, reviewed
     return None
+
+
+def _prior_assessment_entry(step, prior, science, action, *, members):
+    directory = str(Path(members[step]['navigation']['path']).parent)
+    entry = dict(step=step, original='inputs/history/' + directory + '/science.json', next_action=action)
+    request = scientific_field(prior, science, 'decision_request')
+    if request is not None:
+        entry['decision'] = request['decision']
+        question = request['question']
+        excerpt = question.encode()[:240].decode('utf-8', errors='ignore')
+        entry['question'] = excerpt
+        if excerpt != question:
+            entry['question_truncated'] = True
+    summary = result_summary(science)
+    if summary:
+        excerpt = summary.encode()[:240].decode('utf-8', errors='ignore')
+        entry['summary'] = excerpt
+        if excerpt != summary:
+            entry['summary_truncated'] = True
+    return entry
+
+
+def _assessment_reassessment(job, current, *, sources, members, include_prior_assessments=False):
+    """Follow frozen direct W returns; feedback never depends on candidate matching."""
+    if delivery_review.scope(job) != 'delivery_review' or current['role'] != 'W':
+        return None
+
+    def source(step):
+        facts = sources[step]
+        if members[step]['seal_ref'] != facts['seal_ref']:
+            raise ValueError('Assessment source is outside its exact frozen history')
+        return facts
+
+    seen = set()
+    found = _prior_delivery_review(current, sources=sources, members=members, seen=seen)
+    if found is None:
+        return None
+    previous, prior, science, action, reviewed = found
+    directory = str(Path(members[previous]['navigation']['path']).parent)
+    original = 'inputs/history/' + directory + '/science.json'
+    result = dict(previous_a=dict(step=previous, original=original, next_action=action),
+        interpretation='Prior A findings remain open questions. Current W repair claims are authored claims, not independent assessment proof.')
+    request = scientific_field(prior, science, 'decision_request')
+    if request is not None:
+        result['previous_a']['decision_request'] = dict(decision=request['decision'])
+        for key, capacity in (('question', 512), ('change_criterion', 768)):
+            text = request[key]
+            excerpt = text.encode()[:capacity].decode('utf-8', errors='ignore')
+            result['previous_a']['decision_request'][key] = excerpt
+            if excerpt != text:
+                result['previous_a']['decision_request'][key + '_truncated'] = True
+    text = science.get('scientific_result')
+    if isinstance(text, str):
+        excerpt = text.encode()[:768].decode('utf-8', errors='ignore')
+        result['previous_a']['scientific_result'] = excerpt
+        if excerpt != text:
+            result['previous_a']['scientific_result_truncated'] = True
+    limitations, omitted = _whole_limitations(science.get('limitations', []), byte_limit=512)
+    result['previous_a'].update(limitations=limitations, limitations_omitted_count=omitted)
+    returned = source(current['step'])
+    if 'payload' not in returned:
+        raise KeyError(current['step'])
+    result['comparison'] = _assessment_comparison(job, reviewed, returned)
+    changes = _assessment_authored_changes(reviewed, returned, members=members)
+    if changes is not None:
+        result['authored_changes'] = changes
+    if include_prior_assessments:
+        earlier = []
+        cursor = reviewed['job']
+        traversal = {}
+        while True:
+            # At the assessment cap, inspect only the cursor's known terminal
+            # conditions; do not acquire another original just to count it.
+            step_found = _prior_delivery_review(cursor, sources=sources, members=members, seen=seen,
+                traversal=traversal, hop_limit=0 if len(earlier) == 32 else 16)
+            if step_found is None:
+                break
+            e_step, e_prior, e_science, e_action, e_reviewed = step_found
+            earlier.append(_prior_assessment_entry(e_step, e_prior, e_science, e_action, members=members))
+            cursor = e_reviewed['job']
+        if earlier or traversal.get('truncated'):
+            selected = []
+            for entry in earlier:
+                candidate = [*selected, entry]
+                if len(candidate) <= MAX_PRIOR_ASSESSMENTS and len(json.dumps(candidate, ensure_ascii=False).encode()) <= MAX_PRIOR_ASSESSMENTS_BYTES:
+                    selected = candidate
+                else:
+                    break
+            result['prior_assessments'] = selected
+            result['prior_assessments_omitted_count'] = len(earlier) - len(selected)
+            if traversal.get('truncated'):
+                result['prior_assessments_omitted_count_is_lower_bound'] = True
+    return result
 
 
 def _assessment_authored_changes(before, after, *, members):
@@ -1209,8 +1284,9 @@ def _assessment_handoff(job, *, sources, members, policy):
     if (current is None or current.get('engineering_repair')
             or current.get('author_correction') or current.get('correction_request')):
         return None
-    if job.get('assessment_handoff_version') == 2:
-        reassessment = _assessment_reassessment(job, current, sources=sources, members=members)
+    if job.get('assessment_handoff_version') in (2, 3):
+        reassessment = _assessment_reassessment(job, current, sources=sources, members=members,
+            include_prior_assessments=job['assessment_handoff_version'] >= 3)
         if reassessment is not None:
             return dict(current_w=f'inputs/parents/{current["step"]:03d}/conclusion.json',
                 reassessment=reassessment)
@@ -2919,7 +2995,7 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
             if row['candidate_id'] in mapping or row['reference'] in mapping.values():
                 raise ValueError('Stopped candidate identity collides with accepted history')
     if retained is None and role == 'A':
-        job['assessment_handoff_version'] = 2
+        job['assessment_handoff_version'] = 3
     elif retained is not None and 'assessment_handoff_version' in retained:
         job['assessment_handoff_version'] = retained['assessment_handoff_version']
     if retained is not None:

@@ -1558,13 +1558,15 @@ def test_operator_resume_without_exact_interrupt_facts_does_not_resume_requester
 
 
 @pytest.mark.parametrize('route_kind,used,capacity,windows_started,expect_fresh', [
-    ('resume_research', 133_300, 475_000, 1, False),
-    ('resume_research', 237_499, 475_000, 1, False),
+    ('resume_research', 99_999, 475_000, 1, False),
+    ('resume_research', 100_000, 475_000, 1, True),
+    ('resume_research', 133_300, 475_000, 1, True),
     ('resume_research', 237_500, 475_000, 1, True),
+    ('resume_research', 63_999, 128_000, 1, False),
     ('resume_research', 64_000, 128_000, 1, True),
     # Historical compaction does not rotate a lightly occupied current window.
     ('resume_research', 40_000, 475_000, 2, False),
-    ('resume_research', 237_500, 475_000, 2, True),
+    ('resume_research', 100_000, 475_000, 2, True),
     ('delivery_correction', 427_500, 475_000, 2, False),
     ('worker_consultation', 427_500, 475_000, 2, False),
     ('ordinary_continue_w', 427_500, 475_000, 2, False),

@@ -287,7 +287,8 @@ def _research_memory_facts(root, prefix, job, payload, seal, observation, *, pri
     for row in research_memory.rows(memory,'candidates'):
         choice=row.get('candidate')
         if isinstance(choice,str):add(choice,choice)
-    for row in [*research_memory.rows(memory,'candidates'),*research_memory.rows(memory,'clues')]:
+    for row in [*research_memory.rows(memory,'candidates'),*research_memory.rows(memory,'clues'),
+                *research_memory.rows(memory,'retained_negatives')]:
         for evidence in row.get('evidence',[]):
             reference=evidence.get('ref')
             if (isinstance(reference,str)

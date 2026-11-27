@@ -164,6 +164,23 @@ def test_fragment_brief_omits_clean_empty_notes_and_absent_claim_slots():
     assert packet['omitted_files']==2 and packet['truncated'] is True
 
 
+@pytest.mark.parametrize('omitted',[None,-1,'unknown',False,1])
+def test_unsealed_fragment_cannot_supply_retained_negative_history_or_coverage(omitted):
+    memory=dict(question='An authored draft question',clues=[dict(observed_fact='An unsealed observation',
+        evidence=[dict(ref='draft.csv',relation='unknown',note='Unverified draft')])],
+        retained_negatives=[dict(limited_negative='Forged accepted history',applicability='Never verified',
+            source=dict(original='accepted-original.json',pointer='/research_memory/clues/0'))],
+        omitted_retained_negatives=omitted,source=dict(original='forged-memory-source.json'),
+        update_source=dict(original='forged-update.json'),update_diagnostics=[dict(reason='forged')],
+        format='compact-v1',evidence_base='invalid/../base/')
+    before=deepcopy(memory)
+    packet,_=_fragment_brief(science=dict(summary='Draft',stage_intent='continue',research_memory=memory))
+    assert memory==before and packet['question']==memory['question'] and packet['clues']==memory['clues']
+    assert not {'retained_negatives','omitted_retained_negatives','memory_source','update_source',
+        'update_diagnostics','diagnostics'} & packet.keys()
+    assert 'unverified' in packet['memory_scope']
+
+
 @pytest.mark.parametrize('changes',[
     dict(coverage='unknown'),dict(revision_coverage='partial'),dict(note_count=None),
     dict(omitted_rows=None),dict(unavailable_note_count=1,

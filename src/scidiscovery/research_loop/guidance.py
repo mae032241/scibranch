@@ -118,6 +118,16 @@ ASSESSMENT_SCOPE = (
     'certainty are not reasons to block indefinitely.')
 
 
+ADVISORY_CANDIDATE_AUDIT = (
+    'When W nominates a complete candidate and asks for a whole-package audit, answer the named question and '
+    'inspect the highest-risk independent original requirements within review time. Trace concrete branch '
+    'predicates and algorithm assumptions through the actual implementation. Substantiate each concern with '
+    'exact path/line and a distinguishing input; distinguish demonstrated flaws from untested suspicions. '
+    'Do not stop at the named question or first concern. Put prioritized actionable suspects, supporting evidence, '
+    'feasible discriminating checks and uncovered scopes together in scientific_result. '
+    'Otherwise keep the consultation to its requested scope. ')
+
+
 DELIVERY_JUDGMENT = (
     'By default, prefer delivering the best usable retained candidate, even when a scientific target is missed '
     'or unverified. Distinguish criteria for scientific success or qualification from explicit conditions '
@@ -139,8 +149,9 @@ DELIVERY_REVIEW_COVERAGE = (
 
 
 DELIVERY_REPAIR_CRITERION = (
-    'Send all open task concerns, even in limitations, in one decision_request. W tests suspicions, fixes '
-    'and retests flaws, and explains anything dismissed or still open. ')
+    'When returning work, bundle all actionable open task concerns, including concrete ones noted in '
+    'limitations, into one decision_request; do not include routine unverifiable caveats. W tests '
+    'suspicions, fixes and retests flaws, and explains anything dismissed or still open. ')
 
 
 def purpose(job):
@@ -175,8 +186,10 @@ def role_contract(job):
             'assessment, or a material unresolved observation could change that decision. If limited negative '
             'evidence supports abandoning a direction or ending research, '
             'recheck the exact supporting evidence and what the test and its controls ruled out within their scope. '
-            'Consider a shared mechanism only when multiple relevant observations might share one. Suggest at most '
-            'one bounded discriminating observation or test, only if its result could change the decision. '
+            'Consider a shared mechanism only when multiple relevant observations might share one. For direction '
+            'diagnosis, suggest at most one bounded discriminating observation or test, only if its result could '
+            'change the decision. '
+            +ADVISORY_CANDIDATE_AUDIT+
             'If you find a material problem, describe it and the observation that would settle it. W then chooses '
             'whether to fix it, ask H for alternatives, ask E for missing evidence, or disagree with reasons. '
             'If you find none, say so briefly and stop without adding constraints. '
@@ -191,10 +204,9 @@ def role_contract(job):
             'conditional diagnostic. Check decisive comparisons against intended use and the task metric. '
             +DELIVERY_REVIEW_COVERAGE+
             DELIVERY_REPAIR_CRITERION+
-            'When further work is available, continue by default if a stated material objective is unmet or '
-            'unverified and feasible next work within the original remaining budget and permissions could materially '
-            'improve a stated objective, resolve a material evidence gap, or change which candidate the evidence '
-            'supports. '
+            'By default continue when feasible work within the original remaining budget and permissions could '
+            'materially improve an unmet or unverified objective, resolve a material evidence gap or change the '
+            'supported candidate. '
             'Non-material polish outside stated objectives is no reason to delay delivery. '
             'Without an official reference or hidden grader, consider accessible baselines, scaling or convergence '
             'checks, counterfactual tests, or profiling and optimization that meet those conditions. '
@@ -362,7 +374,7 @@ def worker_consultation(step, instruction, *, question, intent, same_session):
             +('Your reply goes back to the same W session.' if same_session else 'Your reply goes to a new W that has not seen this exchange.'))
     return (f'W is asking for a consultation in inputs/parents/{step:03d}/conclusion.json.{request} '
         +('What W wants to know: '+question+' ' if question else '')
-        +'Answer that exact question from the retained evidence and keep its limitations. '
+        +'Answer the question and requested review scope from the retained evidence and keep its limitations. '
         +('Look for conclusions the evidence does not support, counterevidence or alternatives W has not addressed, '
             'drift from the objective, or serious logic errors. W will judge your advice, which can be wrong. ' if intent=='review' else '')
         +('Your reply goes back to the same W session. ' if same_session else 'Your reply goes to a new W that has not seen this exchange. ')
