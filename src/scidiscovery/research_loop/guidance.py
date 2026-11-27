@@ -147,6 +147,10 @@ DELIVERY_REVIEW_COVERAGE = (
     'discriminating checks and explicit gaps or limitations; do not generalize unverified static concerns. ')
 
 
+DELIVERY_HARD_REQUIREMENT_PATHS = (
+    'For each path flagged by W or other evidence under the same hard limit, name the path and its evidence against the limit, or mark it unchecked. ')
+
+
 DELIVERY_REPAIR_CRITERION = (
     'When returning work, bundle all actionable open task concerns, including concrete ones noted in '
     'limitations, into one decision_request; do not include routine unverifiable caveats. W tests '
@@ -195,13 +199,13 @@ def role_contract(job):
             'Return next_action continue_w with decision_request null and put your advice in scientific_result. '
             'It is not a work order and does not end the research; the pre-delivery assessment happens separately.')
     if scope=='delivery_review':
-        return ('Before irreversible delivery, assess original material objectives and whether research should '
-            'continue, including unmet or unverified performance, accuracy, transfer or edge cases. '
-            'Check claims against original criteria, data roles and independence requirements. Where permitted, '
-            'recompute headline results from retained artifacts. '
+        return ('Before delivery, assess material objectives, including performance, accuracy, transfer and edge cases. '
+            'Check claims against original criteria, data roles and independence. Where permitted, recompute '
+            'headline results from retained artifacts. '
             'If evaluation samples influenced feature selection, model selection or tuning, treat the score as a '
             'conditional diagnostic. Check decisive comparisons against intended use and the task metric. '
             +DELIVERY_REVIEW_COVERAGE+
+            DELIVERY_HARD_REQUIREMENT_PATHS+
             DELIVERY_REPAIR_CRITERION+
             'By default continue when feasible work within the original remaining budget and permissions could '
             'materially improve an unmet or unverified objective, resolve a material evidence gap or change the '

@@ -638,6 +638,7 @@ def test_review_coverage_has_one_owner_and_legacy_contracts_keep_route_guidance(
         native_role_instruction=guidance.ADVISORY_WORKER_FIRST['A'])
     contract=guidance.role_contract(job)
     if frozen_contract!='current':
+        contract=contract.replace(guidance.DELIVERY_HARD_REQUIREMENT_PATHS,'')
         contract=contract.replace(guidance.DELIVERY_REPAIR_CRITERION,'')
     if frozen_contract in {'legacy','partial'}:
         contract=contract.replace(guidance.DELIVERY_REVIEW_COVERAGE,
@@ -657,6 +658,7 @@ def test_review_coverage_has_one_owner_and_legacy_contracts_keep_route_guidance(
     assert rendered.count('Do not stop at the first flaw')==(frozen_contract in {'current','coverage_only'})
     assert rendered.count(fallback)==(frozen_contract in {'legacy','partial'})
     assert rendered.count(guidance.DELIVERY_REPAIR_CRITERION)==(frozen_contract=='current')
+    assert rendered.count(guidance.DELIVERY_HARD_REQUIREMENT_PATHS)==(frozen_contract=='current')
     assert 'Combine prioritized findings' in rendered or 'Group demonstrated concerns by priority' in rendered
     assert dict(job=job,task=task)==originals
 
@@ -690,6 +692,9 @@ def test_repair_criterion_advice_is_frozen_only_for_final_delivery_review(backen
     assert contract.count(advice)==expected
     rendered=instruction+'\n'+prompt if transport=='developer' else prompt
     assert rendered.count(advice)==expected
+    path_rule=guidance.DELIVERY_HARD_REQUIREMENT_PATHS
+    assert 'name the path and its evidence against the limit, or mark it unchecked' in path_rule
+    assert rendered.count(path_rule)==expected
 
 
 def test_worker_stage_rule_keeps_response_deliverables_and_scoped_direction_question():

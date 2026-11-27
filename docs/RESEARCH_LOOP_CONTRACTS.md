@@ -212,7 +212,7 @@ requests one pre-delivery Final A (`delivery_review`) before irreversible final
 lock. A assesses each material requirement honestly. If a material flaw warrants
 returning work, A uses the remaining bounded current review time to inspect the
 highest-risk independent original requirements for the same candidate, rather
-than stopping at the first flaw. This is not an exhaustive audit. A groups
+than stopping at the first flaw. This is not an exhaustive audit. When the evidence flags several execution paths under one hard limit, A checks each implicated path against the limit or identifies it as unchecked. A groups
 demonstrated concerns by priority, gives feasible discriminating checks, and
 states evidence gaps and limitations without generalizing unverified static
 concerns. Only in this pre-delivery
