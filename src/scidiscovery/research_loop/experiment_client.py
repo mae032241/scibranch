@@ -5,8 +5,10 @@ This is a default presentation boundary, not protection from same-user access.
 from pathlib import Path
 import json
 import math
+import os
 import re
 import stat
+import sys
 
 VERSION = 1
 FROZEN_CODE_DIRECTORY_KEY = 'frozen_code_directory'
@@ -20,6 +22,13 @@ SAME_TURN_WAIT_SCHEMA = 'scidiscovery.same-turn-wait.v1'
 DEFAULT_RPC_TIMEOUT_SECONDS = 3600
 MAX_TRANSPORT_SECONDS = 2**31 - 1
 RECEIPT_GRACE_SECONDS = 30
+
+
+def child_path(launcher):
+    """Expose the task alias and known runtimes without copying host PATH."""
+    paths = [str(launcher.parent), str(Path(sys.executable).parent), '/usr/local/bin',
+        *os.defpath.split(os.pathsep)]
+    return os.pathsep.join(dict.fromkeys(paths))
 
 
 def rpc_timeout_seconds(settings):

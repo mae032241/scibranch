@@ -1396,8 +1396,12 @@ the edited code. Put the known check in the experiment script or apply it to
 that call’s terminal receipt or retained output in the same invocation. Return
 the call ID, the observed evidence and how it compares with the criterion.
 For an early receipt, follow its handoff and assess the original call when its
-result arrives. If the shell yields, W resumes that shell session. A standalone,
-already prepared experiment can use the blocking MCP tool when available.
+result arrives. Standard Codex app-server Workers with a writable workspace and
+network disabled pass the whole command directly to `scid_experiment.shell`.
+It runs non-login Bash in the current Worker sandbox and returns the exit code
+and output when the command finishes. A prepared experiment can also use
+`scid_experiment.exp` directly. When using a yielding shell fallback, resume
+the original shell session.
 
 The task-bound `exp` helper waits and queries verified originals in one W tool
 call. The frozen `same_turn_wait` / `scidiscovery.same-turn-wait.v1` capability

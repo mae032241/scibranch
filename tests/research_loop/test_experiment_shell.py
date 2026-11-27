@@ -5,11 +5,12 @@ from pathlib import Path
 import selectors
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
 
-from scidiscovery.research_loop import experiment_tool, native_execution
+from scidiscovery.research_loop import experiment_client, experiment_tool, native, native_execution
 
 
 def _params(work, command='printf ok'):
@@ -96,13 +97,30 @@ def test_workspace_shell_passes_original_state_and_sanitizes_both_environments(t
     assert '-C' not in command
     assert command[5:7] == ['/usr/bin/env', '-i']
     assert command[-5:] == ['/bin/bash', '--noprofile', '--norc', '-c', params['arguments']['command']]
-    assert command[7] == 'PATH='+str(launcher.parent)+':/usr/bin:/bin'
+    assert command[7] == 'PATH='+experiment_client.child_path(launcher)
     assert (native_home/'codex-linux-sandbox').readlink()==Path('/usr/bin/codex')
     assert environment == dict(PATH=str(native_home)+':/usr/bin:/bin', LANG='C.UTF-8',
         HOME=str(native_home), CODEX_HOME=str(native_home))
     assert 'HOME='+str(tmp_path) in command
     assert 'never-visible' not in json.dumps((command, environment))
     assert params['_meta']['codex/sandbox-state'] == original
+
+
+def test_workspace_shell_payload_shares_native_runtime_path_without_ambient_path(tmp_path, monkeypatch):
+    launcher = tmp_path/'work/.task-bin/exp'
+    monkeypatch.setattr(experiment_client.sys, 'executable', '/opt/scid-python/bin/python')
+    monkeypatch.setattr(experiment_client.os, 'defpath', '/usr/bin:/bin:/usr/local/bin')
+    monkeypatch.setenv('PATH', '/private/ambient/bin')
+    monkeypatch.setattr(native_execution, '_native_program', lambda argv: Path(argv[0]))
+    native_home = tmp_path/'private-native-home'
+    native_home.mkdir(mode=0o700)
+    command, _, environment = experiment_tool._shell_launch(launcher, _params(tmp_path),
+        native_home=native_home)
+    expected = str(launcher.parent)+':/opt/scid-python/bin:/usr/local/bin:/usr/bin:/bin'
+    assert native._experiment_child_path(launcher) == expected
+    assert command[7] == 'PATH='+expected
+    assert environment['PATH'] == str(native_home)+':/usr/bin:/bin'
+    assert '/private/ambient/bin' not in json.dumps((command, environment))
 
 
 def test_workspace_shell_uses_original_native_executable_without_optional_launcher(tmp_path, monkeypatch):
@@ -115,6 +133,66 @@ def test_workspace_shell_uses_original_native_executable_without_optional_launch
         native_home=native_home)
     assert command[0] == params['_meta']['codex/sandbox-state']['codexLinuxSandboxExe']
     assert cwd == native_home
+
+
+@pytest.mark.parametrize('next_tool', ['exp', 'shell'])
+def test_workspace_shell_finished_response_admits_next_call_before_thread_exit(tmp_path, monkeypatch, next_tool):
+    reply_sent = threading.Event()
+    release = threading.Event()
+    workers = []
+    real_thread = threading.Thread
+
+    class HeldThread(real_thread):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            workers.append(self)
+
+        def run(self):
+            super().run()
+            if self is workers[0]:
+                # Hold the exact window after the original reply is flushed
+                # and before its execution thread stops reporting as alive.
+                reply_sent.set()
+                assert release.wait(3), 'completed worker was not joined'
+
+        def join(self, *args, **kwargs):
+            release.set()
+            return super().join(*args, **kwargs)
+
+    monkeypatch.setattr(experiment_tool.threading, 'Thread', HeldThread)
+    calls = []
+
+    def completed(launcher, params, **kwargs):
+        calls.append(params['name'])
+        return experiment_tool._text(json.dumps(dict(status='completed')))
+
+    monkeypatch.setattr(experiment_tool, '_shell_call', completed)
+    monkeypatch.setattr(experiment_tool, '_call', completed)
+    followup = (_params(tmp_path) if next_tool == 'shell' else
+        dict(name='exp', arguments=dict(arguments=['query', '--call-id', 'original'])))
+    messages = [dict(id='original', method='tools/call', params=_params(tmp_path)),
+        dict(id='followup', method='tools/call', params=followup)]
+
+    class Requests:
+        index = 0
+
+        def readline(self, bound):
+            if self.index == 1:
+                assert reply_sent.wait(3), 'original reply was not sent'
+                assert workers[0].is_alive()
+            if self.index == len(messages):
+                return b''
+            message = messages[self.index]
+            self.index += 1
+            return (json.dumps(message)+'\n').encode()
+
+    responses = BytesIO()
+    experiment_tool.serve(tmp_path/'work/.task-bin/exp', Requests(), responses, workspace_shell=True)
+    replies = [json.loads(row) for row in responses.getvalue().splitlines()]
+    assert [row['id'] for row in replies] == ['original', 'followup']
+    assert [json.loads(row['result']['content'][0]['text'])['status'] for row in replies] == [
+        'completed', 'completed']
+    assert calls == ['shell', next_tool]
 
 
 def _python_launch(monkeypatch, source):

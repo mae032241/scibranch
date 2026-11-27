@@ -128,7 +128,7 @@ def _shell_launch(launcher, params, *, native_home):
     (Path(native_home)/'codex-linux-sandbox').symlink_to(program)
     environment = dict(PATH=str(native_home)+':/usr/bin:/bin', LANG='C.UTF-8',
         HOME=str(native_home), CODEX_HOME=str(native_home))
-    payload = ['/usr/bin/env', '-i', 'PATH='+str(launcher.parent)+':/usr/bin:/bin',
+    payload = ['/usr/bin/env', '-i', 'PATH='+experiment_client.child_path(launcher),
         'LANG=C.UTF-8', 'HOME='+str(work), '/bin/sh', '-c',
         'printf "%s" "$1" >&2 && shift && exec "$@"', 'scid-shell', _SHELL_STARTED.decode('ascii'),
         '/bin/bash', '--noprofile', '--norc', '-c', params['arguments']['command']]
@@ -308,13 +308,16 @@ def serve(launcher, requests, responses, *, output_repair=False, client_timeout=
             responses.write(encoded)
             responses.flush()
 
-    def run_shell(reply, params, cancelled):
+    def run_shell(reply, params, cancelled, done):
         try:
             reply['result'] = _shell_call(launcher, params, output_repair=output_repair,
                 client_timeout=client_timeout, cancelled=cancelled)
         except Exception:
             reply['result'] = _client_error('unknown', 'shell_io_error',
                 'Reconcile original experiment handles before any further action; never replay an uncertain run.')
+        # Process cleanup is complete. Publish this before the reply so the
+        # client's next call cannot mistake response delivery for execution.
+        done.set()
         try:
             send(reply)
         except (OSError, ValueError):
@@ -333,7 +336,7 @@ def serve(launcher, requests, responses, *, output_repair=False, client_timeout=
             method = request.get('method')
             params = request.get('params')
             params = params if isinstance(params, dict) else {}
-            if active is not None and not active[0].is_alive():
+            if active is not None and active[3].is_set():
                 active[0].join()
                 active = None
             if method == 'notifications/cancelled':
@@ -363,9 +366,10 @@ def serve(launcher, requests, responses, *, output_repair=False, client_timeout=
                         'A workspace command already owns execution; this call was not started.')
                 elif workspace_shell and params.get('name') == SHELL_TOOL['name'] and not output_repair:
                     cancelled = threading.Event()
-                    worker = threading.Thread(target=run_shell, args=(reply, params, cancelled),
+                    done = threading.Event()
+                    worker = threading.Thread(target=run_shell, args=(reply, params, cancelled, done),
                         name='scid-workspace-shell')
-                    active = worker, cancelled, request['id']
+                    active = worker, cancelled, request['id'], done
                     worker.start()
                     continue
                 else:

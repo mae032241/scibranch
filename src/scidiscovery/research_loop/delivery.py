@@ -267,14 +267,23 @@ def _freeze_stopped_source(root, job, candidate_id):
         raise DeliveryUnresolved('delivery_source_preparation_unavailable')
     deadline = _Deadline(time.clock_gettime(time.CLOCK_BOOTTIME) + seconds)
     bundle = job['stopped_candidates']
-    stopped_candidates.verify_originals(root, bundle, candidate_id=candidate_id, context=deadline)
-    item = copy.deepcopy(next(row for row in bundle['items'] if row['candidate_id'] == candidate_id))
+    stopped_candidates.verify_originals(root, bundle, candidate_id=candidate_id, job=job, context=deadline)
+    spec = _adapter_from_settings(root, settings, context=deadline)
+    item = _stopped_source(bundle, candidate_id, spec)
+    return dict(items=[item], omitted_count=0, source_nodes=[])
+
+
+def _stopped_source(bundle, candidate_id, spec):
+    """Project one acquired stopped original to the provider's exact wire bindings."""
+    rows = [row for row in bundle['items'] if row['candidate_id'] == candidate_id]
+    if len(rows) != 1:
+        raise ValueError('Stopped candidate is outside the frozen final task')
+    item = copy.deepcopy(rows[0])
     def adapter_ref(proof):
         return dict(path=proof['path'], size_bytes=proof['size_bytes'])
     item['ledger'] = adapter_ref(item['ledger'])
     item['artifact_origin'] = adapter_ref(item['artifact_origin'])
     item['objects'] = {label: adapter_ref(proof) for label, proof in item['objects'].items()}
-    spec = _adapter_from_settings(root, settings, context=deadline)
     for proof in spec['inputs']:
         label = proof['label']
         if label == 'runtime-python':
@@ -283,7 +292,7 @@ def _freeze_stopped_source(root, job, candidate_id):
             raise ValueError('Provider input collides with candidate original')
         item['objects'][label] = adapter_ref(proof)
     item['audit_required'] = 'audit' in spec.get('capabilities', ['audit'])
-    return dict(items=[item], omitted_count=0, source_nodes=[])
+    return item
 
 
 def selected_sources(root, refs, candidate_id, *, prepare=False, job=None):
@@ -322,6 +331,14 @@ def selected_sources(root, refs, candidate_id, *, prepare=False, job=None):
         c.write(path, value)
         path.chmod(0o400)
     value = c.read(c.regular(path, limit=None))
+    if job is not None and candidate_refs.stopped_reference(job, candidate_id) is not None:
+        if (not isinstance(value, dict) or set(value) != {'items', 'omitted_count', 'source_nodes'}
+                or type(value['omitted_count']) is not int or value['omitted_count'] != 0
+                or value['source_nodes'] != [] or not isinstance(value['items'], list)
+                or len(value['items']) != 1 or not isinstance(value['items'][0], dict)
+                or value['items'][0].get('candidate_id') != candidate_id
+                or value['items'][0].get('status') != 'audit_pending'):
+            raise ValueError('Selected delivery envelope differs from its frozen stopped original')
     expected=candidate_source_nodes(root,job,candidate_id) if job is not None else refs['source_nodes']
     if value['source_nodes'] != expected or any(row['candidate_id'] != candidate_id for row in value['items']):
         raise ValueError('Selected delivery originals differ from their catalogue')
@@ -711,13 +728,16 @@ def _selected_code(root, context_value, *, context=None, materialize=False):
     return result
 
 
-def _verify_selected_originals(root, item, source_nodes, *, context=None, job=None):
+def _verify_selected_originals(root, item, source_nodes, *, spec, context=None, job=None):
     """Compare selected wire2 paths with the saved producer descriptors only."""
     if job is not None:
         from . import candidate_refs
         if candidate_refs.stopped_reference(job,item['candidate_id']) is not None:
             from . import stopped_candidates
-            stopped_candidates.verify_originals(root,job['stopped_candidates'],candidate_id=item['candidate_id'],context=context)
+            bundle = stopped_candidates.verify_originals(root,job['stopped_candidates'],
+                candidate_id=item['candidate_id'],job=job,context=context)
+            if source_nodes or item != _stopped_source(bundle,item['candidate_id'],spec):
+                raise ValueError('Selected delivery source differs from its frozen stopped original')
     wanted={proof['path']:proof for proof in item['objects'].values()}
     for receipt in source_nodes:
         job,_,seal,seal_ref=history._source(root,receipt['step'])
@@ -747,7 +767,7 @@ def _verify_selected_originals(root, item, source_nodes, *, context=None, job=No
 
 
 def validate_sources(root, refs, *, job=None):
-    _adapter(root, job)
+    spec = _adapter(root, job)
     for receipt in refs['source_nodes']:
         if history._source(root, receipt['step'])[3] != receipt['seal_ref']:
             raise ValueError('Delivery source scientific identity changed')
@@ -759,7 +779,7 @@ def validate_sources(root, refs, *, job=None):
                     or candidate_refs.origin_candidate(item['origin_identity'],item['original_candidate_id'])!=item['candidate_id']):
                 raise ValueError('Adapter candidate differs from its exact original instance')
         if item['status'] == 'audit_pending':
-            _verify_selected_originals(root,item,refs['source_nodes'],job=job)
+            _verify_selected_originals(root,item,refs['source_nodes'],spec=spec,job=job)
             for proof in [item['ledger'], *item['objects'].values()]:
                 identity = (proof['path'], proof['size_bytes'])
                 if proof['path'] in seen:
@@ -1135,7 +1155,7 @@ def _staged(root, spec, source, operation_id, stage, *, job=None, context=None):
     (stage/'inputs/harness').mkdir(parents=True)
     (stage/'scratch').mkdir()
     nodes=candidate_source_nodes(root,job,source['candidate_id']) if job is not None else []
-    _verify_selected_originals(root,source,nodes,context=context,job=job)
+    _verify_selected_originals(root,source,nodes,spec=spec,context=context,job=job)
     objects={}
     for name,proof in source['objects'].items():
         _label(name);inventory.entry();inventory.file(proof['size_bytes'])

@@ -22,6 +22,7 @@ import time
 from . import budget_limits, configuration_updates
 from . import budget as control_budget, execution, runtime, search, checkpoint, profiles, backends, native_recovery
 from .output_repair import OutputRepairRequired
+from .experiment_client import child_path as _experiment_child_path
 from .native_usage import terminal_attempt_tokens, metadata_stop, transport_diagnostic
 from .guidance import role_contract, purpose, REQUEST_CONVENTIONS
 from .contracts import (ACTIONS, actions, ROLE_INSTRUCTIONS, record_ref, file_ref, host_record, read,
@@ -47,12 +48,6 @@ AUTHOR_INSTRUCTION = ('Close out the retained scientific work from completed ori
     'permissions and declared write scope; the closeout restrictions below remain binding.')
 OPERATOR_INTERRUPT_VERSION = 1
 MAX_INLINE_GOAL_BYTES = 24 * 1024
-
-
-def _experiment_child_path(launcher):
-    """Expose the task alias and known runtimes without copying host PATH."""
-    paths=[str(launcher.parent),str(Path(sys.executable).parent),'/usr/local/bin',*os.defpath.split(os.pathsep)]
-    return os.pathsep.join(dict.fromkeys(paths))
 
 
 def _direct_task_brief(job, task):

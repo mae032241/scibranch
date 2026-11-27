@@ -11,12 +11,14 @@ from test_direct_delivery_final import publish
 from test_local_result_contract import declaration
 from test_worker_delivery import stopped_native
 from scidiscovery.research_loop import (accepted_budget, budget, candidate_refs,
-    contracts as c, controller, delivery, execution, experiments as e,
-    generic_delivery, native, runtime, shared_input_views, worker_execution_bridge as bridge)
+    contracts as c, continuation, controller, delivery, execution, experiments as e,
+    generic_delivery, native, native_usage, runtime, shared_input_views, stopped_candidates,
+    worker_execution_bridge as bridge)
 from scidiscovery.research_loop.local_experiments import artifact_directory
 
 
-def stopped_candidate(tmp_path, monkeypatch, *, fault=None, action='deliver', required_audit=False):
+def stopped_candidate(tmp_path, monkeypatch, *, fault=None, action='deliver', required_audit=False,
+        stopped_attempt=None):
     """Produce one real local terminal call and a W with no scientific output.
 
     The local callback is the existing explicit trusted fixture seam. It does
@@ -38,13 +40,15 @@ def stopped_candidate(tmp_path, monkeypatch, *, fault=None, action='deliver', re
         provider = tmp_path / 'audit-provider.py'
         provider.write_text('# Deterministic required-audit provider fixture.\n')
         adapter.update(adapter=str(provider), launcher_argv=[sys.executable, str(provider)], capabilities=['audit'])
-    controller.prepare(root, objective, public, ['fixture-no-native-launch'],
+    controller.prepare(root, objective, public, [sys.executable],
         max_tokens=100000, max_seconds=600, max_steps=8,
         wall_deadline=dict(boot_id=fixture_clock[0]['boot_id'], at_boottime=fixture_clock[0]['at_boottime'] + 600),
         model='fixture-no-model', reasoning_effort='high', search_policy=None,
         experiment_mode='local', selection_policy=dict(version=2),
         execution_config=dict(executor='local_execution:command',
             configuration=dict(run_argv=[sys.executable], max_seconds=10)),
+        resume_policy=(dict(max_attempts=1, protocol='codex_exec_resume', usage_scope='turn',
+            output_repair=True) if stopped_attempt is not None else None),
         node_budget_policy={role: dict(max_observed_tokens=1000, max_seconds=30) for role in 'HWAE'},
         candidate_audit_policy=dict(version=1) if required_audit else None,
         delivery_policy=dict(closeout_a=dict(max_observed_tokens=1000, max_seconds=30),
@@ -106,6 +110,39 @@ def stopped_candidate(tmp_path, monkeypatch, *, fault=None, action='deliver', re
         terminal_observed=False, native_started=True, cleanup='observed_group_cleaned',
         usage=native.usage(root)))
     stopped_native(root, record, step=1)
+    if stopped_attempt is not None:
+        # The first accepted turn completed its experiment but lost its W
+        # response. Admit an actual bounded output repair before wall expiry;
+        # that successor never creates an experiment configuration or call.
+        original = c.read(record / 'native-outcome.json')
+        stream = record / 'native.jsonl'
+        stream.write_text(json.dumps(dict(type='turn.completed', usage=meter)) + '\n')
+        original.update(returncode=0, stop_reason=None, terminal_observed=True, output_status='missing',
+            native_activity_observed=True, native_stream=native_usage.stream_binding(stream),
+            budget_slice=dict(budget.node_report(root, job, intent, meter), usage_observed=True))
+        c.write(record / 'native-outcome.json', original)
+        accepted_budget.accept_terminal(root, 1, record, meter=meter, unknown=False)
+        if stopped_attempt != 'continuation_wall':
+            request = continuation.output_request(root, 1, record, inventory=None)
+            current = record / 'continuations/001'
+            repair = dict(step=1, attempt=1, task_ref=intent['task_ref'],
+                root_intent_ref=c.record_ref(record / 'native-intent.json'), previous=execution.proof(record),
+                continuation_kind='repair', context_mode='same_session', output_repair=request,
+                budget_slice=budget.accept_continuation(root, job, [record], output_repair=request))
+            c.write(current / 'native-intent.json', repair)
+            accepted_budget.accept_native(root, 1, current, repair)
+            if stopped_attempt == 'prelaunch_wall':
+                c.write(current / 'usage.json', dict(input_tokens=0, cached_input_tokens=0, output_tokens=0))
+                c.write(current / 'native-outcome.json', dict(returncode=None, stop_reason='wall_limit',
+                    native_started=False, usage=native.usage(root), thread_id=None,
+                    limitation='Budget stopped the original intent before native submission.'))
+            else:
+                c.write(current / 'usage.json', meter)
+                c.write(current / 'usage-observation.json', dict(source='fixture_terminal', coverage='terminal', tokens=meter))
+                c.write(current / 'native-outcome.json', dict(returncode=-15, stop_reason=stopped_attempt,
+                    terminal_observed=False, native_started=True, cleanup='observed_group_cleaned',
+                    usage=native.usage(root)))
+                stopped_native(root, current, step=1)
     c.write(root / 'host-started.json', budget.clock_stamp())
     stamp = fixture_clock[0]
     fixture_clock[0] = dict(stamp, at_unix=stamp['at_unix'] + 1000, at_boottime=stamp['at_boottime'] + 1000)
@@ -240,6 +277,65 @@ def test_final_a_may_decline_stopped_workers_available_candidate(tmp_path, monke
     assert c.validate(c.workspace(root, 2))['candidate_recommendation'] is None
     assert budget.closeout_state(root)['actions'] == [] and list(target.iterdir()) == []
     assert launches == [2] and not (record / 'result-identity.json').exists()
+
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize('stopped_attempt', ['wall_limit', 'prelaunch_wall'])
+def test_final_a_retains_prior_attempt_candidate_when_wall_stops_repair_without_config(
+        tmp_path, monkeypatch, execution_registry, stopped_attempt):
+    root, record, call, target, launches, artifact = stopped_candidate(
+        tmp_path, monkeypatch, action='finish', stopped_attempt=stopped_attempt)
+    current = record / 'continuations/001'
+    assert not (current / 'experiment-config.json').exists()
+    originals = {path: path.read_bytes() for path in (record / 'native-intent.json',
+        record / 'native-outcome.json', current / 'native-intent.json', current / 'native-outcome.json',
+        call / 'accepted.json', call / 'completed.json', artifact)}
+    result = controller.run(root)
+    assert result['status'] == 'final_a_completed', json.dumps(result, indent=2)
+    final = c.read_job(root / 'jobs/002.json')
+    assert len(final['stopped_candidates']['candidates']) == 1
+    assert final['stopped_candidates']['candidates'][0]['reference'] == 'W001-C001/artifacts/model.bin'
+    assert launches == [2] and budget.closeout_state(root)['actions'] == []
+    assert list(target.iterdir()) == []
+    assert all(path.read_bytes() == raw for path, raw in originals.items())
+    assert controller.run(root)['status'] == 'final_a_completed' and launches == [2]
+    assert not (record / 'result-identity.json').exists() and not (root / 'jobs/003.json').exists()
+
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize('reason', ['token_limit', 'closeout_protected_time_limit', 'node_slice_time_limit'])
+def test_stopped_candidate_handoff_keeps_non_wall_stop_excluded_despite_expired_wall(
+        tmp_path, monkeypatch, execution_registry, reason):
+    root, record, _, _, launches, _ = stopped_candidate(tmp_path, monkeypatch)
+    outcome = c.read(record / 'native-outcome.json')
+    c.write(record / 'native-outcome.json', dict(outcome, stop_reason=reason))
+    stopped = budget.stopped_report_original(root, 1)
+    assert budget.snapshot(root)['seconds_remaining'] == 0
+    assert stopped_candidates.freeze_for_final(root, 2, stopped, context=None) is None
+    assert launches == [] and not (root / 'host-delivery/stopped-candidates/002.json').exists()
+
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize('reason', ['wall_limit', 'worker_resume_budget_unavailable'])
+def test_stopped_candidate_handoff_uses_exact_continuation_admission_refusal(
+        tmp_path, monkeypatch, execution_registry, reason):
+    root, record, _, _, launches, artifact = stopped_candidate(
+        tmp_path, monkeypatch, stopped_attempt='continuation_wall')
+    assert not (record / 'continuations').exists()
+    originals = {path: path.read_bytes() for path in (record / 'native-intent.json',
+        record / 'native-outcome.json', artifact)}
+    stopped = budget.stopped_report_original(root, 1, continuation_reason=reason)
+    assert stopped['continuation_stop']['reason'] == reason
+    assert stopped['continuation_stop']['source_attempt'] == 0
+    bundle = stopped_candidates.freeze_for_final(root, 2, stopped, context=None)
+    if reason == 'wall_limit':
+        assert len(bundle['candidates']) == 1
+        assert bundle['candidates'][0]['reference'] == 'W001-C001/artifacts/model.bin'
+        assert Path(bundle['items'][0]['objects']['artifact']['path']).samefile(artifact)
+    else:
+        assert bundle is None
+    assert all(path.read_bytes() == raw for path, raw in originals.items())
+    assert launches == [] and not (record / 'continuations').exists()
 
 
 @pytest.mark.process_e2e

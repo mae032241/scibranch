@@ -33,9 +33,26 @@ def freeze_for_final(root, step, stopped, *, context):
     job = c.read(c.regular(job_path))
     if job['role'] != 'W':
         return None
-    outcome_path = execution.record(root, job['step']) / 'native-outcome.json'
-    if not outcome_path.exists() or not budget.cleaned_wall_stop(
-            c.settings(root, job), job, c.read(c.regular(outcome_path))):
+    # The durable stopped report already accepted this exact chain, including
+    # any pre-submission refusal. Consume its retained receipts, rather than
+    # demanding a newly started final attempt or reopening chain acceptance.
+    origin = execution.origin(root, job['step'])
+    if 'native-intent.json' not in stopped['records']:
+        return None
+    chain = execution.records(root, job['step'])
+    if any((record / 'native-intent.json').relative_to(origin).as_posix() not in stopped['records']
+            for record in chain):
+        raise ValueError('Stopped candidate native chain changed after its report')
+    outcome = c.read(c.regular(chain[-1] / 'native-outcome.json'))
+    policy = c.settings(root, job)
+    continuation_stop = stopped.get('continuation_stop')
+    wall_stop = (continuation_stop.get('reason') == 'wall_limit'
+        if continuation_stop is not None else
+        budget.cleaned_wall_stop(policy, job, outcome)
+        or len(chain) > 1 and outcome.get('stop_reason') == 'wall_limit'
+            and outcome.get('native_started') is False)
+    if (not wall_stop or budget.wall_deadline_policy(policy.get('wall_deadline')) is None
+            or job.get('purpose') == 'closeout' or job.get('final_only') or job.get('final_report')):
         return None
     path = root / 'host-delivery/stopped-candidates' / f'{step:03d}.json'
     if path.resolve() != path:
@@ -45,12 +62,12 @@ def freeze_for_final(root, step, stopped, *, context):
         if bundle['source_step'] != job['step'] or bundle['job_ref'] != experiments.proof(job_path, context=context):
             raise ValueError('Stopped candidate handoff belongs to another W task')
     else:
-        bundle = acquire(root, job, context=context)
+        bundle = acquire(root, job, chain=chain, context=context)
         atomic_files.publish_bytes(path, experiments.encoded(bundle), existing_ok=True)
     return bundle if bundle['items'] else None
 
 
-def acquire(root, job, *, context=None):
+def acquire(root, job, *, chain, context=None):
     """Acquire exact saved call facts once, without provider queries or execution."""
     root = Path(root).absolute()
     if job.get('role') != 'W' or type(job.get('step')) is not int:
@@ -60,7 +77,6 @@ def acquire(root, job, *, context=None):
     if (c.host_record(c.workspace(root, step)) / 'result-identity.json').exists():
         raise ValueError('Sealed W candidates belong to accepted scientific history')
     job_ref = experiments.proof(path, context=context)
-    chain = execution.records(root, step)
     scope = stage_scope(root, job)
     records = experiments.Records(dict(record_dir=str(experiment_client.record_directory(root, step))))
     items, public, references, scientific_results = [], [], {}, {}
@@ -81,6 +97,12 @@ def acquire(root, job, *, context=None):
             continue
         accepted = facts['accepted']
         completed = facts['completed']
+        attempt = accepted.get('native_attempt') or {}
+        attempt_number = attempt.get('number', 0)
+        expected_attempt = dict(number=attempt_number,
+            execution_key=execution.identity_from_chain(root, step, chain, attempt_number))
+        if accepted.get('native_attempt') is not None and attempt != expected_attempt:
+            raise ValueError('Stopped candidate changed its accepted native attempt')
         authored_results = [proof for proof in facts['observed'].get('scientific_outputs', [])
             if proof.get('name') == 'result.json']
         if len(authored_results) == 1:
