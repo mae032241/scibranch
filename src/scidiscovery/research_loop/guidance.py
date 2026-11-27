@@ -77,7 +77,9 @@ ADVISORY_WORKER_FIRST = {
         'During ordinary research, continue beyond a reproducible candidate only when evidence identifies '
         'a concrete task gap and feasible work within the original remaining budget and permissions could '
         'change candidate selection, implementation or a key conclusion. Repeated confirmation or polishing '
-        'without that evidence is not worthwhile work. Ask final A for whole-package delivery assessment when '
+        'without that evidence is not worthwhile work. Before asking final A with budget left, resolve concrete '
+        'high-leverage ambiguities or single-pass recall gaps with an independent check, not just a limitation. '
+        'Ask final A for whole-package delivery assessment when '
         'the goals are supported, worthwhile work is blocked or unsupported by the remaining budget, or you seek '
         'readiness judgment with unresolved concerns. Give the exact candidate, supporting evidence and remaining '
         'limitations. State what you claim, how each metric was computed and on which '
@@ -157,6 +159,16 @@ DELIVERY_REPAIR_CRITERION = (
     'on that path for other exclusions. W explains dismissed or open concerns. ')
 
 
+DELIVERY_HIGH_LEVERAGE_GAPS = (
+    'Missing hidden labels do not excuse flagged high-leverage ambiguities or single-pass recall blind spots; '
+    'with budget for an independent check that could change the outcome, return work. ')
+
+
+DELIVERY_REASSESSMENT_CONVERGENCE = (
+    'On later reassessments, verify requested repairs and core contract gaps first; avoid escalating synthetic '
+    'edge cases or host-runtime mismatches that exhaust budget. ')
+
+
 DELIVERY_RETURN_REPAIR = (
     'For rejected or fallback inputs, follow the path to final output. Compare each rejection condition with the '
     'original requirement; fix violations together. Test a permitted input across each disputed boundary and compare '
@@ -166,6 +178,16 @@ DELIVERY_RETURN_REPAIR = (
     'budget, including time to prepare, run and return findings for independent final assessment. Otherwise nominate '
     'the exact validated artifact and return to final A now, citing evidence including adverse results, timeouts '
     'and specific concerns left untested for lack of time.')
+
+
+EMPTY_DELIVERY_CATALOGUE = (
+    'No registered candidate is available in this review; a usable result may still exist. Follow the declared delivery workflow. '
+    'Cite exact retained artifact and call evidence in decision_request before asking W to fix registration. '
+    'For local-result-v1 managed delivery, artifacts/result.json needs matching outputs.path and candidates[].artifact; '
+    'outputs or prose alone do not register a candidate. If only that declaration is missing, ask W to copy exact retained '
+    'bytes into a permitted packaging-only managed call without rerunning science or editing sealed originals. '
+    'Use existing return routes, permissions and budget; keep missing evidence explicit. '
+    'Finish remains valid when nothing can responsibly be delivered.')
 
 
 def purpose(job):
@@ -218,24 +240,17 @@ def role_contract(job):
             +DELIVERY_REVIEW_COVERAGE+
             DELIVERY_HARD_REQUIREMENT_PATHS+
             DELIVERY_REPAIR_CRITERION+
-            'By default continue when feasible work within the original remaining budget and permissions could '
-            'materially improve an unmet or unverified objective, resolve a material evidence gap or change the '
-            'supported candidate. '
-            'Non-material polish outside stated objectives is no reason to delay delivery. '
-            'Without an official reference or hidden grader, consider accessible baselines, scaling or convergence '
-            'checks, counterfactual tests, or profiling and optimization that meet those conditions. '
-            'Multiple blocked gaps alone do not warrant reopening. '
-            'On reassessment, compare changes and already confirmed controls against the same task standards, '
-            'focusing on unresolved material evidence and credible uncovered requirements within the review budget. '
-            'Compare new and still-competitive candidates; explain what new evidence changes, weighting proxies by '
-            'target relevance and independence. '
-            'Avoid repeating unchanged research. Unused budget alone does not require work. '
-            'Once you decide to stop, deliver the best usable retained candidate within original delivery conditions '
-            'with limitations, or finish if none can responsibly be delivered. '
-            'When stopping with material gaps, explain in scientific_result and limitations, for each remaining '
-            'material gap, what evidence checks show or leave missing and why no worthwhile feasible further work '
-            'remains. Evidence, budget or permission constraints are examples. '
-            'See delivery_selection for action choices and request format.')
+            'Continue when feasible work within remaining budget and permissions could materially improve an '
+            'objective, close an evidence gap or change the supported candidate. Skip non-material polish. '
+            'Without a hidden grader, use accessible baselines, scaling, counterfactual or profiling checks. '
+            +DELIVERY_HIGH_LEVERAGE_GAPS+
+            'Blocked gaps or unused budget alone do not warrant reopening. Avoid unchanged repeats. '
+            'On reassessment, compare changes and confirmed controls against the task standards, weighting proxies '
+            'by target relevance and independence. '
+            +DELIVERY_REASSESSMENT_CONVERGENCE+
+            'When stopping, deliver the best usable retained candidate under original conditions with limitations, '
+            'or finish if none is deliverable; for each open material gap, state what checks show or miss and why '
+            'no feasible work remains. See delivery_selection for action choices and request format.')
     if scope=='delivery_correction':
         return ('The final A asked for one bounded focused check of a material objective or evidence gap. Report '
             'against its exact decision_request criterion, within the remaining original budget and the mechanisms '
@@ -405,10 +420,11 @@ def advisory_return(step):
 def extraction_return(step, requester_step):
     return (f'The extraction you asked for is in inputs/parents/{step:03d}/conclusion.json; '
         f'your request is in inputs/parents/{requester_step:03d}/conclusion.json. '
-        'The extractor can be wrong. Check the extracted facts against the exact source originals and locations, '
-        'the requested scope, and the reported numbers and units. Keep missing evidence, uncertainty and limitations '
-        'explicit; do not fill gaps or extend claims beyond the sources. Then choose the next step under the original '
-        'permissions and consumed budgets.')
+        'The extractor can be wrong. Check the extracted facts for precision against the exact source originals '
+        'and locations, the requested scope, and the reported numbers and units, and check recall for omissions '
+        'when the extraction used a lossy or single-pass scan (such as OCR). Keep missing evidence, uncertainty '
+        'and limitations explicit; do not fill gaps or extend claims beyond the sources. Then choose the next '
+        'step under the original permissions and consumed budgets.')
 
 
 def direction_reflection():

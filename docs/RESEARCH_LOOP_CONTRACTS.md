@@ -223,7 +223,16 @@ resolve a material evidence gap, or change which candidate the evidence supports
 Non-material polish outside stated objectives is no reason to delay delivery.
 When an official reference or hidden grader is unavailable, A may consider
 accessible baselines, scaling/convergence checks, counterfactual tests, or
-profiling/optimization that meet those conditions. That same A
+profiling/optimization that meet those conditions. Missing hidden labels do not
+excuse an uninvestigated high-leverage ambiguity (such as a borderline item
+between competing classes) or a single-pass extraction recall blind spot
+flagged in the evidence: with budget remaining, both W before requesting final
+assessment and A on initial delivery review prioritize an independent
+discriminator or verification pass rather than only listing it as a limitation.
+On later reassessments, A verifies requested repairs and core unmet contract
+requirements first and avoids inventing ever-more-extreme synthetic stress
+cases or host-runtime mismatches that exhaust remaining budget before a
+validated candidate can return and close. That same A
 may accept exact `deliver`, reject every candidate with `finish` and no
 recommendation, request one bounded discriminating check within the existing
 correction scope with `continue_w`, or return to ordinary W research with
@@ -757,6 +766,8 @@ metric or inferring a direction. Invalid individual metric/output declarations a
 that cannot enter strict JSON receive local diagnostics while other valid results
 and artifact-bound candidates survive. Original `result.json` bytes remain unchanged;
 compact previews and omitted-field diagnostics refer back to that retained file.
+
+For successful calls with declared outputs under the local result protocol, new receipts show up to eight registered `candidate_ids` and a count of any additional IDs. An empty array means that the call registered zero candidates. When a pre-delivery review has a confirmed empty catalogue, A can check the retained package and request a packaging-only call within the remaining budget. W can reuse its exact bytes and declare the artifact in both `outputs` and `candidates`.
 
 With H search commitments, `prepare --candidate-extra-slots N` freezes optional
 preview guidance for extra nominations (default 2). W may declare representatives,

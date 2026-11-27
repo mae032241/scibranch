@@ -31,9 +31,10 @@ def harbor_agent_module(monkeypatch):
     stubs["harbor.environments.docker.docker"].DockerEnvironment = type("DockerEnvironment", (), {})
     path = (Path(__file__).resolve().parents[2]
         / "plugins/harbor_execution/harbor_execution/harbor_agent.py")
-    spec = importlib.util.spec_from_file_location("harbor_finish_source_consumer", path)
+    spec = importlib.util.spec_from_file_location("harbor_execution._finish_source_consumer", path)
     module = importlib.util.module_from_spec(spec)
     with monkeypatch.context() as sdk_imports:
+        sdk_imports.syspath_prepend(str(path.parents[1]))
         for name, stub in stubs.items():
             sdk_imports.setitem(sys.modules, name, stub)
         spec.loader.exec_module(module)

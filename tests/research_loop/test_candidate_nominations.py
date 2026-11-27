@@ -159,7 +159,8 @@ def test_same_node_interface_identity_does_not_read_execution_results(tmp_path,e
             history._execution_interface_from_chain(root,wrong,chain)
     damaged=c.read(later/'native-intent.json');damaged['root_intent_ref']='0'*64
     c.write(later/'native-intent.json',damaged)
-    with pytest.raises(ValueError,match='continuation identity changed'):
+    # The accepted intent is checked before its continuation links.
+    with pytest.raises(ValueError,match='Accepted native original intent changed'):
         history._execution_interface(root,accepted)
 
 

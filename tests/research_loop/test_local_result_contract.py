@@ -315,6 +315,103 @@ def test_actual_run_query_and_progress_preserve_freeform_direction(local, capsys
 
 
 @pytest.mark.process_e2e
+@pytest.mark.parametrize('explicit_candidate', [False, True])
+def test_terminal_receipts_distinguish_retained_output_from_explicit_candidate(local, capsys, explicit_candidate):
+    from scidiscovery.research_loop import worker_execution_bridge as bridge
+    root,script,config,config_path=local
+    value=dict(version=1,metrics=[],outputs=[dict(path='artifacts/submission.tar')])
+    if explicit_candidate:
+        # Public previews cannot be used to rebuild the exact declaration.
+        value['candidates']=[dict(artifact='artifacts/submission.tar',label='large author label '*600)]
+    script.write_text('import pathlib\n'
+        'pathlib.Path("artifacts/submission.tar").write_bytes(b"retained author output")\n'
+        'pathlib.Path("artifacts/result.json").write_text('+repr(json.dumps(value))+')\n')
+    prefix=['--config',str(config_path)]
+    assert e.main([*prefix,'run','--experiment-dir',str(root),'--script',str(script)])==0
+    run=json.loads(capsys.readouterr().out);call=run['call_id']
+    directory=e.Records(config).directory(call)
+    original=(directory/'outputs/result.json').read_bytes()
+    observation_path=directory/'execution-observation.json'
+    frozen=observation_path.read_bytes();observation=json.loads(frozen)
+    accepted=e.Records(config).accepted(call)
+    expected=[f'local-{config["scope"]["step"]:03d}-{call}-001'] if explicit_candidate else []
+    assert observation['public_result']['candidate_ids']==expected
+    replies=[('run',run)]
+    for command in ('query','collect'):
+        assert e.main([*prefix,command,'--call-id',call])==0
+        replies.append((command,json.loads(capsys.readouterr().out)))
+    for command,reply in replies:
+        assert reply['candidate_ids']==expected
+        before=copy.deepcopy(reply)
+        assert bridge._stdout_result(dict(code=0,result=reply),root/'work/experiment',command=command)['candidate_ids']==expected
+        assert reply==before
+    assert (directory/'outputs/result.json').read_bytes()==original
+    assert observation_path.read_bytes()==frozen and len(e.Records(config).calls())==1
+    # Historical verified projections without the field gain no inferred IDs.
+    legacy=copy.deepcopy(observation);legacy['public_result'].pop('candidate_ids')
+    e.verify_observation(legacy,lambda item:Path(item['path']),interface=accepted['interface'])
+    assert 'candidate_ids' not in e.scientific_result(config,accepted,{},legacy)
+    projected=e._execution_feedback(dict(status='collected',call_id=call),accepted=accepted,
+        observed=legacy,command='collect',operation_started=True,work=None)
+    assert 'candidate_ids' not in projected
+    for forged in (dict(candidate_ids=['unregistered']),dict(candidate_ids=expected,candidate_ids_omitted_count=True)):
+        changed=copy.deepcopy(observation);changed['public_result'].update(forged)
+        with pytest.raises(e.IntegrityError,match='Frozen candidate identities'):
+            e.verify_observation(changed,lambda item:Path(item['path']),interface=accepted['interface'])
+
+
+def test_custom_result_protocol_keeps_its_candidate_named_public_fields():
+    call='custom-call';scope=dict(step=2)
+    custom=dict(executor='custom:command',result_protocol='custom-result-v1',terminal_evidence='adapter_result')
+    accepted=dict(call_id=call,scope=scope,interface=custom)
+    completed=dict(call_id=call,scope=scope,status='known_success',proofs=[])
+    submission=dict(call_id=call,scope=scope,external_run_id='external-call')
+    originals={f'/fixture/{name}.json':e.encoded(record) for name,record in (
+        ('accepted',accepted),('completed',completed),('submission',submission))}
+    def reference(name):
+        path=f'/fixture/{name}.json'
+        return dict(path=path,size_bytes=len(originals[path]))
+    observation=dict(version=e.OBSERVATION_VERSION,call_id=call,scope=scope,interface=custom,
+        status='known_success',external_run_id='external-call',accepted=reference('accepted'),
+        completed=reference('completed'),submission=reference('submission'),proofs=[],outputs=[],
+        scientific_outputs=[],scientific_source=None)
+    # The provider may use these ordinary public science keys with its own
+    # types. They are outside the local-result registration contract.
+    fields=dict(candidate_ids=dict(provider='opaque science'),candidate_ids_omitted_count='provider meaning')
+    observation['public_result']=dict(status='known_success',call_id=call,**fields)
+    original_public=copy.deepcopy(observation['public_result'])
+    assert e.verify_observation(observation,lambda item:originals[item['path']],interface=custom)=='known_success'
+    assert e.scientific_result(dict(execution_interface=custom),accepted,completed,observation)==original_public
+    assert e._frozen_registered_candidate_view(observation)=={}
+    current=dict(status='collected',call_id=call,candidate_ids=['current provider value'])
+    projected=e._execution_feedback(current,accepted=accepted,observed=observation,
+        command='collect',operation_started=True,work=None)
+    assert projected['candidate_ids']==current['candidate_ids']
+    assert 'candidate_ids_omitted_count' not in projected
+    assert observation['public_result']==original_public
+    assert e._registered_candidate_view(accepted,dict(result=dict(status='available',metrics=[],
+        outputs=[dict(path='artifacts/retained')],candidates=[])),[dict(name='retained')],status='known_success')=={}
+
+
+def test_candidate_receipt_has_bounded_exact_ids_and_leaves_unverified_science_absent():
+    accepted=dict(call_id='0007-call',scope=dict(step=5),interface=dict(result_protocol=e.LOCAL_RESULT_PROTOCOL))
+    outputs=[dict(name=f'object-{index}') for index in range(10)]
+    result=dict(status='available',metrics=[],outputs=[dict(path='artifacts/'+item['name']) for item in outputs],
+        candidates=[dict(artifact='artifacts/'+item['name']) for item in outputs])
+    completed=dict(result=result)
+    view=e._registered_candidate_view(accepted,completed,outputs,status='known_success')
+    assert view==dict(candidate_ids=[f'local-005-0007-call-{index:03d}' for index in range(1,9)],candidate_ids_omitted_count=2)
+    for status in ('unknown','known_failed'):
+        assert e._registered_candidate_view(accepted,completed,outputs,status=status)=={}
+    for unavailable in ('missing','invalid','unavailable'):
+        assert e._registered_candidate_view(accepted,dict(result=dict(result,status=unavailable)),outputs,status='known_success')=={}
+    malformed=dict(result,candidates=[dict(artifact='artifacts/unretained')])
+    assert e._registered_candidate_view(accepted,dict(result=malformed),outputs,status='known_success')=={}
+    assert e._registered_candidate_view(accepted,dict(result=dict(result,outputs=[])),outputs,status='known_success')=={}
+    assert 'candidate_ids' not in result
+
+
+@pytest.mark.process_e2e
 @pytest.mark.parametrize('existing_output', ['retained', 'foreign'])
 def test_terminal_only_local_reconciles_same_call_after_writer_stops(local, monkeypatch, existing_output):
     root, script, config, _ = local

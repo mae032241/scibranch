@@ -424,6 +424,9 @@ def _execution_request_binding(job, intent, interface, command, launcher, tool, 
             facts.append('Optionally write artifacts/result.json to declare metrics, outputs and candidates. '
                 'To edit or reuse a public container file, copy it to artifacts/<name>. A file-only declaration is '
                 '{"version":1,"metrics":[],"outputs":[{"path":"artifacts/<name>"}]}. '
+                'For local-result-v1 managed delivery, declare the exact retained deliverable in both outputs and candidates: '
+                '{"version":1,"metrics":[],"outputs":[{"path":"artifacts/<name>"}],'
+                '"candidates":[{"artifact":"artifacts/<name>"}]}. Listing an output alone does not register a candidate. '
                 'After collection, copy <name> from output_dir into code/ with cp --no-preserve=mode. '
                 'Keep whole files out of stdout. For inspection, print only relevant symbols, line numbers or short excerpts.')
         if facts:binding['task_container']=' '.join(facts)
@@ -494,6 +497,36 @@ def _delivery_return_advice(job, advice):
         return advice
     from .guidance import DELIVERY_RETURN_REPAIR
     return dict(advice,repair_guidance=DELIVERY_RETURN_REPAIR)
+
+
+def _empty_delivery_catalogue_view(job, task):
+    """Explain an explicit frozen zero, never a missing or abbreviated preview."""
+    from . import delivery_review
+    if (job.get('role')!='A' or purpose(job)!='delivery_review'
+            or delivery_review.scope(job)!='delivery_review'):
+        return None
+    declared=job.get('configured_delivery')
+    if not isinstance(declared,dict) or declared.get('configured') is not True:return None
+    selection=job.get('selection')
+    if (not isinstance(selection,dict) or selection.get('version')!=2
+            or selection.get('normal_step')!=job.get('step')):
+        return None
+    candidates=((job.get('history') or {}).get('view') or {}).get('candidates')
+    if not isinstance(candidates,dict) or candidates.get('coverage')=='unavailable':return None
+    # The frozen public-history count describes registered observations, even
+    # with partial scientific coverage. Empty preview rows alone prove nothing.
+    count=(selection['candidate_count'] if 'candidate_count' in selection
+        else candidates.get('candidate_count'))
+    comparison=task.get('delivery_comparison')
+    if (type(count) is not int or count!=0
+            or isinstance(comparison,dict) and comparison.get('rows')):
+        return None
+    # Unknown or contradictory explicit counts cannot establish an empty catalogue.
+    for evidence,fields in ((selection,('candidate_count',)),(candidates,('candidate_count','count'))):
+        if any(key in evidence and (type(evidence[key]) is not int or evidence[key]!=count) for key in fields):
+            return None
+    from .guidance import EMPTY_DELIVERY_CATALOGUE
+    return dict(registered_candidate_count=0,declared_delivery=dict(declared),guidance=EMPTY_DELIVERY_CATALOGUE)
 
 
 def render_scientific_request(job, task, intent, *, backend_name, instruction_transport,
@@ -657,6 +690,10 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
         if (intent.get('context_mode')=='new_context' and
                 (_needs_new_context_brief(intent) or intent.get('continuation_kind')=='fragment' or continuation)):
             prompt+='\nFull frozen task in science-task.json.'
+    if not author and not repairs and not final_return:
+        catalogue=_empty_delivery_catalogue_view(job,task)
+        if catalogue is not None:
+            prompt+='\nDelivery catalogue: '+json.dumps(catalogue,ensure_ascii=False,separators=(',',':'))
     if budget_status:
         prompt+='\n'+json.dumps(budget_status,ensure_ascii=False,separators=(',',':'))
     if same_context and job['role']=='W' and not author:

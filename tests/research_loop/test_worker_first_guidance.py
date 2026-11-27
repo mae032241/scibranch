@@ -758,6 +758,9 @@ def test_worker_task_container_facts_follow_delivered_execution_binding(backend_
             'Optionally write artifacts/result.json to declare metrics, outputs and candidates. '
             'To edit or reuse a public container file, copy it to artifacts/<name>. A file-only declaration is '
             '{"version":1,"metrics":[],"outputs":[{"path":"artifacts/<name>"}]}. '
+            'For local-result-v1 managed delivery, declare the exact retained deliverable in both outputs and candidates: '
+            '{"version":1,"metrics":[],"outputs":[{"path":"artifacts/<name>"}],'
+            '"candidates":[{"artifact":"artifacts/<name>"}]}. Listing an output alone does not register a candidate. '
             'After collection, copy <name> from output_dir into code/ with cp --no-preserve=mode. '
             'Keep whole files out of stdout. For inspection, print only relevant symbols, line numbers or short excerpts.')
         assert binding==native._execution_request_binding(job,intent,managed['execution_interface'],

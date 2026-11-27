@@ -495,6 +495,36 @@ def _recorded_public_outputs(observation, *, work, call_id):
     return result
 
 
+def _registered_candidate_view(accepted, completed, outputs, *, status):
+    """Project exact candidate identities from full owner-loaded declarations."""
+    from . import generic_results
+    declared=completed.get('result')
+    if (generic_results.protocol(accepted['interface'])!=LOCAL_RESULT_PROTOCOL
+            or status!='known_success' or not isinstance(declared,dict)
+            or declared.get('status')!='available'
+            or not isinstance(declared.get('outputs'),list) or not declared['outputs']):return {}
+    row=dict(call_id=accepted['call_id'],scope=accepted['scope'],status=status,
+        result_protocol=LOCAL_RESULT_PROTOCOL,execution=dict(result=declared),
+        outputs=outputs,completed={})
+    diagnostics=[]
+    candidates=generic_results.candidates([row],diagnostics=diagnostics)
+    # A malformed mapping is not evidence of an empty registration. The
+    # original result diagnostics remain authoritative and visible as before.
+    if any(item['code']=='declared_candidate_mapping_invalid' for item in diagnostics):return {}
+    limit=8
+    result=dict(candidate_ids=[item['id'] for item in candidates[:limit]])
+    if len(candidates)>limit:result['candidate_ids_omitted_count']=len(candidates)-limit
+    return result
+
+
+def _frozen_registered_candidate_view(observation):
+    """Only the local-result protocol owns this host registration projection."""
+    from . import generic_results
+    if generic_results.protocol(observation.get('interface',{}))!=LOCAL_RESULT_PROTOCOL:return {}
+    public=observation.get('public_result',{})
+    return {key:public[key] for key in ('candidate_ids','candidate_ids_omitted_count') if key in public}
+
+
 def _execution_feedback(result, *, accepted, observed, command, operation_started, work):
     """Project this operation's acquired originals without another provider read."""
     if accepted is None:return result
@@ -505,6 +535,10 @@ def _execution_feedback(result, *, accepted, observed, command, operation_starte
     status=(frozen['status'] if frozen is not None else
         execution_status(result.get('state',result.get('status'))))
     call_id=accepted['call_id']
+    if frozen is not None:
+        # Only the observation producer has the complete declaration. Do not
+        # reconstruct identities from a truncated public scientific preview.
+        result=dict(result,**_frozen_registered_candidate_view(frozen))
     outputs=frozen.get('scientific_outputs',frozen.get('outputs',[])) if frozen is not None else None
     public_error=result.get('public_error')
     if public_error is None and frozen is not None:public_error=(frozen.get('public_result') or {}).get('public_error')
@@ -947,7 +981,8 @@ def _collected_view(config, call_id, observation, adapter, *, operation_context=
                 raise UnsupportedExecution('Scientific output has no readable original in its exact call public output directory')
         result.append(dict(name=descriptor.name,path=str(target),media_type=descriptor.media_type,
             size_bytes=descriptor.size_bytes,retention='retained_original'))
-    return dict(status='collected', call_id=call_id, outputs=result)
+    return dict(status='collected', call_id=call_id, outputs=result,
+        **_frozen_registered_candidate_view(observation))
 
 
 def freeze(config, executor, *, path=None):
@@ -1865,6 +1900,11 @@ def verify_observation(value, original, *, interface=None, context=None, verify_
                 or item['source']['size_bytes']!=item['size_bytes']):
             raise IntegrityError('Frozen scientific output lost its exact descriptor')
         names.add(descriptor.name)
+    registered=_frozen_registered_candidate_view(value)
+    if registered and (type(registered.get('candidate_ids_omitted_count',1)) is not int
+            or registered!=_registered_candidate_view(accepted,completed,
+                value.get('scientific_outputs',[]),status=value['status'])):
+        raise IntegrityError('Frozen candidate identities differ from their exact declarations')
     if value['interface'].get('terminal_evidence')=='local_process':
         if local_terminal_status(accepted,completed,terminal)!=value['status']:
             raise IntegrityError('Local observation lacks confirmed cleanup, transport or exit status')
@@ -2162,6 +2202,8 @@ def record_observation(config, adapter, call_id, *, collected=None, operation_co
     selected=scientific_outputs(config,value,adapter=adapter,include_logs=True,operation_context=operation_context)
     value['scientific_outputs']=[dict(retain(proof(item.local_path,context=operation_context)),
         name=item.name,descriptor=item.model_dump(mode='json')) for item in selected]
+    value['public_result'].update(_registered_candidate_view(accepted,result,
+        value['scientific_outputs'],status=status))
     verify_observation(value,lambda item:Path(item['path']),context=operation_context)
     if config['execution_interface'].get('executor')=='local_execution:command':
         failure=read_author_file_failure(status,value['scientific_outputs'])

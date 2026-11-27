@@ -721,6 +721,20 @@ def test_repair_criterion_advice_is_frozen_only_for_final_delivery_review(backen
     path_rule=guidance.DELIVERY_HARD_REQUIREMENT_PATHS
     assert 'name the path and its evidence against the limit, or mark it unchecked' in path_rule
     assert rendered.count(path_rule)==expected
+    for extra in (guidance.DELIVERY_HIGH_LEVERAGE_GAPS, guidance.DELIVERY_REASSESSMENT_CONVERGENCE):
+        assert contract.count(extra)==expected
+        assert rendered.count(extra)==expected
+
+
+def test_worker_and_extraction_guidance_cover_high_leverage_ambiguity_and_recall_checks():
+    worker=guidance.ADVISORY_WORKER_FIRST['W']
+    assert 'high-leverage ambiguities' in worker
+    assert 'single-pass recall gaps' in worker
+    assert 'independent check' in worker
+    assert sum(len(v.encode()) for v in guidance.ADVISORY_WORKER_FIRST.values())<=guidance.MAX_BYTES
+    ret=guidance.extraction_return(2,1)
+    assert 'precision' in ret and 'recall for omissions' in ret
+    assert 'lossy or single-pass scan' in ret
 
 
 def test_worker_stage_rule_keeps_response_deliverables_and_scoped_direction_question():
@@ -735,3 +749,126 @@ def test_worker_stage_rule_keeps_response_deliverables_and_scoped_direction_ques
     assert 'readiness judgment with unresolved concerns' in guidance.ADVISORY_WORKER_FIRST['W']
     assert 'For decision or abandoning a direction' not in stage
     assert 'Before abandoning a direction' in guidance.ADVISORY_WORKER_FIRST['W']
+
+
+def empty_catalogue_job():
+    objective='inputs/global/objective.md'
+    return dict(role='A',step=2,handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,
+        advisory_scope_version=1,native_role_instruction=guidance.ADVISORY_WORKER_FIRST['A'],
+        evidence_return=delivery_review.make('delivery_review',1,0),
+        selection=dict(version=2,normal_step=2),
+        history=dict(view=dict(candidates=dict(candidate_count=0,count=0,coverage='partial'))),
+        configured_delivery=dict(configured=True,effect_scope='Export the exact retained package.'),
+        goal_text='Assess the retained package.',global_materials=[dict(path=objective)])
+
+
+@pytest.mark.parametrize('backend_name',['codex','protocol'])
+@pytest.mark.parametrize('corrections_used',[0,1])
+def test_exact_empty_pre_delivery_catalogue_explains_registration_gap_without_changing_frozen_packet(
+        tmp_path,backend_name,corrections_used):
+    job=empty_catalogue_job()
+    job['evidence_return']=delivery_review.make('delivery_review',1,corrections_used)
+    task={**c.response_instructions(job),'global':dict(objective=job['global_materials'][0]['path'])}
+    path=tmp_path/'science-task.json';c.write(path,task);original=path.read_bytes()
+    frozen=json.loads(json.dumps(dict(job=job,task=task)))
+    transport='developer' if backend_name=='codex' else 'prompt'
+    prompt,instruction,schema=native.render_scientific_request(job,task,{},backend_name=backend_name,
+        instruction_transport=transport)
+    view=json.loads(next(line.removeprefix('Delivery catalogue: ') for line in prompt.splitlines()
+        if line.startswith('Delivery catalogue: ')))
+    assert view['registered_candidate_count']==0
+    assert view['declared_delivery']==job['configured_delivery']
+    assert (prompt+'\n'+instruction).count(guidance.EMPTY_DELIVERY_CATALOGUE)==1
+    for fact in ('exact retained artifact and call evidence in decision_request','declared delivery workflow',
+            'artifacts/result.json needs matching outputs.path and candidates[].artifact','permitted packaging-only',
+            'without rerunning science or editing sealed originals','keep missing evidence explicit',
+            'Finish remains valid'):
+        assert fact in view['guidance']
+    expected={'deliver','finish','resume_research'}|({'continue_w'} if corrections_used==0 else set())
+    assert set(schema['properties']['next_action']['enum'])==expected
+    assert dict(job=job,task=task)==frozen and path.read_bytes()==original
+
+
+@pytest.mark.parametrize('count',[None,False,0.0,-1,1,'0','missing'])
+def test_empty_preview_does_not_establish_empty_catalogue(count):
+    job=empty_catalogue_job()
+    if count=='missing':job['history']['view']['candidates'].pop('candidate_count')
+    else:job['history']['view']['candidates']['candidate_count']=count
+    assert native._empty_delivery_catalogue_view(job,dict(delivery_comparison=dict(rows=[]))) is None
+
+
+def test_empty_catalogue_uses_bound_count_and_preserves_unavailable_or_conflicting_evidence():
+    job=empty_catalogue_job()
+    job['selection']['candidate_count']=None
+    assert native._empty_delivery_catalogue_view(job,{}) is None
+    job['selection']['candidate_count']=0
+    assert native._empty_delivery_catalogue_view(job,{})['registered_candidate_count']==0
+    job['history']['view']['candidates']['coverage']='unavailable'
+    assert native._empty_delivery_catalogue_view(job,{}) is None
+    job['history']['view']['candidates']['coverage']='partial'
+    assert native._empty_delivery_catalogue_view(job,dict(delivery_comparison=dict(rows=[dict(candidate_id='exact')]))) is None
+    job['selection']['normal_step']=1
+    assert native._empty_delivery_catalogue_view(job,{}) is None
+
+
+@pytest.mark.parametrize('declaration',[None,{},dict(configured=False),dict(configured=None),dict(configured='true')])
+def test_empty_catalogue_requires_explicit_configured_delivery(declaration):
+    job=empty_catalogue_job()
+    if declaration is None:job.pop('configured_delivery')
+    else:job['configured_delivery']=declaration
+    assert native._empty_delivery_catalogue_view(job,{}) is None
+
+
+@pytest.mark.parametrize('field',['candidate_count','count'])
+@pytest.mark.parametrize('count',[None,False,1])
+def test_empty_catalogue_rejects_conflicting_or_unknown_explicit_summary_counts(field,count):
+    job=empty_catalogue_job();job['selection']['candidate_count']=0
+    job['history']['view']['candidates'][field]=count
+    assert native._empty_delivery_catalogue_view(job,{}) is None
+
+
+@pytest.mark.parametrize('scope',['ordinary','consultation','formal','protected','final_return','output_repair'])
+@pytest.mark.parametrize('backend_name',['codex','protocol'])
+def test_empty_catalogue_feedback_does_not_expand_other_assessment_scopes(backend_name,scope):
+    job=empty_catalogue_job();intent={}
+    if scope in {'ordinary','consultation','formal','protected'}:job.pop('evidence_return')
+    if scope=='consultation':job['purpose']='worker_consultation'
+    if scope=='formal':job['formal_review']=True
+    if scope=='protected':job.update(final_only=True,purpose='closeout',delivery_sources=dict(items=[]))
+    if scope=='output_repair':intent['output_repair']=OutputRepairRequired('example','Keep original science.').request()
+    task={**c.response_instructions(job),'global':dict(objective=job['global_materials'][0]['path'])}
+    if scope=='formal':task['review_instruction']='Review the exact formal subject.'
+    prompt,instruction,_=native.render_scientific_request(job,task,intent,backend_name=backend_name,
+        instruction_transport='developer' if backend_name=='codex' else 'prompt',final_return=scope=='final_return')
+    assert 'Delivery catalogue: ' not in prompt
+    assert guidance.EMPTY_DELIVERY_CATALOGUE not in prompt+instruction
+
+
+@pytest.mark.parametrize('local_result',[True,False])
+def test_worker_candidate_example_matches_optional_local_result_schema_and_registers_exact_artifact(tmp_path,local_result):
+    from scidiscovery.operations.execution import LOCAL_RESULT_PROTOCOL
+    from scidiscovery.research_loop import generic_results
+    from scidiscovery.research_loop.local_experiments import LocalExecution
+    protocol=LOCAL_RESULT_PROTOCOL if local_result else 'other-result-v1'
+    interface=dict(capabilities={},result_protocol=protocol,public_capabilities=[dict(key='task_container',
+        schema_id='scidiscovery.task-container.v1',kind='execution',payload_schema_version=1,
+        media_type='application/json',public_summary=dict(optional_result=dict(path='artifacts/result.json',
+            protocol=protocol)))])
+    binding=native._execution_request_binding(dict(role='W'),{},interface,['exp'],None,None)
+    text=binding.get('task_container','')
+    marker='declare the exact retained deliverable in both outputs and candidates: '
+    if not local_result:
+        assert marker not in text
+        return
+    example,_=json.JSONDecoder().raw_decode(text.split(marker,1)[1])
+    assert example==dict(version=1,metrics=[],outputs=[dict(path='artifacts/<name>')],
+        candidates=[dict(artifact='artifacts/<name>')])
+    assert 'Listing an output alone does not register a candidate' in text
+    declaration=json.loads(json.dumps(example).replace('<name>','package.tar'))
+    c.write(tmp_path/'result.json',declaration)
+    result=LocalExecution.read_result(tmp_path,[dict(name='package.tar')])
+    candidates=generic_results.candidates([dict(call_id='call-1',scope=dict(step=1),status='known_success',
+        result_protocol=protocol,completed=dict(retention='archived'),execution=dict(result=result),
+        outputs=[dict(name='package.tar')])])
+    assert len(candidates)==1 and candidates[0]['metric'] is None
+    assert candidates[0]['evidence'][1]==dict(name='package.tar')
