@@ -85,6 +85,12 @@ def _unknown_receipt(reason, **facts):
         'Reconcile only a known original submission reference. Never replay an uncertain run.', **facts)
 
 
+class _ShellLaunchError(ValueError):
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__(reason)
+
+
 def _shell_launch(launcher, params, *, native_home):
     """Accept only the native client's original effective sandbox, unchanged.
 
@@ -97,8 +103,10 @@ def _shell_launch(launcher, params, *, native_home):
     metadata = params.get('_meta')
     state = metadata.get('codex/sandbox-state') if isinstance(metadata, dict) else None
     native = metadata.get('codex/sandbox-launcher') if isinstance(metadata, dict) else None
-    if not isinstance(state, dict) or (native is not None and not isinstance(native, dict)):
-        raise ValueError('original_sandbox_unavailable')
+    if not isinstance(state, dict):
+        raise _ShellLaunchError('original_sandbox_unavailable')
+    if native is not None and not isinstance(native, dict):
+        raise _ShellLaunchError('original_sandbox_unsupported')
     profile = state.get('permissionProfile')
     filesystem = profile.get('file_system') if isinstance(profile, dict) else None
     if (state.get('sandboxCwd') != work.as_uri()
@@ -110,16 +118,30 @@ def _shell_launch(launcher, params, *, native_home):
                 or not isinstance(entry.get('path'), dict) for entry in filesystem['entries'])
             or type(state.get('useLegacyLandlock')) is not bool
             or type(state.get('useMxc')) is not bool):
-        raise ValueError('original_sandbox_unsupported')
+        raise _ShellLaunchError('original_sandbox_unsupported')
     sandbox = state.get('codexLinuxSandboxExe')
     executable = sandbox if native is None else native.get('codexExecutable')
     if (not isinstance(executable, str) or not isinstance(sandbox, str)
-            or not Path(executable).is_absolute() or executable != sandbox
-            or Path(executable).resolve() != Path(executable)):
-        raise ValueError('original_sandbox_unsupported')
-    program = native_execution._native_program([executable])
-    if str(program) != executable:
-        raise ValueError('original_sandbox_unsupported')
+            or '\x00' in executable or '\x00' in sandbox
+            or not Path(executable).is_absolute() or not Path(sandbox).is_absolute()):
+        raise _ShellLaunchError('original_sandbox_unsupported')
+    try:
+        if Path(executable).resolve(strict=True) != Path(executable):
+            raise _ShellLaunchError('original_sandbox_unsupported')
+        program = native_execution._native_program([executable])
+        if str(program) != executable:
+            raise _ShellLaunchError('original_sandbox_unsupported')
+        same_program = Path(sandbox).samefile(program)
+    except _ShellLaunchError:
+        raise
+    except Exception:
+        raise _ShellLaunchError('original_sandbox_executable_unavailable') from None
+    if not same_program:
+        raise _ShellLaunchError('original_sandbox_executable_mismatch')
+    # Native sessions may supply an arg0-linux symlink to this executable.
+    # Pin its verified target so Codex never follows the mutable alias again;
+    # every original permission and sandbox option remains unchanged.
+    launch_state = state if sandbox == str(program) else dict(state, codexLinuxSandboxExe=str(program))
     # Both the wrapper and payload start without ambient credentials, Python
     # injection variables, BASH_ENV, user PATH or server sandbox metadata.
     # Codex dispatches its Linux helper by argv[0]. In a temporary native
@@ -133,7 +155,7 @@ def _shell_launch(launcher, params, *, native_home):
         'printf "%s" "$1" >&2 && shift && exec "$@"', 'scid-shell', _SHELL_STARTED.decode('ascii'),
         '/bin/bash', '--noprofile', '--norc', '-c', params['arguments']['command']]
     command = [str(program), 'sandbox', '--sandbox-state-json',
-        json.dumps(state, ensure_ascii=True, allow_nan=False), '--', *payload]
+        json.dumps(launch_state, ensure_ascii=True, allow_nan=False), '--', *payload]
     # Codex consumes sandboxCwd from the original state inside its sandbox.
     # Its own bootstrap must run outside writable task configuration instead.
     return command, Path(native_home), environment
@@ -205,8 +227,11 @@ def _shell_call(launcher, params, *, output_repair=False, client_timeout=None, c
     with tempfile.TemporaryDirectory(prefix='scid-shell-native-') as native_home:
         try:
             if launcher is None:
-                raise ValueError('original_sandbox_unavailable')
+                raise _ShellLaunchError('original_sandbox_unavailable')
             command, cwd, environment = _shell_launch(launcher, params, native_home=native_home)
+        except _ShellLaunchError as error:
+            return _client_error('known_not_started', error.reason,
+                'The original supported native sandbox and task workspace are required.')
         except Exception:
             # Native implementation errors can contain private paths/configuration.
             return _client_error('known_not_started', 'original_sandbox_unavailable',
