@@ -321,7 +321,7 @@ and starts a new W; `revise_h` asks H for consultation and `review` asks A for
 reflection. Marked W can use `extract` to ask E for bounded evidence help. These
 consultations require the authored `consultation_question` and bind exact requester,
 evidence and materials. H/E answer that question and return directly to W, without
-ordinary A selecting the next research step. Context-rotation refusals request `handoff`; a progress-reflection refusal requests `continue` along the existing assessment route. An explicit `review` still requires W's own concrete question. W uses `decision` for pre-delivery Final A. Consultation is a
+ordinary A selecting the next research step. Context-rotation refusals request `handoff`; a progress-reflection refusal requests `continue` along the existing assessment route. An explicit `review` still requires W's own concrete question. W uses `review` for a scoped research question. Once a reproducible candidate is ready for a package-wide delivery assessment, W uses `decision` directly and passes the candidate, outstanding concerns and evidence to Final A. Consultation is a
 serial job with `purpose=worker_consultation` and an exact W return binding. Its
 return creates a successor W job with the exact preceding W and advice originals. Newly created H consultations freeze `worker_consultation_action=wait`: H answers W and returns without dispatching work or inventing a plan. Previously frozen tasks retain their original schema. E returns with extraction-specific guidance to check exact sources, scope, units, missing evidence and limitations.
 Current jobs freeze
@@ -542,7 +542,7 @@ conditional negative results and original locators. When a non-clear `research_m
 update omits earlier bound `limited_negative` clues, up to 16 distinct prior
 limited negatives (with their original `source` and evidence refs, plus an
 omission count on overflow) are carried forward in `retained_negatives` across
-snapshot replacements. An evidence-backed clue may identify a prior negative by its exact source `original` and `pointer` in `supersedes`. The retained historical row links to that correction through `superseded_by`. An intentional clean empty snapshot clears the history. Unsealed checkpoint previews accept only authored memory fields. Full scientific originals and
+snapshot replacements. An evidence-backed clue may identify a prior negative by its exact source `original` and `pointer` in `supersedes`. The retained historical row links to that correction through `superseded_by`. When a carry or preview limit binds, active negatives have priority over corrected ones, newest first within each group. Selected rows retain their original order. An intentional clean empty snapshot clears the history. Unsealed checkpoint previews accept only authored memory fields. Full scientific originals and
 the complete candidate pool remain in their existing indexes; this view adds no
 independent database or execution permission.
 

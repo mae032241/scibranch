@@ -696,8 +696,11 @@ def test_worker_stage_rule_keeps_response_deliverables_and_scoped_direction_ques
     job=dict(role='W',step=1,research_strategy_version=3,advisory_scope_version=1)
     stage=c.response_instructions(job)['stage_response']
     for fact in ('preferred candidate and intended use','decisive comparisons with conditions and metrics',
-            'strongest unresolved clue with exact evidence','what would change your next step',
-            "that clue's concrete gap as consultation_question"):
+            'open concerns with exact evidence','what would change your next step',
+            'put the concrete gap in consultation_question','review=scoped A advice',
+            'For whole-package delivery readiness, use decision even with unresolved concerns',
+            'scientific_result and limitations'):
         assert fact in stage
+    assert 'readiness judgment with unresolved concerns' in guidance.ADVISORY_WORKER_FIRST['W']
     assert 'For decision or abandoning a direction' not in stage
     assert 'Before abandoning a direction' in guidance.ADVISORY_WORKER_FIRST['W']

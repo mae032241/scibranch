@@ -404,8 +404,17 @@ def fit_preview(value, *, max_bytes, build=lambda value:value):
     """Fit exact written UTF-8 bytes, including the caller's complete envelope."""
     from . import execution_facts
     candidates=preview_rows(value)
-    return execution_facts.fit_rows(candidates,priority=range(len(candidates)),
+    priority=list(range(len(candidates)))
+    retained=[index for index,(kind,_) in enumerate(candidates) if kind=='retained_negative']
+    order=_negative_priority([candidates[index][1] for index in retained])
+    for position,index in zip(retained,order):priority[position]=retained[index]
+    return execution_facts.fit_rows(candidates,priority=priority,
         build=lambda selected:build(with_preview_rows(value,selected)),max_bytes=max_bytes)
+
+
+def _negative_priority(negatives):
+    """Select active claims before history, newest first within each group."""
+    return sorted(range(len(negatives)),key=lambda index:('superseded_by' in negatives[index],-index))
 
 
 def _negative_identity(row):
@@ -484,7 +493,8 @@ def _carry_negatives(previous, current_clues):
     overflow = max(0, len(carried) - MAX_RETAINED_NEGATIVES)
     prior_omitted=_negative_omissions(previous)
     omitted = prior_omitted + overflow if prior_omitted is not None else None
-    return carried[-MAX_RETAINED_NEGATIVES:], omitted
+    selected=set(_negative_priority(carried)[:MAX_RETAINED_NEGATIVES])
+    return [row for index,row in enumerate(carried) if index in selected], omitted
 
 
 def retain(prior, job, payload, *, source, facts):

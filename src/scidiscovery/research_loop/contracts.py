@@ -470,7 +470,7 @@ def response_instructions(job):
         context=(job.get('worker_fragment_policy') or {}).get('context')
         ordinary_research=response_options(job)['worker_evidence_consultation']
         fields['stage_response']=(STAGE_INTENT_HEADER
-            +'continue=keep working; handoff=new W from research_memory; revise_h=ask H; review=ask A; '
+            +'continue=keep working; handoff=new W from research_memory; revise_h=ask H; review=scoped A advice; '
             +('extract=ask E; ' if ordinary_research else '')
             +'decision=final A before delivery. '
             +('revise_h/review/extract' if ordinary_research else 'revise_h/review')
@@ -479,9 +479,10 @@ def response_instructions(job):
             'Continuation context: '+(context if isinstance(context,str) else json.dumps(context,ensure_ascii=False,separators=(',',':'))
                 if job.get('worker_fragment_policy') else 'unavailable')
             +'.'
-            +(' Decision deliverables: preferred candidate and intended use; decisive comparisons with conditions '
-                'and metrics; strongest unresolved clue with exact evidence and what would change your next step. '
-                'For direction advice, use that clue\'s concrete gap as consultation_question.' if ordinary_research else ''))
+            +(' For whole-package delivery readiness, use decision even with unresolved concerns. Nominate the '
+                'preferred candidate and intended use; give decisive comparisons with conditions and metrics. In '
+                'scientific_result and limitations, cite open concerns with exact evidence and what would change your next step. '
+                'For scoped advice, put the concrete gap in consultation_question.' if ordinary_research else ''))
         from . import worker_research
         if worker_research.applicable(job):
             prefix=f'w{job["step"]:03d}.'

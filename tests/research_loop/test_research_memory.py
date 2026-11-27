@@ -141,6 +141,99 @@ def test_compact_preview_keeps_short_summary_with_all_limits_and_whole_counterev
     assert full['limitations']==original['limitations']
 
 
+def _retained_negative(index, *, historical=False):
+    row=dict(limited_negative=f'Conditional failure {index:03d}',applicability='Only this public split',
+        evidence=[dict(ref='inputs/history/observation.json',relation='opposes',note='Retained observation')],
+        source=dict(source_step=index,source_role='W',
+            original=f'inputs/history/nodes/goal/{index:03d}/scientific-original.json',
+            pointer='/research_memory/clues/0'))
+    if historical:
+        row['superseded_by']=dict(source_step=99,source_role='W',
+            original='inputs/history/nodes/goal/099/scientific-original.json',pointer=f'/research_memory/clues/{index}')
+    return row
+
+
+def _preview_bytes(value):
+    return len((json.dumps(value,ensure_ascii=False,indent=2)+'\n').encode())
+
+
+@pytest.mark.parametrize('selected',[[3],[1,3],[1,2,3],[0,1,2,3]])
+@pytest.mark.parametrize('prior_omitted',[5,None])
+def test_preview_retains_active_then_newest_negatives_in_source_order(selected,prior_omitted):
+    negatives=[_retained_negative(index,historical=index%2==0) for index in range(4)]
+    memory=dict(source={},retained_negatives=negatives,omitted_retained_negatives=prior_omitted)
+    full=research_memory.preview({},memory=memory,source={});before=copy.deepcopy(full)
+    expected=research_memory.with_preview_rows(full,[('retained_negative',negatives[index]) for index in selected])
+    result=research_memory.fit_preview(full,max_bytes=_preview_bytes(expected))
+    assert result==expected
+    assert result['retained_negatives']==[negatives[index] for index in selected]
+    assert result['omitted_retained_negatives']==(prior_omitted+4-len(selected) if prior_omitted is not None else None)
+    assert full==before
+
+
+def test_preview_skips_oversized_active_negative_before_fitting_older_claim():
+    negatives=[_retained_negative(0,historical=True),_retained_negative(1),_retained_negative(2)]
+    negatives[2]['evidence'][0]['note']='Large indivisible authored explanation. '*1000
+    full=research_memory.preview({},memory=dict(source={},retained_negatives=negatives),source={})
+    expected=research_memory.with_preview_rows(full,[('retained_negative',negatives[1])])
+    result=research_memory.fit_preview(full,max_bytes=_preview_bytes(expected))
+    assert result==expected
+    assert result['omitted_retained_negatives']==2
+
+
+def test_negative_preview_priority_preserves_other_field_priorities_and_complete_links():
+    value=selected_memory()
+    value['next_step']=dict(action='Change initialization',reason='The prior failure was conditional')
+    value['clues']=[dict(observed_fact='An authored observation',evidence=value['candidates'][0]['evidence'])]
+    memory=research_memory.project(value,**memory_facts(),source={'original':'inputs/history/memory.json'})
+    memory['retained_negatives']=[_retained_negative(0,historical=True),_retained_negative(1),_retained_negative(2)]
+    full=research_memory.preview(dict(summary='Short result',scientific_result='Long understanding. '*1000,
+        limitations=['Only this public split']),memory=memory,source={})
+    selected=[(kind,row) for kind,row in research_memory.preview_rows(full)
+        if kind not in ('retained_negative','understanding')]
+    selected.append(('retained_negative',memory['retained_negatives'][2]))
+    expected=research_memory.with_preview_rows(full,selected)
+    result=research_memory.fit_preview(full,max_bytes=_preview_bytes(expected))
+    assert result==expected
+    assert result['candidates']==memory['candidates'] and result['clues']==memory['clues']
+    assert result['next_step']==value['next_step'] and result['limitations']==full['limitations']
+    assert result['omitted_understanding']==1 and result['omitted_retained_negatives']==2
+
+
+@pytest.mark.parametrize('prior_omitted',[4,None])
+def test_carry_cap_keeps_all_active_negatives_when_oldest_claim_is_corrected(prior_omitted):
+    negatives=[_retained_negative(index) for index in range(17)]
+    previous=dict(source={},question='Prior question',candidates=[],clues=negatives,diagnostics=[],
+        omitted_retained_negatives=prior_omitted)
+    target={key:negatives[0]['source'][key] for key in ('original','pointer')}
+    correction=dict(observed_fact='The oldest negative was conditional on a corrected implementation',
+        supersedes=target,evidence=negatives[0]['evidence'])
+    source=dict(source_step=18,source_role='W',original='inputs/history/nodes/goal/018/scientific-original.json')
+    before=copy.deepcopy(previous)
+    result=research_memory.retain(dict(candidate_memory=previous),dict(role='W',research_strategy_version=3),
+        dict(research_memory=dict(question='Retain active failures',clues=[correction])),source=source,facts=memory_facts())
+    assert result['diagnostics']==[] and result['retained_negatives']==negatives[1:]
+    assert result['clues']==[dict(correction,source=dict(source,pointer='/research_memory/clues/0'))]
+    assert result['omitted_retained_negatives']==(prior_omitted+1 if prior_omitted is not None else None)
+    assert previous==before
+
+
+@pytest.mark.parametrize('active_count',[0,12,20])
+def test_carry_cap_uses_remaining_slots_for_newest_history_in_source_order(active_count):
+    # Interleaving models corrections of older negatives across later snapshots.
+    negatives=[_retained_negative(index,historical=(index*7)%20>=active_count) for index in range(20)]
+    previous=dict(source={},question='Prior question',candidates=[],clues=[],retained_negatives=negatives,
+        omitted_retained_negatives=3)
+    active=[index for index,row in enumerate(negatives) if 'superseded_by' not in row]
+    historical=[index for index,row in enumerate(negatives) if 'superseded_by' in row]
+    selected=set((list(reversed(active))+list(reversed(historical)))[:16])
+    result=research_memory.retain(dict(candidate_memory=previous),dict(role='W',research_strategy_version=3),
+        dict(research_memory=dict(question='Keep remaining conditional failures')),source={},facts=memory_facts())
+    assert result['retained_negatives']==[row for index,row in enumerate(negatives) if index in selected]
+    assert result['omitted_retained_negatives']==7
+    assert research_memory.expand(research_memory.compact(result))==result
+
+
 def test_preview_derives_optional_summary_with_limits_for_short_successor_and_checkpoint():
     science=dict(scientific_result='The initialization effect remains conditional. '+
         'Further analysis of the retained observations. '*300,
