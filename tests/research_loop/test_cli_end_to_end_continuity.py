@@ -1,6 +1,7 @@
 """End-to-end continuity tests for one-line CLI registration, reuse, memo, and B4 rework gates."""
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 from pathlib import Path
 import sys
@@ -28,6 +29,7 @@ from scidiscovery.research_loop import (
     handoff_state,
     history,
     native,
+    originals,
     protocol,
     research_memory,
 )
@@ -91,6 +93,192 @@ def _seal_w_step(root, step, payload):
         usage=native.usage(root), raw_ref=c.file_ref(record / 'science-output.json'),
     ))
     return c.seal_result(root, step)
+
+
+def _registered_nomination_original(tmp_path, capsys, monkeypatch, *, generation, reference):
+    from scidiscovery.research_loop import local_experiments, worker_execution_bridge as bridge
+
+    root = _prepare_w_instance(tmp_path)
+    job = c.build_job(root, 1, 'W', [])
+    work, _, config_path = _bind_local_config(root, 1, job)
+    experiment = work / 'experiments/baseline'
+    experiment.mkdir(parents=True)
+    script = work / 'code/baseline.py'
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text('from pathlib import Path\nPath("artifacts/model.bin").write_bytes(b"model")\n')
+
+    def local_launch(body, accepted, command, cwd):
+        target = local_experiments.artifact_directory(body, accepted['call_id'])
+        target.mkdir(parents=True, exist_ok=True)
+        link = Path(cwd) / 'artifacts'
+        link.symlink_to(target)
+        return command, cwd, lambda *args: link.unlink(missing_ok=True)
+
+    token = bridge._LOCAL_LAUNCH.set(local_launch)
+    try:
+        assert e.main([
+            '--config', str(config_path), 'run', '--experiment-dir', str(experiment),
+            '--script', str(script), '--declare', 'baseline', '--question', 'Does it work?',
+            '--register', 'artifacts/model.bin',
+        ]) == 0
+        launched = json.loads(capsys.readouterr().out)
+    finally:
+        bridge._LOCAL_LAUNCH.reset(token)
+    assert launched['candidate_ids'] == ['W001-C001/artifacts/model.bin']
+    canonical = f'local-001-{launched["call_id"]}-001'
+    authored = launched['candidate_ids'][0] if reference == 'exact' else reference
+    payload = dict(scientific_result='Baseline produced.', limitations=['One case.'],
+        stage_intent='decision', candidate_nominations=dict(
+            representatives=[dict(mechanism_ref='w001.baseline', candidate=authored, reason='Baseline')],
+            extras=[], gaps=[]))
+
+    # Freeze historical formats at their first publication, never by migrating
+    # or rewriting an existing sealed original. This is the 2b909466 string
+    # resolver: only prior candidates, with no current-call candidate lookup.
+    def legacy_resolve(root, job, declaration, *, source=None, **options):
+        value = deepcopy(declaration)
+        for kind in ('representatives', 'extras'):
+            for row in value[kind]:
+                try:
+                    row['candidate'] = candidate_refs.resolve_reference(root, job, row['candidate'], source=source)
+                except ValueError:
+                    row['candidate'] = None
+        return value
+
+    prepare_node = accepted_prefix.prepare_node
+
+    def historical_prepare(root, job, value, seal, **options):
+        # The publisher binds the complete prepared seal. Historical producers
+        # omitted these fields before preparation as well as first publication.
+        seal.pop('candidate_reference_version', None)
+        seal.pop('result_sha256', None)
+        return prepare_node(root, job, value, seal, **options)
+
+    with monkeypatch.context() as legacy:
+        if generation == '2b909466':
+            legacy.setattr(candidate_nominations, 'resolve', legacy_resolve)
+        if generation != 'current':
+            legacy.setattr(accepted_prefix, 'prepare_node', historical_prepare)
+        _seal_w_step(root, 1, payload)
+    return root, work, authored, canonical
+
+
+@pytest.mark.parametrize('generation', ['2b909466', '15a28765', 'current'])
+@pytest.mark.parametrize('reference', ['exact', 'W001-C001', 'C001'])
+def test_same_w_nomination_seal_survives_both_validation_entrypoints_and_successor(
+        tmp_path, capsys, monkeypatch, execution_registry, fixed_code, generation, reference):
+    # fixed_code owns synthetic Git pins only while this fixture is active;
+    # these originals are not claims of valid cross-process Git persistence.
+    root, work, authored, canonical = _registered_nomination_original(
+        tmp_path, capsys, monkeypatch, generation=generation, reference=reference)
+    source = originals.node(root, 1)
+    assert not source.inherited
+    seal_path = originals.source_record(source, 'result-identity.json')
+    seal = c.read(seal_path)
+    result_path = originals.resolve_ref(source, seal['result_ref'])
+    raw_path = originals.resolve_ref(source, seal['raw_ref'])
+    result = c.read(result_path)
+    expected = (authored if reference == 'C001' else None) if generation == '2b909466' else canonical
+    assert result['candidate_nominations']['representatives'][0]['candidate'] == expected
+    assert c.read(raw_path)['candidate_nominations']['representatives'][0]['candidate'] == authored
+    if generation == 'current':
+        assert seal['candidate_reference_version'] == 2
+        assert isinstance(seal['result_sha256'], str)
+    else:
+        assert 'candidate_reference_version' not in seal
+        assert 'result_sha256' not in seal
+    saved = {path: path.read_bytes() for path in (seal_path, result_path, raw_path)}
+
+    assert c.validate(work) == result
+    assert c.validate_original(source) == result
+    successor = c.build_job(root, 2, 'W', [1])
+    assert successor['step'] == 2
+    assert c.validate(work) == result
+    assert c.validate_original(source) == result
+    assert all(path.read_bytes() == contents for path, contents in saved.items())
+
+    # Same-length semantic corruption must fail author/envelope checks rather
+    # than being hidden behind the seal's ordinary byte-count comparison.
+    corrupted = deepcopy(result)
+    corrupted['candidate_nominations']['representatives'][0]['reason'] = 'Tampered'
+    c.write(result_path, corrupted)
+    assert result_path.stat().st_size == seal['result_ref']['size_bytes']
+    for validate in (lambda: c.validate(work), lambda: c.validate_original(source)):
+        with pytest.raises(ValueError, match='Result envelope differs from author science|Sealed result envelope changed'):
+            validate()
+
+    # A new handoff operation must refuse a corrupted choice before using it.
+    # Restore every other field so rejection cannot depend on the reason edit.
+    corrupted_choice = deepcopy(result)
+    corrupted_choice['candidate_nominations']['representatives'][0]['candidate'] = (
+        'C9' if expected is None else expected[:-1] + '9')
+    c.write(result_path, corrupted_choice)
+    assert result_path.stat().st_size == seal['result_ref']['size_bytes']
+    assert handoff_state.current(root) is None
+    with handoff_state.scope(root):
+        with pytest.raises(ValueError, match='Result envelope differs from author science|Sealed result envelope changed'):
+            handoff_state.source_facts(root, 1, head=accepted_budget.read(root))
+
+    if generation == 'current':
+        # A revision-marked current seal must never accept the older null/bare
+        # interpretation. JSON whitespace preserves its exact saved byte count.
+        downgraded = deepcopy(result)
+        downgraded['candidate_nominations']['representatives'][0]['candidate'] = (
+            authored if reference == 'C001' else None)
+        c.write(result_path, downgraded)
+        changed = result_path.read_bytes()
+        result_path.write_bytes(changed + b' ' * (seal['result_ref']['size_bytes'] - len(changed)))
+        assert result_path.stat().st_size == seal['result_ref']['size_bytes']
+        for validate in (lambda: c.validate(work), lambda: c.validate_original(source)):
+            with pytest.raises(ValueError, match='Result envelope differs from author science|Sealed result envelope changed'):
+                validate()
+
+
+def test_equal_size_historical_nomination_generations_require_a_complete_projection():
+    import hashlib
+
+    prior = 'local-001-0001-' + 'a' * 32 + '-001'
+    call_id = '0001-' + 'b' * 32
+    current = f'local-002-{call_id}-001'
+    job = dict(step=2, role='W', worker_view_version=1, direct_refs=[],
+        history=dict(candidate_references={prior: 'W001-C001/artifacts/model.bin'}))
+    call = dict(call_id=call_id, scope=dict(step=2, role='W'), status='known_success',
+        result_protocol=e.LOCAL_RESULT_PROTOCOL, completed=dict(retention='archived'),
+        outputs=[dict(name='model.bin')], execution=dict(result=dict(status='available',
+            metrics=[], outputs=[dict(path='artifacts/model.bin')],
+            candidates=[dict(artifact='artifacts/model.bin')])))
+    facts = dict(job=job, observation=dict(managed_calls=[call]))
+    original = dict(candidate_nominations=dict(representatives=[], gaps=[], extras=[
+        dict(candidate=reference, reason='Compare') for reference in (
+            'W001-C001/artifacts/model.bin', 'W002-C001/artifacts/model.bin', 'C001')]))
+    payloads = [candidate_refs.control_payload(job, original, source_facts=facts, version=version)
+        for version in (1, 2)]
+    choices = [[row['candidate'] for row in payload['candidate_nominations']['extras']]
+        for payload in payloads]
+    assert choices == [[prior, None, prior], [prior, current, None]]
+    old, new = [c.result_projection(job, payload) for payload in payloads]
+    size = len(c._projection_bytes(old))
+    assert old != new and size == len(c._projection_bytes(new))
+    seal = dict(result_ref=dict(size_bytes=size))  # Neither revision nor nominations snapshot.
+
+    for saved, payload in zip((old, new), payloads):
+        assert c._sealed_control(job, original, seal, saved, source_facts=facts) == payload
+
+    # A size-preserving splice of recognized candidates is neither complete
+    # historical interpretation and cannot bind W2's exact reference to W1.
+    spliced = deepcopy(new)
+    spliced['candidate_nominations']['extras'][1]['candidate'] = prior
+    assert len(c._projection_bytes(spliced)) == size
+    with pytest.raises(ValueError, match='Result envelope differs from author science'):
+        c._sealed_control(job, original, seal, spliced, source_facts=facts)
+
+    # Marked publications select only the current whole interpretation, even
+    # when an old projection has exactly the same byte count and valid choices.
+    marked = dict(seal, candidate_reference_version=2,
+        result_sha256=hashlib.sha256(c._projection_bytes(new)).hexdigest())
+    assert c._sealed_control(job, original, marked, new, source_facts=facts) == payloads[1]
+    with pytest.raises(ValueError, match='Result envelope differs from author science'):
+        c._sealed_control(job, original, marked, old, source_facts=facts)
 
 
 def test_golden_one_line_register_nominate_memo_cross_step_reuse_and_final_a_and_anticollision(

@@ -339,29 +339,37 @@ def _resolve_short_handle(identity, mapping):
     return hits[0] if len(hits) == 1 else None
 
 
-def resolve_reference(root, job, identity, *, source=None):
+def resolve_reference(root, job, identity, *, source=None, version=2):
+    if type(version) is not int or version not in (1,2):
+        raise ValueError('Unsupported candidate reference version')
     if identity is not None and not isinstance(identity,str):
         raise ValueError('Candidate reference must name one exact scientific object')
     if job.get('worker_view_version')!=1:return identity
+    def retained_identity(*,allow_short=True):
+        from . import accepted_prefix
+        value=accepted_prefix.candidate(root,accepted_prefix.for_job(job),identity,
+            allow_short=allow_short,short_first=version==1)['observation']['id']
+        return original_id(source.origin_identity,value) if source is not None and source.inherited else value
     stopped=stopped_reference(job,identity)
     if stopped is not None:
         if identity!=stopped['reference']:raise ValueError('Use the listed scientific candidate reference')
         return stopped['candidate_id']
     if short_handle(identity) is not None and root is not None and 'prefix' in job.get('history', {}):
         from . import accepted_prefix
+        if version >= 2:
+            try:
+                return retained_identity(allow_short=False)
+            except FileNotFoundError:
+                pass
+            except ValueError as error:
+                if str(error)!='Candidate reference is outside this frozen scientific task':raise
+            mapping = for_job(job)
+            inverse = {ref: canonical for canonical, ref in mapping.items()}
+            if len(inverse) == len(mapping) and identity in inverse:
+                return inverse[identity]
+        short = _resolve_short_handle(identity, for_job(job))
         try:
-            return accepted_prefix.candidate(root,accepted_prefix.for_job(job),identity,allow_short=False)['observation']['id']
-        except FileNotFoundError:
-            pass
-        except ValueError as error:
-            if str(error)!='Candidate reference is outside this frozen scientific task':raise
-        mapping = for_job(job)
-        inverse = {ref: canonical for canonical, ref in mapping.items()}
-        if len(inverse) == len(mapping) and identity in inverse:
-            return inverse[identity]
-        short = _resolve_short_handle(identity, mapping)
-        try:
-            retained=accepted_prefix.candidate(root,accepted_prefix.for_job(job),identity)['observation']['id']
+            retained=retained_identity()
         except FileNotFoundError:
             retained=None
         except ValueError as error:
@@ -375,7 +383,7 @@ def resolve_reference(root, job, identity, *, source=None):
         return identity
     if root is not None and isinstance(identity,str) and 'prefix' in job.get('history',{}):
         from . import accepted_prefix
-        try:return accepted_prefix.candidate(root,accepted_prefix.for_job(job),identity)['observation']['id']
+        try:return retained_identity()
         except FileNotFoundError:
             short = _resolve_short_handle(identity, for_job(job))
             if short is not None:
@@ -403,16 +411,18 @@ def resolve_reference(root, job, identity, *, source=None):
     return identity
 
 
-def control_payload(job, payload, *, root=None, source=None, inventory=None, source_facts=None):
+def control_payload(job, payload, *, root=None, source=None, inventory=None, source_facts=None, version=2):
     """Resolve only structured author choices; preserve the original return bytes."""
+    if type(version) is not int or version not in (1,2):
+        raise ValueError('Unsupported candidate reference version')
     if job.get('worker_view_version')!=1:return payload
     def resolve(identity):
-        try:return resolve_reference(root,job,identity,source=source)
+        try:return resolve_reference(root,job,identity,source=source,version=version)
         except ValueError:return identity  # Unused scientific advice cannot veto its original.
     value=copy.deepcopy(payload)
     if job['role']=='W' and 'candidate_nominations' in value:
         from . import candidate_nominations
-        value['candidate_nominations']=candidate_nominations.resolve(root,job,value['candidate_nominations'],source=source,inventory=inventory,source_facts=source_facts)
+        value['candidate_nominations']=candidate_nominations.resolve(root,job,value['candidate_nominations'],source=source,inventory=inventory,source_facts=source_facts,version=version)
     if 'candidate_recommendation' in value:value['candidate_recommendation']=resolve(value['candidate_recommendation'])
     if root is not None and isinstance(value.get('candidate_recommendation'),str) and re.fullmatch(r'[HWAE]\d{3,}-I\d{3,}',value['candidate_recommendation']):
         from . import history

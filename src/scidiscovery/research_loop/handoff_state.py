@@ -104,6 +104,7 @@ def sealed_facts(root, step, *, base=None, owner=None, known=None):
         job = known['job'] if known is not None and 'job' in known else originals.source_job(owner)
         seal_path = originals.source_record(owner, 'result-identity.json')
         seal = known['seal'] if known is not None and 'seal' in known else c.read(seal_path)
+        c._candidate_reference_version(seal)
         if seal['job_ref'] != dict(path=str(Path(owner.original_root) / f'jobs/{step:03d}.json')):
             raise ValueError('Source seal changed its exact original job')
         raw = Path(seal['raw_ref']['path'])
@@ -237,22 +238,42 @@ def _source_input_mapping(facts, *, head):
 def source_facts_from_sealed(root, facts, *, head, resolve_choices=True):
     """Complete the owner's existing sealed facts without reopening metadata."""
     from . import contracts as c, candidate_refs
+    c._candidate_reference_version(facts['seal'])
     facts['accepted_head'] = head
     if 'payload' not in facts:
         original = c.read_scientific_source(facts['raw_path'])
         facts.update(payload=original['payload'], raw_text=original['raw_text'])
     if resolve_choices and 'control' not in facts:
         job, payload, owner = facts['job'], facts['payload'], facts['owner']
-        nominations = payload.get('candidate_nominations')
-        has_choices = isinstance(nominations, dict) and any(
-            isinstance(row, dict) and isinstance(row.get('candidate'), (dict, str))
-            for field in ('representatives', 'extras')
-            for row in (nominations.get(field, []) if isinstance(nominations.get(field, []), list) else []))
-        if has_choices or owner.inherited:
+        choices=[field for field in ('candidate_nominations','candidate_recommendation') if payload.get(field) is not None]
+        if owner.inherited:
             _observation_facts(facts)
         with loading():
-            control = candidate_refs.control_payload(job, payload, root=root,
-                source=owner if owner.inherited else None, source_facts=facts)
+            # Acceptance freezes the interpreted choices. Replaying raw author
+            # aliases under a newer resolver would change the accepted science.
+            import copy
+            control=copy.deepcopy(payload)
+            if choices:
+                from . import originals
+                if 'result' not in facts:
+                    import json
+                    data=originals.resolve_ref(owner,facts['seal']['result_ref']).read_bytes()
+                    c._verify_result_binding(facts['seal'],data)
+                    facts['result']=json.loads(data)
+                if c._candidate_reference_version(facts['seal']) is None:
+                    resolution_job=c._candidate_resolution_job(job,owner,prefix=head['prefix'])
+                    resolution_facts=dict(facts,job=resolution_job)
+                    if job['role']=='W':_observation_facts(resolution_facts)
+                    snapshot=None
+                    reference=(facts['seal'].get('breadth_snapshot')
+                        if job['role']=='W' and payload.get('candidate_nominations') is not None else None)
+                    if reference is not None:
+                        snapshot=c.read(originals.resolve_ref(owner,reference))
+                    c._sealed_control(resolution_job,payload,facts['seal'],facts['result'],
+                        root=root,source=owner,source_facts=resolution_facts,snapshot=snapshot)
+                for field in choices:
+                    if field in facts['result']:control[field]=copy.deepcopy(facts['result'][field])
+                    else:control.pop(field,None)
             projected_job = job
             if owner.inherited:
                 mapping = _source_input_mapping(facts, head=head)

@@ -115,14 +115,14 @@ def test_inherited_nomination_rejects_different_source_task(tmp_path,monkeypatch
 def test_nomination_string_reference_receives_current_typed_source(tmp_path,monkeypatch):
     child,source,job,_,_=frozen_source(tmp_path,monkeypatch)
     resolved=[]
-    def resolve(root,task,candidate,*,source=None):
-        resolved.append((root,task,candidate,source))
+    def resolve(root,task,candidate,*,source=None,version):
+        resolved.append((root,task,candidate,source,version))
         return 'exact-original-candidate'
     monkeypatch.setattr(candidate_refs,'resolve_reference',resolve)
     value=candidate_refs.control_payload(job,dict(candidate_nominations=declaration('H001-C001')),
         root=child,source=source)
     assert value['candidate_nominations']['representatives'][0]['candidate']=='exact-original-candidate'
-    assert resolved==[(child,job,'H001-C001',source)]
+    assert resolved==[(child,job,'H001-C001',source,2)]
 
 
 @pytest.mark.parametrize('sealed',[False,True])

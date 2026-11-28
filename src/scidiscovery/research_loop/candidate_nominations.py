@@ -61,8 +61,10 @@ def applicable(job):
     return job['role']=='W' and bool(job.get('candidate_nomination_mechanisms'))
 
 
-def resolve(root, job, declaration, *, source=None, inventory=None, source_facts=None):
+def resolve(root, job, declaration, *, source=None, inventory=None, source_facts=None, version=2):
     """Resolve only the declared candidate slots, preserving unresolvable advice."""
+    if type(version) is not int or version not in (1,2):
+        raise ValueError('Unsupported candidate reference version')
     if not isinstance(declaration,dict):return copy.deepcopy(declaration)
     from . import candidate_refs, generic_results, handoff_state, originals
     value=copy.deepcopy(declaration);current=None;retained=None;current_exact=None;current_short=None
@@ -123,7 +125,7 @@ def resolve(root, job, declaration, *, source=None, inventory=None, source_facts
         if not isinstance(row,dict):continue
         candidate=row.get('candidate')
         if isinstance(candidate,str):
-            if (root is not None or source is not None and source.inherited
+            if version >= 2 and (root is not None or source is not None and source.inherited
                     or source_facts is not None or inventory is not None):
                 load_current(require_inventory=False)
                 if candidate in current_exact:
@@ -133,7 +135,7 @@ def resolve(root, job, declaration, *, source=None, inventory=None, source_facts
                 if short is not None and short in current_short:
                     hits=list(dict.fromkeys(current_short[short]))
                     try:
-                        prior=candidate_refs.resolve_reference(root,job,candidate,source=source)
+                        prior=candidate_refs.resolve_reference(root,job,candidate,source=source,version=version)
                     except ValueError:
                         # Ambiguity or unavailability in prior prefix cannot silently
                         # resolve a colliding short handle to one producer.
@@ -152,7 +154,7 @@ def resolve(root, job, declaration, *, source=None, inventory=None, source_facts
                         hits.append(prior)
                     row['candidate']=hits[0] if len(hits)==1 else None
                     continue
-            try:row['candidate']=candidate_refs.resolve_reference(root,job,candidate,source=source)
+            try:row['candidate']=candidate_refs.resolve_reference(root,job,candidate,source=source,version=version)
             except ValueError:row['candidate']=None
         elif (isinstance(candidate,dict) and all(isinstance(candidate.get(key),str) for key in ('call_id','artifact'))
                 and (root is not None or source is not None and source.inherited)):

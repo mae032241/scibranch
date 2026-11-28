@@ -255,16 +255,18 @@ def _key_file(base, value):
     return Path(base).joinpath(*[encoded[index:index+100] for index in range(0,len(encoded),100)])/'value.json'
 
 
-def candidate(root, prefix, identity, *, allow_short=True):
+def candidate(root, prefix, identity, *, allow_short=True, short_first=False):
     """Read one exact accepted candidate and its saved material binding."""
     from . import accepted_budget,accepted_search,contracts as c
     from . import candidate_refs
-    alias=_key_file(Path(root)/MEMBERS/_view_key(prefix)/'candidate-aliases',identity)
-    resolved=c.read(c.regular(alias))['candidate_id'] if alias.exists() else identity
-    row=accepted_budget.search_row(root,accepted_search.key('candidate',resolved))
-    if row is not None:
-        member(root,prefix,row['first_step'],origin=row.get('origin_identity'))
+    def exact():
+        alias=_key_file(Path(root)/MEMBERS/_view_key(prefix)/'candidate-aliases',identity)
+        resolved=c.read(c.regular(alias))['candidate_id'] if alias.exists() else identity
+        row=accepted_budget.search_row(root,accepted_search.key('candidate',resolved))
+        if row is not None:
+            member(root,prefix,row['first_step'],origin=row.get('origin_identity'))
         return row
+    if not short_first and (row:=exact()) is not None:return row
     short = candidate_refs.short_handle(identity) if allow_short else None
     if short is not None:
         coverage=Path(root)/MEMBERS/_view_key(prefix)/'candidate-short-alias-version.json'
@@ -290,6 +292,7 @@ def candidate(root, prefix, identity, *, allow_short=True):
             raise candidate_refs.UnresolvedCandidateReference('Candidate reference is ambiguous')
         if matches:
             return matches[0]
+    if short_first and (row:=exact()) is not None:return row
     raise ValueError('Candidate reference is outside this frozen scientific task')
 
 
