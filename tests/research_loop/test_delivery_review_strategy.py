@@ -103,6 +103,168 @@ def current_instance(tmp_path):
     return instance(tmp_path,strategy=3)
 
 
+def gated_instance(tmp_path):
+    return instance(tmp_path,strategy=3,delivery_review_policy=dict(rework_enabled=True))
+
+
+@pytest.mark.parametrize('extra',[{},dict(role='H'),dict(role='A'),dict(role='E'),
+    dict(role='A',formal_review=dict(request='frozen-independent-review')),
+    dict(role='A',final_only=True)])
+def test_enabled_policy_rejects_missing_or_null_state_in_every_local_task_scope(extra):
+    job=dict(dict(step=1,role='W',research_strategy_version=3,direct_refs=[]),**extra)
+    selected=delivery_review.policy(dict(rework_enabled=True))
+    for original in (job,dict(job,delivery_review_state=None)):
+        with pytest.raises(ValueError,match='requires its immutable state'):
+            delivery_review.validate_state_parent(original,sources={},selected=selected)
+        for legacy_policy in (None,delivery_review.policy()):
+            delivery_review.validate_state_parent(original,sources={},selected=legacy_policy)
+
+
+def test_enabled_built_job_cannot_drop_state_at_real_input_validation(tmp_path):
+    root=gated_instance(tmp_path)
+    job=c.build_job(root,1,'W',[])
+    assert job['delivery_review_state']['resume_research_used']==0
+    stripped=dict(job);stripped.pop('delivery_review_state')
+    selected=c.settings(root)
+    with pytest.raises(ValueError,match='requires its immutable state'):
+        c.load_validated_input_facts(root,c.workspace(root,1),stripped,base=selected,
+            policy=selected,head=accepted_budget.read(root))
+
+
+@pytest.mark.parametrize('selected',[None,{},dict(rework_enabled=False)])
+def test_disabled_rework_gate_keeps_ordinary_task_and_all_original_review_choices(tmp_path,monkeypatch,selected):
+    root=instance(tmp_path,strategy=3,delivery_review_policy=selected);chain(root)
+    snapshot=budget._snapshot
+    monkeypatch.setattr(budget,'_snapshot',lambda *args,**kwargs:
+        dict(snapshot(*args,**kwargs),seconds_remaining=1.))
+    job=review(root)
+    assert 'delivery_review_state' not in job
+    assert 'delivery_review_state' not in c.read_job(root/'jobs/002.json')
+    assert c.result_schema('A',**c.response_options(job))['properties']['next_action']['enum']==[
+        'deliver','finish','resume_research','continue_w']
+    result=dict(next_action='resume_research',decision_request=REQUEST)
+    assert controller._route(root,3,'A',result,job,1,2).role=='W'
+
+
+@pytest.mark.parametrize('remaining,total,closed',[(899.,3600.,True),(900.,3600.,False),
+    (1499.,10000.,True),(1500.,10000.,False)])
+def test_frozen_rework_window_closes_both_actions_and_replays_without_clock_read(
+        tmp_path,monkeypatch,remaining,total,closed):
+    from scidiscovery.research_loop import decision
+    root=gated_instance(tmp_path);chain(root)
+    snapshot=budget._snapshot
+    monkeypatch.setattr(budget,'_snapshot',lambda *args,**kwargs:
+        dict(snapshot(*args,**kwargs),seconds_remaining=remaining,max_seconds=total))
+    job=review(root)
+    window=job['delivery_review_state']['window']
+    assert window==dict(seconds_remaining=remaining,total_seconds=total,rework_seconds=max(900.,.15*total))
+    choices=c.result_schema('A',**c.response_options(job))['properties']['next_action']['enum']
+    assert ('resume_research' not in choices)==closed
+    assert ('continue_w' not in choices)==closed
+    from scidiscovery.research_loop import budget_notice
+    notice=budget_notice.closeout_notice(job,{},dimension='time',target_reached=False,
+        shared_reached=False,delivery_rework_closed=closed)
+    if closed:
+        assert 'exact deliver or reject all with finish' in notice['text']
+        assert 'resume_research' not in notice['text']
+    else:
+        assert notice is None
+    raw=(root/'jobs/003.json').read_bytes()
+    monkeypatch.setattr(budget,'_snapshot',lambda *args,**kwargs:pytest.fail('Frozen job replay must not resample time'))
+    assert review(root)==job and (root/'jobs/003.json').read_bytes()==raw
+    for action in ('continue_w','resume_research'):
+        if closed:
+            with pytest.raises(OutputRepairRequired,match='deliver or finish'):
+                decision.require_request(job,dict(next_action=action,decision_request=REQUEST,scientific_result='A retained gap.'))
+            with pytest.raises(ValueError,match='rework is closed'):
+                controller._route(root,3,'A',dict(next_action=action),job,1,2)
+
+
+def test_resume_research_count_survives_ordinary_w_and_caps_both_returns(tmp_path):
+    root=gated_instance(tmp_path);chain(root)
+    for source,step,used in ((2,3,0),(4,5,1),(6,7,2)):
+        job=review(root,step=step,source=source,parents=[1,source])
+        state=job['delivery_review_state']
+        assert state['lineage_known'] and state['resume_research_used']==used
+        choices=c.result_schema('A',**c.response_options(job))['properties']['next_action']['enum']
+        if used==2:
+            assert choices==['deliver','finish']
+            return
+        publish(root,job,action='resume_research',request=copy.deepcopy(REQUEST))
+        route=controller._route(root,step,'A',handoff_state.read_sealed(root,step),job,1,source)
+        controller._save_route(root,step,route,resumed=None)
+        recovered=controller._saved_route(root,first_step=1,resumed=None,head=accepted_budget.read(root))
+        assert recovered['route']['role']=='W'
+        worker=c.build_job(root,step+1,'W',list(route.parents),instruction=route.instruction)
+        assert worker['delivery_review_state']['resume_research_used']==used+1
+        finish(root,step+1,'W',list(route.parents),stage_intent='decision')
+
+
+def test_unknown_lineage_retains_known_counter_lower_bound_without_inventing_exhaustion():
+    selected=delivery_review.policy(dict(rework_enabled=True))
+    ancestor=dict(step=1,role='W',research_strategy_version=3,direct_refs=[])
+    ancestor['delivery_review_state']=delivery_review.freeze_state(ancestor,sources={},selected=selected,
+        limits=dict(max_seconds=3600,seconds_remaining=3600))
+    ancestor['delivery_review_state']['resume_research_used']=1
+    job=dict(step=4,role='A',research_strategy_version=3,direct_refs=[dict(path='inputs/parents/001/conclusion.json')],
+        evidence_return=delivery_review.make('delivery_review',1,0))
+    sources={1:dict(job=ancestor,payload=dict(stage_intent='decision'))}
+    job['delivery_review_state']=delivery_review.freeze_state(job,sources=sources,selected=selected,
+        limits=dict(max_seconds=3600,seconds_remaining=3000))
+    assert job['delivery_review_state']['lineage_known'] is False
+    assert job['delivery_review_state']['resume_research_used']==1
+    assert delivery_review.rework_reason(job) is None
+    delivery_review.validate_state_parent(job,sources=sources,selected=selected)
+    job['delivery_review_state']['resume_research_used']=0
+    with pytest.raises(ValueError,match='parent lineage'):
+        delivery_review.validate_state_parent(job,sources=sources,selected=selected)
+
+
+def test_rework_admission_is_rechecked_only_for_fresh_w_not_accepted_work_or_handoff(tmp_path,monkeypatch):
+    root=gated_instance(tmp_path);chain(root)
+    assessor=review(root);publish(root,assessor,action='resume_research',request=copy.deepcopy(REQUEST))
+    route=controller._route(root,3,'A',handoff_state.read_sealed(root,3),assessor,1,2)
+    worker=c.build_job(root,4,'W',list(route.parents),instruction=route.instruction)
+    anchor=budget.accept_node(root,worker)
+    intent=dict(task_ref=c.record_ref(root/'jobs/004.json'),budget_slice=anchor)
+    record=c.host_record(c.workspace(root,4))
+    c.write(record/'native-intent.json',intent)
+    accepted_budget.accept_native(root,4,record,intent)
+    snapshot=budget._snapshot
+    monkeypatch.setattr(budget,'_snapshot',lambda *args,**kwargs:
+        dict(snapshot(*args,**kwargs),seconds_remaining=899.))
+    assert budget.node_admission(root,worker)=='delivery_review_rework_window'
+    assert budget.node_admission(root,worker,intent=intent) is None
+    with pytest.raises(budget.NodeBudgetUnavailable,match='delivery_review_rework_window'):
+        budget.accept_node(root,worker)
+    # An already accepted W can finish and hand its context off under the
+    # ordinary research wall; this is not another A-authorized return.
+    finish(root,4,'W',list(route.parents),stage_intent='handoff',preserve_native_intent=True)
+    following=controller._route(root,4,'W',handoff_state.read_sealed(root,4),worker,1,2)
+    next_worker=c.build_job(root,5,'W',list(following.parents),instruction=following.instruction)
+    assert 'rework_window_seconds' not in next_worker['delivery_review_state']
+    assert budget.node_admission(root,next_worker) is None
+
+
+@pytest.mark.parametrize('action',['continue_w','resume_research'])
+def test_crossing_window_after_accepted_a_uses_protected_final_without_new_w(tmp_path,monkeypatch,action):
+    root=gated_instance(tmp_path);chain(root)
+    job=review(root);publish(root,job,action=action,request=copy.deepcopy(REQUEST))
+    snapshot=budget.snapshot
+    monkeypatch.setattr(budget,'snapshot',lambda *args,**kwargs:
+        dict(snapshot(*args,**kwargs),seconds_remaining=899.))
+    calls=[]
+    def conclude(root,step,**kwargs):
+        final=c.read_job(root/'jobs'/f'{step:03d}.json')
+        assert final['role']=='A' and final['final_only']
+        calls.append(step);publish(root,final,action='finish')
+    monkeypatch.setattr(controller,'_native_call',conclude)
+    result=controller.run(root)
+    assert result['reason']=='scientific_delivery_declined'
+    assert calls==[4] and c.read(root/'jobs/004.json')['role']=='A'
+    assert not (root/'jobs/005.json').exists()
+
+
 def review(root,step=3,source=2,used=0,parents=None):
     return c.build_job(root,step,'A',parents or [1,source],
         evidence_return=delivery_review.make('delivery_review',source,used))

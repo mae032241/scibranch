@@ -74,6 +74,14 @@ def require_settings_format(settings):
             or not isinstance(policy, dict) or set(policy) != {'version'}
             or type(policy['version']) is not int or policy['version'] != 1):
         raise UnsupportedProtocol('Instance budget policy')
+    if 'delivery_review_policy' in settings:
+        from . import delivery_review
+        try:
+            review = delivery_review.policy(settings['delivery_review_policy'])
+        except (TypeError, ValueError) as error:
+            raise UnsupportedProtocol('Instance delivery review policy') from error
+        if review != settings['delivery_review_policy']:
+            raise UnsupportedProtocol('Instance delivery review policy')
     return settings
 
 

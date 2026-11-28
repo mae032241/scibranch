@@ -29,6 +29,136 @@ max_steps = 8
     return path
 
 
+@pytest.mark.parametrize('entrypoint', ['toml', 'structured', 'controller'])
+def test_new_instances_leave_delivery_rework_disabled_by_default(tmp_path, entrypoint):
+    from scidiscovery.research_loop import controller
+    path = declaration(tmp_path)
+    if entrypoint == 'toml':
+        settings = research_config.prepare(path, validate_only=True)
+    elif entrypoint == 'controller':
+        settings = controller.prepare(**research_config.normalize(research_config.load(path)),
+            validate_only=True)
+    else:
+        settings = research_config.prepare(**research_config.load(path), validate_only=True)
+    assert 'delivery_review_policy' not in settings
+    assert not (tmp_path / 'instance').exists()
+
+
+@pytest.mark.parametrize('body,enabled', [('', False), ('rework_enabled = false\n', False),
+    ('rework_enabled = true\n', True)])
+def test_delivery_rework_requires_explicit_opt_in_and_freezes_default_limits(tmp_path, body, enabled):
+    settings = research_config.prepare(declaration(tmp_path,
+        '\n[policies.delivery_review]\n' + body), validate_only=True)
+    assert settings['delivery_review_policy'] == dict(version=1, rework_enabled=enabled,
+        min_rework_seconds=900., rework_fraction=.15, max_resume_research=2)
+
+
+def test_delivery_review_limits_roundtrip_and_pending_revision(tmp_path):
+    from scidiscovery.research_loop import configuration_updates
+    path = declaration(tmp_path, '\n[policies.delivery_review]\n'
+        'rework_enabled = true\nmin_rework_seconds = 120\nrework_fraction = 0.2\nmax_resume_research = 3\n')
+    declared = dict(version=1, rework_enabled=True, min_rework_seconds=120, rework_fraction=.2,
+        max_resume_research=3)
+    frozen = research_config.prepare(path)
+    root = tmp_path / 'instance'
+    original = (root / 'settings.json').read_bytes()
+    assert frozen['delivery_review_policy'] == declared
+    document = research_config.to_document(root)
+    assert document['policies']['delivery_review'] == declared
+    assert research_config.from_document(document, base=tmp_path)['delivery_review_policy'] == declared
+    document['policies']['delivery_review']['max_resume_research'] = 1
+    configuration_updates.submit(root, document, expected_revision=0)
+    assert configuration_updates.editable(root)['delivery_review_policy'] == dict(declared,
+        max_resume_research=1)
+    assert c.settings(root)['delivery_review_policy'] == declared
+    assert (root / 'settings.json').read_bytes() == original
+
+
+@pytest.mark.parametrize('value', [
+    'min_rework_seconds = -1', 'min_rework_seconds = true',
+    'min_rework_seconds = inf', 'rework_fraction = -0.1',
+    'rework_fraction = 1.1', 'rework_fraction = true',
+    'max_resume_research = -1', 'max_resume_research = 1.5',
+    'max_resume_research = true', 'unknown = 1', 'version = 2',
+])
+def test_invalid_delivery_review_limits_reject_before_creation(tmp_path, value):
+    path = declaration(tmp_path, '\n[policies.delivery_review]\nrework_enabled = true\n' + value + '\n')
+    with pytest.raises(ValueError):
+        research_config.prepare(path)
+    assert not (tmp_path / 'instance').exists()
+
+
+@pytest.mark.parametrize('value', ['1', '"true"', '[]'])
+def test_delivery_rework_opt_in_must_be_boolean(tmp_path, value):
+    path = declaration(tmp_path, '\n[policies.delivery_review]\nrework_enabled = ' + value + '\n')
+    with pytest.raises(ValueError, match='delivery review policy'):
+        research_config.prepare(path, validate_only=True)
+
+
+@pytest.mark.parametrize('field', ['min_rework_seconds = 900', 'rework_fraction = 0.15',
+    'max_resume_research = 2'])
+def test_delivery_review_thresholds_require_explicit_rework_selection(tmp_path, field):
+    path = declaration(tmp_path, '\n[policies.delivery_review]\n' + field + '\n')
+    with pytest.raises(ValueError, match='thresholds require explicit rework_enabled'):
+        research_config.prepare(path, validate_only=True)
+    path.write_text(path.read_text() + 'rework_enabled = false\n')
+    assert research_config.prepare(path, validate_only=True)['delivery_review_policy']['rework_enabled'] is False
+
+
+@pytest.mark.parametrize('policy', [None, True, [], 'default'])
+def test_delivery_review_declaration_requires_a_policy_table(tmp_path, policy):
+    document = research_config.read_declaration(declaration(tmp_path))
+    document['policies'] = dict(delivery_review=policy)
+    with pytest.raises(ValueError, match='policies.delivery_review must be a table'):
+        research_config.from_document(document, base=tmp_path)
+
+
+@pytest.mark.parametrize('change', ['partial', 'invalid', 'null'])
+def test_frozen_delivery_review_settings_require_complete_valid_policy(tmp_path, change):
+    settings = research_config.prepare(declaration(tmp_path,
+        '\n[policies.delivery_review]\nrework_enabled = true\n'), validate_only=True)
+    if change == 'partial':
+        settings['delivery_review_policy'].pop('rework_fraction')
+    elif change == 'invalid':
+        settings['delivery_review_policy']['max_resume_research'] = True
+    else:
+        settings['delivery_review_policy'] = None
+    with pytest.raises(protocol.UnsupportedProtocol, match='delivery review policy'):
+        protocol.require_settings_format(settings)
+
+
+def test_legacy_delivery_review_settings_are_not_added_by_inspection_or_model_edit(tmp_path):
+    frozen = research_config.prepare(declaration(tmp_path))
+    root = tmp_path / 'instance'
+    # Retain an old identity that predates the stored policy field.
+    frozen.pop('delivery_review_policy', None)
+    (root / 'settings.json').write_text(json.dumps(frozen))
+    original = (root / 'settings.json').read_bytes()
+    assert 'delivery_review_policy' not in research_config.inspect(root=root)['settings']
+    document = research_config.to_document(root)
+    assert 'delivery_review' not in document['policies']
+    document['agent']['model'] = 'new-model'
+    revised = research_config.validate_update(root, document)
+    assert 'delivery_review_policy' not in revised
+    document['policies']['delivery_review'] = dict(rework_enabled=True, max_resume_research=1)
+    with pytest.raises(ValueError, match='rework_enabled is immutable'):
+        research_config.validate_update(root, document)
+    assert (root / 'settings.json').read_bytes() == original
+
+
+@pytest.mark.parametrize('initial', [False, True])
+def test_delivery_rework_selection_is_fixed_for_existing_instance(tmp_path, initial):
+    research_config.prepare(declaration(tmp_path, '\n[policies.delivery_review]\n'
+        'rework_enabled = ' + str(initial).lower() + '\n'))
+    root = tmp_path / 'instance'
+    original = (root / 'settings.json').read_bytes()
+    document = research_config.to_document(root)
+    document['policies']['delivery_review']['rework_enabled'] = not initial
+    with pytest.raises(ValueError, match='rework_enabled is immutable'):
+        research_config.validate_update(root, document)
+    assert (root / 'settings.json').read_bytes() == original
+
+
 @pytest.mark.parametrize('seconds,expected', [(120, 15), (3600, 450), (7200, 900),
     (10800, 900), (20, 2), (.5, 1), (None, 900)])
 @pytest.mark.parametrize('entrypoint', ['toml', 'structured', 'controller'])

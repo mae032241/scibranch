@@ -253,6 +253,12 @@ def role_contract(job, *, review_phase=None):
             'Return next_action continue_w with decision_request null and put your advice in scientific_result. '
             'It is not a work order and does not end the research; the pre-delivery assessment happens separately.')
     if scope=='delivery_review':
+        from . import delivery_review
+        if delivery_review.rework_reason(job) is not None:
+            return ('The control-plane rework gate is closed. Assess the exact retained originals against '
+                'the original requirements and report supported achievements, shortcomings and limitations. '
+                'Choose only deliver or finish; do not return work, request a correction or start another '
+                'research round. '+DELIVERY_JUDGMENT)
         handoff=job.get('assessment_handoff') or {}
         bound=job['evidence_return']  # purpose() already validated this immutable binding.
         if review_phase=='unknown':

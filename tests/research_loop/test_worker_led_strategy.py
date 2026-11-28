@@ -10,13 +10,16 @@ from test_history_handoff import finish, fixture_final_coverage, fixture_portfol
 DEFAULT_STRATEGY = object()
 
 
-def instance(tmp_path, *, strategy=3, existing=None, guidance_value=None, validate_only=False):
+def instance(tmp_path, *, strategy=3, existing=None, guidance_value=None, validate_only=False,
+        delivery_review_policy=None):
     public = tmp_path / 'public'
     public.mkdir(parents=True, exist_ok=True)
     objective = public / 'goal.md'
     objective.write_text('Compare the exact retained observations and preserve unmet objectives.')
     root = tmp_path / 'instance'
     options = {} if guidance_value is None else dict(role_guidance=guidance_value)
+    if delivery_review_policy is not None:
+        options['delivery_review_policy']=delivery_review_policy
     if strategy is not DEFAULT_STRATEGY:
         options['research_strategy_version'] = strategy
     settings = controller.prepare(root, objective, public, ['never-launched'], max_tokens=100_000,

@@ -2473,9 +2473,15 @@ def node_admission(root, job, *, ignore_step=None, intent=None, final_report=Non
         return 'final_cycle_closed'
     from . import native
     meter = native.usage(root, budget_events=events)
-    if policy is None:
+    if policy is None and 'rework_window_seconds' not in job.get('delivery_review_state',{}):
         return None
     limits = _snapshot(root, original, events)
+    if intent is None and job.get('role') == 'W':
+        refusal=delivery_review.rework_reason(job,seconds_remaining=limits['seconds_remaining'])
+        if refusal is not None:
+            return refusal
+    if policy is None:
+        return None
     accepted = final_a_return(root, job, intent, events=events) if intent is not None else None
     report = validate_final_report_inputs(root, job, events=events) if job.get('final_report') is not None else None
     final_admission = final_a_admission(root, job, events=events)
@@ -2518,6 +2524,10 @@ def accept_node(root, job, *, final_report=None):
     require_current(root,job)
     policy = node_limits(root, job)
     if policy is None:
+        if 'rework_window_seconds' in job.get('delivery_review_state',{}):
+            reason=node_admission(root,job,final_report=final_report)
+            if reason:
+                raise NodeBudgetUnavailable(reason)
         return None
     accepted = final_a_barrier(root)
     if accepted is not None and accepted['step'] == job['step']:
@@ -3045,7 +3055,9 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
                 budget_limits.reached(remaining) or budget_limits.reached(shared_seconds)),
             followup_tokens=followup_tokens if dimension=='token' else None,
             author=author,final_return=final_return is not None,
-            wall_deadline=wall_worker,used=used,target=target)
+            wall_deadline=wall_worker,used=used,target=target,
+            delivery_rework_closed=(delivery_review.scope(job)=='delivery_review'
+                and delivery_review.rework_reason(job,seconds_remaining=shared_seconds) is not None))
         if notice is not None:notices[dimension]=notice
     progress_notice=budget_notice.worker_progress_notice(job,intent,active_seconds=duration,
         target_seconds=targets['max_seconds'] if targets else None,

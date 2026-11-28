@@ -284,6 +284,8 @@ count) linking earlier delivery-review A steps preceding `previous_a`. A travers
 frozen v1/v2/v3 jobs retain their exact handoff shape. Candidate
 metrics require verified identities and comparable evaluation conditions.
 
+Set `policies.delivery_review.rework_enabled = true` to enable the optional rework gate. With the gate enabled, when the remaining research time falls below the larger of 900 seconds and 15% of the total research time by default, the assessor can only deliver an exact candidate or finish. The same limit on available actions applies once the research chain has used its allowance of ordinary research returns (two `resume_research` decisions by default).
+
 A negative result
 applies to the variant and conditions actually tested; feasible worthwhile
 material work remaining within the original budget and permissions calls for

@@ -72,6 +72,11 @@ def require_request(job,payload):
     if delivery_review.scope(job)=='delivery_review':
         science=payload.get('scientific_result')
         further=payload.get('next_action') in {'continue_w','resume_research'}
+        if further and delivery_review.rework_reason(job) is not None:
+            from .output_repair import OutputRepairRequired
+            raise OutputRepairRequired('a_delivery_review_rework_closed',
+                'This frozen review permits deliver or finish only. Decide from retained originals; '
+                'preserve unmet criteria and limitations. No additional research is authorized.')
         if not isinstance(science,str) or not science.strip() or (further and _request(job,payload) is None):
             from .output_repair import OutputRepairRequired
             raise OutputRepairRequired('a_delivery_review_incomplete',

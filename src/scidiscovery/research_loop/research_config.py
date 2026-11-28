@@ -219,7 +219,7 @@ def from_document(document, *, base):
         result['delivery_policy'] = delivery
     policies = _table(document.get('policies', {}),
         {'formal_review', 'execution_authority', 'candidate_audit', 'decision_contract',
-         'selection', 'worker_context', 'worker_context_windows', 'worker_context_handoff_version', 'resume', 'history_observer', 'supervision'}, 'policies')
+         'selection', 'worker_context', 'worker_context_windows', 'worker_context_handoff_version', 'resume', 'history_observer', 'supervision', 'delivery_review'}, 'policies')
     for source, target in (('formal_review', 'formal_review_policy'),
                            ('execution_authority', 'execution_authority_policy'),
                            ('candidate_audit', 'candidate_audit_policy')):
@@ -231,8 +231,11 @@ def from_document(document, *, base):
         if type(policies['decision_contract']) is not bool:
             raise ValueError('policies.decision_contract must be boolean')
         result['decision_contract_version'] = 1 if policies['decision_contract'] else None
+    if 'delivery_review' in policies and not isinstance(policies['delivery_review'], dict):
+        raise ValueError('policies.delivery_review must be a table')
     for source, target in (('selection', 'selection_policy'), ('resume', 'resume_policy'),
-                           ('history_observer', 'history_observer'),('supervision','supervision_policy')):
+                           ('history_observer', 'history_observer'),('supervision','supervision_policy'),
+                           ('delivery_review', 'delivery_review_policy')):
         if source in policies:
             result[target] = policies[source]
     if 'worker_context' in policies:
@@ -486,7 +489,8 @@ def to_document(root, settings=None):
     policies = {target: value.get(source) is not None for source, target in
                 (('formal_review_policy', 'formal_review'), ('execution_authority_policy', 'execution_authority'),
                  ('candidate_audit_policy', 'candidate_audit'), ('decision_contract_version', 'decision_contract'))}
-    for source, target in (('selection_policy', 'selection'), ('resume_policy', 'resume'), ('history_observer', 'history_observer'),('supervision_policy','supervision')):
+    for source, target in (('selection_policy', 'selection'), ('resume_policy', 'resume'), ('history_observer', 'history_observer'),('supervision_policy','supervision'),
+                           ('delivery_review_policy', 'delivery_review')):
         if value.get(source) is not None:
             policies[target] = copy.deepcopy(value[source])
     supervision=policies.get('supervision')

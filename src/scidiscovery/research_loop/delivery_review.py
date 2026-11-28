@@ -2,6 +2,137 @@
 KINDS = frozenset({'delivery_review', 'delivery_correction'})
 
 
+def policy(value=None):
+    """Normalize a finite, domain-independent research rework ceiling."""
+    defaults = dict(version=1, rework_enabled=False, min_rework_seconds=900., rework_fraction=.15,
+        max_resume_research=2)
+    if value is None:
+        return defaults
+    if not isinstance(value, dict) or set(value) - set(defaults):
+        raise ValueError('Invalid delivery review policy')
+    if ('rework_enabled' not in value
+            and set(value) & {'min_rework_seconds', 'rework_fraction', 'max_resume_research'}):
+        raise ValueError('Delivery review thresholds require explicit rework_enabled = true or false')
+    selected = dict(defaults, **value)
+    if (type(selected['version']) is not int or selected['version'] != 1
+            or type(selected['rework_enabled']) is not bool
+            or type(selected['min_rework_seconds']) not in (int, float)
+            or not 0 <= selected['min_rework_seconds'] < float('inf')
+            or type(selected['rework_fraction']) not in (int, float)
+            or not 0 <= selected['rework_fraction'] <= 1
+            or type(selected['max_resume_research']) is not int or selected['max_resume_research'] < 0):
+        raise ValueError('Invalid delivery review policy')
+    return selected
+
+
+def _lineage(job, sources):
+    """Retain verifiable bounds from exact direct sources produced by the owner."""
+    if job['step'] == 1:
+        return dict(lineage_known=True, resume_research_used=0)
+    previous = job['step'] - 1
+    known, complete = [], False
+    for ref in job.get('direct_refs', []):
+        number = int(ref['path'].split('/')[2])
+        facts = sources.get(number)
+        if facts is None:
+            continue
+        original = facts['job']
+        observed = validate_state(original)
+        used = observed['resume_research_used'] if observed is not None else 0
+        returned = scope(original) == 'delivery_review' and facts['payload'].get('next_action') == 'resume_research'
+        if returned:
+            used += 1
+        if observed is not None or returned:
+            known.append(used)
+            if observed is not None and number == previous:
+                complete = observed['lineage_known']
+    # Preserve verifiable lower bounds even across forks or pre-policy ancestry;
+    # unknown history is neither proof of failure nor a fresh allowance.
+    return dict(lineage_known=complete, resume_research_used=max(known, default=0))
+
+
+def freeze_state(job, *, sources, selected, limits):
+    """Freeze counter lineage and the research balance, excluding FINAL time."""
+    selected = policy(selected)
+    state = dict(version=1, **_lineage(job, sources),
+        max_resume_research=selected['max_resume_research'])
+    if scope(job) == 'delivery_review':
+        total = limits['max_seconds']
+        state['window'] = dict(seconds_remaining=limits['seconds_remaining'], total_seconds=total,
+            rework_seconds=max(selected['min_rework_seconds'],
+                0. if total is None else selected['rework_fraction'] * total))
+    # Only the immediate W return is a fresh rework admission. Its handoffs and
+    # accepted native originals retain existing admission/recovery semantics.
+    source = sources.get(job['step'] - 1)
+    if (job['role'] == 'W' and source is not None and scope(source['job']) == 'delivery_review'
+            and source['payload'].get('next_action') in {'resume_research', 'continue_w'}
+            and 'window' in source['job'].get('delivery_review_state', {})):
+        state['rework_window_seconds'] = source['job']['delivery_review_state']['window']['rework_seconds']
+    return state
+
+
+def validate_state(job):
+    state = job.get('delivery_review_state')
+    if state is None:
+        return None
+    required = {'version', 'lineage_known', 'resume_research_used', 'max_resume_research'}
+    if (not isinstance(state, dict) or not required <= set(state)
+            or set(state) - required - {'window', 'rework_window_seconds'}
+            or type(state['version']) is not int or state['version'] != 1
+            or type(state['lineage_known']) is not bool
+            or any(type(state[key]) is not int or state[key] < 0
+                for key in ('resume_research_used', 'max_resume_research'))):
+        raise ValueError('Invalid immutable delivery review state')
+    window = state.get('window')
+    if (scope(job) == 'delivery_review') != (window is not None):
+        raise ValueError('Delivery review window changed its frozen scope')
+    if window is not None and (not isinstance(window, dict)
+            or set(window) != {'seconds_remaining', 'total_seconds', 'rework_seconds'}
+            or any(value is not None and (type(value) not in (int, float)
+                or not 0 <= value < float('inf')) for value in window.values())
+            or window['rework_seconds'] is None):
+        raise ValueError('Invalid immutable delivery review window')
+    if 'rework_window_seconds' in state and (job['role'] != 'W'
+            or type(state['rework_window_seconds']) not in (int, float)
+            or not 0 <= state['rework_window_seconds'] < float('inf')):
+        raise ValueError('Invalid delivery rework admission window')
+    return state
+
+
+def validate_state_parent(job, *, sources, selected):
+    """Replay the immutable counter, never resample the historical clock."""
+    state = validate_state(job)
+    if state is None:
+        if selected is not None and selected.get('rework_enabled') is True:
+            raise ValueError('Enabled delivery rework requires its immutable state')
+        return  # Older and explicitly disabled policies keep their contract.
+    if selected is None or selected.get('rework_enabled') is not True:
+        raise ValueError('Delivery review state requires its original policy')
+    window = state.get('window', {})
+    expected = freeze_state(job, sources=sources, selected=selected,
+        limits=dict(max_seconds=window.get('total_seconds'), seconds_remaining=window.get('seconds_remaining')))
+    if state != expected:
+        raise ValueError('Delivery review state changed its exact parent lineage or policy')
+
+
+def rework_reason(job, *, seconds_remaining=None):
+    """One pure gate for schema, fresh output, routing and admission."""
+    state = validate_state(job)
+    if state is None:
+        return None
+    if scope(job) == 'delivery_review':
+        if state['resume_research_used'] >= state['max_resume_research']:
+            return 'delivery_review_rework_limit'
+        window = state['window']
+        remaining = window['seconds_remaining'] if seconds_remaining is None else seconds_remaining
+        if remaining is not None and remaining < window['rework_seconds']:
+            return 'delivery_review_rework_window'
+    elif 'rework_window_seconds' in state and seconds_remaining is not None:
+        if seconds_remaining < state['rework_window_seconds']:
+            return 'delivery_review_rework_window'
+    return None
+
+
 def binding(job):
     value = job.get('evidence_return')
     if not isinstance(value, dict) or value.get('kind') not in KINDS:

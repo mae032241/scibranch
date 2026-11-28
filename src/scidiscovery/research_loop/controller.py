@@ -44,6 +44,7 @@ def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str],
             node_budget_policy: dict | None = None,
             node_budget_policy_origin: str | None = None,
             delivery_policy: dict | None = None,
+            delivery_review_policy: dict | None = None,
             resume_policy: dict | None = None,
             lineage_projection_version: int | None = 1,
             role_guidance: dict | None = _DEFAULT_ROLE_GUIDANCE,
@@ -298,6 +299,13 @@ def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str],
     advice = guidance.policy(literal_guidance) if literal_guidance is not None else None
     search_limits = search.policy(search_policy) if search_policy is not None else None
     correction_limits = correction.policy(correction_policy) if correction_policy is not None else None
+    from . import delivery_review
+    review_limits = (delivery_review.policy(delivery_review_policy)
+        if delivery_review_policy is not None else None)
+    if (_existing_settings is not None
+            and (review_limits or {}).get('rework_enabled', False)
+                != (_existing_settings.get('delivery_review_policy') or {}).get('rework_enabled', False)):
+        raise ValueError('delivery review rework_enabled is immutable for an existing instance')
     if correction_limits is not None and search_limits is None:
         raise ValueError('Correction requires the frozen search policy')
     node_limits = budget.node_policy(node_budget_policy) if node_budget_policy is not None else None
@@ -413,6 +421,8 @@ def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str],
                 or (max_seconds is not None and reserve['seconds'] > max_seconds)
                 or reserve['steps'] > max_steps):
             raise ValueError('Delivery reservation exceeds original total authorization')
+    if review_limits is not None:
+        settings['delivery_review_policy'] = review_limits
     if resume_limits is not None:
         settings['resume_policy'] = resume_limits
     if node_limits is not None:
@@ -887,10 +897,14 @@ def _parents(*steps):
     return list(dict.fromkeys(step for step in steps if step is not None))
 
 
-def _launch_limit(root, settings, *, role=None, evidence_return=None, has_prior_work=False):
+def _launch_limit(root, settings, *, role=None, evidence_return=None, has_prior_work=False, rework_job=None):
     limits = budget.snapshot(root, settings)
     if budget_limits.reached(limits['seconds_remaining']):
         return "wall_limit"
+    if role=='W' and rework_job is not None:
+        refusal=delivery_review.rework_reason(rework_job,seconds_remaining=limits['seconds_remaining'])
+        if refusal is not None:
+            return refusal
     observed = native.usage(root)
     if budget_limits.reached(budget_limits.remaining(limits['max_tokens'],
             observed.get('accounted_tokens',observed['observed_tokens']))):
@@ -1096,6 +1110,9 @@ def _route(root, step, role, result, job, current_h, current_w, *, audit_unavail
         parents = _parents(current_h,current_w,step)
         if bound['kind']=='delivery_review':
             if result['next_action'] in {'continue_w','resume_research'}:
+                refusal=delivery_review.rework_reason(job)
+                if refusal is not None:
+                    raise ValueError('Delivery review rework is closed: '+refusal)
                 parents=_parents(*parents,bound['step'],
                     *[int(Path(ref['path']).parts[2]) for ref in job.get('direct_refs',[])])
                 if result['next_action']=='resume_research':
@@ -1582,6 +1599,7 @@ def _run(root, *, continue_wait=None):
     resumed=budget.normal_resume(root,events=events)
     cursor=_recover_cursor(root,fork=fork,resumed=resumed,head=head,events=events)
     route=cursor.route
+    rework_source=cursor.source_job
     completed,first_step,last=cursor.completed,cursor.first_step,cursor.last
     role,parents,instruction=route.role,route.parents,route.instruction
     evidence_return,correction_request=route.evidence_return,route.correction_request
@@ -1641,6 +1659,7 @@ def _run(root, *, continue_wait=None):
             if job['role']=='H':current_h=step
             if job['role']=='W':current_w=step
             completed=step;last=handoff_state.read_sealed(root,step)
+            rework_source=job
             role=successor['role']
             parents=[int(Path(ref['path']).parts[2]) for ref in successor['direct_refs']]
             instruction=successor.get('instruction','')
@@ -1750,7 +1769,8 @@ def _run(root, *, continue_wait=None):
             if reserve_stop:
                 return start_final(completed, step, role, reserve_stop)
             budget.transition(root, 'advance', 'controller_launch_boundary')
-            limit = _launch_limit(root, settings,role=role,evidence_return=evidence_return,has_prior_work=completed>0)
+            limit = _launch_limit(root, settings,role=role,evidence_return=evidence_return,has_prior_work=completed>0,
+                rework_job=rework_source if delivery_review.scope(rework_source or {})=='delivery_review' else None)
             if limit:
                 return start_final(completed, step, role, limit)
             node_limit = budget.node_admission(root, dict(step=step, role=role))
@@ -1782,7 +1802,8 @@ def _run(root, *, continue_wait=None):
             # Job creation is reversible; check again at the actual launch boundary.
             if (root / "pause.request").exists():
                 return _finish(root, settings, "paused", completed, last, next_role=role)
-            limit = _launch_limit(root, settings,role=role,evidence_return=evidence_return,has_prior_work=completed>0)
+            limit = _launch_limit(root, settings,role=role,evidence_return=evidence_return,has_prior_work=completed>0,
+                rework_job=job)
             if limit:
                 return start_final(completed, step, role, limit)
             try:
@@ -1881,6 +1902,7 @@ def _run(root, *, continue_wait=None):
         if advance.outcome is not None:
             return advance.outcome
         completed,last=step,result
+        rework_source=job
         next_route,next_supervision=advance.route,advance.supervision_request
         _save_route(root,completed,next_route,resumed=resumed,supervision_request=next_supervision)
         if next_route.role is None:
@@ -2197,6 +2219,7 @@ def _resume_final(root, begin):
 def _budget_denied(reason):
     return (reason in {'step_limit', 'closeout_budget_unavailable', 'bounded_steps_exhausted',
                       'engineering_repair_budget_unavailable', 'worker_resume_budget_unavailable',
+                      'delivery_review_rework_window', 'delivery_review_rework_limit',
                       'token_limit', 'wall_limit', 'usage_unknown'}
             or reason.startswith(('node_budget_unavailable_', 'closeout_reserve_', 'closeout_protected_')))
 

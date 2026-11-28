@@ -1322,6 +1322,8 @@ E 返回后，准确的 W/H/A 请求方结合答案和限制按原权限重新�
 
 ## 可选交付策略与最终收口
 
+在 `[policies.delivery_review]` 显式设置 `rework_enabled = true` 可启用提交前评审的返工门禁。开关在创建实例时确定，省略时沿用原有路由。已启用的实例可为后续评审调整阈值，沿用已经消费的轮数。启用后，阈值默认为 `min_rework_seconds = 900`、`rework_fraction = 0.15`、`max_resume_research = 2`。前两项取较大值作为返工需要的研究剩余秒数，比例以研究总墙钟额度计算。同一研究链用满两次 `resume_research`，或评审时剩余时间低于窗口，A 只能在已留存的候选中选择 `deliver`，或以 `finish` 结束。W 的普通咨询仍沿用原权限。旧实例沿用冻结配置。
+
 新实例可在 `prepare` 同时冻结 `--node-budget-policy` 和 `--delivery-policy`。
 交付策略包含 `closeout_a` 的 token/秒上限、`inflight_tokens`、`cleanup_seconds`、
 `submit_seconds`、`confirm_seconds` 和 `adapter`；各值由操作者明确配置，没有生产默认预算。
