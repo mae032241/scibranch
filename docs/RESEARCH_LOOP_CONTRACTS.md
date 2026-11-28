@@ -230,11 +230,17 @@ flagged in the evidence: with budget remaining, both W before requesting final
 assessment and A on initial delivery review prioritize an independent
 discriminator or verification pass rather than only listing it as a limitation.
 On reassessment, A first verifies the requested repairs against their original criteria.
+When requested checks pass with no newly demonstrated failure, A does not escalate to
+harder synthetic stress tests solely for wider margin or unchecked subpaths.
 A returns a newly identified concern to W only when evidence shows a violation of an
 original task requirement or could change the delivery decision, candidate choice, or
 a key conclusion. The proposed check or repair must fit the remaining permissions
 and budget, including time for W to report back. Otherwise A records the limitation
-and decides on the retained candidates. If a consultation or a bounded history lookup leaves the review phase uncertain, the instructions describe both cases conditionally. That same A
+and decides on the retained candidates. When freezing a new delivery-review contract,
+control resolves the review phase along the sealed direct chain across W handoffs,
+`worker_consultation` returns, and ordinary advisory returns; if a fork boundary,
+unsupported detour, or bounded history lookup leaves the review phase uncertain,
+the instructions describe both cases conditionally. That same A
 may accept exact `deliver`, reject every candidate with `finish` and no
 recommendation, request one bounded discriminating check within the existing
 correction scope with `continue_w`, or return to ordinary W research with

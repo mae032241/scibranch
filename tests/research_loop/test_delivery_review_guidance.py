@@ -742,6 +742,8 @@ def test_repair_criterion_advice_is_frozen_only_for_final_delivery_review(backen
     for fact in ('requested fixes and remaining material gaps first',
             'Compare changes and confirmed controls with original standards',
             'weight proxies by relevance and independence',
+            'If requested checks pass with no new failure',
+            'do not escalate synthetic stress tests for margin or unchecked subpaths',
             'Reopen a new concern only with evidence',
             'violates an original task requirement',
             'could change candidate selection or delivery',
@@ -904,3 +906,155 @@ def test_worker_candidate_example_matches_optional_local_result_schema_and_regis
         outputs=[dict(name='package.tar')])])
     assert len(candidates)==1 and candidates[0]['metric'] is None
     assert candidates[0]['evidence'][1]==dict(name='package.tar')
+
+
+def _phase_chain(steps):
+    """Build pure sealed job/member maps for _delivery_review_phase tests."""
+    sources, members = {}, {}
+    for step, role, parents, extra in steps:
+        job = dict(step=step, role=role, research_strategy_version=3,
+            direct_refs=[dict(path=f'inputs/parents/{parent:03d}/conclusion.json') for parent in parents],
+            **extra)
+        seal_ref = {'path': f'seal-{step}'}
+        sources[step] = dict(job=job, seal_ref=seal_ref, seal={})
+        members[step] = dict(seal_ref=seal_ref, navigation={'path': f'nodes/goal/{step:03d}/index.json'})
+    return sources, members
+
+
+@pytest.mark.parametrize('consultant_role',['H','A','E'])
+def test_delivery_review_phase_resolves_initial_across_consultations_handoffs_and_advisory(consultant_role):
+    # W1 -> consultation(H/A/E) -> W3 -> handoff -> W4 -> ordinary advisory A5 -> W6 -> A7(delivery_review)
+    sources, members = _phase_chain([
+        (1, 'W', [], {}),
+        (2, consultant_role, [1], dict(purpose='worker_consultation', evidence_return=dict(role='W', step=1))),
+        (3, 'W', [1, 2], {}),
+        (4, 'W', [3], {}),
+        (5, 'A', [4], {}),
+        (6, 'W', [4, 5], {}),
+    ])
+    job = dict(step=7, role='A', research_strategy_version=3,
+        evidence_return=delivery_review.make('delivery_review', 6, 0),
+        direct_refs=[dict(path='inputs/parents/006/conclusion.json')])
+    assert c._delivery_review_phase(job, sources=sources, members=members) == 'initial'
+    contract = guidance.role_contract(job, review_phase='initial')
+    assert guidance.DELIVERY_HIGH_LEVERAGE_GAPS in contract
+    assert guidance.DELIVERY_REASSESSMENT_CONVERGENCE not in contract
+    assert 'Review phase is unknown.' not in contract
+
+
+def test_delivery_review_phase_resolves_initial_after_root_h():
+    sources, members = _phase_chain([
+        (1, 'H', [], {}),
+        (2, 'W', [1], {}),
+    ])
+    job = dict(step=3, role='A', research_strategy_version=3,
+        evidence_return=delivery_review.make('delivery_review', 2, 0),
+        direct_refs=[dict(path='inputs/parents/002/conclusion.json')])
+    assert c._delivery_review_phase(job, sources=sources, members=members) == 'initial'
+
+
+@pytest.mark.parametrize('mid_kind',['consultation','ordinary_a'])
+def test_delivery_review_phase_resolves_reassessment_across_intervening_consultation_or_advisory(mid_kind):
+    mid = ((4, 'E', [3], dict(purpose='worker_consultation', evidence_return=dict(role='W', step=3)))
+        if mid_kind == 'consultation' else (4, 'A', [3], {}))
+    sources, members = _phase_chain([
+        (1, 'W', [], {}),
+        (2, 'A', [1], dict(evidence_return=delivery_review.make('delivery_review', 1, 0))),
+        (3, 'W', [1, 2], {}),
+        mid,
+        (5, 'W', [3, 4], {}),
+    ])
+    job = dict(step=6, role='A', research_strategy_version=3,
+        evidence_return=delivery_review.make('delivery_review', 5, 0),
+        direct_refs=[dict(path='inputs/parents/005/conclusion.json')])
+    assert c._delivery_review_phase(job, sources=sources, members=members) == 'reassessment'
+    contract = guidance.role_contract(job, review_phase='reassessment')
+    assert guidance.DELIVERY_REASSESSMENT_CONVERGENCE in contract
+    assert guidance.DELIVERY_HIGH_LEVERAGE_GAPS not in contract
+    assert 'Review phase is unknown.' not in contract
+
+
+def test_delivery_review_phase_stays_unknown_on_fork_unlinked_detour_or_hop_limit():
+    # Fork boundary on root W cannot prove absence of prior reviews before fork.
+    sources, members = _phase_chain([(1, 'W', [], dict(fork_source=dict(step=1)))])
+    job = dict(step=2, role='A', research_strategy_version=3,
+        evidence_return=delivery_review.make('delivery_review', 1, 0),
+        direct_refs=[dict(path='inputs/parents/001/conclusion.json')])
+    assert c._delivery_review_phase(job, sources=sources, members=members) == 'unknown'
+    contract = guidance.role_contract(job, review_phase='unknown')
+    assert 'Review phase is unknown.' in contract
+    assert guidance.DELIVERY_HIGH_LEVERAGE_GAPS in contract
+    assert guidance.DELIVERY_REASSESSMENT_CONVERGENCE in contract
+
+    # Unlinked parent or hop_limit cutoff stays unknown.
+    sources, members = _phase_chain([
+        (1, 'W', [], {}),
+        (2, 'W', [1], {}),
+        (3, 'W', [2], {}),
+    ])
+    job3 = dict(step=4, role='A', research_strategy_version=3,
+        evidence_return=delivery_review.make('delivery_review', 3, 0),
+        direct_refs=[dict(path='inputs/parents/003/conclusion.json')])
+    assert c._delivery_review_phase(job3, sources=sources, members=members, hop_limit=1) == 'unknown'
+    sources[2]['job']['direct_refs'] = []
+    assert c._delivery_review_phase(job3, sources=sources, members=members) == 'unknown'
+
+    # Seal mismatch is rejected, never silently downgraded.
+    members[3]['seal_ref'] = {'path': 'tampered'}
+    with pytest.raises(ValueError, match='exact frozen history'):
+        c._delivery_review_phase(job3, sources=sources, members=members)
+
+    with pytest.raises(ValueError, match='Unsupported delivery review phase'):
+        guidance.role_contract(job3, review_phase='invalid')
+
+
+def test_build_job_freezes_exact_initial_and_reassessment_phases_across_consultations(tmp_path, monkeypatch):
+    from scidiscovery.research_loop import controller, handoff_state
+    from test_direct_input_bindings import direct_instance, stopped_seals
+    from test_history_handoff import finish
+
+    root, _ = direct_instance(tmp_path)
+    stopped_seals(monkeypatch)
+    # W1 -> A2(worker_consultation) -> W3(decision) -> A4(initial delivery_review)
+    finish(root, 1, 'W', [], stage_intent='review', files={'obs.txt': 'v1'})
+    r2 = controller._route(root, 1, 'W', handoff_state.read_sealed(root, 1),
+        c.read_job(root / 'jobs/001.json'), None, None)
+    job2 = c.build_job(root, 2, r2.role, list(r2.parents), instruction=r2.instruction,
+        evidence_return=r2.evidence_return)
+    finish(root, 2, 'A', list(r2.parents))
+    r3 = controller._route(root, 2, 'A', handoff_state.read_sealed(root, 2), job2, r2.current_h, r2.current_w)
+    c.build_job(root, 3, r3.role, list(r3.parents), instruction=r3.instruction,
+        evidence_return=r3.evidence_return)
+    finish(root, 3, 'W', list(r3.parents), stage_intent='decision', files={'obs.txt': 'v2'})
+    r4 = controller._route(root, 3, 'W', handoff_state.read_sealed(root, 3),
+        c.read_job(root / 'jobs/003.json'), r3.current_h, r3.current_w)
+    job4 = c.build_job(root, 4, r4.role, list(r4.parents), instruction=r4.instruction,
+        evidence_return=r4.evidence_return)
+    assert guidance.DELIVERY_HIGH_LEVERAGE_GAPS in job4['role_purpose_instruction']
+    assert guidance.DELIVERY_REASSESSMENT_CONVERGENCE not in job4['role_purpose_instruction']
+    assert 'Review phase is unknown.' not in job4['role_purpose_instruction']
+    frozen4 = (root / 'jobs/004.json').read_bytes()
+    assert c.build_job(root, 4, r4.role, list(r4.parents), instruction=r4.instruction,
+        evidence_return=r4.evidence_return) == job4
+    assert (root / 'jobs/004.json').read_bytes() == frozen4
+
+    # A4(resume_research) -> W5(review) -> A6(worker_consultation) -> W7(decision) -> A8(reassessment)
+    finish(root, 4, 'A', list(r4.parents), action='resume_research')
+    r5 = controller._route(root, 4, 'A', handoff_state.read_sealed(root, 4), job4, r4.current_h, r4.current_w)
+    job5 = c.build_job(root, 5, r5.role, list(r5.parents), instruction=r5.instruction,
+        evidence_return=r5.evidence_return)
+    finish(root, 5, 'W', list(r5.parents), stage_intent='review')
+    r6 = controller._route(root, 5, 'W', handoff_state.read_sealed(root, 5), job5, r5.current_h, r5.current_w)
+    job6 = c.build_job(root, 6, r6.role, list(r6.parents), instruction=r6.instruction,
+        evidence_return=r6.evidence_return)
+    finish(root, 6, 'A', list(r6.parents))
+    r7 = controller._route(root, 6, 'A', handoff_state.read_sealed(root, 6), job6, r6.current_h, r6.current_w)
+    job7 = c.build_job(root, 7, r7.role, list(r7.parents), instruction=r7.instruction,
+        evidence_return=r7.evidence_return)
+    finish(root, 7, 'W', list(r7.parents), stage_intent='decision')
+    r8 = controller._route(root, 7, 'W', handoff_state.read_sealed(root, 7), job7, r7.current_h, r7.current_w)
+    job8 = c.build_job(root, 8, r8.role, list(r8.parents), instruction=r8.instruction,
+        evidence_return=r8.evidence_return)
+    assert guidance.DELIVERY_REASSESSMENT_CONVERGENCE in job8['role_purpose_instruction']
+    assert guidance.DELIVERY_HIGH_LEVERAGE_GAPS not in job8['role_purpose_instruction']
+    assert 'Review phase is unknown.' not in job8['role_purpose_instruction']

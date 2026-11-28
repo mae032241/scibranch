@@ -166,10 +166,11 @@ DELIVERY_HIGH_LEVERAGE_GAPS = (
 
 DELIVERY_REASSESSMENT_CONVERGENCE = (
     'On later reviews, check requested fixes and remaining material gaps first. Compare changes and confirmed '
-    'controls with original standards and weight proxies by relevance and independence. Reopen a new concern only with '
-    'evidence that it violates an original task requirement or could change candidate selection or delivery or '
-    'overturn a key conclusion, and a feasible action with time to return findings within remaining permissions '
-    'and budget. Otherwise record the limitation and decide. ')
+    'controls with original standards and weight proxies by relevance and independence. If requested checks pass '
+    'with no new failure, do not escalate synthetic stress tests for margin or unchecked subpaths. Reopen a new '
+    'concern only with evidence that it violates an original task requirement or could change candidate selection '
+    'or delivery or overturn a key conclusion, and a feasible action with time to return findings within remaining '
+    'permissions and budget. Otherwise record the limitation and decide. ')
 
 
 DELIVERY_RETURN_REPAIR = (
@@ -205,8 +206,10 @@ def purpose(job):
     return 'assessment' if job['role']=='A' else 'research'
 
 
-def role_contract(job):
+def role_contract(job, *, review_phase=None):
     """One current model-facing purpose contract, frozen with each new task."""
+    if review_phase not in {None, 'initial', 'reassessment', 'unknown'}:
+        raise ValueError(f'Unsupported delivery review phase: {review_phase!r}')
     role,scope=job['role'],purpose(job)
     if (role=='W' and scope=='research'
             and not any(job.get(key) for key in ('engineering_repair','author_correction','correction_request'))):
@@ -237,9 +240,9 @@ def role_contract(job):
     if scope=='delivery_review':
         handoff=job.get('assessment_handoff') or {}
         bound=job['evidence_return']  # purpose() already validated this immutable binding.
-        if handoff.get('reassessment') or bound['corrections_used']==1:
+        if handoff.get('reassessment') or bound['corrections_used']==1 or review_phase=='reassessment':
             phase=DELIVERY_REASSESSMENT_CONVERGENCE
-        elif bound['step']==1:
+        elif review_phase=='initial' or (review_phase is None and bound['step']==1 and not job.get('fork_source')):
             phase=DELIVERY_HIGH_LEVERAGE_GAPS
         else:
             phase='Review phase is unknown. '+DELIVERY_HIGH_LEVERAGE_GAPS+DELIVERY_REASSESSMENT_CONVERGENCE

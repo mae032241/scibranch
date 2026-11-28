@@ -1388,6 +1388,97 @@ def _load_assessment_handoff(root, job, *, base, head, sources, members, policy)
                 members[step]=accepted_prefix.member(root,accepted_prefix.for_job(job),step)
 
 
+def _delivery_review_phase(job, *, sources, members, hop_limit=32):
+    """Classify a delivery_review job from sealed direct lineage without guessing."""
+    if delivery_review.scope(job) != 'delivery_review':
+        return None
+    if job.get('fork_source') is not None:
+        return 'unknown'
+    handoff = job.get('assessment_handoff') or {}
+    bound = delivery_review.binding(job)
+    if handoff.get('reassessment') or bound['corrections_used'] == 1:
+        return 'reassessment'
+
+    def source(step):
+        facts = sources[step]
+        if members[step]['seal_ref'] != facts['seal_ref']:
+            raise ValueError('Assessment source is outside its exact frozen history')
+        return facts['job']
+
+    def links(task, step):
+        return any(ref.get('path') == f'inputs/parents/{step:03d}/conclusion.json'
+            for ref in task.get('direct_refs', []))
+
+    special = ('formal_review', 'final_only', 'final_report',
+        'engineering_repair', 'author_correction', 'correction_request')
+    worker_step = bound['step']
+    if not links(job, worker_step):
+        return 'unknown'
+    worker = source(worker_step)
+    if worker.get('role') != 'W':
+        return 'unknown'
+
+    seen = set()
+    hops = 0
+    while worker.get('role') == 'W':
+        step = worker['step']
+        if step in seen or worker.get('fork_source') is not None or any(worker.get(k) for k in ('purpose', *special)):
+            return 'unknown'
+        if step == 1:
+            return 'initial'
+        previous = step - 1
+        if not links(worker, previous) or hops >= hop_limit:
+            return 'unknown'
+        seen.add(step)
+        hops += 1
+        prior = source(previous)
+        if prior.get('fork_source') is not None or any(prior.get(k) for k in special):
+            return 'unknown'
+        if prior.get('role') == 'W':
+            worker = prior
+            continue
+        if prior.get('role') == 'A' and delivery_review.scope(prior) == 'delivery_review':
+            return 'reassessment'
+        if prior.get('role') == 'H' and prior.get('purpose') is None and previous == 1:
+            return 'initial'
+        requester = previous - 1
+        if requester <= 0 or not links(worker, requester) or not links(prior, requester):
+            return 'unknown'
+        if (prior.get('purpose') == 'worker_consultation'
+                and prior.get('role') in {'H', 'A', 'E'}
+                and prior.get('evidence_return') == dict(role='W', step=requester)):
+            worker = source(requester)
+            continue
+        if (prior.get('role') == 'A' and prior.get('purpose') is None
+                and delivery_review.scope(prior) is None):
+            candidate = source(requester)
+            if candidate.get('role') == 'W':
+                worker = candidate
+                continue
+        return 'unknown'
+    return 'unknown'
+
+
+def _load_delivery_review_phase(root, job, *, base, sources, members):
+    """Acquire only sealed jobs on the direct lineage needed to resolve review phase."""
+    if delivery_review.scope(job) != 'delivery_review':
+        return None
+    from . import accepted_prefix, handoff_state
+    while True:
+        try:
+            return _delivery_review_phase(job, sources=sources, members=members)
+        except KeyError as error:
+            step = error.args[0]
+            if type(step) is not int or not 0 < step < job['step']:
+                raise
+            if step in sources and step in members:
+                raise
+            if step not in sources:
+                sources[step] = handoff_state.sealed_facts(root, step, base=base)
+            if step not in members:
+                members[step] = accepted_prefix.member(root, accepted_prefix.for_job(job), step)
+
+
 def _assessment_original(handoff, *, sources):
     prior = handoff.get('previous_a')
     if prior is None:
@@ -3157,7 +3248,10 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
             else response_options(job)['worker_evidence_consultation']):
         job['optional_worker_summary']=True
     if retained is None:
-        job['role_purpose_instruction']=guidance.role_contract(job)
+        review_phase = (_load_delivery_review_phase(root, job, base=base,
+            sources=dict(parent_facts), members=dict(parent_members))
+            if delivery_review.scope(job) == 'delivery_review' else None)
+        job['role_purpose_instruction']=guidance.role_contract(job, review_phase=review_phase)
     elif 'role_purpose_instruction' in retained:
         job['role_purpose_instruction']=retained['role_purpose_instruction']
     from .protocol import require_job_format
