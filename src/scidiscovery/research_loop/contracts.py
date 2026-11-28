@@ -895,16 +895,17 @@ def _accept_selected_inputs(work, payload, job, diagnostics=None, *, _policy=Non
         source = Path(row['source'])
         # The sealed public path identifies the producer even when a managed
         # output's retained bytes live in this instance's original archive.
+        from . import originals
+        managed = originals.managed_material_parts(row['path'])
         match = re.fullmatch(r'inputs/parents/([0-9]{3,})/artifacts/(.+)', row['path'])
         normalized = PurePosixPath(row['path'])
-        if (match is None or '..' in normalized.parts or '\\' in row['path']
+        if ((match is None and managed is None) or '..' in normalized.parts or '\\' in row['path']
                 or normalized.as_posix() != row['path']):
             raise ValueError('Implementation reuse requires an original instance node')
-        origin = match[1]
+        origin = match[1] if match is not None else f'{managed[0]:03d}'
         origin_step = int(origin)
         if origin != f'{origin_step:03d}' or not 0 < origin_step < job['step']:
             raise ValueError('Implementation reuse requires an exact preceding node')
-        from . import originals
         from . import handoff_state
         if origin_step not in sources:
             owner = originals.node(root, origin_step)

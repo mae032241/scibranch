@@ -353,7 +353,8 @@ def preview(science, *, memory, source, accepted=True):
         next_step=copy.deepcopy(memory.get('next_step')) if _next_step(memory.get('next_step')) else None,
         candidates=copy.deepcopy(rows(memory,'candidates')),clues=copy.deepcopy(rows(memory,'clues')),
         omitted_summary=0,omitted_understanding=0,omitted_limitations=0,
-        omitted_question=0,omitted_next_step=0,omitted_candidates=0,omitted_clues=0,
+        omitted_question=0,omitted_next_step=0,omitted_candidates=0,
+        omitted_clues=memory.get('omitted_clues',0) if type(memory.get('omitted_clues',0)) is int and memory.get('omitted_clues',0)>=0 else 0,
         **{key:copy.deepcopy(memory[key]) for key in ('question_source','next_step_source') if key in memory},
         **projection,interpretation=update_notice+
             'Authored claims and advisory next step; omissions remain unknown. Sources retain scope and limitations. No execution permission or scientific qualification.')
@@ -508,15 +509,25 @@ def _merge_memo_delta(previous, result):
     """
     previous=previous or {}
     result['candidates']=copy.deepcopy(rows(previous,'candidates'))
-    clues=[];seen=set()
+    non_negatives=[];negatives=[];seen=set()
     for row in [*(row for row in rows(previous,'clues') if not _text(row.get('limited_negative'))),
                 *rows(result,'clues')]:
         identity=_correction_identity(row)
         if identity in seen:continue
-        seen.add(identity);clues.append(copy.deepcopy(row))
-    if len(clues)>MAX_MERGED_CLUES:
-        clues=clues[-MAX_MERGED_CLUES:]
-    result['clues']=clues
+        seen.add(identity)
+        if _text(row.get('limited_negative')):
+            negatives.append(copy.deepcopy(row))
+        else:
+            non_negatives.append(copy.deepcopy(row))
+    prior_omitted=previous.get('omitted_clues',0)
+    prior_omitted=prior_omitted if type(prior_omitted) is int and prior_omitted>=0 else 0
+    overflow=max(0,len(non_negatives)-MAX_MERGED_CLUES)
+    if overflow:
+        non_negatives=non_negatives[-MAX_MERGED_CLUES:]
+    total_omitted=prior_omitted+overflow
+    if total_omitted:
+        result['omitted_clues']=total_omitted
+    result['clues']=non_negatives+negatives
     for field,selected in (('question',_text),('next_step',_next_step)):
         if selected(result.get(field)):
             result[field+'_source']=dict(copy.deepcopy(result['source']),pointer='/research_memory/'+field)

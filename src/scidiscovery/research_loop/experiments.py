@@ -802,11 +802,15 @@ def _candidate_view(config, value, *, candidate_references=None):
 
 def _current_call_candidate_references(config, accepted, completed, *, registrations=None):
     """Map current-step local-result-v1 candidate IDs to readable scientific references."""
-    if accepted is None or not isinstance(completed, dict):return {}
-    from . import generic_results
+    if accepted is None or not isinstance(completed, dict) or instance_owner.configuration_root(config) is None:return {}
+    from . import contracts as c, experiment_client, generic_results
+    root = experiment_client.root_for_configuration(config)
+    job = c.read(c.regular(root / 'jobs' / f'{accepted["scope"]["step"]:03d}.json'))
+    if job.get('worker_view_version') != 1:return {}
     if generic_results.protocol(accepted.get('interface', {})) != LOCAL_RESULT_PROTOCOL:return {}
     call_id = accepted['call_id']
     step = accepted['scope']['step']
+    role = accepted['scope'].get('role', 'W')
     calls = [path.name for path in Records(config).calls()]
     if call_id not in calls:return {}
     ordinal = calls.index(call_id) + 1
@@ -815,7 +819,7 @@ def _current_call_candidate_references(config, accepted, completed, *, registrat
     mapping = {}
     for item in generic_results.declarations(row):
         if isinstance(item, dict) and isinstance(item.get('artifact'), str):
-            mapping[generic_results.identity(row, item)] = f'W{step:03d}-C{ordinal:03d}/{item["artifact"]}'
+            mapping[generic_results.identity(row, item)] = f'{role}{step:03d}-C{ordinal:03d}/{item["artifact"]}'
     return mapping
 
 
@@ -3240,44 +3244,61 @@ _MEMO_REF_PREFIXES = (
 )
 
 
-def _call_output_names(call_dir):
-    """Collect retained scientific outputs (including execution logs) for one completed call."""
+def _call_outputs_info(call_dir):
+    """Collect retained scientific outputs (name and optional size) for one completed call."""
     observation_path = call_dir / 'execution-observation.json'
     completed_path = call_dir / 'completed.json'
     if not observation_path.exists() and not completed_path.exists():
         return None
     names = []
+    sizes = {}
     seen = set()
     def add_rows(rows):
         for item in rows or []:
-            name = item.get('name') if isinstance(item, dict) else None
+            if not isinstance(item, dict):
+                continue
+            name = item.get('name')
             if isinstance(name, str) and name not in seen:
                 seen.add(name)
                 names.append(name)
+                size = item.get('size_bytes')
+                if type(size) is int and size >= 0:
+                    sizes[name] = size
+                elif isinstance(item.get('path'), str):
+                    try:
+                        sizes[name] = Path(item['path']).stat().st_size
+                    except OSError:
+                        pass
     if observation_path.exists():
         observed = json.loads(read(observation_path))
         if isinstance(observed.get('scientific_outputs'), list):
             add_rows(observed['scientific_outputs'])
-            return names
+            return names, sizes
     if completed_path.exists():
         completed = json.loads(read(completed_path))
         add_rows(completed.get('outputs'))
-    return names
+    return names, sizes
 
 
-def _resolve_memo_ref(records, raw_ref):
+def _resolve_memo_ref(records, raw_ref, *, scope=None):
     value = raw_ref.strip() if isinstance(raw_ref, str) else ''
     if not value:
         raise CallerError('--ref requires a nonempty evidence reference or short call handle such as C001.')
-    match = re.fullmatch(r'(C\d{1,6})(?:/(.+))?', value)
+    scoped_value = value
+    if isinstance(scope, dict) and isinstance(scope.get('role'), str) and type(scope.get('step')) is int:
+        prefix = f'{scope["role"]}{scope["step"]:03d}-'
+        if value.startswith(prefix) and re.fullmatch(r'C\d{1,6}(?:/(.+))?', value[len(prefix):]) is not None:
+            scoped_value = value[len(prefix):]
+    match = re.fullmatch(r'(C\d{1,6})(?:/(.+))?', scoped_value)
     if match is not None:
         handle, requested = match.groups()
         if requested is not None and any(part in ('', '.', '..') for part in requested.split('/')):
             raise CallerError('--ref requires an exact retained output path after the call handle.')
         call_id = resolve_call_id(records, handle)
-        names = _call_output_names(records.directory(call_id))
-        if names is None:
+        info = _call_outputs_info(records.directory(call_id))
+        if info is None:
             raise CallerError(f'{value} has no completed evidence yet.')
+        names, sizes = info
         if requested is not None:
             aliases = {requested, requested.removeprefix('artifacts/')}
             choices = [name for name in names if name in aliases]
@@ -3291,10 +3312,15 @@ def _resolve_memo_ref(records, raw_ref):
             choices = data
         elif 'result.json' in names:
             choices = ['result.json']
-        elif 'execution-logs/stdout.txt' in names:
-            choices = ['execution-logs/stdout.txt']
-        elif 'execution-logs/stderr.txt' in names:
-            choices = ['execution-logs/stderr.txt']
+        elif 'execution-logs/stdout.txt' in names or 'execution-logs/stderr.txt' in names:
+            has_stdout = 'execution-logs/stdout.txt' in names
+            has_stderr = 'execution-logs/stderr.txt' in names
+            stdout_size = sizes.get('execution-logs/stdout.txt')
+            stderr_size = sizes.get('execution-logs/stderr.txt')
+            if has_stderr and (not has_stdout or (stdout_size == 0 and (stderr_size is None or stderr_size > 0))):
+                choices = ['execution-logs/stderr.txt']
+            else:
+                choices = ['execution-logs/stdout.txt']
         else:
             choices = names
         if len(choices) != 1:
@@ -3307,7 +3333,7 @@ def _resolve_memo_ref(records, raw_ref):
     if re.fullmatch(r'[HWAE]\d{3,}-C\d{3,}(?:/.*)?', value) is not None or value.startswith('local-'):
         raise CallerError(
             '--ref requires an evidence path (such as C001, C001/artifacts/<name>, artifacts/<name>, '
-            'W001-I001 or inputs/...), not a candidate reference.')
+            'W001-I001 or inputs/...), not another step\'s candidate reference.')
     if not (value.startswith(_MEMO_REF_PREFIXES) or re.fullmatch(r'[HWAE]\d{3,}-I\d{3,}', value) is not None):
         raise CallerError(
             '--ref must be a public evidence path (artifacts/..., inputs/..., work/retained-experiments/..., '
@@ -3359,7 +3385,7 @@ def publish_memo(config, *, kind, text, refs=(), applicability=None, action=None
     if kind == 'next' and refs:
         raise CallerError('--ref belongs to a finding, negative or open question.')
     records = Records(config)
-    resolved_refs = [_resolve_memo_ref(records, item) for item in (refs or [])]
+    resolved_refs = [_resolve_memo_ref(records, item, scope=config.get('scope')) for item in (refs or [])]
     if kind in {'finding', 'negative', 'open'} and not resolved_refs:
         raise CallerError(f'--kind {kind} requires at least one --ref (such as C001 or an artifact/input path).')
     with records.lease():
@@ -4039,9 +4065,12 @@ def main(argv=None):
                 scope=dict(kind='single_call',node='current')))
     if registered_view is not None and result.get('status')!='integrity_error':
         result=dict(result,**registered_view)
-    if (isinstance(result.get('candidate_ids'),list) and feedback_config is not None
+    if (isinstance(result.get('candidate_ids'),list) and current_candidate_refs
+            and feedback_config is not None and instance_owner.configuration_root(feedback_config) is not None
             and result.get('status')!='integrity_error'):
-        result=_candidate_view(feedback_config,result,candidate_references=current_candidate_refs)
+        result=dict(result,candidate_ids=[
+            current_candidate_refs.get(identity,identity) if isinstance(identity,str) else identity
+            for identity in result['candidate_ids']])
     # CLI is a compact model view; the complete collection is already durable.
     if isinstance(result.get('outputs'),list):
         original=result['outputs'];result=dict(result,outputs=[])

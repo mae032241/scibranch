@@ -65,44 +65,98 @@ def resolve(root, job, declaration, *, source=None, inventory=None, source_facts
     """Resolve only the declared candidate slots, preserving unresolvable advice."""
     if not isinstance(declaration,dict):return copy.deepcopy(declaration)
     from . import candidate_refs, generic_results, handoff_state, originals
-    value=copy.deepcopy(declaration);current=None;retained=None
+    value=copy.deepcopy(declaration);current=None;retained=None;current_exact=None;current_short=None
+
+    def load_current(*, require_inventory=True):
+        nonlocal current, retained, current_exact, current_short
+        if current is not None:
+            return
+        if source_facts is not None:
+            if source_facts['job'] != job or (source is not None and source_facts['owner'] != source):
+                raise ValueError('Candidate nominations differ from their exact source task')
+            if 'observation' in source_facts:
+                observed = source_facts['observation']
+            elif 'seal' in source_facts and 'owner' in source_facts:
+                observed = handoff_state._observation_facts(source_facts)
+            else:
+                observed = None
+            current = (observed or {}).get('managed_calls', [])
+            if source is not None and source.inherited:
+                retained = ({row['id'] for row in (observed or {}).get('candidates', [])}
+                    & {row['id'] for row in generic_results.candidates(current)})
+        elif source is not None and source.inherited:
+            with handoff_state.loading():
+                if originals.source_job(source)!=job:
+                    raise ValueError('Candidate nominations differ from their exact source task')
+                seal=c.read(originals.source_record(source,'result-identity.json'))
+                observed=(c.read(originals.resolve_ref(source,seal['observations']))
+                    if seal.get('observations') is not None else None)
+            current=(observed or {}).get('managed_calls',[])
+            retained=({row['id'] for row in (observed or {}).get('candidates',[])}
+                & {row['id'] for row in generic_results.candidates(current)})
+        elif root is not None:
+            seal_path=c.host_record(c.workspace(root,job['step']))/'result-identity.json'
+            if seal_path.exists():
+                receipt=c.read(c.regular(seal_path)).get('observations')
+                current=(c.read(c.regular(root/receipt['path']))['managed_calls'] if receipt else [])
+            elif inventory is not None:
+                current=inventory.managed_calls
+            elif require_inventory:
+                raise ValueError('Current candidate nominations require their accepted inventory')
+            else:
+                current=[]
+        elif inventory is not None:
+            current=inventory.managed_calls
+        else:
+            current=[]
+        refs=candidate_refs.references([dict(step=job['step'],role=job['role'],
+            observation=dict(managed_calls=current,candidates=generic_results.candidates(current)))])
+        current_exact={ref:canonical for canonical,ref in refs.items()
+            if retained is None or canonical in retained}
+        current_short={}
+        for ref,canonical in current_exact.items():
+            for alias in candidate_refs.short_aliases(ref):
+                current_short.setdefault(alias,[]).append(canonical)
+
     for row in [row for kind in ('representatives','extras')
             for row in (value.get(kind,[]) if isinstance(value.get(kind),list) else [])]:
         if not isinstance(row,dict):continue
         candidate=row.get('candidate')
         if isinstance(candidate,str):
+            if (root is not None or source is not None and source.inherited
+                    or source_facts is not None or inventory is not None):
+                load_current(require_inventory=False)
+                if candidate in current_exact:
+                    row['candidate']=current_exact[candidate]
+                    continue
+                short=candidate_refs.short_handle(candidate)
+                if short is not None and short in current_short:
+                    hits=list(dict.fromkeys(current_short[short]))
+                    try:
+                        prior=candidate_refs.resolve_reference(root,job,candidate,source=source)
+                    except ValueError:
+                        # Ambiguity or unavailability in prior prefix cannot silently
+                        # resolve a colliding short handle to one producer.
+                        if len(hits)==1 and root is not None and 'prefix' in job.get('history',{}):
+                            from . import accepted_prefix
+                            try:
+                                accepted_prefix.candidate(root,accepted_prefix.for_job(job),candidate)
+                            except candidate_refs.UnresolvedCandidateReference:
+                                row['candidate']=None
+                                continue
+                            except (FileNotFoundError,ValueError):
+                                pass
+                        row['candidate']=hits[0] if len(hits)==1 else None
+                        continue
+                    if prior!=candidate and prior not in hits:
+                        hits.append(prior)
+                    row['candidate']=hits[0] if len(hits)==1 else None
+                    continue
             try:row['candidate']=candidate_refs.resolve_reference(root,job,candidate,source=source)
             except ValueError:row['candidate']=None
         elif (isinstance(candidate,dict) and all(isinstance(candidate.get(key),str) for key in ('call_id','artifact'))
                 and (root is not None or source is not None and source.inherited)):
-            if current is None:
-                if source_facts is not None:
-                    if source_facts['job'] != job or (source is not None and source_facts['owner'] != source):
-                        raise ValueError('Candidate nominations differ from their exact source task')
-                    observed = source_facts['observation']
-                    current = (observed or {}).get('managed_calls', [])
-                    if source is not None and source.inherited:
-                        retained = ({row['id'] for row in (observed or {}).get('candidates', [])}
-                            & {row['id'] for row in generic_results.candidates(current)})
-                elif source is not None and source.inherited:
-                    with handoff_state.loading():
-                        if originals.source_job(source)!=job:
-                            raise ValueError('Candidate nominations differ from their exact source task')
-                        seal=c.read(originals.source_record(source,'result-identity.json'))
-                        observed=(c.read(originals.resolve_ref(source,seal['observations']))
-                            if seal.get('observations') is not None else None)
-                    current=(observed or {}).get('managed_calls',[])
-                    retained=({row['id'] for row in (observed or {}).get('candidates',[])}
-                        & {row['id'] for row in generic_results.candidates(current)})
-                else:
-                    seal_path=c.host_record(c.workspace(root,job['step']))/'result-identity.json'
-                    if seal_path.exists():
-                        receipt=c.read(c.regular(seal_path)).get('observations')
-                        current=(c.read(c.regular(root/receipt['path']))['managed_calls'] if receipt else [])
-                    else:
-                        if inventory is None:
-                            raise ValueError('Current candidate nominations require their accepted inventory')
-                        current=inventory.managed_calls
+            load_current(require_inventory=True)
             matches=[generic_results.identity(call,item) for call in current
                 if call['call_id']==candidate.get('call_id') for item in generic_results.declarations(call)
                 if isinstance(item,dict) and item.get('artifact')==candidate.get('artifact')]

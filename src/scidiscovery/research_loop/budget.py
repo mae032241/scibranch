@@ -3045,6 +3045,8 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
                 (remaining is not None and limits['max_tokens'] is not None
                     and remaining<=.1*limits['max_tokens']) if ordinary_w else
                     bool(followup_tokens) and budget_limits.reached(remaining,sum(followup_tokens.values())))):
+        rework_refusal=(delivery_review.rework_reason(job,seconds_remaining=shared_seconds)
+            if delivery_review.scope(job)=='delivery_review' else None)
         notice=budget_notice.closeout_notice(job,intent,dimension=dimension,
             target_reached=target is not None and used is not None and used>=target,
             target_near=target is not None and used is not None and used>=.8*target,
@@ -3056,8 +3058,8 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
             followup_tokens=followup_tokens if dimension=='token' else None,
             author=author,final_return=final_return is not None,
             wall_deadline=wall_worker,used=used,target=target,
-            delivery_rework_closed=(delivery_review.scope(job)=='delivery_review'
-                and delivery_review.rework_reason(job,seconds_remaining=shared_seconds)=='delivery_review_rework_window'))
+            delivery_rework_closed=rework_refusal is not None,
+            delivery_rework_time_closed=rework_refusal=='delivery_review_rework_window')
         if notice is not None:notices[dimension]=notice
     progress_notice=budget_notice.worker_progress_notice(job,intent,active_seconds=duration,
         target_seconds=targets['max_seconds'] if targets else None,

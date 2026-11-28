@@ -244,11 +244,11 @@ def source_facts_from_sealed(root, facts, *, head, resolve_choices=True):
     if resolve_choices and 'control' not in facts:
         job, payload, owner = facts['job'], facts['payload'], facts['owner']
         nominations = payload.get('candidate_nominations')
-        dict_choices = isinstance(nominations, dict) and any(
-            isinstance(row, dict) and isinstance(row.get('candidate'), dict)
+        has_choices = isinstance(nominations, dict) and any(
+            isinstance(row, dict) and isinstance(row.get('candidate'), (dict, str))
             for field in ('representatives', 'extras')
             for row in (nominations.get(field, []) if isinstance(nominations.get(field, []), list) else []))
-        if dict_choices or owner.inherited:
+        if has_choices or owner.inherited:
             _observation_facts(facts)
         with loading():
             control = candidate_refs.control_payload(job, payload, root=root,

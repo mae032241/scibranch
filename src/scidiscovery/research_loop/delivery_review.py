@@ -64,7 +64,9 @@ def freeze_state(job, *, sources, selected, limits):
                 0. if total is None else selected['rework_fraction'] * total))
     # Only the immediate W return is a fresh rework admission. Its handoffs and
     # accepted native originals retain existing admission/recovery semantics.
-    source = sources.get(job['step'] - 1)
+    parent_steps = [int(ref['path'].split('/')[2]) for ref in job.get('direct_refs', [])]
+    latest_parent = max(parent_steps, default=job['step'] - 1)
+    source = sources.get(latest_parent)
     if (job['role'] == 'W' and source is not None and scope(source['job']) == 'delivery_review'
             and source['payload'].get('next_action') in {'resume_research', 'continue_w'}
             and 'window' in source['job'].get('delivery_review_state', {})):

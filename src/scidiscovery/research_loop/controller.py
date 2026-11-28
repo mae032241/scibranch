@@ -1477,6 +1477,7 @@ def _recover_cursor(root, *, fork, resumed, head, events):
         supervision_request=fork['route'].get('supervision_request')
         completed=max((source_number(ref) for ref in fork['completed_source_refs']),default=0)
         first_step=fork['next_step']
+    resumed_source=None
     if resumed is not None:
         payload=budget.resume_cursor(root,resumed,events=events)
         source_steps=[ref['step'] for ref in payload['source_refs']]
@@ -1489,6 +1490,7 @@ def _recover_cursor(root, *, fork, resumed, head, events):
         supervision_request=payload.get('supervision_request')
         completed=max(source_steps,default=0)
         last=handoff_state.read_sealed(root,completed) if completed else None
+        resumed_source=fork_runtime.source_job(root,completed) if completed else None
         first_step=resumed['first_step']
     unavailable=accepted_budget.unavailable_consultation(root,head=head)
     saved=(unavailable['route'] if unavailable is not None else
@@ -1509,7 +1511,7 @@ def _recover_cursor(root, *, fork, resumed, head, events):
             completed=head['prefix']['tip']['step'] if head['prefix']['tip'] is not None else 0
             last=handoff_state.read_sealed(root,completed) if completed else None
             first_step=slot['step']
-        return _RunCursor(route,completed,first_step,last,supervision_request)
+        return _RunCursor(route,completed,first_step,last,supervision_request,resumed_source)
     completed=saved['completed']
     route=_route_from_payload(saved['route'],current_h=saved['current_h'],current_w=saved['current_w'])
     last=handoff_state.read_sealed(root,completed)
@@ -2196,8 +2198,20 @@ def _resume_final(root, begin):
     events,_ = budget._events(root)
     raised = budget._threshold_raised(events,begin['seq'])
     cursor = begin['resume_cursor']
-    if not raised or _launch_limit(root,contracts.settings(root),role=cursor['role'],
-            evidence_return=cursor.get('evidence_return'),has_prior_work=begin['source_cutoff']>0) is not None:
+    if not raised:
+        return False
+    source_step = source_job = source_result = None
+    if cursor['source_refs']:
+        reference = cursor['source_refs'][-1]
+        source_step = reference['step']
+        source_job, source_result, _, seal_ref = history._source(root, source_step)
+        if seal_ref != reference['seal_ref']:
+            raise ValueError('Final resume source seal identity changed')
+    rework_job = (source_job if cursor['role'] == 'W' and source_job is not None
+        and delivery_review.scope(source_job) == 'delivery_review' else None)
+    if _launch_limit(root,contracts.settings(root),role=cursor['role'],
+            evidence_return=cursor.get('evidence_return'),has_prior_work=begin['source_cutoff']>0,
+            rework_job=rework_job) is not None:
         return False
     if (root/'pause.request').exists() or correction.gate(root,begin['source_cutoff']) is not None:
         return False
@@ -2206,12 +2220,7 @@ def _resume_final(root, begin):
         return False  # Finish/collect this exact original A first.
     from . import accepted_budget
     first = max(begin['first_step'],accepted_budget.read(root)['max_local_step'])+1
-    if cursor['source_refs'] and cursor['author_correction'] is None:
-        reference = cursor['source_refs'][-1]
-        source_step = reference['step']
-        source_job, source_result, _, seal_ref = history._source(root, source_step)
-        if seal_ref != reference['seal_ref']:
-            raise ValueError('Final resume source seal identity changed')
+    if source_job is not None and cursor['author_correction'] is None:
         if role_share.reason(root, source_step, source_job, source_result, cursor['role'],
                 cursor['correction_request'], allow_repeat=source_result.get('next_action') == 'wait',
                 evidence_return=cursor.get('evidence_return')) is not None:

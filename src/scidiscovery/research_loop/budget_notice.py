@@ -102,10 +102,12 @@ def _format_node_usage(dimension, used, target):
 
 def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, target_near=False,
         target_overrun=False, shared_risk=False, shared_expired=False, shared_exhausted=False, followup_tokens=None,
-        author=False, final_return=False, wall_deadline=False, used=None, target=None, delivery_rework_closed=False):
+        author=False, final_return=False, wall_deadline=False, used=None, target=None,
+        delivery_rework_closed=False, delivery_rework_time_closed=None):
     """Render only already-loaded observations; unknown usage is never zero."""
     if dimension not in {'token', 'time'}:
         raise ValueError('Unknown budget advice dimension')
+    time_rework_closed = delivery_rework_closed if delivery_rework_time_closed is None else delivery_rework_time_closed
     target_overrun = bool(target_overrun and target_reached)
     author = author or intent.get('continuation_kind') == 'author_closeout' or intent.get('author_closeout') is not None
     ordinary_w = ordinary_worker(job, intent, author=author, final_return=final_return)
@@ -116,7 +118,7 @@ def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, t
         followup_tokens = None
     # Global exhaustion changes ordinary A's advice, not this dimension's trigger.
     if not (target_reached or target_near or shared_reached or shared_risk
-            or dimension=='time' and delivery_rework_closed):
+            or dimension=='time' and time_rework_closed):
         return None
     cause = 'shared' if shared_reached or shared_risk or ordinary_w and (shared_expired or shared_exhausted) else 'node'
     risk = dimension.capitalize()+' budget risk.'
@@ -151,7 +153,7 @@ def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, t
         elif binding['kind']=='delivery_correction':
             text=(risk+' W: save the exact correction/gaps; return for final reassessment. '
                 'No scope expansion/replay; original permissions/budgets hold; unknown usage != 0.')
-        elif exhausted or delivery_rework_closed:
+        elif exhausted or delivery_rework_closed or delivery_rework_time_closed:
             cause='shared'
             text=(risk+' A: conclude from originals; exact deliver or reject all with finish. '
                 'No correction/new W/E/extra FINAL; permissions hold; unknown usage != 0.')

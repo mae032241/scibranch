@@ -871,10 +871,13 @@ def test_memo_resolves_stdout_probe_log_and_rejects_candidate_or_unrecognized_re
     explicit = e.publish_memo(config, kind='finding', text='Stderr trace',
         refs=['C001/execution-logs/stderr.txt'])
     assert explicit['refs'] == ['work/retained-experiments/0001-probe/outputs/execution-logs/stderr.txt']
-    for bad_ref in ('W001-C001', 'W001-C001/artifacts/model.bin', 'local-001-call-001', 'nonexistent.txt'):
+    scoped = e.publish_memo(config, kind='finding', text='Scoped current handle',
+        refs=['W001-C001'])
+    assert scoped['refs'] == ['work/retained-experiments/0001-probe/outputs/execution-logs/stdout.txt']
+    for bad_ref in ('W002-C001', 'W002-C001/artifacts/model.bin', 'local-001-call-001', 'nonexistent.txt'):
         with pytest.raises(e.CallerError):
             e.publish_memo(config, kind='finding', text='Bad ref', refs=[bad_ref])
-    assert len(e.load_memos(config['record_dir'], scope=config['scope'])) == 2
+    assert len(e.load_memos(config['record_dir'], scope=config['scope'])) == 3
 
 
 def test_memo_delta_bounds_carried_non_negative_clues():

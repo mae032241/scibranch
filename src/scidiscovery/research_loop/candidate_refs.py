@@ -203,21 +203,24 @@ def stopped_reference(job, identity):
 
 def is_available(root,job,identity):
     if stopped_reference(job,identity) is not None:return True
-    short=short_handle(identity)
+    allow_short=job.get('worker_view_version')==1
+    short=short_handle(identity) if allow_short else None
     stopped_short=[]
     if short is not None:
         stopped_rows=(job.get('stopped_candidates') or {}).get('candidates',[])
         stopped_short=[row for row in stopped_rows if short in short_aliases(row['reference'])]
         if len(stopped_short)>1:return False
     from . import accepted_prefix
-    try:retained=accepted_prefix.candidate(root,accepted_prefix.for_job(job),identity)
-    except (FileNotFoundError,UnresolvedCandidateReference):retained=None
+    try:retained=accepted_prefix.candidate(root,accepted_prefix.for_job(job),identity,allow_short=allow_short)
+    except UnresolvedCandidateReference:return False
+    except FileNotFoundError:retained=None
     except ValueError as error:
         if str(error)=='Candidate reference is outside this frozen scientific task':retained=None
         else:raise
     if stopped_short:
-        if retained is None or retained['observation']['id']!=stopped_short[0]['candidate_id']:
+        if retained is not None and retained['observation']['id']!=stopped_short[0]['candidate_id']:
             return False
+        return True
     return retained is not None
 
 
@@ -345,8 +348,18 @@ def resolve_reference(root, job, identity, *, source=None):
         if identity!=stopped['reference']:raise ValueError('Use the listed scientific candidate reference')
         return stopped['candidate_id']
     if short_handle(identity) is not None and root is not None and 'prefix' in job.get('history', {}):
-        short = _resolve_short_handle(identity, for_job(job))
         from . import accepted_prefix
+        try:
+            return accepted_prefix.candidate(root,accepted_prefix.for_job(job),identity,allow_short=False)['observation']['id']
+        except FileNotFoundError:
+            pass
+        except ValueError as error:
+            if str(error)!='Candidate reference is outside this frozen scientific task':raise
+        mapping = for_job(job)
+        inverse = {ref: canonical for canonical, ref in mapping.items()}
+        if len(inverse) == len(mapping) and identity in inverse:
+            return inverse[identity]
+        short = _resolve_short_handle(identity, mapping)
         try:
             retained=accepted_prefix.candidate(root,accepted_prefix.for_job(job),identity)['observation']['id']
         except FileNotFoundError:

@@ -528,7 +528,8 @@ def _empty_delivery_catalogue_view(job, task):
     """Explain an explicit frozen zero, never a missing or abbreviated preview."""
     from . import delivery_review
     if (job.get('role')!='A' or purpose(job)!='delivery_review'
-            or delivery_review.scope(job)!='delivery_review'):
+            or delivery_review.scope(job)!='delivery_review'
+            or delivery_review.rework_reason(job) is not None):
         return None
     declared=job.get('configured_delivery')
     if not isinstance(declared,dict) or declared.get('configured') is not True:return None

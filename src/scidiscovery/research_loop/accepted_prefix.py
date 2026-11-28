@@ -255,11 +255,17 @@ def _key_file(base, value):
     return Path(base).joinpath(*[encoded[index:index+100] for index in range(0,len(encoded),100)])/'value.json'
 
 
-def candidate(root, prefix, identity):
+def candidate(root, prefix, identity, *, allow_short=True):
     """Read one exact accepted candidate and its saved material binding."""
     from . import accepted_budget,accepted_search,contracts as c
     from . import candidate_refs
-    short = candidate_refs.short_handle(identity)
+    alias=_key_file(Path(root)/MEMBERS/_view_key(prefix)/'candidate-aliases',identity)
+    resolved=c.read(c.regular(alias))['candidate_id'] if alias.exists() else identity
+    row=accepted_budget.search_row(root,accepted_search.key('candidate',resolved))
+    if row is not None:
+        member(root,prefix,row['first_step'],origin=row.get('origin_identity'))
+        return row
+    short = candidate_refs.short_handle(identity) if allow_short else None
     if short is not None:
         coverage=Path(root)/MEMBERS/_view_key(prefix)/'candidate-short-alias-version.json'
         if prefix['count'] and not coverage.exists():
@@ -284,12 +290,7 @@ def candidate(root, prefix, identity):
             raise candidate_refs.UnresolvedCandidateReference('Candidate reference is ambiguous')
         if matches:
             return matches[0]
-    alias=_key_file(Path(root)/MEMBERS/_view_key(prefix)/'candidate-aliases',identity)
-    if alias.exists():identity=c.read(c.regular(alias))['candidate_id']
-    row=accepted_budget.search_row(root,accepted_search.key('candidate',identity))
-    if row is None:raise ValueError('Candidate reference is outside this frozen scientific task')
-    member(root,prefix,row['first_step'],origin=row.get('origin_identity'))
-    return row
+    raise ValueError('Candidate reference is outside this frozen scientific task')
 
 
 def _publish_candidate_alias(root, prefix, public, canonical, *, first_step):

@@ -283,6 +283,8 @@ def _stopped_source(bundle, candidate_id, spec):
         return dict(path=proof['path'], size_bytes=proof['size_bytes'])
     item['ledger'] = adapter_ref(item['ledger'])
     item['artifact_origin'] = adapter_ref(item['artifact_origin'])
+    if 'registration' in item:
+        item['registration'] = adapter_ref(item['registration'])
     item['objects'] = {label: adapter_ref(proof) for label, proof in item['objects'].items()}
     for proof in spec['inputs']:
         label = proof['label']
