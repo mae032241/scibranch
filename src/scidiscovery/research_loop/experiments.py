@@ -774,20 +774,23 @@ def _diagnostic(error, fallback, *, config=None, detail=True):
     return redact(fallback)
 
 
-def _candidate_view(config, value):
+def _candidate_view(config, value, *, candidate_references=None):
     """Only typed candidate choices use the host's exact readable reference map."""
     if instance_owner.configuration_root(config) is None:return value
     from . import candidate_refs, contracts as c,experiment_client
     root=experiment_client.root_for_configuration(config)
     job=c.read(c.regular(root/'jobs'/f'{config["scope"]["step"]:03d}.json'))
+    references=(candidate_references or {}) if job.get('worker_view_version')==1 else {}
+    def public(identity):
+        return references[identity] if identity in references else candidate_refs.public_reference(root,job,identity)
     def row(item):
         result=dict(item)
         for key in ('candidate_id','parent_candidate'):
-            if key in result:result[key]=candidate_refs.public_reference(root,job,result[key])
+            if key in result:result[key]=public(result[key])
         if isinstance(result.get('parent'),dict):
             result['parent']=dict(result['parent'])
             if 'candidate_id' in result['parent']:
-                result['parent']['candidate_id']=candidate_refs.public_reference(root,job,result['parent']['candidate_id'])
+                result['parent']['candidate_id']=public(result['parent']['candidate_id'])
         return result
     result=row(value)
     if isinstance(result.get('calls'),list):result['calls']=[row(item) for item in result['calls']]
@@ -3114,8 +3117,9 @@ def publish_registration(config, *, call_id, artifact, label=None, metric=None):
     if metric is not None and (not isinstance(metric, str) or not metric.strip()):
         raise CallerError('--metric requires a nonempty metric name from the completed call.')
     records = Records(config)
-    resolved_id = resolve_call_id(records, call_id)
     with records.lease():
+        call_ids=[path.name for path in records.calls()]
+        resolved_id=resolve_call_reference(call_id,call_ids)
         accepted = records.accepted(resolved_id)
         directory = records.directory(resolved_id)
         if generic_results.protocol(accepted['interface']) != LOCAL_RESULT_PROTOCOL:
@@ -3149,6 +3153,14 @@ def publish_registration(config, *, call_id, artifact, label=None, metric=None):
         projected=generic_results.candidates([dict(call_id=resolved_id,scope=config['scope'],status=status,
             result_protocol=LOCAL_RESULT_PROTOCOL,execution=dict(result=result_block),outputs=outputs,
             completed={},candidate_registrations=existing_regs)])
+        ordinal=call_ids.index(resolved_id)+1
+        reference=f'W{step:03d}-C{ordinal:03d}/{checked_artifact}'
+        def registration_response(item,index,*,already_registered):
+            candidate_id=f'local-{step:03d}-{resolved_id}-{index:03d}'
+            response=dict(status='registered',call_id=resolved_id,candidate_id=candidate_id,
+                reference=reference,artifact=checked_artifact,already_registered=already_registered)
+            if item.get('label') is not None:response['label']=item['label']
+            return _candidate_view(config,response,candidate_references={candidate_id:reference})
         def existing_response(item,index,receipt):
             candidate_id=f'local-{step:03d}-{resolved_id}-{index:03d}'
             if sum(item['id']==candidate_id for item in projected)!=1:
@@ -3157,9 +3169,7 @@ def publish_registration(config, *, call_id, artifact, label=None, metric=None):
                     or (metric is not None and item.get('metric')!=metric.strip())):
                 raise CallerError('This artifact is already registered with a different label or metric; preserve its original declaration.')
             _operation_receipt('register',receipt)
-            return dict(status='registered',call_id=resolved_id,
-                candidate_id=candidate_id,
-                artifact=checked_artifact,already_registered=True)
+            return registration_response(item,index,already_registered=True)
         for idx, item in enumerate(base_candidates, 1):
             if isinstance(item, dict) and item.get('artifact') == checked_artifact:
                 return existing_response(item,idx,completed_path)
@@ -3187,17 +3197,8 @@ def publish_registration(config, *, call_id, artifact, label=None, metric=None):
         reg_path = reg_dir / f'{sequence:04d}.json'
         record = dict(version=1, sequence=sequence, call_id=resolved_id, scope=config['scope'], declaration=declaration)
         atomic_files.publish_bytes(reg_path, encoded(record), mode=0o400)
-        candidate_id = f'local-{step:03d}-{resolved_id}-{len(base_candidates) + sequence:03d}'
-        calls = records.calls()
-        ordinal = next((i for i, p in enumerate(calls, 1) if p.name == resolved_id), None)
-        response = dict(status='registered', call_id=resolved_id, candidate_id=candidate_id,
-            artifact=checked_artifact, already_registered=False)
-        if ordinal is not None:
-            response['reference'] = f'W{step:03d}-C{ordinal:03d}/{checked_artifact}'
-        if label is not None:
-            response['label'] = label.strip()
         _operation_receipt('register',reg_path)
-        return response
+        return registration_response(declaration,len(base_candidates)+sequence,already_registered=False)
 
 
 _MEMO_KINDS = frozenset({'finding', 'negative', 'open', 'next'})
@@ -3207,15 +3208,24 @@ def _resolve_memo_ref(records, raw_ref):
     value = raw_ref.strip() if isinstance(raw_ref, str) else ''
     if not value:
         raise CallerError('--ref requires a nonempty evidence reference or short call handle such as C001.')
-    match = re.fullmatch(r'C(\d{1,6})', value)
+    match = re.fullmatch(r'(C\d{1,6})(?:/(.+))?', value)
     if match is not None:
-        call_id = resolve_call_id(records, value)
+        handle, requested = match.groups()
+        if requested is not None and any(part in ('', '.', '..') for part in requested.split('/')):
+            raise CallerError('--ref requires an exact retained output path after the call handle.')
+        call_id = resolve_call_id(records, handle)
         completed_path = records.directory(call_id) / 'completed.json'
         if not completed_path.exists():
             raise CallerError(f'{value} has no completed evidence yet.')
         completed = json.loads(read(completed_path))
         names = [item['name'] for item in completed.get('outputs', [])
                  if isinstance(item, dict) and isinstance(item.get('name'), str)]
+        if requested is not None:
+            aliases = {requested, requested.removeprefix('artifacts/')}
+            choices = [name for name in names if name in aliases]
+            if len(choices) != 1:
+                raise CallerError(f'{value} does not identify one retained output. Use an exact retained output path.')
+            return f'work/retained-experiments/{call_id}/outputs/{choices[0]}'
         data = [name for name in names if name != 'result.json' and not name.startswith('execution-logs/')]
         choices = data or (['result.json'] if 'result.json' in names else names)
         if len(choices) != 1:
@@ -3250,11 +3260,13 @@ def load_memos(record_dir, *, scope):
     return rows
 
 
+@_configuration_effect
 def publish_memo(config, *, kind, text, refs=(), applicability=None, action=None, question=None, supersedes=None):
     """Record one immutable W research memo via a single CLI line."""
-    from . import atomic_files, contracts as c, worker_research
+    from . import atomic_files, worker_research
     if not worker_research.enabled(config) or (config.get('scope') or {}).get('role') != 'W':
         raise CallerError('Research memos require an assigned research W.')
+    _require_new_execution(config,existing_outputs=True)
     if action is not None and (kind != 'next' or not action.strip()):
         raise CallerError('--action requires --kind next and a nonempty action.')
     if applicability is not None and (kind == 'next' or not applicability.strip()):
@@ -3271,7 +3283,7 @@ def publish_memo(config, *, kind, text, refs=(), applicability=None, action=None
     resolved_refs = [_resolve_memo_ref(records, item) for item in (refs or [])]
     if kind in {'finding', 'negative', 'open'} and not resolved_refs:
         raise CallerError(f'--kind {kind} requires at least one --ref (such as C001 or an artifact/input path).')
-    with c.record_writer(Path(config['record_dir'])), records.lease():
+    with records.lease():
         existing = load_memos(config['record_dir'], scope=config['scope'])
         if supersedes is not None:
             if not any(row['memo_id'] == supersedes for row in existing):
@@ -3349,9 +3361,11 @@ def _observe_fetch_destination(work, destination):
     return destination
 
 
+@_configuration_effect
 def fetch_container_file(config, adapter, source, destination):
     """Retain import provenance only for a successful new task-workspace file."""
-    from . import atomic_files, contracts as c, experiment_client
+    from . import atomic_files, experiment_client
+    _require_new_execution(config)
     fetcher = getattr(adapter, 'fetch_file', None)
     if not callable(fetcher):
         raise UnsupportedExecution('Selected executor does not support container file fetch')
@@ -3359,7 +3373,7 @@ def fetch_container_file(config, adapter, source, destination):
     if facts['work'] is None:
         raise CallerError('Container file fetch requires an assigned task workspace.')
     records = Records(config)
-    with c.record_writer(Path(config['record_dir'])), records.lease():
+    with records.lease():
         destination = _observe_fetch_destination(facts['work'], destination)
         fetch_dir = records.root / 'fetches'
         if fetch_dir.is_symlink() or fetch_dir.exists() and not fetch_dir.is_dir():
@@ -3542,7 +3556,6 @@ def main(argv=None):
                 label=args.label,metric=args.metric)
             print(json.dumps(result,ensure_ascii=False,allow_nan=False,separators=(',',':')));return 0
         if args.command=='memo':
-            _require_new_execution(config,existing_outputs=True)
             result=publish_memo(config,kind=args.kind,text=args.text,refs=args.ref,
                 applicability=args.applicability,action=args.action,question=args.question,supersedes=args.supersedes)
             print(json.dumps(result,ensure_ascii=False,allow_nan=False,separators=(',',':')));return 0
@@ -3557,6 +3570,7 @@ def main(argv=None):
             from . import research_notes, experiment_client, contracts as c
             # The exact call is accepted independently of the optional note.
             # Format/path corrections concern this note request only.
+            args.call_id=resolve_call_id(Records(config),args.call_id)
             accepted_note=Records(config).accepted(args.call_id)
             facts=experiment_client.load_client_facts(config)
             try:
@@ -3602,7 +3616,6 @@ def main(argv=None):
             return 0
         adapter=load(config,path=args.config)
         if args.command=='fetch':
-            _require_new_execution(config)
             result=fetch_container_file(config,adapter,args.source,args.to)
             print(json.dumps(result,ensure_ascii=False,allow_nan=False,separators=(',',':')));return 0
         if args.command in {'capabilities','describe'}:

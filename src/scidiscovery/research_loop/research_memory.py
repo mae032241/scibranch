@@ -353,6 +353,7 @@ def preview(science, *, memory, source, accepted=True):
         candidates=copy.deepcopy(rows(memory,'candidates')),clues=copy.deepcopy(rows(memory,'clues')),
         omitted_summary=0,omitted_understanding=0,omitted_limitations=0,
         omitted_question=0,omitted_next_step=0,omitted_candidates=0,omitted_clues=0,
+        **{key:copy.deepcopy(memory[key]) for key in ('question_source','next_step_source') if key in memory},
         **projection,interpretation=update_notice+
             'Authored claims and advisory next step; omissions remain unknown. Sources retain scope and limitations. No execution permission or scientific qualification.')
 
@@ -497,7 +498,34 @@ def _carry_negatives(previous, current_clues):
     return [row for index,row in enumerate(carried) if index in selected], omitted
 
 
-def retain(prior, job, payload, *, source, facts):
+def _merge_memo_delta(previous, result):
+    """Carry already-bound rows without assigning them the new memo's origin.
+
+    CLI memos add claims; an explicitly authored JSON snapshot still replaces
+    them. Keep one copy of each complete authored unit rather than nesting old
+    snapshots. Limited negatives use the existing bounded carry path below.
+    """
+    previous=previous or {}
+    result['candidates']=copy.deepcopy(rows(previous,'candidates'))
+    clues=[];seen=set()
+    for row in [*(row for row in rows(previous,'clues') if not _text(row.get('limited_negative'))),
+                *rows(result,'clues')]:
+        identity=_correction_identity(row)
+        if identity in seen:continue
+        seen.add(identity);clues.append(copy.deepcopy(row))
+    result['clues']=clues
+    for field,selected in (('question',_text),('next_step',_next_step)):
+        if selected(result.get(field)):
+            result[field+'_source']=dict(copy.deepcopy(result['source']),pointer='/research_memory/'+field)
+        elif selected(previous.get(field)):
+            result[field]=copy.deepcopy(previous[field])
+            origin=previous.get(field+'_source')
+            if origin is None and isinstance(previous.get('source'),dict):
+                origin=dict(copy.deepcopy(previous['source']),pointer='/research_memory/'+field)
+            if origin is not None:result[field+'_source']=copy.deepcopy(origin)
+
+
+def retain(prior, job, payload, *, source, facts, memo_delta=False):
     """Carry W's selected memory through consultations and new contexts."""
     previous=expand(prior.get('candidate_memory'))
     if job.get('research_strategy_version') != 3 or job['role'] != 'W' or payload.get('research_memory') is None:
@@ -530,7 +558,9 @@ def retain(prior, job, payload, *, source, facts):
             previous['update_diagnostics']=result['diagnostics']
             previous['update_source']=copy.deepcopy(source)
             return previous
-    intentional_clear=(not result['diagnostics'] and not result['candidates'] and not result['clues']
+    if memo_delta:
+        _merge_memo_delta(previous,result)
+    intentional_clear=(not memo_delta and not result['diagnostics'] and not result['candidates'] and not result['clues']
         and not _text(result.get('question')) and not _next_step(result.get('next_step')))
     if not intentional_clear:
         carried, omitted = _carry_negatives(previous, rows(result, 'clues'))

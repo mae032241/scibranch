@@ -271,7 +271,8 @@ def retained_research_memory(prior, job, payload, *, node_path, memory_facts, me
     return research_memory.retain(prior,job,payload,
         source=dict(source_step=job['step'],source_role=job['role'],
             science='inputs/history/'+node_path+'/'+(memo_page or 'science.json'),
-            original='inputs/history/'+node_path+'/'+(memo_page or 'scientific-original.json')),facts=memory_facts)
+            original='inputs/history/'+node_path+'/'+(memo_page or 'scientific-original.json')),facts=memory_facts,
+        memo_delta=memo_page is not None)
 
 
 def research_navigation(prior, job, payload, *, node_path, memory_facts=None,

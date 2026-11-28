@@ -14,6 +14,10 @@ _SLOTS={'id','candidate_id','candidate_ids','parent_candidate','original_candida
     'recommendation','candidate_recommendation','subject'}
 
 
+class UnresolvedCandidateReference(ValueError):
+    """An authored choice needs a more specific listed candidate reference."""
+
+
 def valid_parent_id(value):
     """Bound typed host keys separately; callers still bind the exact producer."""
     if not isinstance(value,str):return False
@@ -319,7 +323,7 @@ def _resolve_short_handle(identity, mapping):
     if short is None:return None
     hits = [canonical for canonical, ref in mapping.items() if short in short_aliases(ref)]
     if len(hits) > 1:
-        raise ValueError('Candidate reference is ambiguous')
+        raise UnresolvedCandidateReference('Candidate reference is ambiguous')
     return hits[0] if len(hits) == 1 else None
 
 
@@ -342,7 +346,7 @@ def resolve_reference(root, job, identity, *, source=None):
             if str(error)!='Candidate reference is outside this frozen scientific task':raise
             retained=None
         if retained is not None:
-            if short is not None and short!=retained:raise ValueError('Candidate reference is ambiguous')
+            if short is not None and short!=retained:raise UnresolvedCandidateReference('Candidate reference is ambiguous')
             short=retained
         if short is not None:return short
         if _REFERENCE.fullmatch(identity):raise ValueError('Candidate reference is outside this frozen scientific task')

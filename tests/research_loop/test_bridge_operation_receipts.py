@@ -129,9 +129,10 @@ def test_registration_producer_reports_exact_completed_or_sidecar_original(tmp_p
     monkeypatch.setattr(e,'Records',Records)
     monkeypatch.setattr(e,'_require_new_execution',lambda *args,**kwargs:None)
     receipts=[]
+    config=dict(scope=scope,record_dir=str(tmp_path))
     with e.operation_receipt_reporter(lambda command,path:receipts.append((command,path))):
-        result=e.publish_registration.__wrapped__(dict(scope=scope),call_id='original',artifact='artifacts/model.bin')
-        repeated=e.publish_registration.__wrapped__(dict(scope=scope),call_id='original',artifact='artifacts/model.bin')
+        result=e.publish_registration.__wrapped__(config,call_id='original',artifact='artifacts/model.bin')
+        repeated=e.publish_registration.__wrapped__(config,call_id='original',artifact='artifacts/model.bin')
     expected=directory/('completed.json' if base else 'registrations/0001.json')
     assert receipts==[('register',expected),('register',expected)]
     assert result['candidate_id']==repeated['candidate_id']

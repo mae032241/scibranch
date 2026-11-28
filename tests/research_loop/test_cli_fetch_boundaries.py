@@ -11,7 +11,7 @@ import pytest
 from docker_execution.docker_backend import DockerBackend, FileChanged
 from docker_execution.experiments import DockerExecution
 from scidiscovery.research_loop import experiment_client, experiments as e
-from scidiscovery.research_loop import local_experiments, worker_execution_bridge as bridge
+from scidiscovery.research_loop import local_experiments, protocol, worker_execution_bridge as bridge
 from scidiscovery.research_loop.local_experiments import LocalExecution
 
 
@@ -21,7 +21,11 @@ def import_workspace(tmp_path, monkeypatch):
     (work / 'code').mkdir(parents=True)
     (work / 'work').mkdir()
     monkeypatch.setattr(experiment_client, 'load_client_facts', lambda config: dict(work=work))
-    config = dict(record_dir=str(tmp_path / 'records'), scope=dict(step=1))
+    config = dict(record_dir=str(tmp_path / 'records'), scope=dict(
+        step=1, role='W', handoff_protocol=protocol.CURRENT, mechanism_ref=None,
+        job_ref=dict(path=str(tmp_path / 'jobs/001.json')),
+        execution_key=dict(path=str(tmp_path / 'native-evidence/001/native-intent.json')),
+    ))
     return work, config
 
 

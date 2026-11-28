@@ -263,7 +263,7 @@ def candidate(root, prefix, identity):
     if short is not None:
         coverage=Path(root)/MEMBERS/_view_key(prefix)/'candidate-short-alias-version.json'
         if prefix['count'] and not coverage.exists():
-            raise ValueError('Short candidate reference is unavailable for this older prefix; use the full listed scientific reference')
+            raise candidate_refs.UnresolvedCandidateReference('Short candidate reference is unavailable for this older prefix; use the full listed scientific reference')
         if coverage.exists() and c.read(c.regular(coverage)) != dict(version=1):
             raise ValueError('Candidate short reference index version changed')
         path = _key_file(Path(root)/MEMBERS/_view_key(prefix)/'candidate-short-aliases',short)
@@ -275,10 +275,13 @@ def candidate(root, prefix, identity):
                 row = accepted_budget.search_row(root,accepted_search.key('candidate',entry['candidate_id']))
                 if row is None:
                     raise ValueError('Candidate short reference lost its accepted original')
-                member(root,prefix,row['first_step'],origin=row.get('origin_identity'))
+                try:
+                    member(root,prefix,row['first_step'],origin=row.get('origin_identity'))
+                except FileNotFoundError as error:
+                    raise ValueError('Candidate short reference lost its accepted original') from error
                 matches.append(row)
         if len(matches) > 1:
-            raise ValueError('Candidate reference is ambiguous')
+            raise candidate_refs.UnresolvedCandidateReference('Candidate reference is ambiguous')
         if matches:
             return matches[0]
     alias=_key_file(Path(root)/MEMBERS/_view_key(prefix)/'candidate-aliases',identity)

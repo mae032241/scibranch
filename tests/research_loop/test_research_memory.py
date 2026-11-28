@@ -97,6 +97,77 @@ def test_omitted_or_null_whole_memory_keeps_prior_snapshot(payload):
     assert result==prior['candidate_memory'] and result is not prior['candidate_memory']
 
 
+def test_cli_memo_delta_keeps_bound_rows_scalar_origins_and_compact_round_trip():
+    value=selected_memory()
+    value['next_step']=dict(action='Inspect residuals',reason='Keep the earlier next step')
+    evidence=copy.deepcopy(value['candidates'][0]['evidence'])
+    value['clues']=[dict(observed_fact='An earlier observation',evidence=evidence),
+        dict(limited_negative='Only zero initialization failed',applicability='This optimizer',evidence=evidence)]
+    old_source=dict(source_step=1,source_role='W',science='inputs/history/nodes/goal/001/science.json',
+        original='inputs/history/nodes/goal/001/scientific-original.json')
+    previous=research_memory.project(value,**memory_facts(),source=old_source)
+    before=copy.deepcopy(previous)
+    delta=dict(question='',clues=[dict(observed_fact='A new observation',evidence=evidence)])
+    job=dict(step=2,role='W',research_strategy_version=3)
+    retained=lineage.retained_research_memory(dict(candidate_memory=previous),job,dict(research_memory=delta),
+        node_path='nodes/goal/002',memory_facts=memory_facts(),memo_page='memo-memory.json')
+    assert previous==before
+    assert retained['candidates']==previous['candidates']
+    assert retained['clues'][0]==previous['clues'][0]
+    assert retained['clues'][1]['source']==dict(retained['source'],pointer='/research_memory/clues/0')
+    assert retained['clues'][1]['source']['original'].endswith('/002/memo-memory.json')
+    assert retained['question']==value['question'] and retained['next_step']==value['next_step']
+    assert retained['question_source']==dict(old_source,pointer='/research_memory/question')
+    assert retained['next_step_source']==dict(old_source,pointer='/research_memory/next_step')
+    assert retained['retained_negatives']==[previous['clues'][1]]
+    assert research_memory.expand(research_memory.compact(retained))==retained
+    preview=research_memory.preview({},memory=retained,source=retained['source'])
+    assert preview['question_source']==retained['question_source']
+    assert preview['next_step_source']==retained['next_step_source']
+
+    # Repeating a complete memo unit does not accumulate duplicate history or
+    # change the first bound row's origin. Empty CLI deltas cannot clear it.
+    repeated=lineage.retained_research_memory(dict(candidate_memory=retained),dict(job,step=3),
+        dict(research_memory=delta),node_path='nodes/goal/003',memory_facts=memory_facts(),memo_page='memo-memory.json')
+    assert repeated['clues']==retained['clues']
+    assert repeated['candidates']==retained['candidates']
+    assert repeated['retained_negatives']==retained['retained_negatives']
+    assert repeated['question_source']==retained['question_source']
+    assert 'candidate_memory' not in repeated
+    empty=lineage.retained_research_memory(dict(candidate_memory=repeated),dict(job,step=4),
+        dict(research_memory=dict(question='',clues=[])),node_path='nodes/goal/004',
+        memory_facts=memory_facts(),memo_page='memo-memory.json')
+    assert empty['clues']==repeated['clues'] and empty['retained_negatives']==repeated['retained_negatives']
+
+    # An explicitly authored JSON snapshot retains its replacement semantics.
+    cleared=lineage.retained_research_memory(dict(candidate_memory=empty),dict(job,step=5),
+        dict(research_memory=dict(question='',clues=[])),node_path='nodes/goal/005',memory_facts=memory_facts())
+    assert cleared['candidates']==cleared['clues']==[]
+    assert 'retained_negatives' not in cleared
+    assert 'question_source' not in cleared and 'next_step_source' not in cleared
+    assert research_memory.retain(dict(candidate_memory=empty),job,{},source={},facts=None)==empty
+
+
+def test_cli_memo_delta_uses_new_scalar_origins_and_existing_negative_limit():
+    value=selected_memory();evidence=copy.deepcopy(value['candidates'][0]['evidence'])
+    previous=research_memory.project(value,**memory_facts(),source={'original':'old.json'})
+    previous['retained_negatives']=[dict(limited_negative=f'Limited negative {index}',
+        applicability='One tested scope',evidence=evidence,
+        source=dict(original='old.json',pointer=f'/research_memory/clues/{index}'))
+        for index in range(research_memory.MAX_RETAINED_NEGATIVES+3)]
+    delta=dict(question='An explicit new question',clues=[],
+        next_step=dict(action='Compare',reason='New authored next step'))
+    source={'original':'memo-memory.json'}
+    retained=research_memory.retain(dict(candidate_memory=previous),dict(role='W',research_strategy_version=3),
+        dict(research_memory=delta),source=source,facts=memory_facts(),memo_delta=True)
+    assert retained['question']==delta['question'] and retained['next_step']==delta['next_step']
+    assert retained['question_source']==dict(source,pointer='/research_memory/question')
+    assert retained['next_step_source']==dict(source,pointer='/research_memory/next_step')
+    assert len(retained['retained_negatives'])==research_memory.MAX_RETAINED_NEGATIVES
+    assert retained['omitted_retained_negatives']==3
+    assert retained['candidates']==previous['candidates']
+
+
 @pytest.mark.parametrize('optional,reason',[
     (dict(candidates=None),'invalid_memory_shape'),
     (dict(clues=None),'invalid_memory_shape'),
@@ -852,10 +923,18 @@ def test_memo_original_survives_publication_and_fork(tmp_path):
     job = c.build_job(root, 1, 'W', [])
     records = experiment_client._record_directory_from_facts(root, 1, job)
     scope = protocol.stage_scope(root, job)
-    config = dict(record_dir=str(records), scope=scope, research_strategy_version=3)
+    from scidiscovery.research_loop import accepted_budget
+    record = c.host_record(c.workspace(root, 1))
+    task_ref = c.record_ref(root / 'jobs/001.json')
+    intent = dict(task_ref=task_ref)
+    c.write(record / 'native-intent.json', intent)
+    accepted_budget.accept_native(root, 1, record, intent)
+    config = dict(record_dir=str(records), scope=scope, research_strategy_version=3,
+                  native_attempt=dict(number=0, execution_key=task_ref))
     experiments.publish_memo(config, kind='negative', text='Failed the residual check',
         refs=['artifacts/residual.txt'], applicability='original mesh')
-    _, _, record = finish(root, 1, 'W', [], files={'residual.txt':'failed'}, stage_intent='handoff')
+    _, _, record = finish(root, 1, 'W', [], files={'residual.txt':'failed'}, stage_intent='handoff',
+                          preserve_native_intent=True)
     selected = c.build_job(root, 2, 'W', [1])
     prefix = selected['history']['prefix']
     memory = accepted_prefix.navigation(root, prefix)['research']['candidate_memory']

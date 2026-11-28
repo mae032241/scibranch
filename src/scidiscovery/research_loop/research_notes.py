@@ -381,7 +381,13 @@ def recover(config,*,note_id,call_id,binding):
     if not directory.exists():return None
     value=c.read(c.regular(directory/'note.json'))
     if value.get('publication_binding')!=binding:return None
-    accepted=e.Records(config).accepted(call_id)
+    # The immutable publication bound this exact claim before acknowledgement.
+    # Its canonical ID survives any later change to ordinal call handles.
+    original_call_id=value.get('call_id')
+    if (call_id!=original_call_id
+            and (not isinstance(call_id,str) or re.fullmatch(r'C\d{1,6}',call_id.strip()) is None)):
+        raise e.IntegrityError('Authored note recovery differs from its original request call')
+    accepted=e.Records(config).accepted(original_call_id)
     loaded=_acquire(config,directory,accepted=accepted,value=value)
     root=experiment_client._configuration_root(config,allow_standalone=False)
     work=c.workspace(root,config['scope']['step'])

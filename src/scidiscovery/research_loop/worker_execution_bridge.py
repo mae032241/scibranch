@@ -495,7 +495,7 @@ def _note_evidence(config,arguments,response):
     directory=research_notes._paths(config,purpose.note_id)
     root=experiment_client._configuration_root(config,allow_standalone=False)
     public=c.workspace(root,config['scope']['step'])/'work/execution-results/research-notes'/purpose.note_id
-    return [dict(note_id=purpose.note_id,call_id=purpose.call_id,
+    return [dict(note_id=purpose.note_id,call_id=result['call_id'],
         record=e.proof(directory/'note.json'),original=e.proof(directory/'original.raw'),
         public_record=e.proof(public/'note.json'),public_original=e.proof(public/'original.raw'))]
 
@@ -505,13 +505,19 @@ def _verify_note_evidence(config,notes,*,purpose,result):
     if not isinstance(notes,list) or len(notes)!=1:
         raise e.IntegrityError('Cached authored note lost its original acknowledgement')
     value=notes[0];directory=research_notes._paths(config,purpose.note_id)
+    # The sealed original response freezes the alias's canonical call binding.
+    # Later calls must not reinterpret the original request's ordinal handle.
+    call_id=result.get('call_id')
+    requested=purpose.call_id.strip()
+    if (not isinstance(call_id,str) or not e.ID.fullmatch(call_id) or call_id in {'.','..'}
+            or requested!=call_id and re.fullmatch(r'C\d{1,6}',requested) is None):
+        raise e.IntegrityError('Cached authored note original call binding changed')
     root=experiment_client._configuration_root(config,allow_standalone=False)
     public=c.workspace(root,config['scope']['step'])/'work/execution-results/research-notes'/purpose.note_id
     expected=dict(record=directory/'note.json',original=directory/'original.raw',
         public_record=public/'note.json',public_original=public/'original.raw')
     if (set(value)!={'note_id','call_id',*expected} or value['note_id']!=purpose.note_id
-            or value['call_id']!=purpose.call_id or result.get('note_id')!=purpose.note_id
-            or result.get('call_id')!=purpose.call_id
+            or value['call_id']!=call_id or result.get('note_id')!=purpose.note_id
             or result.get('note')!=dict(record=f'work/execution-results/research-notes/{purpose.note_id}/note.json',
                 original=f'work/execution-results/research-notes/{purpose.note_id}/original.raw')):
         raise e.IntegrityError('Cached authored note acknowledgement changed')
@@ -524,9 +530,12 @@ def _verify_calls(config, calls, *, arguments=None, response=None, notes=(), rec
     from . import experiments as e
     result=response.get('result',{}) if isinstance(response,dict) else {}
     purpose=(_request_consumption(arguments)
-        if (calls or result.get('status')=='collected')
+        if (calls or result.get('status') in {'collected','research_note_recorded'})
         and arguments is not None and arguments[:1]!=['resume'] else None)
     note_request=(purpose is not None and purpose.command=='note')
+    if note_request and result.get('status')=='research_note_recorded':
+        if not any(call.get('call_id')==result.get('call_id') for call in calls):
+            raise e.IntegrityError('Cached authored note lost its exact original call acknowledgement')
     consume=(purpose is not None and purpose.command=='collect' and result.get('status')=='collected')
     if consume:
         from . import experiment_client, contracts as c
@@ -774,11 +783,18 @@ def _response_calls(server, request, response, before):
         arguments=[]
     arguments=_option_arguments(arguments)
     if '--' in arguments:arguments=arguments[:arguments.index('--')]
-    if '--call-id' in arguments:
+    if ('--call-id' in arguments
+            and not (arguments[:1]==['note'] and result.get('status')=='research_note_recorded')):
         index=arguments.index('--call-id')
         if index+1<len(arguments):
-            reference=e.resolve_call_reference(arguments[index+1],current)
-            if reference in current:references.add(reference)
+            try:reference=e.resolve_call_reference(arguments[index+1],current)
+            except e.CallerError:
+                # Request addressing is only an optional source of existing
+                # calls here. Its rejection cannot replace the operation's
+                # acquired unknown response or prevent sealing that response.
+                pass
+            else:
+                if reference in current:references.add(reference)
     calls=[];preparations=None
     for reference in sorted(references):
         directory=records.root/'calls'/reference
@@ -860,8 +876,7 @@ def _handle(server, raw, *, retained=False):
                         and request['arguments'] and isinstance(request['arguments'][0],str)
                         and request['arguments'][0] in {'query','lookup','collect','cancel','reconcile','retire','note'}):
                     purpose=_request_consumption(request['arguments'])
-                    addressed=(e.resolve_call_reference(purpose.call_id,before)
-                        if purpose.command!='note' else purpose.call_id)
+                    addressed=e.resolve_call_reference(purpose.call_id,before)
                     if addressed not in before:
                         # Only reject this operation's current addressing scope;
                         # absence here says nothing about another original's state.

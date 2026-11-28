@@ -863,7 +863,7 @@ def _accept_selected_inputs(work, payload, job, diagnostics=None, *, _policy=Non
                     row=matches[0]
                 else:row = history.resolve_implementation(root, object_id, job['history']['prefix'])
             except ValueError as error:
-                if not isinstance(error,history.UnresolvedImplementation) and str(error) not in {
+                if not isinstance(error,(history.UnresolvedImplementation,candidate_refs.UnresolvedCandidateReference)) and str(error) not in {
                         'Candidate reference is outside this frozen scientific task','Use the listed scientific candidate reference'}:
                     raise
                 unresolved.append(dict(code='implementation_unresolved', subject=object_id))

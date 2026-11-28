@@ -2,7 +2,7 @@
 import pytest
 
 from scidiscovery.research_loop import (accepted_budget, accepted_prefix, accepted_search,
-    candidate_refs, contracts as c, experiments, generic_results, stopped_candidates)
+    candidate_refs, contracts as c, experiments, generic_results, protocol, stopped_candidates)
 
 
 def _prefix(tmp_path, monkeypatch):
@@ -63,6 +63,44 @@ def test_legacy_prefix_requires_full_reference_before_selecting_stopped_short_al
         candidate_refs.resolve_reference(tmp_path,job,'C001')
     assert candidate_refs.resolve_reference(tmp_path,job,ref)=='candidate-four'
     assert candidate_refs.resolve_reference(tmp_path,job,'W001-C001/artifacts/model.bin')=='candidate-one'
+
+
+def _selection_job(prefix):
+    return dict(role='W',step=4,handoff_protocol=protocol.CURRENT,research_strategy_version=3,
+        advisory_scope_version=1,worker_view_version=1,lineage_projection_version=1,
+        direct_materials=[],history=dict(prefix=prefix),selected_inputs=[dict(label='former selection')])
+
+
+@pytest.mark.parametrize('unresolved',['ambiguous','legacy'])
+def test_explicit_short_candidate_selection_reports_unresolved_without_fallback(tmp_path,monkeypatch,unresolved):
+    prefix,add=_prefix(tmp_path,monkeypatch)
+    add(1,'candidate-one','W001-C001/artifacts/model.bin')
+    if unresolved=='ambiguous':
+        add(2,'candidate-two','W002-C001/artifacts/model.bin')
+    else:
+        (tmp_path/accepted_prefix.MEMBERS/'branch/candidate-short-alias-version.json').unlink()
+    diagnostics=[]
+    assert c._accept_selected_inputs(tmp_path/'project/nodes/004',
+        dict(implementation_selection=['C001']),_selection_job(prefix),diagnostics)==[]
+    assert diagnostics==[dict(code='implementation_unresolved',subject='C001')]
+
+
+@pytest.mark.parametrize('damage',['index_version','missing_original','missing_candidate_row'])
+def test_explicit_short_candidate_selection_keeps_original_integrity_failures_hard(tmp_path,monkeypatch,damage):
+    prefix,add=_prefix(tmp_path,monkeypatch)
+    add(1,'candidate-one','W001-C001/artifacts/model.bin')
+    if damage=='index_version':
+        c.write(tmp_path/accepted_prefix.MEMBERS/'branch/candidate-short-alias-version.json',dict(version=2))
+    elif damage=='missing_original':
+        accepted_prefix._member_path(tmp_path,prefix,prefix['branch'],1).unlink()
+    else:
+        monkeypatch.setattr(accepted_budget,'search_row',lambda root,key:None)
+    diagnostics=[]
+    with pytest.raises((ValueError,FileNotFoundError)) as failure:
+        c._accept_selected_inputs(tmp_path/'project/nodes/004',
+            dict(implementation_selection=['C001']),_selection_job(prefix),diagnostics)
+    assert not isinstance(failure.value,candidate_refs.UnresolvedCandidateReference)
+    assert diagnostics==[]
 
 
 def _stopped_registration(tmp_path):

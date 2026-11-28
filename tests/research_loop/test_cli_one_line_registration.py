@@ -425,6 +425,8 @@ def test_post_hoc_exp_register_promotes_retained_output_without_rerunning(
     reg_out2 = json.loads(capsys.readouterr().out)
     assert reg_out2['already_registered'] is True
     assert reg_out2['candidate_id'] == reg_out['candidate_id']
+    assert reg_out2['reference'] == reg_out['reference']
+    assert reg_out2['label'] == reg_out['label']
     assert e.main(['--config', str(config_path), 'register', '--call-id', call_id,
                    '--artifact', 'artifacts/model.tar', '--label', 'Different label']) == 2
     assert json.loads(capsys.readouterr().out)['status'] == 'caller_error'
@@ -461,6 +463,38 @@ def test_post_hoc_exp_register_promotes_retained_output_without_rerunning(
     assert projected[0]['metric'] == 0.88
     src = generic_results.source_from_originals(row, regs[0]['declaration'], projected[0]['id'], accepted, completed, original_root=str(tmp_path))
     assert src['candidate_id'] == reg_out['candidate_id']
+
+
+@pytest.mark.parametrize('worker_view_version',[None,1])
+def test_registration_public_receipt_keeps_exact_reference_on_repeat(
+        tmp_path,monkeypatch,capsys,execution_registry,trusted_local_launch,worker_view_version):
+    from scidiscovery.research_loop import experiment_client
+    work,config,config_path=_w_config(tmp_path)
+    script=work/'code/train.py'
+    script.write_text('from pathlib import Path\nPath("artifacts").mkdir(exist_ok=True)\n'
+        'Path("artifacts/model.bin").write_bytes(b"model")\n',encoding='utf-8')
+    assert e.main(['--config',str(config_path),'run','--experiment-dir',str(work/'code'),
+        '--script',str(script),'--declare','baseline','--question','Build baseline',
+        '--retain','artifacts/model.bin'])==0
+    call_id=json.loads(capsys.readouterr().out)['call_id']
+    completed=Path(config['record_dir'])/'calls'/call_id/'completed.json'
+    original=completed.read_bytes()
+    c.write(tmp_path/'jobs/001.json',dict(worker_view_version=worker_view_version))
+    # Isolate public projection from lifecycle admission, using the completed
+    # call originals produced above and a frozen Worker-view marker on disk.
+    monkeypatch.setattr(e,'_require_new_execution',lambda *args,**kwargs:None)
+    monkeypatch.setattr(e.instance_owner,'configuration_root',lambda config:tmp_path)
+    monkeypatch.setattr(experiment_client,'root_for_configuration',lambda config,**kwargs:tmp_path)
+    publish=e.publish_registration.__wrapped__
+    first=publish(config,call_id='C001',artifact='artifacts/model.bin',label='Baseline')
+    repeated=publish(config,call_id=call_id,artifact='artifacts/model.bin')
+    reference='W001-C001/artifacts/model.bin'
+    expected=reference if worker_view_version==1 else f'local-001-{call_id}-001'
+    assert first['candidate_id']==repeated['candidate_id']==expected
+    assert first['reference']==repeated['reference']==reference
+    assert dict(first,already_registered=True)==repeated
+    assert completed.read_bytes()==original
+    assert len(e.call_registrations(completed.parent,call_id=call_id,scope=config['scope']))==1
 
 
 def test_complete_one_line_mechanism_evolution_lifecycle(
@@ -793,4 +827,32 @@ def test_memo_requires_exact_artifact_when_handle_has_multiple_outputs(tmp_path)
     (call / 'completed.json').write_text(json.dumps(dict(outputs=original)))
     with pytest.raises(e.CallerError, match='exact output path'):
         e.publish_memo(config, kind='finding', text='Two results', refs=['C001'])
+    assert e.load_memos(config['record_dir'], scope=config['scope']) == []
+
+
+def test_memo_call_output_handle_binds_one_exact_retained_output(tmp_path):
+    _, config, _ = _w_config(tmp_path)
+    call = Path(config['record_dir']) / 'calls/0001-a'
+    call.mkdir(parents=True)
+    (call / 'completed.json').write_text(json.dumps(dict(
+        outputs=[dict(name=name) for name in ('nested/a.json', 'b.json', 'result.json')])))
+    recorded = e.publish_memo(config, kind='finding', text='Exact output',
+        refs=['C001/artifacts/nested/a.json'])
+    assert recorded['refs'] == ['work/retained-experiments/0001-a/outputs/nested/a.json']
+    assert e.load_memos(config['record_dir'], scope=config['scope'])[0]['refs'] == recorded['refs']
+
+
+@pytest.mark.parametrize('reference,names', [
+    ('C001/artifacts/missing.json', ['a.json', 'b.json']),
+    ('C001/artifacts/a.json', ['a.json', 'artifacts/a.json']),
+    ('C001/artifacts/../a.json', ['a.json']),
+    ('C002/artifacts/a.json', ['a.json']),
+])
+def test_memo_call_output_handle_rejects_missing_ambiguous_or_escaping_output(tmp_path, reference, names):
+    _, config, _ = _w_config(tmp_path)
+    call = Path(config['record_dir']) / 'calls/0001-a'
+    call.mkdir(parents=True)
+    (call / 'completed.json').write_text(json.dumps(dict(outputs=[dict(name=name) for name in names])))
+    with pytest.raises(e.CallerError):
+        e.publish_memo(config, kind='finding', text='Do not save an unresolved handle', refs=[reference])
     assert e.load_memos(config['record_dir'], scope=config['scope']) == []
