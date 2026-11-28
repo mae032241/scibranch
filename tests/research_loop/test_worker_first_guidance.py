@@ -585,12 +585,12 @@ def test_worker_request_renders_comparable_targets_and_discriminating_evidence(t
     prompt,instruction,_=native.render_scientific_request(job,task,{},backend_name=backend_name,
         instruction_transport=transport)
     wire=prompt if transport=='prompt' else prompt+'\n'+(instruction or '')
-    assert 'reuse decisive evidence. When comparison could change the choice' in wire
-    assert wire.count('compare feasible implementations meeting hard correctness and safety constraints')==1
-    assert 'under the declared evaluation and same conditions' in wire
-    assert 'Profile time or conservatism costs if useful.' in wire
+    assert 'For relative targets, reuse decisive evidence.' in wire
+    assert 'If a core comparison is missing, run the cheapest feasible test or profile' in wire
+    assert 'that could change selection before handoff' in wire
+    assert wire.count('Compare implementations meeting hard constraints under the same conditions and task metric')==1
     assert 'Invalid or unconverged baselines cannot show proximity to an optimized reference' in wire
-    assert 'if unavailable, state supported choices and unknown gaps' in wire
+    assert 'If blocked, state why and what remains unknown.' in wire
     assert 'rival explanations change a delivered value or key conclusion' in wire
     assert 'retain estimates and seek a check with differing predicted outcomes' in wire
     assert 'Recomputing under one assumption cannot distinguish rivals' in wire
