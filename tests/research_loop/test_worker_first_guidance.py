@@ -272,21 +272,27 @@ def test_delivered_execution_binding_records_operator_early_receipt_permission(a
     denied = native._execution_request_binding(job, {}, managed['execution_interface'],
         managed['managed_command'], managed.get('managed_launcher'), managed.get('managed_tool'))
     assert (turn_input.digest(binding) == turn_input.digest(denied)) is (not allowed)
-    # The selected bridge publishes the available wait option through its own
-    # bound help, instead of an unconditional prompt-level permission.
-    assert '--wait-seconds 0' not in prompt
+    assert ('early_receipt_usage' in binding) is allowed
+    assert ('exp run <args> --wait-seconds 0' in prompt) is allowed
+    if allowed:
+        assert 'independent background runs, submit successively' in binding['early_receipt_usage']
+        assert 'follow each handoff' in binding['early_receipt_usage']
+        assert 'returned `call_id` with `exp query --call-id <id>`' in binding['early_receipt_usage']
+        assert 'omit `--wait-seconds` to wait for completion' in binding['early_receipt_usage']
+    assert 'exp resume --submission-ref <Snnn>' in prompt
+    assert 'known submission_ref or blocking_submission_ref' in prompt
 
 
-@pytest.mark.parametrize('context',['fresh','unchanged'])
+@pytest.mark.parametrize('context',['fresh','rebound','unchanged'])
 @pytest.mark.parametrize('allowed',[False,True])
 def test_combined_shell_recipe_is_delivered_once_without_changing_wait_permission(context,allowed):
     from scidiscovery.research_loop import native
     job=_worker(5)
-    same=context=='unchanged'
+    same=context!='fresh'
     intent=dict(context_mode='same_session',session=dict(thread_id='original')) if same else {}
     prompt,_,schema=native.render_scientific_request(job,{},intent,backend_name='codex',
         instruction_transport='developer',allow_early_receipt=allowed,
-        requester_job=job if same else None,execution_binding_unchanged=same,
+        requester_job=job if same else None,execution_binding_unchanged=context=='unchanged',
         response_rules_delivered=same,**_managed(5))
     assert ('one non-login shell call' in prompt) is (not same)
     assert ('Submit only after the edit succeeds' in prompt) is (not same)
@@ -295,11 +301,32 @@ def test_combined_shell_recipe_is_delivered_once_without_changing_wait_permissio
     assert ('<edits> && work/.task-bin/exp run <assigned arguments>' in prompt) is (not same)
     assert ('login:false' in prompt) is (not same)
     assert ('standalone experiment already prepared elsewhere' in prompt) is (not same)
-    assert '--wait-seconds 0' not in prompt and PRIVATE_HOST not in prompt
+    assert ('--wait-seconds 0' in prompt) is (allowed and context!='unchanged')
+    assert PRIVATE_HOST not in prompt
     assert schema==c.result_schema('W',**c.response_options(job))
-    if not same:
+    if context!='unchanged':
         binding,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
         assert binding.get('allow_early_receipt',False) is allowed
+
+
+@pytest.mark.parametrize('restriction',[
+    'reviewer','no_query','custom_client','final_only','final_report','correction','final_return','work_repair'])
+def test_early_receipt_usage_requires_ordinary_worker_and_queryable_exp(restriction):
+    from scidiscovery.research_loop import native
+    job=_worker(5,correction=restriction=='correction')
+    intent={}
+    managed=_managed(5)
+    if restriction=='reviewer':job['role']='A'
+    elif restriction=='no_query':managed['execution_interface']['capabilities']['query']=False
+    elif restriction=='custom_client':
+        managed.pop('managed_launcher');managed.pop('managed_tool')
+        managed['managed_command']=['custom']
+    elif restriction in {'final_only','final_report'}:job[restriction]=True
+    elif restriction=='work_repair':intent['work_repair']=dict(code='gap')
+    binding=native._execution_request_binding(job,intent,managed['execution_interface'],
+        managed['managed_command'],managed.get('managed_launcher'),managed.get('managed_tool'),
+        final_return=restriction=='final_return',allow_early_receipt=True)
+    assert 'early_receipt_usage' not in binding
 
 
 @pytest.mark.parametrize('early_receipt',[False,True])

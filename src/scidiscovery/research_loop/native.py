@@ -397,10 +397,10 @@ def _same_thread_updates(job, requester_job, delivered_guidance, *, reuse_prior=
 
 
 def _execution_request_binding(job, intent, interface, command, launcher, tool, *, author=False,
-        allow_early_receipt=False):
+        final_return=False, allow_early_receipt=False):
     """The exact execution instructions this invocation can actually deliver."""
     if interface is None or author or intent.get('output_repair') is not None:return None
-    from . import delivery_review
+    from . import budget_notice, delivery_review
     binding=dict(command=command,lifecycle=interface['capabilities'],result_protocol=interface['result_protocol'])
     if allow_early_receipt:
         binding['allow_early_receipt'] = True
@@ -409,6 +409,12 @@ def _execution_request_binding(job, intent, interface, command, launcher, tool, 
             for row in ((job.get('search') or {}).get('breadth') or {}).get('mechanisms',[])]
     if job.get('role')=='W':
         from scidiscovery.operations.execution import LOCAL_RESULT_PROTOCOL
+        if (allow_early_receipt and budget_notice.ordinary_worker(job,intent,author=author,final_return=final_return)
+                and interface['capabilities'].get('query') is True
+                and (tool is not None or launcher is not None or command==['exp'])):
+            binding['early_receipt_usage']=('For independent background runs, submit successively with '
+                '`exp run <args> --wait-seconds 0` and follow each handoff. Retrieve each by returned '
+                '`call_id` with `exp query --call-id <id>`; omit `--wait-seconds` to wait for completion.')
         if 'worker_run_max_seconds' in interface:
             binding['run_timeout']=dict(max_seconds=interface['worker_run_max_seconds'],
                 usage='For a short probe, exp run --timeout-seconds N stops the experiment at N seconds. The research deadline can end it earlier.')
@@ -729,7 +735,7 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
         if binding_introduced:
             # A fresh context, or a resumed thread now bound to another node.
             tool_binding=_execution_request_binding(job,intent,execution_interface,managed_command,
-                managed_launcher,managed_tool,allow_early_receipt=allow_early_receipt)
+                managed_launcher,managed_tool,final_return=final_return,allow_early_receipt=allow_early_receipt)
             prompt+='\nExecution: '+json.dumps(tool_binding,ensure_ascii=False,separators=(',',':'))
         if direct_shell and (not same_context or not execution_binding_unchanged):
             prompt+=(' For shell commands containing exp run, pass the whole command directly to '
@@ -1535,7 +1541,7 @@ def run_native(root: Path, step: int, attempt=0):
     allow_early_receipt=(settings.get('allow_early_receipt') is True
         and job.get('worker_view_version')==1)
     request_execution_binding_sha256=turn_input.digest(_execution_request_binding(job,intent,interface,
-        command,managed_launcher,managed_tool,author=is_author,
+        command,managed_launcher,managed_tool,author=is_author,final_return=final_return is not None,
         allow_early_receipt=allow_early_receipt))
     requester_job=None;requester_outcome=None;delivered_guidance=[];execution_binding_unchanged=False
     response_rules_delivered=False
