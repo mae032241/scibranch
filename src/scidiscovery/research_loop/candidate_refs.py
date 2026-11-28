@@ -62,12 +62,18 @@ def source_input_ids(value, payload):
             identities.add(identity)
     identity = payload.get('candidate_recommendation')
     if isinstance(identity, str):identities.add(identity)
+    nominations=payload.get('candidate_nominations')
+    if isinstance(nominations,dict):
+        for kind in ('representatives','extras'):
+            for row in nominations.get(kind,[]) if isinstance(nominations.get(kind),list) else []:
+                identity=row.get('candidate') if isinstance(row,dict) else None
+                if isinstance(identity,str):identities.add(identity)
     return identities - {row['id'] for row in value.get('candidates', [])}
 
 
 def source_input_mapping_from_rows(source, job, rows):
     """Bind addressed inputs from produced accepted rows, without loading history."""
-    prefix = job['history']['prefix']
+    prefix = job.get('history',{}).get('prefix')
     result = {}
     for raw, row in rows.items():
         canonical = origin_candidate(source.origin_identity, raw)
@@ -77,10 +83,13 @@ def source_input_mapping_from_rows(source, job, rows):
         if row is None:
             result[raw] = raw
             continue
+        if prefix is None and raw not in job.get('history',{}).get('candidate_ids',[]):
+            result[raw] = raw
+            continue
         if (row.get('origin_identity') != source.origin_identity
                 or row.get('observation', {}).get('id') != canonical
                 or not 0 < row.get('first_step', 0) < job['step']
-                or prefix['count'] == 0 or row['first_step'] > prefix['cutoff']):
+                or prefix is not None and (prefix['count'] == 0 or row['first_step'] > prefix['cutoff'])):
             raise ValueError('Candidate input differs from its exact frozen original')
         result[raw] = canonical
     return result
@@ -339,13 +348,24 @@ def _resolve_short_handle(identity, mapping):
     return hits[0] if len(hits) == 1 else None
 
 
-def resolve_reference(root, job, identity, *, source=None, version=2):
+def resolve_reference(root, job, identity, *, source=None, source_facts=None, version=2):
     if type(version) is not int or version not in (1,2):
         raise ValueError('Unsupported candidate reference version')
     if identity is not None and not isinstance(identity,str):
         raise ValueError('Candidate reference must name one exact scientific object')
     if job.get('worker_view_version')!=1:return identity
     def retained_identity(*,allow_short=True):
+        if source_facts is not None and 'candidate_rows' in source_facts:
+            rows=source_facts['candidate_rows'].values()
+            exact=[row for row in rows if identity in
+                (row['observation']['id'],row.get('public_reference'))]
+            short=short_handle(identity) if allow_short else None
+            matches=[row for row in rows if short in short_aliases(row.get('public_reference',''))] if short else []
+            hits=(matches or exact) if version==1 else (exact or matches)
+            if len(hits)>1:raise UnresolvedCandidateReference('Candidate reference is ambiguous')
+            if not hits:raise ValueError('Candidate reference is outside this frozen scientific task')
+            value=hits[0]['observation']['id']
+            return original_id(source.origin_identity,value) if source is not None and source.inherited else value
         from . import accepted_prefix
         value=accepted_prefix.candidate(root,accepted_prefix.for_job(job),identity,
             allow_short=allow_short,short_first=version==1)['observation']['id']
@@ -417,16 +437,25 @@ def control_payload(job, payload, *, root=None, source=None, inventory=None, sou
         raise ValueError('Unsupported candidate reference version')
     if job.get('worker_view_version')!=1:return payload
     def resolve(identity):
-        try:return resolve_reference(root,job,identity,source=source,version=version)
+        try:return resolve_reference(root,job,identity,source=source,source_facts=source_facts,version=version)
         except ValueError:return identity  # Unused scientific advice cannot veto its original.
     value=copy.deepcopy(payload)
     if job['role']=='W' and 'candidate_nominations' in value:
         from . import candidate_nominations
         value['candidate_nominations']=candidate_nominations.resolve(root,job,value['candidate_nominations'],source=source,inventory=inventory,source_facts=source_facts,version=version)
     if 'candidate_recommendation' in value:value['candidate_recommendation']=resolve(value['candidate_recommendation'])
-    if root is not None and isinstance(value.get('candidate_recommendation'),str) and re.fullmatch(r'[HWAE]\d{3,}-I\d{3,}',value['candidate_recommendation']):
-        from . import history
-        from . import accepted_prefix
-        match=accepted_prefix.candidate_for_implementation(root,accepted_prefix.for_job(job),value['candidate_recommendation'])
-        if match is not None:value['candidate_recommendation']=match
+    if (root is not None and 'prefix' in job.get('history',{})
+            and isinstance(value.get('candidate_recommendation'),str)
+            and re.fullmatch(r'[HWAE]\d{3,}-I\d{3,}',value['candidate_recommendation'])):
+        if source_facts is not None and 'candidate_rows' in source_facts:
+            matches=[row['observation']['id'] for row in source_facts['candidate_rows'].values()
+                if row.get('origin_identity')==job['history']['prefix']['branch']
+                and (row.get('binding') or {}).get('implementation_id')==value['candidate_recommendation']]
+            match=matches[0] if len(matches)==1 else None
+        else:
+            from . import accepted_prefix
+            match=accepted_prefix.candidate_for_implementation(root,accepted_prefix.for_job(job),value['candidate_recommendation'])
+        if match is not None:
+            value['candidate_recommendation']=(original_id(source.origin_identity,match)
+                if source is not None and source.inherited else match)
     return value

@@ -135,11 +135,15 @@ def resolve(root, job, declaration, *, source=None, inventory=None, source_facts
                 if short is not None and short in current_short:
                     hits=list(dict.fromkeys(current_short[short]))
                     try:
-                        prior=candidate_refs.resolve_reference(root,job,candidate,source=source,version=version)
+                        prior=candidate_refs.resolve_reference(root,job,candidate,source=source,source_facts=source_facts,version=version)
+                    except candidate_refs.UnresolvedCandidateReference:
+                        row['candidate']=None
+                        continue
                     except ValueError:
                         # Ambiguity or unavailability in prior prefix cannot silently
                         # resolve a colliding short handle to one producer.
-                        if len(hits)==1 and root is not None and 'prefix' in job.get('history',{}):
+                        if (len(hits)==1 and root is not None and 'prefix' in job.get('history',{})
+                                and not (source_facts is not None and 'candidate_rows' in source_facts)):
                             from . import accepted_prefix
                             try:
                                 accepted_prefix.candidate(root,accepted_prefix.for_job(job),candidate)
@@ -154,7 +158,7 @@ def resolve(root, job, declaration, *, source=None, inventory=None, source_facts
                         hits.append(prior)
                     row['candidate']=hits[0] if len(hits)==1 else None
                     continue
-            try:row['candidate']=candidate_refs.resolve_reference(root,job,candidate,source=source,version=version)
+            try:row['candidate']=candidate_refs.resolve_reference(root,job,candidate,source=source,source_facts=source_facts,version=version)
             except ValueError:row['candidate']=None
         elif (isinstance(candidate,dict) and all(isinstance(candidate.get(key),str) for key in ('call_id','artifact'))
                 and (root is not None or source is not None and source.inherited)):

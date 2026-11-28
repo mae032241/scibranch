@@ -3366,14 +3366,26 @@ def _verify_result_binding(seal,data):
     return version
 
 
-def _candidate_resolution_job(job,source,*,prefix):
-    """Use the consumer's preserved membership namespace at the original cut."""
-    if source is None or not source.inherited or 'prefix' not in job.get('history',{}):return job
-    frozen=job['history']['prefix']
-    if prefix['count']<frozen['count'] or prefix['cutoff']<frozen['cutoff']:
-        raise ValueError('Inherited candidate inputs lost their accepted prefix')
-    bounded=dict(prefix,count=frozen['count'],cutoff=frozen['cutoff'])
-    return dict(job,history=dict(job['history'],prefix=bounded))
+def _candidate_resolution_facts(job, original, *, source, source_facts):
+    """Produce immutable addressed inputs once for either sealed read path."""
+    facts=dict(source_facts,job=job,owner=source)
+    if 'prefix' not in job.get('history',{}):return facts
+    from . import accepted_prefix, candidate_refs, generic_results
+    identities=[]
+    recommendation=original.get('candidate_recommendation')
+    if isinstance(recommendation,str):identities.append(recommendation)
+    nominations=original.get('candidate_nominations')
+    if isinstance(nominations,dict):
+        observed=facts.get('observation') or {}
+        current=candidate_refs.references([dict(step=job['step'],role=job['role'],
+            observation=dict(managed_calls=observed.get('managed_calls',[]),
+                candidates=generic_results.candidates(observed.get('managed_calls',[]))))])
+        for kind in ('representatives','extras'):
+            for row in nominations.get(kind,[]) if isinstance(nominations.get(kind),list) else []:
+                identity=row.get('candidate') if isinstance(row,dict) else None
+                if isinstance(identity,str) and identity not in current.values():identities.append(identity)
+    facts['candidate_rows']=accepted_prefix.original_candidates(source,job,identities)
+    return facts
 
 
 def _sealed_control(job, original, seal, saved, *, root=None, source=None, source_facts=None, snapshot=None):
@@ -3444,15 +3456,18 @@ def _sealed_science(job, seal, raw, result, *, intent, root=None, source=None, s
     options=response_options(job,author_closeout=author_closeout.author_intent(intent))
     original=science_payload(raw,job['role'],job['handoff_protocol'],'selection' in job,**options)
     choices=any(original.get(key) is not None for key in ('candidate_nominations','candidate_recommendation'))
+    if source is None and source_facts is not None:source=source_facts.get('owner')
     if source is not None:root=originals.context_root(source)
-    if choices and source is not None and source.inherited and 'prefix' in job.get('history',{}):
-        from . import accepted_prefix
-        job=_candidate_resolution_job(job,source,prefix=accepted_prefix.current(root))
+    if choices and 'prefix' in job.get('history',{}) and source is None:
+        raise ValueError('Immutable candidate resolution requires its exact source owner')
     snapshot=None
     if choices and source is not None:
         receipt=seal.get('observations') if job['role']=='W' else None
-        source_facts=dict(job=job,owner=source,seal=seal,observation=(
-            read(originals.resolve_ref(source,receipt)) if receipt is not None else None))
+        source_facts=dict(source_facts or {},job=job,owner=source,seal=seal)
+        if 'observation' not in source_facts:
+            source_facts['observation']=(read(originals.resolve_ref(source,receipt))
+                if receipt is not None else None)
+        source_facts=_candidate_resolution_facts(job,original,source=source,source_facts=source_facts)
     if (job['role']=='W' and original.get('candidate_nominations') is not None
             and version is None and seal.get('breadth_snapshot') is not None):
         reference=seal['breadth_snapshot']
@@ -3601,8 +3616,10 @@ def validate(work: Path):
     if (conclusion.exists() or conclusion.is_symlink()) and regular(conclusion).stat().st_size!=seal['raw_ref']['size_bytes']:
         raise ValueError('Saved scientific conclusion projection changed')
     from . import candidate_refs
+    owner=originals.NodeSource(dict(goal_id=inventory.policy['goal_id'],
+        settings_ref=dict(path=str(root.absolute()/'settings.json'))),job['step'],str(root.absolute()),root.absolute())
     payload,saved = _sealed_science(job, seal, raw, result, intent=intent, root=root,
-        source_facts=dict(job=job, observation=observed))
+        source=owner,source_facts=dict(job=job, observation=observed))
     # The sealed interpretation belongs to this exact accepted attempt. New
     # optional-field readers cannot reinterpret already sealed scientific work.
     if not isinstance(seal.get('control_outcome'),dict):

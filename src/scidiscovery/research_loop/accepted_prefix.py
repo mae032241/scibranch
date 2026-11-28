@@ -318,6 +318,90 @@ def candidate_for_implementation(root,prefix,identity):
     return value['candidate_id'] if value['count']==1 else None
 
 
+def original_candidates(source, job, identities):
+    """Produce addressed candidate facts from the transported immutable cut.
+
+    A later fork retains the same ordered originals under another namespace.
+    Neither the consuming head nor mutable candidate indexes are consulted.
+    """
+    from . import candidate_refs, contracts as c, originals
+    prefix=for_job(job)
+    if not identities or prefix['count']==0:return {}
+    count=prefix['count'];cutoff=prefix['cutoff'];tip=prefix['tip']
+    if (type(count) is not int or count<0 or type(cutoff) is not int or cutoff<0
+            or not isinstance(tip,dict)):
+        raise ValueError('Exact accepted scientific prefix required')
+    def load(owner,reference):
+        return c.read(originals.resolve_ref(owner,reference))
+    def bound_owner(owner,reference):
+        identity=reference.get('origin_identity',owner.origin_identity)
+        if not owner.inherited and identity!=owner.origin_identity:
+            manifest=originals._manifest(owner.storage_root)
+            if manifest is None:raise ValueError('Original instance is not bound in this fork')
+            return originals._source(owner.storage_root,manifest,identity,owner.step)
+        return originals.source_for_ref(owner,reference)
+    # Full node-qualified references name their first producer. Bare handles
+    # and raw IDs need the finite frozen cut to detect every possible owner.
+    producers=[re.fullmatch(r'[HWAE]([0-9]{3,})-[CI][0-9]{3,}(?:/artifacts/.+)?',item)
+        for item in identities]
+    steps={int(match[1]) for match in producers} if all(producers) else None
+    retained=source.snapshot.prefix_entries if source.snapshot is not None else ()
+    events=[]
+    if retained:
+        entries=retained[:count]
+        if len(entries)!=count:
+            raise ValueError('Inherited candidate inputs lost their accepted prefix')
+        last=entries[-1]
+        owner=bound_owner(source,last['member_ref'])
+        terminal=load(owner,last['member_ref'])
+        for ordinal,entry in enumerate(entries,1):
+            if steps is None or entry['step'] in steps:
+                events.append((ordinal,entry['step'],entry['scientific_event']))
+    else:
+        # Exact local originals and older explicit source bindings retain the
+        # original namespace. This fallback reads immutable point records only.
+        owner=bound_owner(source,dict(origin_identity=prefix['branch'],path='settings.json'))
+        base=f'{MEMBERS}/{_view_key(prefix)}'
+        terminal=load(owner,dict(path=f'{base}/{originals.identity_key(tip["origin_identity"])}/{tip["step"]:03d}.json'))
+        for ordinal in range(1,count+1):
+            binding=load(owner,dict(path=f'{base}/ordinals/{ordinal:09d}.json'))
+            if steps is not None and binding['step'] not in steps:continue
+            member=load(owner,dict(path=f'{base}/{originals.identity_key(binding["origin_identity"])}/{binding["step"]:03d}.json'))
+            if (member.get('branch')!=prefix['branch'] or member.get('ordinal')!=ordinal
+                    or member.get('origin_identity')!=binding['origin_identity'] or member.get('step')!=binding['step']):
+                raise ValueError('Inherited candidate member lost its exact ordinal binding')
+            reference=member['scientific_event']
+            events.append((ordinal,member['step'],dict(reference,
+                origin_identity=reference.get('origin_identity',owner.origin_identity))))
+    if (terminal.get('ordinal')!=count or any(terminal.get(field)!=tip.get(field)
+            for field in ('origin_identity','step','seal_ref','navigation'))):
+        raise ValueError('Inherited candidate inputs lost their exact frozen prefix')
+    rows={};addressed=set(identities)
+    addressed.update(candidate_refs.original_id(source.origin_identity,item) for item in identities)
+    shorts={candidate_refs.short_handle(item) for item in addressed}-{None}
+    for ordinal,step,reference in events:
+        if not 0<ordinal<=count or not 0<step<=cutoff or step>=job['step']:
+            raise ValueError('Inherited candidate member crosses its frozen input cut')
+        event=load(bound_owner(source,reference),reference)
+        if event.get('kind')!='scientific_seal' or event.get('step')!=step:
+            raise ValueError('Inherited candidate member lost its exact scientific event')
+        for name,change in event['index_updates'].items():
+            if not name.startswith('search/candidate/'):continue
+            row=change['current'];identity=row['observation']['id']
+            if row.get('origin_identity')!=prefix['branch']:
+                identity=candidate_refs.origin_candidate(row['origin_identity'],identity)
+                row=dict(row,observation=dict(row['observation'],id=identity))
+            public=row.get('public_reference',identity)
+            implementation=((row.get('binding') or {}).get('implementation_id')
+                if row.get('origin_identity')==prefix['branch'] else None)
+            if (identity in addressed or public in addressed or implementation in addressed
+                    or shorts.intersection(candidate_refs.short_aliases(public))):
+                if not 0<row['first_step']<=step:
+                    raise ValueError('Inherited candidate lost its exact observed producer')
+                rows[identity]=row
+    return rows
+
+
 def _research_memory_facts(root, prefix, job, payload, seal, observation, *, prior=None,note_references=None):
     """Resolve W-selected identities/references using this publication's facts."""
     from . import candidate_refs,generic_results,research_memory,contracts as c

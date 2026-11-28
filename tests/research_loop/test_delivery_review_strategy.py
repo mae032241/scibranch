@@ -351,11 +351,14 @@ def legacy_finish_original(tmp_path,monkeypatch):
 
 
 def test_pre_rule_finish_original_validates_and_survives_real_sealed_and_fork_consumers(tmp_path,monkeypatch):
-    from scidiscovery.research_loop import decision, fork_sources, originals, instance_science
+    from scidiscovery.research_loop import accepted_prefix, decision, fork_sources, originals, instance_science
     root,source,manifest=legacy_finish_original(tmp_path,monkeypatch)
     before={name:originals.source_record(source,name).read_bytes() for name in
         ('science-output.json','result.json','result-identity.json')}
-    original=c.validate_original(source)
+    with monkeypatch.context() as immutable:
+        immutable.setattr(accepted_prefix,'current',lambda *args,**kwargs:
+            pytest.fail('Immutable legacy validation reopened the receiver accepted prefix'))
+        original=c.validate_original(source)
     assert original['next_action']=='finish' and original['candidate_recommendation']=='retained-invalid'
     monkeypatch.setattr(decision,'require_request',lambda *args:pytest.fail('Existing science must not renew fresh output admission'))
     assert handoff_state.read_sealed(root,3)==original

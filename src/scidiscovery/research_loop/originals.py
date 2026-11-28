@@ -71,12 +71,14 @@ class SourceSnapshot:
     index: dict
     origins: dict
     native_records: dict
+    prefix_entries: tuple = ()
 
 
 def _snapshot(manifest):
     index = _entry_index(manifest['entries'])
     entries = tuple(row for row in manifest['entries'] if row.get('visibility') != 'private_snapshot')
-    return SourceSnapshot(entries, index, manifest['origins'], manifest.get('native_records', {}))
+    return SourceSnapshot(entries, index, manifest['origins'], manifest.get('native_records', {}),
+        tuple(manifest.get('prefix_entries',())))
 
 
 def _entry_index(entries):

@@ -220,12 +220,17 @@ def source_facts(root, step, *, head, base=None, owner=None, resolve_choices=Tru
         head=head,resolve_choices=resolve_choices)
 
 
-def _source_input_mapping(facts, *, head):
+def _source_input_mapping(facts, *, head, payload=None):
     """Load only addressed accepted candidates at the operation's produced head."""
     from . import accepted_search, candidate_refs
     owner, job = facts['owner'], facts['job']
     mapping = facts.setdefault('input_mapping', {})
-    identities = candidate_refs.source_input_ids(facts.get('observation') or {}, facts.get('payload') or {})
+    identities = candidate_refs.source_input_ids(facts.get('observation') or {},
+        (facts.get('payload') or {}) if payload is None else payload)
+    if 'prefix' not in job.get('history',{}):
+        frozen=candidate_refs.source_input_mapping(owner,job)
+        mapping.update({identity:frozen.get(identity,identity) for identity in identities-mapping.keys()})
+        return mapping
     rows = {}
     for identity in identities - mapping.keys():
         canonical = candidate_refs.origin_candidate(owner.origin_identity, identity)
@@ -261,22 +266,21 @@ def source_facts_from_sealed(root, facts, *, head, resolve_choices=True):
                     c._verify_result_binding(facts['seal'],data)
                     facts['result']=json.loads(data)
                 if c._candidate_reference_version(facts['seal']) is None:
-                    resolution_job=c._candidate_resolution_job(job,owner,prefix=head['prefix'])
-                    resolution_facts=dict(facts,job=resolution_job)
-                    if job['role']=='W':_observation_facts(resolution_facts)
+                    if job['role']=='W':_observation_facts(facts)
+                    resolution_facts=c._candidate_resolution_facts(job,payload,source=owner,source_facts=facts)
                     snapshot=None
                     reference=(facts['seal'].get('breadth_snapshot')
                         if job['role']=='W' and payload.get('candidate_nominations') is not None else None)
                     if reference is not None:
                         snapshot=c.read(originals.resolve_ref(owner,reference))
-                    c._sealed_control(resolution_job,payload,facts['seal'],facts['result'],
+                    c._sealed_control(job,payload,facts['seal'],facts['result'],
                         root=root,source=owner,source_facts=resolution_facts,snapshot=snapshot)
                 for field in choices:
                     if field in facts['result']:control[field]=copy.deepcopy(facts['result'][field])
                     else:control.pop(field,None)
             projected_job = job
             if owner.inherited:
-                mapping = _source_input_mapping(facts, head=head)
+                mapping = _source_input_mapping(facts, head=head, payload=control)
                 projected_job = candidate_refs.source_job_view(owner, job, input_mapping=mapping)
                 science_mapping = dict(mapping)
                 if job['role'] == 'W':
