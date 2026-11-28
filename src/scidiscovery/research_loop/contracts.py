@@ -969,9 +969,29 @@ def _material_options(materials, *, sources):
 
 MAX_PRIOR_ASSESSMENTS = 6
 MAX_PRIOR_ASSESSMENTS_BYTES = 2048
+MAX_DELIVERY_REVIEW_HOPS = 32
 
 
-def _prior_delivery_review(worker, *, sources, members, seen, traversal=None, hop_limit=16):
+def _assessment_return_requester(worker, prior):
+    """Recognize one exact consultation/advisory return from its direct links."""
+    requester = prior['step'] - 1
+    special = ('formal_review', 'final_only', 'final_report',
+        'engineering_repair', 'author_correction', 'correction_request')
+    if (requester <= 0 or prior.get('fork_source') is not None or any(prior.get(key) for key in special)
+            or not all(any(ref.get('path') == f'inputs/parents/{requester:03d}/conclusion.json'
+                for ref in task.get('direct_refs', [])) for task in (worker, prior))):
+        return None
+    if (prior.get('purpose') == 'worker_consultation' and prior.get('role') in {'H', 'A', 'E'}
+            and prior.get('evidence_return') == dict(role='W', step=requester)):
+        return requester
+    if (prior.get('role') == 'A' and prior.get('purpose') is None
+            and delivery_review.scope(prior) is None):
+        return requester
+    return None
+
+
+def _prior_delivery_review(worker, *, sources, members, seen, traversal=None, hop_limit=16,
+        allow_consultations=False):
     """Follow one frozen direct W return back to its preceding delivery-review A."""
     def source(step):
         facts = sources[step]
@@ -981,9 +1001,10 @@ def _prior_delivery_review(worker, *, sources, members, seen, traversal=None, ho
 
     hops = 0
     while worker['role'] == 'W':
-        if worker['step'] in seen or any(worker.get(key) for key in (
+        if (worker['step'] in seen or allow_consultations and worker.get('fork_source') is not None
+                or any(worker.get(key) for key in (
                 'purpose', 'formal_review', 'final_only', 'final_report',
-                'engineering_repair', 'author_correction', 'correction_request')):
+                'engineering_repair', 'author_correction', 'correction_request'))):
             return None
         previous = worker['step'] - 1
         if previous <= 0 or not any(ref['path'] == f'inputs/parents/{previous:03d}/conclusion.json'
@@ -997,11 +1018,21 @@ def _prior_delivery_review(worker, *, sources, members, seen, traversal=None, ho
         hops += 1
         facts = source(previous)
         prior = facts['job']
+        if allow_consultations and (prior.get('fork_source') is not None or any(prior.get(key) for key in (
+                'formal_review', 'final_only', 'final_report', 'engineering_repair',
+                'author_correction', 'correction_request'))):
+            return None
         if prior['role'] == 'W':
             worker = prior
             continue
         bound = delivery_review.binding(prior)
         if prior['role'] != 'A' or bound is None or bound['kind'] != 'delivery_review':
+            requester = _assessment_return_requester(worker, prior) if allow_consultations else None
+            if requester is not None:
+                worker = source(requester)['job']
+                if traversal is not None:
+                    traversal['consultation_return'] = True
+                continue
             return None
         if 'payload' not in facts:
             raise KeyError(previous)
@@ -1046,7 +1077,8 @@ def _prior_assessment_entry(step, prior, science, action, *, members):
     return entry
 
 
-def _assessment_reassessment(job, current, *, sources, members, include_prior_assessments=False):
+def _assessment_reassessment(job, current, *, sources, members, include_prior_assessments=False,
+        allow_consultations=False):
     """Follow frozen direct W returns; feedback never depends on candidate matching."""
     if delivery_review.scope(job) != 'delivery_review' or current['role'] != 'W':
         return None
@@ -1058,7 +1090,10 @@ def _assessment_reassessment(job, current, *, sources, members, include_prior_as
         return facts
 
     seen = set()
-    found = _prior_delivery_review(current, sources=sources, members=members, seen=seen)
+    traversal = {}
+    found = _prior_delivery_review(current, sources=sources, members=members, seen=seen,
+        traversal=traversal, allow_consultations=allow_consultations,
+        hop_limit=MAX_DELIVERY_REVIEW_HOPS if allow_consultations else 16)
     if found is None:
         return None
     previous, prior, science, action, reviewed = found
@@ -1086,8 +1121,14 @@ def _assessment_reassessment(job, current, *, sources, members, include_prior_as
     returned = source(current['step'])
     if 'payload' not in returned:
         raise KeyError(current['step'])
-    result['comparison'] = _assessment_comparison(job, reviewed, returned)
-    changes = _assessment_authored_changes(reviewed, returned, members=members)
+    if traversal.get('consultation_return'):
+        result['comparison'] = dict(status='unknown',
+            reason='Intervening consultation or advisory return does not establish candidate correspondence.',
+            current_candidates=(job.get('history', {}).get('view', {}).get('indexes', {})).get('candidates'))
+        changes = None
+    else:
+        result['comparison'] = _assessment_comparison(job, reviewed, returned)
+        changes = _assessment_authored_changes(reviewed, returned, members=members)
     if changes is not None:
         result['authored_changes'] = changes
     if include_prior_assessments:
@@ -1098,7 +1139,8 @@ def _assessment_reassessment(job, current, *, sources, members, include_prior_as
             # At the assessment cap, inspect only the cursor's known terminal
             # conditions; do not acquire another original just to count it.
             step_found = _prior_delivery_review(cursor, sources=sources, members=members, seen=seen,
-                traversal=traversal, hop_limit=0 if len(earlier) == 32 else 16)
+                traversal=traversal, hop_limit=0 if len(earlier) == 32 else 16,
+                allow_consultations=allow_consultations)
             if step_found is None:
                 break
             e_step, e_prior, e_science, e_action, e_reviewed = step_found
@@ -1285,9 +1327,10 @@ def _assessment_handoff(job, *, sources, members, policy):
     if (current is None or current.get('engineering_repair')
             or current.get('author_correction') or current.get('correction_request')):
         return None
-    if job.get('assessment_handoff_version') in (2, 3):
+    if job.get('assessment_handoff_version') in (2, 3, 4):
         reassessment = _assessment_reassessment(job, current, sources=sources, members=members,
-            include_prior_assessments=job['assessment_handoff_version'] >= 3)
+            include_prior_assessments=job['assessment_handoff_version'] >= 3,
+            allow_consultations=job['assessment_handoff_version'] >= 4)
         if reassessment is not None:
             return dict(current_w=f'inputs/parents/{current["step"]:03d}/conclusion.json',
                 reassessment=reassessment)
@@ -1388,7 +1431,7 @@ def _load_assessment_handoff(root, job, *, base, head, sources, members, policy)
                 members[step]=accepted_prefix.member(root,accepted_prefix.for_job(job),step)
 
 
-def _delivery_review_phase(job, *, sources, members, hop_limit=32):
+def _delivery_review_phase(job, *, sources, members, hop_limit=MAX_DELIVERY_REVIEW_HOPS):
     """Classify a delivery_review job from sealed direct lineage without guessing."""
     if delivery_review.scope(job) != 'delivery_review':
         return None
@@ -1441,20 +1484,10 @@ def _delivery_review_phase(job, *, sources, members, hop_limit=32):
             return 'reassessment'
         if prior.get('role') == 'H' and prior.get('purpose') is None and previous == 1:
             return 'initial'
-        requester = previous - 1
-        if requester <= 0 or not links(worker, requester) or not links(prior, requester):
-            return 'unknown'
-        if (prior.get('purpose') == 'worker_consultation'
-                and prior.get('role') in {'H', 'A', 'E'}
-                and prior.get('evidence_return') == dict(role='W', step=requester)):
+        requester = _assessment_return_requester(worker, prior)
+        if requester is not None:
             worker = source(requester)
             continue
-        if (prior.get('role') == 'A' and prior.get('purpose') is None
-                and delivery_review.scope(prior) is None):
-            candidate = source(requester)
-            if candidate.get('role') == 'W':
-                worker = candidate
-                continue
         return 'unknown'
     return 'unknown'
 
@@ -3087,7 +3120,7 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
             if row['candidate_id'] in mapping or row['reference'] in mapping.values():
                 raise ValueError('Stopped candidate identity collides with accepted history')
     if retained is None and role == 'A':
-        job['assessment_handoff_version'] = 3
+        job['assessment_handoff_version'] = 4
     elif retained is not None and 'assessment_handoff_version' in retained:
         job['assessment_handoff_version'] = retained['assessment_handoff_version']
     if retained is not None:

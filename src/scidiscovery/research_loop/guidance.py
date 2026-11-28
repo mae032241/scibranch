@@ -167,21 +167,32 @@ DELIVERY_HIGH_LEVERAGE_GAPS = (
 DELIVERY_REASSESSMENT_CONVERGENCE = (
     'On later reviews, check requested fixes and remaining material gaps first. Compare changes and confirmed '
     'controls with original standards and weight proxies by relevance and independence. If requested checks pass '
-    'with no new failure, do not escalate synthetic stress tests for margin or unchecked subpaths. Reopen a new '
-    'concern only with evidence that it violates an original task requirement or could change candidate selection '
-    'or delivery or overturn a key conclusion, and a feasible action with time to return findings within remaining '
-    'permissions and budget. Otherwise record the limitation and decide. ')
+    'with no new failure, mark their exact criteria closed; do not escalate synthetic stress tests for margin or '
+    'unchecked subpaths alone. Reopen a new concern only with evidence from a demonstrated failure or concrete '
+    'source/requirement conflict that violates an original task requirement or could change candidate selection '
+    'or delivery or overturn a key conclusion, and a feasible action with time to prepare, check, repair if needed, '
+    'return findings and complete independent reassessment within remaining permissions and budget. '
+    'Otherwise record the limitation and decide. ')
+
+
+DELIVERY_REVIEW_CURRENT_EVIDENCE = (
+    'Assess the available evidence against the original standards. Do not infer that prior checks passed or '
+    'failed when their results are unavailable. Return work for a supported material gap only when a feasible '
+    'action could change candidate selection, delivery or a key conclusion, with time to return findings and '
+    'complete independent reassessment within remaining permissions and budget. Otherwise record the limitation '
+    'and decide. ')
 
 
 DELIVERY_RETURN_REPAIR = (
-    'For rejected or fallback inputs, follow the path to final output. Compare each rejection condition with the '
-    'original requirement; fix violations together. Test a permitted input across each disputed boundary and compare '
-    'its output to the expected result. '
-    'Answer every decision_request criterion with evidence or a concrete limitation. Continue only when work on '
-    'an unanswered actionable criterion or a test or fix likely to change the candidate choice fits the remaining '
-    'budget, including time to prepare, run and return findings for independent final assessment. Otherwise nominate '
-    'the exact validated artifact and return to final A now, citing evidence including adverse results, timeouts '
-    'and specific concerns left untested for lack of time.')
+    'Trace rejected or fallback inputs to final output. Compare rejection guards with original requirements; '
+    'fix violations together. Test permitted inputs at disputed boundaries against expected outputs. '
+    'Answer every decision_request criterion with evidence or a concrete limitation. Reuse adequate retained '
+    'controls for the exact candidate version and relevant conditions; repeat only if changes or new evidence '
+    'affect validity, or replication could change the decision. Continue only for an open actionable '
+    'criterion or a test or fix likely to change candidate choice that fits remaining budget, including '
+    'preparation, execution and reporting for independent final assessment. Otherwise nominate the exact '
+    'validated artifact and return to final A now, citing adverse results, timeouts and specific concerns '
+    'untested for lack of time.')
 
 
 EMPTY_DELIVERY_CATALOGUE = (
@@ -240,12 +251,14 @@ def role_contract(job, *, review_phase=None):
     if scope=='delivery_review':
         handoff=job.get('assessment_handoff') or {}
         bound=job['evidence_return']  # purpose() already validated this immutable binding.
-        if handoff.get('reassessment') or bound['corrections_used']==1 or review_phase=='reassessment':
+        if review_phase=='unknown':
+            phase=DELIVERY_REVIEW_CURRENT_EVIDENCE
+        elif handoff.get('reassessment') or bound['corrections_used']==1 or review_phase=='reassessment':
             phase=DELIVERY_REASSESSMENT_CONVERGENCE
-        elif review_phase=='initial' or (review_phase is None and bound['step']==1 and not job.get('fork_source')):
+        elif review_phase=='initial' or (review_phase is None and bound['step']==1 and job.get('fork_source') is None):
             phase=DELIVERY_HIGH_LEVERAGE_GAPS
         else:
-            phase='Review phase is unknown. '+DELIVERY_HIGH_LEVERAGE_GAPS+DELIVERY_REASSESSMENT_CONVERGENCE
+            phase=DELIVERY_REVIEW_CURRENT_EVIDENCE
         return ('Before delivery, assess material objectives, including performance, accuracy, transfer and edge cases. '
             'Check claims against original criteria, data roles and independence. Where permitted, recompute '
             'headline results from retained artifacts. '

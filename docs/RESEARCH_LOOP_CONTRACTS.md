@@ -230,17 +230,22 @@ flagged in the evidence: with budget remaining, both W before requesting final
 assessment and A on initial delivery review prioritize an independent
 discriminator or verification pass rather than only listing it as a limitation.
 On reassessment, A first verifies the requested repairs against their original criteria.
-When requested checks pass with no newly demonstrated failure, A does not escalate to
-harder synthetic stress tests solely for wider margin or unchecked subpaths.
-A returns a newly identified concern to W only when evidence shows a violation of an
+When requested checks pass with no newly demonstrated failure, their exact criteria
+are closed. A does not escalate to harder synthetic stress tests solely for wider
+margin or unchecked subpaths. A returns a newly identified concern to W only when a
+demonstrated failure or concrete source/requirement conflict shows a violation of an
 original task requirement or could change the delivery decision, candidate choice, or
-a key conclusion. The proposed check or repair must fit the remaining permissions
-and budget, including time for W to report back. Otherwise A records the limitation
+a key conclusion. The proposed action must fit the remaining permissions and budget,
+including time to prepare, check, repair if needed, report back, and complete independent
+reassessment. Otherwise A records the limitation
 and decides on the retained candidates. When freezing a new delivery-review contract,
 control resolves the review phase along the sealed direct chain across W handoffs,
 `worker_consultation` returns, and ordinary advisory returns; if a fork boundary,
 unsupported detour, or bounded history lookup leaves the review phase uncertain,
-the instructions describe both cases conditionally. That same A
+the instructions assess available evidence against the original standards without
+inferring prior passes or failures. They do not combine initial-review and reassessment
+instructions or require another declaration before A can decide. Retained tasks keep
+their exact frozen `role_purpose_instruction`; recovery does not regenerate it. That same A
 may accept exact `deliver`, reject every candidate with `finish` and no
 recommendation, request one bounded discriminating check within the existing
 correction scope with `continue_w`, or return to ordinary W research with
@@ -259,18 +264,24 @@ further-work actions require a meaningful `scientific_result` and a concrete
 `change_criterion` states what result would resolve the gap, show material progress,
 or change the next research step or supported candidate; it need not reverse a
 deliver-versus-finish decision. The generated pre-delivery question defers action
-descriptions to `delivery_selection`; W receives the exact requested criterion,
-and reassessment first applies it to the retained originals, then compares changes
+descriptions to `delivery_selection`; W receives the exact requested criterion and
+reuses adequate retained controls for the same candidate version and relevant
+conditions, repeating only when changes or new evidence affect their validity or
+replication itself could change the decision. Reassessment first applies the criterion
+to the retained originals, then compares changes
 and already confirmed controls against the original objectives, focusing on
 unresolved material evidence and credible uncovered requirements within the
-review budget. When a sealed return chain identifies the previous delivery assessment,
-A receives its question, criterion and a link to its findings. A short list of
-changed authored files identifies where to inspect the two W versions. For newly
-prepared version-3 assessment handoffs (`assessment_handoff_version=3`) in
+review budget. Newly prepared version-4 assessment handoffs
+(`assessment_handoff_version=4`) retain the exact previous delivery assessment as
+`previous_a` across W handoffs and H/A/E consultation returns. A receives the
+previous delivery assessment's question, criterion and a link to its findings.
+Direct returns can include a short list of changed authored files. Across a
+consultation, candidate correspondence is marked unknown and the file comparison
+is omitted. As in version 3, in
 multi-round delivery-review chains, A also receives a bounded `prior_assessments`
 trail (up to 6 entries within 2048 serialized bytes, with an explicit omission
 count) linking earlier delivery-review A steps preceding `previous_a`. A traversal cutoff marks the omission count as a lower bound. Earlier
-frozen v1/v2 jobs retain their exact handoff shape. Candidate
+frozen v1/v2/v3 jobs retain their exact handoff shape. Candidate
 metrics require verified identities and comparable evaluation conditions.
 
 A negative result

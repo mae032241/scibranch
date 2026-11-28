@@ -541,9 +541,9 @@ def test_v3_prior_assessments_marks_worker_hop_cap_as_lower_bound():
     assert reassessment['prior_assessments_omitted_count_is_lower_bound'] is True
 
 
-def test_new_delivery_review_job_stamps_assessment_handoff_version_3(tmp_path, monkeypatch):
+def test_new_delivery_review_job_stamps_assessment_handoff_version_4(tmp_path, monkeypatch):
     root, _ = direct_instance(tmp_path)
     stopped_seals(monkeypatch)
     finish(root, 1, 'W', [], stage_intent='decision')
     job = c.build_job(root, 2, 'A', [1], evidence_return=dict(kind='delivery_review', step=1, corrections_used=0))
-    assert job['assessment_handoff_version'] == 3
+    assert job['assessment_handoff_version'] == 4
