@@ -576,6 +576,30 @@ def test_ordinary_worker_freezes_conditional_baseline_preservation_guidance(tmp_
     assert 'Ask final A for whole-package delivery assessment' in instruction
 
 
+@pytest.mark.parametrize('backend_name,transport',[('codex','developer'),('pi','prompt')])
+def test_worker_request_renders_comparable_targets_and_discriminating_evidence(tmp_path,backend_name,transport):
+    from scidiscovery.research_loop import native
+    root=prepare(tmp_path,None,research_strategy_version=3)
+    job=c.build_job(root,1,'W',[])
+    task=c.response_instructions(job)
+    prompt,instruction,_=native.render_scientific_request(job,task,{},backend_name=backend_name,
+        instruction_transport=transport)
+    wire=prompt if transport=='prompt' else prompt+'\n'+(instruction or '')
+    assert 'reuse decisive evidence. When comparison could change the choice' in wire
+    assert wire.count('compare feasible implementations meeting hard correctness and safety constraints')==1
+    assert 'under the declared evaluation and same conditions' in wire
+    assert 'Profile time or conservatism costs if useful.' in wire
+    assert 'Invalid or unconverged baselines cannot show proximity to an optimized reference' in wire
+    assert 'if unavailable, state supported choices and unknown gaps' in wire
+    assert 'rival explanations change a delivered value or key conclusion' in wire
+    assert 'retain estimates and seek a check with differing predicted outcomes' in wire
+    assert 'Recomputing under one assumption cannot distinguish rivals' in wire
+    assert 'if public evidence cannot, choose with reasons and limitations.' in wire
+    assert 'Agreeing numerical variants may share untested structural or discrete assumptions' in wire
+    assert 'counterfactual ablation or synthetic positive and negative controls' in wire
+    assert 'independent checks on the same candidate version in one call' in wire
+
+
 def test_ordinary_worker_science_views_keep_original_objective_binding(tmp_path):
     root=prepare(tmp_path)
     job=c.build_job(root,1,'W',[])
