@@ -176,5 +176,3 @@ def publish_summary(run_root, rows):
         for row in rows:
             writer.writerow({key: json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else value
                              for key, value in row.items()})
-
-

@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 
 import pytest
 
-from scidiscovery.research_loop import instance_ui
+from scidiscovery.research_loop import contracts as c, execution, instance_ui, runtime
 from test_execution_authority import prepare
 from test_history_handoff import finish
 
@@ -28,6 +28,15 @@ def test_installed_browser_read_scope_and_pause(tmp_path, monkeypatch):
     _, _, record = finish(root, 1, 'H', [], action='analyze')
     originals = {path: path.read_bytes() for path in (record / 'science-output.json', record / 'result-identity.json')}
     sealed = json.loads(originals[record / 'science-output.json'])
+    # Pause is offered only while work is active. Keep W2 observably running
+    # with this live test process while browsing H1's sealed originals.
+    c.build_job(root, 2, 'W', [1])
+    running = execution.origin(root, 2); running.mkdir(parents=True, exist_ok=True)
+    task_ref = c.record_ref(root / 'jobs/002.json')
+    c.write(running / 'native-intent.json', dict(task_ref=task_ref, prepared_at=1.0))
+    c.write(running / 'runner-process.json', runtime.process_identity(os.getpid(), task_ref))
+    originals.update({path: path.read_bytes() for path in (root / 'jobs/002.json',
+        running / 'native-intent.json', running / 'runner-process.json')})
     ui = instance_ui.InstanceUI(root, secret_file=key)
     ready = threading.Event(); servers = []; errors = []
     server_type = instance_ui.ThreadingHTTPServer

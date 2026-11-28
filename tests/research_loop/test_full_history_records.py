@@ -27,7 +27,8 @@ def test_checkpoint_large_science_keeps_small_brief_and_excludes_mutable_drafts(
     assert checkpoint._validate(root,job,record,inventory=inventory)==saved
     view=checkpoint.brief(checkpoint=saved)
     assert len(checkpoint._bytes(view))<=checkpoint.MAX_BRIEF_BYTES
-    assert len(view['direct_files'])+view['omitted_files']==0
+    assert view.get('direct_files',[])==[]
+    assert view['omitted_files']==0
 
 
 def test_archive_streams_complete_large_file_and_never_relaxes_path_checks(fragment,monkeypatch):
