@@ -178,9 +178,14 @@ def decode_scientific_output(text: str):
     return value, '+'.join(normalization) or None
 
 
-def read_scientific_source(path: Path):
+def read_scientific_source(path: Path, *, evidence=None):
     """Read one original once, retaining its exact text and parsed author view."""
-    text = path.read_text(encoding='utf-8')
+    if evidence is None:text = path.read_text(encoding='utf-8')
+    else:
+        import hashlib
+        data=path.read_bytes()
+        evidence['raw_sha256']=hashlib.sha256(data).hexdigest()
+        text=data.decode('utf-8').replace('\r\n','\n').replace('\r','\n')
     payload, normalization = decode_scientific_output(text)
     return dict(raw_text=text, payload=payload, normalization=normalization)
 
@@ -559,12 +564,13 @@ def scientific_diagnostics(job, payload):
         if payload.get(field) is not None and scientific_field(job,payload,field) is None]
 
 
-def science_payload(path: Path, role: str, protocol=CURRENT, comparison=False,*,formal_review=False,review_enabled=False,final_only=False,final_delivery=False,auxiliary_fields=None,final_decline=False,delivery_review=None,delivery_rework_closed=False,delivery_correction=False,worker_consultation_question=False,advisory_assessment=False,worker_evidence_consultation=False,worker_consultation_wait=False,optional_worker_summary=False):
+def science_payload(path: Path, role: str, protocol=CURRENT, comparison=False,*,formal_review=False,review_enabled=False,final_only=False,final_delivery=False,auxiliary_fields=None,final_decline=False,delivery_review=None,delivery_rework_closed=False,delivery_correction=False,worker_consultation_question=False,advisory_assessment=False,worker_evidence_consultation=False,worker_consultation_wait=False,optional_worker_summary=False,source_evidence=None):
     import jsonschema
     from .output_repair import OutputRepairRequired
     original = regular(path)
     try:
-        value = read_scientific_output(original)
+        value = (read_scientific_output(original) if source_evidence is None
+            else read_scientific_source(original,evidence=source_evidence)['payload'])
     except (json.JSONDecodeError, UnicodeDecodeError) as error:
         raise OutputRepairRequired('invalid_json', 'Return one complete valid JSON object matching final_response; repair syntax only, preserving original scientific facts/plans/limits. Reuse prior results only if they exist; no work this repair turn.') from error
     schema=result_schema(role,protocol,comparison,formal_review=formal_review,review_enabled=review_enabled,
@@ -2102,6 +2108,7 @@ class CurrentInventory:
     intents: list = field(default_factory=list)
     process_receipts: dict = field(default_factory=dict)
     payload: dict | None = None
+    raw_sha256: str | None = None
     science_error: Exception | None = None
     interpretation: dict | None = None
     caller_correction: dict | None = None
@@ -2314,9 +2321,12 @@ def accept_current_inventory(root: Path, step: int):
     try:
         from . import candidate_refs
         from . import author_closeout
+        source_evidence={}
         authored=science_payload(raw,job['role'],job['handoff_protocol'],
-            'selection' in job,**response_options(job,author_closeout=author_closeout.author_intent(intent)))
-        payload=candidate_refs.control_payload(job,authored,root=root,inventory=inventory)
+            'selection' in job,source_evidence=source_evidence,
+            **response_options(job,author_closeout=author_closeout.author_intent(intent)))
+        inventory.raw_sha256=source_evidence['raw_sha256']
+        payload=_current_candidate_payload(root,job,authored,inventory=inventory)
         inventory.payload=payload
         inventory.selected_inputs=_accept_selected_inputs(workspace(root,step),payload,job,inventory.selection_diagnostics,
             _policy=inventory.policy,_sources=material_sources)
@@ -3348,9 +3358,11 @@ def _projection_bytes(value):
 def _candidate_reference_version(seal):
     version=seal.get('candidate_reference_version')
     digest=seal.get('result_sha256')
-    if 'candidate_reference_version' not in seal and 'result_sha256' not in seal:return None
+    if not any(field in seal for field in ('candidate_reference_version','result_sha256','raw_sha256')):return None
     if (type(version) is not int or version!=2 or not isinstance(digest,str)
-            or re.fullmatch('[0-9a-f]{64}',digest) is None):
+            or re.fullmatch('[0-9a-f]{64}',digest) is None
+            or 'raw_sha256' in seal and (not isinstance(seal['raw_sha256'],str)
+                or re.fullmatch('[0-9a-f]{64}',seal['raw_sha256']) is None)):
         raise ValueError('Unsupported sealed candidate reference binding')
     return version
 
@@ -3364,6 +3376,33 @@ def _verify_result_binding(seal,data):
         if hashlib.sha256(data).hexdigest()!=seal['result_sha256']:
             raise ValueError('Sealed result envelope changed')
     return version
+
+
+def _sealed_choice_reuse(seal):
+    """Saved choices need both the result and exact author bytes bound."""
+    return (_candidate_reference_version(seal) is not None
+        and 'raw_sha256' in seal)
+
+
+def _raw_sha256(raw):
+    import hashlib
+    digest=hashlib.sha256()
+    with raw.open('rb') as stream:
+        for chunk in iter(lambda:stream.read(64*1024),b''):digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _verify_raw_binding(seal, raw, *, raw_sha256=None):
+    """Check the acquired author original before reusing any sealed choices."""
+    if regular(raw).stat().st_size!=seal['raw_ref']['size_bytes']:
+        raise ValueError('Sealed scientific bytes changed')
+    if 'file_stat' in seal['raw_ref']:
+        from . import experiments
+        if experiments.proof(raw)['file_stat']!=seal['raw_ref']['file_stat']:
+            raise ValueError('Sealed scientific original changed')
+    _candidate_reference_version(seal)
+    if 'raw_sha256' in seal and (raw_sha256 if raw_sha256 is not None else _raw_sha256(raw))!=seal['raw_sha256']:
+        raise ValueError('Sealed scientific original digest changed')
 
 
 def _candidate_resolution_facts(job, original, *, source, source_facts):
@@ -3385,7 +3424,39 @@ def _candidate_resolution_facts(job, original, *, source, source_facts):
                 identity=row.get('candidate') if isinstance(row,dict) else None
                 if isinstance(identity,str) and identity not in current.values():identities.append(identity)
     facts['candidate_rows']=accepted_prefix.original_candidates(source,job,identities)
+    facts['candidate_short_aliases']=(accepted_prefix.original_short_alias_coverage(source,job)
+        if any(candidate_refs.short_handle(identity) is not None for identity in identities) else True)
     return facts
+
+
+def _current_candidate_payload(root, job, authored, *, inventory):
+    """Resume one exact older publication with its staged interpretation."""
+    from . import accepted_prefix, candidate_refs, originals
+    publication=Path(root)/accepted_prefix.PENDING
+    if (job['role']=='W' and authored.get('candidate_nominations') is not None
+            and (publication.exists() or publication.is_symlink())):
+        pending=read(regular(publication))
+        seal=pending.get('prepared_seal')
+        if isinstance(seal,dict) and 'raw_sha256' not in seal:
+            if (pending.get('version')!=accepted_prefix.VERSION or pending.get('step')!=job['step']
+                    or pending.get('job_ref')!=inventory.task_ref or seal.get('job_ref')!=inventory.task_ref
+                    or pending.get('result_ref')!=seal.get('result_ref')):
+                raise ValueError('Prepared scientific publication changed its exact terminal owner')
+            raw=inventory.record/'science-output.json'
+            if seal.get('raw_ref',{}).get('path')!=str(raw):
+                raise ValueError('Prepared scientific publication changed its author original')
+            _verify_raw_binding(seal,raw)
+            result=host_record(workspace(root,job['step']))/'result.json'
+            if seal.get('result_ref',{}).get('path')!=str(result):
+                raise ValueError('Prepared scientific publication changed its result original')
+            data=regular(result).read_bytes()
+            _verify_result_binding(seal,data)
+            owner=originals.node_from_base(root,job['step'],base=inventory.base)
+            facts=_candidate_resolution_facts(job,authored,source=owner,source_facts=dict(
+                job=job,owner=owner,observation=dict(managed_calls=inventory.managed_calls)))
+            return _sealed_control(job,authored,seal,json.loads(data),root=root,
+                source=owner,source_facts=facts)
+    return candidate_refs.control_payload(job,authored,root=root,inventory=inventory)
 
 
 def _sealed_control(job, original, seal, saved, *, root=None, source=None, source_facts=None, snapshot=None):
@@ -3399,25 +3470,62 @@ def _sealed_control(job, original, seal, saved, *, root=None, source=None, sourc
     publications bind one explicit resolver generation and exact result bytes.
     """
     from . import candidate_refs
+    def projection_key(value):
+        # Python equates True with 1 and 1 with 1.0. Preserve JSON types
+        # without imposing an order on author object keys in older envelopes.
+        return json.dumps(value,sort_keys=True,ensure_ascii=False,allow_nan=False,separators=(',',':'))
+
     version=_candidate_reference_version(seal)
-    variants=[]
+    if version is not None:
+        try:_verify_result_binding(seal,_projection_bytes(saved))
+        except ValueError as error:
+            raise ValueError('Result envelope differs from author science') from error
+    if _sealed_choice_reuse(seal):
+        # The digest binds the accepted IDs. Keep every other author slot exact,
+        # including reasons and malformed advice inside nomination declarations.
+        payload=copy.deepcopy(original)
+        if isinstance(original.get('candidate_recommendation'),str):
+            candidate=saved.get('candidate_recommendation')
+            if isinstance(candidate,str):payload['candidate_recommendation']=candidate
+        authored=payload.get('candidate_nominations')
+        retained=saved.get('candidate_nominations')
+        if job['role']=='W' and isinstance(authored,dict) and isinstance(retained,dict):
+            for kind in ('representatives','extras'):
+                rows=authored.get(kind);accepted=retained.get(kind)
+                if not isinstance(rows,list) or not isinstance(accepted,list):continue
+                for row,saved_row in zip(rows,accepted):
+                    if not isinstance(row,dict) or not isinstance(saved_row,dict):continue
+                    candidate=row.get('candidate')
+                    if (isinstance(candidate,str) or isinstance(candidate,dict)
+                            and all(isinstance(candidate.get(key),str) for key in ('call_id','artifact'))):
+                        if 'candidate' in saved_row and (saved_row['candidate'] is None
+                                or isinstance(saved_row['candidate'],str)):
+                            row['candidate']=saved_row['candidate']
+        if projection_key(result_projection(job,payload))!=projection_key(saved):
+            raise ValueError('Result envelope differs from author science')
+        return payload
+    variants={}
     has_choices=any(original.get(key) is not None for key in ('candidate_nominations','candidate_recommendation'))
     generations=(version,) if version is not None else ((1,2) if has_choices else (2,))
+    coverages=(True,False) if source_facts is not None and source_facts.get('candidate_short_aliases',True) is None else (None,)
     for generation in generations:
-        payload=candidate_refs.control_payload(job,original,root=root,source=source,
-            source_facts=source_facts,version=generation)
-        projected=result_projection(job,payload)
-        if (len(_projection_bytes(projected))==seal['result_ref']['size_bytes']
-                and all(projected!=item[1] for item in variants)):
-            variants.append((payload,projected))
+        for coverage in coverages:
+            facts=(dict(source_facts,legacy_nomination_aliases=True)
+                if source_facts is not None else None)
+            if coverage is not None:facts['candidate_short_aliases']=coverage
+            payload=candidate_refs.control_payload(job,original,root=root,source=source,
+                source_facts=facts,version=generation)
+            projected=result_projection(job,payload)
+            if len(_projection_bytes(projected))==seal['result_ref']['size_bytes']:
+                variants.setdefault(projection_key(projected),payload)
     nominations=(snapshot or {}).get('table',{}).get('nominations',{})
     if (len(variants)>1 and job['role']=='W'
             and nominations.get('source_step')==job['step']):
-        variants=[item for item in variants if _snapshot_nominations(job,item[0],snapshot)]
-    matches=[payload for payload,projected in variants if saved==projected]
-    if len(matches)!=1:
+        variants={key:payload for key,payload in variants.items() if _snapshot_nominations(job,payload,snapshot)}
+    key=projection_key(saved)
+    if key not in variants:
         raise ValueError('Result envelope differs from author science')
-    return matches[0]
+    return variants[key]
 
 
 def _snapshot_nominations(job,payload,snapshot):
@@ -3444,24 +3552,23 @@ def _snapshot_nominations(job,payload,snapshot):
 
 def _sealed_science(job, seal, raw, result, *, intent, root=None, source=None, source_facts=None):
     """Shared immutable science checks; no current control or authority reads."""
-    if regular(raw).stat().st_size != seal['raw_ref']['size_bytes'] or regular(result).stat().st_size != seal['result_ref']['size_bytes']:
+    if regular(result).stat().st_size != seal['result_ref']['size_bytes']:
         raise ValueError('Sealed scientific bytes changed')
-    if 'file_stat' in seal['raw_ref']:
-        from . import experiments
-        if experiments.proof(raw)['file_stat']!=seal['raw_ref']['file_stat']:
-            raise ValueError('Sealed scientific original changed')
     result_data=result.read_bytes()
     version=_verify_result_binding(seal,result_data)
     from . import author_closeout, originals
     options=response_options(job,author_closeout=author_closeout.author_intent(intent))
-    original=science_payload(raw,job['role'],job['handoff_protocol'],'selection' in job,**options)
+    source_evidence={}
+    original=science_payload(raw,job['role'],job['handoff_protocol'],'selection' in job,
+        source_evidence=source_evidence,**options)
+    _verify_raw_binding(seal,raw,raw_sha256=source_evidence['raw_sha256'])
     choices=any(original.get(key) is not None for key in ('candidate_nominations','candidate_recommendation'))
     if source is None and source_facts is not None:source=source_facts.get('owner')
     if source is not None:root=originals.context_root(source)
     if choices and 'prefix' in job.get('history',{}) and source is None:
         raise ValueError('Immutable candidate resolution requires its exact source owner')
     snapshot=None
-    if choices and source is not None:
+    if choices and source is not None and not _sealed_choice_reuse(seal):
         receipt=seal.get('observations') if job['role']=='W' else None
         source_facts=dict(source_facts or {},job=job,owner=source,seal=seal)
         if 'observation' not in source_facts:
@@ -4006,14 +4113,24 @@ def _seal_result(root,step,*,inventory):
     if raw.stat().st_mode & 0o777 != 0o400:raw.chmod(0o400)
     from . import experiments
     raw_ref=experiments.proof(raw)
+    raw_sha256=_raw_sha256(raw)
+    if inventory.raw_sha256 is not None and inventory.raw_sha256!=raw_sha256:
+        raise ValueError('Accepted scientific original digest changed')
+    inventory.raw_sha256=raw_sha256
     private_materials=[dict(row,file_stat=experiments.proof(
         Path(row['source']))['file_stat']) for row in materials]
     projected=scientific_projection(value,'node:%03d/scientific-output' % job['step'])
-    write(record / 'result.json',projected)
+    from . import accepted_prefix
+    publication=root/accepted_prefix.PENDING
+    if publication.exists() or publication.is_symlink():
+        if regular(record/'result.json').read_bytes()!=_projection_bytes(projected):
+            raise ValueError('Prepared scientific result changed its accepted interpretation')
+    else:write(record / 'result.json',projected)
     execution_ref=execution._reference(inventory.chain)
     import hashlib
     seal = dict(result_ref=file_ref(record / 'result.json'), raw_ref=raw_ref,
           candidate_reference_version=2,
+          raw_sha256=raw_sha256,
           result_sha256=hashlib.sha256(_projection_bytes(projected)).hexdigest(),
           job_ref=inventory.task_ref, materials=private_materials, entry_points=entry_points,
           scope='Exact bytes and direct lineage; not scientific qualification',

@@ -35,7 +35,8 @@ from scidiscovery.research_loop import (
 )
 
 
-def _prepare_w_instance(tmp_path, *, max_seconds=3600, delivery_review_policy=None):
+def _prepare_w_instance(tmp_path, *, max_seconds=3600, delivery_review_policy=None,
+        history_observer=None):
     root = tmp_path / 'instance'
     objective = tmp_path / 'objective.md'
     objective.write_text('Minimize error and deliver a verified artifact.\n', encoding='utf-8')
@@ -58,6 +59,7 @@ def _prepare_w_instance(tmp_path, *, max_seconds=3600, delivery_review_policy=No
             configuration=dict(run_argv=[sys.executable], max_seconds=60),
         ),
         delivery_review_policy=delivery_review_policy,
+        history_observer=history_observer,
     )
     return root
 
@@ -95,10 +97,11 @@ def _seal_w_step(root, step, payload):
     return c.seal_result(root, step)
 
 
-def _registered_nomination_original(tmp_path, capsys, monkeypatch, *, generation, reference):
+def _registered_nomination_original(tmp_path, capsys, monkeypatch, *, generation, reference,
+        history_observer=None):
     from scidiscovery.research_loop import local_experiments, worker_execution_bridge as bridge
 
-    root = _prepare_w_instance(tmp_path)
+    root = _prepare_w_instance(tmp_path, history_observer=history_observer)
     job = c.build_job(root, 1, 'W', [])
     work, _, config_path = _bind_local_config(root, 1, job)
     experiment = work / 'experiments/baseline'
@@ -152,6 +155,7 @@ def _registered_nomination_original(tmp_path, capsys, monkeypatch, *, generation
         # omitted these fields before preparation as well as first publication.
         seal.pop('candidate_reference_version', None)
         seal.pop('result_sha256', None)
+        seal.pop('raw_sha256', None)
         return prepare_node(root, job, value, seal, **options)
 
     with monkeypatch.context() as legacy:

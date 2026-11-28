@@ -1,5 +1,8 @@
 """Scientific advice is retained; actions resolve exact registered objects."""
+import copy
+import hashlib
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -87,10 +90,156 @@ def test_task_schema_and_consumption_omit_unused_auxiliary_fields_but_preserve_r
 def test_scientific_extra_identity_words_are_not_framework_reference_slots():
     original='local-'+'a'*64;mapping={original:'W002-C001'}
     extra=dict(id=original,subject=original,candidate_ids=[{'note':'original science'},original])
-    payload=dict(candidate_recommendation=original,unstructured=extra)
+    payload=dict(candidate_recommendation=original,unstructured=extra,
+        implementation_selection=[original,dict(candidate_id=original)],
+        candidate_comparison=dict(rows=[dict(candidate_id=original,explanation=extra)],candidate_id=original))
     public=candidate_refs.public_science_fields(payload,mapping)
     assert public['candidate_recommendation']=='W002-C001'
+    assert public['implementation_selection']==['W002-C001',dict(candidate_id=original)]
+    assert public['candidate_comparison']==dict(rows=[dict(candidate_id='W002-C001',explanation=extra)],candidate_id=original)
     assert public['unstructured']==extra and payload['candidate_recommendation']==original
+
+
+def inherited_candidate_facts(tmp_path, payload, *, role='W', step=3, members=(1,2), cutoff=2):
+    from scidiscovery.research_loop import accepted_prefix
+
+    parent=tmp_path/'parent';child=tmp_path/'child'
+    identity=dict(goal_id='original',settings_ref=dict(path=str(parent/'settings.json')))
+    snapshot=originals._snapshot(dict(entries=[],origins={},prefix_entries=[
+        dict(origin_identity=identity,step=number) for number in members]))
+    owner=originals.NodeSource(identity,step,str(parent),child/originals.FORK_DIRECTORY,snapshot=snapshot)
+    prefix=accepted_prefix.empty(parent,dict(goal_id='original'))
+    prefix.update(count=len(members),cutoff=cutoff)
+    job=dict(role=role,step=step,worker_view_version=1,direct_refs=[],history=dict(prefix=prefix))
+    saved=c.result_projection(job,payload)
+    data=c._projection_bytes(saved)
+    seal=dict(candidate_reference_version=2,result_sha256=hashlib.sha256(data).hexdigest(),
+        raw_sha256=hashlib.sha256(b'').hexdigest(),result_ref=dict(path='result.json',size_bytes=len(data)),
+        raw_ref=dict(path='science-output.json',size_bytes=0,file_stat=[0,0,0,0]))
+    return child,dict(owner=owner,job=job,payload=payload,observation=dict(candidates=[]),
+        raw_binding_sha256=seal['raw_sha256'],result=saved,seal=seal,seal_ref=dict(path='result-identity.json'))
+
+
+@pytest.mark.parametrize('slot',['implementation_selection','candidate_comparison'])
+def test_inherited_custom_candidate_projects_when_only_selection_or_comparison_mentions_it(tmp_path,slot):
+    from scidiscovery.research_loop import accepted_search, handoff_state
+
+    raw='custom-model'
+    payload=response()
+    payload[slot]=([raw,'W001-I001'] if slot=='implementation_selection' else
+        dict(rows=[dict(candidate_id=raw,note=dict(candidate_id=raw))],candidate_id=raw))
+    payload['extra_science']=dict(candidate_id=raw,candidate_ids=[raw])
+    root,facts=inherited_candidate_facts(tmp_path,payload)
+    canonical=candidate_refs.origin_candidate(facts['owner'].origin_identity,raw)
+    row=dict(first_step=1,origin_identity=facts['owner'].origin_identity,observation=dict(id=canonical))
+    requested=[]
+    def lookup(key):
+        requested.append(key)
+        return row if key==accepted_search.key('candidate',canonical) else None
+    before=copy.deepcopy(payload)
+    control=handoff_state.source_facts_from_sealed(root,facts,head=SimpleNamespace(row=lookup))['control'][1]
+    if slot=='implementation_selection':
+        assert control[slot]==[canonical,'W001-I001']
+    else:
+        assert control[slot]==dict(rows=[dict(candidate_id=canonical,note=dict(candidate_id=raw))],candidate_id=raw)
+    assert control['extra_science']==payload['extra_science'] and payload==before
+    assert accepted_search.key('candidate',canonical) in requested
+
+
+@pytest.mark.parametrize('role,slot,raw',[
+    ('W','candidate_nominations','later-model'),('A','candidate_recommendation','run-1'),
+    ('A','implementation_selection','later-model'),('A','candidate_comparison','later-model')])
+def test_inherited_choice_cannot_promote_a_candidate_first_observed_after_its_cut(tmp_path,role,slot,raw):
+    from scidiscovery.research_loop import handoff_state
+
+    payload=response()
+    payload[slot]=({'extras':[dict(candidate=raw,reason='Unconfirmed model')]} if slot=='candidate_nominations'
+        else raw if slot=='candidate_recommendation' else [raw] if slot=='implementation_selection'
+        else dict(rows=[dict(candidate_id=raw)]))
+    root,facts=inherited_candidate_facts(tmp_path,payload,role=role,step=1,members=(),cutoff=0)
+    canonical=candidate_refs.origin_candidate(facts['owner'].origin_identity,raw)
+    row=dict(first_step=2,origin_identity=facts['owner'].origin_identity,observation=dict(id=canonical))
+    control=handoff_state.source_facts_from_sealed(root,facts,head=SimpleNamespace(row=lambda _:row))['control'][1]
+    assert control[slot]==payload[slot]
+
+
+@pytest.mark.parametrize('members,cutoff,first_step,expected_bound',[
+    ((1,2),2,1,True),((2,),2,1,False),((1,),1,2,False)])
+def test_inherited_candidate_requires_membership_in_exact_sparse_cut(tmp_path,members,cutoff,first_step,expected_bound):
+    from scidiscovery.research_loop import handoff_state
+
+    raw='custom-model';payload=dict(candidate_comparison=dict(rows=[dict(candidate_id=raw)]))
+    _,facts=inherited_candidate_facts(tmp_path,payload,members=members,cutoff=cutoff)
+    canonical=candidate_refs.origin_candidate(facts['owner'].origin_identity,raw)
+    row=dict(first_step=first_step,origin_identity=facts['owner'].origin_identity,observation=dict(id=canonical))
+    mapping=handoff_state._source_input_mapping(facts,head=SimpleNamespace(row=lambda _:row))
+    assert mapping=={raw:canonical if expected_bound else raw}
+
+
+@pytest.mark.parametrize('change',[
+    dict(origin_identity=dict(goal_id='other',settings_ref=dict(path='/other/settings.json'))),
+    dict(observation=dict(id='wrong-original')),dict(first_step=0),dict(first_step='2')])
+def test_future_candidate_rows_still_require_exact_original_provenance(tmp_path,change):
+    raw='later-model'
+    _,facts=inherited_candidate_facts(tmp_path,dict(candidate_recommendation=raw),step=1,members=(),cutoff=0)
+    canonical=candidate_refs.origin_candidate(facts['owner'].origin_identity,raw)
+    row=dict(first_step=2,origin_identity=facts['owner'].origin_identity,observation=dict(id=canonical))
+    row.update(change)
+    with pytest.raises(ValueError,match='exact frozen original'):
+        candidate_refs.source_input_mapping_from_rows(facts['owner'],facts['job'],{raw:row})
+
+
+@pytest.mark.parametrize('membership',['absent','retained','corrupt'])
+def test_old_inherited_membership_uses_only_exact_transported_point_record(tmp_path,monkeypatch,membership):
+    from scidiscovery.research_loop import accepted_prefix, handoff_state
+
+    raw='custom-model';_,facts=inherited_candidate_facts(tmp_path,dict(candidate_recommendation=raw))
+    prior=facts['owner'];prefix=facts['job']['history']['prefix'];entries=[]
+    relative=f'{accepted_prefix.MEMBERS}/original/original/001.json'
+    if membership!='absent':
+        stored='inherited/original/'+relative
+        c.write(prior.storage_root/stored,dict(branch=prefix['branch'],origin_identity=prior.origin_identity,
+            step=1,ordinal=1 if membership=='retained' else 0))
+        entries.append(dict(origin_identity=prior.origin_identity,path=relative,storage_path=stored))
+    owner=originals.NodeSource(prior.origin_identity,prior.step,prior.original_root,prior.storage_root,tuple(entries))
+    facts['owner']=owner
+    canonical=candidate_refs.origin_candidate(owner.origin_identity,raw)
+    row=dict(first_step=1,origin_identity=owner.origin_identity,observation=dict(id=canonical))
+    if membership=='absent':
+        monkeypatch.setattr(originals,'resolve_ref',lambda *args,**kwargs:
+            pytest.fail('Missing transported membership followed the live original'))
+    with handoff_state.loading():
+        if membership=='corrupt':
+            with pytest.raises(ValueError,match='exact frozen membership'):
+                handoff_state._source_input_mapping(facts,head=SimpleNamespace(row=lambda _:row))
+        else:
+            assert handoff_state._source_input_mapping(facts,head=SimpleNamespace(row=lambda _:row))=={
+                raw:canonical if membership=='retained' else raw}
+
+
+def test_empty_inherited_candidate_slots_do_not_reopen_legacy_history(tmp_path,monkeypatch):
+    from scidiscovery.research_loop import handoff_state
+
+    _,facts=inherited_candidate_facts(tmp_path,dict(scientific_result='Only ordinary scientific text.'))
+    facts['job']['history'].pop('prefix')
+    monkeypatch.setattr(candidate_refs,'source_input_mapping',lambda *args,**kwargs:
+        pytest.fail('No addressed candidate inputs require a historical lookup'))
+    assert handoff_state._source_input_mapping(facts,head=None)=={}
+
+
+def test_source_input_ids_collects_only_typed_candidate_slots():
+    observation=dict(current_candidate=dict(candidate_id='current'),actual_submission=dict(candidate_id='submission'),
+        contexts=[dict(candidate_id='context',parent=dict(candidate_id='parent',source='prior_node')),
+            dict(candidate_id='own-context',parent=dict(candidate_id='own-parent',source='same_node_completed_call'))],
+        candidates=[dict(id='own-context'),dict(id='own-candidate')])
+    payload=dict(candidate_recommendation='recommended',
+        candidate_nominations=dict(representatives=[dict(candidate='representative')],extras=[dict(candidate='extra')]),
+        implementation_selection=['selected',dict(candidate_id='unstructured-selection')],
+        candidate_comparison=dict(rows=[dict(candidate_id='compared',note=dict(candidate_id='unstructured-note')),
+            dict(candidate_id='own-candidate'),'unstructured-row'],candidate_id='unstructured-table'),
+        extra_science=dict(candidate_id='unstructured-science',candidate_ids=['unstructured-list']))
+    assert candidate_refs.source_input_ids(observation,payload)=={
+        'current','submission','context','parent','recommended','representative','extra','selected','compared'}
 
 
 @pytest.mark.parametrize('invalid',['object','overflow'])
@@ -154,3 +303,18 @@ def test_unrepresentable_optional_field_keeps_exact_raw_and_bound_parent_origina
     bound_original.chmod(0o600);bound_original.write_bytes(original+b' ')
     with pytest.raises(ValueError,match='changed'):
         c._validate_inputs(scene,next_work,successor)
+
+
+def test_legacy_envelope_preserves_types_of_authored_json():
+    job = dict(role='W', step=1, history={}, direct_refs=[])
+    authored = dict(candidate_nominations=dict(representatives=[], gaps=[], extras=[
+        dict(candidate=None, reason='Fixture', annotations=[True, 1])]))
+    saved = c.result_projection(job, authored)
+    seal = dict(result_ref=dict(size_bytes=len(c._projection_bytes(saved))))
+    assert c._sealed_control(job, authored, seal, saved) == authored
+
+    altered = copy.deepcopy(saved)
+    altered['candidate_nominations']['extras'][0]['annotations'].reverse()
+    assert saved == altered and c._projection_bytes(saved) != c._projection_bytes(altered)
+    with pytest.raises(ValueError, match='differs from author science'):
+        c._sealed_control(job, authored, seal, altered)

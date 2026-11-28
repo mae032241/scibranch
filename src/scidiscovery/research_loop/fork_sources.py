@@ -247,6 +247,7 @@ class _Closure:
         self.code_transfers = {}
         self.control_active = set()
         self.control_done = set()
+        self.candidate_short_coverage = {}
 
     def entry(self, identity, path, *, required=True):
         matches = [row for row in self.entries.values() if row['origin_identity'] == identity and row['path'] == path]
@@ -696,6 +697,7 @@ class _Closure:
         self.task_active.add(key)
         self.settings(source)
         job_ref = self.add(source, f'jobs/{step:03d}.json')
+        self.short_alias_coverage(source,job,job_ref)
         task_ref = self.add(source, f'project/nodes/{step:03d}/science-task.json')
         self.control(source, job_ref)
         boundaries = [job[field] for field in ('closeout_begin', 'normal_resume') if job.get(field) is not None]
@@ -784,6 +786,37 @@ class _Closure:
         self.task_active.remove(key)
         self.tasks[key] = (job, job_ref, task_ref)
         return self.tasks[key]
+
+    def short_alias_coverage(self, source, job, job_ref):
+        """Retain the original namespace's proven coverage or explicit unknown."""
+        from . import accepted_prefix
+        prefix=job.get('history',{}).get('prefix')
+        if prefix is None:return
+        namespace=accepted_prefix._view_key(prefix)
+        branch=prefix['branch']
+        key=(o.identity_key(branch),branch['settings_ref']['path'],namespace)
+        if prefix['count']==0:
+            covered=True
+        else:
+            if key not in self.candidate_short_coverage:
+                covered=accepted_prefix.original_short_alias_coverage(source,job)
+                self.candidate_short_coverage[key]=covered
+                relative=f'{accepted_prefix.MEMBERS}/{namespace}/candidate-short-alias-version.json'
+                owner=o.source_for_ref(source,dict(origin_identity=branch,path=relative))
+                present=(bool(owner._index.get((o.identity_key(branch),relative)))
+                    if owner.inherited else (Path(owner.storage_root)/relative).exists())
+                if present:self.add(owner,relative)
+            covered=self.candidate_short_coverage[key]
+        entry=self.entries[_key(source.origin_identity,job_ref['path'],job_ref)]
+        fact=dict(version=1,branch=copy.deepcopy(branch),namespace=namespace,covered=covered)
+        if source.inherited and prefix['count']:
+            original=source._index.get((o.identity_key(source.origin_identity),job_ref['path']),())
+            if len(original)==1 and 'candidate_short_alias_coverage' in original[0]:
+                saved=original[0]['candidate_short_alias_coverage']
+                if (not isinstance(saved,dict) or saved!=fact or type(saved.get('version')) is not int
+                        or saved.get('covered') is not None and type(saved.get('covered')) is not bool):
+                    raise ValueError('Candidate short reference coverage changed within its original namespace')
+        entry['candidate_short_alias_coverage']=fact
 
     def sealed(self, source, seal_binding):
         key = (o.identity_key(source.origin_identity), source.step)

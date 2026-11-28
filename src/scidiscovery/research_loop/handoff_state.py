@@ -220,6 +220,29 @@ def source_facts(root, step, *, head, base=None, owner=None, resolve_choices=Tru
         head=head,resolve_choices=resolve_choices)
 
 
+def _legacy_input_member(owner, job, row):
+    """Older bindings retain exact point records without a prefix manifest."""
+    from . import accepted_prefix, contracts as c, originals
+    prefix = job['history']['prefix']
+    reference = dict(origin_identity=prefix['branch'], path=(
+        f'{accepted_prefix.MEMBERS}/{accepted_prefix._view_key(prefix)}/'
+        f'{originals.identity_key(row["origin_identity"])}/{row["first_step"]:03d}.json'))
+    member_owner = originals.source_for_ref(owner, reference)
+    if member_owner.inherited and (originals.identity_key(prefix['branch']), reference['path']) not in member_owner._index:
+        return False
+    try:
+        member = c.read(originals.resolve_ref(member_owner, reference))
+    except FileNotFoundError:
+        if member_owner.inherited:raise
+        return False
+    if (member.get('branch') != prefix['branch']
+            or member.get('origin_identity') != row['origin_identity']
+            or member.get('step') != row['first_step']
+            or type(member.get('ordinal')) is not int or member['ordinal'] <= 0):
+        raise ValueError('Candidate input lost its exact frozen membership')
+    return member['ordinal'] <= prefix['count']
+
+
 def _source_input_mapping(facts, *, head, payload=None):
     """Load only addressed accepted candidates at the operation's produced head."""
     from . import accepted_search, candidate_refs
@@ -227,16 +250,37 @@ def _source_input_mapping(facts, *, head, payload=None):
     mapping = facts.setdefault('input_mapping', {})
     identities = candidate_refs.source_input_ids(facts.get('observation') or {},
         (facts.get('payload') or {}) if payload is None else payload)
+    missing = identities - mapping.keys()
+    if not missing:
+        return mapping
     if 'prefix' not in job.get('history',{}):
         frozen=candidate_refs.source_input_mapping(owner,job)
-        mapping.update({identity:frozen.get(identity,identity) for identity in identities-mapping.keys()})
+        mapping.update({identity:frozen.get(identity,identity) for identity in missing})
         return mapping
     rows = {}
-    for identity in identities - mapping.keys():
+    for identity in missing:
         canonical = candidate_refs.origin_candidate(owner.origin_identity, identity)
         rows[identity] = (head.row(accepted_search.key('candidate', canonical))
             if canonical != identity else None)
-    mapping.update(candidate_refs.source_input_mapping_from_rows(owner, job, rows))
+    projected = candidate_refs.source_input_mapping_from_rows(owner, job, rows)
+    # Accepted search preserves a row's first producer and origin. It is only
+    # a cheap candidate lookup: a sparse original cut still owns membership.
+    bound = {raw: rows[raw] for raw, canonical in projected.items() if raw != canonical}
+    if bound:
+        retained = owner.snapshot.prefix_entries if owner.snapshot is not None else ()
+        if retained:
+            from itertools import islice
+            membership = {entry['step']: True
+                for entry in islice(retained, job['history']['prefix']['count'])
+                if entry['origin_identity'] == owner.origin_identity}
+        else:
+            # All bound rows were checked against owner.origin_identity above.
+            by_step = {row['first_step']: row for row in bound.values()}
+            membership = {step: _legacy_input_member(owner, job, row) for step, row in by_step.items()}
+        for raw, row in bound.items():
+            if not membership.get(row['first_step']):
+                projected[raw] = raw
+    mapping.update(projected)
     return mapping
 
 
@@ -246,8 +290,15 @@ def source_facts_from_sealed(root, facts, *, head, resolve_choices=True):
     c._candidate_reference_version(facts['seal'])
     facts['accepted_head'] = head
     if 'payload' not in facts:
-        original = c.read_scientific_source(facts['raw_path'])
+        source_evidence={}
+        original = c.read_scientific_source(facts['raw_path'],evidence=source_evidence)
+        c._verify_raw_binding(facts['seal'],facts['raw_path'],raw_sha256=source_evidence['raw_sha256'])
         facts.update(payload=original['payload'], raw_text=original['raw_text'])
+        if 'raw_sha256' in facts['seal']:facts['raw_binding_sha256']=facts['seal']['raw_sha256']
+    elif ('raw_sha256' in facts['seal']
+            and facts.get('raw_binding_sha256')!=facts['seal']['raw_sha256']):
+        c._verify_raw_binding(facts['seal'],facts['raw_path'])
+        facts['raw_binding_sha256']=facts['seal']['raw_sha256']
     if resolve_choices and 'control' not in facts:
         job, payload, owner = facts['job'], facts['payload'], facts['owner']
         choices=[field for field in ('candidate_nominations','candidate_recommendation') if payload.get(field) is not None]
@@ -258,16 +309,18 @@ def source_facts_from_sealed(root, facts, *, head, resolve_choices=True):
             # aliases under a newer resolver would change the accepted science.
             import copy
             control=copy.deepcopy(payload)
-            if choices:
+            if choices or not c._sealed_choice_reuse(facts['seal']):
                 from . import originals
                 if 'result' not in facts:
                     import json
                     data=originals.resolve_ref(owner,facts['seal']['result_ref']).read_bytes()
                     c._verify_result_binding(facts['seal'],data)
                     facts['result']=json.loads(data)
-                if c._candidate_reference_version(facts['seal']) is None:
-                    if job['role']=='W':_observation_facts(facts)
-                    resolution_facts=c._candidate_resolution_facts(job,payload,source=owner,source_facts=facts)
+                if not c._sealed_choice_reuse(facts['seal']):
+                    resolution_facts=facts
+                    if choices:
+                        if job['role']=='W':_observation_facts(facts)
+                        resolution_facts=c._candidate_resolution_facts(job,payload,source=owner,source_facts=facts)
                     snapshot=None
                     reference=(facts['seal'].get('breadth_snapshot')
                         if job['role']=='W' and payload.get('candidate_nominations') is not None else None)
@@ -275,6 +328,9 @@ def source_facts_from_sealed(root, facts, *, head, resolve_choices=True):
                         snapshot=c.read(originals.resolve_ref(owner,reference))
                     c._sealed_control(job,payload,facts['seal'],facts['result'],
                         root=root,source=owner,source_facts=resolution_facts,snapshot=snapshot)
+                else:
+                    c._sealed_control(job,payload,facts['seal'],facts['result'],
+                        root=root,source=owner,source_facts=facts)
                 for field in choices:
                     if field in facts['result']:control[field]=copy.deepcopy(facts['result'][field])
                     else:control.pop(field,None)

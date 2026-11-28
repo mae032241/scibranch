@@ -133,6 +133,16 @@ def resolve(root, job, declaration, *, source=None, inventory=None, source_facts
                     continue
                 short=candidate_refs.short_handle(candidate)
                 if short is not None and short in current_short:
+                    if not (source_facts or {}).get('legacy_nomination_aliases',False):
+                        # An exact raw ID may equal its spelling after resolution;
+                        # equality alone cannot distinguish it from an unknown C001.
+                        try:
+                            exact=candidate_refs.resolve_reference(root,job,candidate,source=source,
+                                source_facts=source_facts,version=version,exact_only=True)
+                        except (FileNotFoundError,ValueError):pass
+                        else:
+                            row['candidate']=exact
+                            continue
                     hits=list(dict.fromkeys(current_short[short]))
                     try:
                         prior=candidate_refs.resolve_reference(root,job,candidate,source=source,source_facts=source_facts,version=version)

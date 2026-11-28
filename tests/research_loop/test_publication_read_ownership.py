@@ -1,6 +1,8 @@
 """Publication consumes current inventory; only its writer refreshes admission."""
 import copy
+import hashlib
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -89,6 +91,65 @@ def test_publication_reads_no_settings_and_only_writer_refreshes_head(scene, mon
     assert _commit(scene, pending, inventory, facts['seal']) == pending['prefix']
     assert (scene/accepted.HEAD).read_bytes() == frozen
     assert reads.count(scene/accepted.HEAD) == 2
+
+
+@pytest.mark.parametrize('altered',[False,True])
+def test_legacy_pending_reuses_complete_c001_nomination_interpretation(tmp_path,monkeypatch,altered):
+    from scidiscovery.research_loop import candidate_refs, experiments, generic_results
+
+    identity=dict(goal_id='fixture',settings_ref=dict(path=str(tmp_path/'settings.json')))
+    job=dict(step=2,role='W',worker_view_version=1,direct_refs=[],
+        history=dict(prefix=dict(version=1,count=1,cutoff=1,branch=identity)))
+    call=dict(call_id='0001-'+'b'*32,scope=dict(step=2,role='W'),status='known_success',
+        result_protocol=experiments.LOCAL_RESULT_PROTOCOL,completed=dict(retention='archived'),
+        outputs=[dict(name='model.bin')],execution=dict(result=dict(status='available',metrics=[],
+            outputs=[dict(path='artifacts/model.bin')],candidates=[dict(artifact='artifacts/model.bin')])))
+    authored=dict(candidate_nominations=dict(representatives=[],gaps=[],
+        extras=[dict(candidate='C001',reason='Retain this authored reason')]))
+    owner=SimpleNamespace(inherited=False)
+    facts=dict(job=job,owner=owner,observation=dict(managed_calls=[call]),candidate_short_aliases=True,
+        candidate_rows={'C001':dict(first_step=1,origin_identity=identity,
+            observation=dict(id='C001'),public_reference='C001')})
+    modern=candidate_refs.control_payload(job,authored,root=tmp_path,source_facts=facts)
+    assert modern['candidate_nominations']['extras'][0]['candidate']=='C001'
+    legacy=candidate_refs.control_payload(job,authored,root=tmp_path,
+        source_facts=dict(facts,legacy_nomination_aliases=True))
+    assert legacy['candidate_nominations']['extras'][0]['candidate']==generic_results.candidates([call])[0]['id']
+    record=tmp_path/'native-evidence/002'
+    c.write(record/'science-output.json',authored)
+    saved=c.result_projection(job,legacy)
+    if altered:saved['candidate_nominations']['extras'][0]['reason']='Changed the authored reason'
+    c.write(record/'result.json',saved)
+    task_ref=dict(path=str(tmp_path/'jobs/002.json'))
+    seal=dict(job_ref=task_ref,raw_ref=experiments.proof(record/'science-output.json'),
+        result_ref=c.file_ref(record/'result.json'),candidate_reference_version=2,
+        result_sha256=hashlib.sha256((record/'result.json').read_bytes()).hexdigest())
+    pending=dict(version=1,step=2,job_ref=task_ref,result_ref=seal['result_ref'],prepared_seal=seal)
+    c.write(tmp_path/accepted_prefix.PENDING,pending)
+    inventory=SimpleNamespace(record=record,task_ref=task_ref,base={},managed_calls=[call])
+    monkeypatch.setattr(originals,'node_from_base',lambda *args,**kwargs:owner)
+    monkeypatch.setattr(c,'_candidate_resolution_facts',lambda *args,**kwargs:facts)
+    paths=[record/'science-output.json',record/'result.json',tmp_path/accepted_prefix.PENDING]
+    before=[(path.read_bytes(),path.stat().st_ino) for path in paths]
+    if altered:
+        with pytest.raises(ValueError,match='Result envelope differs from author science'):
+            c._current_candidate_payload(tmp_path,job,authored,inventory=inventory)
+    else:
+        assert c._current_candidate_payload(tmp_path,job,authored,inventory=inventory)==legacy
+    assert [(path.read_bytes(),path.stat().st_ino) for path in paths]==before
+
+
+def test_retry_pre_digest_pending_preserves_staged_result_inode(scene,monkeypatch):
+    facts=_publication(scene,monkeypatch)
+    facts['seal'].pop('raw_sha256')
+    pending=accepted_prefix.prepare_node(scene,facts['job'],facts['payload'],facts['seal'],
+        inventory=facts['inventory'])
+    result=facts['inventory'].record/'result.json'
+    before=(result.read_bytes(),result.stat().st_ino)
+    c.seal_result_from_inventory(scene,1,inventory=facts['inventory'])
+    assert (result.read_bytes(),result.stat().st_ino)==before
+    assert accepted.read(scene).prefix==pending['prefix']
+    assert 'raw_sha256' not in c.read(scene/'native-evidence/001/result-identity.json')
 
 
 def test_search_publication_uses_supplied_policy_and_original_identity(tmp_path, monkeypatch):

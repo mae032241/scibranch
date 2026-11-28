@@ -332,17 +332,33 @@ def original_candidates(source, job, identities):
             or not isinstance(tip,dict)):
         raise ValueError('Exact accepted scientific prefix required')
     def load(owner,reference):
+        if owner.inherited:
+            path=Path(reference['path'])
+            if path.is_absolute():
+                path=path.relative_to(owner.original_root)
+            if (originals.identity_key(owner.origin_identity),path.as_posix()) not in owner._index:
+                raise ValueError('Inherited candidate record is outside its retained original closure')
         return c.read(originals.resolve_ref(owner,reference))
+    transported={};transport_snapshot=None
     def bound_owner(owner,reference):
+        nonlocal transport_snapshot
         identity=reference.get('origin_identity',owner.origin_identity)
         if not owner.inherited and identity!=owner.origin_identity:
-            manifest=originals._manifest(owner.storage_root)
-            if manifest is None:raise ValueError('Original instance is not bound in this fork')
-            return originals._source(owner.storage_root,manifest,identity,owner.step)
+            key=originals.identity_key(identity)
+            if key not in transported:
+                if transport_snapshot is None:
+                    manifest=originals._manifest(owner.storage_root)
+                    if manifest is None:raise ValueError('Original instance is not bound in this fork')
+                    transport_snapshot=originals._source_snapshot(owner.storage_root,manifest)
+                transported[key]=originals._snapshot_source(
+                    Path(owner.storage_root)/originals.FORK_DIRECTORY,transport_snapshot,identity,owner.step)
+            if transported[key].origin_identity!=identity:
+                raise ValueError('Original instance identity changed in this fork')
+            return transported[key]
         return originals.source_for_ref(owner,reference)
-    # Full node-qualified references name their first producer. Bare handles
-    # and raw IDs need the finite frozen cut to detect every possible owner.
-    producers=[re.fullmatch(r'[HWAE]([0-9]{3,})-[CI][0-9]{3,}(?:/artifacts/.+)?',item)
+    # Only complete artifact handles fix the observation's producer. A raw ID
+    # can look like W099-C001, and a W001-I001 binding can first appear in W2.
+    producers=[re.fullmatch(r'[HWAE]([0-9]{3,})-C[0-9]{3,}/artifacts/.+',item)
         for item in identities]
     steps={int(match[1]) for match in producers} if all(producers) else None
     retained=source.snapshot.prefix_entries if source.snapshot is not None else ()
@@ -363,11 +379,28 @@ def original_candidates(source, job, identities):
         owner=bound_owner(source,dict(origin_identity=prefix['branch'],path='settings.json'))
         base=f'{MEMBERS}/{_view_key(prefix)}'
         terminal=load(owner,dict(path=f'{base}/{originals.identity_key(tip["origin_identity"])}/{tip["step"]:03d}.json'))
-        for ordinal in range(1,count+1):
-            binding=load(owner,dict(path=f'{base}/ordinals/{ordinal:09d}.json'))
+        targeted={step for step in (steps or ()) if 0<step<=cutoff and step<job['step']}
+        legacy_logical=(steps is not None and owner.inherited and any(
+            not owner._index.get((originals.identity_key(prefix['branch']),f'{base}/logical/{step:03d}.json'))
+            for step in targeted))
+        if steps is None or legacy_logical:
+            bindings=((ordinal,load(owner,dict(path=f'{base}/ordinals/{ordinal:09d}.json')))
+                for ordinal in range(1,count+1))
+        else:
+            bindings=[]
+            for step in sorted(targeted):
+                relative=f'{base}/logical/{step:03d}.json'
+                if not owner.inherited:
+                    path=Path(owner.storage_root)/relative
+                    if not path.exists() and not path.is_symlink():continue
+                binding=load(owner,dict(path=relative))
+                bindings.append((None,dict(binding,step=step)))
+        for ordinal,binding in bindings:
             if steps is not None and binding['step'] not in steps:continue
             member=load(owner,dict(path=f'{base}/{originals.identity_key(binding["origin_identity"])}/{binding["step"]:03d}.json'))
+            if ordinal is None:ordinal=member.get('ordinal')
             if (member.get('branch')!=prefix['branch'] or member.get('ordinal')!=ordinal
+                    or type(ordinal) is not int or not 0<ordinal<=count
                     or member.get('origin_identity')!=binding['origin_identity'] or member.get('step')!=binding['step']):
                 raise ValueError('Inherited candidate member lost its exact ordinal binding')
             reference=member['scientific_event']
@@ -400,6 +433,44 @@ def original_candidates(source, job, identities):
                     raise ValueError('Inherited candidate lost its exact observed producer')
                 rows[identity]=row
     return rows
+
+
+def original_short_alias_coverage(source, job):
+    """Read the original marker, retaining unknown coverage in older transports."""
+    from . import contracts as c, originals
+    prefix=for_job(job)
+    if not prefix['count']:return True
+    captured=False;coverage=None
+    if source.inherited:
+        entries=source._index.get((originals.identity_key(source.origin_identity),
+            f'jobs/{source.step:03d}.json'),())
+        if len(entries)==1 and 'candidate_short_alias_coverage' in entries[0]:
+            saved=entries[0]['candidate_short_alias_coverage']
+            if (not isinstance(saved,dict) or set(saved)!={'version','branch','namespace','covered'}
+                    or type(saved['version']) is not int or saved['version']!=1
+                    or saved['branch']!=prefix['branch']
+                    or saved['namespace']!=_view_key(prefix)
+                    or saved['covered'] is not None and type(saved['covered']) is not bool):
+                raise ValueError('Candidate short reference coverage lost its exact original prefix')
+            captured=True;coverage=saved['covered']
+    relative=f'{MEMBERS}/{_view_key(prefix)}/candidate-short-alias-version.json'
+    reference=dict(path=relative,origin_identity=prefix['branch'])
+    owner=originals.source_for_ref(source,reference)
+    if owner.inherited:
+        present=bool(owner._index.get((originals.identity_key(prefix['branch']),relative)))
+        if captured:
+            if present!=(coverage is True):
+                raise ValueError('Candidate short reference coverage contradicts its retained marker')
+            if not present:return coverage
+        if not present:
+            return None  # Earlier fork closures did not copy this marker.
+        path=originals.resolve_ref(owner,reference)
+    else:
+        path=Path(owner.storage_root)/relative
+        if not path.exists() and not path.is_symlink():return False
+    if c.read(c.regular(path))!=dict(version=1):
+        raise ValueError('Candidate short reference index version changed')
+    return True
 
 
 def _research_memory_facts(root, prefix, job, payload, seal, observation, *, prior=None,note_references=None):
@@ -879,6 +950,12 @@ def prepare_node(root, job, payload, seal, *, inventory):
     if prepared.exists() or prepared.is_symlink():
         pending=c.read(c.regular(prepared))
         search_ref=pending['search_ref']
+        historical=dict(seal,breadth_snapshot=search_ref)
+        historical.pop('raw_sha256',None)
+        if ('raw_sha256' in seal and pending.get('prepared_seal')==historical):
+            # Finish the exact pre-digest publication without upgrading its
+            # frozen identity. Every previously staged field still matches.
+            seal.pop('raw_sha256')
         _validate_prepared_owner(pending,head=state,seal=dict(seal,breadth_snapshot=search_ref))
         # Older PENDING values already bind the exact job, accepted prefix and
         # result above. Reuse their staged summary too; never resample completion

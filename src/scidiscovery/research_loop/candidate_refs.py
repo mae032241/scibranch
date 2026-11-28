@@ -62,6 +62,14 @@ def source_input_ids(value, payload):
             identities.add(identity)
     identity = payload.get('candidate_recommendation')
     if isinstance(identity, str):identities.add(identity)
+    selected = payload.get('implementation_selection')
+    if isinstance(selected, list):
+        identities.update(identity for identity in selected if isinstance(identity, str))
+    comparison = payload.get('candidate_comparison')
+    if isinstance(comparison, dict) and isinstance(comparison.get('rows'), list):
+        for row in comparison['rows']:
+            identity = row.get('candidate_id') if isinstance(row, dict) else None
+            if isinstance(identity, str):identities.add(identity)
     nominations=payload.get('candidate_nominations')
     if isinstance(nominations,dict):
         for kind in ('representatives','extras'):
@@ -88,9 +96,16 @@ def source_input_mapping_from_rows(source, job, rows):
             continue
         if (row.get('origin_identity') != source.origin_identity
                 or row.get('observation', {}).get('id') != canonical
-                or not 0 < row.get('first_step', 0) < job['step']
-                or prefix is not None and (prefix['count'] == 0 or row['first_step'] > prefix['cutoff'])):
+                or type(row.get('first_step')) is not int or row['first_step'] <= 0):
             raise ValueError('Candidate input differs from its exact frozen original')
+        if (row['first_step'] >= job['step'] or prefix is not None
+                and (prefix['count'] == 0 or row['first_step'] > prefix['cutoff'])):
+            if prefix is None:
+                raise ValueError('Candidate input differs from its exact frozen original')
+            # A consuming head can know a candidate first observed after this
+            # author spoke. Its later registration cannot resolve old advice.
+            result[raw] = raw
+            continue
         result[raw] = canonical
     return result
 
@@ -348,11 +363,12 @@ def _resolve_short_handle(identity, mapping):
     return hits[0] if len(hits) == 1 else None
 
 
-def resolve_reference(root, job, identity, *, source=None, source_facts=None, version=2):
+def resolve_reference(root, job, identity, *, source=None, source_facts=None, version=2, exact_only=False):
     if type(version) is not int or version not in (1,2):
         raise ValueError('Unsupported candidate reference version')
     if identity is not None and not isinstance(identity,str):
         raise ValueError('Candidate reference must name one exact scientific object')
+    if identity is None:return None
     if job.get('worker_view_version')!=1:return identity
     def retained_identity(*,allow_short=True):
         if source_facts is not None and 'candidate_rows' in source_facts:
@@ -360,6 +376,10 @@ def resolve_reference(root, job, identity, *, source=None, source_facts=None, ve
             exact=[row for row in rows if identity in
                 (row['observation']['id'],row.get('public_reference'))]
             short=short_handle(identity) if allow_short else None
+            if (short is not None and (version==1 or not exact)
+                    and source_facts.get('candidate_short_aliases',True) is False
+                    and job.get('history',{}).get('prefix',{}).get('count',0)):
+                raise UnresolvedCandidateReference('Short candidate reference is unavailable for this older prefix; use the full listed scientific reference')
             matches=[row for row in rows if short in short_aliases(row.get('public_reference',''))] if short else []
             hits=(matches or exact) if version==1 else (exact or matches)
             if len(hits)>1:raise UnresolvedCandidateReference('Candidate reference is ambiguous')
@@ -370,6 +390,16 @@ def resolve_reference(root, job, identity, *, source=None, source_facts=None, ve
         value=accepted_prefix.candidate(root,accepted_prefix.for_job(job),identity,
             allow_short=allow_short,short_first=version==1)['observation']['id']
         return original_id(source.origin_identity,value) if source is not None and source.inherited else value
+    if exact_only:
+        if ((source_facts is not None and 'candidate_rows' in source_facts)
+                or root is not None and 'prefix' in job.get('history',{})):
+            return retained_identity(allow_short=False)
+        mapping=for_job(job);hits=[canonical for canonical,reference in mapping.items() if reference==identity]
+        if len(hits)>1:raise UnresolvedCandidateReference('Candidate reference is ambiguous')
+        if hits:
+            inputs=_input_mapping(root,job,source)
+            return inputs.get(hits[0],hits[0])
+        raise ValueError('Candidate reference is outside this frozen scientific task')
     stopped=stopped_reference(job,identity)
     if stopped is not None:
         if identity!=stopped['reference']:raise ValueError('Use the listed scientific candidate reference')
