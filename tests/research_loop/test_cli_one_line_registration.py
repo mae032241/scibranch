@@ -1,0 +1,796 @@
+"""One-line CLI mechanism and candidate registration without boilerplate JSON files."""
+import json
+from pathlib import Path
+import sys
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from execution_fixtures import execution_registry
+from scidiscovery.research_loop import (
+    contracts as c,
+    experiments as e,
+    generic_results,
+    local_experiments,
+    protocol,
+    worker_execution_bridge as bridge,
+    worker_research,
+)
+from scidiscovery.research_loop.local_experiments import LocalExecution
+
+
+@pytest.fixture
+def trusted_local_launch():
+    def trusted_callback(body, accepted, command, cwd):
+        return command, cwd, None
+    token = bridge._LOCAL_LAUNCH.set(trusted_callback)
+    try:
+        yield
+    finally:
+        bridge._LOCAL_LAUNCH.reset(token)
+
+
+def _w_config(tmp_path, *, step=1):
+    work = tmp_path / 'work'
+    (work / 'code').mkdir(parents=True, exist_ok=True)
+    (work / 'work').mkdir(parents=True, exist_ok=True)
+    record_dir = tmp_path / 'records'
+    config_path = tmp_path / 'experiment-config.json'
+    config = e.freeze(
+        dict(
+            admission=dict(version=1, mode='hard'),
+            record_dir=str(record_dir),
+            research_strategy_version=3,
+            worker_research_goal_id='one-line-fixture',
+            breadth=None,
+            run_argv=[sys.executable],
+            max_seconds=30,
+            scope=dict(
+                step=step,
+                role='W',
+                job_ref=dict(path=str(tmp_path / 'jobs' / f'{step:03d}.json')),
+                execution_key=dict(path=str(tmp_path / 'native-evidence' / f'{step:03d}' / 'native-intent.json')),
+                mechanism_ref=None,
+                handoff_protocol=protocol.CURRENT,
+            ),
+        ),
+        'local_execution:command',
+        path=config_path,
+    )
+    config_path.write_text(json.dumps(config), encoding='utf-8')
+    return work, config, config_path
+
+
+def test_bridge_preserves_one_line_registration_and_declaration_flags(tmp_path):
+    work = tmp_path / 'task'
+    (work / 'code').mkdir(parents=True)
+    script = work / 'code/run.py'
+    script.write_text('print("ok")\n', encoding='utf-8')
+    argv = [
+        'run',
+        '--script', 'code/run.py',
+        '--declare', 'baseline',
+        '--question', 'Check baseline speed',
+        '--criterion', 'Iterate if slower than reference',
+        '--exploration',
+        '--retain', 'artifacts/report.json',
+        '--register', 'artifacts/model.tar',
+        '--candidate-label=Baseline v1',
+        '--metric', 'loss=0.125',
+        '--metric=acc=0.95',
+    ]
+    parsed = bridge._arguments(argv, work)
+    assert parsed[parsed.index('--register') + 1] == 'artifacts/model.tar'
+    assert parsed[parsed.index('--retain') + 1] == 'artifacts/report.json'
+    assert parsed[parsed.index('--declare') + 1] == 'baseline'
+    assert '--exploration' in parsed
+    assert '--candidate-label=Baseline v1' in parsed
+    assert '--metric=acc=0.95' in parsed
+
+
+@pytest.mark.parametrize('kwargs,match', [
+    (dict(registers=['../escape.bin'], retains=[], metrics=[], label=None), 'artifacts/<path>'),
+    (dict(registers=['artifacts/result.json'], retains=[], metrics=[], label=None), 'artifacts/result.json'),
+    (dict(registers=['artifacts/a.bin', 'artifacts/a.bin'], retains=[], metrics=[], label=None), 'Duplicate --register'),
+    (dict(registers=[], retains=['artifacts/a.bin'], metrics=[], label='Only label'), 'exactly one --register'),
+    (dict(registers=['artifacts/a.bin', 'artifacts/b.bin'], retains=[], metrics=[], label='Two'), 'exactly one --register'),
+    (dict(registers=['artifacts/a.bin'], retains=[], metrics=['badmetric'], label=None), 'NAME=VALUE'),
+    (dict(registers=['artifacts/a.bin'], retains=[], metrics=['x=nan'], label=None), 'finite numeric'),
+    (dict(registers=['artifacts/a.bin'], retains=[], metrics=['x=1', 'x=2'], label=None), 'Duplicate --metric'),
+])
+def test_cli_result_declaration_rejects_invalid_inputs(kwargs, match):
+    with pytest.raises(e.CallerError, match=match):
+        e._build_cli_result_declaration(**kwargs)
+
+
+def test_cli_research_request_auto_prefixes_and_validates(tmp_path, execution_registry):
+    _, config, _ = _w_config(tmp_path, step=3)
+    built = e._build_cli_research_request(
+        config, declare='fast_mg', question='Test multigrid setup', criterion='Keep if 2x faster', exploration=True
+    )
+    assert built['mechanism_ref'] == 'w003.fast_mg'
+    assert built['declarations'] == [dict(
+        action='declare', mechanism_ref='w003.fast_mg', question='Test multigrid setup', exploration=True
+    )]
+    assert built['experiment_question'] == dict(question='Test multigrid setup', change_criterion='Keep if 2x faster')
+
+    # Without --criterion, declaration-only batch is still valid for one-line start.
+    short = e._build_cli_research_request(config, declare='probe', question='Profile hotspots')
+    assert short == dict(
+        declarations=[dict(action='declare', mechanism_ref='w003.probe', question='Profile hotspots')],
+        mechanism_ref='w003.probe',
+    )
+
+    # Updating an existing mechanism requires both --question and --criterion.
+    updated = e._build_cli_research_request(
+        config, mechanism='w003.fast_mg', question='Check 16 sources', criterion='Pass below 40s'
+    )
+    assert updated == dict(
+        mechanism_ref='w003.fast_mg',
+        experiment_question=dict(question='Check 16 sources', change_criterion='Pass below 40s'),
+    )
+
+    with pytest.raises(e.CallerError, match='--question'):
+        e._build_cli_research_request(config, declare='fast_mg')
+    with pytest.raises(e.CallerError, match='both --question and --criterion'):
+        e._build_cli_research_request(config, mechanism='w003.fast_mg', question='Missing criterion')
+
+
+def test_one_line_run_declares_mechanism_and_registers_candidate_without_json_files(
+        tmp_path, monkeypatch, capsys, execution_registry, trusted_local_launch):
+    work, config, config_path = _w_config(tmp_path, step=1)
+    exp_dir = work / 'code'
+    script = exp_dir / 'train.py'
+    script.write_text(
+        'import pathlib\n'
+        'pathlib.Path("artifacts").mkdir(exist_ok=True)\n'
+        'pathlib.Path("artifacts/model.bin").write_bytes(b"candidate-bytes-v1")\n'
+        'pathlib.Path("artifacts/notes.txt").write_text("diagnostic", encoding="utf-8")\n',
+        encoding='utf-8',
+    )
+    code = e.main([
+        '--config', str(config_path),
+        'run',
+        '--experiment-dir', str(exp_dir),
+        '--script', str(script),
+        '--declare', 'baseline',
+        '--question', 'Build runnable baseline',
+        '--criterion', 'Keep if public checks pass',
+        '--register', 'artifacts/model.bin',
+        '--retain', 'artifacts/notes.txt',
+        '--candidate-label', 'Baseline v1',
+        '--metric', 'score=0.91',
+    ])
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload['status'] == 'known_success'
+    assert payload['candidate_ids'] == [f"local-001-{payload['call_id']}-001"]
+    assert payload['result']['status'] == 'available'
+    assert payload['result']['metrics'] == [dict(name='score', value=0.91)]
+    assert payload['result']['metric_sources'] == [dict(name='score', source='cli_declared')]
+    live=json.loads((Path(config['record_dir'])/'live-status.json').read_text(encoding='utf-8'))
+    assert live['calls'][payload['call_id']]['display']['metrics'] == [
+        dict(name='score',value=0.91,unit=None,source='cli_declared')]
+    assert [row['path'] for row in payload['result']['outputs']] == ['artifacts/notes.txt', 'artifacts/model.bin']
+    assert payload['result']['candidates'] == [dict(artifact='artifacts/model.bin', label='Baseline v1')]
+    assert not (work / 'work/research.json').exists()
+
+    # Mechanism w001.baseline is persisted in immutable research state and reusable on follow-up runs.
+    state = worker_research.load(config)
+    assert 'w001.baseline' in state['mechanisms']
+    assert state['mechanisms']['w001.baseline']['status'] == 'active'
+
+    # Follow-up run updates question in one line and retains an output WITHOUT registering a candidate.
+    script2 = exp_dir / 'check.py'
+    script2.write_text(
+        'import pathlib\n'
+        'pathlib.Path("artifacts").mkdir(exist_ok=True)\n'
+        'pathlib.Path("artifacts/profile.txt").write_text("profile", encoding="utf-8")\n',
+        encoding='utf-8',
+    )
+    code2 = e.main([
+        '--config', str(config_path),
+        'run',
+        '--experiment-dir', str(exp_dir),
+        '--script', str(script2),
+        '--mechanism', 'w001.baseline',
+        '--question', 'Profile runtime hotspots',
+        '--criterion', 'Optimize top bottleneck if >50% of runtime',
+        '--retain', 'artifacts/profile.txt',
+    ])
+    assert code2 == 0
+    payload2 = json.loads(capsys.readouterr().out)
+    assert payload2['status'] == 'known_success'
+    assert payload2.get('candidate_ids', []) == []
+    assert payload2['result']['outputs'] == [dict(path='artifacts/profile.txt')]
+    assert payload2['result'].get('candidates', []) == []
+
+
+def test_one_line_run_without_criterion_and_missing_registered_file_fails_closed(
+        tmp_path, capsys, execution_registry, trusted_local_launch):
+    work, config, config_path = _w_config(tmp_path, step=2)
+    exp_dir = work / 'code'
+    script = exp_dir / 'empty.py'
+    script.write_text('print("did not write artifact")\n', encoding='utf-8')
+    code = e.main([
+        '--config', str(config_path),
+        'run',
+        '--experiment-dir', str(exp_dir),
+        '--script', str(script),
+        '--declare', 'probe',
+        '--question', 'Quick probe without criterion',
+        '--register', 'artifacts/missing.tar',
+    ])
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload['status'] == 'known_success'
+    assert payload.get('candidate_ids', []) == []
+    assert payload['result']['candidates'] == []
+    assert payload['result']['diagnostics']
+
+
+def test_one_line_register_merges_with_script_result_json(tmp_path, capsys, execution_registry, trusted_local_launch):
+    work, config, config_path = _w_config(tmp_path, step=1)
+    exp_dir = work / 'code'
+    script = exp_dir / 'merge.py'
+    script.write_text(
+        'import json, pathlib\n'
+        'pathlib.Path("artifacts").mkdir(exist_ok=True)\n'
+        'pathlib.Path("artifacts/model.bin").write_bytes(b"merged-bytes")\n'
+        'pathlib.Path("artifacts/result.json").write_text(json.dumps('
+        '{"version":1,"metrics":[{"name":"loss","value":0.25}],"outputs":[]}))\n',
+        encoding='utf-8',
+    )
+    code = e.main([
+        '--config', str(config_path),
+        'run',
+        '--experiment-dir', str(exp_dir),
+        '--script', str(script),
+        '--declare', 'merged',
+        '--question', 'Test merge with result.json',
+        '--register', 'artifacts/model.bin',
+        '--metric', 'wall_s=1.5',
+    ])
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload['candidate_ids'] == [f"local-001-{payload['call_id']}-001"]
+    names = {m['name']: m['value'] for m in payload['result']['metrics']}
+    assert names == {'loss': 0.25, 'wall_s': 1.5}
+    assert payload['result']['metric_sources'] == [dict(name='wall_s', source='cli_declared')]
+
+
+def test_one_line_research_declare_command(tmp_path, capsys, execution_registry):
+    _, config, config_path = _w_config(tmp_path, step=4)
+    code = e.main([
+        '--config', str(config_path),
+        'research-declare',
+        '--declare', 'solver_a',
+        '--question', 'Evaluate solver A',
+        '--exploration',
+    ])
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload['status'] == 'research_declared'
+    assert payload['mechanism_ref'] == 'w004.solver_a'
+    state = worker_research.load(config)
+    assert state['mechanisms']['w004.solver_a']['exploration'] is True
+
+
+def test_docker_execution_compiles_cli_result_declaration_without_result_json(tmp_path):
+    from docker_execution.docker_backend import FileMissing
+    from docker_execution.experiments import DockerExecution
+
+    record_dir = tmp_path / 'records'
+    config = dict(
+        record_dir=str(record_dir),
+        max_seconds=60,
+        max_output_files=8,
+        container_id='a' * 64,
+        container_root='/tmp/scid-fixture',
+        docker_argv=['docker'],
+        python_argv=['/usr/bin/python3'],
+        runner_mode='python',
+        environment={},
+        user='0',
+        deadline_epoch=time.time() + 3600,
+        scope=dict(
+            step=1,
+            role='W',
+            job_ref=dict(path=str(tmp_path / 'jobs/001.json')),
+            execution_key=dict(path=str(tmp_path / 'native-evidence/001/native-intent.json')),
+            mechanism_ref=None,
+            handoff_protocol=protocol.CURRENT,
+        ),
+    )
+
+    class _FakeBackend:
+        def __init__(self, files):
+            self.files = files
+
+        def read_file(self, call_id, relative, destination, *, max_bytes=None, timeout_seconds=None):
+            if relative not in self.files:
+                raise FileMissing(relative)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(self.files[relative])
+            destination.chmod(0o400)
+
+    adapter = DockerExecution(config)
+    adapter.backend = _FakeBackend({
+        'control/stdout.raw': b'ok\n',
+        'control/stderr.raw': b'',
+        'work/artifacts/model.tar': b'tar-payload',
+    })
+    decl = e._build_cli_result_declaration(
+        registers=['artifacts/model.tar'], retains=[], metrics=['speed=12.5'], label='Docker baseline'
+    )
+    meta = adapter.acceptance_metadata(
+        SimpleNamespace(local_path=str(tmp_path / 'script.py'), size_bytes=1),
+        command_options=dict(arguments=[], result_declaration=decl),
+    )
+    assert meta['result_declaration'] == decl
+
+    call_id = '0001-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    call_dir = record_dir / 'calls' / call_id
+    call_dir.mkdir(parents=True)
+    accepted = dict(
+        meta,
+        call_id=call_id,
+        scope=config['scope'],
+        result_protocol=e.LOCAL_RESULT_PROTOCOL,
+    )
+    (call_dir / 'accepted.json').write_text(json.dumps(accepted), encoding='utf-8')
+    (call_dir / 'docker-dispatch.json').write_text(json.dumps(dict(call_id=call_id)), encoding='utf-8')
+    (call_dir / 'terminal.json').write_text(json.dumps(dict(call_id=call_id, state='succeeded')), encoding='utf-8')
+
+    completed = adapter._completion(accepted, dict(state='succeeded', returncode=0, elapsed_seconds=1.2))
+    assert completed['status'] == 'known_success'
+    assert completed['result']['status'] == 'available'
+    assert completed['result']['metrics'] == [dict(name='speed', value=12.5)]
+    assert completed['result']['metric_sources'] == [dict(name='speed', source='cli_declared')]
+    assert completed['result']['outputs'] == [dict(path='artifacts/model.tar')]
+    assert completed['result']['candidates'] == [dict(artifact='artifacts/model.tar', label='Docker baseline')]
+    row = dict(
+        call_id=call_id,
+        scope=config['scope'],
+        status='known_success',
+        result_protocol=e.LOCAL_RESULT_PROTOCOL,
+        completed=dict(retention='archived'),
+        execution=dict(result=completed['result']),
+        outputs=completed['outputs'],
+    )
+    candidates = generic_results.candidates([row])
+    assert len(candidates) == 1
+    assert candidates[0]['id'] == f'local-001-{call_id}-001'
+    assert candidates[0]['label'] == 'Docker baseline'
+
+
+def test_post_hoc_exp_register_promotes_retained_output_without_rerunning(
+        tmp_path, capsys, execution_registry, trusted_local_launch):
+    work, config, config_path = _w_config(tmp_path, step=1)
+    exp_dir = work / 'code'
+    script = exp_dir / 'train.py'
+    script.write_text(
+        'import json, pathlib\n'
+        'pathlib.Path("artifacts").mkdir(exist_ok=True)\n'
+        'pathlib.Path("artifacts/model.tar").write_bytes(b"promoted-model-v1")\n'
+        'pathlib.Path("artifacts/result.json").write_text(json.dumps({"version":1,"metrics":[{"name":"score","value":0.88}],"outputs":[]}))\n',
+        encoding='utf-8',
+    )
+    # Run once retaining output WITHOUT registering as candidate.
+    code = e.main([
+        '--config', str(config_path),
+        'run',
+        '--experiment-dir', str(exp_dir),
+        '--script', str(script),
+        '--declare', 'baseline',
+        '--question', 'Train initial model',
+        '--retain', 'artifacts/model.tar',
+    ])
+    assert code == 0
+    run_out = json.loads(capsys.readouterr().out)
+    call_id = run_out['call_id']
+    assert run_out.get('candidate_ids', []) == []
+
+    # Post-hoc register via short call handle C001 without rerunning!
+    completed_path = Path(config['record_dir']) / 'calls' / call_id / 'completed.json'
+    completed_before = completed_path.read_bytes()
+    reg_code = e.main([
+        '--config', str(config_path),
+        'register',
+        '--call-id', 'C001',
+        '--artifact', 'artifacts/model.tar',
+        '--label', 'Promoted baseline',
+        '--metric', 'score',
+    ])
+    assert reg_code == 0
+    reg_out = json.loads(capsys.readouterr().out)
+    assert reg_out['status'] == 'registered'
+    assert reg_out['call_id'] == call_id
+    assert reg_out['candidate_id'] == f'local-001-{call_id}-001'
+    assert reg_out['reference'] == 'W001-C001/artifacts/model.tar'
+    assert reg_out['already_registered'] is False
+    # Immutable completed.json is untouched!
+    assert completed_path.read_bytes() == completed_before
+
+    # Idempotent repeat returns the exact same candidate_id without duplicate sidecar.
+    reg_code2 = e.main([
+        '--config', str(config_path),
+        'register',
+        '--call-id', call_id,
+        '--artifact', 'artifacts/model.tar',
+    ])
+    assert reg_code2 == 0
+    reg_out2 = json.loads(capsys.readouterr().out)
+    assert reg_out2['already_registered'] is True
+    assert reg_out2['candidate_id'] == reg_out['candidate_id']
+    assert e.main(['--config', str(config_path), 'register', '--call-id', call_id,
+                   '--artifact', 'artifacts/model.tar', '--label', 'Different label']) == 2
+    assert json.loads(capsys.readouterr().out)['status'] == 'caller_error'
+    assert completed_path.read_bytes() == completed_before
+
+    assert e.main(['--config', str(config_path), 'query', '--call-id', 'C001']) == 0
+    assert json.loads(capsys.readouterr().out)['candidate_ids'] == [reg_out['candidate_id']]
+
+    # Projection via generic_results.candidates & source_from_originals works seamlessly.
+    call_dir = Path(config['record_dir']) / 'calls' / call_id
+    regs = e.call_registrations(call_dir, call_id=call_id, scope=config['scope'])
+    assert len(regs) == 1
+    completed = json.loads(completed_path.read_text(encoding='utf-8'))
+    accepted = json.loads((call_dir / 'accepted.json').read_text(encoding='utf-8'))
+    row = dict(
+        call_id=call_id,
+        scope=config['scope'],
+        status='known_success',
+        result_protocol=e.LOCAL_RESULT_PROTOCOL,
+        completed=dict(retention='archived', snapshot=str(completed_path), size_bytes=completed_path.stat().st_size),
+        execution=dict(result=completed['result']),
+        outputs=[dict(item, retention='archived', snapshot=item['path']) for item in completed['outputs']],
+        originals=[dict(path=str(call_dir / 'inputs' / item['name']), snapshot=str(call_dir / 'inputs' / item['name']),
+                        size_bytes=item['size_bytes'], retention='archived')
+                   for item in accepted.get('snapshot_files', [])],
+        candidate_registrations=[dict(sequence=1, declaration=regs[0]['declaration'],
+            proof=dict(retention='archived', snapshot=str(regs[0]['path']),
+                **{key:value for key,value in e.proof(regs[0]['path']).items() if key!='path'}))],
+    )
+    projected = generic_results.candidates([row])
+    assert len(projected) == 1
+    assert projected[0]['id'] == reg_out['candidate_id']
+    assert projected[0]['label'] == 'Promoted baseline'
+    assert projected[0]['metric'] == 0.88
+    src = generic_results.source_from_originals(row, regs[0]['declaration'], projected[0]['id'], accepted, completed, original_root=str(tmp_path))
+    assert src['candidate_id'] == reg_out['candidate_id']
+
+
+def test_complete_one_line_mechanism_evolution_lifecycle(
+        tmp_path, capsys, execution_registry, trusted_local_launch):
+    work, config, config_path = _w_config(tmp_path, step=2)
+    exp_dir = work / 'code'
+    script = exp_dir / 'step.py'
+    script.write_text('print("ok")\n', encoding='utf-8')
+
+    # 1. declare m1 & m2
+    assert e.main(['--config', str(config_path), 'research-declare', '--declare', 'm1', '--question', 'Approach 1']) == 0
+    capsys.readouterr()
+    assert e.main(['--config', str(config_path), 'research-declare', '--declare', 'm2', '--question', 'Approach 2']) == 0
+    capsys.readouterr()
+    # 2. revise m1
+    assert e.main(['--config', str(config_path), 'research-declare', '--revise', 'w002.m1', '--question', 'Approach 1 revised']) == 0
+    capsys.readouterr()
+    # 3. merge m1 + m2 -> hybrid
+    assert e.main(['--config', str(config_path), 'research-declare', '--merge', 'hybrid',
+                   '--from', 'w002.m1', '--from', 'w002.m2', '--question', 'Combined approach']) == 0
+    merged_out = json.loads(capsys.readouterr().out)
+    assert merged_out['mechanism_ref'] == 'w002.hybrid'
+    # 4. retire hybrid
+    assert e.main(['--config', str(config_path), 'research-declare', '--retire', 'w002.hybrid']) == 0
+    capsys.readouterr()
+    state = worker_research.load(config)
+    assert state['mechanisms']['w002.hybrid']['status'] == 'retired'
+    # 5. resume hybrid and run in ONE line!
+    assert e.main([
+        '--config', str(config_path),
+        'run',
+        '--experiment-dir', str(exp_dir),
+        '--script', str(script),
+        '--resume', 'w002.hybrid',
+        '--question', 'Validate resumed hybrid',
+        '--criterion', 'Keep if the hybrid converges',
+    ]) == 0
+    run_out = json.loads(capsys.readouterr().out)
+    assert run_out['status'] == 'known_success'
+    assert worker_research.load(config)['mechanisms']['w002.hybrid']['status'] == 'active'
+    assert worker_research.load(config)['mechanisms']['w002.hybrid']['experiment_question'] == dict(
+        question='Validate resumed hybrid', change_criterion='Keep if the hybrid converges')
+
+
+def test_catalog_number_question_update_keeps_exact_mechanism_binding(tmp_path):
+    scope=dict(step=2, role='W', job_ref=dict(path='job.json'))
+    original=dict(path='mechanism.json')
+    row=dict(mechanism_ref='h001.control',question='Control',label='Control',status='active',
+        exploration=False,revision=0,source_step=1,source_role='H',source_ref=original,
+        original_ref=original,predecessors=[])
+    state=dict(version=1,scope=scope,goal_id='goal',revision=0,mechanisms={row['mechanism_ref']:row})
+    config=dict(scope=scope,record_dir=str(tmp_path),breadth=dict(mechanisms=[dict(ordinal=1,mechanism_ref=row['mechanism_ref'])]))
+    current,binding=worker_research.prepare(config,state,dict(mechanism_ref='1',
+        experiment_question=dict(question='Observe control',change_criterion='Change if slower')))
+    assert binding['mechanism_ref']=='h001.control'
+    assert binding['research_binding']['experiment_question']['question']=='Observe control'
+    assert current['mechanisms']['h001.control']['question']=='Control'
+
+
+def test_post_hoc_registration_rejects_static_metric_and_unknown_original(
+        tmp_path,capsys,execution_registry,trusted_local_launch):
+    work,config,config_path=_w_config(tmp_path)
+    script=work/'code'/'run.py'
+    script.write_text('from pathlib import Path\nPath("artifacts").mkdir(exist_ok=True)\n'
+        'Path("artifacts/model.bin").write_bytes(b"model")\n',encoding='utf-8')
+    assert e.main(['--config',str(config_path),'run','--experiment-dir',str(work/'code'),
+        '--script',str(script),'--declare','probe','--question','Build a probe',
+        '--retain','artifacts/model.bin','--metric','score=1'])==0
+    call_id=json.loads(capsys.readouterr().out)['call_id']
+    register=['--config',str(config_path),'register','--call-id',call_id,
+        '--artifact','artifacts/model.bin']
+    assert e.main([*register,'--metric','score'])==2
+    assert json.loads(capsys.readouterr().out)['status']=='caller_error'
+    directory=Path(config['record_dir'])/'calls'/call_id
+    completed_path=directory/'completed.json'
+    completed=json.loads(completed_path.read_text())
+    completed['status']='unknown'
+    completed_path.chmod(0o600)
+    completed_path.write_text(json.dumps(completed))
+    original=completed_path.read_bytes()
+    assert e.main(register)==2
+    assert json.loads(capsys.readouterr().out)['status']=='caller_error'
+    assert completed_path.read_bytes()==original
+    assert not (directory/'registrations').exists()
+    assert len(e.Records(config).calls())==1
+
+
+@pytest.mark.parametrize('command',['query','collect'])
+def test_bridge_handle_resolves_short_call_and_keeps_claim_bytes(
+        tmp_path,monkeypatch,capsys,execution_registry,trusted_local_launch,command):
+    from scidiscovery.research_loop import experiment_client
+    work,config,config_path=_w_config(tmp_path)
+    script=work/'code'/'run.py'
+    script.write_text('from pathlib import Path\nPath("artifacts").mkdir(exist_ok=True)\n'
+        'Path("artifacts/report.txt").write_text("original")\n',encoding='utf-8')
+    assert e.main(['--config',str(config_path),'run','--experiment-dir',str(work/'code'),
+        '--script',str(script),'--declare','probe','--question','Observe the original',
+        '--retain','artifacts/report.txt'])==0
+    call_id=json.loads(capsys.readouterr().out)['call_id']
+    directory=work/'work'/'experiment';directory.mkdir()
+    claims=tmp_path/'claims';claims.mkdir()
+    record=tmp_path/'native-record';record.mkdir()
+    server=SimpleNamespace(work=work,directory=directory,claims=claims,record=record,
+        configuration=config,config_path=config_path,client=dict(step=1,attempt=0),
+        stop=threading.Event(),environment={},launch=lambda body,accepted,argv,cwd:(argv,cwd,None),
+        diagnostic=record/'diagnostic.json',diagnostic_clean=lambda text,limit:text if limit is None else text[:limit])
+    monkeypatch.setattr(bridge,'_configuration',lambda selected:config)
+    monkeypatch.setattr(bridge,'_bridge_deadline',lambda root,selected:None)
+    original_root=experiment_client.root_for_configuration
+    monkeypatch.setattr(experiment_client,'root_for_configuration',
+        lambda selected,**options:original_root(selected,allow_standalone=True))
+    request=dict(submission_ref='S001',arguments=[command,'--call-id','C001'])
+    raw=bridge._encoded(request)
+    bridge._handle(server,raw)
+    response=json.loads((directory/'response.json').read_text())
+    assert response['code']==0, (response,
+        server.diagnostic.read_text(encoding='utf-8') if server.diagnostic.exists() else None)
+    assert response['result'].get('error')!='call_outside_current_task'
+    assert response['result']['handoff']['call_id']==call_id
+    assert (claims/'S001'/'submit.json').read_bytes()==raw
+    assert response['request']==request
+    outcome=json.loads((claims/'S001'/'outcome.json').read_text())
+    assert [call['call_id'] for call in outcome['calls']]==[call_id]
+    monkeypatch.setattr(bridge,'_execute',lambda *args,**options:pytest.fail('Cached claims must never replay'))
+    bridge._handle(server,raw)
+    cached=json.loads((directory/'response.json').read_text())
+    assert cached['code']==0, (cached,
+        server.diagnostic.read_text(encoding='utf-8') if server.diagnostic.exists() else None)
+    if command=='collect':
+        output=response['result']['outputs'][0]
+        retained=Path(output.get('path',output.get('local_path')))
+        retained.chmod(0o600)
+        retained.write_bytes(bytes(byte ^ 1 for byte in retained.read_bytes()) or b'!')
+        bridge._handle(server,raw)
+        rejected=json.loads((directory/'response.json').read_text())
+        assert rejected['code']==3 and rejected['result']['status']=='integrity_error'
+        assert (claims/'S001'/'submit.json').read_bytes()==raw
+
+
+def test_declare_idempotency_rejects_retirement_and_predecessor_conflicts(tmp_path):
+    scope=dict(step=1,role='W',job_ref=dict(path='job.json'))
+    state=dict(version=1,scope=scope,goal_id='goal',revision=0,mechanisms={})
+    original=dict(path=str(tmp_path/'research.json'))
+    declared=[dict(action='declare',mechanism_ref=ref,question=ref) for ref in ('w001.a','w001.b')]
+    state=worker_research.evolve(state,declared,scope=scope,original_ref=original)
+    assert worker_research.evolve(state,declared,scope=scope,original_ref=original)==state
+    with pytest.raises(ValueError,match='Existing identity'):
+        worker_research.evolve(state,[dict(declared[0],predecessors=['w001.b'])],scope=scope,original_ref=original)
+    retired=worker_research.evolve(state,[dict(action='retire',mechanism_ref='w001.a')],scope=scope,original_ref=original)
+    with pytest.raises(ValueError,match='Existing identity'):
+        worker_research.evolve(retired,[declared[0]],scope=scope,original_ref=original)
+
+
+def test_exp_fetch_imports_container_file_writable_with_provenance_and_blocks_unsafe_paths(
+        tmp_path, monkeypatch, capsys):
+    from docker_execution.docker_backend import DockerBackend
+    from docker_execution.experiments import DockerExecution
+
+    record_dir = tmp_path / 'records'
+    work = tmp_path / 'work'
+    (work / 'code').mkdir(parents=True)
+    config = dict(
+        record_dir=str(record_dir),
+        max_seconds=60,
+        max_output_files=8,
+        container_id='b' * 64,
+        container_root='/tmp/scid-fixture',
+        docker_argv=['docker'],
+        python_argv=['/usr/bin/python3'],
+        runner_mode='python',
+        environment={},
+        user='0',
+        deadline_epoch=time.time() + 3600,
+        scope=dict(
+            step=1,
+            role='W',
+            job_ref=dict(path=str(tmp_path / 'jobs/001.json')),
+            execution_key=dict(path=str(tmp_path / 'native-evidence/001/native-intent.json')),
+            mechanism_ref=None,
+            handoff_protocol=protocol.CURRENT,
+        ),
+    )
+
+    # Security checks on DockerBackend.read_container_file
+    backend = DockerBackend(config)
+    for bad in ('relative/path.py', '/proc/self/environ', '/sys/kernel/notes', '/dev/zero',
+                '/tmp/scid-fixture/secret', '/app/../etc/passwd'):
+        with pytest.raises(ValueError):
+            backend.read_container_file(bad, work / 'code/out.py', timeout_seconds=5)
+
+    # Mock fetch_file through exp fetch CLI
+    adapter = DockerExecution(config)
+    def fake_read(absolute_path, destination, *, timeout_seconds):
+        assert absolute_path == '/app/solver/demo.py'
+        dest = Path(destination)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b'def solve():\n    return 42\n')
+        dest.chmod(0o644)
+    adapter.backend.read_container_file = fake_read
+
+    config_path = tmp_path / 'docker-config.json'
+    config_path.write_text(json.dumps(config), encoding='utf-8')
+    monkeypatch.setattr(e, 'load', lambda cfg, path=None: adapter)
+    from scidiscovery.research_loop import experiment_client
+    monkeypatch.setattr(experiment_client, 'load_client_facts', lambda cfg: dict(work=work))
+
+    dest = work / 'code/demo.py'
+    code = e.main(['--config', str(config_path), 'fetch', '--source', '/app/solver/demo.py', '--to', str(dest)])
+    assert code == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out['status'] == 'fetched'
+    assert out['source'] == '/app/solver/demo.py'
+    assert dest.read_text(encoding='utf-8') == 'def solve():\n    return 42\n'
+    assert dest.stat().st_mode & 0o200  # Writable without chmod u+w!
+    receipt = record_dir / 'fetches/0001.json'
+    assert receipt.exists()
+    assert json.loads(receipt.read_text(encoding='utf-8'))['sha256'] == out['sha256']
+
+    # Bridge allows --to inside workspace without requiring target to pre-exist.
+    parsed = bridge._arguments(['fetch', '--source', '/app/solver/demo.py', '--to', 'code/new_copy.py'], work)
+    assert parsed[parsed.index('--to') + 1] == str(work / 'code/new_copy.py')
+
+
+def test_exp_memo_compiles_research_memory_and_short_handles_resolve(
+        tmp_path, capsys, execution_registry, trusted_local_launch):
+    from scidiscovery.research_loop import candidate_refs
+
+    work, config, config_path = _w_config(tmp_path, step=1)
+    exp_dir = work / 'code'
+    script = exp_dir / 'run.py'
+    script.write_text(
+        'import pathlib\n'
+        'pathlib.Path("artifacts").mkdir(exist_ok=True)\n'
+        'pathlib.Path("artifacts/metrics.json").write_text("{\\"t\\": 12.0}")\n',
+        encoding='utf-8',
+    )
+    assert e.main([
+        '--config', str(config_path),
+        'run',
+        '--experiment-dir', str(exp_dir),
+        '--script', str(script),
+        '--declare', 'mg',
+        '--question', 'Benchmark MG',
+        '--retain', 'artifacts/metrics.json',
+    ]) == 0
+    call_id = json.loads(capsys.readouterr().out)['call_id']
+
+    # Record memos using short call handle C001!
+    assert e.main([
+        '--config', str(config_path), 'memo',
+        '--kind', 'negative',
+        '--text', 'Old smoother diverged',
+        '--applicability', 'coarse grid',
+        '--ref', 'C001',
+    ]) == 0
+    m1 = json.loads(capsys.readouterr().out)
+    assert m1['memo_id'] == 'M001'
+    assert m1['refs'] == [f'work/retained-experiments/{call_id}/outputs/metrics.json']
+
+    assert e.main([
+        '--config', str(config_path), 'memo',
+        '--kind', 'finding',
+        '--text', 'Fixed smoother converged in 12s',
+        '--ref', 'C001',
+        '--supersedes', 'M001',
+        '--question', 'Optimize Poisson batch runtime',
+    ]) == 0
+    capsys.readouterr()
+
+    assert e.main([
+        '--config', str(config_path), 'memo',
+        '--kind', 'next',
+        '--text', 'Verify memory footprint on 16 sources',
+        '--action', 'validate',
+    ]) == 0
+    capsys.readouterr()
+
+    compiled = e.compile_memo_memory(config['record_dir'], scope=config['scope'])
+    assert compiled['question'] == 'Optimize Poisson batch runtime'
+    # M001 was superseded by M002, so only M002 remains active in clues.
+    assert len(compiled['clues']) == 1
+    assert compiled['clues'][0]['observed_fact'] == 'Fixed smoother converged in 12s'
+    assert compiled['clues'][0]['evidence'][0]['ref'] == f'work/retained-experiments/{call_id}/outputs/metrics.json'
+    assert compiled['next_step'] == dict(action='validate', reason='Verify memory footprint on 16 sources')
+
+    # Short candidate handles W001-C001 and C001 resolve unambiguously and fail closed on ambiguity.
+    cand_a = 'local-001-0001-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-001'
+    cand_b = 'local-001-0002-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-001'
+    cand_a2 = 'local-001-0001-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-002'
+    job_unique = dict(
+        worker_view_version=1,
+        history=dict(candidate_references={
+            cand_a: 'W001-C001/artifacts/model_a.tar',
+            cand_b: 'W001-C002/artifacts/model_b.tar',
+        }),
+    )
+    assert candidate_refs.resolve_reference(None, job_unique, 'W001-C001') == cand_a
+    assert candidate_refs.resolve_reference(None, job_unique, 'C001') == cand_a
+    assert candidate_refs.resolve_reference(None, job_unique, 'C002') == cand_b
+
+    job_ambig = dict(
+        worker_view_version=1,
+        history=dict(candidate_references={
+            cand_a: 'W001-C001/artifacts/model_a.tar',
+            cand_a2: 'W001-C001/artifacts/model_b.tar',
+        }),
+    )
+    with pytest.raises(ValueError, match='ambiguous'):
+        candidate_refs.resolve_reference(None, job_ambig, 'W001-C001')
+    with pytest.raises(ValueError, match='ambiguous'):
+        candidate_refs.resolve_reference(None, job_ambig, 'C001')
+
+
+def test_memo_superseded_next_does_not_survive_as_active_question(tmp_path):
+    _, config, _ = _w_config(tmp_path)
+    e.publish_memo(config, kind='next', text='Retry old branch', action='rerun', question='Old question')
+    e.publish_memo(config, kind='finding', text='New result', refs=['artifacts/a.json'],
+        supersedes='M001', applicability='tested split')
+    memory = e.compile_memo_memory(config['record_dir'], scope=config['scope'])
+    assert memory['question'] == ''
+    assert 'next_step' not in memory
+    assert memory['clues'][0]['applicability'] == 'tested split'
+
+
+def test_memo_requires_exact_artifact_when_handle_has_multiple_outputs(tmp_path):
+    _, config, _ = _w_config(tmp_path)
+    call = Path(config['record_dir']) / 'calls/0001-a'
+    call.mkdir(parents=True)
+    original = [dict(name=name) for name in ('a.json', 'b.json', 'result.json')]
+    (call / 'completed.json').write_text(json.dumps(dict(outputs=original)))
+    with pytest.raises(e.CallerError, match='exact output path'):
+        e.publish_memo(config, kind='finding', text='Two results', refs=['C001'])
+    assert e.load_memos(config['record_dir'], scope=config['scope']) == []

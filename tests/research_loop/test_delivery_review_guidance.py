@@ -939,7 +939,7 @@ def test_empty_catalogue_feedback_does_not_expand_other_assessment_scopes(backen
 @pytest.mark.parametrize('local_result',[True,False])
 def test_worker_candidate_example_matches_optional_local_result_schema_and_registers_exact_artifact(tmp_path,local_result):
     from scidiscovery.operations.execution import LOCAL_RESULT_PROTOCOL
-    from scidiscovery.research_loop import generic_results
+    from scidiscovery.research_loop import experiments as e, generic_results
     from scidiscovery.research_loop.local_experiments import LocalExecution
     protocol=LOCAL_RESULT_PROTOCOL if local_result else 'other-result-v1'
     interface=dict(capabilities={},result_protocol=protocol,public_capabilities=[dict(key='task_container',
@@ -948,22 +948,33 @@ def test_worker_candidate_example_matches_optional_local_result_schema_and_regis
             protocol=protocol)))])
     binding=native._execution_request_binding(dict(role='W'),{},interface,['exp'],None,None)
     text=binding.get('task_container','')
-    marker='declare the exact retained deliverable in both outputs and candidates: '
+    marker='--register artifacts/<name>'
     if not local_result:
         assert marker not in text
         return
-    example,_=json.JSONDecoder().raw_decode(text.split(marker,1)[1])
-    assert example==dict(version=1,metrics=[],outputs=[dict(path='artifacts/<name>')],
-        candidates=[dict(artifact='artifacts/<name>')])
+    assert marker in text and '--retain artifacts/<name>' in text
+    assert 'static caller declaration' in text
     assert 'Listing an output alone does not register a candidate' in text
-    declaration=json.loads(json.dumps(example).replace('<name>','package.tar'))
-    c.write(tmp_path/'result.json',declaration)
-    result=LocalExecution.read_result(tmp_path,[dict(name='package.tar')])
+    declaration=e._build_cli_result_declaration(registers=['artifacts/package.tar'],retains=[],metrics=[],label=None)
+    assert declaration==dict(version=1,metrics=[],outputs=[dict(path='artifacts/package.tar')],
+        candidates=[dict(artifact='artifacts/package.tar')])
+    result=LocalExecution.read_result(tmp_path,[dict(name='package.tar')],cli_declaration=declaration)
     candidates=generic_results.candidates([dict(call_id='call-1',scope=dict(step=1),status='known_success',
         result_protocol=protocol,completed=dict(retention='archived'),execution=dict(result=result),
         outputs=[dict(name='package.tar')])])
     assert len(candidates)==1 and candidates[0]['metric'] is None
     assert candidates[0]['evidence'][1]==dict(name='package.tar')
+
+
+def test_local_result_guidance_requires_the_selected_adapter():
+    from scidiscovery.operations.execution import LOCAL_RESULT_PROTOCOL
+    interface=dict(executor='local_execution:command',capabilities={},result_protocol=LOCAL_RESULT_PROTOCOL)
+    binding=native._execution_request_binding(dict(role='W'),{},interface,['exp'],None,None)
+    assert '--register artifacts/<name>' in binding['result_declarations']
+    assert '--experiment-dir' in binding['result_declarations']
+    assert 'static caller declaration' in binding['result_declarations']
+    custom=native._execution_request_binding(dict(role='W'),{},dict(interface,executor='custom:command'),['exp'],None,None)
+    assert 'result_declarations' not in custom
 
 
 def _phase_chain(steps):

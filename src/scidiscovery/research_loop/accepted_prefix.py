@@ -101,6 +101,7 @@ def initialize(root, *, search_seed, identity_root=None):
     path=Path(root)/prefix['visibility_root']['path']
     path.mkdir(parents=True,exist_ok=True)
     (Path(root)/MEMBERS/_view_key(prefix)/'logical').mkdir(parents=True,exist_ok=True)
+    _write_once(Path(root)/MEMBERS/_view_key(prefix)/'candidate-short-alias-version.json',dict(version=1))
     snapshot=Path(root)/'host-history/breadth-initial.json'
     _write_once(snapshot,search_seed)
     _publish_breadth(path,search_seed,branch=prefix['branch'])
@@ -172,7 +173,7 @@ def navigation_files(node, accepted):
     """
     result={}
     for field,name in (('execution_facts','execution-facts.json'),('research_notes','research-notes.json'),
-            ('implementations_next_page',IMPLEMENTATION_PAGE)):
+            ('memo_memory','memo-memory.json'),('implementations_next_page',IMPLEMENTATION_PAGE)):
         reference=accepted.get(field+'_ref')
         if reference is None and not isinstance(node.get(field),str):continue
         if (node.get(field)!=name or not isinstance(reference,dict)
@@ -257,12 +258,49 @@ def _key_file(base, value):
 def candidate(root, prefix, identity):
     """Read one exact accepted candidate and its saved material binding."""
     from . import accepted_budget,accepted_search,contracts as c
+    from . import candidate_refs
+    short = candidate_refs.short_handle(identity)
+    if short is not None:
+        coverage=Path(root)/MEMBERS/_view_key(prefix)/'candidate-short-alias-version.json'
+        if prefix['count'] and not coverage.exists():
+            raise ValueError('Short candidate reference is unavailable for this older prefix; use the full listed scientific reference')
+        if coverage.exists() and c.read(c.regular(coverage)) != dict(version=1):
+            raise ValueError('Candidate short reference index version changed')
+        path = _key_file(Path(root)/MEMBERS/_view_key(prefix)/'candidate-short-aliases',short)
+        matches = []
+        if path.exists():
+            for entry in c.read(c.regular(path))['candidates']:
+                if entry['first_step'] > prefix['cutoff']:
+                    continue
+                row = accepted_budget.search_row(root,accepted_search.key('candidate',entry['candidate_id']))
+                if row is None:
+                    raise ValueError('Candidate short reference lost its accepted original')
+                member(root,prefix,row['first_step'],origin=row.get('origin_identity'))
+                matches.append(row)
+        if len(matches) > 1:
+            raise ValueError('Candidate reference is ambiguous')
+        if matches:
+            return matches[0]
     alias=_key_file(Path(root)/MEMBERS/_view_key(prefix)/'candidate-aliases',identity)
     if alias.exists():identity=c.read(c.regular(alias))['candidate_id']
     row=accepted_budget.search_row(root,accepted_search.key('candidate',identity))
     if row is None:raise ValueError('Candidate reference is outside this frozen scientific task')
     member(root,prefix,row['first_step'],origin=row.get('origin_identity'))
     return row
+
+
+def _publish_candidate_alias(root, prefix, public, canonical, *, first_step):
+    """Keep point-addressed call aliases and the first two distinct producers."""
+    from . import candidate_refs,contracts as c
+    base=Path(root)/MEMBERS/_view_key(prefix)
+    _write_once(_key_file(base/'candidate-aliases',public),dict(candidate_id=canonical))
+    for short in candidate_refs.short_aliases(public):
+        path=_key_file(base/'candidate-short-aliases',short)
+        rows=c.read(c.regular(path))['candidates'] if path.exists() else []
+        if any(row['candidate_id']==canonical for row in rows):continue
+        rows=sorted([*rows,dict(candidate_id=canonical,first_step=first_step)],
+            key=lambda row:(row['first_step'],row['candidate_id']))[:2]
+        c.write(path,dict(candidates=rows))
 
 
 def candidate_for_implementation(root,prefix,identity):
@@ -353,7 +391,7 @@ def _research_memory_facts(root, prefix, job, payload, seal, observation, *, pri
             reference=evidence.get('ref') if isinstance(evidence,dict) else None
             if not isinstance(reference,str) or reference in references:continue
             artifact=re.fullmatch(r'(?:inputs/history/(nodes/[^/]+/([0-9]{3,})/)(artifacts/.+)|inputs/parents/([0-9]{3,})/((?:artifacts|experiments)/.+)|([HWAE])([0-9]{3,})-I([0-9]{3,}))',reference)
-            match=re.fullmatch(r'inputs/history/(nodes/[^/]+/([0-9]{3,})/)(science\.json|scientific-original\.json|index\.json|research\.json|execution-facts\.json|research-notes\.json|research-notes/[A-Za-z0-9._-]+/(?:note\.json|original\.raw))',reference)
+            match=re.fullmatch(r'inputs/history/(nodes/[^/]+/([0-9]{3,})/)(science\.json|scientific-original\.json|index\.json|research\.json|memo-memory\.json|execution-facts\.json|research-notes\.json|research-notes/[A-Za-z0-9._-]+/(?:note\.json|original\.raw))',reference)
             if artifact is None and match is None:continue
             parent_alias=artifact is not None and artifact[4] is not None
             if parent_alias:
@@ -384,7 +422,7 @@ def _research_memory_facts(root, prefix, job, payload, seal, observation, *, pri
                     references[reference]='inputs/history/'+parent+choices[0]['path']
                 continue
             if match[1]!=parent:continue
-            if match[3] in {'execution-facts.json','research-notes.json'}:
+            if match[3] in {'execution-facts.json','research-notes.json','memo-memory.json'}:
                 field=match[3].removesuffix('.json').replace('-','_')
                 if accepted.get(field+'_ref',{}).get('path')!=match[3]:continue
             if match[3].startswith('research-notes/'):
@@ -563,7 +601,7 @@ def fork_seed(root,settings,*,search_seed,identity_root):
             if row.get('parent') is not None:row['parent']=mapping.get(row['parent'],row['parent'])
             name=accepted_search.key('candidate',canonical)
             public=row.get('public_reference',canonical)
-            _write_once(_key_file(root/MEMBERS/_view_key(prefix)/'candidate-aliases',public),dict(candidate_id=canonical))
+            _publish_candidate_alias(root,prefix,public,canonical,first_step=row['first_step'])
         parts=name.split('/',2)
         if len(parts)==3 and parts[1] in {'candidate','work'}:
             public=row.get('public_reference',parts[2]) if parts[1]=='candidate' else parts[2]
@@ -575,6 +613,7 @@ def fork_seed(root,settings,*,search_seed,identity_root):
         item=search_seed.get(field)
         if isinstance(item,dict) and item.get('candidate_id') is not None:
             item['candidate_id']=mapping.get(item['candidate_id'],item['candidate_id'])
+    _write_once(root/MEMBERS/_view_key(prefix)/'candidate-short-alias-version.json',dict(version=1))
     return prefix,inherited,search_seed
 
 
@@ -816,10 +855,20 @@ def prepare_node(root, job, payload, seal, *, inventory):
             note_references[target]=target
             note_publications.append(dict(source=row['publication'][kind],
                 path=target.removeprefix('inputs/history/')))
-    memory_facts=(_research_memory_facts(root,prefix,job,payload,seal,observation,prior=prior_research,
+    effective_payload=payload
+    memo_memory=None
+    if job.get('research_strategy_version')==3 and job['role']=='W' and payload.get('research_memory') is None:
+        from . import experiments, experiment_client
+        from .protocol import stage_scope_for_job
+        memo_dir=experiment_client._record_directory_from_facts(root,job['step'],job)
+        memo_memory=experiments.compile_memo_memory(memo_dir,scope=stage_scope_for_job(root,job,task_ref=inventory.task_ref))
+        if memo_memory is not None:
+            effective_payload=dict(payload,research_memory=memo_memory)
+    memory_facts=(_research_memory_facts(root,prefix,job,effective_payload,seal,observation,prior=prior_research,
         note_references=note_references)
-        if job.get('research_strategy_version')==3 and job['role']=='W' and payload.get('research_memory') is not None else None)
-    retained_memory=lineage.retained_research_memory(prior_research,job,payload,node_path=base,memory_facts=memory_facts)
+        if job.get('research_strategy_version')==3 and job['role']=='W' and effective_payload.get('research_memory') is not None else None)
+    retained_memory=lineage.retained_research_memory(prior_research,job,effective_payload,node_path=base,memory_facts=memory_facts,
+        memo_page='memo-memory.json' if memo_memory is not None else None)
     final_review_frontier=None
     from . import delivery_review,supervision
     if (job['role']=='A' and delivery_review.scope(job)=='delivery_review'
@@ -849,7 +898,7 @@ def prepare_node(root, job, payload, seal, *, inventory):
             row=search_delta['rows'].get(candidate_key)
             if row is None:continue
             public=references.get(value['id'],value['id'])
-            row.setdefault('public_reference',public)
+            public=row.setdefault('public_reference',public)
             row.setdefault('origin_identity',origin)
             binding=_material_binding(root,job,seal,observation,value)
             if binding is not None:
@@ -926,6 +975,8 @@ def prepare_node(root, job, payload, seal, *, inventory):
     navigation_facts={field:node.pop(field) for field in
         ('recent','implementations','research_note_files') if field in node}
     navigation_views={field:node.pop(field) for field in ('execution_facts','research_notes')}
+    if memo_memory is not None:
+        navigation_views['memo_memory']=dict(research_memory=memo_memory)
     for field,value in navigation_views.items():
         if value is not None:node[field]=field.replace('_','-')+'.json'
     if note_publications:node['research_note_directory']='research-notes'
@@ -1047,7 +1098,9 @@ def commit_node_from_facts(root, pending, *, base, head, seal):
         for field,reference in navigation_files(pending['node'],member_value).items():
             _write_once(directory/reference['path'],pending['navigation_views'][field])
         for public,canonical in pending['candidate_aliases'].items():
-            _write_once(_key_file(root/MEMBERS/_view_key(prefix)/'candidate-aliases',public),dict(candidate_id=canonical))
+            from . import accepted_search
+            row=pending['search_delta']['rows'][accepted_search.key('candidate',canonical)]
+            _publish_candidate_alias(root,prefix,public,canonical,first_step=row['first_step'])
         for identity,value in pending['implementation_candidates'].items():
             c.write(_key_file(root/MEMBERS/_view_key(prefix)/'implementation-candidates',identity),value)
         for key,row in pending['search_delta']['rows'].items():

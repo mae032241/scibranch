@@ -395,6 +395,16 @@ exp run --payload work/run-payload.json --new-plan --research work/research-batc
 Final A 要求的有限补正沿用任务冻结的 `--mechanism N`，只可使用准确源 W 保留的 active 机制；
 没有机制时仍可核对既有证据和补正结论文字，不能启动新实验，也不能新登记机制。
 
+普通 W 可用一条命令登记新机制、运行实验并声明要留存的文件。例如在提供脚本运行和产物收集的执行器中：
+
+```sh
+exp run --script code/train.py --declare baseline --question "基线误差是多少？" --retain artifacts/metrics.json --register artifacts/model.tar
+```
+
+回执返回准确的机制 ID，后续使用 `--mechanism <ID>`。Local 使用独立运行目录收集时加 `--experiment-dir experiments/<name>`。脚本应将实测指标写入 `artifacts/result.json`；运行前的 `--metric name=value` 只记录调用方声明。已完成的成功调用可以用 `exp register --call-id C001 --artifact artifacts/model.tar` 将该调用已留存的文件补登为候选。重复登记同一声明返回既有候选，修改原声明会报冲突。
+
+`exp memo --kind negative --text "粗网格上未收敛" --applicability "粗网格" --ref <输出路径>` 可记录阶段结论。证据短号有多份可选产物时须给出准确路径。显式提交的 `research_memory` 优先，省略或设为 null 时采用本步备忘。若当前 Docker 执行器支持文件导入，`exp fetch --source /app/solver.py --to code/solver.py` 可把容器文件导入当前任务的 `code/` 或 `work/imports/` 下的空闲路径。
+
 新默认研究由 W 组织问题、设计、实现并依据观察调整。H 回答 W 的具体问题，提供替代机制、表示及廉价区分办法；有职责标记的普通 A 诊断有证据的局部锁定、忽略反证、目标偏移或严重逻辑缺陷，也可说明无实质问题；诊断建议交回 W，不认可或确认当前方向。Final A 独立评价关键交付主张、复现和限制。
 
 新准备仅在 Backend 支持时默认允许 W 的原生子代理，其他角色不默认开启；原生 Pi 不支持，不强补。角色 `[agent.roles.W] subagents = false` 可明确关闭，显式角色 bool 优先于 `[permissions] subagents`，否则沿全局显式值，再按能力决定默认。实际 job/intent 独立冻结 `native_subagents`，模型 profile 不混入 bool，导出保留角色选择，旧任务缺字段保持原权限。能力不支持的显式启用会拒绝，不伪造可用性。Pi configured 的 subagents=false 不请求 Backend 委派，但扩展自身的子调用／进程行为仍未知。支持且允许时，简单证据提取、独立小脚本优先交原生子代理；不支持或禁用时 W 自己做小任务，不额外交接；只有规模大或复杂证据才由 W 自主考虑 E。主线程可准确续接，但子代理作者和 token 未获完整覆盖；已报告用量保留下界及未知，不补零或授独审资格。

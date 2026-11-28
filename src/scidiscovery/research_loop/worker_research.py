@@ -135,7 +135,11 @@ def request(value, *, batch=True):
     if batch:
         from .research_memory import experiment_question
         _text(value.get('mechanism_ref'),'experiment mechanism reference')
-        experiment_question(value.get('experiment_question'))
+        if 'experiment_question' in value:
+            experiment_question(value['experiment_question'])
+        elif not any(row['mechanism_ref']==value['mechanism_ref'] and row['action'] in {'declare','revise','merge','resume'}
+                for row in declarations):
+            experiment_question(value.get('experiment_question'))
     elif 'experiment_question' in value:
         from .research_memory import experiment_question
         _text(value.get('mechanism_ref'),'experiment mechanism reference')
@@ -176,8 +180,8 @@ def declare(config,state,value):
                 # Reusing the original --research file can change only its
                 # top-level experiment question without renaming its mechanism.
                 selected.update(action='revise',predecessors=copy.deepcopy(prior['predecessors']))
-        if selected.get('action') not in {'declare','revise','merge'}:
-            raise ValueError('Experiment question updates require declare, revise or merge')
+        if selected.get('action') not in {'declare','revise','merge','resume'}:
+            raise ValueError('Experiment question updates require declare, revise, merge or resume')
         if 'experiment_question' in selected and selected['experiment_question']!=value['experiment_question']:
             raise ValueError('Conflicting explicit experiment questions')
         selected['experiment_question']=copy.deepcopy(value['experiment_question'])
@@ -210,13 +214,17 @@ def evolve(state, declared, *, scope, original_ref):
         if any(parent not in rows or parent==ref for parent in predecessors):
             raise ValueError('Mechanism predecessor is outside this task declared scope')
         if action=='declare' and prior is not None:
-            if (prior['question']!=declaration['question']
+            if (prior['status']!='active' or prior['question']!=declaration['question']
                     or prior['exploration']!=declaration.get('exploration',False)
+                    or prior.get('predecessors',[])!=predecessors
                     or 'experiment_question' in declaration and prior.get('experiment_question')!=declaration['experiment_question']):
                 raise ValueError('Existing identity requires explicit revise, merge, retire or resume')
             continue
         if action=='retire' or action=='resume':
             row=copy.deepcopy(prior);row['status']='retired' if action=='retire' else 'active'
+            if 'experiment_question' in declaration:
+                if action!='resume':raise ValueError('Retirement cannot update an experiment question')
+                row['experiment_question']=copy.deepcopy(declaration['experiment_question'])
         else:
             label=prior.get('label',declaration['question']) if prior is not None and prior['question']==declaration['question'] else declaration['question']
             row=dict(prior or {},mechanism_ref=ref,question=declaration['question'],label=label,
@@ -249,16 +257,20 @@ def prepare(config,state,value):
     from .breadth import OpportunityRequired
     try:
         validate_state(state,config['scope'])
-        if isinstance(value,str):
-            ref=value
+        def resolve(ref):
             if ref not in state['mechanisms']:
                 choices=[row['mechanism_ref'] for row in (config.get('breadth') or {}).get('mechanisms',[])
                     if str(row['ordinal'])==ref]
                 if len(choices)==1:ref=choices[0]
+            return ref
+        if isinstance(value,str):
+            ref=resolve(value)
             value=dict(mechanism_ref=ref)
             updated=state
         else:
             request(value)
+            value=copy.deepcopy(value)
+            value['mechanism_ref']=resolve(value['mechanism_ref'])
             updated=declare(config,state,value)
         ref=value['mechanism_ref'];row=updated['mechanisms'].get(ref)
         if row is None or row['status']!='active':raise ValueError('Choose an active exact declared mechanism')

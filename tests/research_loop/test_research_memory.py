@@ -843,6 +843,39 @@ def test_unbound_or_ambiguous_artifact_rejects_whole_snapshot_with_countereviden
     assert c.read(second/'science-output.json')['research_memory']==update
 
 
+def test_memo_original_survives_publication_and_fork(tmp_path):
+    from scidiscovery.research_loop import controller, experiments, fork_service, protocol, experiment_client
+    from test_history_handoff import finish
+    from test_scientific_guidance import prepare
+
+    root = prepare(tmp_path, None, research_strategy_version=3)
+    job = c.build_job(root, 1, 'W', [])
+    records = experiment_client._record_directory_from_facts(root, 1, job)
+    scope = protocol.stage_scope(root, job)
+    config = dict(record_dir=str(records), scope=scope, research_strategy_version=3)
+    experiments.publish_memo(config, kind='negative', text='Failed the residual check',
+        refs=['artifacts/residual.txt'], applicability='original mesh')
+    _, _, record = finish(root, 1, 'W', [], files={'residual.txt':'failed'}, stage_intent='handoff')
+    selected = c.build_job(root, 2, 'W', [1])
+    prefix = selected['history']['prefix']
+    memory = accepted_prefix.navigation(root, prefix)['research']['candidate_memory']
+    source = memory['clues'][0]['source']
+    path = source['original'].removeprefix('inputs/history/')
+    assert source['pointer'] == '/research_memory/clues/0'
+    assert path.endswith('/memo-memory.json')
+    assert c.read(accepted_prefix.visibility(root, prefix) / path)['research_memory']['clues'][0]['limited_negative'] == 'Failed the residual check'
+    assert c.read(record / 'science-output.json').get('research_memory') is None
+    with controller._writer(root):
+        pass
+    child = tmp_path / 'child'
+    allowance = dict(max_tokens=200, max_seconds=30, max_steps=2)
+    planned = fork_service.preview(root, 2, child, budget=allowance)
+    fork_service.create(root, 2, child, budget=allowance, expected_preview_id=planned['preview_id'],
+        operation_id='memo-memory-cut')
+    child_page = accepted_prefix.visibility(child, accepted_prefix.current(child)) / path
+    assert child_page.read_bytes() == (accepted_prefix.visibility(root, prefix) / path).read_bytes()
+
+
 def test_fork_keeps_exact_public_artifact_memory_and_original_source(tmp_path):
     from scidiscovery.research_loop import controller,fork_runtime,fork_service
     from test_scientific_guidance import prepare

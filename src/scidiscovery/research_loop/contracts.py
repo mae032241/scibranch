@@ -51,25 +51,14 @@ STAGE_INTENT_HEADER = 'stage_intent says what happens after this response:\n'
 # The same text for every ordinary W task. A Codex developer instruction carries
 # it once per thread; the per-task stage_response remains the binding copy.
 RESEARCH_MEMORY_RULE = (
-    'At handoff, consultation or conclusion, save a working summary with key findings and conditional negatives '
-    'in optional research_memory (read first by successors). It replaces the active snapshot; omitted/null keeps '
-    'it; omitted limited negatives keep bounded history and provenance. Empty question without rows or next_step '
-    'clears memory. Shape: '
-    '{question,candidates?:[{candidate,data,evaluation,evidence:[{ref,relation:supports|opposes|unknown,note}],'
-    'failure_condition,open_question,limitations:[]}],'
-    'clues?:[{observed_fact?,applicability?,limited_negative?,open_question?,evidence:[{ref,relation,note}],'
-    'supersedes?:{original,pointer}}],'
-    'next_step?:{action,reason}}. Omitted candidates/clues=[]; clues need a fact, negative or question with '
-    'nonempty evidence (negatives also need applicability). To correct a negative, an evidence-backed clue sets '
-    'supersedes to its exact original and pointer; the retained row links superseded_by, others remain, marked '
-    'rows are history, and unchanged active corrections may repeat. Evidence ref accepts a returned managed '
-    'output path (output_dir+name when shown), exact artifacts/ or experiments/ output, listed I ID, or assigned '
-    'inputs/ file; unavailable, ambiguous or wrong-source refs reject that row. When assigned, read full memory '
-    'at /candidate_memory in lineage.indexes.research.')
+    'When exp memo is available, record milestone findings, conditional negatives, open questions or next steps with '
+    '`exp memo --kind finding|negative|open|next --text "..." [--supersedes M001]`; '
+    'findings, negatives and open questions need --ref (an exact evidence path or unambiguous C001); negatives need --applicability. The host compiles memos if optional JSON research_memory is omitted/null '
+    '(or pass optional research_memory directly; empty question without rows/next_step clears it). '
+    'Full retained memory is at /candidate_memory in lineage.indexes.research.')
 MECHANISM_NAMING_RULE = (
-    'A new declare/merge mechanism_ref is the mechanism_identity prefix, an ASCII letter, then only ASCII letters, '
-    'digits, underscore or hyphen. Reuse an existing exact ID for revise/retire/resume; merge requires explicit exact '
-    'predecessors. IDs and predecessors are never filled in or renamed for you.')
+    'Declare/evolve mechanisms in one line (`exp run --declare/--revise/--merge/--resume` or `exp research-declare`); '
+    'short new names auto-prefix with mechanism_identity (ASCII letter, then letters/digits/_/-).')
 # Role-wide W rules, carried once by the instruction channel of every W request.
 W_STANDING_RULES = ('Standing W rules. research_memory, whenever stage_response offers it: '+RESEARCH_MEMORY_RULE
     +'\nMechanism IDs, whenever mechanism_identity is given: '+MECHANISM_NAMING_RULE

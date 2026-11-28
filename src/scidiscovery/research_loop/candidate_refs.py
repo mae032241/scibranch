@@ -8,6 +8,7 @@ import re
 
 _MACHINE_CANDIDATE=re.compile(r'local-[0-9]+-[A-Za-z0-9._-]+-[0-9]+\Z')
 _REFERENCE=re.compile(r'[HWAE]\d{3,}-C\d{3,}(?:/artifacts/.+)?\Z')
+_SHORT_CALL_REF=re.compile(r'(?:[HWAE]\d{3,}-)?C(\d{1,6})\Z')
 _ORIGIN_CANDIDATE=re.compile(r'source:([^:]+):(.+)\Z', re.DOTALL)
 _SLOTS={'id','candidate_id','candidate_ids','parent_candidate','original_candidate',
     'recommendation','candidate_recommendation','subject'}
@@ -155,6 +156,9 @@ def source_observation(source, job, value, *, input_mapping=None):
         for field in ('originals', 'outputs'):
             for proof in call.get(field, []):
                 bind(proof)
+        for reg in call.get('candidate_registrations', []):
+            if isinstance(reg, dict):
+                bind(reg.get('proof'))
     return result
 
 
@@ -295,6 +299,30 @@ def public_science_fields(value, mapping):
     return result
 
 
+def short_handle(identity):
+    if not isinstance(identity, str):return None
+    match = _SHORT_CALL_REF.fullmatch(identity)
+    if match is None:return None
+    ordinal = int(match[1])
+    return (identity.split('-', 1)[0] + '-' if '-' in identity else '') + f'C{ordinal:03d}'
+
+
+def short_aliases(reference):
+    match = re.fullmatch(r'([HWAE]\d{3,})-C(\d{3,})(?:/artifacts/.+)?', reference)
+    if match is None:return []
+    return [f'{match[1]}-C{int(match[2]):03d}', f'C{int(match[2]):03d}']
+
+
+def _resolve_short_handle(identity, mapping):
+    """Resolve an unambiguous short call handle (W001-C001 or C001) against listed references."""
+    short = short_handle(identity)
+    if short is None:return None
+    hits = [canonical for canonical, ref in mapping.items() if short in short_aliases(ref)]
+    if len(hits) > 1:
+        raise ValueError('Candidate reference is ambiguous')
+    return hits[0] if len(hits) == 1 else None
+
+
 def resolve_reference(root, job, identity, *, source=None):
     if identity is not None and not isinstance(identity,str):
         raise ValueError('Candidate reference must name one exact scientific object')
@@ -303,14 +331,36 @@ def resolve_reference(root, job, identity, *, source=None):
     if stopped is not None:
         if identity!=stopped['reference']:raise ValueError('Use the listed scientific candidate reference')
         return stopped['candidate_id']
+    if short_handle(identity) is not None and root is not None and 'prefix' in job.get('history', {}):
+        short = _resolve_short_handle(identity, for_job(job))
+        from . import accepted_prefix
+        try:
+            retained=accepted_prefix.candidate(root,accepted_prefix.for_job(job),identity)['observation']['id']
+        except FileNotFoundError:
+            retained=None
+        except ValueError as error:
+            if str(error)!='Candidate reference is outside this frozen scientific task':raise
+            retained=None
+        if retained is not None:
+            if short is not None and short!=retained:raise ValueError('Candidate reference is ambiguous')
+            short=retained
+        if short is not None:return short
+        if _REFERENCE.fullmatch(identity):raise ValueError('Candidate reference is outside this frozen scientific task')
+        return identity
     if root is not None and isinstance(identity,str) and 'prefix' in job.get('history',{}):
         from . import accepted_prefix
         try:return accepted_prefix.candidate(root,accepted_prefix.for_job(job),identity)['observation']['id']
         except FileNotFoundError:
+            short = _resolve_short_handle(identity, for_job(job))
+            if short is not None:
+                return short
             if _REFERENCE.fullmatch(identity):raise ValueError('Candidate reference is outside this frozen scientific task')
             return identity
         except ValueError as error:
             if str(error)=='Candidate reference is outside this frozen scientific task':
+                short = _resolve_short_handle(identity, for_job(job))
+                if short is not None:
+                    return short
                 if _REFERENCE.fullmatch(identity):raise
                 return identity
             raise
@@ -318,6 +368,8 @@ def resolve_reference(root, job, identity, *, source=None):
     if len(inverse)!=len(mapping):raise ValueError('Candidate reference is ambiguous')
     inputs = _input_mapping(root, job, source)
     if identity in inverse:return inputs.get(inverse[identity], inverse[identity])
+    short = _resolve_short_handle(identity, mapping)
+    if short is not None:return inputs.get(short, short)
     if identity in inputs:return inputs[identity]
     if isinstance(identity,str) and _REFERENCE.fullmatch(identity):
         raise ValueError('Candidate reference is outside this frozen scientific task')

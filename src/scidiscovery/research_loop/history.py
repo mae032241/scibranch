@@ -639,6 +639,10 @@ def _observe_managed_calls_from_facts(root,job,*,chain,scope,context=None,call_i
             row['status']=_managed_status_from_chain(root,row,chain=chain,context=context);result.append(row)
             continue
         outputs=_managed_outputs(interface,value,observed)
+        registrations=experiments.call_registrations(directory,call_id=directory.name,scope=scope)
+        reg_rows=[dict(sequence=item['sequence'],declaration=item['declaration'],
+            proof=_proof(root,item['path'].relative_to(root).as_posix(),context=context,source_kind='managed_frozen'))
+            for item in registrations]
         row=dict(call_id=directory.name,scope=scope,mechanism_binding=binding,status=state,
             result_protocol=generic_results.protocol(interface),
             accepted=(_managed_proof(root,accepted_path,observed['accepted'],context=context) if direct else
@@ -646,6 +650,7 @@ def _observe_managed_calls_from_facts(root,job,*,chain,scope,context=None,call_i
             completed=(_managed_proof(root,completion,observed['completed'],context=context) if direct else
                 _proof(root,completion.relative_to(root).as_posix(),context=context,source_kind='managed_frozen')) if completion.exists() else None,terminal=terminal,
             **(dict(observation=_proof(root,observed_path.relative_to(root).as_posix(),context=context,source_kind='managed_frozen')) if observed is not None else {}),
+            **(dict(candidate_registrations=reg_rows) if reg_rows else {}),
             **(dict(originals=[_managed_proof(root,Path(item['path']) if 'code_version' in accepted else directory/'inputs'/item['name'],
                     item,context=context,verify=not direct) for item in accepted.get('snapshot_files',[])]
                     +[_managed_proof(root,item['path'],item,context=context) for item in (extra if observed is not None else value.get('proofs',[]))],
@@ -685,7 +690,7 @@ def _validate_managed_from_facts(root,job,rows,*,chain,scope,context=None,verify
         shapes=({'call_id','scope','mechanism_binding','status','accepted','completed','terminal'},
                 {'call_id','scope','mechanism_binding','status','accepted','completed','terminal','originals','outputs','execution'},
                 {'call_id','scope','mechanism_binding','status','accepted','completed','terminal','retirement','originals'})
-        if set(row)-{'observation','result_protocol'} not in shapes or row['call_id'] in seen or row['scope']!=scope:
+        if set(row)-{'observation','result_protocol','candidate_registrations'} not in shapes or row['call_id'] in seen or row['scope']!=scope:
             raise ObserverIntegrityError('Managed receipt owner differs')
         seen.add(row['call_id'])
         for key in ('accepted','completed','terminal','observation','retirement'):
@@ -693,6 +698,16 @@ def _validate_managed_from_facts(root,job,rows,*,chain,scope,context=None,verify
             if proof is not None:
                 if proof.get('retention')!='archived':raise ObserverIntegrityError('Managed receipt original unavailable')
                 _validate_proof(root,proof,context=context)
+        for reg in row.get('candidate_registrations',[]):
+            if (not isinstance(reg,dict) or set(reg)!={'sequence','declaration','proof'}
+                    or not isinstance(reg['proof'],dict) or reg['proof'].get('retention')!='archived'):
+                raise ObserverIntegrityError('Managed candidate registration original unavailable')
+            _validate_proof(root,reg['proof'],context=context)
+            reg_doc=c.read(root/reg['proof']['snapshot'])
+            if (reg_doc.get('version')!=1 or reg_doc.get('call_id')!=row['call_id']
+                    or reg_doc.get('scope')!=scope or reg_doc.get('sequence')!=reg['sequence']
+                    or reg_doc.get('declaration')!=reg['declaration']):
+                raise ObserverIntegrityError('Managed candidate registration differs from original')
         accepted=c.read(root/row['accepted']['snapshot'])
         if accepted.get('call_id')!=row['call_id'] or accepted.get('scope')!=scope or accepted.get('mechanism_binding')!=row['mechanism_binding']:
             raise ObserverIntegrityError('Managed receipt differs from accepted original')
@@ -795,6 +810,12 @@ def validate_managed_original(source,job,rows,*,controls_only=False):
         for key in ('accepted', 'completed', 'terminal', 'observation', 'retirement'):
             if row.get(key) is not None:
                 proof_path(row[key])
+        for registration in row.get('candidate_registrations', []):
+            if (not isinstance(registration, dict) or set(registration) != {'sequence', 'declaration', 'proof'}
+                    or not isinstance(registration['proof'], dict)
+                    or registration['proof'].get('retention') != 'archived'):
+                raise ObserverIntegrityError('Inherited candidate registration original unavailable')
+            generic_results.validate_registration(c.read(proof_path(registration['proof'])), row, registration)
         accepted = c.read(proof_path(row['accepted']))
         if (accepted.get('scope') != scope or accepted.get('call_id') != row['call_id']
                 or accepted.get('mechanism_binding') != row['mechanism_binding']):

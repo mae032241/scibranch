@@ -436,7 +436,9 @@ class DockerBackend:
         return value
 
     def read_file(self, call_id, relative_path, destination, *, max_bytes=None, timeout_seconds):
-        self._root(call_id)
+        return self._read_file(self._root(call_id), relative_path, destination, timeout_seconds=timeout_seconds)
+
+    def _read_file(self, root, relative_path, destination, *, timeout_seconds, mode=0o400, private_temporary=False):
         self._relative(relative_path)
         # max_bytes is a legacy compatibility keyword; originals have no byte quota.
         if type(timeout_seconds) not in (float, int) or not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
@@ -453,16 +455,20 @@ class DockerBackend:
             raise FileExistsError(str(destination))
         if not self._inspect(context=context):
             raise BackendError("bound original container is not running")
-        temporary = destination.with_name(destination.name + self._transfer_suffix)
-        try:
-            partial_mode = temporary.lstat().st_mode
-        except FileNotFoundError:
-            partial_mode = None
-        if partial_mode is not None:
-            if not stat.S_ISREG(partial_mode):
-                raise ValueError("transfer part must be an owned regular file")
-            temporary.unlink()
-        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        if private_temporary:
+            fd, temporary_name = tempfile.mkstemp(prefix=".scid-fetch-", suffix=".partial", dir=destination.parent)
+            temporary = Path(temporary_name)
+        else:
+            temporary = destination.with_name(destination.name + self._transfer_suffix)
+            try:
+                partial_mode = temporary.lstat().st_mode
+            except FileNotFoundError:
+                partial_mode = None
+            if partial_mode is not None:
+                if not stat.S_ISREG(partial_mode):
+                    raise ValueError("transfer part must be an owned regular file")
+                temporary.unlink()
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         count, declared, header = 0, None, bytearray()
         try:
             with os.fdopen(fd, "wb") as target:
@@ -484,10 +490,10 @@ class DockerBackend:
                     target.write(block)
                 if self.runner_mode == "shell":
                     command = self._exec(["/bin/bash", "-c", _READ_FILE_SHELL,
-                        "scid-read-original", self._root(call_id), relative_path])
+                        "scid-read-original", root, relative_path])
                 else:
                     command = self._exec(self.python_argv + ["-c", _READ_FILE,
-                        self._root(call_id), relative_path])
+                        root, relative_path])
                 result = self._run(command, sink=receive,
                                    timeout=timeout_seconds, max_bytes=MAX_RESPONSE_BYTES, context=context)
                 if result.returncode == 3:
@@ -502,7 +508,7 @@ class DockerBackend:
                 if declared is None or count != declared:
                     raise FileChanged("native file transfer is incomplete")
                 target.flush()
-                os.fchmod(target.fileno(), 0o400)
+                os.fchmod(target.fileno(), mode)
                 os.fsync(target.fileno())
             context.remaining_seconds()
             # link supplies atomic publication without overwriting an already
@@ -515,3 +521,23 @@ class DockerBackend:
                 os.close(directory)
         finally:
             temporary.unlink(missing_ok=True)
+
+    def read_container_file(self, absolute_path, destination, *, timeout_seconds):
+        """Read one exact regular file from the bound container into a writable workspace destination."""
+        if not isinstance(absolute_path, str) or not absolute_path or "\x00" in absolute_path or "\\" in absolute_path:
+            raise ValueError("source must be a canonical absolute POSIX path")
+        posix = PurePosixPath(absolute_path)
+        if (not posix.is_absolute() or absolute_path.startswith("//") or str(posix) == "/" or posix.as_posix() != absolute_path
+                or ".." in posix.parts or "." in posix.parts):
+            raise ValueError("source must be a canonical absolute POSIX path without traversal")
+        if posix.parts[1] in {"proc", "sys", "dev"}:
+            raise ValueError("container pseudo-filesystems cannot be fetched")
+        scratch = PurePosixPath(self.container_root)
+        if posix == scratch or scratch in posix.parents:
+            raise ValueError("container scratch root cannot be fetched directly")
+        destination = Path(destination)
+        if destination.exists() or destination.is_symlink():
+            raise FileExistsError(str(destination))
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        return self._read_file("/", absolute_path.lstrip("/"), destination,
+            timeout_seconds=timeout_seconds, mode=0o644, private_temporary=True)

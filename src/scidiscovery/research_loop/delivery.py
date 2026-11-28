@@ -459,6 +459,8 @@ def freeze_sources(root, source_nodes, *, candidate_id=None, job=None):
                 resolved['artifact_origin']=original_reference(source,origins[0])
                 resolved['audit_required'] = 'audit' in spec.get('capabilities', ['audit'])
                 resolved['ledger'] = freeze_bound(resolved['ledger'], source=source)
+                if 'registration' in resolved:
+                    resolved['registration'] = freeze_bound(resolved['registration'], source=source)
                 resolved['objects'] = {label: freeze_bound(proof, source=source) for label, proof in resolved['objects'].items()}
                 if resolved['context'].get('source_code_version') is not None:
                     saved_accepted=next(entry for entry in fact['managed_calls'] if entry['call_id']==call)['accepted']
@@ -755,6 +757,15 @@ def _verify_selected_originals(root, item, source_nodes, *, spec, context=None, 
                 proofs.extend(execution_context['proofs']);proofs.extend(lineage.context_artifacts(execution_context))
         for call in fact.get('managed_calls',[]):
             proofs.extend(call.get('outputs',[]));proofs.extend(call.get('originals',[]))
+            if call['call_id'] == item.get('context', {}).get('call_id'):
+                for registration in call.get('candidate_registrations', []):
+                    if registration['declaration'] == item.get('context', {}).get('candidate'):
+                        proof = registration['proof']
+                        actual = _proof_path(root, dict(path=proof['snapshot'],size_bytes=proof['size_bytes'],
+                            **{key:proof[key] for key in ('file_stat',) if key in proof}),
+                            source=originals.node(root,receipt['step']),context=context)
+                        if item.get('registration') != dict(path=str(actual),size_bytes=proof['size_bytes']):
+                            raise ValueError('Selected candidate registration differs from original')
         owner=originals.node(root,receipt['step'])
         for proof in proofs:
             if proof.get('retention')!='archived':continue

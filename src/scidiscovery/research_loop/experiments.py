@@ -11,11 +11,13 @@ from contextlib import contextmanager, ExitStack
 from contextvars import ContextVar
 from dataclasses import asdict
 import fcntl
+import hashlib
 import importlib.metadata
 import inspect
 import json
+import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import sys
 import time
@@ -51,6 +53,20 @@ INPUT_SOURCES_CONTRACT = dict(version=1, view='exact_snapshot_sources',
     authoring='current_job_experiment_directory', inputs='frozen_job_originals_and_read_copies',
     scope='framework_declared_inputs_only')
 _DIAGNOSTIC_REPORTER = ContextVar('execution_diagnostic_reporter',default=None)
+_OPERATION_RECEIPT_REPORTER = ContextVar('execution_operation_receipt_reporter',default=None)
+
+
+@contextmanager
+def operation_receipt_reporter(reporter):
+    """Pass exact successful host receipt locators to the active claim owner."""
+    token=_OPERATION_RECEIPT_REPORTER.set(reporter)
+    try:yield
+    finally:_OPERATION_RECEIPT_REPORTER.reset(token)
+
+
+def _operation_receipt(command,path):
+    reporter=_OPERATION_RECEIPT_REPORTER.get()
+    if reporter is not None:reporter(command,path)
 
 
 @contextmanager
@@ -161,8 +177,8 @@ def record_effect(function):
     return guarded
 
 
-def _require_new_execution(config):
-    """Narrow result repair cannot grant new scientific work through a client."""
+def _require_new_execution(config, *, existing_outputs=False):
+    """Bind active task permission; existing-output registration grants no run."""
     from . import contracts as c, execution, experiment_client
     root=experiment_client.root_for_configuration(config,allow_standalone=True)
     if root is None:return
@@ -180,9 +196,9 @@ def _require_new_execution(config):
     if intent.get('output_repair') is not None or intents[-1][1].get('output_repair') is not None:
         raise UnsupportedExecution('Output repair permits original results only; no new scientific execution or compilation')
     from . import author_closeout
-    if author_closeout.author_intent(intent) or author_closeout.author_intent(intents[-1][1]):
+    if not existing_outputs and (author_closeout.author_intent(intent) or author_closeout.author_intent(intents[-1][1])):
         raise UnsupportedExecution('Author closeout permits completed originals only; no new scientific execution or compilation')
-    if config.get('research_strategy_version')==3:
+    if config.get('research_strategy_version')==3 or existing_outputs:
         if (number!=len(intents)-1 or (record/'native-outcome.json').exists()
                 or (record/'stage-end.json').exists()
                 or (c.host_record(c.workspace(root,step))/'result-identity.json').exists()):
@@ -492,7 +508,7 @@ def _status_view(value):
 def _scientific_result(value):
     # These fields belong to the declared local scientific-result protocol.
     # Metric names and author-owned output labels are preserved verbatim.
-    result = {key:value[key] for key in ('status','metrics','outputs','candidates','diagnostic',
+    result = {key:value[key] for key in ('status','metrics','metric_sources','outputs','candidates','diagnostic',
         'metrics_omitted_count','outputs_omitted_count','diagnostics','details_ref',
         'candidates_omitted_count','diagnostics_omitted_count','detail') if key in value}
     # The optional-result parser emits fixed field diagnostics, never exception
@@ -541,17 +557,17 @@ def _recorded_public_outputs(observation, *, work, call_id):
     return result
 
 
-def _registered_candidate_view(accepted, completed, outputs, *, status):
+def _registered_candidate_view(accepted, completed, outputs, *, status, registrations=None):
     """Project exact candidate identities from full owner-loaded declarations."""
     from . import generic_results
     declared=completed.get('result')
     if (generic_results.protocol(accepted['interface'])!=LOCAL_RESULT_PROTOCOL
-            or status!='known_success' or not isinstance(declared,dict)
-            or declared.get('status')!='available'
+            or status!='known_success'):return {}
+    if not registrations and (not isinstance(declared,dict) or declared.get('status')!='available'
             or not isinstance(declared.get('outputs'),list) or not declared['outputs']):return {}
     row=dict(call_id=accepted['call_id'],scope=accepted['scope'],status=status,
         result_protocol=LOCAL_RESULT_PROTOCOL,execution=dict(result=declared),
-        outputs=outputs,completed={})
+        outputs=outputs,completed={},candidate_registrations=registrations or [])
     diagnostics=[]
     candidates=generic_results.candidates([row],diagnostics=diagnostics)
     # A malformed mapping is not evidence of an empty registration. The
@@ -1357,12 +1373,18 @@ class Records:
                     'available','missing','invalid','unavailable'} else 'unavailable'
                 metrics=[];declared=result.get('metrics') or []
                 if not isinstance(declared,list):declared=[]
+                metric_sources=result.get('metric_sources')
+                static_names={item['name'] for item in metric_sources
+                    if isinstance(item,dict) and isinstance(item.get('name'),str)
+                    and item.get('source')=='cli_declared'} if isinstance(metric_sources,list) else set()
                 for metric in declared[:3]:
                     if not isinstance(metric,dict):continue
                     name=text(metric.get('name'),80);number=metric.get('value')
                     if (name is None or type(number) not in (int,float)
                             or not -float('inf')<number<float('inf') or len(str(number))>32):continue
-                    metrics.append(dict(name=name,value=number,unit=text(metric.get('unit'),40)))
+                    shown=dict(name=name,value=number,unit=text(metric.get('unit'),40))
+                    if metric.get('name') in static_names:shown['source']='cli_declared'
+                    metrics.append(shown)
                 display['metrics']=metrics
                 display['metrics_partial']=len(metrics)<len(declared) or bool(result.get('metrics_omitted_count'))
             calls[call_id]=dict(state=state,attempt=attempt,updated_at=time.time())
@@ -2480,6 +2502,8 @@ def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, cl
             raise IntegrityError('Adapters cannot supply host-owned research execution deadlines')
         if 'timeout_seconds' in (command_options or {}) and metadata.get('timeout_seconds')!=command_options['timeout_seconds']:
             raise IntegrityError('Executor did not retain the exact requested execution timeout')
+        if 'result_declaration' in (command_options or {}) and metadata.get('result_declaration')!=command_options['result_declaration']:
+            raise IntegrityError('Executor did not retain the exact requested result declaration')
         if 'code_version' in metadata:
             raise IntegrityError('Adapters cannot supply host-owned code versions')
         if 'base_identity' in metadata:
@@ -2806,6 +2830,568 @@ def _positive_timeout_seconds(value):
     return seconds
 
 
+def _check_artifact_declaration_path(name, *, option='--register'):
+    if not isinstance(name,str) or not name:
+        raise ValueError(f'{option} requires an artifacts/<path> relative POSIX path.')
+    path=PurePosixPath(name)
+    try:
+        safe=('\0' not in name and '\\' not in name and not path.is_absolute()
+            and '..' not in path.parts and path.as_posix()==name and len(path.parts)>=2
+            and path.parts[0]=='artifacts' and len(name.encode('utf-8'))<=4096
+            and all(len(part.encode('utf-8'))<=255 for part in path.parts))
+    except UnicodeError:
+        safe=False
+    if not safe or PurePosixPath(*path.parts[1:]).as_posix()=='result.json':
+        raise ValueError(f'{option} requires a canonical artifacts/<path> file path (excluding artifacts/result.json).')
+    return name
+
+
+def validate_result_declaration(value):
+    if (not isinstance(value,dict) or set(value)-{'version','metrics','metric_sources','outputs','candidates'}
+            or type(value.get('version')) is not int or value['version']!=1
+            or not isinstance(value.get('metrics'),list) or not isinstance(value.get('outputs'),list)):
+        raise ValueError('CLI result declaration requires version=1, metrics and outputs lists.')
+    metric_names=set()
+    for item in value['metrics']:
+        if (not isinstance(item,dict) or set(item)!={'name','value'}
+                or not isinstance(item.get('name'),str) or not item['name'].strip()
+                or item['name'] in metric_names
+                or type(item.get('value')) not in (int,float) or not math.isfinite(item['value'])):
+            raise ValueError('CLI result declaration metrics require unique nonempty names and finite numeric values.')
+        metric_names.add(item['name'])
+    if 'metric_sources' in value:
+        sources=value['metric_sources']
+        if (not isinstance(sources,list) or len(sources)!=len(metric_names)
+                or any(not isinstance(item,dict) or set(item)!={'name','source'}
+                    or item.get('name') not in metric_names or item.get('source')!='cli_declared' for item in sources)
+                or len({item['name'] for item in sources})!=len(sources)):
+            raise ValueError('CLI metric sources must identify each static declared metric exactly once.')
+    output_paths=[]
+    output_set=set()
+    for item in value['outputs']:
+        if not isinstance(item,dict) or set(item)!={'path'}:
+            raise ValueError('CLI result declaration outputs require path objects.')
+        path=_check_artifact_declaration_path(item.get('path'),option='--retain')
+        relative=PurePosixPath(*PurePosixPath(path).parts[1:])
+        if path in output_set or any(relative.is_relative_to(other) or other.is_relative_to(relative) for other in output_paths):
+            raise ValueError('CLI result declaration outputs must be unique and non-overlapping.')
+        output_set.add(path);output_paths.append(relative)
+    if 'candidates' in value:
+        if not isinstance(value['candidates'],list):
+            raise ValueError('CLI result declaration candidates must be a list.')
+        cand_set=set()
+        for item in value['candidates']:
+            if (not isinstance(item,dict) or set(item)-{'artifact','label'} or 'artifact' not in item
+                    or ('label' in item and (not isinstance(item['label'],str) or not item['label'].strip()))):
+                raise ValueError('CLI result declaration candidates require artifact paths and optional nonempty labels.')
+            artifact=_check_artifact_declaration_path(item['artifact'],option='--register')
+            if artifact in cand_set or artifact not in output_set:
+                raise ValueError('CLI result declaration candidates must uniquely reference declared outputs.')
+            cand_set.add(artifact)
+    return value
+
+
+def _parse_cli_metric(raw):
+    if not isinstance(raw,str) or '=' not in raw:
+        raise CallerError('--metric requires NAME=VALUE with a finite numeric value.')
+    name,raw_value=raw.split('=',1)
+    name=name.strip()
+    if not name:
+        raise CallerError('--metric requires a nonempty metric name before =.')
+    try:
+        parsed=float(raw_value.strip())
+    except ValueError as error:
+        raise CallerError(f'--metric {name!r} requires a finite numeric value.') from error
+    if not math.isfinite(parsed):
+        raise CallerError(f'--metric {name!r} requires a finite numeric value.')
+    return dict(name=name,value=parsed)
+
+
+def _build_cli_result_declaration(*, registers, retains, metrics, label):
+    registers=list(registers or [])
+    retains=list(retains or [])
+    raw_metrics=list(metrics or [])
+    if label is not None:
+        if not isinstance(label,str) or not label.strip():
+            raise CallerError('--candidate-label requires a nonempty description.')
+        if len(registers)!=1:
+            raise CallerError('--candidate-label requires exactly one --register artifact.')
+    if not (registers or retains or raw_metrics):
+        return None
+    parsed_metrics=[]
+    seen_metrics=set()
+    for raw in raw_metrics:
+        item=_parse_cli_metric(raw)
+        if item['name'] in seen_metrics:
+            raise CallerError(f'Duplicate --metric name {item["name"]!r}.')
+        seen_metrics.add(item['name'])
+        parsed_metrics.append(item)
+    outputs=[]
+    seen_outputs=set()
+    for option,items in (('--retain',retains),('--register',registers)):
+        for raw_path in items:
+            try:checked=_check_artifact_declaration_path(raw_path,option=option)
+            except ValueError as error:raise CallerError(str(error)) from error
+            if checked not in seen_outputs:
+                seen_outputs.add(checked)
+                outputs.append(dict(path=checked))
+    candidates=[]
+    seen_candidates=set()
+    for raw_path in registers:
+        if raw_path in seen_candidates:
+            raise CallerError(f'Duplicate --register artifact {raw_path!r}.')
+        seen_candidates.add(raw_path)
+        entry=dict(artifact=raw_path)
+        if label is not None:entry['label']=label.strip()
+        candidates.append(entry)
+    declaration=dict(version=1,metrics=parsed_metrics,outputs=outputs)
+    if parsed_metrics:
+        declaration['metric_sources']=[dict(name=item['name'],source='cli_declared') for item in parsed_metrics]
+    if candidates:declaration['candidates']=candidates
+    try:return validate_result_declaration(declaration)
+    except ValueError as error:raise CallerError(str(error)) from error
+
+
+def _build_cli_research_request(config, *, declare=None, revise=None, merge=None, predecessors=None,
+        retire=None, resume=None, mechanism=None, question=None, criterion=None, exploration=False, batch=True):
+    from . import worker_research
+    if not worker_research.enabled(config) or config.get('scope',{}).get('role')!='W':
+        raise CallerError('Live experiment declarations require the frozen W-first strategy')
+    actions = [(name, val) for name, val in (
+        ('declare', declare), ('revise', revise), ('merge', merge), ('retire', retire), ('resume', resume)
+    ) if val is not None]
+    if len(actions) > 1:
+        raise CallerError('Choose at most one of --declare, --revise, --merge, --retire or --resume.')
+    predecessors = list(predecessors or [])
+    if predecessors and merge is None:
+        raise CallerError('--from requires --merge.')
+    if exploration and declare is None and revise is None and merge is None:
+        raise CallerError('--exploration requires --declare, --revise or --merge.')
+    if criterion is not None and question is None:
+        raise CallerError('--criterion requires --question.')
+    if question is not None and (not isinstance(question,str) or not question.strip()):
+        raise CallerError('--question requires a nonempty string.')
+    if retire is not None and (question is not None or criterion is not None):
+        raise CallerError('--retire cannot update an experiment question.')
+    step = (config.get('scope') or {}).get('step')
+
+    def normalize_new_ref(raw):
+        if not isinstance(raw, str) or not raw.strip():
+            raise CallerError('Mechanism name must be nonempty.')
+        ref = raw.strip()
+        if '.' not in ref and type(step) is int and step > 0:
+            if re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]*', ref) is None:
+                raise CallerError('New mechanism name must start with an ASCII letter and contain only ASCII letters, digits, underscore or hyphen.')
+            ref = f'w{step:03d}.{ref}'
+        return ref
+
+    if actions:
+        action, raw_ref = actions[0]
+        if action in {'declare', 'merge'}:
+            ref = normalize_new_ref(raw_ref)
+        else:
+            if not isinstance(raw_ref, str) or not raw_ref.strip():
+                raise CallerError(f'--{action} requires an exact existing mechanism_ref.')
+            ref = raw_ref.strip()
+        if action == 'retire' and batch:
+            raise CallerError('--retire is only valid on exp research-declare.')
+        row = dict(action=action, mechanism_ref=ref)
+        if action in {'declare', 'revise', 'merge'}:
+            if not isinstance(question, str) or not question.strip():
+                raise CallerError(f'--{action} requires a nonempty --question.')
+            row['question'] = question.strip()
+            if exploration:
+                row['exploration'] = True
+            if action == 'merge':
+                if not predecessors:
+                    raise CallerError('--merge requires at least one --from <mechanism_ref>.')
+                row['predecessors'] = [item.strip() for item in predecessors]
+        elif question is not None and criterion is None:
+            raise CallerError('Updating an experiment question with --resume requires both --question and --criterion.')
+        payload = dict(declarations=[row])
+        if action != 'retire':
+            payload['mechanism_ref'] = ref
+        if criterion is not None:
+            if not isinstance(criterion, str) or not criterion.strip():
+                raise CallerError('--criterion requires a nonempty string.')
+            payload['experiment_question'] = dict(question=question.strip(), change_criterion=criterion.strip())
+        try:
+            return worker_research.request(payload, batch=batch)
+        except (ValueError, TypeError, KeyError) as error:
+            raise CallerError(str(error)) from error
+
+    if question is not None:
+        if not batch:
+            raise CallerError('research-declare requires --declare, --revise, --merge, --retire, --resume or --research.')
+        if not isinstance(mechanism, str) or not mechanism.strip():
+            raise CallerError('--question without --declare/--revise/--merge requires --mechanism <mechanism_ref>.')
+        if not isinstance(criterion, str) or not criterion.strip():
+            raise CallerError('Updating an experiment question on an existing --mechanism requires both --question and --criterion.')
+        payload = dict(mechanism_ref=mechanism.strip(),
+            experiment_question=dict(question=question.strip(), change_criterion=criterion.strip()))
+        try:
+            return worker_research.request(payload, batch=True)
+        except (ValueError, TypeError, KeyError) as error:
+            raise CallerError(str(error)) from error
+    return None
+
+
+def resolve_call_id(records, raw_id):
+    """Resolve an exact call_id or a short ordinal handle like C001/C1."""
+    call_ids=([path.name for path in records.calls()]
+        if isinstance(raw_id,str) and re.fullmatch(r'C\d{1,6}',raw_id.strip()) else ())
+    return resolve_call_reference(raw_id,call_ids)
+
+
+def resolve_call_reference(raw_id, call_ids):
+    """Resolve against the operation owner's already observed call inventory."""
+    if not isinstance(raw_id, str) or not raw_id.strip():
+        raise CallerError('--call-id requires an exact call ID or short handle such as C001.')
+    value = raw_id.strip()
+    match = re.fullmatch(r'C(\d{1,6})', value)
+    if match is not None and value not in call_ids:
+        ordinal = int(match.group(1))
+        calls = sorted(call_ids)
+        if 1 <= ordinal <= len(calls):
+            return calls[ordinal - 1]
+        raise CallerError(f'Short call handle {value!r} does not match any recorded call (1..{len(calls)}).')
+    if ID.fullmatch(value) and value not in {'.','..'}:
+        return value
+    raise CallerError(f'Invalid --call-id {value!r}; pass an exact call ID or short handle such as C001.')
+
+
+def call_registrations(call_dir, *, call_id, scope):
+    """Load and validate append-only immutable post-hoc candidate registrations for one call."""
+    root = Path(call_dir) / 'registrations'
+    if root.is_symlink():
+        raise IntegrityError('Call registration directory must be a regular directory')
+    if not root.exists():
+        return []
+    if not root.is_dir():
+        raise IntegrityError('Call registration directory must be a regular directory')
+    entries = []
+    seen_artifacts = set()
+    for index, path in enumerate(sorted(root.iterdir()), 1):
+        if path.is_symlink() or not path.is_file() or path.name!=f'{index:04d}.json':
+            raise IntegrityError('Unexpected entry in immutable call registrations directory')
+        doc = json.loads(read(path, MAX_BYTES))
+        if (not isinstance(doc, dict) or set(doc)!={'version','call_id','scope','sequence','declaration'}
+                or type(doc.get('version')) is not int or doc['version'] != 1
+                or doc.get('call_id') != call_id or doc.get('scope') != scope
+                or type(doc.get('sequence')) is not int or doc['sequence'] != index
+                or not isinstance(doc.get('declaration'), dict)):
+            raise IntegrityError('Call candidate registration changed its original binding')
+        decl = doc['declaration']
+        if (set(decl) - {'artifact', 'label', 'metric'} or 'artifact' not in decl):
+            raise IntegrityError('Call candidate registration declaration shape changed')
+        if any(key in decl and (not isinstance(decl[key],str) or not decl[key].strip())
+                for key in ('label','metric')):
+            raise IntegrityError('Call candidate registration label or metric changed')
+        try:
+            _check_artifact_declaration_path(decl['artifact'], option='--artifact')
+        except ValueError as error:
+            raise IntegrityError('Call candidate registration artifact path invalid') from error
+        if decl['artifact'] in seen_artifacts:
+            raise IntegrityError('Duplicate post-hoc candidate registration artifact')
+        seen_artifacts.add(decl['artifact'])
+        entries.append(dict(sequence=index, declaration=decl, path=path))
+    return entries
+
+
+@_configuration_effect
+def publish_registration(config, *, call_id, artifact, label=None, metric=None):
+    """Append one immutable post-hoc candidate registration for an already completed call."""
+    from . import atomic_files, generic_results
+    if config.get('scope',{}).get('role')!='W':
+        raise CallerError('Candidate registration requires the exact W task scope.')
+    _require_new_execution(config,existing_outputs=True)
+    try:
+        checked_artifact = _check_artifact_declaration_path(artifact, option='--artifact')
+    except ValueError as error:
+        raise CallerError(str(error)) from error
+    if label is not None and (not isinstance(label, str) or not label.strip()):
+        raise CallerError('--label requires a nonempty description.')
+    if metric is not None and (not isinstance(metric, str) or not metric.strip()):
+        raise CallerError('--metric requires a nonempty metric name from the completed call.')
+    records = Records(config)
+    resolved_id = resolve_call_id(records, call_id)
+    with records.lease():
+        accepted = records.accepted(resolved_id)
+        directory = records.directory(resolved_id)
+        if generic_results.protocol(accepted['interface']) != LOCAL_RESULT_PROTOCOL:
+            raise CallerError('Post-hoc candidate registration requires a local-result-v1 call.')
+        completed_path = directory / 'completed.json'
+        if not completed_path.exists():
+            raise CallerError('Cannot register a candidate before the original call has completed.')
+        completed = json.loads(read(completed_path))
+        if (not isinstance(completed,dict) or completed.get('call_id') != resolved_id or completed.get('scope') != config['scope']
+                or completed.get('mechanism_binding') != accepted.get('mechanism_binding')):
+            raise IntegrityError('Completed call binding changed')
+        status=completed.get('status')
+        if accepted['interface'].get('terminal_evidence')=='local_process':
+            terminal=json.loads(read(directory/'terminal.json'))
+            status=local_terminal_status(accepted,completed,terminal)
+        if status != 'known_success':
+            raise CallerError('Only a completed successful call can register a delivery candidate.')
+        rel_name = checked_artifact.removeprefix('artifacts/')
+        outputs = completed.get('outputs') or []
+        matching_outputs = [item for item in outputs if isinstance(item, dict) and item.get('name') == rel_name]
+        if len(matching_outputs) != 1:
+            raise CallerError(f'Artifact {checked_artifact!r} is not a retained output of call {resolved_id}.')
+        retained=matching_outputs[0]
+        current=proof(retained['path'])
+        if not _matches_retained_file(current,retained):
+            raise IntegrityError('Registered candidate retained output changed')
+        result_block = completed.get('result') if isinstance(completed.get('result'), dict) else {}
+        base_candidates = result_block.get('candidates', []) if isinstance(result_block.get('candidates'), list) else []
+        existing_regs = call_registrations(directory, call_id=resolved_id, scope=config['scope'])
+        step = config['scope']['step']
+        projected=generic_results.candidates([dict(call_id=resolved_id,scope=config['scope'],status=status,
+            result_protocol=LOCAL_RESULT_PROTOCOL,execution=dict(result=result_block),outputs=outputs,
+            completed={},candidate_registrations=existing_regs)])
+        def existing_response(item,index,receipt):
+            candidate_id=f'local-{step:03d}-{resolved_id}-{index:03d}'
+            if sum(item['id']==candidate_id for item in projected)!=1:
+                raise IntegrityError('Existing candidate registration has no exact retained output mapping')
+            if ((label is not None and item.get('label')!=label.strip())
+                    or (metric is not None and item.get('metric')!=metric.strip())):
+                raise CallerError('This artifact is already registered with a different label or metric; preserve its original declaration.')
+            _operation_receipt('register',receipt)
+            return dict(status='registered',call_id=resolved_id,
+                candidate_id=candidate_id,
+                artifact=checked_artifact,already_registered=True)
+        for idx, item in enumerate(base_candidates, 1):
+            if isinstance(item, dict) and item.get('artifact') == checked_artifact:
+                return existing_response(item,idx,completed_path)
+        for reg in existing_regs:
+            if reg['declaration'].get('artifact') == checked_artifact:
+                idx = len(base_candidates) + reg['sequence']
+                return existing_response(reg['declaration'],idx,reg['path'])
+        declaration = dict(artifact=checked_artifact)
+        if label is not None:
+            declaration['label'] = label.strip()
+        if metric is not None:
+            if any(isinstance(item,dict) and item.get('name')==metric.strip()
+                    and item.get('source')=='cli_declared' for item in result_block.get('metric_sources',[])):
+                raise CallerError('--metric must select a result metric; a static CLI declaration is not an observed measurement.')
+            metrics_list = result_block.get('metrics', []) if isinstance(result_block.get('metrics'), list) else []
+            found = [item for item in metrics_list if isinstance(item, dict) and item.get('name') == metric.strip()]
+            if len(found) != 1 or type(found[0].get('value')) not in (int, float) or not math.isfinite(found[0]['value']):
+                raise CallerError(f'Metric {metric!r} is not a finite declared metric on call {resolved_id}.')
+            declaration['metric'] = metric.strip()
+        sequence = len(existing_regs) + 1
+        if sequence>9999:
+            raise CallerError('This call has reached its immutable registration sequence limit.')
+        reg_dir = directory / 'registrations'
+        reg_dir.mkdir(parents=True, exist_ok=True)
+        reg_path = reg_dir / f'{sequence:04d}.json'
+        record = dict(version=1, sequence=sequence, call_id=resolved_id, scope=config['scope'], declaration=declaration)
+        atomic_files.publish_bytes(reg_path, encoded(record), mode=0o400)
+        candidate_id = f'local-{step:03d}-{resolved_id}-{len(base_candidates) + sequence:03d}'
+        calls = records.calls()
+        ordinal = next((i for i, p in enumerate(calls, 1) if p.name == resolved_id), None)
+        response = dict(status='registered', call_id=resolved_id, candidate_id=candidate_id,
+            artifact=checked_artifact, already_registered=False)
+        if ordinal is not None:
+            response['reference'] = f'W{step:03d}-C{ordinal:03d}/{checked_artifact}'
+        if label is not None:
+            response['label'] = label.strip()
+        _operation_receipt('register',reg_path)
+        return response
+
+
+_MEMO_KINDS = frozenset({'finding', 'negative', 'open', 'next'})
+
+
+def _resolve_memo_ref(records, raw_ref):
+    value = raw_ref.strip() if isinstance(raw_ref, str) else ''
+    if not value:
+        raise CallerError('--ref requires a nonempty evidence reference or short call handle such as C001.')
+    match = re.fullmatch(r'C(\d{1,6})', value)
+    if match is not None:
+        call_id = resolve_call_id(records, value)
+        completed_path = records.directory(call_id) / 'completed.json'
+        if not completed_path.exists():
+            raise CallerError(f'{value} has no completed evidence yet.')
+        completed = json.loads(read(completed_path))
+        names = [item['name'] for item in completed.get('outputs', [])
+                 if isinstance(item, dict) and isinstance(item.get('name'), str)]
+        data = [name for name in names if name != 'result.json' and not name.startswith('execution-logs/')]
+        choices = data or (['result.json'] if 'result.json' in names else names)
+        if len(choices) != 1:
+            raise CallerError(f'{value} does not identify one retained output. Use its exact output path as --ref.')
+        return f'work/retained-experiments/{call_id}/outputs/{choices[0]}'
+    if (value.startswith('/') or any(part in ('', '.', '..') for part in value.split('/'))):
+        raise CallerError('--ref requires a public evidence path or an assigned handle.')
+    return value
+
+
+def load_memos(record_dir, *, scope):
+    root = Path(record_dir) / 'memos'
+    if root.is_symlink():
+        raise IntegrityError('Memo directory must be a regular directory')
+    if not root.exists():
+        return []
+    if not root.is_dir():
+        raise IntegrityError('Memo directory must be a regular directory')
+    rows = []
+    entries = list(root.iterdir())
+    if any(re.fullmatch(r'M[0-9]{3,}\.json', path.name) is None for path in entries):
+        raise IntegrityError('Unexpected entry in immutable memos directory')
+    for index, path in enumerate(sorted(entries, key=lambda path: (len(path.name), path.name)), 1):
+        if path.name != f'M{index:03d}.json' or path.is_symlink() or not path.is_file():
+            raise IntegrityError('Unexpected entry in immutable memos directory')
+        doc = json.loads(read(path, MAX_BYTES))
+        if (not isinstance(doc, dict) or doc.get('version') != 1
+                or doc.get('scope') != scope or doc.get('sequence') != index
+                or doc.get('memo_id') != f'M{index:03d}'):
+            raise IntegrityError('Memo original changed its binding')
+        rows.append(doc)
+    return rows
+
+
+def publish_memo(config, *, kind, text, refs=(), applicability=None, action=None, question=None, supersedes=None):
+    """Record one immutable W research memo via a single CLI line."""
+    from . import atomic_files, contracts as c, worker_research
+    if not worker_research.enabled(config) or (config.get('scope') or {}).get('role') != 'W':
+        raise CallerError('Research memos require an assigned research W.')
+    if action is not None and (kind != 'next' or not action.strip()):
+        raise CallerError('--action requires --kind next and a nonempty action.')
+    if applicability is not None and (kind == 'next' or not applicability.strip()):
+        raise CallerError('--applicability requires an evidence memo and a nonempty scope.')
+    if kind not in _MEMO_KINDS:
+        raise CallerError(f'--kind must be one of: {", ".join(sorted(_MEMO_KINDS))}.')
+    if not isinstance(text, str) or not text.strip():
+        raise CallerError('--text requires a nonempty statement.')
+    if kind == 'negative' and (not isinstance(applicability, str) or not applicability.strip()):
+        raise CallerError('--kind negative requires --applicability describing the tested scope.')
+    if kind == 'next' and refs:
+        raise CallerError('--ref belongs to a finding, negative or open question.')
+    records = Records(config)
+    resolved_refs = [_resolve_memo_ref(records, item) for item in (refs or [])]
+    if kind in {'finding', 'negative', 'open'} and not resolved_refs:
+        raise CallerError(f'--kind {kind} requires at least one --ref (such as C001 or an artifact/input path).')
+    with c.record_writer(Path(config['record_dir'])), records.lease():
+        existing = load_memos(config['record_dir'], scope=config['scope'])
+        if supersedes is not None:
+            if not any(row['memo_id'] == supersedes for row in existing):
+                raise CallerError(f'--supersedes {supersedes!r} does not match an existing memo in this task.')
+        sequence = len(existing) + 1
+        memo_id = f'M{sequence:03d}'
+        memo_dir = Path(config['record_dir']) / 'memos'
+        memo_dir.mkdir(parents=True, exist_ok=True)
+        doc = dict(version=1, sequence=sequence, memo_id=memo_id, scope=config['scope'],
+            kind=kind, text=text.strip(), refs=resolved_refs)
+        if applicability is not None:
+            doc['applicability'] = applicability.strip()
+        if action is not None:
+            doc['action'] = action.strip()
+        if question is not None and question.strip():
+            doc['question'] = question.strip()
+        if supersedes is not None:
+            doc['supersedes'] = supersedes
+        body = encoded(doc)
+        if len(body) > MAX_BYTES:
+            raise CallerError('Memo exceeds the accepted record size.')
+        atomic_files.publish_bytes(memo_dir / f'{memo_id}.json', body, mode=0o400)
+        _operation_receipt('memo',memo_dir / f'{memo_id}.json')
+        return dict(status='memo_recorded', memo_id=memo_id, kind=kind, refs=resolved_refs)
+
+
+def compile_memo_memory(record_dir, *, scope):
+    """Compile recorded CLI memos for one W step into a standard research_memory snapshot."""
+    memos = load_memos(record_dir, scope=scope)
+    if not memos:
+        return None
+    superseded = {row['supersedes'] for row in memos if row.get('supersedes')}
+    question = ''
+    clues = []
+    next_step = None
+    for row in memos:
+        if row['memo_id'] in superseded:
+            continue
+        if row.get('question'):
+            question = row['question']
+        if row['kind'] == 'next':
+            next_step = dict(action=row.get('action') or 'continue', reason=row['text'])
+            continue
+        relation = 'opposes' if row['kind'] == 'negative' else ('supports' if row['kind'] == 'finding' else 'unknown')
+        evidence = [dict(ref=ref, relation=relation, note=row['text'][:160]) for ref in row.get('refs', [])]
+        clue = dict(evidence=evidence)
+        if row.get('applicability'):
+            clue['applicability'] = row['applicability']
+        if row['kind'] == 'finding':
+            clue['observed_fact'] = row['text']
+        elif row['kind'] == 'negative':
+            clue['limited_negative'] = row['text']
+        elif row['kind'] == 'open':
+            clue['open_question'] = row['text']
+        clues.append(clue)
+    result = dict(question=question, clues=clues)
+    if next_step is not None:
+        result['next_step'] = next_step
+    return result
+
+
+def _observe_fetch_destination(work, destination):
+    """Acquire the new ordinary import path at this operation's writer boundary."""
+    message = '--to must name a new ordinary file inside the assigned workspace code/ or work/imports/.'
+    work = Path(work).absolute()
+    destination = Path(destination)
+    if not destination.is_absolute():
+        destination = work / destination
+    if (work.resolve() != work or not work.is_dir() or destination.resolve() != destination
+            or destination.exists() or destination.is_symlink()):
+        raise CallerError(message)
+    roots = (work / 'code', work / 'work' / 'imports')
+    if not any(destination != root and destination.is_relative_to(root) for root in roots):
+        raise CallerError(message)
+    return destination
+
+
+def fetch_container_file(config, adapter, source, destination):
+    """Retain import provenance only for a successful new task-workspace file."""
+    from . import atomic_files, contracts as c, experiment_client
+    fetcher = getattr(adapter, 'fetch_file', None)
+    if not callable(fetcher):
+        raise UnsupportedExecution('Selected executor does not support container file fetch')
+    facts = experiment_client.load_client_facts(config)
+    if facts['work'] is None:
+        raise CallerError('Container file fetch requires an assigned task workspace.')
+    records = Records(config)
+    with c.record_writer(Path(config['record_dir'])), records.lease():
+        destination = _observe_fetch_destination(facts['work'], destination)
+        fetch_dir = records.root / 'fetches'
+        if fetch_dir.is_symlink() or fetch_dir.exists() and not fetch_dir.is_dir():
+            raise IntegrityError('Fetch receipt directory must be an ordinary directory')
+        existing = sorted(fetch_dir.iterdir()) if fetch_dir.exists() else []
+        for index, path in enumerate(existing, 1):
+            if path.is_symlink() or not path.is_file() or path.name != f'{index:04d}.json':
+                raise IntegrityError('Unexpected entry in immutable fetch receipt directory')
+            previous = json.loads(read(path, MAX_BYTES))
+            if (not isinstance(previous, dict) or previous.get('version') != 1
+                    or previous.get('sequence') != index or previous.get('scope') != config['scope']):
+                raise IntegrityError('Fetch receipt changed its original task binding')
+        try:
+            fetched = fetcher(source, destination)
+        except (ValueError, OSError) as error:
+            raise CallerError(str(error)) from error
+        except Exception as error:
+            raise CallerError('Container file fetch failed; no import receipt was recorded.') from error
+        if (not isinstance(fetched, dict) or set(fetched) != {'source', 'path', 'size_bytes', 'sha256'}
+                or fetched['source'] != source or fetched['path'] != str(destination)
+                or type(fetched['size_bytes']) is not int or fetched['size_bytes'] < 0
+                or not isinstance(fetched['sha256'], str)
+                or re.fullmatch(r'[0-9a-f]{64}', fetched['sha256']) is None):
+            raise IntegrityError('Fetched file lost its exact import provenance')
+        sequence = len(existing) + 1
+        receipt = dict(version=1, sequence=sequence, scope=config['scope'], **fetched)
+        fetch_dir.mkdir(parents=True, exist_ok=True)
+        atomic_files.publish_bytes(fetch_dir / f'{sequence:04d}.json', encoded(receipt), mode=0o400)
+        _operation_receipt('fetch',fetch_dir / f'{sequence:04d}.json')
+    return dict(fetched, status='fetched', path=destination.relative_to(facts['work']).as_posix())
+
+
 def _cli_parser(*,configuration=True):
     parser=_CallerArgumentParser(prog='exp',description=__doc__)
     if configuration:parser.add_argument('--config',type=Path,required=True)
@@ -2817,13 +3403,51 @@ def _cli_parser(*,configuration=True):
     run.add_argument('--change-intent')
     run.add_argument('--timeout-seconds',type=_positive_timeout_seconds,
         help='Optional positive integer execution limit on supported executors; capped by configured max_seconds and research deadline. Starts at original dispatch; query/resume never reset it. --wait-seconds controls early receipt only')
+    run.add_argument('--register',action='append',default=[],help='Retain and register artifacts/<path> as candidate')
+    run.add_argument('--retain',action='append',default=[],help='Retain artifacts/<path> output only')
+    run.add_argument('--candidate-label',help='Label for one --register candidate')
+    run.add_argument('--metric',action='append',default=[],help='NAME=VALUE static caller declaration, recorded as cli_declared; execution results must supply observed measurements')
     research_choice=run.add_mutually_exclusive_group()
-    research_choice.add_argument('--mechanism',help='Existing exact mechanism_ref, or a mechanism number from this task frozen catalog; reuses its accepted question and available criterion')
+    research_choice.add_argument('--mechanism',help='Existing mechanism_ref or frozen catalog number')
     research_choice.add_argument('--research',action=_ResearchFileArgument,help=RESEARCH_FILE_HELP)
+    research_choice.add_argument('--declare',help='Declare mechanism (auto-prefixed wNNN.); needs --question')
+    research_choice.add_argument('--revise',help='Revise mechanism_ref; needs --question')
+    research_choice.add_argument('--merge',help='Merge into new mechanism; needs --from and --question')
+    research_choice.add_argument('--resume',help='Resume retired mechanism_ref')
+    run.add_argument('--from',dest='predecessors',action='append',default=[],help='Predecessor ref for --merge')
+    run.add_argument('--question',help='Question for --declare/--revise/--merge or --mechanism')
+    run.add_argument('--criterion',help='Change criterion for --question')
+    run.add_argument('--exploration',action='store_true',help='Mark mechanism exploratory')
     run.add_argument('arguments',nargs=argparse.REMAINDER,help='When declared by the selected executor, script arguments after --; passed as argv, never shell text')
     sub.add_parser('lineage-status')
-    declarations=sub.add_parser('research-declare',help='Register exact W mechanism identities without submitting an experiment')
-    declarations.add_argument('--research',action=_ResearchFileArgument,required=True,help=RESEARCH_FILE_HELP)
+    declarations=sub.add_parser('research-declare',help='Register or evolve W mechanism identities in one line without submitting an experiment')
+    declare_source=declarations.add_mutually_exclusive_group(required=True)
+    declare_source.add_argument('--research',action=_ResearchFileArgument,help=RESEARCH_FILE_HELP)
+    declare_source.add_argument('--declare',help='One-line mechanism declaration (short name auto-prefixed with wNNN. or exact ref); requires --question')
+    declare_source.add_argument('--revise',help='One-line revision of an existing mechanism_ref; requires --question')
+    declare_source.add_argument('--merge',help='One-line merge into a new mechanism (short name auto-prefixed with wNNN.); requires --from and --question')
+    declare_source.add_argument('--retire',help='One-line retirement of an existing mechanism_ref')
+    declare_source.add_argument('--resume',help='One-line resume of a retired mechanism_ref')
+    declarations.add_argument('--from',dest='predecessors',action='append',default=[],help='Predecessor mechanism_ref for --merge (repeatable)')
+    declarations.add_argument('--question',help='Mechanism question paired with --declare/--revise/--merge')
+    declarations.add_argument('--criterion',help='Optional change criterion paired with --question')
+    declarations.add_argument('--exploration',action='store_true',help='Mark a --declare/--revise/--merge mechanism as exploratory')
+    reg=sub.add_parser('register',help='Post-hoc register an already retained output of a completed call as a delivery candidate without rerunning')
+    reg.add_argument('--call-id',required=True,help='Exact call_id or short handle such as C001')
+    reg.add_argument('--artifact',required=True,help='Retained output path artifacts/<name> from that completed call')
+    reg.add_argument('--label',help='Optional scientific candidate label')
+    reg.add_argument('--metric',help='Optional finite declared metric name from that call')
+    fetch_cmd=sub.add_parser('fetch',help='Import one regular public container file as a new workspace code/ or work/imports/ file with provenance')
+    fetch_cmd.add_argument('--source',required=True,help='Absolute POSIX path inside the bound task container')
+    fetch_cmd.add_argument('--to',type=Path,required=True,help='New ordinary file inside assigned workspace code/ or work/imports/; existing files are never replaced')
+    memo_cmd=sub.add_parser('memo',help='Record one immutable scientific memory entry via CLI instead of hand-writing research_memory JSON')
+    memo_cmd.add_argument('--kind',required=True,choices=sorted(_MEMO_KINDS),help='finding, negative, open, or next')
+    memo_cmd.add_argument('--text',required=True,help='Concise scientific statement or next-step rationale')
+    memo_cmd.add_argument('--ref',action='append',default=[],help='Evidence reference or short call handle such as C001 (repeatable)')
+    memo_cmd.add_argument('--applicability',help='Tested scope (required when --kind negative)')
+    memo_cmd.add_argument('--action',help='Next-step action label (optional when --kind next)')
+    memo_cmd.add_argument('--question',help='Optional overall research question update')
+    memo_cmd.add_argument('--supersedes',help='Optional prior memo ID such as M001 to supersede')
     note=sub.add_parser('note',help='Optionally persist a W-authored interpretation after reading an original run or collect result; grants no execution or qualification')
     note.add_argument('--call-id',required=True)
     note.add_argument('--note-id',required=True)
@@ -2898,7 +3522,7 @@ def main(argv=None):
         _report_diagnostic(error)
         print(json.dumps(dict(status='integrity_error',note='Configuration client cannot be read; preserve its original and report the unavailable input.'),allow_nan=False));return 3
     owner_lease = ExitStack();feedback_config=None;accepted_call_id=None;original_operation_started=True
-    accepted=None;observed=None;feedback_work=None
+    accepted=None;observed=None;feedback_work=None;registered_view=None
     try:
         config=json.loads(read(args.config.absolute()))
         if isinstance(config,dict) and 'worker_view_version' in config and 'scope' not in config:
@@ -2910,12 +3534,22 @@ def main(argv=None):
         if args.command=='lineage-status' and (type(scope.get('handoff_protocol')) is not int or scope['handoff_protocol']!=protocol.CURRENT):
             print(json.dumps(preserved_progress(config),allow_nan=False));return 0
         owner_lease.enter_context(instance_owner.lease_for_configuration(config))
-        if args.command in {'run','compile','research-declare','note','lookup','collect','cancel','reconcile','retire'}:
+        if args.command in {'run','compile','research-declare','note','register','fetch','memo','lookup','collect','cancel','reconcile','retire'}:
             from .protocol import require_scope
             require_scope(config.get('scope'))
+        if args.command=='register':
+            result=publish_registration(config,call_id=args.call_id,artifact=args.artifact,
+                label=args.label,metric=args.metric)
+            print(json.dumps(result,ensure_ascii=False,allow_nan=False,separators=(',',':')));return 0
+        if args.command=='memo':
+            _require_new_execution(config,existing_outputs=True)
+            result=publish_memo(config,kind=args.kind,text=args.text,refs=args.ref,
+                applicability=args.applicability,action=args.action,question=args.question,supersedes=args.supersedes)
+            print(json.dumps(result,ensure_ascii=False,allow_nan=False,separators=(',',':')));return 0
         if args.command in {'query','lookup','collect','cancel','reconcile','retire'}:
             # Establish the original before local capability/loading preflight.
             # Only entering the provider operation can make its reply uncertain.
+            args.call_id=resolve_call_id(Records(config),args.call_id)
             accepted=Records(config).accepted(args.call_id)
             accepted_call_id=args.call_id
             original_operation_started=False
@@ -2935,13 +3569,21 @@ def main(argv=None):
             print(json.dumps(result,ensure_ascii=False,allow_nan=False,separators=(',',':')));return 0
         if args.command=='research-declare':
             from . import worker_research, experiment_client, storage_policy as storage
-            if not worker_research.enabled(config):raise CallerError('Live declarations require the frozen W-first strategy')
+            if not worker_research.enabled(config) or config.get('scope',{}).get('role')!='W':
+                raise CallerError('Live declarations require the frozen W-first strategy and exact W task scope')
             _require_new_execution(config)
-            facts=experiment_client.load_client_facts(config)
-            reference=_research_input_reference(config,args.research,facts=facts)
-            raw=read(reference['path'],MAX_BYTES)
-            try:declared=worker_research.request(json.loads(raw),batch=False)
-            except (ValueError,TypeError,KeyError) as error:raise CallerError(str(error)) from error
+            if args.research is not None:
+                if any((args.question is not None,args.criterion is not None,args.exploration,bool(args.predecessors))):
+                    raise CallerError('Use either --research or one-line mechanism flags, not both.')
+                facts=experiment_client.load_client_facts(config)
+                reference=_research_input_reference(config,args.research,facts=facts)
+                raw=read(reference['path'],MAX_BYTES)
+                try:declared=worker_research.request(json.loads(raw),batch=False)
+                except (ValueError,TypeError,KeyError) as error:raise CallerError(str(error)) from error
+            else:
+                declared=_build_cli_research_request(config,declare=args.declare,revise=args.revise,merge=args.merge,
+                    predecessors=args.predecessors,retire=args.retire,resume=args.resume,question=args.question,
+                    criterion=args.criterion,exploration=args.exploration,batch=False)
             records=Records(config)
             with records.admission_lease(context=storage.Deadline(config['max_seconds'])):
                 review=review_status(config)
@@ -2959,6 +3601,10 @@ def main(argv=None):
             print(json.dumps(result,allow_nan=False,separators=(',',':')))
             return 0
         adapter=load(config,path=args.config)
+        if args.command=='fetch':
+            _require_new_execution(config)
+            result=fetch_container_file(config,adapter,args.source,args.to)
+            print(json.dumps(result,ensure_ascii=False,allow_nan=False,separators=(',',':')));return 0
         if args.command in {'capabilities','describe'}:
             frozen_declared=_public_capabilities(adapter)
             frozen=config['execution_interface'].get('public_capabilities')
@@ -3011,15 +3657,26 @@ def main(argv=None):
             mechanism=args.mechanism
             if args.research is not None:
                 from . import worker_research, experiment_client
+                if any((args.question is not None,args.criterion is not None,args.exploration,bool(args.predecessors))):
+                    raise CallerError('Use either --research or one-line mechanism flags, not both.')
                 if not worker_research.enabled(config):raise CallerError('Live experiment declarations require the frozen W-first strategy')
                 reference=_research_input_reference(config,args.research,facts=client_facts)
                 raw=read(reference['path'],MAX_BYTES)
                 try:mechanism=worker_research.request(json.loads(raw))
                 except (ValueError,TypeError,KeyError) as error:raise CallerError(str(error)) from error
+            elif any((args.declare is not None,args.revise is not None,args.merge is not None,
+                    args.resume is not None,args.question is not None,args.criterion is not None,
+                    args.exploration,bool(args.predecessors))):
+                mechanism=_build_cli_research_request(config,declare=args.declare,revise=args.revise,
+                    merge=args.merge,predecessors=args.predecessors,resume=args.resume,mechanism=args.mechanism,
+                    question=args.question,criterion=args.criterion,exploration=args.exploration,batch=True)
+            result_declaration=_build_cli_result_declaration(registers=args.register,retains=args.retain,
+                metrics=args.metric,label=args.candidate_label)
             arguments=args.arguments[1:] if args.arguments[:1]==['--'] else args.arguments
             options=dict(arguments=arguments)
             if args.experiment_dir is not None:options['experiment_directory']=str(args.experiment_dir.absolute())
             if args.timeout_seconds is not None:options['timeout_seconds']=args.timeout_seconds
+            if result_declaration is not None:options['result_declaration']=result_declaration
             parent=args.parent_plan
             from .local_experiments import LocalExecution
             local_parent_unused=(type(adapter) is LocalExecution
@@ -3033,7 +3690,7 @@ def main(argv=None):
                     if isinstance(error,(IntegrityError,common.IntegrityError)):raise
                     raise CallerError('The --parent-plan reference does not select a listed candidate; choose its exact candidate reference.') from error
             result=_dispatch_script(config,args.script or args.payload,parent=parent,new=args.new_plan,change=args.change_intent,mechanism=mechanism,
-                command_options=options if arguments or args.experiment_dir or args.timeout_seconds is not None else None,client_facts=client_facts)
+                command_options=options if arguments or args.experiment_dir or args.timeout_seconds is not None or result_declaration is not None else None,client_facts=client_facts)
             observation=None
             if isinstance(result.get('call_id'),str):
                 call_id=result['call_id'];records=Records(config)
@@ -3160,6 +3817,14 @@ def main(argv=None):
                     observed=reconcile_saved_observation(config,adapter,args.call_id)
             if args.command in {'query','lookup'}:result=_status_view(result)
             code=2 if args.command=='reconcile' and result['status'] not in {'known_success','known_failed'} else 0
+        if observed is not None and accepted is not None:
+            directory=Records(config).directory(accepted['call_id'])
+            registrations=call_registrations(directory,call_id=accepted['call_id'],scope=accepted['scope'])
+            if registrations:
+                completed=json.loads(read(directory/'completed.json'))
+                registered_view=_registered_candidate_view(accepted,completed,
+                    observed.get('scientific_outputs',observed.get('outputs',[])),
+                    status=observed['status'],registrations=registrations)
         result=_candidate_view(config,result)
         call_id = result.get('call_id', getattr(args, 'call_id', None))
         if call_id is not None and 'engineering_check' not in result:
@@ -3265,6 +3930,8 @@ def main(argv=None):
             from . import execution_facts
             result=dict(result,execution_facts=execution_facts.unavailable(
                 scope=dict(kind='single_call',node='current')))
+    if registered_view is not None and result.get('status')!='integrity_error':
+        result=dict(result,**registered_view)
     # CLI is a compact model view; the complete collection is already durable.
     if isinstance(result.get('outputs'),list):
         original=result['outputs'];result=dict(result,outputs=[])

@@ -1,6 +1,7 @@
 """Ordinary local scientific commands under the caller's native permissions."""
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
@@ -22,10 +23,13 @@ from . import storage_policy as storage, shared_originals
 RESULT_SCHEMA = dict(type='object',
     required=['version','metrics','outputs'], properties=dict(
         version=dict(type='integer',enum=[1]),
+        metric_sources=dict(type='array',description='Explicit metric provenance; cli_declared values are static inputs, not measured results.',
+            items=dict(type='object',required=['name','source'],properties=dict(
+                name=dict(type='string'),source=dict(type='string',enum=['cli_declared','script_reported'])))),
         metrics=dict(type='array',items=dict(type='object',
             required=['name','value'],properties=dict(
                 name=dict(type='string',minLength=1,description='Unique declared metric name.'),
-                value=dict(type='number',description='Explicit finite observed value.'),
+                value=dict(type='number',description='Explicit finite numeric value; metric_sources distinguishes static CLI inputs from script-reported results.'),
                 unit=dict(description='Optional author-owned scientific description.'),
                 evaluation_key=dict(description='Optional author-owned evaluation description.'),
                 direction=dict(description='Optional author-owned scientific description; no direction is inferred.')))),
@@ -107,11 +111,15 @@ class LocalExecution:
 
     def acceptance_metadata(self,payload,*,parent=None,new=False,change=None,command_options=None,_code_version=None,client_facts=None):
         options=command_options or {}; arguments=options.get('arguments',[])
-        if (set(options)-{'arguments','experiment_directory','source_script','timeout_seconds'} or not isinstance(arguments,list)
+        if (set(options)-{'arguments','experiment_directory','source_script','timeout_seconds','result_declaration'} or not isinstance(arguments,list)
                 or any(not isinstance(item,str) or '\0' in item for item in arguments)):
             raise ValueError('Local command arguments must be a list of strings without NUL bytes; use -- before script arguments.')
         if 'timeout_seconds' in options and (type(options['timeout_seconds']) is not int or options['timeout_seconds']<=0):
             raise ValueError('--timeout-seconds requires a positive integer.')
+        if 'result_declaration' in options:
+            e.validate_result_declaration(options['result_declaration'])
+            if _code_version is None and options.get('experiment_directory') is None:
+                raise e.CallerError('Standalone Local result registration requires --experiment-dir containing the script and artifacts/.')
         metadata=dict(parent=dict(status='unknown',candidate_id=None,source='none'),change_intent=None,
             local_observation_version=1,
             command=[*self.config['run_argv'],payload.local_path,*arguments],script_index=len(self.config['run_argv']),cwd=self.config.get('cwd'),
@@ -119,6 +127,8 @@ class LocalExecution:
         if 'timeout_seconds' in options:metadata['timeout_seconds']=options['timeout_seconds']
         elif 'default_timeout_seconds' in self.config:
             metadata['timeout_seconds']=self.config['default_timeout_seconds']
+        if 'result_declaration' in options:
+            metadata['result_declaration']=copy.deepcopy(options['result_declaration'])
         if parent is not None or change is not None:
             metadata['note']='Local execution ignores --parent-plan and --change-intent; no candidate parent or change semantics are declared.'
         if _code_version is not None:
@@ -135,6 +145,9 @@ class LocalExecution:
                     or work!=c.workspace(instance,job['step'])
                     or Path(self.config['record_dir'])!=experiment_client._record_directory_from_facts(instance,job['step'],job)):
                 raise e.IntegrityError('Local code metadata belongs to another scientific task')
+            if ('result_declaration' in options and options.get('experiment_directory') is None
+                    and job.get('project') is None):
+                raise e.CallerError('Local result registration for this code input requires --experiment-dir experiments/<name> as its output runtime.')
             runtime=Path(options.get('experiment_directory') or self.config.get('cwd') or work).absolute()
             # The final readonly overlays follow the backend's artifacts
             # exception, so an overlapping runtime target cannot be writable.
@@ -540,7 +553,8 @@ class LocalExecution:
                         if any(frozen[key]!=item[key] for key in ('size_bytes','file_stat')) and target==source:
                             raise e.IntegrityError('Local output changed during its terminal seal')
                         outputs.append(dict(frozen,name=item['name']))
-                    result=self.read_result(artifacts if 'code_version' in accepted else directory/'outputs',outputs)
+                    result=self.read_result(artifacts if 'code_version' in accepted else directory/'outputs',outputs,
+                        cli_declaration=accepted.get('result_declaration'))
                 except storage.StorageQuotaExceeded:
                     result=dict(status='unavailable',metrics=[],outputs=[],diagnostic='managed_output_storage_limit')
                 except (OSError,ValueError) as error:
@@ -557,9 +571,65 @@ class LocalExecution:
         return completed
 
     @staticmethod
-    def read_result(directory,outputs):
+    def merge_result_declarations(file_value, cli_declaration):
+        """Combine an optional result.json declaration with CLI-declared outputs/candidates/metrics."""
+        if cli_declaration is None:
+            return file_value, []
+        if (not isinstance(file_value, dict) or type(file_value.get('version')) is not int
+                or file_value['version'] != 1 or not isinstance(file_value.get('metrics'), list)
+                or not isinstance(file_value.get('outputs'), list)):
+            return file_value, []
+        merged = copy.deepcopy(file_value)
+        diagnostics = []
+        existing_metrics = {item.get('name'): item for item in merged['metrics']
+            if isinstance(item, dict) and isinstance(item.get('name'), str)}
+        for index, metric in enumerate(cli_declaration.get('metrics', [])):
+            name = metric['name']
+            if name in existing_metrics:
+                if existing_metrics[name].get('value') != metric['value']:
+                    diagnostics.append(dict(field=f'cli.metrics[{index}]', code='cli_metric_conflict'))
+            else:
+                merged['metrics'].append(copy.deepcopy(metric))
+                existing_metrics[name] = metric
+                sources = [source for source in cli_declaration.get('metric_sources', [])
+                    if source.get('name') == name]
+                if sources:
+                    if not isinstance(merged.get('metric_sources'), list):
+                        merged['metric_sources'] = []
+                    merged['metric_sources'].extend(copy.deepcopy(sources))
+        existing_outputs = {item.get('path') for item in merged['outputs']
+            if isinstance(item, dict) and isinstance(item.get('path'), str)}
+        for item in cli_declaration.get('outputs', []):
+            if item['path'] not in existing_outputs:
+                merged['outputs'].append(copy.deepcopy(item))
+                existing_outputs.add(item['path'])
+        cli_candidates = cli_declaration.get('candidates', [])
+        if cli_candidates:
+            if 'candidates' not in merged:
+                merged['candidates'] = []
+            if isinstance(merged['candidates'], list):
+                existing_candidates = {item.get('artifact'): item for item in merged['candidates']
+                    if isinstance(item, dict) and isinstance(item.get('artifact'), str)}
+                for index, candidate in enumerate(cli_candidates):
+                    artifact = candidate['artifact']
+                    if artifact in existing_candidates:
+                        if 'label' in candidate:
+                            if existing_candidates[artifact].get('label') is None:
+                                existing_candidates[artifact]['label'] = candidate['label']
+                            elif existing_candidates[artifact]['label'] != candidate['label']:
+                                diagnostics.append(dict(field=f'cli.candidates[{index}]', code='cli_candidate_conflict'))
+                    else:
+                        merged['candidates'].append(copy.deepcopy(candidate))
+                        existing_candidates[artifact] = candidate
+        return merged, diagnostics
+
+    @staticmethod
+    def read_result(directory,outputs,*,cli_declaration=None):
         path=directory/'result.json'
-        if not path.exists():return dict(status='missing',metrics=[],outputs=[])
+        if not path.exists():
+            if cli_declaration is not None:
+                return LocalExecution.parse_result(cli_declaration, outputs)
+            return dict(status='missing',metrics=[],outputs=[])
         try:
             if path.stat().st_size>e.MAX_BYTES:
                 return dict(status='unavailable',metrics=[],outputs=[],diagnostic='result_declaration_limit',
@@ -569,7 +639,11 @@ class LocalExecution:
         except (OSError,ValueError,OverflowError,RecursionError) as error:
             return dict(status='invalid',metrics=[],outputs=[],diagnostic='result_io' if isinstance(error,OSError) else 'result_json_invalid',
                 detail='result.json original could not be read' if isinstance(error,OSError) else 'result.json must contain strict JSON')
-        return LocalExecution.parse_result(value,outputs)
+        merged, extra_diagnostics = LocalExecution.merge_result_declarations(value, cli_declaration)
+        parsed = LocalExecution.parse_result(merged, outputs)
+        if extra_diagnostics:
+            parsed.setdefault('diagnostics', []).extend(extra_diagnostics)
+        return parsed
 
     @staticmethod
     def parse_result(value,outputs):
@@ -615,6 +689,12 @@ class LocalExecution:
                     continue
                 seen.add(item['path']);retained.append(serializable_fields(item,f'outputs[{index}]'))
             result=dict(status='available',metrics=metrics,outputs=retained)
+            if isinstance(value.get('metric_sources'), list):
+                metric_names = {metric['name'] for metric in metrics}
+                result['metric_sources'] = [dict(name=source['name'], source=source['source'])
+                    for source in value['metric_sources'] if isinstance(source, dict)
+                    and isinstance(source.get('name'), str) and source['name'] in metric_names
+                    and source.get('source') in ('cli_declared', 'script_reported')]
             if 'candidates' in value:
                 result['candidates']=[]
                 declared=value['candidates']

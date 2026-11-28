@@ -21,47 +21,101 @@ def protocol(interface):
     return None
 
 
+def sidecar_declarations(row):
+    entries = row.get('candidate_registrations') or []
+    if not isinstance(entries, list):
+        return []
+    result = []
+    for entry in entries:
+        if isinstance(entry, dict) and isinstance(entry.get('declaration'), dict):
+            result.append(entry['declaration'])
+    return result
+
+
 def declarations(row):
     result=row.get('execution',{}).get('result') or {}
     members=result.get('candidates',[]) if isinstance(result,dict) else []
-    return members if isinstance(members,list) else []
+    base = members if isinstance(members,list) else []
+    extra = sidecar_declarations(row)
+    return [*base, *extra] if extra else base
+
+
+def validate_registration(document, row, registration):
+    """Compare a loaded registration original with its frozen projection."""
+    if (not isinstance(document, dict) or document.get('version') != 1
+            or document.get('call_id') != row['call_id'] or document.get('scope') != row['scope']
+            or document.get('sequence') != registration['sequence']
+            or document.get('declaration') != registration['declaration']):
+        raise ValueError('Managed candidate registration differs from original')
 
 
 def candidates(rows, *, diagnostics=None):
     result = []
     for row in rows:
         if row.get('result_protocol')!=e.LOCAL_RESULT_PROTOCOL:continue
+        if row['status'] != 'known_success':continue
         declared = row.get('execution', {}).get('result') or {}
-        if not isinstance(declared,dict):continue
-        declarations = declared.get('candidates', [])
-        if row['status'] != 'known_success' or declared.get('status') != 'available':continue
-        if not isinstance(declarations,list):
-            if diagnostics is not None:diagnostics.append(dict(call_id=row['call_id'],code='declared_candidate_mapping_invalid'))
-            continue
-        for candidate in declarations:
-            metrics=declared.get('metrics');outputs=row.get('outputs')
-            valid=(isinstance(candidate,dict) and isinstance(candidate.get('artifact'),str)
-                and isinstance(metrics,list) and isinstance(outputs,list))
-            matching_outputs=[item for item in outputs if isinstance(item,dict) and isinstance(item.get('name'),str)
-                and 'artifacts/'+item['name']==candidate['artifact']] if valid else []
-            declared_outputs=declared.get('outputs')
-            valid=(valid and isinstance(declared_outputs,list) and len(matching_outputs)==1
-                and sum(isinstance(item,dict) and item.get('path',)==candidate['artifact'] for item in declared_outputs)==1
-                and sum(isinstance(item,dict) and item.get('artifact')==candidate['artifact'] for item in declarations)==1)
-            if not valid:
+        if not isinstance(declared,dict):declared = {}
+        outputs = row.get('outputs')
+        metrics = declared.get('metrics') if isinstance(declared.get('metrics'), list) else []
+        static_metrics = {item.get('name') for item in declared.get('metric_sources', [])
+            if isinstance(item, dict) and item.get('source') == 'cli_declared'}
+        metrics = [item for item in metrics if not isinstance(item, dict) or item.get('name') not in static_metrics]
+        seen_artifacts = set()
+        if declared.get('status') == 'available':
+            decl_list = declared.get('candidates', [])
+            if not isinstance(decl_list,list):
                 if diagnostics is not None:diagnostics.append(dict(call_id=row['call_id'],code='declared_candidate_mapping_invalid'))
+            else:
+                for candidate in decl_list:
+                    valid=(isinstance(candidate,dict) and isinstance(candidate.get('artifact'),str)
+                        and isinstance(declared.get('metrics'),list) and isinstance(outputs,list))
+                    matching_outputs=[item for item in outputs if isinstance(item,dict) and isinstance(item.get('name'),str)
+                        and 'artifacts/'+item['name']==candidate['artifact']] if valid else []
+                    declared_outputs=declared.get('outputs')
+                    valid=(valid and isinstance(declared_outputs,list) and len(matching_outputs)==1
+                        and sum(isinstance(item,dict) and item.get('path',)==candidate['artifact'] for item in declared_outputs)==1
+                        and sum(isinstance(item,dict) and item.get('artifact')==candidate['artifact'] for item in decl_list)==1)
+                    if not valid:
+                        if diagnostics is not None:diagnostics.append(dict(call_id=row['call_id'],code='declared_candidate_mapping_invalid'))
+                        continue
+                    matching_metrics=[item for item in metrics if isinstance(item,dict)
+                        and isinstance(candidate.get('metric'),str) and item.get('name')==candidate['metric']]
+                    metric=matching_metrics[0] if len(matching_metrics)==1 else {}
+                    value=metric.get('value')
+                    try:finite=type(value) in (int,float) and math.isfinite(value)
+                    except OverflowError:finite=False
+                    if not finite:
+                        metric={};value=None
+                        if 'metric' in candidate and diagnostics is not None:
+                            diagnostics.append(dict(call_id=row['call_id'],code='declared_candidate_metric_unknown'))
+                    artifact=matching_outputs[0]
+                    seen_artifacts.add(candidate['artifact'])
+                    result.append(dict(id=identity(row, candidate), label=candidate.get('label'), implementation=None,
+                        evaluation_key=metric.get('evaluation_key'), metric=value, direction=metric.get('direction'), status='ok',
+                        evidence=[row['completed'], artifact]))
+        extra_decls = sidecar_declarations(row)
+        for candidate in extra_decls:
+            valid = isinstance(candidate, dict) and isinstance(candidate.get('artifact'), str) and isinstance(outputs, list)
+            matching_outputs = [item for item in outputs if isinstance(item, dict) and isinstance(item.get('name'), str)
+                and 'artifacts/' + item['name'] == candidate['artifact']] if valid else []
+            valid = (valid and len(matching_outputs) == 1 and candidate['artifact'] not in seen_artifacts
+                and sum(isinstance(item, dict) and item.get('artifact') == candidate['artifact'] for item in extra_decls) == 1)
+            if not valid:
+                if diagnostics is not None:diagnostics.append(dict(call_id=row['call_id'], code='declared_candidate_mapping_invalid'))
                 continue
-            matching_metrics=[item for item in metrics if isinstance(item,dict)
-                and isinstance(candidate.get('metric'),str) and item.get('name')==candidate['metric']]
-            metric=matching_metrics[0] if len(matching_metrics)==1 else {}
-            value=metric.get('value')
-            try:finite=type(value) in (int,float) and math.isfinite(value)
-            except OverflowError:finite=False
+            matching_metrics = [item for item in metrics if isinstance(item, dict)
+                and isinstance(candidate.get('metric'), str) and item.get('name') == candidate['metric']]
+            metric = matching_metrics[0] if len(matching_metrics) == 1 else {}
+            value = metric.get('value')
+            try:finite = type(value) in (int, float) and math.isfinite(value)
+            except OverflowError:finite = False
             if not finite:
-                metric={};value=None
+                metric = {};value = None
                 if 'metric' in candidate and diagnostics is not None:
-                    diagnostics.append(dict(call_id=row['call_id'],code='declared_candidate_metric_unknown'))
-            artifact=matching_outputs[0]
+                    diagnostics.append(dict(call_id=row['call_id'], code='declared_candidate_metric_unknown'))
+            artifact = matching_outputs[0]
+            seen_artifacts.add(candidate['artifact'])
             result.append(dict(id=identity(row, candidate), label=candidate.get('label'), implementation=None,
                 evaluation_key=metric.get('evaluation_key'), metric=value, direction=metric.get('direction'), status='ok',
                 evidence=[row['completed'], artifact]))
@@ -119,9 +173,18 @@ def source_from_originals(row, declaration, candidate_id, accepted, completed, *
     selected_name=declaration['artifact'].removeprefix('artifacts/')
     for item in row['outputs']:
         if item['name']==selected_name:objects['outputs/' + item['name']] = proof(item)
-    completed_declarations=completed['result']['candidates']
-    if sum(item==declaration for item in completed_declarations)!=1:
+    completed_declarations = (completed.get('result') or {}).get('candidates', []) if isinstance(completed.get('result'), dict) else []
+    sidecar_list = sidecar_declarations(row)
+    all_declarations = [*(completed_declarations if isinstance(completed_declarations, list) else []), *sidecar_list]
+    if sum(item == declaration for item in all_declarations) != 1:
         raise ValueError('Managed candidate differs from completed result')
+    registrations = [item for item in row.get('candidate_registrations', [])
+        if item.get('declaration') == declaration]
+    registration = None
+    if registrations:
+        if len(registrations) != 1 or not isinstance(registrations[0].get('proof'), dict):
+            raise ValueError('Managed candidate registration original unavailable')
+        registration = proof(registrations[0]['proof'])
     objects['artifact'] = objects['outputs/' + declaration['artifact'].removeprefix('artifacts/')]
     replay = {}
     entry = accepted.get('entry', accepted.get('code_version', {}).get('entry'))
@@ -131,10 +194,13 @@ def source_from_originals(row, declaration, candidate_id, accepted, completed, *
     elif 'command' in accepted and 'script_index' in accepted:
         replay['arguments'] = accepted['command'][accepted['script_index'] + 1:]
     return dict(candidate_id=candidate_id, status='audit_pending',
+        **(dict(registration=registration) if registration is not None else {}),
         ledger=proof(row['completed']), objects=objects,
         context=dict(kind='managed_local_result', call_id=row['call_id'],
             **(dict(replay=replay) if replay else {}),
             **(dict(source_code_version=dict(accepted['code_version']),
                 accepted={key:row['accepted'][key] for key in ('path','size_bytes')}) if 'code_version' in accepted else {}),
-            candidate=declaration, metrics=completed['result']['metrics'],
+            candidate=declaration, metrics=(completed.get('result') or {}).get('metrics', []),
+            **(dict(metric_sources=completed['result']['metric_sources'])
+                if isinstance(completed.get('result'), dict) and 'metric_sources' in completed['result'] else {}),
             limitation='Declared public measurements; scientific validity and target optimality are not qualified.'))

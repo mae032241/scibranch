@@ -195,3 +195,23 @@ def test_declared_in_instance_host_key_is_excluded_and_undeclared_key_remains_ga
     changed = fork_sources.inspect_source(root, 2)
     assert changed['blocked_reasons'] == []
     assert not any(row['path'] == 'undeclared-operator-key' for row in changed['entries'])
+
+
+def test_candidate_registration_control_survives_fork_and_parent_removal(tmp_path):
+    from scidiscovery.research_loop import generic_results, history
+    root=completed_source(tmp_path)
+    path=root/'host-recovery/custom/candidate-registration.json'
+    declaration=dict(artifact='artifacts/model.bin',label='Explicit retained candidate')
+    row=dict(call_id='registered-call',scope=dict(step=1))
+    document=dict(version=1,sequence=1,call_id=row['call_id'],scope=row['scope'],declaration=declaration)
+    c.write(path,document)
+    path.chmod(0o400)
+    proof=history._managed_proof(root,path,dict(path=str(path),size_bytes=path.stat().st_size))
+    row['candidate_registrations']=[dict(sequence=1,declaration=declaration,proof=proof)]
+    closure=fork_sources._Closure()
+    closure.call(originals.node(root,2),row)
+    source=_copy_closure(root,closure,tmp_path/'child')
+    shutil.rmtree(root)
+    retained=originals.resolve_ref(source,proof)
+    assert c.read(retained)==document
+    generic_results.validate_registration(c.read(retained),row,row['candidate_registrations'][0])

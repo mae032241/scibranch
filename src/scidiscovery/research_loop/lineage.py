@@ -266,12 +266,12 @@ def authored_excerpt(payload):
 _MEMORY_UNPRODUCED=object()
 
 
-def retained_research_memory(prior, job, payload, *, node_path, memory_facts):
+def retained_research_memory(prior, job, payload, *, node_path, memory_facts, memo_page=None):
     from . import research_memory
     return research_memory.retain(prior,job,payload,
         source=dict(source_step=job['step'],source_role=job['role'],
-            science='inputs/history/'+node_path+'/science.json',
-            original='inputs/history/'+node_path+'/scientific-original.json'),facts=memory_facts)
+            science='inputs/history/'+node_path+'/'+(memo_page or 'science.json'),
+            original='inputs/history/'+node_path+'/'+(memo_page or 'scientific-original.json')),facts=memory_facts)
 
 
 def research_navigation(prior, job, payload, *, node_path, memory_facts=None,

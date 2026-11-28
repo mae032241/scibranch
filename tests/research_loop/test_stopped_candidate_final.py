@@ -19,7 +19,7 @@ from scidiscovery.research_loop.local_experiments import artifact_directory
 
 
 def stopped_candidate(tmp_path, monkeypatch, *, fault=None, action='deliver', required_audit=False,
-        stopped_attempt=None, followup=None, followup_observer=None):
+        stopped_attempt=None, followup=None, followup_observer=None, posthoc=False):
     """Produce real local calls and a W with no scientific output.
 
     The local callback is the existing explicit trusted fixture seam. It does
@@ -69,7 +69,7 @@ def stopped_candidate(tmp_path, monkeypatch, *, fault=None, action='deliver', re
     script = work / 'code/run.py'
     script.parent.mkdir(parents=True)
     declared = declaration()
-    if fault == 'undeclared':
+    if fault == 'undeclared' or posthoc:
         declared.pop('candidates')
     script.write_text('import json,pathlib\n'
         'pathlib.Path("artifacts").mkdir(exist_ok=True)\n'
@@ -147,6 +147,13 @@ def stopped_candidate(tmp_path, monkeypatch, *, fault=None, action='deliver', re
     finally:
         bridge._LOCAL_LAUNCH.reset(token)
     call = e.Records(config).directory(result['call_id'])
+    if posthoc:
+        before={path:path.read_bytes() for path in
+            (call/'accepted.json',call/'completed.json',call/'execution-observation.json')}
+        assert e.main(['--config',str(work/'work/experiment-config.json'),'register',
+            '--call-id','C001','--artifact','artifacts/model.bin','--label','Post-hoc retained candidate',
+            '--metric',declared['metrics'][0]['name']])==0
+        assert all(path.read_bytes()==raw for path,raw in before.items())
     assert result['status'] == 'known_success', json.dumps(dict(result=result,
         stderr=(call / 'stderr.raw').read_text() if (call / 'stderr.raw').is_file() else 'missing'), indent=2)
     artifact = Path(next(row['path'] for row in result['outputs'] if row['name'] == 'model.bin'))
@@ -231,7 +238,7 @@ def stopped_candidate(tmp_path, monkeypatch, *, fault=None, action='deliver', re
             assert final.get('stopped_candidates', {}).get('candidates', []) == []
             assert final.get('delivery_sources', {}).get('items', []) == []
         chosen_action = action if candidate is not None else 'finish'
-        recommendation = selected_reference if candidate is not None and chosen_action == 'deliver' else None
+        recommendation = ('C001' if posthoc else selected_reference) if candidate is not None and chosen_action == 'deliver' else None
         publish(root, final, action=chosen_action, recommendation=recommendation)
         if candidate is not None:
             # Use the real namespace producer to resolve both public locators.
@@ -271,6 +278,23 @@ def fixture_transport(monkeypatch, target, expected):
         return dict(operation_id=request['operation_id'], candidate_id=request['candidate_id'],
             artifact_ref=request['artifact_ref'], status='confirmed', note='deterministic_fixture_transport')
     monkeypatch.setattr(delivery, '_call', exact_leaf)
+
+
+@pytest.mark.process_e2e
+def test_final_a_delivers_posthoc_registered_stopped_original_via_short_reference(
+        tmp_path,monkeypatch,execution_registry):
+    root,record,call,target,launches,artifact=stopped_candidate(tmp_path,monkeypatch,posthoc=True)
+    registration,=e.call_registrations(call,call_id=call.name,scope=c.read(call/'accepted.json')['scope'])
+    raw=registration['path'].read_bytes()
+    fixture_transport(monkeypatch,target,b'exact completed experiment candidate')
+    result=controller.run(root)
+    assert result['status']=='delivery_confirmed',json.dumps(result,indent=2)
+    final=c.read_job(root/'jobs/002.json')
+    source=final['stopped_candidates']['items'][0]
+    assert Path(source['registration']['path']).samefile(registration['path'])
+    assert c.validate(c.workspace(root,2))['candidate_recommendation']==source['candidate_id']
+    assert launches==[2] and not (record/'result-identity.json').exists()
+    assert registration['path'].read_bytes()==raw
 
 
 @pytest.mark.process_e2e

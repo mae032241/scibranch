@@ -602,6 +602,10 @@ class _Closure:
             proof = row.get(name)
             if proof is not None:
                 values[name]=self.control(source, proof)
+        for registration in row.get('candidate_registrations', []):
+            from . import generic_results
+            document = self.control(source, registration['proof'])
+            generic_results.validate_registration(document, row, registration)
         required=[]
         if 'accepted' in values and 'completed' in values:
             from . import experiments

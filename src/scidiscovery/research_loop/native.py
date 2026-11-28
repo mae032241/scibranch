@@ -438,15 +438,21 @@ def _execution_request_binding(job, intent, interface, command, launcher, tool, 
         optional=container.get('optional_result')
         if (isinstance(optional,dict) and optional.get('path')=='artifacts/result.json'
                 and optional.get('protocol')==interface['result_protocol']==LOCAL_RESULT_PROTOCOL):
-            facts.append('Optionally write artifacts/result.json to declare metrics, outputs and candidates. '
-                'To edit or reuse a public container file, copy it to artifacts/<name>. A file-only declaration is '
-                '{"version":1,"metrics":[],"outputs":[{"path":"artifacts/<name>"}]}. '
-                'For local-result-v1 managed delivery, declare the exact retained deliverable in both outputs and candidates: '
-                '{"version":1,"metrics":[],"outputs":[{"path":"artifacts/<name>"}],'
-                '"candidates":[{"artifact":"artifacts/<name>"}]}. Listing an output alone does not register a candidate. '
-                'After collection, copy <name> from output_dir into code/ with cp --no-preserve=mode. '
+            facts.append('Pass `--register artifacts/<name>` (optional `--candidate-label`, `--metric k=v`) on `exp run` '
+                'to retain and register a delivery candidate, `--retain artifacts/<name>` for an output only, or '
+                '`exp register --call-id <id_or_C001> --artifact artifacts/<name>` after a completed call; '
+                '`artifacts/result.json` also remains accepted. Listing an output alone does not register a candidate. '
+                '`--metric k=v` records a static caller declaration; write observed measurements from execution to result.json. '
+                'Use `exp fetch --source <path> --to code/<name>` to import a public container file into writable code/. '
                 'Keep whole files out of stdout. For inspection, print only relevant symbols, line numbers or short excerpts.')
         if facts:binding['task_container']=' '.join(facts)
+        if (interface.get('executor')=='local_execution:command'
+                and interface.get('result_protocol')==LOCAL_RESULT_PROTOCOL):
+            binding['result_declarations']=('Use `--retain artifacts/<name>` for retained output or '
+                '`--register artifacts/<name>` to register a candidate; standalone Local calls require '
+                '`--experiment-dir` containing the script. Use `exp register --call-id <id_or_C001> '
+                '--artifact artifacts/<name>` to register an already retained successful output without rerunning. '
+                '`--metric k=v` records a static caller declaration; execution supplies observed measurements in artifacts/result.json.')
     if tool is not None:binding['blocking_tool']=tool
     if launcher is not None:
         from .shared_input_views import EXPERIMENT_BIN
@@ -765,21 +771,21 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
                 if refs:
                     prompt+=(' Frozen mechanism choices: '
                         +json.dumps(dict(refs=refs,omitted_count=active_count-len(refs)),ensure_ascii=False,separators=(',',':'))
-                        +'. Choose an exact ref with `exp run --script code/<entry> --mechanism <mechanism_ref>`; '
-                        'execution checks its current state. Register a new mechanism, revise a mechanism or experiment '
-                        'question, or merge mechanisms via work/research.json; `exp help run` gives the JSON format. '
-                        'Then run `exp run --script code/<entry> --research work/research.json`.')
+                        +'. Choose an exact ref with `exp run --script code/<entry> --mechanism <mechanism_ref>` '
+                        '(add `--question ... --criterion ...` to update its experiment question); '
+                        'execution checks its current state. Register a new mechanism in one line with '
+                        '`exp run --script code/<entry> --declare <name> --question "<question>" [--criterion "<criterion>"]`, '
+                        'or use the one-line --revise/--merge/--resume flags (`exp help run`). '
+                        'Retire without execution using `exp research-declare --retire <mechanism_ref>`. '
+                        'Structured declarations use `exp run --script code/<entry> --research work/research.json`.')
                 else:
-                    ref=f'w{job["step"]:03d}.baseline'
-                    example=dict(declarations=[dict(action='declare',mechanism_ref=ref,question='<mechanism question>')],
-                        mechanism_ref=ref,experiment_question=dict(question='<what to learn>',change_criterion='<what changes your next step>'))
                     prompt+=(' Reuse an existing active mechanism with '
                         '`exp run --script code/<entry> --mechanism <mechanism_ref>`. '
-                        'For a new mechanism, write work/research.json and run '
-                        '`exp run --script code/<entry> --research work/research.json`. Example JSON: '
-                        +json.dumps(example,separators=(',',':'))
-                        +' To change only the experiment question, pass --research with the same '
-                        'mechanism_ref and experiment_question.')
+                        'For a new mechanism, declare and run in one line: '
+                        '`exp run --script code/<entry> --declare baseline --question "<what to learn>" '
+                        '[--criterion "<what changes your next step>"]`. '
+                        'For revise/merge/retire or structured declarations, use `exp help run` or '
+                        '`exp research-declare`; JSON files use `--research work/research.json`.')
             if bounded_client and not same_context:
                 if combined_shell:
                     prompt+=(' When the edit and check are known, use one non-login shell call to edit, submit and review. '

@@ -125,6 +125,8 @@ def acquire(root, job, *, chain, context=None):
             source = generic_results.source_from_originals(row, declaration,
                 candidate['id'], accepted, completed, original_root=str(root))
             source['ledger'] = _absolute(root, source['ledger'])
+            if 'registration' in source:
+                source['registration'] = _absolute(root, source['registration'])
             source['objects'] = {name: _absolute(root, proof)
                 for name, proof in source['objects'].items()}
             if source['context'].get('source_code_version') is not None:
@@ -182,6 +184,8 @@ def validate(root, bundle, *, job=None):
             raise ValueError('Stopped candidate differs from its exact original declaration')
         proofs = [source.get('ledger'), source.get('artifact_origin'),
             *source.get('objects', {}).values()]
+        if 'registration' in source:
+            proofs.append(source['registration'])
         result_proof = bundle.get('scientific_results', {}).get(candidate['call_id'])
         if result_proof is not None:
             proofs.append(result_proof)
@@ -205,6 +209,8 @@ def verify_originals(root, bundle, *, candidate_id=None, job=None, context=None)
         raise ValueError('Stopped candidate is outside the frozen final task')
     for source in items:
         proofs.extend([source['ledger'], source['artifact_origin'], *source['objects'].values()])
+        if 'registration' in source:
+            proofs.append(source['registration'])
         result_proof = bundle.get('scientific_results', {}).get(source['context']['call_id'])
         if result_proof is not None:
             proofs.append(result_proof)

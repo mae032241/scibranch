@@ -169,11 +169,8 @@ def test_execution_guidance_binds_real_launcher_and_supported_blocking_tool(back
         assert receipt_guidance not in execution_text
     assert 'original-call-id' not in prompt
     assert 'wait 10-30 seconds' not in prompt
-    example,_=json.JSONDecoder().raw_decode(prompt.split('Example JSON: ',1)[1])
-    ref=example['mechanism_ref']
-    assert example['declarations']==[dict(action='declare',mechanism_ref=ref,question='<mechanism question>')]
-    assert set(example['experiment_question'])=={'question','change_criterion'}
-    assert prompt.count('"declarations"')==1
+    assert '--declare baseline --question' in prompt
+    assert '--register artifacts/<name>' not in prompt
     assert '--research work/research.json' in prompt and '--mechanism <mechanism_ref>' in prompt
     assert prompt.index('Reuse an existing active mechanism')<prompt.index('For a new mechanism')
 
@@ -194,8 +191,9 @@ def test_fresh_worker_with_bound_seed_offers_exact_choices_without_registration_
     assert '--mechanism <mechanism_ref>' in prompt
     assert '--mechanism w001.control' not in prompt and '--mechanism w003.alternative' not in prompt
     assert 'Example JSON' not in prompt and 'w005.baseline' not in prompt
-    assert 'Register a new mechanism' in prompt and 'revise a mechanism or experiment question' in prompt
-    assert prompt.count('exp help run')==1 and 'merge mechanisms' in prompt
+    assert 'Register a new mechanism in one line' in prompt and '--declare <name> --question' in prompt
+    assert prompt.count('exp help run')==1 and '--revise/--merge/--resume' in prompt
+    assert 'exp research-declare --retire' in prompt
     assert '"declarations"' not in prompt and '"predecessors"' not in prompt
     assert '--research work/research.json' in prompt
     assert 'w002.retired' not in prompt
@@ -208,8 +206,8 @@ def test_fresh_worker_with_only_retired_seed_keeps_new_mechanism_template():
         instruction_transport='prompt',**_managed(5))
     assert 'Frozen mechanism choices' not in prompt
     assert 'w001.old' not in prompt
-    example,_=json.JSONDecoder().raw_decode(prompt.split('Example JSON: ',1)[1])
-    assert example['declarations']==[dict(action='declare',mechanism_ref='w005.baseline',question='<mechanism question>')]
+    assert '--declare baseline --question' in prompt
+    assert '--register artifacts/<name>' not in prompt
 
 
 def test_fresh_mechanism_choices_match_initial_breadth_and_seed_overrides():
@@ -842,13 +840,12 @@ def test_worker_task_container_facts_follow_delivered_execution_binding(backend_
         binding,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
         assert binding['task_container']==('Each call runs in its own scratch directory outside /app. '
             'The complete frozen code/ directory, including sibling files, is available. '
-            'Optionally write artifacts/result.json to declare metrics, outputs and candidates. '
-            'To edit or reuse a public container file, copy it to artifacts/<name>. A file-only declaration is '
-            '{"version":1,"metrics":[],"outputs":[{"path":"artifacts/<name>"}]}. '
-            'For local-result-v1 managed delivery, declare the exact retained deliverable in both outputs and candidates: '
-            '{"version":1,"metrics":[],"outputs":[{"path":"artifacts/<name>"}],'
-            '"candidates":[{"artifact":"artifacts/<name>"}]}. Listing an output alone does not register a candidate. '
-            'After collection, copy <name> from output_dir into code/ with cp --no-preserve=mode. '
+            'Pass `--register artifacts/<name>` (optional `--candidate-label`, `--metric k=v`) on `exp run` '
+            'to retain and register a delivery candidate, `--retain artifacts/<name>` for an output only, or '
+            '`exp register --call-id <id_or_C001> --artifact artifacts/<name>` after a completed call; '
+            '`artifacts/result.json` also remains accepted. Listing an output alone does not register a candidate. '
+            '`--metric k=v` records a static caller declaration; write observed measurements from execution to result.json. '
+            'Use `exp fetch --source <path> --to code/<name>` to import a public container file into writable code/. '
             'Keep whole files out of stdout. For inspection, print only relevant symbols, line numbers or short excerpts.')
         assert binding==native._execution_request_binding(job,intent,managed['execution_interface'],
             managed['managed_command'],managed['managed_launcher'],managed['managed_tool'])
