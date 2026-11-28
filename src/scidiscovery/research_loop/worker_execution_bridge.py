@@ -541,7 +541,15 @@ def _verify_calls(config, calls, *, arguments=None, response=None, notes=(), rec
         from . import experiment_client, contracts as c
         root=experiment_client.root_for_configuration(config,allow_standalone=True)
         work=c.workspace(root,config['scope']['step']) if root is not None else None
-        purpose.call_id=e.resolve_call_id(e.Records(config),purpose.call_id)
+        requested=purpose.call_id.strip()
+        recorded=result.get('call_id')
+        if (isinstance(recorded,str) and e.ID.fullmatch(recorded) and recorded not in {'.','..'}
+                and (requested==recorded or re.fullmatch(r'C\d{1,6}',requested) is not None)):
+            purpose.call_id=recorded
+        elif re.fullmatch(r'C\d{1,6}',requested) is not None and len(calls)==1 and isinstance(calls[0].get('call_id'),str):
+            purpose.call_id=calls[0]['call_id']
+        else:
+            purpose.call_id=e.resolve_call_id(e.Records(config),purpose.call_id)
         if not any(call.get('call_id')==purpose.call_id for call in calls):
             raise e.IntegrityError('Cached collection lost its exact original call acknowledgement')
     fields=('path','size_bytes','file_stat')

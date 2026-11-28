@@ -856,3 +856,42 @@ def test_memo_call_output_handle_rejects_missing_ambiguous_or_escaping_output(tm
     with pytest.raises(e.CallerError):
         e.publish_memo(config, kind='finding', text='Do not save an unresolved handle', refs=[reference])
     assert e.load_memos(config['record_dir'], scope=config['scope']) == []
+
+
+def test_memo_resolves_stdout_probe_log_and_rejects_candidate_or_unrecognized_refs(tmp_path):
+    _, config, _ = _w_config(tmp_path)
+    call = Path(config['record_dir']) / 'calls/0001-probe'
+    call.mkdir(parents=True)
+    (call / 'completed.json').write_text(json.dumps(dict(outputs=[])))
+    (call / 'execution-observation.json').write_text(json.dumps(dict(
+        scientific_outputs=[dict(name='execution-logs/stdout.txt'), dict(name='execution-logs/stderr.txt')])))
+    recorded = e.publish_memo(config, kind='negative', text='Coarse probe diverged',
+        applicability='coarse mesh', refs=['C001'])
+    assert recorded['refs'] == ['work/retained-experiments/0001-probe/outputs/execution-logs/stdout.txt']
+    explicit = e.publish_memo(config, kind='finding', text='Stderr trace',
+        refs=['C001/execution-logs/stderr.txt'])
+    assert explicit['refs'] == ['work/retained-experiments/0001-probe/outputs/execution-logs/stderr.txt']
+    for bad_ref in ('W001-C001', 'W001-C001/artifacts/model.bin', 'local-001-call-001', 'nonexistent.txt'):
+        with pytest.raises(e.CallerError):
+            e.publish_memo(config, kind='finding', text='Bad ref', refs=[bad_ref])
+    assert len(e.load_memos(config['record_dir'], scope=config['scope'])) == 2
+
+
+def test_memo_delta_bounds_carried_non_negative_clues():
+    from scidiscovery.research_loop import research_memory
+    prior_clues = [
+        dict(observed_fact=f'fact-{i}', evidence=[dict(ref='inputs/history/nodes/g/001/artifacts/a.txt',
+            relation='supports', note='n')], source=dict(original='inputs/history/nodes/g/001/memo-memory.json', pointer=f'/research_memory/clues/{i}'))
+        for i in range(research_memory.MAX_MERGED_CLUES + 5)
+    ]
+    previous = dict(source=dict(source_step=1, source_role='W', science='s', original='o'),
+        question='Keep me', candidates=[], clues=prior_clues)
+    result = dict(source=dict(source_step=2, source_role='W', science='s2', original='o2'),
+        question='', candidates=[], clues=[
+            dict(observed_fact='newest-fact', evidence=[dict(ref='inputs/history/nodes/g/002/artifacts/b.txt',
+                relation='supports', note='n')], source=dict(original='inputs/history/nodes/g/002/memo-memory.json', pointer='/research_memory/clues/0'))
+        ])
+    research_memory._merge_memo_delta(previous, result)
+    assert len(result['clues']) == research_memory.MAX_MERGED_CLUES
+    assert result['clues'][-1]['observed_fact'] == 'newest-fact'
+    assert result['question'] == 'Keep me'

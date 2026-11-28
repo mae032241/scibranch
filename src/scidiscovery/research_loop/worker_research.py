@@ -196,7 +196,7 @@ def identity_instructions(scope):
         ' followed by an ASCII letter, then only ASCII letters, digits, underscore or hyphen; '
         'for example '+prefix+'m1 or '+prefix+'control_test. '
         'Reuse an existing exact ID for revise/retire/resume; merge requires explicit exact predecessors. '
-        'IDs and predecessors are never filled in or renamed for you.')
+        'JSON files never fill in or rename IDs or predecessors; CLI --declare/--merge auto-prefixes short names.')
 
 
 def evolve(state, declared, *, scope, original_ref):

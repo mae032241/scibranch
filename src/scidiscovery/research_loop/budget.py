@@ -3057,7 +3057,7 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
             author=author,final_return=final_return is not None,
             wall_deadline=wall_worker,used=used,target=target,
             delivery_rework_closed=(delivery_review.scope(job)=='delivery_review'
-                and delivery_review.rework_reason(job,seconds_remaining=shared_seconds) is not None))
+                and delivery_review.rework_reason(job,seconds_remaining=shared_seconds)=='delivery_review_rework_window'))
         if notice is not None:notices[dimension]=notice
     progress_notice=budget_notice.worker_progress_notice(job,intent,active_seconds=duration,
         target_seconds=targets['max_seconds'] if targets else None,

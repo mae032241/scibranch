@@ -9,7 +9,7 @@ FROZEN_TASK_SETTINGS = (
     'portfolio_policy', 'worker_fragment_policy', 'candidate_nomination_policy', 'candidate_audit_policy',
     'selection_policy', 'decision_contract_version', 'handoff_authority_version', 'lineage_projection_version',
     'selection_protocol', 'node_budget_mode', 'experiment_mode', 'allow_early_receipt', 'execution_config', 'history_observer',
-    'delivery_policy', 'resume_policy', 'model', 'reasoning_effort', 'service_tier', 'role_profiles',
+    'delivery_policy', 'delivery_review_policy', 'resume_policy', 'model', 'reasoning_effort', 'service_tier', 'role_profiles',
     'native_backend', 'native_options', 'native_launcher_argv', 'max_output_item_bytes', 'max_output_total_bytes',
     'final_a_completion_policy', 'live_feedback_version', 'experiment_interface_version',
     'managed_admission_version', 'worker_view_version', 'storage_policy',

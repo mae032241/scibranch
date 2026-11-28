@@ -418,7 +418,7 @@ def _prepare(plan, request, transaction, *, _on_created=None):
         if adapter is not None:
             adapter['inputs'] = [dict(label=row['label'], path=row.get('invoked_path', row['path']))
                 for row in selected_settings['delivery_policy']['adapter']['inputs']]
-    for field in ('correction_policy', 'node_budget_policy', 'delivery_policy', 'resume_policy',
+    for field in ('correction_policy', 'node_budget_policy', 'delivery_policy', 'delivery_review_policy', 'resume_policy',
                   'portfolio_policy', 'worker_fragment_policy', 'role_budget_policy', 'selection_policy',
                   'role_profiles', 'history_observer'):
         if selected_settings.get(field) is None:

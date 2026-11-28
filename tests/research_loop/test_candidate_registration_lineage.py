@@ -166,3 +166,50 @@ def test_cli_declared_metric_is_not_projected_as_candidate_measurement():
             outputs=[dict(path='artifacts/model.bin')],candidates=[declaration])))
     candidate,=generic_results.candidates([row])
     assert candidate['metric'] is None and candidate['evaluation_key'] is None
+
+
+def test_is_available_returns_false_on_ambiguous_short_handle_and_stopped_conflict(tmp_path, monkeypatch):
+    from scidiscovery.research_loop import accepted_budget, accepted_prefix, accepted_search, candidate_refs
+    from test_scientific_guidance import prepare
+    from test_history_handoff import finish
+
+    root = prepare(tmp_path, None, research_strategy_version=3)
+    finish(root, 1, 'W', [], files={'a.bin': 'a'})
+    prefix = accepted_prefix.current(root)
+    accepted_prefix._publish_candidate_alias(root, prefix, 'W001-C001/artifacts/a.bin', 'local-001-c1-001', first_step=1)
+    accepted_prefix._publish_candidate_alias(root, prefix, 'W002-C001/artifacts/b.bin', 'local-002-c2-001', first_step=1)
+    accepted_prefix._publish_candidate_alias(root, prefix, 'W001-C003/artifacts/a.bin', 'local-001-c3-001', first_step=1)
+    rows = {
+        accepted_search.key('candidate', 'local-001-c1-001'): dict(first_step=1, origin_identity=prefix['branch'],
+            public_reference='W001-C001/artifacts/a.bin', observation=dict(id='local-001-c1-001')),
+        accepted_search.key('candidate', 'local-002-c2-001'): dict(first_step=1, origin_identity=prefix['branch'],
+            public_reference='W002-C001/artifacts/b.bin', observation=dict(id='local-002-c2-001')),
+        accepted_search.key('candidate', 'local-001-c3-001'): dict(first_step=1, origin_identity=prefix['branch'],
+            public_reference='W001-C003/artifacts/a.bin', observation=dict(id='local-001-c3-001')),
+    }
+    monkeypatch.setattr(accepted_budget, 'search_row', lambda r, name, **kw: rows.get(name))
+    job = dict(step=2, role='A', worker_view_version=1, history=dict(prefix=prefix))
+    # Two accepted producers share C001 -> must return False, never raise UnresolvedCandidateReference
+    assert candidate_refs.is_available(root, job, 'C001') is False
+    # Single accepted producer W001-C003 vs conflicting stopped candidate W004-C003 -> must return False
+    assert candidate_refs.is_available(root, job, 'C003') is True
+    job_stopped = dict(job, stopped_candidates=dict(candidates=[
+        dict(candidate_id='local-004-c3-001', reference='W004-C003/artifacts/b.bin')]))
+    assert candidate_refs.is_available(root, job_stopped, 'C003') is False
+    assert candidate_refs.is_available(root, job_stopped, 'W004-C003/artifacts/b.bin') is True
+
+
+def test_candidate_view_projects_candidate_ids_to_public_references(tmp_path):
+    from test_scientific_guidance import prepare
+    from scidiscovery.research_loop import experiment_client, protocol
+
+    root = prepare(tmp_path, None, research_strategy_version=3)
+    job = c.build_job(root, 1, 'W', [])
+    records = experiment_client._record_directory_from_facts(root, 1, job)
+    config = dict(record_dir=str(records), scope=protocol.stage_scope(root, job))
+    viewed = experiments._candidate_view(
+        config,
+        dict(candidate_ids=['local-001-call1-001']),
+        candidate_references={'local-001-call1-001': 'W001-C001/artifacts/model.bin'},
+    )
+    assert viewed['candidate_ids'] == ['W001-C001/artifacts/model.bin']

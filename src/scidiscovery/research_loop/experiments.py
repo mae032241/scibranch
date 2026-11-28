@@ -787,6 +787,9 @@ def _candidate_view(config, value, *, candidate_references=None):
         result=dict(item)
         for key in ('candidate_id','parent_candidate'):
             if key in result:result[key]=public(result[key])
+        if isinstance(result.get('candidate_ids'),list):
+            result['candidate_ids']=[public(identity) if isinstance(identity,str) else identity
+                for identity in result['candidate_ids']]
         if isinstance(result.get('parent'),dict):
             result['parent']=dict(result['parent'])
             if 'candidate_id' in result['parent']:
@@ -795,6 +798,25 @@ def _candidate_view(config, value, *, candidate_references=None):
     result=row(value)
     if isinstance(result.get('calls'),list):result['calls']=[row(item) for item in result['calls']]
     return result
+
+
+def _current_call_candidate_references(config, accepted, completed, *, registrations=None):
+    """Map current-step local-result-v1 candidate IDs to readable scientific references."""
+    if accepted is None or not isinstance(completed, dict):return {}
+    from . import generic_results
+    if generic_results.protocol(accepted.get('interface', {})) != LOCAL_RESULT_PROTOCOL:return {}
+    call_id = accepted['call_id']
+    step = accepted['scope']['step']
+    calls = [path.name for path in Records(config).calls()]
+    if call_id not in calls:return {}
+    ordinal = calls.index(call_id) + 1
+    row = dict(call_id=call_id, scope=accepted['scope'], result_protocol=LOCAL_RESULT_PROTOCOL,
+        execution=dict(result=completed.get('result')), candidate_registrations=registrations or [])
+    mapping = {}
+    for item in generic_results.declarations(row):
+        if isinstance(item, dict) and isinstance(item.get('artifact'), str):
+            mapping[generic_results.identity(row, item)] = f'W{step:03d}-C{ordinal:03d}/{item["artifact"]}'
+    return mapping
 
 
 def _scientific_projection_directory(config):
@@ -3120,6 +3142,11 @@ def publish_registration(config, *, call_id, artifact, label=None, metric=None):
     with records.lease():
         call_ids=[path.name for path in records.calls()]
         resolved_id=resolve_call_reference(call_id,call_ids)
+        if resolved_id not in call_ids:
+            raise CallerError(
+                'register requires an original call record addressable by the current W task. '
+                'Pass C001 or an exact call_id recorded in this task.',
+                error='call_outside_current_task')
         accepted = records.accepted(resolved_id)
         directory = records.directory(resolved_id)
         if generic_results.protocol(accepted['interface']) != LOCAL_RESULT_PROTOCOL:
@@ -3204,6 +3231,40 @@ def publish_registration(config, *, call_id, artifact, label=None, metric=None):
 _MEMO_KINDS = frozenset({'finding', 'negative', 'open', 'next'})
 
 
+_MEMO_REF_PREFIXES = (
+    'artifacts/',
+    'experiments/',
+    'inputs/',
+    'work/retained-experiments/',
+    'work/execution-results/research-notes/',
+)
+
+
+def _call_output_names(call_dir):
+    """Collect retained scientific outputs (including execution logs) for one completed call."""
+    observation_path = call_dir / 'execution-observation.json'
+    completed_path = call_dir / 'completed.json'
+    if not observation_path.exists() and not completed_path.exists():
+        return None
+    names = []
+    seen = set()
+    def add_rows(rows):
+        for item in rows or []:
+            name = item.get('name') if isinstance(item, dict) else None
+            if isinstance(name, str) and name not in seen:
+                seen.add(name)
+                names.append(name)
+    if observation_path.exists():
+        observed = json.loads(read(observation_path))
+        if isinstance(observed.get('scientific_outputs'), list):
+            add_rows(observed['scientific_outputs'])
+            return names
+    if completed_path.exists():
+        completed = json.loads(read(completed_path))
+        add_rows(completed.get('outputs'))
+    return names
+
+
 def _resolve_memo_ref(records, raw_ref):
     value = raw_ref.strip() if isinstance(raw_ref, str) else ''
     if not value:
@@ -3214,25 +3275,43 @@ def _resolve_memo_ref(records, raw_ref):
         if requested is not None and any(part in ('', '.', '..') for part in requested.split('/')):
             raise CallerError('--ref requires an exact retained output path after the call handle.')
         call_id = resolve_call_id(records, handle)
-        completed_path = records.directory(call_id) / 'completed.json'
-        if not completed_path.exists():
+        names = _call_output_names(records.directory(call_id))
+        if names is None:
             raise CallerError(f'{value} has no completed evidence yet.')
-        completed = json.loads(read(completed_path))
-        names = [item['name'] for item in completed.get('outputs', [])
-                 if isinstance(item, dict) and isinstance(item.get('name'), str)]
         if requested is not None:
             aliases = {requested, requested.removeprefix('artifacts/')}
             choices = [name for name in names if name in aliases]
             if len(choices) != 1:
-                raise CallerError(f'{value} does not identify one retained output. Use an exact retained output path.')
+                raise CallerError(
+                    f'{value} does not identify one retained output. '
+                    f'Use {handle}/artifacts/<name> or {handle}/execution-logs/stdout.txt.')
             return f'work/retained-experiments/{call_id}/outputs/{choices[0]}'
         data = [name for name in names if name != 'result.json' and not name.startswith('execution-logs/')]
-        choices = data or (['result.json'] if 'result.json' in names else names)
+        if data:
+            choices = data
+        elif 'result.json' in names:
+            choices = ['result.json']
+        elif 'execution-logs/stdout.txt' in names:
+            choices = ['execution-logs/stdout.txt']
+        elif 'execution-logs/stderr.txt' in names:
+            choices = ['execution-logs/stderr.txt']
+        else:
+            choices = names
         if len(choices) != 1:
-            raise CallerError(f'{value} does not identify one retained output. Use its exact output path as --ref.')
+            raise CallerError(
+                f'{value} does not identify one retained output. '
+                f'Use {handle}/artifacts/<name> or its exact output path as --ref.')
         return f'work/retained-experiments/{call_id}/outputs/{choices[0]}'
     if (value.startswith('/') or any(part in ('', '.', '..') for part in value.split('/'))):
         raise CallerError('--ref requires a public evidence path or an assigned handle.')
+    if re.fullmatch(r'[HWAE]\d{3,}-C\d{3,}(?:/.*)?', value) is not None or value.startswith('local-'):
+        raise CallerError(
+            '--ref requires an evidence path (such as C001, C001/artifacts/<name>, artifacts/<name>, '
+            'W001-I001 or inputs/...), not a candidate reference.')
+    if not (value.startswith(_MEMO_REF_PREFIXES) or re.fullmatch(r'[HWAE]\d{3,}-I\d{3,}', value) is not None):
+        raise CallerError(
+            '--ref must be a public evidence path (artifacts/..., inputs/..., work/retained-experiments/..., '
+            'W001-I001, or current-step C001 / C001/artifacts/<name>).')
     return value
 
 
@@ -3391,6 +3470,17 @@ def fetch_container_file(config, adapter, source, destination):
         except (ValueError, OSError) as error:
             raise CallerError(str(error)) from error
         except Exception as error:
+            kind = type(error).__name__
+            if kind == 'FileMissing':
+                raise CallerError('Container source file does not exist; no import receipt was recorded.') from error
+            if kind == 'FileInvalid':
+                raise CallerError('Container source must be an ordinary regular file (not a directory or symlink); no import receipt was recorded.') from error
+            if kind == 'FileChanged':
+                raise CallerError('Container source changed during transfer; no import receipt was recorded.') from error
+            if kind == 'StorageQuotaExceeded':
+                raise CallerError(str(error)) from error
+            if kind == 'BackendError':
+                raise CallerError('Bound container is unavailable for file fetch; no import receipt was recorded.') from error
             raise CallerError('Container file fetch failed; no import receipt was recorded.') from error
         if (not isinstance(fetched, dict) or set(fetched) != {'source', 'path', 'size_bytes', 'sha256'}
                 or fetched['source'] != source or fetched['path'] != str(destination)
@@ -3457,13 +3547,13 @@ def _cli_parser(*,configuration=True):
     memo_cmd=sub.add_parser('memo',help='Record one immutable scientific memory entry via CLI instead of hand-writing research_memory JSON')
     memo_cmd.add_argument('--kind',required=True,choices=sorted(_MEMO_KINDS),help='finding, negative, open, or next')
     memo_cmd.add_argument('--text',required=True,help='Concise scientific statement or next-step rationale')
-    memo_cmd.add_argument('--ref',action='append',default=[],help='Evidence reference or short call handle such as C001 (repeatable)')
+    memo_cmd.add_argument('--ref',action='append',default=[],help='Evidence reference or short handle such as C001 or C001/artifacts/<name> (repeatable)')
     memo_cmd.add_argument('--applicability',help='Tested scope (required when --kind negative)')
     memo_cmd.add_argument('--action',help='Next-step action label (optional when --kind next)')
     memo_cmd.add_argument('--question',help='Optional overall research question update')
     memo_cmd.add_argument('--supersedes',help='Optional prior memo ID such as M001 to supersede')
     note=sub.add_parser('note',help='Optionally persist a W-authored interpretation after reading an original run or collect result; grants no execution or qualification')
-    note.add_argument('--call-id',required=True)
+    note.add_argument('--call-id',required=True,help='Exact call_id or short handle such as C001')
     note.add_argument('--note-id',required=True)
     note.add_argument('--note-file',type=Path,required=True,help='Ordinary task UTF-8 text or JSON file; exact original bytes are retained')
     note.add_argument('--supersedes',help='Exact prior note-id for a revision; old originals remain available')
@@ -3478,7 +3568,7 @@ def _cli_parser(*,configuration=True):
     describe.add_argument('--metadata',action='store_true',help='Copy complete public contract metadata instead of its content')
     for name in ('query','lookup','collect','cancel','reconcile','retire'):
         item=sub.add_parser(name,**(dict(help='Freeze the same original terminal facts using query and declared collection; never submit a new execution.') if name=='reconcile' else {}))
-        item.add_argument('--call-id',required=True)
+        item.add_argument('--call-id',required=True,help='Exact call_id or short handle such as C001')
     return parser,sub
 
 
@@ -3493,8 +3583,9 @@ def cli_help(command=None):
         question=dict(question='<what this experiment should learn>',change_criterion='<what result changes your next step>')
         result['research_file']=dict(
             path='work/research.json',
-            format='Write ordinary JSON to this file; --research takes its path, never inline JSON. '
-                'run requires mechanism_ref and experiment_question with nonempty question/change_criterion strings; '
+            format='Prefer one-line flags (--declare/--revise/--merge/--resume with --question; --criterion optional for new declarations). '
+                'Use --research work/research.json only for multi-declaration batches (file path only, never inline JSON): '
+                'run with --research requires mechanism_ref and experiment_question with nonempty question/change_criterion strings; '
                 'declarations defaults to []. Run: exp run --script code/<entry> --research work/research.json. '
                 'Declarations alone use exp research-declare --research work/research.json.',
             identity='New declare/merge IDs use the current W prefix wNNN. followed by an ASCII letter, '
@@ -3536,7 +3627,7 @@ def main(argv=None):
         _report_diagnostic(error)
         print(json.dumps(dict(status='integrity_error',note='Configuration client cannot be read; preserve its original and report the unavailable input.'),allow_nan=False));return 3
     owner_lease = ExitStack();feedback_config=None;accepted_call_id=None;original_operation_started=True
-    accepted=None;observed=None;feedback_work=None;registered_view=None
+    accepted=None;observed=None;feedback_work=None;registered_view=None;current_candidate_refs={}
     try:
         config=json.loads(read(args.config.absolute()))
         if isinstance(config,dict) and 'worker_view_version' in config and 'scope' not in config:
@@ -3830,15 +3921,18 @@ def main(argv=None):
                     observed=reconcile_saved_observation(config,adapter,args.call_id)
             if args.command in {'query','lookup'}:result=_status_view(result)
             code=2 if args.command=='reconcile' and result['status'] not in {'known_success','known_failed'} else 0
+        current_candidate_refs={}
         if observed is not None and accepted is not None:
             directory=Records(config).directory(accepted['call_id'])
             registrations=call_registrations(directory,call_id=accepted['call_id'],scope=accepted['scope'])
-            if registrations:
-                completed=json.loads(read(directory/'completed.json'))
+            completed_path=directory/'completed.json'
+            completed=json.loads(read(completed_path)) if completed_path.exists() else None
+            current_candidate_refs=_current_call_candidate_references(config,accepted,completed,registrations=registrations)
+            if registrations and completed is not None:
                 registered_view=_registered_candidate_view(accepted,completed,
                     observed.get('scientific_outputs',observed.get('outputs',[])),
                     status=observed['status'],registrations=registrations)
-        result=_candidate_view(config,result)
+        result=_candidate_view(config,result,candidate_references=current_candidate_refs)
         call_id = result.get('call_id', getattr(args, 'call_id', None))
         if call_id is not None and 'engineering_check' not in result:
             from . import replay_check
@@ -3945,6 +4039,9 @@ def main(argv=None):
                 scope=dict(kind='single_call',node='current')))
     if registered_view is not None and result.get('status')!='integrity_error':
         result=dict(result,**registered_view)
+    if (isinstance(result.get('candidate_ids'),list) and feedback_config is not None
+            and result.get('status')!='integrity_error'):
+        result=_candidate_view(feedback_config,result,candidate_references=current_candidate_refs)
     # CLI is a compact model view; the complete collection is already durable.
     if isinstance(result.get('outputs'),list):
         original=result['outputs'];result=dict(result,outputs=[])

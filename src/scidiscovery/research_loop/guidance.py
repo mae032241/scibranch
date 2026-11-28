@@ -233,9 +233,9 @@ WORKER_DELIVERY_OWNER_RETURN_REPAIR = (DELIVERY_RETURN_REPAIR_COMMON+
 EMPTY_DELIVERY_CATALOGUE = (
     'No registered candidate is available in this review; a usable result may still exist. Follow the declared delivery workflow. '
     'Cite exact retained artifact and call evidence in decision_request before asking W to fix registration. '
-    'For local-result-v1 managed delivery, artifacts/result.json needs matching outputs.path and candidates[].artifact; '
-    'outputs or prose alone do not register a candidate. If only that declaration is missing, ask W to copy exact retained '
-    'bytes into a permitted packaging-only managed call without rerunning science or editing sealed originals. '
+    'For local-result-v1 managed delivery, use --register artifacts/<name> (or artifacts/result.json needs matching outputs.path and candidates[].artifact); '
+    'outputs or prose alone do not register a candidate. If only declaration is missing, ask W to register exact retained '
+    'bytes in a permitted packaging-only call without rerunning science or editing sealed originals. '
     'Use existing return routes, permissions and budget; keep missing evidence explicit. '
     'Finish remains valid when nothing can responsibly be delivered.')
 

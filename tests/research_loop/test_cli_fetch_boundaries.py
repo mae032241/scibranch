@@ -184,3 +184,16 @@ def test_merge_fills_candidate_label_and_preserves_script_measurement():
     assert merged['metric_sources'] == [dict(name='configured', source='cli_declared')]
     assert diagnostics == [dict(field='cli.metrics[0]', code='cli_metric_conflict')]
     assert 'label' not in file_value['candidates'][0]
+
+
+def test_fetch_maps_container_errors_to_actionable_caller_errors(import_workspace):
+    from docker_execution.docker_backend import FileInvalid, FileMissing
+    _, config = import_workspace
+    def missing(*args, **kwargs):
+        raise FileMissing('absent')
+    def invalid(*args, **kwargs):
+        raise FileInvalid('not regular')
+    with pytest.raises(e.CallerError, match='does not exist'):
+        e.fetch_container_file(config, _fetch_adapter(missing), '/app/missing.py', 'code/missing.py')
+    with pytest.raises(e.CallerError, match='ordinary regular file'):
+        e.fetch_container_file(config, _fetch_adapter(invalid), '/app/dir', 'code/dir_copy')

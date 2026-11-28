@@ -203,13 +203,22 @@ def stopped_reference(job, identity):
 
 def is_available(root,job,identity):
     if stopped_reference(job,identity) is not None:return True
+    short=short_handle(identity)
+    stopped_short=[]
+    if short is not None:
+        stopped_rows=(job.get('stopped_candidates') or {}).get('candidates',[])
+        stopped_short=[row for row in stopped_rows if short in short_aliases(row['reference'])]
+        if len(stopped_short)>1:return False
     from . import accepted_prefix
-    try:accepted_prefix.candidate(root,accepted_prefix.for_job(job),identity)
-    except FileNotFoundError:return False
+    try:retained=accepted_prefix.candidate(root,accepted_prefix.for_job(job),identity)
+    except (FileNotFoundError,UnresolvedCandidateReference):retained=None
     except ValueError as error:
-        if str(error)=='Candidate reference is outside this frozen scientific task':return False
-        raise
-    return True
+        if str(error)=='Candidate reference is outside this frozen scientific task':retained=None
+        else:raise
+    if stopped_short:
+        if retained is None or retained['observation']['id']!=stopped_short[0]['candidate_id']:
+            return False
+    return retained is not None
 
 
 def references(records):

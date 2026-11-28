@@ -449,10 +449,11 @@ def _execution_request_binding(job, intent, interface, command, launcher, tool, 
         if (interface.get('executor')=='local_execution:command'
                 and interface.get('result_protocol')==LOCAL_RESULT_PROTOCOL):
             binding['result_declarations']=('Use `--retain artifacts/<name>` for retained output or '
-                '`--register artifacts/<name>` to register a candidate; standalone Local calls require '
-                '`--experiment-dir` containing the script. Use `exp register --call-id <id_or_C001> '
-                '--artifact artifacts/<name>` to register an already retained successful output without rerunning. '
-                '`--metric k=v` records a static caller declaration; execution supplies observed measurements in artifacts/result.json.')
+                '`--register artifacts/<name>` to register a candidate; non-project Local calls require '
+                'an independent `--experiment-dir experiments/<name>` separate from code/. Use `exp register '
+                '--call-id <id_or_C001> --artifact artifacts/<name>` to register an already retained successful '
+                'output without rerunning. `--metric k=v` records a static caller declaration; execution supplies '
+                'observed measurements in artifacts/result.json.')
     if tool is not None:binding['blocking_tool']=tool
     if launcher is not None:
         from .shared_input_views import EXPERIMENT_BIN

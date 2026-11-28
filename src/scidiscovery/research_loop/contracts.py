@@ -51,11 +51,11 @@ STAGE_INTENT_HEADER = 'stage_intent says what happens after this response:\n'
 # The same text for every ordinary W task. A Codex developer instruction carries
 # it once per thread; the per-task stage_response remains the binding copy.
 RESEARCH_MEMORY_RULE = (
-    'When exp memo is available, record milestone findings, conditional negatives, open questions or next steps with '
-    '`exp memo --kind finding|negative|open|next --text "..." [--supersedes M001]`; '
-    'findings, negatives and open questions need --ref (an exact evidence path or unambiguous C001); negatives need --applicability. The host compiles memos if optional JSON research_memory is omitted/null '
-    '(or pass optional research_memory directly; empty question without rows/next_step clears it). '
-    'Full retained memory is at /candidate_memory in lineage.indexes.research.')
+    'Use `exp memo --kind finding|negative|open|next --text "..." [--supersedes M001]` only for durable cross-step '
+    'findings, negatives or handoffs (batch multiple calls with `&&`); finding/negative/open need `--ref` '
+    '(`C001`, `C001/artifacts/<name>`, `artifacts/<name>` or `inputs/...`); negative needs `--applicability`. '
+    'Memos compile automatically when optional JSON research_memory is omitted/null '
+    '(empty question without rows/next_step clears). Full memory: /candidate_memory in lineage.indexes.research.')
 MECHANISM_NAMING_RULE = (
     'Declare/evolve mechanisms in one line (`exp run --declare/--revise/--merge/--resume` or `exp research-declare`); '
     'short new names auto-prefix with mechanism_identity (ASCII letter, then letters/digits/_/-).')

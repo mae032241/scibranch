@@ -14,6 +14,7 @@ NAVIGATION_SCOPE=('Authored navigation; linked originals retain complete claims 
     'Consultation is not a completed A assessment. No ranking, execution permission or qualification.')
 _COMPACT_NAVIGATION_SCOPE='Authored excerpts; see originals for full claims and limitations.'
 MAX_RETAINED_NEGATIVES=16
+MAX_MERGED_CLUES=32
 
 
 def _navigation_paths(research):
@@ -513,6 +514,8 @@ def _merge_memo_delta(previous, result):
         identity=_correction_identity(row)
         if identity in seen:continue
         seen.add(identity);clues.append(copy.deepcopy(row))
+    if len(clues)>MAX_MERGED_CLUES:
+        clues=clues[-MAX_MERGED_CLUES:]
     result['clues']=clues
     for field,selected in (('question',_text),('next_step',_next_step)):
         if selected(result.get(field)):

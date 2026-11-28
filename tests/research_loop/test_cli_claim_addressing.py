@@ -109,3 +109,34 @@ def test_direct_mutation_api_binds_effect_context_before_active_attempt_gate(
     assert events==['enter owner','enter writer','enter storage',
         'exit storage','exit writer','exit owner']
     assert not Path(config['record_dir']).exists()
+
+
+def test_register_outside_current_task_returns_caller_error_not_integrity_error(tmp_path, monkeypatch, execution_registry):
+    _, config, _ = _w_config(tmp_path)
+    with pytest.raises(e.CallerError) as exc:
+        e.publish_registration(config, call_id='0001-other-step-call', artifact='artifacts/model.bin')
+    assert exc.value.error == 'call_outside_current_task'
+    server = _receipt_server(tmp_path, monkeypatch)
+    raw = bridge._encoded(dict(submission_ref='S002', arguments=[
+        'register', '--call-id', '0001-other-step-call', '--artifact', 'artifacts/model.bin']))
+    bridge._handle(server, raw)
+    response = c.read(server.directory / 'response.json')
+    assert response['code'] == 2
+    assert response['result']['status'] == 'caller_error'
+    assert response['result']['error'] == 'call_outside_current_task'
+
+
+def test_collect_short_handle_verification_freezes_canonical_call_id(live_fragment, live_terminal_code, monkeypatch):
+    root, job, record = live_fragment
+    terminal = live_terminal_code()
+    config = terminal['config']
+    call = terminal['accepted']['call_id']
+    calls = [bridge._call_evidence(config, call)]
+    response = dict(code=0, result=dict(status='collected', call_id=call, outputs=[]))
+    original_calls = e.Records.calls
+    extra = Path(config['record_dir']) / 'calls' / '000-earlier-sorted-call'
+    extra.mkdir()
+    monkeypatch.setattr(e.Records, 'calls', lambda records: [extra, *original_calls(records)])
+    # Must verify against the frozen canonical call_id without raising IntegrityError
+    # even though C001 would now point to '000-earlier-sorted-call'.
+    bridge._verify_calls(config, calls, arguments=['collect', '--call-id', 'C001'], response=response)

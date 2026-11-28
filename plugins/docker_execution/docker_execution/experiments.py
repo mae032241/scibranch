@@ -155,6 +155,9 @@ class DockerExecution:
         if destination.exists() or destination.is_symlink():
             raise FileExistsError(str(destination))
         destination.parent.mkdir(parents=True, exist_ok=True)
+        inventory = storage.Inventory(self.config.get("storage_policy"), context=context)
+        inventory.entry()
+        records = getattr(self, "records", None)
         with tempfile.TemporaryDirectory(prefix=".scid-fetch-", dir=destination.parent) as temporary:
             staged = Path(temporary) / "file"
             self.backend.read_container_file(source_path, staged, timeout_seconds=context.remaining_seconds())
@@ -168,9 +171,15 @@ class DockerExecution:
                         break
                     digest.update(chunk)
                     size += len(chunk)
+            inventory.file(size)
             context.remaining_seconds()
             receipt = dict(source=source_path, path=str(destination), size_bytes=size, sha256=digest.hexdigest())
-            os.link(staged, destination, follow_symlinks=False)
+            if records is not None:
+                with storage.mutation(records.storage_root(), size, policy=self.config.get("storage_policy"),
+                        context=context, target=destination):
+                    os.link(staged, destination, follow_symlinks=False)
+            else:
+                os.link(staged, destination, follow_symlinks=False)
             directory = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
                 os.fsync(directory)
