@@ -83,8 +83,9 @@ def test_sealed_recovery_accepts_only_changed_original_call(tmp_path, monkeypatc
     produced, validated, published = [], [], []
     monkeypatch.setattr(originals, 'inherited', lambda *args: False)
     monkeypatch.setattr(history, '_source', lambda *args: (job, None, seal, 'original-seal'))
-    monkeypatch.setattr(managed_wait, '_config', lambda *args: (None, dict(record_dir=str(records))))
+    monkeypatch.setattr(managed_wait, '_config', lambda *args: (None, dict(record_dir=str(records), max_seconds=65, execution_interface={})))
     monkeypatch.setattr(e, 'retirement', lambda *args: None)
+    monkeypatch.setattr(e, 'reconcile_saved_observation', lambda *args, **kwargs: None)
     monkeypatch.setattr(e, '_cleanup_terminal_code_export', lambda *args: None)
 
     def observe(given_root, given_job, *, call_ids, context):

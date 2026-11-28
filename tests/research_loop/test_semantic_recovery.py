@@ -242,7 +242,7 @@ def test_mixed_implementation_choice_stays_atomic_and_reports_bounded_frozen_ids
     message=str(refused.value)
     assert 'typo' in message
     assert 'H001-I001' in message and 'H001-I004' in message and 'H001-I005' not in message
-    assert 'lineage.indexes' in message
+    assert 'lineage.implementation_options' in message
     assert job==original_job and payload['implementation_selection']==['H001-I001','typo']
 
 
@@ -256,13 +256,13 @@ def test_integrity_corruption_is_not_semantic_author_recovery(scene, monkeypatch
     else:
         path = record/'native-intent.json'; path.chmod(0o600)
         c.write(path, dict(task_ref=dict(path=str(scene/'jobs/002.json'))))
-        with pytest.raises(ValueError, match='native intent|Native launch task|control original'):
+        with pytest.raises(ValueError, match='native intent|Native launch task|control original|Accepted native original intent'):
             c.seal_result(scene, 1)
     def forbidden(*args, **kwargs):
         pytest.fail('Integrity corruption cannot create a new scientific attempt')
     monkeypatch.setattr(native, 'execute_native', forbidden)
     if changed == 'job':
-        with pytest.raises(ValueError, match='native intent identity changed'):
+        with pytest.raises(ValueError, match='native intent identity changed|Accepted native original intent changed'):
             controller.run(scene)
     else:
         stopped = controller.run(scene)

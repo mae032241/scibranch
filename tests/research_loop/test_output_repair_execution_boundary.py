@@ -90,9 +90,11 @@ def test_codex_repair_registration_has_no_executable_launcher_or_shell_path(tmp_
     config=native_app_server.invocation(args)['config']
     direct_only=dict(direct_only_tool_namespaces=['mcp__scid_experiment']) if declared_permissions else None
     server=config['mcp_servers']['scid_experiment']
-    assert server['args'][-1]=='--output-repair' and '--launcher' not in server['args']
+    assert '--output-repair' in server['args'] and '--launcher' not in server['args']
     assert 'shell_environment_policy' not in config
-    assert server['tools']==dict(exp=dict(approval_mode='approve'))
+    expected_tools=dict(exp=dict(approval_mode='approve'))
+    if declared_permissions:expected_tools['shell']=dict(approval_mode='approve')
+    assert server['tools']==expected_tools
     normal=backend.experiment_tool_path(launch,'/task/work/.task-bin',launcher='/task/work/.task-bin/exp')
     for registered in (normal,args):
         resumed,_=backend.resume(registered,profile,tmp_path,tmp_path/'response',tmp_path/'schema',dict(thread_id='original'))
@@ -101,7 +103,9 @@ def test_codex_repair_registration_has_no_executable_launcher_or_shell_path(tmp_
             assert invocation['config']['features'].get('code_mode')==direct_only
             direct='features.code_mode.direct_only_tool_namespaces=["mcp__scid_experiment"]'
             assert argv.count(direct)==invocation['command'].count(direct)==int(declared_permissions)
-    assert backend.experiment_tool()==dict(server='scid_experiment',tool='exp')
+    expected_tool=dict(server='scid_experiment',tool='exp')
+    if declared_permissions:expected_tool['shell_tool']='shell'
+    assert backend.experiment_tool()==expected_tool
     custom=backends.Codex(dict(native_launcher_argv=['custom-launcher']))
     assert custom.experiment_tool() is None
     assert custom.output_repair_experiment_tool(['custom-launcher','exec','-'])==['custom-launcher','exec','-']

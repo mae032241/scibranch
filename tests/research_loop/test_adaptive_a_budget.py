@@ -135,7 +135,7 @@ def test_cost_blocked_live_hint_does_not_publish_direction_pause_or_stop_new_wor
     host['research_investment']=live
     host['shared']=dict(host['shared'],observed_tokens=30000,accounted_tokens=30000)
     limits=dict(limits,consumed_seconds=20)
-    work,hint=publish(root,job,intent,limits,host)
+    work,hint,_=publish(root,job,intent,limits,host)
     assert 'direction_review' not in hint
     assert hint['research_investment']['suppression_reason']=='automatic_review_budget_exhausted'
     review=c.read(budget._review_directory(root,job)/'review.json')
@@ -260,8 +260,8 @@ def test_public_prepare_anchor_publisher_cold_reopen_and_fork_preserve_actual_co
     assert accepted_budget.read(root)['search']['supervision']==state
     navigation=accepted_prefix.navigation(root,reopened['prefix'])
     live=controller._supervision_facts(root,c.settings(root))
-    persisted=navigation['research']['direction_supervision']['adaptive_review']
-    assert persisted['suppression_reason']=='cooldown'
+    assert 'direction_supervision' not in navigation['research']
+    assert supervision.project(state,budget_facts=live['budget_facts'])['adaptive_review']['suppression_reason']=='cooldown'
     assert supervision.due(live['summary'],budget_facts=live['budget_facts'])['suppression_reason']=='cooldown'
     c.build_job(root,3,'W',[1,2])
     with controller._writer(root):pass

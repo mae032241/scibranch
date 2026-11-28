@@ -29,7 +29,7 @@ def test_frozen_managed_outputs_mount_with_exact_descriptor_and_no_backend_reloa
     calls=observed['managed_calls']
     assert len(calls)==2 and len({call['call_id'] for call in calls})==2
     expected=[dict(source=str(root/output['snapshot']),
-        path=f'inputs/parents/002/artifacts/experiments/{call["call_id"]}/artifacts/{output["name"]}',
+        path=f'inputs/parents/002/experiments/{call["call_id"]}/outputs/{output["name"]}',
         size_bytes=output['size_bytes'])
         for call in calls for output in call['outputs']]
     assert len(expected)==2 and sorted(job['direct_materials'],key=lambda row:row['path'])==sorted(expected,key=lambda row:row['path'])
@@ -47,7 +47,7 @@ def test_frozen_managed_outputs_mount_with_exact_descriptor_and_no_backend_reloa
         source=Path(row['source']);target=work/row['path']
         assert source.is_relative_to(root) and source.is_file() and not source.is_symlink()
         assert source.resolve()==source and not target.exists()
-        assert ('--ro-bind',str(source),str(target)) in mounts
+        assert any(target.is_relative_to(Path(dst)) and source==Path(src)/target.relative_to(Path(dst)) for _,src,dst in mounts)
         assert source.read_bytes()==b'opaque remote package; never interpreted as local Python'
         assert source.stat().st_size==row['size_bytes']
         assert 'host-history' not in row['path']
@@ -80,9 +80,9 @@ def test_managed_exports_reject_unbound_or_changed_originals(tmp_path,monkeypatc
     job=copy.deepcopy(job);item=job['direct_materials'][0];source=Path(item['source'])
     if fault=='call':
         parts=list(Path(item['path']).parts)
-        assert parts[:5]==['inputs','parents','002','artifacts','experiments']
-        assert parts[5]!='different-call'
-        parts[5]='different-call';item['path']=Path(*parts).as_posix()
+        assert parts[:4]==['inputs','parents','002','experiments']
+        assert parts[4]!='different-call'
+        parts[4]='different-call';item['path']=Path(*parts).as_posix()
         assert not (c.workspace(root,3)/item['path']).exists()
     elif fault=='name':item['path']=str(Path(item['path']).with_name('not-the-collected-name'))
     elif fault=='source':

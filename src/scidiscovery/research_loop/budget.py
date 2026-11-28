@@ -1628,8 +1628,9 @@ def _validate_stopped_report(root, value):
             outcome = contracts.read(prior / 'native-outcome.json')
             successor = contracts.read(contracts.regular(chain[index+1]/'native-intent.json'))
             if successor.get('continuation_kind')=='reentry' and successor.get('interruption')==dict(path=str(prior/'interruption.json')):
-                continuation.interruption(root,job,prior)
-                continue
+                saved = continuation.interruption(root,job,prior)
+                if (saved.get('stop_proof') or {}).get('kind')=='owner_cleanup':
+                    continue
             if successor.get('continuation_kind')=='technical_restart':
                 if (successor.get('technical_restart')!=dict(source_attempt=index,
                         outcome_ref=contracts.record_ref(prior/'native-outcome.json'))

@@ -231,7 +231,8 @@ def test_ordinary_worker_soft_target_notice_is_advisory_without_requiring_handof
     facts.update(risk)
     alert=notice.closeout_notice(dict(role='W'),{},dimension=dimension,**facts)
     assert alert['cause']=='node' and len(alert['text'].encode())<=notice.MAX_NOTICE_BYTES
-    value=published(role='W',dimension=dimension,target=False,near=True)
+    value=published(role='W',dimension=dimension,
+        target=risk.get('target_reached',False),near=risk.get('target_near',False))
     assert alert==value['closeout_notices'][dimension]
     save(tmp_path,value)
     assert notice.hook_output(tmp_path,0)['hookSpecificOutput']['additionalContext']==alert['text']

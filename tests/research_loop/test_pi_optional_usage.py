@@ -178,4 +178,5 @@ def test_generated_observer_failure_honors_requirement_and_preserves_optional_na
     if required:
         assert not terminal.get('completed')
     else:
-        assert terminal == dict(completed=True, result_text=FINAL)
+        assert terminal == dict(completed=True, result_text=FINAL,
+            progress=dict(phase='model', state='completed', thread_id='exact-session'))

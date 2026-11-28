@@ -1,5 +1,6 @@
 """Frozen public execution facts cross real task and fragment boundaries."""
 from copy import deepcopy
+import json
 
 import pytest
 
@@ -44,6 +45,20 @@ def _projected_instance(tmp_path, monkeypatch, *, current_work_views=None):
     return root
 
 
+def _assert_public_fact_indexes(root, job, facts):
+    """Follow the task's public locators without reproducing its renderer."""
+    assert facts['navigation']
+    documents = []
+    for locator in facts['navigation']:
+        assert locator.startswith('inputs/history/') and locator.endswith('/execution-facts.json')
+        assert all(part not in {'', '.', '..'} for part in locator.split('/'))
+        published = accepted_prefix.visibility(root, accepted_prefix.for_job(job)) / locator.removeprefix('inputs/history/')
+        document = c.read(published)
+        assert document['source_cutoff'] == facts['source_cutoff']
+        documents.append(document)
+    return documents
+
+
 def test_new_worker_task_retains_prior_failures_at_its_frozen_cutoff(tmp_path, monkeypatch):
     root = _projected_instance(tmp_path, monkeypatch)
     finish(root, 1, 'W', [], stage_intent='handoff')
@@ -56,9 +71,14 @@ def test_new_worker_task_retains_prior_failures_at_its_frozen_cutoff(tmp_path, m
     task_path = c.workspace(root, 2) / 'science-task.json'
     task = c.read(task_path)
     facts = task['execution_facts']
-    assert facts == second['history']['execution_facts']
     assert facts['source_cutoff'] == 1 and facts['node_count'] == 1
+    assert facts['coverage'] == 'accepted_scope' and facts['observed_calls'] == 1
     assert facts['status_counts']['known_failed'] == 1
+    assert facts.get('omitted_rows', 0) == 0
+    assert [(row['node'], row['call_id'], row['status'], row['scientific_result']) for row in facts['calls']] == [
+        ('W001', 'same-local-id', 'known_failed', 'unavailable')]
+    assert facts['calls'][0]['observation_basis'] == 'accepted_terminal'
+    _assert_public_fact_indexes(root, second, facts)
     frozen = task_path.read_bytes()
     finish(root, 2, 'W', [1], stage_intent='decision')
     assert task_path.read_bytes() == frozen
@@ -74,26 +94,41 @@ def test_successor_and_final_use_public_indexes_without_stale_worker_output_alia
     assert (c.workspace(root, 1) / alias).read_text() == 'Synthetic original for W001'
     successor = c.build_job(root, 2, 'W', [1])
 
-    def assert_context_navigation(job):
+    def assert_context_navigation(job, *, omitted_rows, expected_calls):
         task = c.read(c.workspace(root, job['step']) / 'science-task.json')
         facts = task['execution_facts']
-        assert facts['calls']
-        for row in facts['calls']:
+        assert facts['source_cutoff'] == job['step'] - 1
+        assert facts['node_count'] == job['step'] - 1
+        assert facts['coverage'] == 'accepted_scope'
+        assert facts['observed_calls'] == len(expected_calls)
+        assert facts['status_counts']['known_failed'] == 1
+        assert facts.get('status_counts', {}).get('known_success', 0) == len(expected_calls) - 1
+        assert facts.get('omitted_rows', 0) == omitted_rows
+        visible = facts.get('calls', [])
+        assert [(row['node'], row['call_id'], row['status']) for row in visible] == (
+            [] if omitted_rows else expected_calls)
+        for row in visible:
             assert row['scientific_result'] == 'available'
-            assert row['navigation'] == {}
-            assert row['navigation_availability'] == 'unavailable'
-            assert row['result_access'] == 'not_directly_readable'
+            assert not row.get('navigation')
+            assert row.get('navigation_availability', 'unavailable') == 'unavailable'
+            assert row.get('result_access', 'not_directly_readable') == 'not_directly_readable'
         assert not (c.workspace(root, job['step']) / alias).exists()
-        assert facts['navigation']
-        for locator in facts['navigation']:
-            assert locator.startswith('inputs/history/') and locator.endswith('/index.json')
-            published = accepted_prefix.visibility(root, accepted_prefix.for_job(job)) / locator.removeprefix('inputs/history/')
-            assert c.read(published)['execution_facts'] == facts
+        assert alias not in json.dumps(facts)
+        for published in _assert_public_fact_indexes(root, job, facts):
+            assert [(row['node'], row['call_id'], row['status']) for row in published['calls']] == expected_calls
+            assert alias not in json.dumps(published)
+            for row in published['calls']:
+                assert row['scientific_result'] == 'available'
+                assert row['navigation'] == {}
+                assert row['navigation_availability'] == 'unavailable'
+                assert row['result_access'] == 'not_directly_readable'
 
-    assert_context_navigation(successor)
+    assert_context_navigation(successor, omitted_rows=0,
+        expected_calls=[('W001', 'same-local-id', 'known_failed')])
     finish(root, 2, 'W', [1], stage_intent='decision')
     final = reviewed(root, 3, 2, 0)
-    assert_context_navigation(final)
+    assert_context_navigation(final, omitted_rows=2, expected_calls=[
+        ('W001', 'same-local-id', 'known_failed'), ('W002', 'same-local-id', 'known_success')])
     assert owner_views[2]['calls'][0]['navigation']['result'] == [alias]
 
 
@@ -171,8 +206,16 @@ def test_protected_final_report_task_receives_the_accepted_prefix(tmp_path, monk
     assert job['final_only'] and job['role'] == 'A'
     facts = task['execution_facts']
     assert facts['source_cutoff'] == 1 and facts['node_count'] == 1
-    assert facts['status_counts']['known_failed'] == (1 if has_worker else 0)
-    assert task['execution_facts'] == job['history']['execution_facts']
+    assert facts.get('status_counts', {}).get('known_failed', 0) == (1 if has_worker else 0)
+    assert facts['coverage'] == ('accepted_scope' if has_worker else 'unknown')
+    assert facts['counts_are'] == ('exact_within_accepted_scope' if has_worker else 'lower_bound')
+    assert facts['additional_calls'] == (0 if has_worker else None)
+    assert facts['observed_calls'] == (1 if has_worker else 0)
+    assert facts.get('omitted_rows', 0) == 0
+    assert [(row['node'], row['call_id'], row['status'], row['scientific_result'])
+        for row in facts.get('calls', [])] == ([
+            ('W001', 'same-local-id', 'known_failed', 'unavailable')] if has_worker else [])
+    _assert_public_fact_indexes(root, job, facts)
 
 
 @pytest.mark.process_e2e
@@ -187,9 +230,16 @@ def test_protected_delivery_sources_task_receives_the_same_frozen_prefix(tmp_pat
         source_cutoff=2, delivery_sources=sources)
     task = c.read(c.workspace(root, 3) / 'science-task.json')
     assert job['final_only'] and job['delivery_sources'] == sources
-    assert task['execution_facts'] == job['history']['execution_facts']
-    assert task['execution_facts']['source_cutoff'] == 2
-    assert task['execution_facts']['node_count'] == 2
+    facts = task['execution_facts']
+    assert facts['source_cutoff'] == 2 and facts['node_count'] == 2
+    # The fixture's catalogue candidates are observer rows, not managed calls.
+    # Missing managed-call presentation leaves coverage unknown, not an exact
+    # empty history or invented execution identities/results.
+    assert facts['coverage'] == 'unknown' and facts['observed_calls'] == 0
+    assert facts['counts_are'] == 'lower_bound' and facts['additional_calls'] is None
+    assert not facts.get('calls') and not facts.get('status_counts')
+    assert facts.get('omitted_rows', 0) == 0
+    _assert_public_fact_indexes(root, job, facts)
     assert not (root / 'jobs/004.json').exists()
 
 
@@ -272,8 +322,22 @@ def test_ordinary_handoff_retains_unknown_local_transport_error(tmp_path,monkeyp
         mechanism_findings=[dict(mechanism='w002.m1',basis='observed',finding='Transport is incomplete; execution remains unknown.')])
     successor=c.build_job(root,3,'W',[2])
     packet=c.read(c.workspace(root,3)/'science-task.json')
-    assert packet['execution_facts']==successor['history']['execution_facts']
-    fact=next(row for row in packet['execution_facts']['calls'] if row['call_id']==result['call_id'])
+    facts=packet['execution_facts']
+    assert facts['source_cutoff']==2 and facts['node_count']==2
+    assert facts['observed_calls']==1 and facts['status_counts']['unknown']==1
+    assert facts['unresolved_calls']==facts['unresolved_shown']==1
+    assert facts['counts_are']=='lower_bound'
+    assert facts['unresolved_omitted']==0 and facts['unresolved_id_access']=='limited'
+    assert facts.get('omitted_rows',0)==0
+    assert len(facts['calls'])==1
+    fact=facts['calls'][0]
+    assert fact['node']=='W002' and fact['call_id']==result['call_id']
     assert fact['status']=='unknown' and fact['public_error']==error
+    assert 'native_state' not in fact, fact
+    assert not fact.get('navigation')
+    assert fact['navigation_availability']=='unavailable'
+    assert fact['result_access']=='not_directly_readable'
+    assert 'work/retained-experiments/' not in json.dumps(facts)
+    _assert_public_fact_indexes(root,successor,facts)
     assert all((directory/name).read_bytes()==raw for name,raw in originals.items())
     assert not (directory/'execution-observation.json').exists()

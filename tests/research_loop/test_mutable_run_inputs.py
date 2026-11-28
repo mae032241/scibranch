@@ -22,8 +22,11 @@ from scidiscovery.research_loop.local_experiments import LocalExecution
 
 def _configuration(root, job):
     work=c.workspace(root,job['step'])
+    selected=c.settings(root,job).get('execution_config')
+    configuration=(dict(selected['configuration']) if selected is not None
+        else dict(run_argv=[sys.executable],cwd=str(work)))
     return e.configure(root,job['step'],'local_execution:command',
-        dict(run_argv=[sys.executable],cwd=str(work)),work/'work/version-config.json')
+        configuration,work/'work/version-config.json')
 
 
 def _prepare(config, source, *, directory=None, adapter=None):

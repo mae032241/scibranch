@@ -278,7 +278,7 @@ def consultation_launch(root, job, *, settings, backend, profile):
     from .native_usage import MetadataUnavailable
     try:
         backend.validate_resume_session(retained,c.workspace(root,source),Path(home))
-        backend.validate_session_event(outcome.get('native_thread_event'),outcome['thread_id'])
+        backend.validate_session_event(outcome.get('native_thread_event'),outcome['thread_id'],session=retained)
     except MetadataUnavailable:
         return fresh('consultation_resume_session_unavailable')
     return dict(context_mode='same_context',native_home=home,session=retained,
@@ -825,7 +825,7 @@ def _accepted_automatic_session(outcome, *, original, backend, intent=None):
             or identity.get('home')!=value.get('home') or not isinstance(identity.get('home'),str)
             or locator is not None and locator!=value.get('path')):
         raise ValueError('Accepted automatic recovery source session identity changed')
-    backend.validate_session_event(outcome.get('native_thread_event'),outcome['thread_id'])
+    backend.validate_session_event(outcome.get('native_thread_event'),outcome['thread_id'],session=value)
     return value
 
 

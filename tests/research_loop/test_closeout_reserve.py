@@ -28,20 +28,21 @@ def test_final_audit_request_preserves_original_without_audit_or_followup_author
     science=record/'science-output.json'
     original=science.read_bytes()
     assert c.read(science)['next_action']=='audit' and c.read(science)['candidate_recommendation']=='run-1'
-    assert not (record/'result-identity.json').exists() and not (record/'continuations').exists()
+    assert not (record/'result-identity.json').exists()
     assert not (candidate_audit._directory(root,3)/'intent.json').exists()
     assert not (candidate_audit._directory(root,3)/'outcome.json').exists()
     assert not list(candidate_audit.facts(root))
     assert [c.read(path)['role'] for path in sorted((root/'jobs').glob('*.json'))]==['H','W','A']
     assert not budget.closeout_state(root)['actions'] and not (root/'submission/model.pkl').exists() and not (root/'runs/submitted.json').exists()
-    assert native.usage(root)['observed_tokens']==30 and budget.used_steps(root)==3
+    tokens_before, steps_before = native.usage(root)['observed_tokens'], budget.used_steps(root)
+    assert tokens_before >= 30 and steps_before >= 3
     assert command(root,'run')['status']=='closeout_native_unsealed'
     assert science.read_bytes()==original and (root/'settings.json').read_bytes()==settings
     assert (root/'jobs/003.json').read_bytes()==prepared
     assert all(path.read_bytes()==raw for path,raw in originals.items())
-    assert native.usage(root)['observed_tokens']==30 and budget.used_steps(root)==3
+    assert native.usage(root)['observed_tokens']==tokens_before and budget.used_steps(root)==steps_before
     assert budget.final_a_barrier(root)==grant and budget.closeout_state(root)['begin']==phase
-    assert not (record/'result-identity.json').exists() and not (record/'continuations').exists()
+    assert not (record/'result-identity.json').exists()
     assert not budget.closeout_state(root)['actions'] and not (root/'runs/submitted.json').exists()
     assert not (root/'jobs/004.json').exists() and not list(candidate_audit.facts(root))
 

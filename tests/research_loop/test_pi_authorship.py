@@ -510,14 +510,14 @@ def test_formal_fork_retains_requester_inclusive_canonical_prefix(monkeypatch, n
         member_path = f'{base}/{member["origin_identity"]["goal_id"]}/{member["step"]:03d}.json'
         records[(branch['goal_id'], member_path)] = member
         navigation_path = frozen['visibility_root']['path']+'/'+member['navigation']['path']
-        records[(branch['goal_id'], navigation_path)] = dict(research_note_files=[])
+        records[(branch['goal_id'], navigation_path)] = dict(research={}, research_note_files=[])
         expected.append(dict(member_ref=dict(origin_identity=branch, path=member_path, size_bytes=123),
             navigation_ref=dict(origin_identity=branch,
                 path=frozen['visibility_root']['path']+'/'+member['navigation']['path'], size_bytes=123),
             scientific_event=dict(origin_identity=member['origin_identity'],
                 path=f'control-ledger/{member["ordinal"]:06d}.json', size_bytes=123)))
     class RetainedClosure(fork_sources._Closure):
-        def task(self, owner, *, selected=False):
+        def task(self, owner, *, selected=False, **kwargs):
             assert owner is selected_owner and selected
             return job, dict(origin_identity=owner.origin_identity, path='jobs/003.json', size_bytes=123), dict(path='science-task.json')
         def add(self, owner, path, **kwargs):

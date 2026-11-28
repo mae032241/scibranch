@@ -127,7 +127,8 @@ if config.get('output_repair_probe') and role=='W':
    reply=subprocess.run([server['command'],*server['args']],input=''.join(json.dumps(row)+'\n' for row in messages),
     capture_output=True,text=True,check=True,timeout=10,env=dict(os.environ,**server.get('env',{})))
    rows=[json.loads(line) for line in reply.stdout.splitlines()]
-   assert rows[0]['result']['tools']==[experiment_tool.TOOL]
+   expected_tools=[experiment_tool.TOOL,experiment_tool.SHELL_TOOL] if '--workspace-shell' in server['args'] else [experiment_tool.TOOL]
+   assert rows[0]['result']['tools']==expected_tools
    receipt=json.loads(rows[1]['result']['content'][0]['text'])
    assert receipt['status']=='known_not_started' and receipt['reason']=='output_repair_only'
   (work/'work/output-repair-retained.json').write_text(json.dumps(dict(

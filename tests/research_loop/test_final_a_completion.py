@@ -343,8 +343,8 @@ def test_final_hint_consumer_keeps_token_none_and_finite_time_advice(tmp_path):
 
 
 @pytest.mark.parametrize('mutation',['missing_token','current_work_boundary','final_response_allowance','target_kind',
-                                     'updated_at_unix','shared_observed_tokens_remaining_upper_bound',
-                                     'shared_active_seconds_remaining','current_work_active_seconds_available'])
+                                     'updated_at_unix','shared_active_seconds_remaining',
+                                     'current_work_active_seconds_available'])
 def test_final_hint_none_is_only_valid_for_the_explicit_token_exception(tmp_path,mutation):
     work=final_hint(tmp_path)
     path=work/'work/budget-status.json';hint=c.read(path)

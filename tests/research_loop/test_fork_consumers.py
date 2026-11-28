@@ -57,7 +57,7 @@ def test_catalogue_and_shortlist_keep_cutoff_and_origin_for_inherited_parent(inh
     sources=history.source_sequence(root,4)
     receipts=[dict(step=job['step'],seal_ref=sha) for job,_,_,sha in sources]
     # This test reads a directory; it cannot invoke or qualify an adapter.
-    monkeypatch.setattr(delivery,'_adapter',lambda *args: {})
+    monkeypatch.setattr(delivery,'_adapter_from_settings',lambda *args: {})
     catalogue=delivery.catalogue_sources(root,receipts)
     assert catalogue['items']==[dict(candidate_id=identity,status='available',source_step=2)]
     assert delivery.rebind_sources(root,dict(source_nodes=receipts,

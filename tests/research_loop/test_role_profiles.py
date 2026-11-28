@@ -124,6 +124,13 @@ def test_actual_fresh_and_resumed_argv_keep_original_role_profile(tmp_path,monke
     root=metering_instance(tmp_path,monkeypatch,'resume',baseline=tokens,delta=tokens)
     assert controller.run(root)['status']=='technical_pause'
     first=resume.wait_runner(root)
+    from scidiscovery.research_loop import runtime
+    import time
+    watchdog=c.read(first/'watchdog-process.json');binding=c.record_ref(root/'jobs/001.json')
+    until=time.monotonic()+3
+    while runtime.process_matches(watchdog,binding):
+        assert time.monotonic()<until
+        time.sleep(.02)
     work=c.workspace(root,1)
     originals={path:path.read_bytes() for path in (root/'settings.json',root/'jobs/001.json',
         work/'science-task.json',first/'science-result.schema.json',first/'native-intent.json',
@@ -198,7 +205,9 @@ def test_global_configuration_reaches_actual_launcher_without_role_model_overrid
         configs=[args[index+1] for index,value in enumerate(args) if value=='-c']
         assert configs.count('model_reasoning_effort="medium"')==1
         assert configs.count('service_tier='+json.dumps(tier))==1
-        assert not any(config.startswith('mcp_servers.') for config in configs)
+        from scidiscovery.research_loop import backends
+        retired='mcp_servers.scidiscovery='+backends._toml(dict(command='/bin/false',enabled=False))
+        assert all(config==retired for config in configs if config.startswith('mcp_servers.'))
         requests=[json.loads(line) for line in (work/'work/requests.jsonl').read_text().splitlines()]
         assert [request['method'] for request in requests]==['thread/start','turn/start']
         for request in requests:
@@ -254,4 +263,6 @@ print(json.dumps(dict(type='turn.completed',usage=dict(input_tokens=7,output_tok
     assert configs.count('model_reasoning_effort="medium"')==1
     assert configs.count('service_tier='+json.dumps(tier))==1
     assert ('--output-schema' in args)==(kind=='raw_codex')
-    assert not any(config.startswith('mcp_servers.') for config in configs)
+    from scidiscovery.research_loop import backends
+    retired='mcp_servers.scidiscovery='+backends._toml(dict(command='/bin/false',enabled=False))
+    assert all(config==retired for config in configs if config.startswith('mcp_servers.'))

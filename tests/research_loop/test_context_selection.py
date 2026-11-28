@@ -78,7 +78,7 @@ def test_primary_reading_routes_only_replace_verified_same_source_aliases():
 
 def test_parent_view_projects_explicit_accepted_source_without_file_reads(monkeypatch):
     ref=dict(path='inputs/parents/002/conclusion.json',size_bytes=20)
-    job=dict(direct_refs=[ref],direct_entry_points=[])
+    job=dict(role='A',direct_refs=[ref],direct_entry_points=[])
     source=dict(public=dict(limitations=['The observation remains bounded.']),
         facts=dict(job=dict(role='W')),
         member=dict(navigation=dict(path='nodes/exact-goal/002/node.json')))

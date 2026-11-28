@@ -26,7 +26,7 @@ def offered(tmp_path, monkeypatch):
         return declared, 'binding'
     monkeypatch.setattr(experiments, 'registration', registration)
     # Defaults receive only the existing normalized operator configuration.
-    monkeypatch.setattr(experiments, 'operator_configuration', lambda value:
+    monkeypatch.setattr(experiments, 'operator_configuration', lambda value, **kwargs:
         dict(executor=value['executor'], configuration=copy.deepcopy(value['configuration'])))
     source = tmp_path / 'skills'; directory = source / 'alpha'; directory.mkdir(parents=True)
     (directory / 'SKILL.md').write_text('---\nname: alpha\ndescription: Plugin offered fixture\n---\n')

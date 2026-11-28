@@ -119,7 +119,7 @@ def test_registered_candidates_keep_late_original_in_frozen_navigation(tmp_path,
     assert [row['observation']['label'] for row in rows] == [f'retained-{number:02d}' for number in range(17)]
     assert [row['observation']['metric'] for row in rows] == list(range(17))
     for number in range(17):
-        logical = f'inputs/parents/002/artifacts/experiments/{call_id}/artifacts/candidate-{number:02d}.txt'
+        logical = f'inputs/parents/002/experiments/{call_id}/outputs/candidate-{number:02d}.txt'
         output = next(row for row in facts['managed_calls'][0]['outputs'] if row['name'] == f'candidate-{number:02d}.txt')
         original = bound_input_path(root, job, logical)
         assert original.stat().st_size == output['size_bytes']
@@ -152,7 +152,7 @@ def test_registered_unknown_measurement_and_failed_unknown_execution_keep_distin
     assert [row['status'] for row in candidates] == ['ok', 'ok']
     assert candidates[0]['metric'] == 0
     assert all(candidates[1][key] is None for key in ('metric', 'evaluation_key', 'direction'))
-    original = f'inputs/parents/002/artifacts/experiments/{success}/artifacts/candidate-01.txt'
+    original = f'inputs/parents/002/experiments/{success}/outputs/candidate-01.txt'
     assert bound_input_path(root, job, original).read_bytes() == b'original-01\n'
     assert all(path.read_bytes() == data for path, data in before.items())
 

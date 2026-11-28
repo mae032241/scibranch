@@ -32,7 +32,8 @@ def test_large_individual_record_selector_split_utf8_and_exact_final(tmp_path):
     assert backend.event(value) == dict(activity=True)
     assert backend.event(dict(type='turn_end', message=value['message'])) == dict(activity=True)
     assert backend.event(dict(type='agent_end', messages=[value['message']])) == dict(activity=True)
-    assert backend.event(dict(type='agent_settled', aborted=False)) == dict(completed=True, result_text=text)
+    assert backend.event(dict(type='agent_settled', aborted=False)) == dict(completed=True, result_text=text,
+        progress=dict(phase='model', state='completed', thread_id='exact-session'))
 
 
 @pytest.mark.parametrize('raw', [b'{broken}\n', b'{"type":"agent_end","type":"agent_settled"}\n',

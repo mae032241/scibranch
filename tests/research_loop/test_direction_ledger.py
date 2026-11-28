@@ -101,18 +101,20 @@ def test_actual_a_publication_keeps_unknown_completion_separate_from_proved_trig
         else:
             job['evidence_return']=dict(step=2,role='A')
         c.write(root/'jobs'/f'{step:03d}.json',job)
-        current_head=Head(prefix=prefix,settings_ref=settings_ref,search=summary,
+        current_head=Head(prefix=prefix,settings_ref=settings_ref,search=summary,search_ref=None,
             current_job=dict(step=step,role=role,status='terminal',prefix=prefix,
                 reported_tokens=310 if role=='A' else 430,unknown_count=int(role=='A'),complete=role!='A',
                 job_ref=c.record_ref(root/'jobs'/f'{step:03d}.json')))
         inventory=SimpleNamespace(base=immutable_base,policy=selected,head=current_head,delivery=None,
             review_binding=None,native_intent=None,research_note_records=[],
-            research_note_diagnostics=[],execution_fact_view=None)
+            research_note_diagnostics=[],execution_fact_view=None,
+            inherited_supervision_admission=None)
         seal=dict(observations=None,materials=[],selected_inputs=[],
             result_ref=dict(path='private/seal'),raw_ref=dict(path='private/science'),
             control_outcome=dict(search_status='applied',selection_status='applied',decision_status='applied'))
         (root/'native-evidence'/f'{step:03d}').mkdir(parents=True)
         published=accepted_prefix.prepare_node(root,job,payload,seal,inventory=inventory)
+        (root/accepted_prefix.PENDING).unlink()
         summary=published['search_delta']['summary'];prefix=published['prefix']
         assert summary['supervision']['last_review_fraction'] is None
         assert summary['supervision']['automatic_reviews']==0
@@ -163,11 +165,10 @@ def test_projection_is_bounded_and_contains_no_private_original_bindings():
 
 
 def test_research_navigation_retains_exact_round_author_original_across_a():
-    state=ledger(1)
     payload=dict(summary='Authored science',limitations=[],scientific_result='Finding',next_action='wait')
-    first=lineage.research_navigation({},dict(step=1,role='W'),payload,node_path='nodes/branch/001',supervision_state=state)
-    row=first['direction_supervision']['recent_rounds'][0]
-    assert row['original']=='inputs/history/nodes/branch/001/scientific-original.json'
-    following=lineage.research_navigation(first,dict(step=2,role='A'),payload,node_path='nodes/branch/002',supervision_state=state)
-    assert following['direction_supervision']['recent_rounds'][0]['original']==row['original']
+    first=lineage.research_navigation({},dict(step=1,role='W'),payload,node_path='nodes/branch/001')
+    assert first['latest_w']['original']=='inputs/history/nodes/branch/001/scientific-original.json'
+    assert 'direction_supervision' not in first
+    following=lineage.research_navigation(first,dict(step=2,role='A'),payload,node_path='nodes/branch/002')
     assert following['latest_w']==first['latest_w']
+    assert 'direction_supervision' not in following

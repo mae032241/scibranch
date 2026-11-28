@@ -167,8 +167,13 @@ if role=='W':
   assert (app_server or fresh_wake or thread in args) and (work/'work/original-call').exists()
   repair='Fix only the JSON or layout problem diagnosed below and return the complete JSON.' in prompt
   if not repair:
-   assert 'This continues the same task, with the same scope, permissions and budget.' in prompt
-   assert 'Do not rerun an accepted call or one whose outcome is unknown.' in prompt
+   if app_server:
+    assert 'Continue your original work from the execution data below.' in prompt
+    assert 'Never rerun an accepted call.' in prompt
+    if resume:assert 'Continue from the existing task and the updates below.' in prompt
+   else:
+    assert 'This continues the same task, with the same scope, permissions and budget.' in prompt
+    assert 'Do not rerun an accepted call or one whose outcome is unknown.' in prompt
   (work/'work/wake-prompt').write_text(prompt)
   packet=json.loads((work/'work/execution-results.json').read_text())
   assert len(packet['executions'])==1
@@ -429,7 +434,8 @@ def test_default_cli_completion_wake_keeps_distinct_followup_execution_under_ori
     assert (work/'work/consumed-result').read_text()=='known_success'
     assert (work/'work/new-call-accepted').read_text()!=call
     prompt=(work/'work/wake-prompt').read_text()
-    assert 'handoff.action' in prompt
+    assert 'Continue from the existing task and the updates below.' in prompt
+    assert (work/'work/new-call-accepted').read_text() in prompt and 'known_success' in prompt
     assert result['reason']=='scientific_delivery_declined'
     assert c.read(root/'jobs/002.json')['role']=='A' and not (root/'jobs/003.json').exists()
     chain=execution.records(root,step);assert len(chain)==3
@@ -765,7 +771,14 @@ runtime._run(Path(root), int(step), int(attempt))
         assert (step,attempt)==(1,1)
         result=subprocess.run([sys.executable,'-c',failed_preflight,str(root),str(step),str(attempt),reason],
             start_new_session=True,capture_output=True,text=True,timeout=15)
-        assert (execution.record(root,step)/'native-outcome.json').is_file(),(result.stdout,result.stderr)
+        record=execution.record(root,step)
+        assert (record/'native-outcome.json').is_file(),(result.stdout,result.stderr)
+        watchdog=record/'watchdog-process.json'
+        if watchdog.exists():
+            receipt=c.read(watchdog);binding=execution.identity(root,step,attempt)
+            until=time.monotonic()+3
+            while runtime.process_matches(receipt,binding) and time.monotonic()<until:
+                time.sleep(.02)
     with monkeypatch.context() as patch:
         patch.setattr(runtime,'start',start_with_failed_preflight)
         stopped=controller.run(root)

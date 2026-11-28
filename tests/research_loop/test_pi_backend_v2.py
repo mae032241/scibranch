@@ -500,7 +500,8 @@ def test_exact_final_text_and_strict_lf_jsonl_selector(tmp_path):
     backend = bind_engine(tmp_path)
     backend.event(dict(type='message_end', message=message(' \n```json\n{broken}\n```\t')))
     final = backend.event(dict(type='agent_settled', aborted=False))
-    assert final == dict(completed=True, result_text=' \n```json\n{broken}\n```\t')
+    assert final == dict(completed=True, result_text=' \n```json\n{broken}\n```\t',
+        progress=dict(phase='model', state='completed', thread_id='exact-session'))
     selector = pi.PiEventSelector()
     raw = (json.dumps(dict(type='message', text='a\u2028b'), ensure_ascii=False)+'\n').encode()
     assert selector.feed(raw[:8]) == []
@@ -558,7 +559,8 @@ def test_fetch_failure_translation_does_not_classify_prose_or_another_backend(te
 def test_native_fetch_failure_is_not_inferred_from_scientific_text(tmp_path):
     backend = bind_engine(tmp_path)
     assert 'failure' not in backend.event(dict(type='message_end', message=message('fetch failed')))
-    assert backend.event(dict(type='agent_settled', aborted=False)) == dict(completed=True, result_text='fetch failed')
+    assert backend.event(dict(type='agent_settled', aborted=False)) == dict(completed=True, result_text='fetch failed',
+        progress=dict(phase='model', state='completed', thread_id='exact-session'))
 
 
 def test_temporary_failure_needs_same_native_retry_proof(tmp_path):

@@ -35,30 +35,31 @@ def declared(config):
 def accepted(config,state,call='call-1'):
     state,binding=worker_research.prepare(config,state,dict(mechanism_ref='w001.m1',experiment_question=dict(
         question='Does the first input expose the observable?',change_criterion='Change inputs if the observable is absent.')))
-    return dict(scope=config['scope'],call_id=call,mechanism_binding=binding,native_attempt=dict(number=0),
+    return state,dict(scope=config['scope'],call_id=call,mechanism_binding=binding,native_attempt=dict(number=0),
         code_version=dict(entry='observe.py'),_display_first_call=True)
 
 
 def test_original_call_revision_stays_frozen_when_same_w_revises_without_a_call(tmp_path):
     root,job,config,records=owner(tmp_path)
-    first=declared(config);call=accepted(config,first)
-    records._research_prior_calls=[];records._research_state=first
+    first=declared(config);bound,call=accepted(config,first)
+    call_rev=call['mechanism_binding']['research_binding']['revision']
+    records._research_prior_calls=[];records._research_state=bound
     records.live_status('call-1','running',accepted=call)
-    second=worker_research.evolve(first,[dict(action='revise',mechanism_ref='w001.m1',question='A revised mechanism question')],
+    second=worker_research.evolve(bound,[dict(action='revise',mechanism_ref='w001.m1',question='A revised mechanism question')],
         scope=config['scope'],original_ref=dict(path=str(Path(config['record_dir'])/'research/000002.json')))
     records.research_status(second)
     projected=ui_saved_status._live_executions(root,job)
     display=projected['calls'][0]['display']
-    assert display['research_binding']['revision']==1
+    assert display['research_binding']['revision']==call_rev
     assert display['research_binding']['question']==first['mechanisms']['w001.m1']['question']
     assert display['purpose']=='Does the first input expose the observable?'
     assert display['change_criterion']=='Change inputs if the observable is absent.'
-    assert projected['research']['revision']==2
+    assert projected['research']['revision']==second['revision']==call_rev+1
     assert projected['research_investment']['total_calls']==1
     html=instance_ui.InstanceUI._execution_activity(projected)
-    assert 'revision 1' in html
+    assert f'revision {call_rev}' in html
     ledger=ui_mechanisms.render(ui_mechanisms.project(None,[],clean,live_executions=projected))
-    assert 'A revised mechanism question' in ledger and 'revision 2' in ledger
+    assert 'A revised mechanism question' in ledger and f'revision {second["revision"]}' in ledger
     assert first['mechanisms']['w001.m1']['question'] in html
     assert str(root) not in html and 'job_ref' not in json.dumps(projected)
 
@@ -216,8 +217,9 @@ def test_consultation_wait_does_not_put_paused_research_into_scientific_wait():
 
 def test_sealed_v3_keeps_exact_call_revision_and_no_call_declaration_findings(tmp_path):
     _,_,config,_=owner(tmp_path)
-    state=declared(config);call=accepted(config,state)
-    next_state=worker_research.evolve(state,[dict(action='revise',mechanism_ref='w001.m1',question='Revised question'),
+    state=declared(config);bound,call=accepted(config,state)
+    call_rev=call['mechanism_binding']['research_binding']['revision']
+    next_state=worker_research.evolve(bound,[dict(action='revise',mechanism_ref='w001.m1',question='Revised question'),
         dict(action='declare',mechanism_ref='w001.no_call',question='A declared direction with no invocation')],
         scope=config['scope'],original_ref=dict(path=str(Path(config['record_dir'])/'research/000002.json')))
     observation=dict(managed_calls=[dict(call_id='call-1',accepted={'proof':1},status='known_failed',
@@ -231,7 +233,7 @@ def test_sealed_v3_keeps_exact_call_revision_and_no_call_declaration_findings(tm
     rendered=ui_mechanisms.render(projected)
     assert node==before
     assert len(projected['mechanisms'])==2
-    assert 'revision 1' in rendered and 'revision 2' in rendered
+    assert f'revision {call_rev}' in rendered and f'revision {next_state["revision"]}' in rendered
     assert state['mechanisms']['w001.m1']['question'] in rendered and 'Revised question' in rendered
     assert 'The observable was absent.' in rendered and 'No independent input was available.' in rendered
     assert str(tmp_path) not in rendered and 'source_scope' not in rendered

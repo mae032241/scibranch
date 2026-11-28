@@ -98,7 +98,7 @@ def exit_scene(scene,monkeypatch):
     c.write(record/'native-outcome.json',{})
     (record/'native.jsonl').write_text('Retained native original.\n')
     monkeypatch.setattr(execution,'records',lambda *args:[record])
-    monkeypatch.setattr(configuration_updates,'for_job',lambda *args:dict(resume_policy=None))
+    monkeypatch.setattr(configuration_updates,'for_job',lambda *args:dict(c.settings(scene),resume_policy=None))
     monkeypatch.setattr(budget,'review_configuration',lambda *args:dict(mode='not_requested'))
     monkeypatch.setattr(budget,'_attempt_consumption',lambda *args,**kwargs:(10,1.))
     monkeypatch.setattr(budget,'node_limits',lambda *args:dict(max_observed_tokens=100,max_seconds=100))
@@ -117,9 +117,14 @@ def test_budget_exit_does_not_search_native_sessions(exit_scene,monkeypatch,reas
         raise budget.NodeBudgetUnavailable(reason)
     monkeypatch.setattr(continuation,'session',forbidden)
     monkeypatch.setattr(budget,'accept_continuation',denied)
+    if reason=='worker_resume_budget_unavailable':
+        monkeypatch.setattr(budget,'snapshot',lambda *args:dict(max_tokens=100,max_seconds=100,seconds_remaining=0.,max_steps=6))
+    else:
+        monkeypatch.setattr(budget,'node_mode',lambda *args:'hard')
+        monkeypatch.setattr(budget,'_attempt_consumption',lambda *args,**kwargs:(100,1.))
     proof=worker_delivery.authorize_exit(root,job,record,reason)
     assert proof['kind']=='budget' and proof['reason']==reason
-    assert proof['consumption']==dict(tokens=10,seconds=1.)
+    assert proof['consumption']==dict(tokens=100 if reason=='worker_resume_node_exhausted' else 10,seconds=1.)
 
 
 @pytest.mark.parametrize('reason',['worker_resume_unsupported_backend','worker_resume_thread_unavailable','worker_resume_session_unavailable'])
@@ -151,7 +156,7 @@ def test_compiler_capture_reads_the_accepted_private_material_without_old_call_v
 def test_terminal_collector_consumes_the_supplied_current_inventory(scene,monkeypatch):
     job=c.build_job(scene,1,'H',[])
     record=scene/'native-evidence/001'
-    inventory=c.CurrentInventory(scene,job,record,0,[],{})
+    inventory=c.CurrentInventory(scene,job,record,0,[],{},policy={})
     def forbidden(*args,**kwargs):
         pytest.fail('The same terminal collector accepted current facts twice')
     def sealed(root,step,*,inventory):
@@ -172,7 +177,7 @@ def test_terminal_collector_consumes_the_supplied_current_inventory(scene,monkey
 def test_output_repair_admission_receives_the_same_current_inventory(scene,monkeypatch):
     job=c.build_job(scene,1,'H',[])
     record=scene/'native-evidence/001'
-    inventory=c.CurrentInventory(scene,job,record,0,[],{})
+    inventory=c.CurrentInventory(scene,job,record,0,[],{},policy={})
     class RepairReached(Exception):pass
     def malformed(*args,**kwargs):
         raise OutputRepairRequired('invalid_output','Original retained response requires repair')
@@ -236,7 +241,7 @@ def test_closed_scientific_node_cannot_be_observed_as_current_again(scene,monkey
 def test_direct_work_repair_failure_retains_its_explicit_current_inventory(scene,monkeypatch):
     job=c.build_job(scene,1,'W',[])
     record=scene/'native-evidence/001'
-    inventory=c.CurrentInventory(scene,job,record,0,[],{})
+    inventory=c.CurrentInventory(scene,job,record,0,[],{},policy={})
     monkeypatch.setattr(worker_delivery,'assessment',lambda *args,**kwargs:
         dict(status='incomplete',missing=['h001.missing']))
     with pytest.raises(WorkRepairRequired) as failure:

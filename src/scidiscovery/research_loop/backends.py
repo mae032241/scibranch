@@ -221,7 +221,7 @@ class Backend(ABC):
     @abstractmethod
     def format_observation(self, event): ...
     @abstractmethod
-    def validate_session_event(self, event, thread): ...
+    def validate_session_event(self, event, thread, *, session=None): ...
     @abstractmethod
     def validate_configuration(self, options): ...
     @classmethod
@@ -1446,7 +1446,7 @@ class Codex(Backend):
             return 'rejection' if self.format_rejection(event) else 'activity'
         return 'startup' if kind in {'thread.started','thread.observed','turn.started'} else 'activity'
 
-    def validate_session_event(self,event,thread):
+    def validate_session_event(self,event,thread,*,session=None):
         if not isinstance(event,dict) or event.get('type')!='thread.started' or event.get('thread_id')!=thread:
             raise ValueError('Original native thread start changed')
 
@@ -1672,7 +1672,7 @@ class Protocol(Backend):
     def validate_resume_session(self,session,workspace,home): raise ValueError('Native resume unsupported')
     def format_rejection(self,event): return False
     def format_observation(self,event): return 'activity'
-    def validate_session_event(self,event,thread): raise ValueError('Native session event unsupported')
+    def validate_session_event(self,event,thread,*,session=None): raise ValueError('Native session event unsupported')
     @staticmethod
     def validate_configuration(options):
         options=_native_options(options)

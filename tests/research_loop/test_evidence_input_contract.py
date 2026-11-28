@@ -19,9 +19,12 @@ def readonly_binding(arguments, source, target):
 @pytest.mark.parametrize('role', ['H', 'W', 'A', 'E'])
 def test_selection_contract_exposes_exact_history_ids_and_deferred_input_binding(role):
     instructions = c.response_instructions(dict(role=role))
-    text = instructions['stage_response' if role == 'W' else 'implementation_reuse']
-    if not (role == 'W'):
-        assert text.count(c.IMPLEMENTATION_REUSE) == 1
+    if role == 'A':
+        assert 'implementation_reuse' not in instructions
+    else:
+        text = instructions['stage_response' if role == 'W' else 'implementation_reuse']
+        if role != 'W':
+            assert text.count(c.IMPLEMENTATION_REUSE) == 1
     assert 'implementation_selection' not in c.result_schema(role)['required']
 
 

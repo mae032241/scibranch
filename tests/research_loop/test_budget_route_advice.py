@@ -54,10 +54,10 @@ def test_role_planning_uses_control_allowance_without_rewriting_science(tmp_path
         body=prompt[len(instruction)+1:]
     else:
         body=prompt
-    serialized_status=body.split('\n',1)[1]
+    serialized_status=next(line for line in body.splitlines() if line.startswith('{'))
     delivered_status,status_end=json.JSONDecoder().raw_decode(serialized_status)
     assert delivered_status==status
-    if not (role=='W'):
+    if role!='W':
         assert serialized_status[status_end:]==''
     assert schema==c.result_schema(role,job['handoff_protocol'],'selection' in job,**c.response_options(job))
     assert instruction.startswith(job['native_role_instruction']+'\n')
@@ -110,8 +110,13 @@ def test_restricted_returns_do_not_expand_scientific_scope(tmp_path,variant,role
         task['review_instruction']='Independently assess the exact original.'
     prompt,instruction,schema=native.render_scientific_request(job,task,intent,backend_name=backend_name,
         instruction_transport=transport,**options)
-    assert schema==c.result_schema(role,job['handoff_protocol'],**c.response_options(job))
-    if variant=='formal_review':assert instruction==task['review_instruction']
+    expected_schema=c.result_schema(role,job['handoff_protocol'],
+        **c.response_options(job,author_closeout=variant=='author'))
+    if variant=='author' and 'stage_intent' in expected_schema['properties']:
+        expected_schema['properties']['stage_intent']['enum']=['decision']
+    assert schema==expected_schema
+    if variant=='formal_review':assert instruction.startswith(task['review_instruction'])
+    elif variant=='author':assert instruction.startswith(native.AUTHOR_INSTRUCTION)
     else:assert instruction.startswith(job['native_role_instruction']+'\n')
 
 
@@ -214,7 +219,12 @@ def test_default_fixed_contract_retains_room_for_full_repair_diagnostic(role,rep
     # embeds those same bytes and must not count them a second time.
     embedded,_,_=native.render_scientific_request(job,rules,intent,backend_name=backend,
         instruction_transport='prompt',**options)
-    assert embedded==instruction+'\n'+prompt
+    if backend=='codex':
+        assert embedded.startswith(job['native_role_instruction']+'\n')
+        assert len(embedded.encode())<=c.MAX_FIXED_RESPONSE_BYTES
+        assert len((instruction+'\n'+prompt).encode())<=c.MAX_FIXED_RESPONSE_BYTES
+    else:
+        assert embedded==instruction+'\n'+prompt
     fixed_bytes=len((instruction+'\n'+prompt).encode())+len(
         json.dumps(rules,ensure_ascii=False,separators=(',',':')).encode())
     total=fixed_bytes+(0 if repair else 512)

@@ -14,14 +14,15 @@ def test_retired_cli_command_is_rejected_before_opening_instance(tmp_path, comma
 
 
 def test_saved_startup_successor_cannot_enter_supported_continuation_chain(tmp_path, monkeypatch):
-    from scidiscovery.research_loop import native_usage
+    from scidiscovery.research_loop import native, native_usage
     from test_reboot_reentry import THREAD, interrupted_instance
     accept_node = budget.accept_node
     def accept_original(root, job):
         anchor = accept_node(root, job)
         record = execution.origin(root, job['step'])
         intent = dict(step=job['step'], task_ref=c.record_ref(root/'jobs/001.json'),
-            budget_slice=anchor, **profiles.binding(c.settings(root, job), job))
+            budget_slice=anchor, operator_interrupt_version=native.OPERATOR_INTERRUPT_VERSION,
+            **profiles.binding(c.settings(root, job), job))
         c.write(record/'native-intent.json', intent)
         accepted_budget.accept_native(root, job['step'], record, intent)
         return anchor

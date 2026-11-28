@@ -52,12 +52,20 @@ def test_unknown_flag_values_missing_and_empty_required_values_are_rejected(tmp_
 
 
 @pytest.mark.parametrize('command', ['run', 'compile'])
-@pytest.mark.parametrize('value', ['0', '01', '-1', '1.0', 'h001.m1', ' 1', '1=2'])
+@pytest.mark.parametrize('value', [' 1', '1 ', 'h001 m1', '\t1', '1\n2', '\x7f'])
 @pytest.mark.parametrize('equals', [False, True])
-def test_mechanism_remains_an_exact_positive_catalog_decimal(tmp_path, command, value, equals):
+def test_mechanism_rejects_whitespace_and_control_characters(tmp_path, command, value, equals):
     option = [f'--mechanism={value}'] if equals else ['--mechanism', value]
-    with pytest.raises(e.CallerError, match='exact positive decimal mechanism number'):
+    with pytest.raises(e.CallerError, match='exact existing mechanism_ref or a positive decimal number'):
         bridge._arguments([command, *option], tmp_path)
+
+
+@pytest.mark.parametrize('command', ['run', 'compile'])
+@pytest.mark.parametrize('value', ['1', 'h001.m1', 'w003.baseline'])
+@pytest.mark.parametrize('equals', [False, True])
+def test_mechanism_accepts_catalog_decimal_or_mechanism_ref_syntax(tmp_path, command, value, equals):
+    option = [f'--mechanism={value}'] if equals else ['--mechanism', value]
+    assert bridge._arguments([command, *option], tmp_path) == [command, *option]
 
 
 @pytest.mark.parametrize('option', sorted(bridge.PATH_OPTIONS))

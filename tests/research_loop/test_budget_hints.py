@@ -300,7 +300,7 @@ def test_worker_receipts_keep_each_actual_shared_exhaustion_deliverable(advice,f
     limits['advance_seconds']=intent['budget_slice']['advance_seconds']+24.
     meter=dict(input_tokens=80,cached_input_tokens=0,output_tokens=0)
     first=publish(meter)
-    assert first['notice_keys']=='time-node token-node'
+    assert first['notice_keys']=='time-node-near token-node-near'
     work=c.workspace(root,1)
     for dimension in ('time','token'):
         assert budget_notice.hook_output(work,0)['hookSpecificOutput']['additionalContext']==first['closeout_notices'][dimension]['text']
@@ -312,7 +312,7 @@ def test_worker_receipts_keep_each_actual_shared_exhaustion_deliverable(advice,f
     other='time' if first_exhausted=='token' else 'token'
     keys=budget_notice.typed_notice_keys(one,one['closeout_notices'])
     assert keys[first_exhausted]==first_exhausted+'-shared-exhausted'
-    assert keys[other]==other+'-node'
+    assert keys[other]==other+'-node-near'
     assert one['closeout_notices'][first_exhausted]['cause']=='shared'
     assert one['closeout_notices'][other]==first['closeout_notices'][other]
     assert budget_notice.hook_output(work,2)['hookSpecificOutput']['additionalContext']==one['closeout_notices'][first_exhausted]['text']

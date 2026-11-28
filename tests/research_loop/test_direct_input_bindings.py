@@ -108,8 +108,11 @@ def test_selected_material_rejects_same_size_replacement_from_private_seal(tmp_p
     successor=c.build_job(root,2,'W',[1])
     assert successor['direct_materials']==[public]
     mounts=shared_input_views.mount_arguments(root,successor,c.workspace(root,2),include_skills=False)
-    assert any(mounts[index:index+3]==['--ro-bind',public['source'],str(c.workspace(root,2)/public['path'])]
-        for index in range(len(mounts)-2))
+    expected_mounts={
+        ('--ro-bind',public['source'],str(c.workspace(root,2)/public['path'])),
+        ('--ro-bind',str(Path(public['source']).parent),str((c.workspace(root,2)/public['path']).parent)),
+    }
+    assert any(tuple(mounts[index:index+3]) in expected_mounts for index in range(len(mounts)-2))
     provenance=c.read(root/seal['source_provenance']['path'])
     assert provenance['materials']==[public]
     assert set(c.file_ref(Path(public['source'])))=={'path','size_bytes'}

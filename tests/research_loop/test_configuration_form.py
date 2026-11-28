@@ -601,8 +601,7 @@ def test_normalized_breadth_seconds_survive_invalid_edit_correction_and_save(tmp
     draft = complete(tmp_path)
     # The ordinary creation path supplies a float-valued default; sub-second
     # ceilings are valid too. Counts and token ceilings remain integers.
-    if seconds != search.DEFAULT_POLICY['max_w_seconds']:
-        draft['document']['budget']['breadth'] = dict(search.DEFAULT_POLICY, max_w_seconds=seconds)
+    draft['document']['budget']['breadth'] = dict(search.DEFAULT_POLICY, max_w_seconds=seconds)
     form.create(draft)
     root = tmp_path / 'instance'
     state = configuration_updates.status(root)

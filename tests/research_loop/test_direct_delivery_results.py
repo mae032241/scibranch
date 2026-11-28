@@ -112,13 +112,13 @@ def test_direct_delivery_result_uses_exact_saved_author_and_candidate_original(t
     monkeypatch.setattr(native, 'execute_native', forbidden)
     monkeypatch.setattr(c, 'validate', forbidden)
     calls = []
-    load_closeout = ui_saved_status.closeout
+    load_result = ui_saved_status.result
 
     def counted(*args, **options):
         calls.append(1)
-        return load_closeout(*args, **options)
+        return load_result(*args, **options)
 
-    monkeypatch.setattr(ui_saved_status, 'closeout', counted)
+    monkeypatch.setattr(ui_saved_status, 'result', counted)
     _, _, headers = ui.get('/view?' + urlencode({'token': ui.read_token}), host=ui.host)
     status, body, _ = ui.get('/final-results', host=ui.host, cookie=headers['Set-Cookie'])
     page = body.decode()

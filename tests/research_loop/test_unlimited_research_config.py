@@ -105,15 +105,18 @@ def test_programmatic_prepare_retains_nullable_globals_and_finite_storage_window
 
 
 def test_default_local_execution_retains_65_second_hard_limit(tmp_path, monkeypatch):
+    from scidiscovery.research_loop import execution_timeouts
     configurations = []
-    def configured(value):
-        configurations.append(value)
-        return value
+    original = experiments.operator_configuration
+    def configured(value, **kwargs):
+        configurations.append((value, kwargs))
+        return original(value, **kwargs)
     monkeypatch.setattr(experiments, 'operator_configuration', configured)
     settings = controller.prepare(**prepare_options(tmp_path),
         experiment_mode='local', validate_only=True)
-    assert configurations[0]['configuration']['max_seconds'] == 65
-    assert settings['execution_config']['configuration']['max_seconds'] == 65
+    assert configurations[0][1] == dict(initial_research_seconds=None)
+    assert settings['execution_config']['configuration']['default_timeout_seconds'] == 900
+    assert settings['execution_config']['configuration']['max_seconds'] == execution_timeouts.UNLIMITED_RESEARCH_MAX_SECONDS
 
 
 @pytest.mark.parametrize('tokens,seconds', [(None, None), (None, 120), (1000, None)])

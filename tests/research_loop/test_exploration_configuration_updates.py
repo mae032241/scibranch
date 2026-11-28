@@ -39,5 +39,5 @@ def test_saved_thinking_target_is_real_native_advice_with_original_meter(tmp_pat
     assert outcome['budget_slice']['limits']['max_observed_tokens'] == 17
     assert c.validate(c.workspace(root, 2))['summary'] == 'A bounded finding'
     hint = c.read(c.workspace(root, 2) / 'work/budget-status.json')
-    assert hint['targets']['max_observed_tokens'] == 17
+    assert hint['node_soft_target']['target_tokens'] == 17
     assert hint['scope'] == 'advice_only_not_authorization_or_scientific_evidence'

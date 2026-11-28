@@ -133,7 +133,9 @@ def test_no_tool_boundary_cannot_interrupt_running_work_or_launch_a(tmp_path):
 def test_token_soft_target_does_not_mechanically_require_a_but_shared_notice_remains_bounded():
     alert = notice.closeout_notice(dict(role='W'), {}, dimension='token',
         target_reached=True, shared_reached=False, followup_tokens=dict(A=100))
-    assert alert is None
+    assert alert is not None and alert['cause'] == 'node'
+    assert len(alert['text'].encode()) <= notice.MAX_NOTICE_BYTES
+    assert 'No forced stop' in alert['text']
     shared = notice.closeout_notice(dict(role='W'), {}, dimension='token',
         target_reached=True, shared_reached=True)
     assert len(shared['text'].encode()) <= notice.MAX_NOTICE_BYTES
@@ -212,8 +214,9 @@ def test_producer_uses_loaded_duration_and_current_context_handoff(hint_producer
     state['observation']['context_windows']['windows_started'] = 3
     reached = publish()
     assert reached['closeout_notices']['progress']['text'] == notice.WORKER_CONTEXT_TEXT
-    assert reached['active_seconds'] == 10. and reached['targets'] is None
-    assert reached['target_kind'] == 'context_window_only'
+    assert 'targets' not in reached
+    assert reached['node_soft_target']['active_seconds'] == 10.
+    assert reached['target_kind'] == 'soft_target'
     assert len((work / 'work/budget-status.json').read_bytes()) <= 4096
 
 

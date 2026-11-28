@@ -115,6 +115,7 @@ def test_service_backoff_uses_frozen_shared_deadline_and_retains_wait_counters(c
     budget.amend(root, max_seconds=2, authorization_note='Bound this control-clock fixture')
     saved = dict(local_wait_seconds=1., service_wait_seconds=1., next_attempt_at='original schedule')
     path = root / 'host-runtime/service-wait-fixture.json'
+    c.write(path.parent / 'native-intent.json', {})
     decision = dict(action='retry', reason='native_temporary', delay_seconds=3.)
     policy = dict(max_backoff_seconds=3., max_wait_seconds=5.)
     monotonic = [0.]
@@ -136,12 +137,14 @@ def test_service_backoff_uses_frozen_shared_deadline_and_retains_wait_counters(c
     monkeypatch.setattr(continuation, 'automatic_start', lambda *_, **kwargs:starts.append(kwargs))
     free = budget.waiting_is_free(c.settings(root))
     original = (root / 'settings.json').read_bytes()
+    from types import SimpleNamespace
+    inventory = SimpleNamespace(job=dict(step=1, role='W', task_view_version=c.TASK_VIEW_VERSION))
     with controller._writer(root):
         if free:
-            controller._wait_automatic_recovery(root, 1, decision, inventory={})
+            controller._wait_automatic_recovery(root, 1, decision, inventory=inventory)
         else:
             with pytest.raises(budget.NodeBudgetUnavailable, match='wall_limit'):
-                controller._wait_automatic_recovery(root, 1, decision, inventory={})
+                controller._wait_automatic_recovery(root, 1, decision, inventory=inventory)
     assert len(starts) == int(free)
     assert saved['local_wait_seconds'] == saved['service_wait_seconds'] == (4. if free else 3.)
     assert saved['status'] == ('started' if free else 'stopped')
@@ -153,13 +156,16 @@ def test_free_waiting_does_not_remove_finite_service_backoff_limit(clocked, monk
     root, _ = clocked
     saved = dict(local_wait_seconds=1., service_wait_seconds=1., next_attempt_at='original schedule')
     path = root / 'host-runtime/service-wait-fixture.json'
+    c.write(path.parent / 'native-intent.json', {})
     monkeypatch.setattr(controller, '_recovery_state', lambda *_:(path, saved))
     monkeypatch.setattr(controller, '_recovery_remaining', lambda *_:3.)
     monkeypatch.setattr(configuration_updates, 'for_step',
         lambda *_:dict(resume_policy=dict(automatic_recovery=dict(max_wait_seconds=3.))))
     monkeypatch.setattr(continuation, 'automatic_start',
         lambda *_, **__:pytest.fail('Consumed service wait cannot authorize another attempt'))
+    from types import SimpleNamespace
+    inventory = SimpleNamespace(job=dict(step=1, role='W', task_view_version=c.TASK_VIEW_VERSION))
     with controller._writer(root), pytest.raises(controller._AutomaticRecoveryUnavailable, match='automatic_recovery_wait_limit'):
-        controller._wait_automatic_recovery(root, 1, dict(action='retry'), inventory={})
+        controller._wait_automatic_recovery(root, 1, dict(action='retry'), inventory=inventory)
     assert saved['service_wait_seconds'] == saved['local_wait_seconds'] == 1.
     assert saved['status'] == 'stopped' and saved['next_attempt_at'] is None

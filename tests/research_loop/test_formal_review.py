@@ -128,7 +128,7 @@ event=dict(cwd=str(work),session_id=thread,hook_event_name='PostModelRequest',st
 if not missing:event['transcript_path']=str(transcript)
 def hook(name,payload):
  handler=config['hooks'][name][0]['hooks'][0]
- result=subprocess.run(shlex.split(handler['command']),input=json.dumps(payload).encode(),
+ result=subprocess.run(handler['command'],shell=True,input=json.dumps(payload).encode(),
   stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=handler['timeout'],check=True)
  return result.stdout
 send(dict(id=request['id'],result=dict(turn=dict(id='turn-one',items=[],status='inProgress'))))

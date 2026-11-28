@@ -35,23 +35,26 @@ def scene(tmp_path,mode,*,policy=None):
 
 
 def publish(root,job,intent,limits,facts):
+    published=budget.publish_review(root,job,intent,limits,
+        dict(input_tokens=2,cached_input_tokens=1,output_tokens=1),facts=facts,observed=True)
     budget.write_node_hint(root,job,intent,limits,
         dict(input_tokens=2,cached_input_tokens=1,output_tokens=1),facts=facts,observed=True)
     work=c.workspace(root,1)
     path=work/'work/budget-status.json'
     assert path.stat().st_size<=4096
-    return work,c.read(path)
+    return work,c.read(path),published
 
 
 @pytest.mark.parametrize('mode',['off','notice','review'])
 def test_live_call_modes_project_effort_without_authorizing_early_reflection(tmp_path,mode):
     root,job,intent,limits,facts,live=scene(tmp_path,mode)
     facts['research_investment']=live
-    work,hint=publish(root,job,intent,limits,facts)
-    assert hint['research_investment']['total_calls']==4
-    assert hint['research_investment']['coverage']=='live'
-    assert hint['research_investment']['mode']==mode
+    work,hint,published=publish(root,job,intent,limits,facts)
     review=c.read(budget._review_directory(root,job)/'review.json')
+    assert published['research_investment']['total_calls']==4
+    assert published['research_investment']['coverage']=='live'
+    assert published['research_investment']['mode']==mode
+    assert 'research_investment' not in hint
     assert review['pending'] is False
     assert 'direction_review' not in hint
     assert facts['head']['search']['supervision']['investment']['total_calls']==0
@@ -61,9 +64,10 @@ def test_live_call_modes_project_effort_without_authorizing_early_reflection(tmp
 def test_missing_live_projection_is_an_explicit_lower_bound_not_zero_progress(tmp_path):
     root,job,intent,limits,facts,live=scene(tmp_path,'notice')
     facts['research_investment']=None
-    work,hint=publish(root,job,intent,limits,facts)
-    assert hint['research_investment']['coverage']=='accepted_lower_bound'
-    assert hint['research_investment']['due'] is None
+    work,hint,published=publish(root,job,intent,limits,facts)
+    assert published['research_investment']['coverage']=='accepted_lower_bound'
+    assert published['research_investment']['due'] is None
+    assert 'research_investment' not in hint
     assert 'direction_review' not in hint
     assert budget_notice.hook_output(work,0) is None
 
@@ -75,7 +79,7 @@ def test_explicit_operational_review_reaches_existing_safe_gate_on_long_worker(t
     # call has completed. Missing live call data stays an explicit lower bound.
     facts['shared']=dict(observed_tokens=30_000,accounted_tokens=30_000,unknown_steps=[])
     facts['research_investment']=None
-    work,hint=publish(root,job,intent,limits,facts)
+    work,hint,_=publish(root,job,intent,limits,facts)
     review=c.read(budget._review_directory(root,job)/'review.json')
     assert review['pending'] and review['reason']=='worker_direction_review_due'
     assert review['direction_review']==hint['direction_review']
@@ -94,14 +98,15 @@ def test_default_fresh_input_rule_does_not_treat_live_calls_as_completed_receipt
         policy=current_policy())
     facts['shared']=dict(observed_tokens=100,accounted_tokens=100,unknown_steps=[])
     facts['research_investment']=live
-    work,hint=publish(root,job,intent,limits,facts)
-    assert hint['research_investment']['total_calls']==4
-    assert hint['research_investment']['due'] is False
-    assert hint['research_investment']['suppression_reason']=='no_new_review_input'
-    assert 'direction_review' not in hint
+    work,hint,published=publish(root,job,intent,limits,facts)
     review=c.read(budget._review_directory(root,job)/'review.json')
+    assert published['research_investment']['total_calls']==4
+    assert published['research_investment']['due'] is False
+    assert published['research_investment']['suppression_reason']=='no_new_review_input'
+    assert 'research_investment' not in hint
+    assert 'direction_review' not in hint
     assert review['pending'] is False
     facts['shared']=dict(observed_tokens=20_000,accounted_tokens=20_000,unknown_steps=[])
-    work,hint=publish(root,job,intent,limits,facts)
+    work,hint,_=publish(root,job,intent,limits,facts)
     assert 'direction_review' not in hint
     assert c.read(budget._review_directory(root,job)/'review.json')['pending'] is False

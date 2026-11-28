@@ -366,7 +366,7 @@ def test_collection_startup_receipt_window_never_respawns_an_already_started_rec
     monkeypatch.setattr(controller.continuation, 'automatic_decision', lambda root, step, *, inventory=None:
         dict(action='none') if started[0] else dict(scene.decision))
     monkeypatch.setattr(controller.continuation, 'seal_or_repair', seal)
-    monkeypatch.setattr(contracts,'accept_current_inventory',lambda root,step:object())
+    monkeypatch.setattr(contracts,'accept_current_inventory',lambda root,step:SimpleNamespace(policy={},native_outcome=None))
     monkeypatch.setattr(controller.native, 'execute_native', execute)
     assert controller._native_call(scene.root, 1, launch=newly_started) == dict(sealed=True)
     assert starts == [(scene.root, 1, 1)]
@@ -581,10 +581,11 @@ def test_native_failure_owner_rechecks_current_original_before_offering_resume(r
         base={}
         @property
         def current_job(self):return self['current_job']
+        def row(self, key):return dict(step=1,intent=contracts.read(scene.record/'native-intent.json'),status='closed') if key.startswith('attempt/') else None
     head=Head(current_job=dict(step=1,job_ref=contracts.record_ref(scene.root/'jobs/001.json')),
         closeout=None,final_return=None,active_audit=None,unresolved_actions=[],
         delivery_preparation=dict(unresolved_ref=None))
-    def proof(*args):
+    def proof(*args,**kwargs):
         if blocked=='process_identity':
             raise controller.continuation.ResumeUnavailable('unexpected_recovery_original_process_identity_invalid')
         return dict(status='stopped')
@@ -596,8 +597,8 @@ def test_native_failure_owner_rechecks_current_original_before_offering_resume(r
     monkeypatch.setattr(accepted_budget,'usage',lambda root,*,head:dict(accounted_tokens=2))
     monkeypatch.setattr(contracts,'settings_for_job',lambda root,job,**kwargs:
         dict(resume_policy=dict(max_attempts=2)))
-    monkeypatch.setattr(controller.execution,'accepted_intents_from_facts',
-        lambda *args,**kwargs:[(scene.record,intent)])
+    monkeypatch.setattr(controller.execution,'accepted_attempts_from_facts',
+        lambda *args,**kwargs:[(scene.record,dict(step=1,intent=intent,status='closed'))])
     monkeypatch.setattr(controller.budget,'execution_blocked',lambda root:False)
     monkeypatch.setattr(execution_recovery,'pending',lambda root:blocked=='managed_execution')
     monkeypatch.setattr(controller.correction,'gate',lambda *args:None)

@@ -49,7 +49,12 @@ def _no_old_verification(monkeypatch):
                 '_accept_managed_input_coverage', 'validate_observation', 'validate_managed_original'):
             patch.setattr(history, name, forbidden)
         patch.setattr(experiments, 'verify_observation', forbidden)
-        patch.setattr(originals, '_check_identity', forbidden)
+        original_check = originals._check_identity
+        def check_job_only(actual, expected, *args, **kwargs):
+            if Path(actual).parent.name == 'jobs' or (isinstance(expected, dict) and str(expected.get('path', '')).startswith('jobs/')):
+                return original_check(actual, expected, *args, **kwargs)
+            return forbidden(actual, expected, *args, **kwargs)
+        patch.setattr(originals, '_check_identity', check_job_only)
         yield calls
     assert calls == []
 

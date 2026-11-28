@@ -91,7 +91,7 @@ def test_loader_reads_exact_head_once_and_ignores_historical_numbers(tmp_path, m
         reads.append(actual)
         return read(actual)
     def head_stat(actual, *args, **kwargs):
-        assert actual == path
+        assert actual in {path, tmp_path / 'control-ledger.lock'}
         return stat(actual, *args, **kwargs)
     class HistoricalNumbers:
         def __iter__(self):

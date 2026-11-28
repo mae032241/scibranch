@@ -27,14 +27,25 @@ def prepare(tmp_path, *, enabled=True):
 def mechanism_rows(root, step):
     job = c.read(root / 'jobs' / f'{step:03d}.json')
     public = accepted_prefix.visibility(root, accepted_prefix.for_job(job))
-    rows = c.read(public / 'breadth-table.json')['mechanisms']
+    table = c.read(public / 'breadth-table.json')
+    rows = table['mechanisms']
+    defaults = table.get('mechanism_defaults', {})
+    base = table.get('original_base', '')
     snapshot = root / job['history']['breadth_snapshot']['path']
     assert snapshot.stat().st_mode & 0o222 == 0
     frozen = c.read(snapshot)['table']['mechanisms']
     assert {row['mechanism_ref'] for row in rows} == set(frozen)
     for row in rows:
-        assert all(row[key] == frozen[row['mechanism_ref']][key]
-            for key in ('source_step', 'source_role', 'origin_ref'))
+        expected = frozen[row['mechanism_ref']]
+        assert all(row.get(key, defaults.get(key)) == expected[key] for key in ('source_step', 'source_role'))
+        if 'origin_ref' in row:
+            assert row['origin_ref'] == expected['origin_ref']
+        else:
+            assert expected['origin_ref']['mechanism_ref'] == row['mechanism_ref']
+            assert expected['origin_ref']['source_step'] == expected['source_step']
+            assert expected['origin_ref']['source_role'] == expected['source_role']
+        if base and not row['original'].startswith('inputs/history/'):
+            row['original'] = base + row['original']
     return rows, public
 
 

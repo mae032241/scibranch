@@ -1378,12 +1378,13 @@ class Pi(Backend):
                 or any(event[key] != session.get(key) for key in ('thread_id', 'path', 'workspace', 'profile'))):
             raise ValueError('Pi participant event changed')
         return ('pi_native_session', session['thread_id'])
-    def validate_session_event(self, event, thread):
+    def validate_session_event(self, event, thread, *, session=None):
         from .pi_sessions import validate_session_event
         validate_session_event(event, thread)
-        if self._resume_original is None:raise ValueError('Pi session event requires its acquired original')
-        session = self._resume_original['session']
-        if session['thread_id'] != thread or any(event[k] != session[k] for k in ('path', 'workspace', 'profile')):
+        if session is None:
+            if self._resume_original is None:raise ValueError('Pi session event requires its acquired original')
+            session = self._resume_original['session']
+        if not isinstance(session, dict) or session.get('thread_id') != thread or any(event[k] != session.get(k) for k in ('path', 'workspace', 'profile')):
             raise ValueError('Pi session event differs from its exact original')
     def format_rejection(self, event): return False
     def format_observation(self, event): return 'activity'

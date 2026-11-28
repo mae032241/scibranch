@@ -110,8 +110,8 @@ def test_postpreflight_budget_race_preserves_unused_w_and_returns_final_report(t
         if job['role'] == 'W':
             unused.append((root/'jobs/002.json').read_bytes())
         return job
-    def raced_limit(root, settings):
-        return 'wall_limit' if unused else original_limit(root, settings)
+    def raced_limit(root, settings, **kwargs):
+        return 'wall_limit' if unused else original_limit(root, settings, **kwargs)
     monkeypatch.setattr(c, 'build_job', build)
     monkeypatch.setattr(controller, '_launch_limit', raced_limit)
     result = controller.run(root)

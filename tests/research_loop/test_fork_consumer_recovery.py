@@ -215,7 +215,7 @@ def test_inherited_git_observer_uses_copied_controls_and_keeps_science_stat_chec
     assert observation['source_code_version']==row['accepted']['code_version']
     managed=history._observe_managed_calls(root,job,call_ids=[call])[0]
     source=originals.node(root,job['step']);closure=fork_sources._Closure()
-    closure.task(source,selected=True);closure.call(source,managed)
+    closure.task(source,selected=True,job=saved_job);closure.call(source,managed)
     entries=list(closure.entries.values());store=tmp_path/'reader-child'/originals.FORK_DIRECTORY
     for entry in entries:
         if entry['visibility'] in {'host_proof','effect_only'}:

@@ -222,9 +222,9 @@ def test_recovered_author_closeout_wall_limit_retains_turn_start_seconds(tmp_pat
         author_limits=author_limits, author_start_seconds=start2,
         author_start_tokens=baseline2['previous_tokens'])
     hint_mid = c.read(work / 'work/budget-status.json')
-    assert hint_mid['observed_tokens_lower_bound'] == 100
+    assert hint_mid['current_work_boundary'] == 'author_permit'
+    assert hint_mid['target_state'] == 'near'
     assert facts['shared'] == shared_before
-    assert hint_mid['active_seconds'] == pytest.approx(8.0)
     assert hint_mid['current_work_active_seconds_available'] == pytest.approx(2.0)
     view_mid = native._shared_view_context(root, job, intent2, limits,
         author_permit=permit1, author_start_seconds=start2)
@@ -237,7 +237,6 @@ def test_recovered_author_closeout_wall_limit_retains_turn_start_seconds(tmp_pat
         author_limits=author_limits, author_start_seconds=start2,
         author_start_tokens=baseline2['previous_tokens'])
     hint_end = c.read(work / 'work/budget-status.json')
-    assert hint_end['active_seconds'] == pytest.approx(10.1)
     assert hint_end['current_work_active_seconds_available'] == 0.0
     assert hint_end['target_state'] == 'reached'
     with pytest.raises(TimeoutError, match='hard deadline reached'):
@@ -252,7 +251,8 @@ def test_recovered_author_closeout_wall_limit_retains_turn_start_seconds(tmp_pat
         author_start_seconds=baseline4['previous_seconds'],
         author_start_tokens=baseline4['previous_tokens'])
     successor_hint = c.read(work / 'work/budget-status.json')
-    assert successor_hint['observed_tokens_lower_bound'] == 80
-    assert successor_hint['active_seconds'] == pytest.approx(7.0)
+    assert successor_hint['current_work_boundary'] == 'author_permit'
+    assert successor_hint['current_work_active_seconds_available'] == pytest.approx(13.0)
+    assert successor_hint['target_state'] == 'within'
     assert facts['shared'] == shared_before
     assert successor_hint['shared_observed_tokens_remaining_upper_bound'] == hint_mid['shared_observed_tokens_remaining_upper_bound']

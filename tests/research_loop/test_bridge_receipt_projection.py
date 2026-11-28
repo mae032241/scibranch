@@ -173,7 +173,9 @@ def test_host_verified_terminal_hint_survives_actual_client_and_cli_stdout(chain
     originals={name:(claims/'S001'/name).read_bytes()
         for name in ('submit.json','binding.json','response.json','outcome.json')}
     bridge._handle(server,(directory/'submit.json').read_bytes())
-    assert c.read(directory/'response.json')['result']['handoff']==result['handoff']
+    raw_handoff=c.read(directory/'response.json')['result']['handoff']
+    assert {k:v for k,v in raw_handoff.items() if k!='instruction'}=={k:v for k,v in result['handoff'].items() if k!='instruction'}
+    assert result['handoff']['instruction']=='Original call complete.'
     assert len(executions)==1
     assert backend.submits==1 and len(e.Records(config).calls())==1
     assert all((claims/'S001'/name).read_bytes()==raw for name,raw in originals.items())

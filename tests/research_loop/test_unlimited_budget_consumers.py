@@ -77,7 +77,7 @@ def test_unlimited_review_deadline_keeps_finite_lease(tmp_path,monkeypatch,deadl
     config,_=review_projection(tmp_path,monkeypatch,deadline=deadline,lease=lease)
     value=experiments.review_status(config)
     assert value['reason']==reason and value['requested']==bool(reason)
-    assert value['enforced']==(reason!='host_review_observation_expired')
+    assert value['enforced']==(reason=='review_deadline_reached')
 
 
 @pytest.mark.parametrize('field,value', [
@@ -113,7 +113,7 @@ def test_optional_role_percentages_have_no_quota_on_unlimited_tokens(monkeypatch
 
 @pytest.mark.parametrize('seconds', [None,.25])
 def test_managed_wait_polls_and_wakes_with_nullable_shared_time(tmp_path,monkeypatch,seconds):
-    job=dict(step=1,role='W');c.write(tmp_path/'jobs/001.json',job)
+    job=dict(step=1,role='W',task_view_version=c.TASK_VIEW_VERSION);c.write(tmp_path/'jobs/001.json',job)
     call=tmp_path/'call';call.mkdir();accepted=call/'accepted.json';c.write(accepted,dict(call_id='original'))
     record=tmp_path/'attempt';record.mkdir()
     config=dict(execution_interface=dict(capabilities=dict(query=True)))
@@ -123,7 +123,7 @@ def test_managed_wait_polls_and_wakes_with_nullable_shared_time(tmp_path,monkeyp
     monkeypatch.setattr(continuation,'validate_wake_policy',lambda *args:None)
     states=iter(['running','succeeded'])
     monkeypatch.setattr(experiments,'load',lambda config:SimpleNamespace(status_details=lambda call:dict(state=next(states))))
-    def observe(*args):
+    def observe(*args, **kwargs):
         value=dict(status='known_success');c.write(call/'execution-observation.json',value)
         return value
     monkeypatch.setattr(experiments,'record_observation',observe)
@@ -158,7 +158,7 @@ class FundingAccepted(Exception):
 @pytest.mark.parametrize('tokens,seconds,allowed', [(None,None,True),(None,10,True),(151,None,True),(150,None,False),(None,9,False)])
 def test_author_funding_accepts_unlimited_shared_dimensions_but_keeps_finite_reserves(
         tmp_path,monkeypatch,successor,tokens,seconds,allowed):
-    job=dict(step=1,role='W');c.write(tmp_path/'jobs/001.json',job)
+    job=dict(step=1,role='W',task_view_version=c.TASK_VIEW_VERSION);c.write(tmp_path/'jobs/001.json',job)
     origin=tmp_path/'attempt';origin.mkdir()
     source=origin/'continuations/001' if successor else origin;source.mkdir(parents=True,exist_ok=True)
     c.write(source/'native-intent.json',{})
@@ -180,12 +180,12 @@ def test_author_funding_accepts_unlimited_shared_dimensions_but_keeps_finite_res
     monkeypatch.setattr(budget,'effective_max_steps',lambda *args:5)
     monkeypatch.setattr(budget,'used_steps',lambda *args:1)
     monkeypatch.setattr(native,'usage',lambda *args:dict(accounted_tokens=100,observed_tokens=100))
-    def accepted(*args):raise FundingAccepted()
+    def accepted(*args, **kwargs):raise FundingAccepted()
     if successor:
         path=author_closeout.successor_path(tmp_path,1)
-        c.write(path,dict(max_tokens=10,max_seconds=5,authorization_note='bounded',authorization_statement='original authorization'))
+        c.write(path,dict(attempt=2,max_tokens=10,max_seconds=5,authorization_note='bounded',authorization_statement='original authorization'))
         monkeypatch.setattr(author_closeout,'validate_successor',lambda root,value:value)
-        monkeypatch.setattr(author_closeout,'require_successor_eligibility',accepted)
+        monkeypatch.setattr(author_closeout,'_require_successor_eligibility_for_job',accepted)
         action=lambda:author_closeout.start_successor(tmp_path,1,max_tokens=10,max_seconds=5,
             authorization_note='bounded',authorization_statement='original authorization')
     else:

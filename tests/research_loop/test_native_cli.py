@@ -410,7 +410,7 @@ def test_next_role_receives_science_without_parent_bindings(instance):
     task = contracts.read(contracts.workspace(instance, 2) / 'science-task.json')
     assert [item['conclusion'] for item in task['parents']] == ['inputs/parents/001/conclusion.json']
     assert all(set(item) == {'conclusion', 'artifacts', 'role', 'limitations', 'limitations_omitted_count',
-                             'history_alias'} for item in task['parents'])
+                             'history_alias', 'summary', 'scientific_result'} for item in task['parents'])
     assert 'sha256' not in json.dumps(task)
 
 
@@ -441,7 +441,8 @@ def test_terminal_wait_seals_only_after_the_exact_original_runner_exits(tmp_path
     monkeypatch.setattr(execution,'identity',lambda *a:'original-call')
     monkeypatch.setattr(runtime,'node_state',lambda *a:'terminal')
     monkeypatch.setattr(checkpoint,'enabled',lambda *a:False)
-    inventory=object()
+    from types import SimpleNamespace
+    inventory=SimpleNamespace(policy={},native_outcome=None)
     _terminal_collection_facts(monkeypatch,inventory)
     def process_live(receipt,binding):
         assert receipt==runner and binding=='original-call'
@@ -474,7 +475,8 @@ def test_wait_preserves_unknown_or_failed_original_without_resubmission(tmp_path
     monkeypatch.setattr(runtime,'node_state',lambda *a:state)
     monkeypatch.setattr(runtime,'process_live',lambda *a:False)
     monkeypatch.setattr(checkpoint,'enabled',lambda *a:False)
-    _terminal_collection_facts(monkeypatch,object())
+    from types import SimpleNamespace
+    _terminal_collection_facts(monkeypatch,SimpleNamespace(policy={},native_outcome=None))
     clock=iter([0,6])
     monkeypatch.setattr(native.time,'monotonic',lambda:next(clock))
     monkeypatch.setattr(native.time,'sleep',lambda *a:pytest.fail('No live owner or startup allowance remains'))
@@ -522,10 +524,12 @@ if request['method']=='hooks/list':
   if name not in config.get('hooks',{}):continue
   handler=config['hooks'][name][0]['hooks'][0]
   hooks.append(dict(key='/<session-flags>/config.toml:'+key+':0:0',eventName=event,
+   displayOrder=len(hooks),matcher=None,
    enabled=True,isManaged=False,trustStatus='untrusted',currentHash='sha256:'+'0'*64,
    source='sessionFlags',sourcePath='/<session-flags>/config.toml',handlerType='command',
    command=handler['command'],timeoutSec=handler['timeout'],
-   additionalContextLimit=handler.get('additionalContextLimit')))
+   additionalContextLimit=handler.get('additionalContextLimit'),
+   **{'async':handler.get('async',False)}))
  send(dict(id=2,result=dict(data=[dict(cwd=str(work),hooks=hooks,warnings=[],errors=[])])))
  raise SystemExit(0)
 assert request['method'] in {'thread/start','thread/resume'}

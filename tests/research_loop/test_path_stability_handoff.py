@@ -109,7 +109,7 @@ def assert_request(root, job, expected):
     task = c.read(work / 'science-task.json')
     prompt, _, _ = native.render_scientific_request(job, task, {}, backend_name='codex',
         instruction_transport='prompt')
-    assert 'science-task.json' in prompt
+    assert 'science-task.json' in prompt or '\nTask: ' in prompt
     # Compact previews may omit candidate details. Follow the task's exact
     # public node links to the complete candidate entity originals instead.
     prefix = job['history']['prefix']

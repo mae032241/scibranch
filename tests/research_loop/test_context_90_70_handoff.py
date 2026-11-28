@@ -167,7 +167,9 @@ def test_review_refusal_output_validation_and_route_match_actual_stage_intent(tm
     expected='A' if intent=='review' or intent=='continue' and reason=='worker_progress_review_due' else 'W'
     assert route.role==expected and route.current_w==1
     if intent=='review':
-        assert route.evidence_return==dict(role='W',step=1) and QUESTION in route.instruction
+        assert route.evidence_return==dict(role='W',step=1)
+        assert 'inputs/parents/001/conclusion.json' in route.instruction
+        assert result['consultation_question']==QUESTION
     else:
         assert route.evidence_return is None
     assert (root/'native-evidence/001/science-output.json').read_bytes()==original

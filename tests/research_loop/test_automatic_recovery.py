@@ -1343,8 +1343,7 @@ def test_installed_codex_http_failure_conformance(tmp_path, status, code):
         assert not launch['non_json_stdout'], launch
     if code == 'insufficient_quota':
         assert len(launches) == (2 if original_thread is not None else 1)
-        assert original['native_failure_decision']['reason'] == (
-            'native_permanent' if original_thread is not None else 'automatic_recovery_permanent_failure')
+        assert original['native_failure_decision']['reason'] == 'provider_quota_exhausted'
     elif original['observed_thread_id'] is not None:
         resumed = launches[1]
         assert resumed['requested_thread_id'] == original['observed_thread_id']

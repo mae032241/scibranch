@@ -43,7 +43,7 @@ print(json.dumps(dict(candidates=rows,current_candidate=None,actual_submission=N
         research_memory=dict(question='Which missing observation changes the decision?',candidates=[dict(
             candidate='observed-model',data='Declared public rows',evaluation='Declared author split',
             failure_condition='Zero initialization',open_question='Does another initializer retain the effect?',
-            limitations=['No independent final sample'],evidence=[dict(ref='model.py',relation='opposes',
+            limitations=['No independent final sample'],evidence=[dict(ref='inputs/parents/001/artifacts/model.py',relation='opposes',
                 note='Failure occurred only at zero initialization.')])]))
     intent=dict(task_ref=c.record_ref(root/'jobs/001.json'))
     c.write(record/'native-intent.json',intent);accepted_budget.accept_native(root,1,record,intent)

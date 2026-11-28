@@ -143,6 +143,7 @@ class AcceptedState(dict):
         self.root = Path(root)
         self.base = base
         self.pending = pending
+        self._rows = {}
 
     @property
     def prefix(self):
@@ -163,13 +164,17 @@ class AcceptedState(dict):
     def row(self, key):
         if self.pending is not None and key in self.pending['index_updates']:
             return copy.deepcopy(self.pending['index_updates'][key]['current'])
+        if key in self._rows:
+            return copy.deepcopy(self._rows[key])
         path = _row_path(self.root, key)
         if not path.exists():
             return None
         value = c.read(path)
         if value['seq'] <= self['seq']:
+            self._rows[key] = value['current']
             return copy.deepcopy(value['current'])
         if value['previous_seq'] <= self['seq']:
+            self._rows[key] = value['previous']
             return copy.deepcopy(value['previous'])
         raise RuntimeError('Accepted control observation advanced; read a fresh head')
 

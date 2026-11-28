@@ -104,9 +104,11 @@ if request['method']=='hooks/list':
   if name not in config.get('hooks',{}):continue
   handler=config['hooks'][name][0]['hooks'][0]
   hooks.append(dict(key='/<session-flags>/config.toml:'+key+':0:0',eventName=event,
+   displayOrder=len(hooks),matcher=None,
    enabled=True,isManaged=False,trustStatus='untrusted',currentHash='sha256:'+'0'*64,
    source='sessionFlags',sourcePath='/<session-flags>/config.toml',handlerType='command',
-   command=handler['command'],timeoutSec=handler['timeout'],additionalContextLimit=handler.get('additionalContextLimit')))
+   command=handler['command'],timeoutSec=handler['timeout'],additionalContextLimit=handler.get('additionalContextLimit'),
+   **{'async':handler.get('async',False)}))
  send(dict(id=request['id'],result=dict(data=[dict(cwd=str(work),hooks=hooks,warnings=[],errors=[])])))
  raise SystemExit(0)
 assert request['method'] in {'thread/start','thread/resume'}
@@ -225,11 +227,20 @@ def wait_runner(root, step=1):
     return record
 
 
-def retain_metering_failed_original(tmp_path,monkeypatch):
+def retain_metering_failed_original(tmp_path,monkeypatch,*,distinct_fresh_context=False):
     from test_native_cli import metering_instance
     from scidiscovery.research_loop import runtime
     tokens=dict(input_tokens=10,cached_input_tokens=3,output_tokens=4)
     root=metering_instance(tmp_path,monkeypatch,'resume',baseline=tokens,delta=tokens)
+    if distinct_fresh_context:
+        # Prepare this fixture before freezing its first native invocation.
+        # A new thread in the shared home receives its own opaque transcript.
+        launcher=tmp_path/'codex';fixture=launcher.read_text()
+        assert "session=home/'sessions/opaque.jsonl'" in fixture and "thread='metering-thread'" in fixture
+        launcher.write_text(fixture.replace("session=home/'sessions/opaque.jsonl'",
+            "session=home/('sessions/fresh-context.jsonl' if (work/'work/launches').read_text().count('exec\\n')>1 else 'sessions/opaque.jsonl')")
+            .replace("thread='metering-thread'",
+                "thread='fresh-context-thread' if (work/'work/launches').exists() else 'metering-thread'"))
     assert controller.run(root)['status']=='technical_pause'
     first=wait_runner(root);outcome=c.read(first/'native-outcome.json')
     assert outcome['stop_reason']=='native_failure_event' and outcome['cleanup']=='observed_group_cleaned'
@@ -548,9 +559,7 @@ def test_incomplete_native_final_retains_unknown_original_without_repair(tmp_pat
     diagnostic=dict(phase=phase,code=code,original_call_state='unknown',thread_bound=True,
         turn_bound=True,next_action='reconcile_original_without_replay')
     if kind=='missing-final':
-        diagnostic['public_error']=dict(code='ValueError',
-            diagnostic='ValueError: no safe scalar exception message is available; '
-                'inspect the original transport diagnostic without replaying the call')
+        diagnostic['public_error']=dict(code='ValueError',diagnostic='ValueError: final unavailable')
     assert outcome['technical_diagnostic']==diagnostic
     assert outcome['native_identity']['session']['source']=='native_metadata_hooks'
     assert outcome['metering']['coverage']=='unknown' and outcome['metering']['reason']=='terminal_usage_unreported'
@@ -670,7 +679,7 @@ def test_host_write_failure_retries_original_seal_without_model_reexecution(tmp_
         assert not (first/'continuations/001').exists() and not (root/'jobs/002.json').exists()
 
 
-@pytest.mark.parametrize('mutation', ['root_intent', 'process_receipt', 'session_path', 'schema_missing'])
+@pytest.mark.parametrize('mutation', ['root_intent', 'process_receipt', 'schema_missing'])
 @pytest.mark.process_e2e
 def test_original_binding_tamper_never_creates_continuation(tmp_path, monkeypatch, mutation):
     from scidiscovery.research_loop import accepted_budget
@@ -685,16 +694,11 @@ def test_original_binding_tamper_never_creates_continuation(tmp_path, monkeypatc
     elif mutation=='process_receipt':
         value=c.read(first/'native-process.json');value['task_ref']=dict(path='/different/accepted-intent.json')
         c.write(first/'native-process.json',value)
-    elif mutation=='session_path':
-        # Native transcript bytes are opaque and mutable; redirecting the
-        # retained original path is the rejected binding change.
-        retained=session_file.with_name('retained-opaque.jsonl');retained.write_bytes(session_file.read_bytes())
-        session_file.unlink();session_file.symlink_to(retained)
     else:
         (first/'science-result.schema.json').unlink()
-    expected=dict(root_intent='Original accepted native intent identity changed',
+    expected=dict(root_intent='Accepted native original intent changed',
         process_receipt='unexpected_recovery_original_process_identity_invalid',
-        session_path='Original native session binding changed',schema_missing='Expected an original regular file')[mutation]
+        schema_missing='Expected an original regular file')[mutation]
     retained={p:p.read_bytes() for p in first.iterdir() if p.is_file()}
     for _ in range(2):
         with pytest.raises(ValueError,match='^'+expected+'$'):
@@ -707,14 +711,69 @@ def test_original_binding_tamper_never_creates_continuation(tmp_path, monkeypatc
         assert accepted_budget.native_attempt(root,1,first,head=head) is not None
         assert not (first/'continuations/001/native-intent.json').exists()
         if mutation=='root_intent':
-            with pytest.raises(ValueError,match='^Original accepted native intent identity changed$'):
+            with pytest.raises(ValueError,match='^Accepted native original intent changed$'):
                 execution.records(root,1)
         else:assert len(execution.records(root,1))==1
         assert not (first/'result-identity.json').exists() and not (root/'jobs/002.json').exists()
         assert all(p.read_bytes()==raw for p,raw in retained.items())
         assert (work/'work/launches').read_text()=='exec\n'
     if mutation=='schema_missing':assert not (first/'science-result.schema.json').exists()
-    if mutation=='session_path':assert session_file.is_symlink() and session_file.read_bytes()==session_bytes
+    assert session_file.read_bytes()==session_bytes
+
+
+@pytest.mark.process_e2e
+def test_redirected_session_reenters_without_attachment_and_retains_consumed_budget(tmp_path,monkeypatch):
+    from scidiscovery.research_loop import accepted_budget
+    tokens=dict(input_tokens=10,cached_input_tokens=3,output_tokens=4)
+    root,first,outcome=retain_metering_failed_original(tmp_path,monkeypatch,distinct_fresh_context=True)
+    work=c.workspace(root,1);session_file=Path(outcome['native_identity']['session']['path'])
+    session_bytes=session_file.read_bytes()
+    original={p:p.read_bytes() for p in first.iterdir() if p.is_file()}
+    inputs={p:p.read_bytes() for p in (root/'settings.json',root/'jobs/001.json',work/'science-task.json')}
+    # A redirected transcript removes optional native context. The accepted
+    # task, immutable original receipts and already consumed budget remain.
+    retained=session_file.with_name('retained-opaque.jsonl');session_file.rename(retained)
+    session_file.symlink_to(retained)
+    for _ in range(2):
+        # This fixture's fresh thread reports the same known failed turn. A
+        # stale recovery request collects that accepted successor on retry.
+        with pytest.raises(ValueError,match='^Terminal scientific output is unverified or changed$'):
+            continuation.start(root,1,after_interrupt=True,expected_attempt=0,
+                native_intent_ref=c.record_ref(first/'native-intent.json'))
+        current=wait_runner(root)
+        assert current==first/'continuations/001'
+        reentry=c.read(current/'native-intent.json')
+        assert reentry['continuation_kind']=='reentry' and reentry['attempt']==1
+        assert reentry['context_mode']=='new_context' and 'session' not in reentry
+        assert reentry['context_reason']=='native_resume_metadata_unavailable'
+        assert reentry['native_home']==outcome['native_identity']['session']['home']
+        assert reentry['native_home_mode']=='retained'
+        assert reentry['root_intent_ref']==c.record_ref(first/'native-intent.json')
+        assert reentry['previous']['native-intent.json']==c.record_ref(first/'native-intent.json')
+        assert reentry['budget_slice']['previous_tokens']==14
+        assert reentry['budget_slice']['previous_seconds']==outcome['budget_slice']['advance_seconds']
+        saved=c.read(first/'interruption.json')
+        assert saved['source_session'] is None and saved['budget_slice']==outcome['budget_slice']
+        head=accepted_budget.read(root)
+        # Explicit reentry retains the already charged task step; each real
+        # dispatch still contributes its own observed token meter.
+        assert head['dispatch_count']==2 and head['continuation_count']==0
+        assert {key:head['usage'][key] for key in tokens}==dict(input_tokens=20,cached_input_tokens=6,output_tokens=8)
+        assert c.read(first/'usage.json')==tokens
+        assert native.usage(root)['observed_tokens']==28 and budget.used_steps(root)==1
+        successor=c.read(current/'native-outcome.json')
+        assert successor['native_identity']['session']['thread_id']=='fresh-context-thread'
+        assert successor['native_identity']['session']['path']==str(session_file.with_name('fresh-context.jsonl'))
+        assert all(p.read_bytes()==raw for p,raw in original.items())
+        assert all(p.read_bytes()==raw for p,raw in inputs.items())
+        assert session_file.is_symlink() and session_file.readlink()==retained
+        assert retained.read_bytes()==session_bytes and (work/'work/checkpoint').read_text()=='original checkpoint'
+        requests=[json.loads(line) for line in (work/'work/requests.jsonl').read_text().splitlines()]
+        assert [request['method'] for request in requests]==['thread/start','turn/start','thread/start','turn/start']
+        assert all('threadId' not in request['params'] for request in requests if request['method']=='thread/start')
+        assert (work/'work/launches').read_text()=='exec\nexec\n'
+        assert len(execution.records(root,1))==2 and not (first/'continuations/002').exists()
+        assert not (first/'result-identity.json').exists() and not (root/'jobs/002.json').exists()
 
 
 @pytest.mark.process_e2e

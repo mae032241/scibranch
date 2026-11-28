@@ -80,7 +80,7 @@ def test_thirty_two_models_one_call_optional_preview_keeps_unlisted_original(tmp
     assert accepted[-1]['observation']['id']==observed['candidates'][31]['id']
     resolved=generic_results.sources(root,observed,observed['candidates'][31]['id'])
     assert resolved['candidate_id']==observed['candidates'][31]['id']
-    monkeypatch.setattr(delivery,'_adapter',lambda root,job=None:{})
+    monkeypatch.setattr(delivery,'_adapter_from_settings',lambda root,settings=None:{})
     catalogue=delivery.catalogue_sources(root,[dict(step=2,seal_ref=c.record_ref(record/'result-identity.json'))])
     assert len(catalogue['items'])==32
     compact=delivery.public_sources(catalogue,nominated_ids=[row['candidate_id'] for row in rows])

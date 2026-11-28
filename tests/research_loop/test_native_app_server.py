@@ -683,7 +683,7 @@ def test_experiment_approval_is_scoped_to_the_registered_tool(tmp_path,repair):
         backend.experiment_tool_path(args,'/task/bin',launcher='/task/bin/exp'))
     d=rpc.invocation(args)
     server=d['config']['mcp_servers']['scid_experiment']
-    assert server['tools']==dict(exp=dict(approval_mode='approve'))
+    assert server['tools']==dict(exp=dict(approval_mode='approve'),shell=dict(approval_mode='approve'))
     assert '--output-repair' in server['args'] if repair else '--launcher' in server['args']
     assert d['config']['approval_policy']=='never'
     assert rpc.Transport(d,emit=None,send=None)._thread_params()['approvalPolicy']=='never'

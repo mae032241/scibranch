@@ -358,7 +358,7 @@ def test_delivery_audit_selection_forms_reach_new_contracts_and_runtime_enableme
     assert not candidate_audit.enabled(c.settings(root, latest))
     assert c.settings(root, new)['selection_policy'] == dict(version=2)
     task = c.read(c.workspace(root, 3) / 'science-task.json')
-    assert task['audit_capability']['available'] is False
+    assert not task.get('audit_capability', {}).get('available', False)
     # A retained enabled task still reaches candidate eligibility after disable;
     # the new disabled task stops before any adapter or external action.
     assert candidate_audit.execute(root, new, dict(candidate_recommendation=None)) is None

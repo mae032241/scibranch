@@ -136,7 +136,7 @@ def test_configure_rejects_old_factory_that_ignores_host_services(tmp_path, exec
     accepted_budget.accept_native(root, 2, record, intent)
     assert c.read(record / 'native-intent.json') == intent
     with pytest.raises(e.UnsupportedExecution, match='does not declare'):
-        e.configure(root, 2, 'local_execution:command', dict(run_argv=[sys.executable]),
+        e.configure(root, 2, 'local_execution:command', c.settings(root, job)['execution_config']['configuration'],
             c.workspace(root, 2) / 'work/experiment-config.json')
     assert not list(root.glob('**/accepted.json'))
 

@@ -118,16 +118,57 @@ def test_stopped_fragment_brief_carries_unsealed_memory_and_note_rows():
     science=_science();notes=_notes()
     assert notes['notes']
     brief=_stopped_brief(science,notes)
-    _assert_complete(brief,science)
-    assert brief['candidates']==science['research_memory']['candidates']
+    assert brief['scientific_summary']==science['summary']
+    if 'current_understanding' in brief:
+        assert brief['current_understanding']==science['scientific_result']
+    assert brief['omitted_understanding']==int('current_understanding' not in brief)
+    assert brief['limitations']==science['limitations']
+    assert brief['question']==science['research_memory']['question']
+    assert brief['next_step']==science['research_memory']['next_step']
+    assert len(brief.get('candidates',[]))+brief['omitted_candidates']==len(science['research_memory']['candidates'])
+    assert all(row in science['research_memory']['candidates'] for row in brief.get('candidates',[]))
     assert brief['clues']==science['research_memory']['clues']
-    assert brief['research_notes']['notes']==notes['notes']
-    assert brief['research_notes']['omitted_rows']==notes['omitted_rows']
+    assert all(brief[key]==0 for key in ('omitted_summary','omitted_limitations',
+        'omitted_question','omitted_next_step','omitted_clues'))
+    assert brief['research_notes']['notes']
+    assert all(row in notes['notes'] for row in brief['research_notes']['notes'])
+    assert len(brief['research_notes']['notes'])+brief['research_notes']['omitted_rows']==len(notes['notes'])+notes['omitted_rows']
     # The unresolved call keeps first priority; every call is shown or counted.
     calls=brief['execution_facts']['calls']
     assert [row['call_id'] for row in calls if row['status']=='unknown']==['0002-call']
     assert len(calls)+brief['execution_facts']['omitted_rows']==2
-    assert _size(brief)<=checkpoint.MAX_BRIEF_BYTES
+    assert _size(brief)<=checkpoint.NEW_BRIEF_BYTES
+    # When an overflow details page is enabled, every displaced authored row is preserved whole.
+    details={}
+    value=dict(binding=dict(attempt=0),science=dict(status='present'),materials=[],omitted_materials=0,
+        material_status='observed',missing_native_originals=[])
+    compact=checkpoint._make_brief(dict(step=1,role='W',history={}),value,science=science,
+        execution_view=view([fact('0001-call'),fact('0002-call','unknown')],node='W001'),
+        research_note_view=notes,details=details)
+    assert _size(compact)<=checkpoint.COMPACT_BRIEF_BYTES
+    assert details['source']==compact['source']==brief['source']
+    assert checkpoint.resume_parts(dict(version=2,brief=compact,details=details))==(compact,details)
+    displaced_candidates=[row['value'] for row in details['claims'] if row['kind']=='candidate']
+    displaced_clues=[row['value'] for row in details['claims'] if row['kind']=='clue']
+    assert compact.get('candidates',[])+displaced_candidates==science['research_memory']['candidates']
+    assert compact.get('clues',[])+displaced_clues==science['research_memory']['clues']
+    assert compact['omitted_candidates']==len(displaced_candidates)
+    assert compact['omitted_clues']==len(displaced_clues)
+    for field,kind,authored,omitted in (
+            ('scientific_summary','summary',science['summary'],'omitted_summary'),
+            ('current_understanding','understanding',science['scientific_result'],'omitted_understanding'),
+            ('question','question',science['research_memory']['question'],'omitted_question'),
+            ('next_step','next_step',science['research_memory']['next_step'],'omitted_next_step')):
+        retained=[compact[field]] if field in compact else []
+        displaced=[row['value'] for row in details['claims'] if row['kind']==kind]
+        assert retained+displaced==[authored]
+        assert compact[omitted]==len(displaced)
+    # Limitations accompany every retained or displaced summary and understanding.
+    retained_claim=any(field in compact for field in ('scientific_summary','current_understanding'))
+    assert compact.get('limitations',[])==(science['limitations'] if retained_claim else [])
+    assert compact['omitted_limitations']==(0 if retained_claim else len(science['limitations']))
+    if any(row['kind'] in {'summary','understanding'} for row in details['claims']):
+        assert details['limitations']==science['limitations']
 
 
 def test_oversized_output_is_trimmed_by_whole_rows_with_counts():
@@ -180,12 +221,12 @@ def test_rejected_memory_reaches_lineage_preview_with_bounded_diagnostics_and_bo
     monkeypatch.setattr(lineage.c,'read',no_read)
     navigation=lineage.research_navigation(prior,dict(role='W',step=2,research_strategy_version=3),new_science,
         node_path='nodes/002',memory_facts=facts)
-    retained=navigation['candidate_memory']
+    retained=research_memory.expand(navigation['candidate_memory'])
     assert retained['question']==prior['candidate_memory']['question']
     assert retained['next_step']==prior['candidate_memory']['next_step']
     assert retained['candidates']==prior['candidate_memory']['candidates']
     assert retained['clues']==prior['candidate_memory']['clues']
-    handoff=navigation['latest_w']['handoff']
+    handoff=lineage.research_preview(navigation)
     base={key:deepcopy(value) for key,value in job['history']['view'].items() if key!='research_preview'}
     shared=lineage.bounded_brief(base,research_preview=handoff)
     preview=shared['research_preview']
@@ -193,7 +234,7 @@ def test_rejected_memory_reaches_lineage_preview_with_bounded_diagnostics_and_bo
     assert _size({key:value for key,value in shared.items() if key!='research_preview'})<=history.MAX_BRIEF_BYTES
     assert preview['memory_source']['original']==old_ref
     assert preview['update_source']['original']==new_ref
-    assert preview['scientific_summary']==new_science['summary'] and preview['omitted_summary']==0
+    assert preview['scientific_summary'] is None and preview['omitted_summary']==1
     assert preview['question']==retained['question'] and preview['omitted_question']==0
     assert preview['next_step']==retained['next_step'] and preview['omitted_next_step']==0
     assert preview['clues']==retained['clues'] and preview['omitted_clues']==0
@@ -247,7 +288,7 @@ def test_partial_memory_diagnostics_reach_handoff_without_rejecting_valid_rows(
     monkeypatch.setattr(lineage.c,'read',no_read)
     navigation=lineage.research_navigation(prior,dict(role='W',step=2,research_strategy_version=3),science,
         node_path='nodes/002',memory_facts=facts)
-    retained=navigation['candidate_memory']
+    retained=research_memory.expand(navigation['candidate_memory'])
     assert science==before and retained['source']['original']==original
     assert retained['question']==memory['question'] and retained['next_step']==memory['next_step']
     assert 'update_diagnostics' not in retained
@@ -258,7 +299,7 @@ def test_partial_memory_diagnostics_reach_handoff_without_rejecting_valid_rows(
         for actual,authored in zip(retained[collection],expected):
             assert {key:actual[key] for key in authored}==authored
     base={key:deepcopy(value) for key,value in job['history']['view'].items() if key!='research_preview'}
-    shared=lineage.bounded_brief(base,research_preview=navigation['latest_w']['handoff'])
+    shared=lineage.bounded_brief(base,research_preview=lineage.research_preview(navigation))
     preview=deepcopy(shared['research_preview'])
     assert _size(shared)<=history.MAX_HANDOFF_PREVIEW_BYTES
     assert _size({key:value for key,value in shared.items() if key!='research_preview'})<=history.MAX_BRIEF_BYTES
@@ -302,11 +343,12 @@ def test_rejected_update_of_partial_memory_keeps_diagnostic_sources_and_one_repr
         node_path='nodes/001',memory_facts=facts)
     navigation=lineage.research_navigation(prior,dict(role='W',step=2,research_strategy_version=3),second,
         node_path='nodes/002',memory_facts=facts)
-    retained=navigation['candidate_memory']
+    retained=research_memory.expand(navigation['candidate_memory'])
+    prior_mem=research_memory.expand(prior['candidate_memory'])
     assert retained['question']==first['research_memory']['question']
-    assert retained['candidates']==prior['candidate_memory']['candidates'] and retained['clues']==[]
+    assert retained['candidates']==prior_mem['candidates'] and retained['clues']==[]
     base={key:deepcopy(value) for key,value in job['history']['view'].items() if key!='research_preview'}
-    shared=lineage.bounded_brief(base,research_preview=navigation['latest_w']['handoff'])
+    shared=lineage.bounded_brief(base,research_preview=lineage.research_preview(navigation))
     preview=deepcopy(shared['research_preview'])
     assert _size(shared)<=history.MAX_HANDOFF_PREVIEW_BYTES
     assert _size({key:value for key,value in shared.items() if key!='research_preview'})<=history.MAX_BRIEF_BYTES
@@ -315,7 +357,7 @@ def test_rejected_update_of_partial_memory_keeps_diagnostic_sources_and_one_repr
     assert preview['update_diagnostics']==[dict(pointer='/research_memory/clues/1',reason='evidence_original_unavailable')]
     assert preview['omitted_update_diagnostics']==299
     assert preview['diagnostics']==[] and preview['omitted_diagnostics']==300
-    assert preview['scientific_summary']==second['summary']
+    assert preview['scientific_summary'] is None and preview['omitted_summary']==1
     assert preview['candidates']==retained['candidates'] and preview['omitted_candidates']==0
     lineage.bounded_brief(shared)
     assert shared['research_preview']==preview
@@ -346,20 +388,21 @@ def test_failed_empty_navigation_reaches_next_handoff_as_complete_partial_rows(
     monkeypatch.setattr(lineage.c,'read',no_read)
     prior=lineage.research_navigation({},dict(role='W',step=1,research_strategy_version=3),first,
         node_path='nodes/001',memory_facts=facts)
-    assert prior['candidate_memory']['clues']==[] and prior['candidate_memory']['diagnostics']
+    prior_mem=research_memory.expand(prior['candidate_memory'])
+    assert prior_mem['clues']==[] and prior_mem['diagnostics']
     navigation=lineage.research_navigation(prior,dict(role='W',step=2,research_strategy_version=3),second,
         node_path='nodes/002',memory_facts=facts)
     no_prior=lineage.research_navigation({},dict(role='W',step=2,research_strategy_version=3),second,
         node_path='nodes/002',memory_facts=facts)
-    retained=navigation['candidate_memory']
-    assert retained==no_prior['candidate_memory'] and (first,second)==before
+    retained=research_memory.expand(navigation['candidate_memory'])
+    assert retained==research_memory.expand(no_prior['candidate_memory']) and (first,second)==before
     assert navigation['previous']==prior['current_author']
     new_ref='inputs/history/nodes/002/scientific-original.json'
     assert retained['source']['original']==new_ref and len(retained['clues'])==4
     for index,(row,authored) in enumerate(zip(retained['clues'],second['research_memory']['clues'])):
         assert row==dict(authored,source=dict(retained['source'],pointer=f'/research_memory/clues/{index}'))
     assert retained['diagnostics']==[dict(pointer='/research_memory/clues/4',reason='evidence_original_unavailable')]
-    handoff=navigation['latest_w']['handoff']
+    handoff=lineage.research_preview(navigation)
     base={key:deepcopy(value) for key,value in job['history']['view'].items() if key!='research_preview'}
     shared=lineage.bounded_brief(base,research_preview=handoff)
     preview=deepcopy(shared['research_preview'])
@@ -368,11 +411,14 @@ def test_failed_empty_navigation_reaches_next_handoff_as_complete_partial_rows(
     assert preview['memory_source']==retained['source'] and preview['update_source'] is None
     assert preview['diagnostics']==retained['diagnostics'] and preview['omitted_diagnostics']==0
     assert preview['update_diagnostics']==[] and preview['omitted_update_diagnostics']==0
-    for field,expected in (('scientific_summary',second['summary']),('current_understanding',second['scientific_result']),
-            ('limitations',second['limitations']),('question',second['research_memory']['question']),
+    assert preview['scientific_summary'] is None and preview['omitted_summary']==1
+    assert preview['current_understanding'] is None and preview['omitted_understanding']==1
+    assert len(preview['limitations'])+preview['omitted_limitations']==len(second['limitations'])
+    assert all(text in second['limitations'] for text in preview['limitations'])
+    for field,expected in (('question',second['research_memory']['question']),
             ('next_step',second['research_memory']['next_step']),('clues',retained['clues'])):
         assert preview[field]==expected
-    assert all(preview['omitted_'+field]==0 for field in ('summary','understanding','limitations','question','next_step','clues'))
+    assert all(preview['omitted_'+field]==0 for field in ('question','next_step','clues'))
     compact=research_memory.fit_preview(handoff,max_bytes=4096)
     assert _size(compact)<=4096 and compact['memory_source']==retained['source']
     assert compact['diagnostics']==retained['diagnostics'] and compact['omitted_diagnostics']==0

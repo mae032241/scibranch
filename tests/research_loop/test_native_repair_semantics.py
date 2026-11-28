@@ -30,9 +30,11 @@ if request['method']=='hooks/list':
   if name not in config.get('hooks',{}):continue
   handler=config['hooks'][name][0]['hooks'][0]
   hooks.append(dict(key='/<session-flags>/config.toml:'+key+':0:0',eventName=event,
+   displayOrder=len(hooks),matcher=None,
    enabled=True,isManaged=False,trustStatus='untrusted',currentHash='sha256:'+'0'*64,
    source='sessionFlags',sourcePath='/<session-flags>/config.toml',handlerType='command',
-   command=handler['command'],timeoutSec=handler['timeout'],additionalContextLimit=handler.get('additionalContextLimit')))
+   command=handler['command'],timeoutSec=handler['timeout'],additionalContextLimit=handler.get('additionalContextLimit'),
+   **{'async':handler.get('async',False)}))
  send(dict(id=request['id'],result=dict(data=[dict(cwd=str(work),hooks=hooks,warnings=[],errors=[])])))
  raise SystemExit(0)
 assert request['method'] in {'thread/start','thread/resume'}
@@ -127,7 +129,7 @@ def test_h_field_repair_preserves_paid_usage_and_complete_prospective_w_plan(tmp
     assert shared['exploration']['token_usage_unknown'] is True
     assert shared['shared_observed_tokens_remaining'] == 168267
     hint = c.read(c.workspace(root, 1)/'work/repair-budget.json')
-    assert hint['observed_tokens_lower_bound'] == 131733
+    assert hint['node_soft_target']['observed_tokens'] == 131733
     assert hint['inflight_usage_unknown']
     assert native.usage(root)['observed_tokens'] == 131747
     assert (c.workspace(root, 1)/'work/launches').read_text() == 'exec\nresume\n'

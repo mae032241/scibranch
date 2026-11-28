@@ -1502,8 +1502,15 @@ def candidate_memory(node, clean, *, loaded_nodes=()):
         if isinstance(reference,dict) and set(reference)=={'path'}:reference=reference['path']
         if not isinstance(reference,str):return None
         if reference in materials:return materials[reference]
-        match=re.fullmatch(r'inputs/history/nodes/(?:[A-Za-z0-9._-]+/)?([0-9]{3,})/(?:science|scientific-original)\.json',reference)
-        if match:return '/nodes/'+str(int(match[1]))+'/science'
+        match=re.fullmatch(r'inputs/history/nodes/(?:[A-Za-z0-9._-]+/)?([0-9]{3,})/(.+)',reference)
+        if match:
+            step_str,tail=match[1],match[2]
+            if tail in {'science.json','scientific-original.json'}:
+                return '/nodes/'+str(int(step_str))+'/science'
+            parent_key=f'inputs/parents/{step_str}/{tail}'
+            if parent_key in materials:return materials[parent_key]
+            if tail.startswith(('artifacts/','experiments/')):
+                return '/nodes/'+str(int(step_str))+'/materials'
         match=re.fullmatch(r'inputs/parents/([0-9]{3,})/(?:conclusion\.json|artifacts/.+)',reference)
         if match:return '/nodes/'+str(int(match[1]))+('/science' if reference.endswith('/conclusion.json') else '/materials')
         return None

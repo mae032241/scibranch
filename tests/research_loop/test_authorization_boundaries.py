@@ -63,7 +63,7 @@ def test_native_consumption_keeps_accepted_count_without_reopening_originals(tmp
         _forbid_results(pure)
         assert budget.used_steps(root) == 3
     if damage == 'task':
-        with pytest.raises(ValueError, match='native intent identity changed'):
+        with pytest.raises(ValueError, match='native intent identity changed|Accepted native original intent changed'):
             list(execution.accepted_intents(root, 3))
 
 

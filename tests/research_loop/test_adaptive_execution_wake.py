@@ -20,5 +20,6 @@ def test_completion_wake_cannot_expand_json_repair_or_author_closeout(tmp_path,m
     c.write(tmp_path/'prior/native-intent.json',source)
     monkeypatch.setattr(continuation,'validate_wake_policy',lambda *_:None)
     monkeypatch.setattr(managed_wait,'validate',lambda *_:pytest.fail('Narrow source cannot acquire a waiting grant'))
+    intent=dict(execution_wake=dict(waiting=dict(path=str(tmp_path/'prior'/managed_wait.NAME))))
     with pytest.raises(ValueError,match='special continuation scope'):
-        continuation.validate_wake(tmp_path,1,{},tmp_path/'prior')
+        continuation.validate_wake(tmp_path,1,intent,tmp_path/'prior')

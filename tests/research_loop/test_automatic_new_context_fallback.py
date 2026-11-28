@@ -414,7 +414,7 @@ def launched_brief(root, record, monkeypatch):
         lambda *args, **kwargs:prompts.append(render(*args, **kwargs)) or prompts[-1])
     with pytest.raises(RuntimeError, match='before native submission'):
         native.run_native(root, 1, 1)
-    return c.read(stale), native.NEW_CONTEXT_INSTRUCTION in prompts[-1][0]
+    return c.read(stale), ('\nFrozen resume brief: ' in prompts[-1][0] or native.NEW_CONTEXT_INSTRUCTION in prompts[-1][0])
 
 
 def test_operator_new_context_receives_stopped_attempt_brief(tmp_path, monkeypatch):
@@ -624,9 +624,11 @@ if request['method']=='hooks/list':
   if name not in config.get('hooks',{}):continue
   handler=config['hooks'][name][0]['hooks'][0]
   hooks.append(dict(key='/<session-flags>/config.toml:'+key+':0:0',eventName=event,
+   displayOrder=len(hooks),matcher=None,
    enabled=True,isManaged=False,trustStatus='untrusted',currentHash='sha256:'+'0'*64,
    source='sessionFlags',sourcePath='/<session-flags>/config.toml',handlerType='command',
-   command=handler['command'],timeoutSec=handler['timeout'],additionalContextLimit=handler.get('additionalContextLimit')))
+   command=handler['command'],timeoutSec=handler['timeout'],additionalContextLimit=handler.get('additionalContextLimit'),
+   **{'async':handler.get('async',False)}))
  send(dict(id=request['id'],result=dict(data=[dict(cwd=str(work),hooks=hooks,warnings=[],errors=[])])))
  raise SystemExit(0)
 assert request['method']=='thread/start',request
@@ -651,7 +653,7 @@ if number==1:
  send(dict(method='turn/completed',params=dict(threadId=thread,turn=dict(id=turn_id,status='failed'))))
  raise SystemExit(0)
 assert (work/'work/original-work').read_text()=='exact original partial work'
-assert "Read work/science-resume.json first: the stopped attempt's frozen brief." in prompt
+assert '\nFrozen resume brief: ' in prompt
 assert 'never replay an accepted or unknown experiment' in prompt
 brief=json.loads((work/'work/science-resume.json').read_text())
 assert brief['science_status']=='missing' and brief.get('scientific_summary')!='stale previous brief'

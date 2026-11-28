@@ -80,7 +80,7 @@ def test_one_current_cut_publishes_both_admission_pause_and_w_advice(tmp_path,mo
         final_return=None,closeout_preparation_seconds=None,
         shared=dict(observed_tokens=300,accounted_tokens=300,unknown_steps=[]))
     limits=dict(max_tokens=1000,max_seconds=1000,seconds_remaining=1000,consumed_seconds=0,advance_seconds=0)
-    intent=dict(task_ref=task,budget_slice=dict(previous_tokens=0,previous_seconds=0.))
+    intent=dict(task_ref=task,budget_slice=dict(previous_tokens=0,previous_seconds=0.,limits=None))
     if author_kind:
         intent.update(continuation_kind=author_kind,author_closeout={})
     budget.write_node_hint(tmp_path,job,intent,limits,

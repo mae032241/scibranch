@@ -78,7 +78,7 @@ def test_registered_cli_lifecycle_query_collect_and_byte_identity(managed):
     for item in collected['outputs']:
         proof=experiments.proof(item['local_path'])
         assert proof['path']==item['local_path'] and proof['size_bytes']==item['size_bytes']
-    assert first['calls'][0]['metric'] is first['calls'][0]['candidate_id'] is None
+    assert first['calls'][0].get('metric') is first['calls'][0].get('candidate_id') is None
     managed.cli('cancel','--call-id',call,expected=2)
 
 

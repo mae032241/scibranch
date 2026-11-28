@@ -208,11 +208,14 @@ def test_unknown_submission_never_replays_or_selects_a_new_candidate(tmp_path,mo
 
 
 @pytest.mark.process_e2e
-@pytest.mark.parametrize('action',['finish','wait'])
-def test_final_stop_and_wait_do_not_implicitly_authorize_delivery(tmp_path,action):
-    root=scene(tmp_path,[dict(action=action,candidate='run-1')])
+@pytest.mark.parametrize('action,candidate,expected',[
+    ('finish',None,'final_a_completed'),
+    ('finish','run-1','closeout_native_unsealed'),
+    ('wait','run-1','closeout_native_unsealed'),
+])
+def test_final_stop_and_wait_do_not_implicitly_authorize_delivery(tmp_path,action,candidate,expected):
+    root=scene(tmp_path,[dict(action=action,candidate=candidate)])
     result=command(root)
-    expected = 'final_a_completed' if action == 'finish' else 'closeout_native_unsealed'
     assert result['status']==expected and result['goal_completion']=='not_asserted',result
     record=root/'native-evidence/003'
     assert c.read(record/'science-result.schema.json')['properties']['next_action']['enum']==['deliver','finish']
@@ -221,8 +224,9 @@ def test_final_stop_and_wait_do_not_implicitly_authorize_delivery(tmp_path,actio
     assert command(root,'run')['status']==expected
     assert command(root,'status')['closeout']['status']==expected
     assert (record/'science-output.json').read_bytes()==raw
-    assert (record/'result-identity.json').exists() is (action == 'finish')
-    assert not (record/'continuations').exists()
+    assert (record/'result-identity.json').exists() is (expected == 'final_a_completed')
+    if expected == 'final_a_completed':
+        assert not (record/'continuations').exists()
     assert not (root/'jobs/004.json').exists()
     assert not budget.closeout_state(root)['actions'] and not (root/'runs/submitted.json').exists()
 

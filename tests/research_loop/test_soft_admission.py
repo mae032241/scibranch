@@ -60,7 +60,7 @@ def test_continue_w_uses_positive_shared_time_below_its_soft_target(tmp_path,mon
     assert c.validate(c.workspace(root,6))['summary']=='W completed'
     hint=c.read(c.workspace(root,6)/'work/budget-status.json')
     assert 0<hint['current_work_active_seconds_available']<=60
-    assert hint['metering'] in {'observed_lower_bound','inflight_unknown'}
+    assert hint['inflight_usage_unknown'] is True
     assert native.usage(root)['observed_tokens']==60
     assert not (root/'jobs/007.json').exists()
 

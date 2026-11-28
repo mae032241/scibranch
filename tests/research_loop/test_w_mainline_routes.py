@@ -46,13 +46,20 @@ def test_forced_ending_preserves_request_and_does_not_assert_completion(routing,
     assert route.evidence_return==dict(kind='delivery_review',step=2,corrections_used=0)
 
 
-@pytest.mark.parametrize('reason',['worker_context_review_due','worker_context_observation_unknown','worker_progress_review_due'])
+@pytest.mark.parametrize('reason',['worker_context_review_due','worker_context_observation_unknown'])
 def test_context_boundary_hands_partial_work_directly_to_new_worker(routing,monkeypatch,reason):
     (routing/'stage-end.json').touch()
     monkeypatch.setattr(checkpoint,'stage_end',lambda *args:dict(reason=reason))
     route=controller._route(routing.parent,2,'W',dict(stage_intent='continue'),dict(role='W'),1,None)
     assert route.role=='W' and route.parents==(1,2) and route.evidence_return is None
     assert checkpoint.disposition(dict(stage_intent='continue'),review_requested=True)=='handoff'
+
+
+def test_progress_review_boundary_routes_to_assessment(routing,monkeypatch):
+    (routing/'stage-end.json').touch()
+    monkeypatch.setattr(checkpoint,'stage_end',lambda *args:dict(reason='worker_progress_review_due'))
+    route=controller._route(routing.parent,2,'W',dict(stage_intent='continue'),dict(role='W'),1,None)
+    assert route.role=='A' and route.parents==(1,2)
 
 
 @pytest.mark.parametrize(('role','intent','advice_action'),[
