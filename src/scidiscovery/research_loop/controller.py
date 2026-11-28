@@ -240,9 +240,15 @@ def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str],
                 and execution_config is not None and execution_config == _existing_settings.get('execution_config')):
             frozen_execution = dict(execution_config)
         else:
-            frozen_execution=experiments.operator_configuration(execution_config if execution_config is not None else
-                dict(executor='local_execution:command',configuration=dict(run_argv=[sys.executable],
-                    max_seconds=budget_limits.minimum(65,max_seconds))))
+            selected_execution = execution_config
+            if selected_execution is None:
+                configuration = dict(run_argv=[sys.executable])
+                if _existing_settings is not None:
+                    configuration['max_seconds'] = budget_limits.minimum(65, max_seconds)
+                selected_execution = dict(executor='local_execution:command', configuration=configuration)
+            preparation = (dict(initial_research_seconds=max_seconds)
+                if _existing_settings is None else {})
+            frozen_execution = experiments.operator_configuration(selected_execution, **preparation)
     if (root.exists() or root.is_symlink()) and not (validate_only and _existing_settings is not None):
         raise ValueError("Preparation requires a fresh directory")
     if not public_root.is_dir() or (objective_text is None and not objective.is_file()):

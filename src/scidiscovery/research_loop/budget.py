@@ -3219,8 +3219,9 @@ def publish_review(root,job,intent,limits,meter,*,facts,observed,context_observa
         grant=intent.get('budget_slice',{}).get('shared_limits',dict(max_tokens=settings['max_tokens'],max_seconds=settings['max_seconds']))
         available_tokens=budget_limits.remaining(budget_limits.minimum(limits['max_tokens'],grant['max_tokens']),
             shared.get('accounted_tokens', shared['observed_tokens'])+reserve['tokens'])
-        available_seconds=budget_limits.remaining(budget_limits.minimum(limits['seconds_remaining'],
-            budget_limits.remaining(grant['max_seconds'],limits['consumed_seconds'])),reserve['seconds'])
+        research_seconds=budget_limits.minimum(limits['seconds_remaining'],
+            budget_limits.remaining(grant['max_seconds'],limits['consumed_seconds']))
+        available_seconds=budget_limits.remaining(research_seconds,reserve['seconds'])
         # Shared ceilings retain priority; ordinary W handoff uses native
         # context observations, independently of legacy accounting targets.
         remaining=available_seconds
@@ -3247,9 +3248,14 @@ def publish_review(root,job,intent,limits,meter,*,facts,observed,context_observa
             valid_until_boottime=stamp['at_boottime']+10,pending=bool(reason),reason=reason,
             observed_tokens_lower_bound=consumed,inflight_usage_unknown=True,targets=projected_targets)
         research_deadline=wall_deadline_policy(settings.get('wall_deadline'))
-        if (job['role']=='W' and research_deadline is not None and research_deadline['boot_id']==stamp['boot_id']
-                and not author and facts.get('final_return') is None
-                and job.get('purpose')!='closeout' and not job.get('final_only') and not job.get('final_report')):
+        research_execution=(job['role']=='W' and not author and facts.get('final_return') is None
+            and job.get('purpose')!='closeout' and not job.get('final_only') and not job.get('final_report'))
+        # A private execution observation uses the full original shared time
+        # balance. The reserve-subtracted projection above remains advice.
+        value['research_budget_observation']=dict(eligible=research_execution,
+            deadline=(dict(boot_id=stamp['boot_id'],at_boottime=stamp['at_boottime']+max(0.,research_seconds))
+                if research_execution and research_seconds is not None else None))
+        if research_execution and research_deadline is not None and research_deadline['boot_id']==stamp['boot_id']:
             # This exact frozen cutoff owns the running research turn. The
             # balance/reserve projection above is only an observation.
             value['research_wall_deadline']=research_deadline

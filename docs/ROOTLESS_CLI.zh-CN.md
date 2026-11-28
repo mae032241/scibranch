@@ -1495,8 +1495,14 @@ owner 报告的错误，会在回执 `diagnostic` 中给出唯一 `reference`、
 `python work/edit.py && work/.task-bin/exp run --script code/check.py --mechanism w001.m1`
 复用已登记的机制，编辑成功后才提交。`code/check.py` 可直接比较实测值和目标并输出两者；也可以在同一次 Shell 调用内处理该次终态回执。W 据此取得调用 ID、实际观测及是否满足判据。显式请求提前回执时，W 按回执核对同一调用。单独运行已准备好的实验时可直调已绑定的 MCP。Pi 通过原生阻塞 Shell 运行同一实验入口。
 Local、Docker 和 Harbor 的单次执行可传 `exp run --script code/check.py --timeout-seconds 120`。
-参数必须为正整数；省略时沿用冻结的执行器 `max_seconds`。`exp capabilities` 的
-`execution_timeout` 显示该数值。实际执行截止取本次请求、配置上限和研究截止中最早者；
+参数必须为正整数，可比 `default_timeout_seconds` 更长或更短；省略时使用冻结默认值。
+新研究省略执行器的两个单次限制时，默认值为
+`max(1, floor(min(初始研究秒数 / 8, 900)))` 秒，研究时间 unlimited 时为 900 秒。
+独立的 `max_seconds` 硬上限为初始研究时间额度，unlimited 时为 86400 秒。
+可显式配置默认值和硬上限；unlimited 且未配置硬上限时，自动硬上限至少容纳显式默认值。
+仅配置 `max_seconds` 或缺少新字段的旧冻结配置保留原行为。
+`exp capabilities` 的 `execution_timeout` 分别显示已声明的默认值和硬上限。
+实际执行截止取本次请求（省略则为默认值）、配置硬上限和研究剩余截止中最早者；
 请求保存在原 accepted 绑定，执行计时从原派发开始，不含派发前审批等待，query/resume 不重置。
 宿主执行器负责停止和清理，并保留实际超时、退出、清理及已有日志证据；清理无法确认仍报 unknown。
 `--wait-seconds` 仅控制提前回执窗口，不限制实验执行时长，也不能替代 `--timeout-seconds`。

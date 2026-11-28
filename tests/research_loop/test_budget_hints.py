@@ -743,6 +743,56 @@ def test_review_projects_exact_research_cutoff_separately_from_balance_advice(ad
     assert c.read(root/'host-runtime/experiment-control/001/review.json')['research_wall_deadline']==frozen
 
 
+def test_execution_balance_uses_original_shared_grant_before_delivery_reserve(advice,monkeypatch):
+    root,_,intent,limits,_,_,publish=advice(role='W')
+    intent['budget_slice']['shared_limits']['max_seconds']=70.
+    limits.update(consumed_seconds=50.,seconds_remaining=50.)
+    monkeypatch.setattr(budget,'delivery_reserve',lambda settings:dict(tokens=0,seconds=7.,steps=0))
+    hint=publish()
+    review=c.read(root/'host-runtime/experiment-control/001/review.json')
+    observation=review['research_budget_observation']
+    assert observation['eligible'] is True
+    assert observation['deadline']['boot_id']==review['boot_id']
+    assert observation['deadline']['at_boottime']-review['deadline_boottime']==pytest.approx(7.)
+    assert review['valid_until_boottime']-10.+20.==pytest.approx(observation['deadline']['at_boottime'])
+    # Existing advice projects the observed shared balance minus reserve;
+    # execution separately retains the smaller original grant ceiling.
+    assert hint['current_work_active_seconds_available']==43.
+    assert 'research_budget_observation' not in hint
+    config=dict(default_timeout_seconds=9,scope=review['scope'],native_attempt=review['native_attempt'],
+        admission=dict(version=experiments.ADMISSION_VERSION,mode='soft',
+            directory=str(root/'host-runtime/experiment-control/001'),stage_anchor=review['stage_anchor']))
+    facts=experiments.review_status(config)
+    assert experiments._execution_budget_deadline(config,facts)==observation['deadline']
+    assert '_research_budget_observation' not in experiments.review_feedback(config)
+    legacy={key:value for key,value in config.items() if key!='default_timeout_seconds'}
+    assert '_research_budget_observation' not in experiments.review_status(legacy)
+    assert 'research_wall_deadline' not in review
+
+
+@pytest.mark.parametrize('scope',['ordinary','other_role','author','closeout','final_only','final_report'])
+def test_private_execution_budget_observation_keeps_nonresearch_permissions(advice,scope):
+    root,job,intent,_,_,_,publish=advice(role='W')
+    if scope=='other_role':job['role']='A'
+    elif scope=='author':intent['continuation_kind']='author_closeout'
+    elif scope=='closeout':job['purpose']='closeout'
+    elif scope in {'final_only','final_report'}:job[scope]=True
+    publish()
+    review=c.read(root/'host-runtime/experiment-control/001/review.json')
+    observation=review['research_budget_observation']
+    assert observation['eligible'] is (scope=='ordinary')
+    assert (observation['deadline'] is not None) is (scope=='ordinary')
+
+
+def test_verified_unlimited_execution_budget_does_not_invent_a_research_cutoff(advice):
+    root,_,_,limits,_,_,publish=advice(role='W',max_seconds=None)
+    limits['seconds_remaining']=None
+    publish()
+    review=c.read(root/'host-runtime/experiment-control/001/review.json')
+    assert review['research_budget_observation']==dict(eligible=True,deadline=None)
+    assert review['deadline_boottime'] is None
+
+
 @pytest.mark.parametrize('scope',['absent','other_role','author','final_return','closeout','final_only','final_report','other_boot'])
 def test_review_does_not_project_a_research_cutoff_outside_its_scope(advice,monkeypatch,scope):
     root,job,intent,_,_,_,publish=advice(role='W',wall=scope!='absent')

@@ -29,6 +29,124 @@ max_steps = 8
     return path
 
 
+@pytest.mark.parametrize('seconds,expected', [(120, 15), (3600, 450), (7200, 900),
+    (10800, 900), (20, 2), (.5, 1), (None, 900)])
+@pytest.mark.parametrize('entrypoint', ['toml', 'structured', 'controller'])
+def test_new_managed_local_timeout_defaults_use_initial_research_budget(
+        tmp_path, seconds, expected, entrypoint):
+    from scidiscovery.research_loop import controller
+    path = declaration(tmp_path, '\n[executor]\nmode = "local"\n')
+    options = research_config.load(path)
+    options['max_seconds'] = seconds
+    if seconds is None:
+        options['node_budget_policy'] = worker_targets()
+    if entrypoint == 'toml':
+        text = path.read_text().replace('max_seconds = 120',
+            'max_seconds = ' + ('"unlimited"' if seconds is None else str(seconds)))
+        if seconds is None:
+            for role, target in worker_targets().items():
+                text += (f'\n[budget.node_targets.{role}]\n'
+                    f'max_seconds = {target["max_seconds"]}\n'
+                    f'max_observed_tokens = {target["max_observed_tokens"]}\n')
+        path.write_text(text)
+        settings = research_config.prepare(path, validate_only=True)
+    elif entrypoint == 'controller':
+        settings = controller.prepare(**research_config.normalize(options), validate_only=True)
+    else:
+        settings = research_config.prepare(**options, validate_only=True)
+    execution = settings['execution_config']['configuration']
+    assert execution['default_timeout_seconds'] == expected
+    assert execution['max_seconds'] == (86400 if seconds is None else seconds)
+    assert not (tmp_path / 'instance').exists()
+
+
+@pytest.mark.parametrize('source', ['inline', 'file'])
+@pytest.mark.parametrize('explicit,expected', [
+    ({}, dict(default_timeout_seconds=15, max_seconds=120)),
+    (dict(max_seconds=65), dict(max_seconds=65)),
+    (dict(default_timeout_seconds=40), dict(default_timeout_seconds=40, max_seconds=120)),
+    (dict(default_timeout_seconds=40, max_seconds=90),
+        dict(default_timeout_seconds=40, max_seconds=90)),
+    (dict(default_timeout_seconds=140), dict(default_timeout_seconds=140, max_seconds=120)),
+])
+def test_timeout_preparation_distinguishes_raw_explicit_limits_including_config_file(
+        tmp_path, source, explicit, expected):
+    options = research_config.load(declaration(tmp_path))
+    configuration = dict(run_argv=[sys.executable], **explicit)
+    selected = dict(executor='local_execution:command', configuration=configuration)
+    if source == 'file':
+        plugin = tmp_path / 'execution.json'
+        plugin.write_text(json.dumps(configuration))
+        selected = dict(executor='local_execution:command', config_file=str(plugin))
+    options['execution_config'] = selected
+    settings = research_config.prepare(**options, validate_only=True)
+    assert settings['execution_config']['configuration'] == dict(run_argv=[sys.executable], **expected)
+    assert configuration == dict(run_argv=[sys.executable], **explicit)
+    assert options['execution_config'] == selected
+
+
+def test_unlimited_research_retains_explicit_timeout_default_above_fallback_cap(tmp_path):
+    options = research_config.load(declaration(tmp_path))
+    options.update(max_seconds=None, node_budget_policy=worker_targets(),
+        execution_config=dict(executor='local_execution:command',
+            configuration=dict(run_argv=[sys.executable], default_timeout_seconds=100000)))
+    settings = research_config.prepare(**options, validate_only=True)
+    assert settings['execution_config']['configuration'] == dict(run_argv=[sys.executable],
+        default_timeout_seconds=100000, max_seconds=100000)
+
+
+def test_frozen_legacy_timeout_is_retained_on_inspection_and_unrelated_revision(tmp_path):
+    path = declaration(tmp_path)
+    options = research_config.load(path)
+    options['execution_config'] = dict(executor='local_execution:command',
+        configuration=dict(run_argv=[sys.executable], max_seconds=65))
+    settings = research_config.prepare(**options)
+    root = tmp_path / 'instance'
+    job = c.build_job(root, 1, 'W', [])
+    originals = [root / 'settings.json', root / 'jobs/001.json']
+    before = {item: item.read_bytes() for item in originals}
+    inspected = research_config.inspect(root=root)
+    assert inspected['settings']['execution_config'] == settings['execution_config']
+    document = research_config.to_document(root)
+    document['agent']['model'] = 'another-model'
+    revised = research_config.validate_update(root, document)
+    assert revised['execution_config'] == settings['execution_config']
+    assert 'default_timeout_seconds' not in revised['execution_config']['configuration']
+    assert {item: item.read_bytes() for item in originals} == before
+    from scidiscovery.research_loop import configuration_updates
+    assert configuration_updates.for_job(root, job)['execution_config'] == settings['execution_config']
+
+
+@pytest.mark.parametrize('unsupported_signature', [ValueError, TypeError, 'positional_only'])
+def test_preparation_timeout_context_preserves_callbacks_without_keyword_opt_in(
+        monkeypatch, unsupported_signature):
+    from scidiscovery.operations.execution import ExecutionInterfaceRegistration
+    from scidiscovery.operations.runtime_plugins import RuntimePluginFactory
+    from scidiscovery.research_loop import experiments
+    calls = []
+    if unsupported_signature == 'positional_only':
+        def configure(configuration, source, initial_research_seconds=..., /, *, binding):
+            assert initial_research_seconds is ...
+            calls.append((configuration, source, binding))
+            return configuration
+    else:
+        class Configure:
+            @property
+            def __signature__(self):
+                raise unsupported_signature('public callback has no inspectable signature')
+
+            def __call__(self, configuration, source, *, binding):
+                calls.append((configuration, source, binding))
+                return configuration
+        configure = Configure()
+    declared = ExecutionInterfaceRegistration('third_party', '1',
+        RuntimePluginFactory(lambda _: None, configure=configure))
+    monkeypatch.setattr(experiments, 'registration', lambda executor: (declared, 'binding'))
+    selected = dict(executor='third_party:binding', configuration=dict(setting=9))
+    assert experiments.operator_configuration(selected, initial_research_seconds=120) == selected
+    assert calls == [(dict(setting=9), None, 'binding')]
+
+
 @pytest.mark.parametrize('allowed', [False, True])
 def test_early_receipt_permission_requires_explicit_operator_opt_in(tmp_path, allowed):
     path = declaration(tmp_path, '\n[executor]\nmode = "local"\nallow_early_receipt = '

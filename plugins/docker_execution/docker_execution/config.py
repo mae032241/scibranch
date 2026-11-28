@@ -9,7 +9,7 @@ from scidiscovery.research_loop.experiments import HOST_CONFIGURATION_FIELDS
 
 
 _FIELDS = frozenset({"container_id", "docker_argv", "python_argv", "container_root",
-    "max_seconds", "deadline_epoch", "environment", "user", "max_log_bytes",
+    "max_seconds", "default_timeout_seconds", "deadline_epoch", "environment", "user", "max_log_bytes",
     "max_file_bytes", "max_total_bytes", "max_output_files", "max_result_bytes",
     "collection_seconds", "runner_mode", "same_turn_wait", "research_deadline", "collection_deadline"})
 _DEFAULTS = dict(docker_argv=["docker"], python_argv=["/usr/local/bin/python", "-B", "-u"],
@@ -24,6 +24,9 @@ def validate(configuration, *, host=False):
     if not isinstance(configuration, dict) or set(configuration) - allowed:
         raise ValueError("Docker execution configuration contains unsupported fields")
     value = dict(_DEFAULTS, **configuration)
+    if "default_timeout_seconds" in value and (type(value["default_timeout_seconds"]) is not int
+            or value["default_timeout_seconds"] <= 0):
+        raise ValueError("default_timeout_seconds requires a positive integer")
     # Keep this optional field absent in legacy frozen configurations.
     if "same_turn_wait" in value and type(value["same_turn_wait"]) is not bool:
         raise ValueError("same_turn_wait requires an explicit boolean")
@@ -93,7 +96,10 @@ def validate(configuration, *, host=False):
     return value
 
 
-def configure(configuration, source, *, binding):
+def configure(configuration, source, *, binding, initial_research_seconds=...):
     if binding != "experiment":
         raise ValueError("Docker execution supports the experiment binding")
+    if initial_research_seconds is not Ellipsis:
+        from scidiscovery.research_loop.execution_timeouts import prepare_configuration
+        configuration = prepare_configuration(configuration, initial_research_seconds=initial_research_seconds)
     return validate(configuration)

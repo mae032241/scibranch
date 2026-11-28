@@ -99,15 +99,17 @@ def registered(tmp_path, monkeypatch):
         return discovery
 
 
-def case(tmp_path, registered, extra=None, *, command_options=None):
+def case(tmp_path, registered, extra=None, *, command_options=None, executor="harbor_execution:experiment"):
     scope = dict(step=1, role="W", job_ref=dict(path=str(tmp_path / "job.json")),
         execution_key=dict(path=str(tmp_path / "intent.json")), mechanism_ref=None,
         handoff_protocol=protocol.CURRENT)
     config = e.freeze(dict(configure(dict(container_id=CONTAINER, container_root="/tmp/scid-trial", **(extra or {})), None,
         binding="experiment"), record_dir=str(tmp_path / "records"), scope=scope,
-        admission=dict(version=1, mode="hard")), "harbor_execution:experiment")
+        admission=dict(version=1, mode="hard")), executor)
     backend = FakeBackend()
-    adapter = HarborExecution({key: value for key, value in config.items() if key != "execution_interface"},
+    from docker_execution.experiments import DockerExecution
+    adapter_type = HarborExecution if executor == "harbor_execution:experiment" else DockerExecution
+    adapter = adapter_type({key: value for key, value in config.items() if key != "execution_interface"},
         frozen_interface=config["execution_interface"], backend=backend)
     source = tmp_path / "experiment.py"
     source.write_text("print('scientific stdout')\n")
@@ -117,6 +119,50 @@ def case(tmp_path, registered, extra=None, *, command_options=None):
     accepted = adapter.records.accept(prepared, adapter.acceptance_metadata(prepared,
         command_options=command_options), config["execution_interface"])
     return config, adapter, backend, prepared, accepted
+
+
+@pytest.mark.parametrize("executor", ["docker_execution:experiment", "harbor_execution:experiment"])
+@pytest.mark.parametrize("requested,max_seconds,expected", [(None, 30, 3), (8, 30, 8),
+    (None, .5, .5), (8, 5, 5)], ids=["default", "override", "fractional-cap", "override-cap"])
+def test_default_timeout_is_accepted_once_and_explicit_option_can_exceed_it(
+        tmp_path, registered, monkeypatch, executor, requested, max_seconds, expected):
+    options = None if requested is None else dict(timeout_seconds=requested)
+    config, adapter, backend, prepared, accepted = case(tmp_path, registered,
+        dict(max_seconds=max_seconds, default_timeout_seconds=3), command_options=options, executor=executor)
+    original = e.encoded(config)
+    monkeypatch.setattr(time, "time", lambda: 100.)
+    dispatch(adapter, prepared, accepted)
+    retained_request = 3 if requested is None else requested
+    assert accepted["timeout_seconds"] == retained_request
+    assert accepted["config_record"]["default_timeout_seconds"] == 3
+    assert backend.launches[0][-1] == 100. + expected
+    directory = adapter.records.directory(prepared.name)
+    path = directory / adapter._record_name("dispatch.json")
+    accepted_bytes = (directory / "accepted.json").read_bytes()
+    intent_bytes = path.read_bytes()
+    monkeypatch.setattr(time, "time", lambda: 200.)
+    assert adapter.submit(prepared) == (prepared.name, "running")
+    assert adapter.lookup_submission(prepared) == (prepared.name, "running")
+    assert len(backend.launches) == 1
+    assert (directory / "accepted.json").read_bytes() == accepted_bytes
+    assert path.read_bytes() == intent_bytes
+    assert e.encoded(config) == original
+
+
+@pytest.mark.parametrize("executor", ["docker_execution:experiment", "harbor_execution:experiment"])
+def test_legacy_container_configuration_has_no_implicit_timeout(tmp_path, registered, executor):
+    config, _, _, _, accepted = case(tmp_path, registered, executor=executor)
+    assert "default_timeout_seconds" not in config
+    assert "timeout_seconds" not in accepted
+
+
+@pytest.mark.parametrize("timeout", [None, True, 0, -1, 1.5, "2"])
+def test_container_default_timeout_requires_positive_integer(timeout):
+    from docker_execution.config import configure as docker_configure
+    for configure_backend in (configure, docker_configure):
+        with pytest.raises(ValueError, match="positive integer"):
+            configure_backend(dict(container_id=CONTAINER, container_root="/tmp/scid-trial",
+                default_timeout_seconds=timeout), None, binding="experiment")
 
 
 @pytest.mark.parametrize("requested,max_seconds,expected", [(3, 30, 3), (100, 5, 5)])
@@ -228,14 +274,16 @@ def test_real_cli_run_accepts_harbor_timeout_without_local_directory_option(
 
 
 @pytest.mark.parametrize("same_boot", [False, True])
+@pytest.mark.parametrize("use_default", [False, True], ids=["explicit", "default"])
 def test_explicit_timeout_uses_earliest_accepted_host_research_cutoff(
-        tmp_path, registered, monkeypatch, same_boot):
+        tmp_path, registered, monkeypatch, same_boot, use_default):
     boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     native_now = time.clock_gettime(time.CLOCK_BOOTTIME)
     configured_cutoffs = (dict(research_deadline=dict(boot_id=boot_id, at_boottime=native_now + 15),
         collection_deadline=dict(boot_id=boot_id, at_boottime=native_now + 60)) if same_boot else {})
     config, adapter, backend, prepared, accepted = case(tmp_path, registered,
-        dict(max_seconds=30, deadline_epoch=time.time() + 60, **configured_cutoffs))
+        dict(max_seconds=30, deadline_epoch=time.time() + 60, **configured_cutoffs,
+            **(dict(default_timeout_seconds=20) if use_default else {})))
     dispatch(adapter, prepared, accepted)
     scientific_files(backend)
     backend.terminal(prepared.name)
@@ -253,7 +301,8 @@ def test_explicit_timeout_uses_earliest_accepted_host_research_cutoff(
     monkeypatch.setattr("harbor_execution.experiments.time.time", lambda: epoch)
     source = tmp_path / "remote-experiment.py"
     source.write_text("print('remote scientific output')\n")
-    result = e.dispatch(config, source, command_options=dict(arguments=[], timeout_seconds=20))
+    options = dict(arguments=[]) if use_default else dict(arguments=[], timeout_seconds=20)
+    result = e.dispatch(config, source, command_options=options)
     original = adapter.records.accepted(result["call_id"])
     assert original["execution_research_deadline"] == cutoff
     assert original["timeout_seconds"] == 20

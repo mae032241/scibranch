@@ -734,7 +734,15 @@ def test_execution_binding_exposes_supported_run_timeout_only_to_worker():
     supported=dict(interface,worker_run_max_seconds=6300)
     assert 'run_timeout' not in binding('A',supported)
     timeout=binding('W',supported)['run_timeout']
-    assert timeout['max_seconds']==6300 and '--timeout-seconds N' in timeout['usage']
+    assert timeout==dict(max_seconds=6300,
+        usage='For a short probe, exp run --timeout-seconds N stops the experiment at N seconds. The research deadline can end it earlier.')
+    current=dict(supported,worker_run_default_timeout_seconds=225)
+    assert 'run_timeout' not in binding('A',current)
+    timeout=binding('W',current)['run_timeout']
+    assert timeout['max_seconds']==6300 and timeout['default_timeout_seconds']==225
+    assert 'Omitting --timeout-seconds' in timeout['usage']
+    assert 'longer or shorter' in timeout['usage'] and 'separate hard cap' in timeout['usage']
+    assert 'remaining research deadline' in timeout['usage']
 
 
 def _task_container_managed(step):

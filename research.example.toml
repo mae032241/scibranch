@@ -64,7 +64,13 @@ mode = "local"
 # executor = "local_execution:command"
 # [executor.config.configuration]
 # run_argv = ["/absolute/existing/scientific-env/bin/python"]
-# max_seconds = 120
+# Omitting both run limits uses floor(min(initial research seconds / 8, 900)),
+# at least 1 second; unlimited research uses a 900-second default.
+# The separate hard cap is initial research seconds, or 86400 if unlimited.
+# For unlimited research, an explicit default can also raise the automatic cap.
+# default_timeout_seconds = 120
+# max_seconds = 3600
+# An explicit max_seconds alone preserves its historical default as well as cap.
 # python_requirements = [
 #   { requirement = "scikit-learn>=1.4,<2", import_name = "sklearn" },
 # ]

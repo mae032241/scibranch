@@ -230,7 +230,18 @@ def review_status(config):
         except ValueError:research_wall_deadline=None
         if research_wall_deadline is not None and research_wall_deadline['boot_id']!=stamp['boot_id']:
             research_wall_deadline=None
-        return _review_observation(value,stamp,research_wall_deadline=research_wall_deadline)
+        result=_review_observation(value,stamp,research_wall_deadline=research_wall_deadline)
+        if 'default_timeout_seconds' in config:
+            observation=value.get('research_budget_observation')
+            if (isinstance(observation,dict) and set(observation)=={'eligible','deadline'}
+                    and type(observation.get('eligible')) is bool):
+                cutoff=observation['deadline']
+                try:validated=budget.wall_deadline_policy(cutoff)
+                except ValueError:validated=None
+                if (cutoff is None or observation['eligible'] and validated is not None
+                        and validated['boot_id']==stamp['boot_id']):
+                    result['_research_budget_observation']=dict(eligible=observation['eligible'],deadline=validated)
+        return result
     except FileNotFoundError:
         return _review_observation(None,stamp)
     except (KeyError,TypeError) as exc:
@@ -239,9 +250,23 @@ def review_status(config):
 
 def review_feedback(config):
     """Optional current advice cannot erase an original operation's confirmed result."""
-    try:return review_status(config)
+    try:return {key:value for key,value in review_status(config).items() if key!='_research_budget_observation'}
     except (OSError,ValueError,KeyError,TypeError):
         return dict(requested=None,reason='current_review_observation_unavailable',enforced=False,inflight_usage_unknown=True)
+
+
+def _execution_budget_deadline(config,review):
+    """Consume the host's exact hard-balance observation for a new W call."""
+    if ('default_timeout_seconds' not in config or config.get('scope',{}).get('role')!='W'
+            or config.get('admission',{}).get('mode')!='soft'):
+        return None
+    observation=review.get('_research_budget_observation')
+    if observation is None:
+        # Configuration publishes an initial observation synchronously. A
+        # missing hard balance cannot silently grant a fresh finite interval.
+        raise _BudgetAdmissionUnavailable('shared_usage_unknown')
+    if not observation['eligible']:return None
+    return observation['deadline']
 
 
 def encoded(value):
@@ -310,7 +335,7 @@ HOST_CONFIGURATION_FIELDS = frozenset({'scope','record_dir','native_attempt','ad
     'storage_policy','research_strategy_version','worker_research_seed','worker_research_goal_id'})
 
 
-def operator_configuration(value, base=None):
+def operator_configuration(value, base=None, *, initial_research_seconds=...):
     """Freeze public operator settings without constructing an adapter or fake task."""
     from scidiscovery.plugin_configuration import (PluginConfigurationError, configuration_path, read_configuration)
     if not isinstance(value,dict) or set(value) not in ({'executor','configuration'}, {'executor','config_file'}):
@@ -337,7 +362,19 @@ def operator_configuration(value, base=None):
             hint='请移除宿主身份或执行授权字段。', plugin_id=declared.plugin_id)
     if declared.factory.configure is not None:
         try:
-            configuration = declared.factory.configure(configuration, source, binding=binding)
+            options = dict(binding=binding)
+            if initial_research_seconds is not ...:
+                # Only a provider that explicitly opts in receives preparation
+                # policy. Other plugins retain their original public fields.
+                try:
+                    parameters = inspect.signature(declared.factory.configure).parameters
+                except (ValueError, TypeError):
+                    parameters = {}
+                parameter = parameters.get('initial_research_seconds')
+                if parameter is not None and parameter.kind in (
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY):
+                    options['initial_research_seconds'] = initial_research_seconds
+            configuration = declared.factory.configure(configuration, source, **options)
         except PluginConfigurationError:
             raise
         except (OSError, ValueError, TypeError):
@@ -431,7 +468,8 @@ def _worker_capabilities(adapter):
     items = tuple(method() if callable(method) else adapter.capabilities())
     if _supports_execution_timeout(adapter):
         from . import experiment_client
-        items=(*items,experiment_client.execution_timeout_capability(adapter.config['max_seconds']))
+        items=(*items,experiment_client.execution_timeout_capability(adapter.config['max_seconds'],
+            default_timeout_seconds=adapter.config.get('default_timeout_seconds')))
     return tuple(item for item in items if item.key not in {
         HOST_EXECUTION_GATE_KEY, RETIREMENT_KEY, INPUT_SOURCES_KEY})
 
@@ -1017,6 +1055,8 @@ def freeze(config, executor, *, path=None, worker_options=None):
     declared, adapter, body = _adapter(value, path or Path(config['record_dir']).parent / 'config.json')
     if worker_options is not None and _supports_execution_timeout(adapter):
         worker_options['max_seconds']=value['max_seconds']
+        if 'default_timeout_seconds' in value:
+            worker_options['default_timeout_seconds']=value['default_timeout_seconds']
     result_protocol=getattr(adapter,'result_protocol',None)
     if result_protocol is not None and (not isinstance(result_protocol,str) or not 0<len(result_protocol.encode())<=160):
         raise ValueError('An execution result protocol requires an explicit bounded identifier')
@@ -1429,6 +1469,7 @@ class Records:
                 if reason in _BudgetAdmissionUnavailable._REASONS:
                     raise _BudgetAdmissionUnavailable(reason)
                 raise ReviewRequired(reason)
+            _execution_budget_deadline(self.config,review)
         else:
             recovery_admission()
         from . import worker_research
@@ -1507,8 +1548,13 @@ class Records:
             prepared=descriptor.model_dump(mode='json'), interface=interface)
         if 'timeout_seconds' in accepted and recovery_admission is None:
             review=preflight_review if preflight_review is not None else review_status(self.config)
-            if review.get('research_wall_deadline') is not None:
-                accepted['execution_research_deadline']=dict(review['research_wall_deadline'])
+            research=review.get('research_wall_deadline')
+            balance=_execution_budget_deadline(self.config,review)
+            if balance is not None:
+                if research is not None and research['boot_id']!=balance['boot_id']:
+                    raise IntegrityError('Host research cutoffs belong to different boots')
+                if research is None or balance['at_boottime']<research['at_boottime']:research=balance
+            if research is not None:accepted['execution_research_deadline']=dict(research)
         if instance is not None:
             job=c.read(c.regular(instance/'jobs'/f'{self.config["scope"]["step"]:03d}.json'))
             if job.get('project') is not None:

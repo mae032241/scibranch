@@ -23,6 +23,10 @@ These legacy module paths contain narrow execution contracts only.
 
 `configure(configuration, source, binding=...)` optionally normalizes operator
 configuration without contacting a transport or constructing an adapter.
+A callback may declare the optional keyword `initial_research_seconds` to
+resolve execution defaults during preparation. A finite value is the initial
+research budget in seconds; `None` denotes an unlimited budget. Calls without
+the keyword preserve the provider's existing configuration behavior.
 `requires_config_file` rejects inline configuration when separate configuration
 is mandatory. Relative paths are resolved against that explicit configuration
 file. Host identities, gate services and admission facts cannot be supplied in

@@ -104,6 +104,8 @@ class DockerExecution:
             local_observation_version=1)
         if "timeout_seconds" in options:
             metadata["timeout_seconds"] = options["timeout_seconds"]
+        elif "default_timeout_seconds" in self.config:
+            metadata["timeout_seconds"] = self.config["default_timeout_seconds"]
         if parent is not None or change is not None:
             metadata["note"] = "This executor records ordinary experiments; parent and change-intent flags do not declare candidate lineage."
         return metadata

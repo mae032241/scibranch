@@ -770,6 +770,39 @@ SDK session 身份仍稳定，但这类续接回执的完整作者证明为 unsu
 native response-schema flag 仍不支持。不宣称科学完整资格或后端完全等价，详见
 [架构](ARCHITECTURE.zh-CN.md)。
 
+## Managed experiment time limits / 受管实验时间限制
+
+For new Local, Docker and Harbor research, omitting both per-run settings in
+`[executor.config.configuration]` freezes
+`default_timeout_seconds = max(1, floor(min(initial research seconds / 8, 900)))`.
+Unlimited research uses a 900-second default. The separate `max_seconds` hard cap
+is the initial research allowance, or 86400 seconds for unlimited research.
+An explicit positive `default_timeout_seconds` overrides the default; with unlimited
+research and no explicit cap, the hard cap is at least that default. An explicit
+positive `max_seconds` overrides the cap. Declaring `max_seconds` alone retains
+its historical meaning as both default and cap. Existing frozen settings without
+the new field keep their prior behavior. These defaults use the initial allowance,
+not remaining time or per-node targets, and budget amendments do not recalculate them.
+
+W may use positive integer `exp run --timeout-seconds N` for either a longer or
+shorter experiment. Omitting it uses the frozen default; actual execution is still
+bounded by the hard cap and remaining research deadline. `exp capabilities` reports
+the separate default and cap when declared. `--wait-seconds` controls early receipt
+only. See the [managed execution contract](RESEARCH_LOOP_CONTRACTS.md).
+
+新 Local、Docker 和 Harbor 研究在 `[executor.config.configuration]` 省略两个单次限制时，
+冻结 `default_timeout_seconds = max(1, floor(min(初始研究秒数 / 8, 900)))`；
+研究时间 unlimited 时默认 900 秒。独立的 `max_seconds` 硬上限为初始研究时间额度，
+unlimited 时为 86400 秒。显式正数 `default_timeout_seconds` 覆盖默认值；研究时间
+unlimited 且未显式给出硬上限时，自动硬上限至少容纳该默认值。显式正数 `max_seconds`
+覆盖硬上限；仅声明 `max_seconds` 时保留它同时作为默认值和硬上限的旧义。
+缺少新字段的已有冻结设置保持原行为。默认值依据初始额度，不依据剩余时间或节点软目标，
+预算修订也不重新计算。
+
+W 可用正整数 `exp run --timeout-seconds N` 请求更长或更短的实验；省略时使用冻结默认值，
+实际运行仍受硬上限和研究剩余截止约束。`exp capabilities` 分别展示已声明的默认值和硬上限。
+`--wait-seconds` 只控制提前回执，详见[受管执行合同](RESEARCH_LOOP_CONTRACTS.zh-CN.md)。
+
 ## Scientific Python dependencies / 科学 Python 依赖
 
 The control interpreter running `scid-research` and the scientific interpreter
@@ -786,7 +819,7 @@ mode = "local"
 executor = "local_execution:command"
 [executor.config.configuration]
 run_argv = ["/absolute/existing/scientific-env/bin/python"]
-max_seconds = 120
+# Omit both run limits to use the automatic default and hard cap above.
 python_requirements = [
   { requirement = "numpy>=1.26,<3", import_name = "numpy" },
   { requirement = "scikit-learn>=1.4,<2", import_name = "sklearn" },

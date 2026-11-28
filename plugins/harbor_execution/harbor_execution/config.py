@@ -19,7 +19,10 @@ def validate(configuration, *, host=False):
     return value
 
 
-def configure(configuration, source, *, binding):
+def configure(configuration, source, *, binding, initial_research_seconds=...):
     if binding != "experiment":
         raise ValueError("Harbor execution supports the experiment binding")
+    if initial_research_seconds is not Ellipsis:
+        from scidiscovery.research_loop.execution_timeouts import prepare_configuration
+        configuration = prepare_configuration(configuration, initial_research_seconds=initial_research_seconds)
     return validate(configuration)

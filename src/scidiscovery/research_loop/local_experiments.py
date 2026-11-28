@@ -45,6 +45,9 @@ class LocalExecution:
     supports_execution_timeout = True
 
     def __init__(self, config, *, frozen_interface=None):
+        if 'default_timeout_seconds' in config and (type(config['default_timeout_seconds']) is not int
+                or config['default_timeout_seconds']<=0):
+            raise ValueError('default_timeout_seconds requires a positive integer')
         argv=config.get('run_argv')
         if not isinstance(argv,list) or not argv or not all(isinstance(item,str) and item for item in argv):
             raise ValueError('Explicit local command argv required')
@@ -114,6 +117,8 @@ class LocalExecution:
             command=[*self.config['run_argv'],payload.local_path,*arguments],script_index=len(self.config['run_argv']),cwd=self.config.get('cwd'),
             config_record=self.config)
         if 'timeout_seconds' in options:metadata['timeout_seconds']=options['timeout_seconds']
+        elif 'default_timeout_seconds' in self.config:
+            metadata['timeout_seconds']=self.config['default_timeout_seconds']
         if parent is not None or change is not None:
             metadata['note']='Local execution ignores --parent-plan and --change-intent; no candidate parent or change semantics are declared.'
         if _code_version is not None:
@@ -745,8 +750,14 @@ def build(context):
         frozen_interface=context.frozen_execution_interface)})
 
 
-def configure(configuration, source, *, binding):
+def configure(configuration, source, *, binding, initial_research_seconds=...):
     from .python_environment import check_python_requirements
+    if initial_research_seconds is not Ellipsis:
+        from .execution_timeouts import prepare_configuration
+        configuration=prepare_configuration(configuration,initial_research_seconds=initial_research_seconds)
+    if 'default_timeout_seconds' in configuration and (type(configuration['default_timeout_seconds']) is not int
+            or configuration['default_timeout_seconds']<=0):
+        raise ValueError('default_timeout_seconds requires a positive integer')
     return check_python_requirements(configuration, plugin_id='local_execution')
 
 

@@ -518,6 +518,34 @@ def test_neutral_review_observation_is_not_enforced_but_due_review_still_is():
     assert experiments._review_observation(value,stamp)['enforced'] is False
 
 
+@pytest.mark.parametrize('fresh',[False,True])
+def test_private_hard_execution_balance_never_appears_in_review_feedback(tmp_path,fresh):
+    from scidiscovery.research_loop import budget, experiments
+    stamp=budget.clock_stamp()
+    scope=dict(role='W',step=1)
+    attempt=dict(number=0,execution_key=dict(path='intent.json'))
+    anchor=dict(path='job.json')
+    bound=dict(boot_id=stamp['boot_id'],at_boottime=stamp['at_boottime']+30.)
+    review=dict(scope=scope,native_attempt=attempt,stage_anchor=anchor,boot_id=stamp['boot_id'],
+        deadline_boottime=bound['at_boottime'],
+        valid_until_boottime=stamp['at_boottime']+(10. if fresh else -1.),pending=False,reason=None,
+        research_budget_observation=dict(eligible=True,deadline=bound))
+    c.write(tmp_path/'review.json',review)
+    config=dict(default_timeout_seconds=20,scope=scope,native_attempt=attempt,
+        admission=dict(version=experiments.ADMISSION_VERSION,mode='soft',
+            directory=str(tmp_path),stage_anchor=anchor))
+    original=(tmp_path/'review.json').read_bytes()
+    internal=experiments.review_status(config)
+    assert experiments._execution_budget_deadline(config,internal)==bound
+    public=experiments.review_feedback(config)
+    assert '_research_budget_observation' not in public
+    assert 'research_budget_observation' not in public
+    assert 'at_boottime' not in json.dumps(public)
+    assert public['enforced'] is False
+    assert public['reason']==(None if fresh else 'host_review_observation_expired')
+    assert (tmp_path/'review.json').read_bytes()==original
+
+
 def _routine_receipt_feedback(work):
     hint(work)
     return dict(version=1,review=dict(requested=False,reason=None,enforced=False,inflight_usage_unknown=True),

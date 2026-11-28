@@ -39,7 +39,8 @@ docker_argv = __SCID_DOCKER_ARGV__
 python_argv = ["/usr/local/bin/python", "-B", "-u"]
 environment = __SCID_CONTAINER_ENV__
 user = __SCID_CONTAINER_USER__
-max_seconds = 120
+# Omit per-run limits to derive the default from the initial research budget.
+# W can request a longer or shorter run within the separate hard cap/deadline.
 deadline_epoch = __SCID_DEADLINE_EPOCH__
 
 [policies]

@@ -412,6 +412,11 @@ def _execution_request_binding(job, intent, interface, command, launcher, tool, 
         if 'worker_run_max_seconds' in interface:
             binding['run_timeout']=dict(max_seconds=interface['worker_run_max_seconds'],
                 usage='For a short probe, exp run --timeout-seconds N stops the experiment at N seconds. The research deadline can end it earlier.')
+            if 'worker_run_default_timeout_seconds' in interface:
+                binding['run_timeout'].update(default_timeout_seconds=interface['worker_run_default_timeout_seconds'],
+                    usage='Omitting --timeout-seconds uses default_timeout_seconds. Use exp run --timeout-seconds N '
+                    'for a longer or shorter experiment; max_seconds is the separate hard cap. '
+                    'The remaining research deadline can end either limit earlier.')
         container=next((row.get('public_summary',{}) for row in interface.get('public_capabilities',[])
             if (row.get('key'),row.get('schema_id')) in {('task_container','scidiscovery.task-container.v1'),
                 ('docker_container','scidiscovery.docker-container.v1')}
@@ -1466,6 +1471,8 @@ def run_native(root: Path, step: int, attempt=0):
         interface=experiment_config['execution_interface']
         if 'max_seconds' in worker_options:
             interface=dict(interface,worker_run_max_seconds=worker_options['max_seconds'])
+        if 'default_timeout_seconds' in worker_options:
+            interface=dict(interface,worker_run_default_timeout_seconds=worker_options['default_timeout_seconds'])
         if job.get('worker_view_version')==1:
             from . import experiment_client
             from .worker_execution_bridge import SUBMISSION_DIRECTORY

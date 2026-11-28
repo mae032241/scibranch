@@ -1426,9 +1426,18 @@ and output when the command finishes. A prepared experiment can also use
 the original shell session.
 
 Local, Docker and Harbor executors accept `exp run --timeout-seconds N`, where N is a positive
-integer. Omission preserves the frozen executor `max_seconds`; the worker-facing
-`execution_timeout` capability reports that numeric ceiling without changing
-older frozen interface originals. The requested value belongs to the accepted
+integer. New research that omits both executor run limits freezes
+`default_timeout_seconds = max(1, floor(min(initial research seconds / 8, 900)))`;
+unlimited research uses a 900-second default. The separate `max_seconds` hard cap
+is the initial research allowance, or 86400 seconds when research time is unlimited.
+An explicit `default_timeout_seconds` overrides the default; without an explicit cap,
+unlimited research uses at least that default as its hard cap. An explicit `max_seconds`
+overrides the hard cap. Explicit `max_seconds` alone retains its historical default
+and cap, and frozen configurations without the new field keep their prior behavior.
+Omitting the per-call option uses the frozen default. W may request either a longer
+or shorter limit within the hard cap and remaining research deadline. The worker-facing
+`execution_timeout` capability reports the default and cap when separately declared,
+without changing older frozen interface originals. The requested value belongs to the accepted
 call. Its single original dispatch deadline is the earliest of the request,
 configured ceiling and research cutoff. Approval wait before dispatch does not
 consume the requested interval; query/resume cannot restart it. Host execution

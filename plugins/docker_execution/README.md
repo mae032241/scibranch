@@ -27,9 +27,13 @@ executor = "docker_execution:experiment"
 container_id = "<full 64-character lowercase container ID>"
 container_root = "/tmp/scid-my-study"
 python_argv = ["/usr/local/bin/python", "-B", "-u"]
-max_seconds = 60
+# Omit both run limits to use the automatic default and separate hard cap.
+# default_timeout_seconds = 60
+# max_seconds = 3600
 ```
 
 Prepare and run the instance through the usual SciDiscovery CLI. A Worker can reuse a declared mechanism with `exp run --script code/probe.py --mechanism <ref>`. The container receives the frozen code directory, including sibling modules. Write `artifacts/result.json` in the call's working directory to declare metrics, retained outputs and candidate artifacts. The host retains stdout and stderr as well.
 
-Use `--timeout-seconds N` for a shorter per-call execution limit. For an interrupted submission, query or collect the original call by its ID, or use `exp resume --submission-ref <ref>` if only the submission reference is available. The [managed execution contract](../../docs/RESEARCH_LOOP_CONTRACTS.md) describes these commands and their receipts.
+When both run limits are omitted, new research uses `max(1, floor(min(initial research seconds / 8, 900)))` seconds by default; unlimited research uses 900 seconds. The separate `max_seconds` hard cap is the initial research allowance, or 86400 seconds for unlimited research. Set `default_timeout_seconds` and `max_seconds` explicitly to override them. With unlimited research and no explicit cap, the automatic cap is at least the explicit default. An explicit `max_seconds` alone preserves its historical default and cap.
+
+Use `--timeout-seconds N` for a longer or shorter per-call limit, within the hard cap and remaining research deadline. For an interrupted submission, query or collect the original call by its ID, or use `exp resume --submission-ref <ref>` if only the submission reference is available. The [managed execution contract](../../docs/RESEARCH_LOOP_CONTRACTS.md) describes these commands and their receipts.

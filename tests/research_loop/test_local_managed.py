@@ -69,6 +69,117 @@ def test_execution_timeout_worker_contract_preserves_frozen_interface(local):
     assert 'execution_timeout' not in {row['key'] for row in config['execution_interface']['public_capabilities']}
 
 
+def test_local_default_timeout_is_frozen_in_acceptance_and_worker_options(local):
+    _,script,config,path=local
+    worker_options={}
+    config=e.freeze(dict(config,default_timeout_seconds=3),'local_execution:command',
+        path=path,worker_options=worker_options)
+    original=e.encoded(config)
+    adapter=e.load(config)
+    descriptor=e.LocalFileDescriptor(name='default-timeout',local_path=str(script),
+        size_bytes=script.stat().st_size,media_type='text/x-python')
+    metadata=adapter.acceptance_metadata(descriptor)
+    accepted=adapter.records.accept(descriptor,metadata,config['execution_interface'])
+    assert accepted['timeout_seconds']==3
+    assert accepted['config_record']['default_timeout_seconds']==3
+    assert adapter.acceptance_metadata(descriptor,command_options=dict(timeout_seconds=8))['timeout_seconds']==8
+    view={row.key:row.public_summary for row in e._worker_capabilities(adapter)}['execution_timeout']
+    assert view['default_timeout_seconds']==3 and view['default']=='configured_default_timeout_seconds'
+    assert view['max_seconds']==10
+    assert worker_options==dict(max_seconds=10,default_timeout_seconds=3)
+    assert e.encoded(config)==original
+
+
+def test_legacy_local_timeout_remains_absent_when_no_option_was_requested(local):
+    _,script,config,path=local
+    worker_options={}
+    frozen=e.freeze(config,'local_execution:command',path=path,worker_options=worker_options)
+    adapter=e.load(frozen)
+    descriptor=e.LocalFileDescriptor(name='legacy-timeout',local_path=str(script),
+        size_bytes=script.stat().st_size,media_type='text/x-python')
+    assert 'timeout_seconds' not in adapter.acceptance_metadata(descriptor)
+    assert 'default_timeout_seconds' not in frozen
+    assert worker_options==dict(max_seconds=10)
+    view={row.key:row.public_summary for row in e._worker_capabilities(adapter)}['execution_timeout']
+    assert view['default']=='configured_max_seconds' and 'default_timeout_seconds' not in view
+
+
+@pytest.mark.parametrize('value',[None,True,0,-1,1.5,'2'])
+def test_local_default_timeout_requires_positive_integer(local,value):
+    from scidiscovery.research_loop.local_experiments import configure
+    _,_,config,_=local
+    invalid=dict(config,default_timeout_seconds=value)
+    with pytest.raises(ValueError,match='positive integer'):
+        LocalExecution(invalid)
+    with pytest.raises(ValueError,match='positive integer'):
+        configure(invalid,None,binding='command')
+
+
+@pytest.mark.parametrize('drift',[-.001,2.])
+@pytest.mark.parametrize('wall_first',[False,True])
+def test_default_timeout_acceptance_keeps_first_hard_cutoff_across_live_observation_drift(
+        local,monkeypatch,drift,wall_first):
+    from scidiscovery.research_loop import budget
+    _,script,config,path=local
+    advice=path.parent/'review';advice.mkdir();(advice/'accept.lock').touch()
+    config=e.freeze(dict(config,default_timeout_seconds=8,
+        admission=dict(version=1,mode='soft',directory=str(advice),stage_anchor=config['scope']['job_ref'])),
+        'local_execution:command',path=path)
+    stamp=budget.clock_stamp()
+    first=dict(boot_id=stamp['boot_id'],at_boottime=stamp['at_boottime']+4.)
+    later=dict(first,at_boottime=first['at_boottime']+drift)
+    wall=dict(first,at_boottime=first['at_boottime']-1. if wall_first else first['at_boottime']+1.)
+    def review(cutoff):
+        return dict(requested=False,reason=None,enforced=False,inflight_usage_unknown=True,
+            research_wall_deadline=wall,_research_budget_observation=dict(eligible=True,deadline=cutoff))
+    reviews=iter([review(first),review(later)])
+    monkeypatch.setattr(e,'review_status',lambda config:next(reviews))
+    adapter=e.load(config)
+    descriptor=e.LocalFileDescriptor(name='sampled-timeout',local_path=str(script),
+        size_bytes=script.stat().st_size,media_type='text/x-python')
+    accepted=adapter.records.accept(descriptor,adapter.acceptance_metadata(descriptor),config['execution_interface'])
+    assert accepted['execution_research_deadline']==(wall if wall_first else first)
+    assert accepted['timeout_seconds']==8
+    original=(adapter.records.directory(descriptor.name)/'accepted.json').read_bytes()
+    assert adapter.records.accepted(descriptor.name)==accepted
+    assert (adapter.records.directory(descriptor.name)/'accepted.json').read_bytes()==original
+
+
+def test_default_timeout_recovery_keeps_accepted_cutoff_without_new_budget_observation(local,monkeypatch):
+    from scidiscovery.research_loop import budget
+    _,script,config,path=local
+    advice=path.parent/'review';advice.mkdir();(advice/'accept.lock').touch()
+    config=e.freeze(dict(config,default_timeout_seconds=8,
+        admission=dict(version=1,mode='soft',directory=str(advice),stage_anchor=config['scope']['job_ref'])),
+        'local_execution:command',path=path)
+    adapter=e.load(config)
+    descriptor=e.LocalFileDescriptor(name='recovered-timeout',local_path=str(script),
+        size_bytes=script.stat().st_size,media_type='text/x-python')
+    stamp=budget.clock_stamp()
+    saved=dict(boot_id=stamp['boot_id'],at_boottime=stamp['at_boottime']+2.)
+    metadata=dict(adapter.acceptance_metadata(descriptor),execution_research_deadline=saved)
+    def forbidden(config):
+        pytest.fail('Original preparation recovery must preserve its accepted budget observation')
+    monkeypatch.setattr(e,'review_status',forbidden)
+    recovered=[]
+    accepted=adapter.records.accept(descriptor,metadata,config['execution_interface'],
+        recovery_admission=lambda:recovered.append(True))
+    assert recovered==[True] and accepted['execution_research_deadline']==saved
+
+
+def test_default_timeout_without_a_finite_observation_defers_new_soft_admission(local,monkeypatch):
+    _,script,config,path=local
+    advice=path.parent/'review';advice.mkdir();(advice/'accept.lock').touch()
+    config=e.freeze(dict(config,default_timeout_seconds=8,
+        admission=dict(version=1,mode='soft',directory=str(advice),stage_anchor=config['scope']['job_ref'])),
+        'local_execution:command',path=path)
+    monkeypatch.setattr(e,'review_status',lambda config:dict(requested=True,
+        reason='host_review_observation_unavailable',enforced=False,inflight_usage_unknown=True))
+    with pytest.raises(e._BudgetAdmissionUnavailable,match='shared_usage_unknown'):
+        e.Records(config).preflight(expected_calls=[])
+    assert e.Records(config).calls()==[]
+
+
 def test_execution_timeout_requires_concrete_adapter_opt_in(local,monkeypatch):
     _,script,config,_=local
     class OtherInvocation(LocalExecution):
@@ -83,38 +194,51 @@ def test_execution_timeout_requires_concrete_adapter_opt_in(local,monkeypatch):
 
 
 @pytest.mark.process_e2e
-@pytest.mark.parametrize('host_seconds,requested_seconds,research_seconds',[
-    (10,1,None),(.2,20,None),(10,2,.2)],ids=['requested','configured','research'])
+@pytest.mark.parametrize('host_seconds,requested_seconds,research_seconds,default_seconds,balance_seconds',[
+    (10,1,None,None,None),(.2,20,None,None,None),(10,2,.2,None,None),
+    (10,None,None,1,None),(.2,None,None,2,None),(10,None,.2,2,None),(10,2,None,1,None),
+    (10,None,None,2,.2),(10,3,None,1,.2)],
+    ids=['requested','configured','research','default','default-configured','default-research','override-default',
+        'default-hard-balance','override-hard-balance'])
 def test_local_execution_timeout_keeps_original_logs_and_never_resets(local,monkeypatch,capsys,
-        host_seconds,requested_seconds,research_seconds):
+        host_seconds,requested_seconds,research_seconds,default_seconds,balance_seconds):
     from scidiscovery.research_loop import budget
     root,script,config,path=local
-    if host_seconds!=config['max_seconds']:
-        config=e.freeze(dict(config,max_seconds=host_seconds),'local_execution:command',path=path)
+    if host_seconds!=config['max_seconds'] or default_seconds is not None or balance_seconds is not None:
+        updated=dict(config,max_seconds=host_seconds)
+        if default_seconds is not None:updated['default_timeout_seconds']=default_seconds
+        if balance_seconds is not None:
+            advice=path.parent/'review';advice.mkdir();(advice/'accept.lock').touch()
+            updated['admission']=dict(version=1,mode='soft',directory=str(advice),stage_anchor=config['scope']['job_ref'])
+        config=e.freeze(updated,'local_execution:command',path=path)
         path.write_text(json.dumps(config))
-    if research_seconds is not None:
+    if research_seconds is not None or balance_seconds is not None:
         stamp=budget.clock_stamp()
-        cutoff=dict(boot_id=stamp['boot_id'],at_boottime=stamp['at_boottime']+research_seconds)
-        monkeypatch.setattr(e,'review_status',lambda config:dict(requested=False,reason=None,
-            enforced=False,inflight_usage_unknown=False,research_wall_deadline=cutoff))
+        seconds=research_seconds if research_seconds is not None else balance_seconds
+        cutoff=dict(boot_id=stamp['boot_id'],at_boottime=stamp['at_boottime']+seconds)
+        review=dict(requested=False,reason=None,enforced=False,inflight_usage_unknown=False)
+        if research_seconds is not None:review['research_wall_deadline']=cutoff
+        else:review['_research_budget_observation']=dict(eligible=True,deadline=cutoff)
+        monkeypatch.setattr(e,'review_status',lambda config:dict(review))
     script.write_text('import pathlib,subprocess,sys,time\n'
         'child=subprocess.Popen([sys.executable,"-c","import time; time.sleep(30)"])\n'
         'ticks=pathlib.Path(f"/proc/{child.pid}/stat").read_text().rsplit(")",1)[1].split()[19]\n'
         'print("before timeout",flush=True)\nprint(child.pid,ticks,flush=True)\n'
         'print("stderr before timeout",file=sys.stderr,flush=True)\ntime.sleep(30)\n')
-    assert e.main(['--config',str(path),'run','--script',str(script),
-        '--timeout-seconds',str(requested_seconds)])==1
+    options=[] if requested_seconds is None else ['--timeout-seconds',str(requested_seconds)]
+    assert e.main(['--config',str(path),'run','--script',str(script),*options])==1
     result=json.loads(capsys.readouterr().out)
     call=result['call_id'];directory=e.Records(config).directory(call)
     assert result['status']=='known_failed'
     assert result['public_error']['code']=='execution_time_limit'
     assert result['public_error']['cleanup_confirmed'] is True
-    assert result['timeout_seconds']==requested_seconds
+    effective_request=default_seconds if requested_seconds is None else requested_seconds
+    assert result['timeout_seconds']==effective_request
     assert result['terminal_reason']=='execution_time_limit' and 0<result['elapsed_seconds']<5
     accepted=e.Records(config).accepted(call)
-    assert accepted['timeout_seconds']==requested_seconds
+    assert accepted['timeout_seconds']==effective_request
     assert accepted['config_record']['max_seconds']==host_seconds
-    if research_seconds is not None:assert accepted['execution_research_deadline']==cutoff
+    if research_seconds is not None or balance_seconds is not None:assert accepted['execution_research_deadline']==cutoff
     else:assert 'execution_research_deadline' not in accepted
     terminal=json.loads((directory/'terminal.json').read_text())
     assert terminal['deadline_reached'] is True and terminal['cleanup_confirmed'] is True
