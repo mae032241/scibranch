@@ -64,6 +64,7 @@ Python 包名仍为 `scidiscovery`；包名、`scid` / `scid-*` 命令与这些�
 核心提供 `local_execution:command`，不安装 Cov。需要 Cov 时选择
 `SCID_PLUGINS=cov_execution`，安装独立发行包 `scidiscovery-cov-execution`；
 其 `cov_execution:experiment` 入口、observer、回执与交付提供方随同一插件发布。
+在已有容器中运行受管实验，选择 `SCID_PLUGINS=docker_execution`。Harbor 评测宿主选择 `docker_execution,harbor_execution` 并安装对应 SDK。详见 [Docker 执行器](../plugins/docker_execution/README.md)。
 `SCID_PLUGINS=tcad_artifact` 选择 TCAD，不再依赖曲线插件；不安装外部依赖。
 安装器在发布前使用 `SCID_PYTHON` 核对 core 与所选插件的运行、构建依赖版本及 marker。
 本次一起安装的包之间按源码版本核对，外部依赖按该解释器的已安装元数据核对；

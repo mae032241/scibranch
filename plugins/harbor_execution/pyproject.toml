@@ -7,7 +7,7 @@ name = "scidiscovery-harbor-execution"
 version = "0.1.1"
 description = "Managed experiments in an original Harbor-owned Docker task container"
 requires-python = ">=3.10"
-dependencies = ["scidiscovery>=0.1.1"]
+dependencies = ["scidiscovery>=0.1.1", "scidiscovery-docker-execution>=0.1.1"]
 
 [project.optional-dependencies]
 harbor = ["harbor==0.25.0"]

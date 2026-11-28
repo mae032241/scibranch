@@ -413,12 +413,15 @@ def _execution_request_binding(job, intent, interface, command, launcher, tool, 
             binding['run_timeout']=dict(max_seconds=interface['worker_run_max_seconds'],
                 usage='For a short probe, exp run --timeout-seconds N stops the experiment at N seconds. The research deadline can end it earlier.')
         container=next((row.get('public_summary',{}) for row in interface.get('public_capabilities',[])
-            if row.get('key')=='task_container' and row.get('schema_id')=='scidiscovery.task-container.v1'
+            if (row.get('key'),row.get('schema_id')) in {('task_container','scidiscovery.task-container.v1'),
+                ('docker_container','scidiscovery.docker-container.v1')}
             and row.get('kind')=='execution' and row.get('payload_schema_version')==1
             and row.get('media_type')=='application/json' and isinstance(row.get('public_summary'),dict)),{})
         facts=[]
         if container.get('cwd')=='per_call_scratch_outside_app':
             facts.append('Each call runs in its own scratch directory outside /app.')
+        elif container.get('cwd')=='per_call_scratch':
+            facts.append('Each call runs in its own container scratch directory.')
         if container.get('code')=='complete_host_frozen_code_directory':
             facts.append('The complete frozen code/ directory, including sibling files, is available.')
         optional=container.get('optional_result')

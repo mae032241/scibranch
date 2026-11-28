@@ -1,10 +1,10 @@
 # Harbor task-container experiments
 
-This optional host package registers `harbor_execution:experiment`. SciDiscovery
-and its native scientific participants stay on the host; accepted experimental
-code runs in the exact original Docker task container owned by Harbor. The
-provider has no Harbor dependency and does not create, replace, stop or remove
-the task container. Harbor owns its lifecycle and any verifier invocation.
+Harbor owns the benchmark container and verifier. Its host bridge binds that
+container to the [Docker executor](../docker_execution/README.md), runs the
+research instance and publishes the selected artifact. New templates use
+`docker_execution:experiment`. Existing templates and frozen calls keep
+`harbor_execution:experiment` and their original receipts.
 
 The optional host entry `harbor_execution.harbor_agent:SciDiscoveryHarborAgent`
 requires the installed host plugin and Harbor 0.25. Its required
@@ -73,7 +73,7 @@ accepted. Configuration checks are local and make no Docker calls:
 
 ```json
 {
-  "executor": "harbor_execution:experiment",
+  "executor": "docker_execution:experiment",
   "configuration": {
     "container_id": "<exact 64-character lowercase hexadecimal ID>",
     "container_root": "/tmp/scid-trial-<original-trial-identity>",
@@ -300,11 +300,10 @@ sequence; native batches reject the field.
 
 Framework batches also declare `framework.runtime_root`, `pythonpath` and
 `scid_argv`. Launch this module from that exact accepted runtime snapshot and its
-explicit dependency environment. The entry retains origin checks for the CLI
-and Harbor agent; changing `sys.path` cannot hot-switch an already imported
+explicit dependency environment. The entry checks the origins of the CLI, the Harbor agent and the Docker provider selected from the pinned source tree; changing `sys.path` cannot hot-switch an already imported
 plugin to another snapshot. Use a fresh explicit interpreter invocation with the
 target snapshot's PYTHONPATH instead. A source snapshot does not install or prove
-the identity of external dependencies.
+the identity of external dependencies. Install the Docker plugin distribution in the framework interpreter so its execution entry point is discoverable.
 
 For a framework batch, `budget.max_seconds` and the accepted template's
 original `budget.max_seconds` declare the trial wall allowance. The host agent
@@ -331,7 +330,7 @@ accepted text own its acceptance and exact source binding.
 
 Install SciDiscovery and this plugin in the original host Python environment;
 for the batch and host-agent entry install the declared optional SDK dependency,
-for example `pip install './plugins/harbor_execution[harbor]'` from this checkout.
+for example `pip install . ./plugins/docker_execution './plugins/harbor_execution[harbor]'` from this checkout.
 The provider-only install has no Harbor SDK requirement. The host entries use
 Python's `tomllib` and require Python 3.11 or later, Linux, Harbor 0.25.0 with the
 consumed separate-verifier/Docker APIs, the local Docker engine and original
@@ -339,9 +338,7 @@ native `codex` launcher. Framework mode also needs the explicitly bound
 SciDiscovery CLI and its dependencies. Supply these prerequisites in the host
 environment; this entry does not install them, build/pull cached images or copy
 credentials. Shared work/verifier images remain separately prepared exact
-originals. The plugin wheel includes these engineering resources; the main
-`scripts/build_git_release.py` source-release selection currently excludes this
-optional plugin, so that source-release artifact alone does not supply it.
+originals. The Harbor wheel includes the batch templates. The source release includes both plugins.
 
 `tests/harbor_execution/test_batch.py` uses new inert public fixtures and SDK
 records to check the two modes, original resources, queued-template identity,

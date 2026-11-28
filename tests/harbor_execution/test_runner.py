@@ -12,7 +12,6 @@ import time
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "plugins/harbor_execution"))
 from harbor_execution import runner
 
 

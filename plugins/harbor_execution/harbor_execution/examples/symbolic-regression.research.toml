@@ -30,7 +30,7 @@ max_seconds = 1800
 max_steps = 80
 
 [executor.config]
-executor = "harbor_execution:experiment"
+executor = "docker_execution:experiment"
 
 [executor.config.configuration]
 container_id = __SCID_CONTAINER_ID__

@@ -78,6 +78,7 @@ The Python package remains `scidiscovery`; its name, the `scid` / `scid-*` comma
 these installation paths remain stable under the SciBranch project name.
 Override these `SCID_*` settings explicitly with canonical absolute paths when
 needed, choosing directories writable by the current user.
+Select `SCID_PLUGINS=docker_execution` for [managed Docker experiments](../plugins/docker_execution/README.md). For the Harbor integration, select `docker_execution,harbor_execution` and install the Harbor SDK for the benchmark host.
 The core supplies `local_execution:command` without installing Cov. Select
 `SCID_PLUGINS=cov_execution` for the independently packaged
 `scidiscovery-cov-execution` adapter and its `cov_execution:experiment` entry point.

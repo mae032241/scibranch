@@ -77,7 +77,7 @@ scid-research start --root /absolute/path/to/research-instance
 [配置参考](docs/RESEARCH_CONFIGURATION.md)说明后端、权限、预算与 Skill 选择；
 [CLI 指南](docs/ROOTLESS_CLI.zh-CN.md)说明结果读取、UI、暂停与继续、历史任务分支及恢复。
 
-核心提供 `local_execution:command`。通过 `SCID_PLUGINS=cov_execution` 显式选择可选 Cov 执行，
+核心提供 `local_execution:command`。要在已有容器里运行受管实验，可用 `SCID_PLUGINS=docker_execution` 安装独立的 [Docker 执行器](plugins/docker_execution/README.md)。通过 `SCID_PLUGINS=cov_execution` 显式选择可选 Cov 执行，
 或通过 `SCID_PLUGINS=tcad_artifact` 选择 TCAD adapter。运行时 Skill 位于仓库根目录的 `skills/`，
 并持久发布到安装前缀的 `skills/`，须按角色或命名 Worker 显式选择。
 Skill 不授予执行权限或科学资格，详见[接口参考](docs/PLUGIN_RUNTIME_API.md)与

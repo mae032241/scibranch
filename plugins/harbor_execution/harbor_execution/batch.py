@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
-from importlib import util
+from importlib import import_module, util
 from importlib.metadata import version
 import json
 import math
@@ -129,14 +129,32 @@ def load_plan(path):
                     or os.pathsep in path for path in pythonpath)
                 or pythonpath[:2] != [str(runtime / 'src'), str(runtime / 'plugins/harbor_execution')]):
             raise ValueError('framework pythonpath must explicitly bind the pinned runtime and dependencies')
-        sys.path[:0] = pythonpath
-        os.environ['PYTHONPATH'] = os.pathsep.join(pythonpath)
+        # Older batch documents bind just the core and Harbor roots. The
+        # extracted provider is a dependency from the same pinned runtime;
+        # derive its path without rewriting those original documents or IDs.
+        runtime_paths = list(pythonpath)
+        sys.path[:0] = runtime_paths
         for module, relative in (
                 ('scidiscovery.research_loop.cli', 'src/scidiscovery/research_loop/cli.py'),
                 ('harbor_execution.harbor_agent', 'plugins/harbor_execution/harbor_execution/harbor_agent.py')):
             spec = util.find_spec(module)
             if spec is None or spec.origin is None or Path(spec.origin).resolve() != (runtime / relative).resolve():
                 raise ValueError('framework import differs from the pinned runtime: ' + module)
+        harbor_agent = import_module('harbor_execution.harbor_agent')
+        docker_root = runtime / 'plugins/docker_execution'
+        requires_docker = getattr(harbor_agent, 'DOCKER_EXECUTOR', None) is not None
+        if requires_docker and not docker_root.is_dir():
+            raise ValueError('pinned framework runtime is missing its Docker execution dependency')
+        if docker_root.is_dir():
+            runtime_paths = [*pythonpath[:2], str(docker_root),
+                *(p for p in pythonpath[2:] if p != str(docker_root))]
+            sys.path[:len(pythonpath)] = runtime_paths
+            module = 'docker_execution.experiments'
+            spec = util.find_spec(module)
+            expected = runtime / 'plugins/docker_execution/docker_execution/experiments.py'
+            if spec is None or spec.origin is None or Path(spec.origin).resolve() != expected.resolve():
+                raise ValueError('framework import differs from the pinned runtime: ' + module)
+        os.environ['PYTHONPATH'] = os.pathsep.join(runtime_paths)
         scid_argv = document['framework']['scid_argv']
         if (not isinstance(scid_argv, list) or not scid_argv or not Path(scid_argv[0]).is_absolute()
                 or scid_argv[1:] != ['-B', '-m', 'scidiscovery.research_loop.cli']):

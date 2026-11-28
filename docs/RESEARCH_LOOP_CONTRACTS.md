@@ -1425,7 +1425,7 @@ and output when the command finishes. A prepared experiment can also use
 `scid_experiment.exp` directly. When using a yielding shell fallback, resume
 the original shell session.
 
-Local and Harbor accept `exp run --timeout-seconds N`, where N is a positive
+Local, Docker and Harbor executors accept `exp run --timeout-seconds N`, where N is a positive
 integer. Omission preserves the frozen executor `max_seconds`; the worker-facing
 `execution_timeout` capability reports that numeric ceiling without changing
 older frozen interface originals. The requested value belongs to the accepted

@@ -32,7 +32,6 @@ def entry(monkeypatch):
             self.extra_env = dict(kwargs.get("extra_env") or {})
     sys.modules["harbor.agents.base"].BaseAgent = BaseAgent
     sys.modules["harbor.environments.docker.docker"].DockerEnvironment = type("DockerEnvironment", (), {})
-    monkeypatch.syspath_prepend(str(PLUGIN))
     spec = importlib.util.spec_from_file_location("harbor_execution._harbor_agent_mechanical_test", ENTRY)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -185,17 +184,47 @@ def test_template_keeps_frozen_first_trial_profile_and_budget(entry, tmp_path):
     assert parsed["budget"] == {"max_tokens": 1000000, "max_seconds": 1800, "max_steps": 80}
     assert parsed["agent"] == dict(backend="codex", launcher=["codex"], model="gpt-6.1-sol",
         reasoning_effort="high", service_tier="default")
-    assert parsed["executor"]["config"]["executor"] == "harbor_execution:experiment"
+    assert parsed["executor"]["config"]["executor"] == "docker_execution:experiment"
     assert parsed["executor"].get("mode") != "external"
     assert "breadth" not in parsed["budget"]
     local_template = TEMPLATE.read_text().replace("[executor.config]",
         '[executor]\nmode = "local"\n\n[executor.config]', 1)
     entry.render_configuration(local_template, bindings, max_seconds=1800, model_name="gpt-6.1-sol")
-    with pytest.raises(ValueError, match="registered harbor_execution:experiment provider"):
+    with pytest.raises(ValueError, match="registered docker_execution:experiment"):
         entry.render_configuration(local_template.replace('mode = "local"', 'mode = "external"'),
             bindings, max_seconds=1800, model_name="gpt-6.1-sol")
     with pytest.raises(ValueError, match="same max_seconds"):
         entry.render_configuration(TEMPLATE.read_text(), bindings, max_seconds=5, model_name=None)
+
+
+@pytest.mark.parametrize('provider', ['docker_execution:experiment', 'harbor_execution:experiment'])
+def test_render_preserves_explicit_provider_identity(entry, provider):
+    template = _split_template().replace('harbor_execution:experiment', provider)
+    _, parsed = entry.render_configuration(template, {}, max_seconds=5400, model_name=None)
+    assert parsed['executor']['config']['executor'] == provider
+
+
+def test_render_rejects_other_registered_execution_providers(entry):
+    template = _split_template().replace('harbor_execution:experiment', 'other:experiment')
+    with pytest.raises(ValueError, match='registered docker_execution:experiment'):
+        entry.render_configuration(template, {}, max_seconds=5400, model_name=None)
+
+
+@pytest.mark.parametrize('provider', ['docker_execution:experiment', 'harbor_execution:experiment'])
+@pytest.mark.parametrize('root', ['/app', '/app/scid-scratch', '/app/nested/calls'])
+def test_harbor_render_protects_original_app_paths_for_both_providers(entry, provider, root):
+    template = _split_template().replace('harbor_execution:experiment', provider)
+    template += '\n[executor.config.configuration]\ncontainer_root = ' + json.dumps(root) + '\n'
+    with pytest.raises(ValueError, match='scratch directory outside /app'):
+        entry.render_configuration(template, {}, max_seconds=5400, model_name=None)
+
+
+@pytest.mark.parametrize('root', ['/tmp/scid-original', '/application/scratch'])
+def test_harbor_render_preserves_scratch_roots_outside_app(entry, root):
+    template = _split_template()
+    template += '\n[executor.config.configuration]\ncontainer_root = ' + json.dumps(root) + '\n'
+    _, parsed = entry.render_configuration(template, {}, max_seconds=5400, model_name=None)
+    assert parsed['executor']['config']['configuration']['container_root'] == root
 
 
 def _split_template():

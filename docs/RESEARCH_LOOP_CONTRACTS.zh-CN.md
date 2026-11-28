@@ -624,7 +624,7 @@ reconcile 再消费；unknown 或不可用事实须核对或明确报告障碍�
 
 当修改内容和结果判据都已确定，W 在同一次非登录 Shell 调用中完成修改、提交受管实验和审查结果。`修改命令 && exp run …` 使提交只在修改成功后发生，并冻结修改后的代码。已知判据可以写入实验脚本，也可以在同一次调用中对该实验的终态回执或留存产物做检查，返回调用 ID、观测证据及其与判据的对照。若取得提前回执，按其交回指令等原调用返回终态再审查。使用标准 Codex app-server、可写工作区且禁网的 W，将整段命令直接交给 `scid_experiment.shell`。该工具在当前 W 的沙盒内运行非登录 Bash，命令退出后返回退出码和输出。已准备好的实验也可直接调用 `scid_experiment.exp`。使用会提前返回的备用 Shell 时，W 续等原会话。
 
-Local 和 Harbor 支持正整数 `exp run --timeout-seconds N`；省略时沿用冻结执行器
+Local、Docker 和 Harbor 支持正整数 `exp run --timeout-seconds N`；省略时沿用冻结执行器
 `max_seconds`。Worker 可见的 `execution_timeout` 能力给出该数值，不改写旧冻结接口原件。
 请求值属于 accepted 原调用；单次原派发的截止取请求、配置上限和研究截止中最早者。
 派发前审批等待不消耗请求时长，query/resume 不重置。宿主负责执行停止和清理，保留实际

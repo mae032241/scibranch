@@ -798,6 +798,20 @@ def test_task_container_facts_require_selected_worker_execution_contract(case):
     assert binding is None or 'task_container' not in binding
 
 
+def test_standalone_docker_worker_receives_frozen_code_and_result_contract():
+    from scidiscovery.research_loop import native
+    managed=_task_container_managed(5)
+    interface=managed['execution_interface']
+    capability=interface['public_capabilities'][-1]
+    capability.update(key='docker_container',schema_id='scidiscovery.docker-container.v1')
+    capability['public_summary']['cwd']='per_call_scratch'
+    binding=native._execution_request_binding(_worker(5),{},interface,managed['managed_command'],
+        managed['managed_launcher'],managed['managed_tool'])
+    assert 'own container scratch directory' in binding['task_container']
+    assert 'artifacts/result.json' in binding['task_container']
+    assert '/app' not in binding['task_container']
+
+
 @pytest.mark.parametrize('optional',[None,'future result shape',['artifacts/result.json']])
 def test_worker_container_optional_result_hint_ignores_unknown_shapes(optional):
     from scidiscovery.research_loop import native

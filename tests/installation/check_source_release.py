@@ -61,7 +61,7 @@ def test_git_release_builder_emits_clean_manifested_source(tmp_path: Path) -> No
                      "scripts/acceptance/selection_replay.py"):
         assert not (output / relative).exists()
     assert {path.name for path in (output / "plugins").iterdir() if path.is_dir()} == {
-        "tcad_artifact", "cov_execution", "harbor_execution",
+        "tcad_artifact", "cov_execution", "harbor_execution", "docker_execution",
     }
     assert not (output / "deploy/apply_ingaas_fig4_profile.sh").exists()
     assert not tuple(output.rglob("figure_geometry.json"))
@@ -148,6 +148,8 @@ def test_git_release_builder_emits_clean_manifested_source(tmp_path: Path) -> No
         "scripts/acceptance/fixtures/rootless_selection/actions.json",
                 "scripts/acceptance/behavior_card.py",
         "plugins/cov_execution/cov_execution/observer.py",
+        "plugins/docker_execution/pyproject.toml",
+        "plugins/docker_execution/docker_execution/experiments.py",
         "scripts/acceptance/fixtures/search_mvp/native-payloads.json",
          "scripts/prepare_covshift_local.py",
         "scripts/prepare_nbody_local.py",
@@ -168,6 +170,7 @@ def test_git_release_builder_emits_clean_manifested_source(tmp_path: Path) -> No
         "SECURITY.md", "deploy/README.md", "deploy/README.zh-CN.md", "tests/README.md",
         "plugins/tcad_artifact/README.md", "plugins/tcad_artifact/README.zh-CN.md",
         "plugins/harbor_execution/README.md",
+        "plugins/docker_execution/README.md",
         "skills/curve-analysis/SKILL.md", "skills/scientific-paper-evidence/SKILL.md",
         *release["DOCUMENTS"],
     )

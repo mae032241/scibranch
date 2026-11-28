@@ -93,11 +93,13 @@ def _candidate_creator(repository: Path, root: Path):
         "core": (repository, "scidiscovery-"),
         "tcad": (repository / "plugins/tcad_artifact", "tcad_artifact-"),
         "cov": (repository / "plugins/cov_execution", "scidiscovery_cov_execution-"),
+        "docker": (repository / "plugins/docker_execution", "scidiscovery_docker_execution-"),
     }
     selections = {
         "core": ("core",),
         "all_domains": ("core", "tcad", "cov"),
         "cov": ("core", "cov"),
+        "docker": ("core", "docker"),
         "tcad_resolved": ("core", "tcad"),
     }
     built = {}
@@ -156,7 +158,7 @@ def _candidate_creator(repository: Path, root: Path):
 
 def create_environment(repository: Path, root: Path, *, cohort: str = "core") -> InstalledEnvironment:
     """Build one explicit environment; all_domains is the existing live option."""
-    if cohort not in {"core", "tcad", "cov", "all_domains"}:
-        raise ValueError("candidate cohort must be core, tcad, cov or all_domains")
+    if cohort not in {"core", "tcad", "cov", "docker", "all_domains"}:
+        raise ValueError("candidate cohort must be core, tcad, cov, docker or all_domains")
     create = _candidate_creator(repository, root)
     return create("tcad_resolved" if cohort == "tcad" else cohort)

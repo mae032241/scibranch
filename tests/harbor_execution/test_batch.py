@@ -8,6 +8,7 @@ from enum import Enum
 import hashlib
 import importlib
 import json
+import os
 from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
@@ -239,6 +240,80 @@ def test_framework_plan_binds_explicit_worker_guidance_text(batch, tmp_path, cap
     assert asyncio.run(batch.main(['--config', str(path), '--plan'])) == 0
     planned = json.loads(capsys.readouterr().out)
     assert planned['jobs'][0]['config']['agent']['kwargs']['worker_guidance'] == guidance
+    batch.Trial.create.assert_not_awaited()
+
+
+@pytest.mark.parametrize('provider', ['docker_execution:experiment', 'harbor_execution:experiment'])
+def test_framework_plan_pins_docker_dependency_without_rewriting_originals(
+        batch, monkeypatch, tmp_path, provider):
+    path, template = _document(tmp_path)
+    template.write_text(template.read_text().replace('harbor_execution:experiment', provider))
+    original = json.loads(path.read_text())
+    if provider == 'docker_execution:experiment':
+        original['framework']['pythonpath'].extend([str(tmp_path), str(REPO / 'plugins/docker_execution')])
+    original['source_hashes'][str(template)] = hashlib.sha256(template.read_bytes()).hexdigest()
+    path.write_text(json.dumps(original))
+    original_bytes = path.read_bytes(), template.read_bytes()
+    # Observe the launch environment without letting this plan change later
+    # tests' import path or child-process environment.
+    monkeypatch.setattr(batch.sys, 'path', list(sys.path))
+    monkeypatch.setattr(batch.os, 'environ', dict(os.environ))
+    observed = []
+    find_spec = batch.util.find_spec
+    def pinned_spec(module):
+        spec = find_spec(module)
+        observed.append((module, spec.origin))
+        return spec
+    monkeypatch.setattr(batch.util, 'find_spec', pinned_spec)
+    document, jobs = batch.load_plan(path)
+    assert document['framework']['pythonpath'] == original['framework']['pythonpath']
+    assert (path.read_bytes(), template.read_bytes()) == original_bytes
+    assert provider in jobs[0]['config'].agent.kwargs['config_template_text']
+    assert batch.os.environ['PYTHONPATH'].split(os.pathsep)[:3] == [
+        str(REPO / 'src'), str(PLUGIN), str(REPO / 'plugins/docker_execution')]
+    assert ('docker_execution.experiments',
+        str(REPO / 'plugins/docker_execution/docker_execution/experiments.py')) in observed
+    batch.Trial.create.assert_not_awaited()
+
+
+def test_framework_plan_rejects_ambient_docker_dependency(batch, monkeypatch, tmp_path):
+    path, _ = _document(tmp_path)
+    find_spec = batch.util.find_spec
+    monkeypatch.setattr(batch.util, 'find_spec', lambda module: (
+        SimpleNamespace(origin='/ambient/site-packages/docker_execution/experiments.py')
+        if module == 'docker_execution.experiments' else find_spec(module)))
+    with pytest.raises(ValueError, match='pinned runtime: docker_execution.experiments'):
+        batch.load_plan(path)
+    batch.Trial.create.assert_not_awaited()
+
+
+def test_framework_plan_refuses_missing_extracted_dependency(batch, monkeypatch, tmp_path):
+    path, _ = _document(tmp_path)
+    assert importlib.import_module('harbor_execution.harbor_agent').DOCKER_EXECUTOR == 'docker_execution:experiment'
+    is_dir = Path.is_dir
+    docker_root = REPO / 'plugins/docker_execution'
+    monkeypatch.setattr(Path, 'is_dir', lambda path: False if path == docker_root else is_dir(path))
+    with pytest.raises(ValueError, match='missing its Docker execution dependency'):
+        batch.load_plan(path)
+    batch.Trial.create.assert_not_awaited()
+
+
+def test_framework_plan_keeps_frozen_unsplit_runtime_layout(batch, monkeypatch, tmp_path):
+    path, _ = _document(tmp_path)
+    docker_root = REPO / 'plugins/docker_execution'
+    is_dir, find_spec = Path.is_dir, batch.util.find_spec
+    legacy_entry = ModuleType('harbor_execution.harbor_agent')
+    monkeypatch.setattr(batch, 'import_module', {legacy_entry.__name__: legacy_entry}.__getitem__)
+    monkeypatch.setattr(Path, 'is_dir', lambda path: False if path == docker_root else is_dir(path))
+    def original_spec(module):
+        assert not module.startswith('docker_execution')
+        return find_spec(module)
+    monkeypatch.setattr(batch.util, 'find_spec', original_spec)
+    monkeypatch.setattr(batch.sys, 'path', list(sys.path))
+    monkeypatch.setattr(batch.os, 'environ', dict(os.environ))
+    document, jobs = batch.load_plan(path)
+    assert batch.os.environ['PYTHONPATH'].split(os.pathsep) == document['framework']['pythonpath']
+    assert 'harbor_execution:experiment' in jobs[0]['config'].agent.kwargs['config_template_text']
     batch.Trial.create.assert_not_awaited()
 
 

@@ -30,7 +30,7 @@ CLIENT_TIMEOUT_SECONDS = WAIT_SECONDS + CLIENT_TIMEOUT_MARGIN_SECONDS
 TOOL = dict(
     name='exp',
     description=('Invoke the current task’s managed experiment command. Pass argument tokens after exp. '
-        'The call waits for the original result by default. Local/Harbor run accepts --timeout-seconds N '
+        'The call waits for the original result by default. Supported executors accept --timeout-seconds N '
         '(positive integer, capped by configured max_seconds and research deadline; see capabilities). '
         '--wait-seconds controls early receipt only. Use query or resume to recover an original handle.'),
     inputSchema=dict(

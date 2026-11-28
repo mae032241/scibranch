@@ -2770,7 +2770,7 @@ def _cli_parser(*,configuration=True):
     choice=run.add_mutually_exclusive_group();choice.add_argument('--parent-plan');choice.add_argument('--new-plan',action='store_true')
     run.add_argument('--change-intent')
     run.add_argument('--timeout-seconds',type=_positive_timeout_seconds,
-        help='Optional positive integer execution limit for Local/Harbor; capped by configured max_seconds and research deadline. Starts at original dispatch; query/resume never reset it. --wait-seconds controls early receipt only')
+        help='Optional positive integer execution limit on supported executors; capped by configured max_seconds and research deadline. Starts at original dispatch; query/resume never reset it. --wait-seconds controls early receipt only')
     research_choice=run.add_mutually_exclusive_group()
     research_choice.add_argument('--mechanism',help='Existing exact mechanism_ref, or a mechanism number from this task frozen catalog; reuses its accepted question and available criterion')
     research_choice.add_argument('--research',action=_ResearchFileArgument,help=RESEARCH_FILE_HELP)

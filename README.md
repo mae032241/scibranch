@@ -104,7 +104,7 @@ scientific approval or execution permission; older frozen unsupported capabiliti
 and receipts remain unsupported. The [CLI guide](docs/ROOTLESS_CLI.zh-CN.md)
 covers results, UI, pause/continue, historical task forks and recovery.
 
-The core includes `local_execution:command`. Select optional Cov execution with
+The core includes `local_execution:command`. To run managed experiments in an existing container, install the [Docker executor](plugins/docker_execution/README.md) with `SCID_PLUGINS=docker_execution`. Select optional Cov execution with
 `SCID_PLUGINS=cov_execution`, or the TCAD adapter with
 `SCID_PLUGINS=tcad_artifact`. Runtime Skills live in the repository's `skills/`
 and are published to the installation's persistent `skills/` directory; select

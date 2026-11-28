@@ -32,6 +32,7 @@ from .tbs_holdout_profiles import HOLDOUT12_PROFILES
 
 
 HARBOR_VERSION = "0.25.0"
+DOCKER_EXECUTOR = "docker_execution:experiment"
 CONTAINER_PYTHON = "/usr/local/bin/python"
 MAX_STATUS_BYTES = 4 * 1024 * 1024
 MAX_BUNDLE_FILES = 128
@@ -426,8 +427,10 @@ def render_configuration(template, bindings, *, max_seconds, model_name,
     parsed = tomllib.loads(text)
     executor = parsed.get("executor", {})
     if (executor.get("mode") not in (None, "local")
-            or executor.get("config", {}).get("executor") != "harbor_execution:experiment"):
-        raise ValueError("the host entry requires the registered harbor_execution:experiment provider")
+            or executor.get("config", {}).get("executor") not in (
+                DOCKER_EXECUTOR, "harbor_execution:experiment")):
+        raise ValueError("the host entry requires the registered docker_execution:experiment "
+            "or legacy harbor_execution:experiment provider")
     expected_seconds = "unlimited" if max_seconds is None else max_seconds
     if parsed.get("budget", {}).get("max_seconds") != expected_seconds:
         raise ValueError("the research and Harbor deadlines must use the same max_seconds")
@@ -435,6 +438,12 @@ def render_configuration(template, bindings, *, max_seconds, model_name,
     if model_name is not None and profile.get("model") != model_name:
         raise ValueError("Harbor model_name must match the declared research model")
     provider = executor["config"].setdefault("configuration", {})
+    # This entry owns Harbor's task-artifact policy even when selecting the
+    # shared Docker provider. Standalone Docker users may choose /app scratch.
+    container_root = provider.get("container_root")
+    if (isinstance(container_root, str)
+            and PurePosixPath(container_root).is_relative_to("/app")):
+        raise ValueError("container_root must be an exact trial scratch directory outside /app")
     # A newly rendered local, same-boot profile uses same-turn waiting. A
     # remote Docker boot retains its existing epoch/async default; explicit
     # user selections and loaded legacy configuration bytes remain intact.

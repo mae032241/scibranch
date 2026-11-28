@@ -1,0 +1,35 @@
+# Docker execution
+
+Install this plugin to run SciDiscovery experiments in an already-running Docker container. SciDiscovery freezes the Worker's code on the host, copies it into a per-call scratch directory in the selected container, and retains the results on the host. The Assessor reviews those retained originals. The operator owns the container lifecycle and its scientific dependencies.
+
+## Install
+
+From the checkout, with a [prepared host Python environment](../../docs/INSTALL.md):
+
+```sh
+SCID_PYTHON="$(command -v python)" SCID_PLUGINS=docker_execution bash deploy/install.sh install
+```
+
+For an existing virtual environment, `python -m pip install . ./plugins/docker_execution` installs the core and the Docker plugin. The registered executor is `docker_execution:experiment`. The host needs access to the Docker CLI and daemon. The container must run with the supported root effective user and have the configured Python interpreter.
+
+## Bind an existing container
+
+Get the canonical ID with `docker inspect --format '{{.Id}}' my-container`. In your [research configuration](../../research.example.toml), set the following fields. Choose a dedicated scratch root for this instance.
+
+```toml
+[executor]
+mode = "local"
+
+[executor.config]
+executor = "docker_execution:experiment"
+
+[executor.config.configuration]
+container_id = "<full 64-character lowercase container ID>"
+container_root = "/tmp/scid-my-study"
+python_argv = ["/usr/local/bin/python", "-B", "-u"]
+max_seconds = 60
+```
+
+Prepare and run the instance through the usual SciDiscovery CLI. A Worker can reuse a declared mechanism with `exp run --script code/probe.py --mechanism <ref>`. The container receives the frozen code directory, including sibling modules. Write `artifacts/result.json` in the call's working directory to declare metrics, retained outputs and candidate artifacts. The host retains stdout and stderr as well.
+
+Use `--timeout-seconds N` for a shorter per-call execution limit. For an interrupted submission, query or collect the original call by its ID, or use `exp resume --submission-ref <ref>` if only the submission reference is available. The [managed execution contract](../../docs/RESEARCH_LOOP_CONTRACTS.md) describes these commands and their receipts.

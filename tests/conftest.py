@@ -13,7 +13,8 @@ def _source_subprocess_paths(monkeypatch, request):
     if Path(request.node.path).is_relative_to(Path(__file__).parent / "installation"):
         return
     root = Path(__file__).resolve().parents[1]
-    paths = [str(root / "src"), str(root / "plugins/cov_execution")]
+    paths = [str(root / relative) for relative in (
+        "src", "plugins/cov_execution", "plugins/harbor_execution", "plugins/docker_execution")]
     inherited = os.environ.get("PYTHONPATH")
     if inherited:
         paths.append(inherited)
@@ -26,7 +27,7 @@ _LANES = {"installed": "installed", "process_e2e": "process", "stress": "stress"
 def pytest_addoption(parser):
     parser.addoption("--test-lane", choices=("source", "installed", "process", "stress", "live"),
                      default="source", help="Explicit test layer; installation is isolated from functional collection")
-    parser.addoption("--installation-cohort", choices=("core", "tcad", "cov"), default="core",
+    parser.addoption("--installation-cohort", choices=("core", "tcad", "cov", "docker"), default="core",
                      help="One explicitly selected packaging cohort; used only by the installed lane")
 
 

@@ -31,7 +31,7 @@ def entry(monkeypatch):
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
     sys.modules["harbor.agents.base"].BaseAgent = object
     sys.modules["harbor.environments.docker.docker"].DockerEnvironment = object
-    spec = importlib.util.spec_from_file_location("_statistics_host_entry", PLUGIN / "harbor_execution/harbor_agent.py")
+    spec = importlib.util.spec_from_file_location("harbor_execution._statistics_host_entry", PLUGIN / "harbor_execution/harbor_agent.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module

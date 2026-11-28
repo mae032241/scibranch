@@ -8,9 +8,6 @@ import time
 import pytest
 
 
-# The optional source package remains optional for the core test configuration.
-sys.path.insert(0, str(Path(__file__).parents[2] / "plugins/harbor_execution"))
-
 from harbor_execution.config import configure
 from harbor_execution.docker_backend import BackendError, FileMissing, FileChanged, FileInvalid
 from harbor_execution.experiments import HarborExecution, REGISTRATION, build
@@ -85,15 +82,21 @@ class FakeBackend:
 
 @pytest.fixture
 def registered(tmp_path, monkeypatch):
-    existing = list(importlib.metadata.entry_points().select(group=e.GROUP, name="harbor_execution"))
-    if not existing:
-        metadata = tmp_path / "discovery/harbor_execution_source.dist-info"
+    discovery = tmp_path / "discovery"
+    added = False
+    for plugin in ("harbor_execution", "docker_execution"):
+        if tuple(importlib.metadata.entry_points().select(group=e.GROUP, name=plugin)):
+            continue
+        metadata = discovery / (plugin + "_source.dist-info")
         metadata.mkdir(parents=True)
-        (metadata / "METADATA").write_text("Metadata-Version: 2.1\nName: harbor-execution-source\nVersion: 0\n")
+        (metadata / "METADATA").write_text(
+            "Metadata-Version: 2.1\nName: " + plugin.replace("_", "-") + "-source\nVersion: 0\n")
         (metadata / "entry_points.txt").write_text(
-            "[scidiscovery.execution_interfaces]\nharbor_execution = harbor_execution.experiments:REGISTRATION\n")
-        monkeypatch.syspath_prepend(str(metadata.parent))
-        return metadata.parent
+            "[scidiscovery.execution_interfaces]\n" + plugin + " = " + plugin + ".experiments:REGISTRATION\n")
+        added = True
+    if added:
+        monkeypatch.syspath_prepend(str(discovery))
+        return discovery
 
 
 def case(tmp_path, registered, extra=None, *, command_options=None):
@@ -829,7 +832,7 @@ def test_compact_result_declaration_bound_keeps_complete_original_and_known_exec
     dispatch(adapter, prepared, accepted)
     scientific_files(backend)
     original = backend.files["work/artifacts/result.json"]
-    monkeypatch.setattr("harbor_execution.experiments._RESULT_DECLARATION_BYTES", 16)
+    monkeypatch.setattr("docker_execution.experiments._RESULT_DECLARATION_BYTES", 16)
     backend.terminal(prepared.name)
     completed = adapter.result(prepared.name)
     assert completed["status"] == "known_success"

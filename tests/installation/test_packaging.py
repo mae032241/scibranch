@@ -55,6 +55,8 @@ if cohort == "cov":
     execution_names.add("cov_execution")
 if cohort == "tcad":
     execution_names.add("tcad_execution")
+if cohort == "docker":
+    execution_names.add("docker_execution")
 assert sorted(entry.name for entry in execution) == sorted(execution_names)
 for entry in execution:
     assert entry.load() is not None
@@ -82,7 +84,8 @@ if cohort == "core":
     for module in ("scidiscovery.platforms.codex", "scidiscovery.platforms.codex_root_host"):
         assert find_spec(module) is None
     assert not any(entry.group == "scidiscovery.instance_views" for entry in package.entry_points)
-    for name in ("tcad-artifact", "scidiscovery-curve-score", "scidiscovery-curve-figure-evidence", "scidiscovery-cov-execution"):
+    for name in ("tcad-artifact", "scidiscovery-curve-score", "scidiscovery-curve-figure-evidence",
+                 "scidiscovery-cov-execution", "scidiscovery-docker-execution", "scidiscovery-harbor-execution"):
         try:
             distribution(name)
         except PackageNotFoundError:
@@ -125,6 +128,34 @@ elif cohort == "cov":
         assert error.field_path.endswith("python_requirements.0.requirement")
     else:
         raise AssertionError("installed Cov admitted a missing declared Python dependency")
+elif cohort == "docker":
+    from importlib.util import find_spec
+    docker = distribution("scidiscovery-docker-execution")
+    assert not any("harbor" in requirement.lower() for requirement in docker.requires or ())
+    for name in ("harbor", "scidiscovery-harbor-execution"):
+        try:
+            distribution(name)
+        except PackageNotFoundError:
+            pass
+        else:
+            raise AssertionError(f"standalone Docker unexpectedly included {name}")
+    assert find_spec("harbor") is None
+    assert find_spec("harbor_execution") is None
+    from docker_execution import config, docker_backend, experiments as managed, runner
+    assert all(Path(module.__file__).resolve().is_relative_to(prefix)
+               for module in (config, docker_backend, managed, runner))
+    from scidiscovery.research_loop import experiments
+    declared, binding = experiments.registration("docker_execution:experiment")
+    assert declared is managed.REGISTRATION and binding == "experiment"
+    assert declared.plugin_id == "docker_execution"
+    # Admission must need neither the Harbor SDK nor a running Docker daemon.
+    with patch("subprocess.Popen", side_effect=AssertionError("configuration invoked Docker")):
+        selected = experiments.operator_configuration(dict(
+            executor="docker_execution:experiment", configuration=dict(
+                container_id="a" * 64, container_root="/tmp/scid-docker")))
+    assert selected["executor"] == "docker_execution:experiment"
+    assert selected["configuration"]["container_id"] == "a" * 64
+    assert selected["configuration"]["container_root"] == "/tmp/scid-docker"
 else:
     # Installed TCAD discovers the real execution registration without curve plugins.
     tcad = distribution("tcad-artifact")

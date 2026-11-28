@@ -1494,7 +1494,7 @@ owner 报告的错误，会在回执 `diagnostic` 中给出唯一 `reference`、
 标准 Codex 的 app-server 使用可写工作区且禁网时，W 可直接调用 `scid_experiment.shell`，把包含 `exp run` 的整段命令放进 `command`。工具按当前 W 的原生沙盒权限启动非登录 Bash，等待整段命令退出后一次返回退出码和输出。例如，
 `python work/edit.py && work/.task-bin/exp run --script code/check.py --mechanism w001.m1`
 复用已登记的机制，编辑成功后才提交。`code/check.py` 可直接比较实测值和目标并输出两者；也可以在同一次 Shell 调用内处理该次终态回执。W 据此取得调用 ID、实际观测及是否满足判据。显式请求提前回执时，W 按回执核对同一调用。单独运行已准备好的实验时可直调已绑定的 MCP。Pi 通过原生阻塞 Shell 运行同一实验入口。
-Local 和 Harbor 的单次执行可传 `exp run --script code/check.py --timeout-seconds 120`。
+Local、Docker 和 Harbor 的单次执行可传 `exp run --script code/check.py --timeout-seconds 120`。
 参数必须为正整数；省略时沿用冻结的执行器 `max_seconds`。`exp capabilities` 的
 `execution_timeout` 显示该数值。实际执行截止取本次请求、配置上限和研究截止中最早者；
 请求保存在原 accepted 绑定，执行计时从原派发开始，不含派发前审批等待，query/resume 不重置。

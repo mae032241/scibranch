@@ -37,6 +37,7 @@ SOURCE_TREES = (
     "plugins/tcad_artifact",
     "plugins/cov_execution",
     "plugins/harbor_execution",
+    "plugins/docker_execution",
     "skills/sentaurus-tcad-code",
     "skills/curve-analysis",
     "skills/scientific-paper-evidence",

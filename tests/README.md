@@ -35,7 +35,7 @@
 - 独立审查默认只读，不另起验收批次。禁止并行测试/安装；必要锁竞争用例中的子进程不等于并行测试批次。
 
 串行入口为 `scripts/run_tests.py`。确认资源条件与执行范围后，使用精确目标和仓库本地持久日志目录。例如功能目标选择 `--lane source --output .trial/check-name tests/research_loop/<文件>::<用例>`；独立安装选择 `--lane installed --installation-cohort core --output .trial/check-name <精确目标>`；
-Cov 独立插件使用同一目标和 `--installation-cohort cov`。日志属于本地检查证据，不进入源码跟踪。
+Cov 和 Docker 独立插件分别使用 `--installation-cohort cov`、`--installation-cohort docker`，目标为 `tests/installation/test_packaging.py`。日志属于本地检查证据，不进入源码跟踪。
 
 `--per-file` 会重复启动解释器与session fixture，不作为默认全目录执行方式；安装组禁止该选项。数据/进程用例显式标记 `stress`/`process_e2e`。collect-only也会导入测试，不视为无成本静态检查。
 
