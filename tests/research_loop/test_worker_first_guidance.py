@@ -561,6 +561,21 @@ def test_worker_first_literals_and_final_contract_are_versioned():
     assert c.result_schema('A',**c.response_options(final))['properties']['next_action']['enum']==['deliver','finish']
 
 
+def test_ordinary_worker_freezes_conditional_baseline_preservation_guidance(tmp_path):
+    root=prepare(tmp_path,None,research_strategy_version=3)
+    job=c.build_job(root,1,'W',[])
+    instruction=job['native_role_instruction']
+    assert instruction==guidance.ADVISORY_WORKER_FIRST['W']
+    assert 'complete result meeting the delivery interface and basic runtime requirements' in instruction
+    assert 'costly or risky exploration may exhaust closeout time' in instruction
+    assert 'first pass available public checks and register a complete result' in instruction
+    assert 'once through the declared interface' in instruction
+    assert 'Reuse an already registered version; do not register incomplete work.' in instruction
+    # Baseline preservation leaves further research and the delivery decision open.
+    assert 'could change candidate selection, implementation or a key conclusion' in instruction
+    assert 'Ask final A for whole-package delivery assessment' in instruction
+
+
 def test_ordinary_worker_science_views_keep_original_objective_binding(tmp_path):
     root=prepare(tmp_path)
     job=c.build_job(root,1,'W',[])
