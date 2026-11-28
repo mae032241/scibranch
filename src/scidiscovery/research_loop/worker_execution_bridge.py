@@ -37,7 +37,7 @@ COMMANDS = frozenset({'capabilities','describe','compile','run','lineage-status'
     'query','lookup','collect','cancel','reconcile','retire','research-declare','note','resume'})
 PATH_OPTIONS = frozenset({'--script','--payload','--experiment-dir','--implementation',
     '--scientific-files','--output','--research','--note-file'})
-VALUE_OPTIONS = PATH_OPTIONS | {'--start','--key','--parent-plan','--change-intent','--mechanism','--call-id','--note-id','--supersedes'}
+VALUE_OPTIONS = PATH_OPTIONS | {'--start','--key','--parent-plan','--change-intent','--mechanism','--call-id','--note-id','--supersedes','--timeout-seconds'}
 FLAG_OPTIONS = frozenset({'--metadata','--new-plan'})
 _LOCAL_LAUNCH = ContextVar('scientific_local_launch', default=None)
 _LOCAL_LAUNCH_CONTEXT = ContextVar('scientific_local_launch_context', default=None)

@@ -24,6 +24,21 @@ MAX_TRANSPORT_SECONDS = 2**31 - 1
 RECEIPT_GRACE_SECONDS = 30
 
 
+def execution_timeout_capability(max_seconds):
+    """Describe the configured host ceiling without changing frozen interfaces."""
+    from scidiscovery.operations.execution import AdapterCapability
+    if type(max_seconds) not in (int, float) or not 0 < max_seconds < float('inf'):
+        raise ValueError('Finite configured execution limit required')
+    contract=dict(version=1,option='--timeout-seconds',value='positive_integer',
+        max_seconds=max_seconds,default='configured_max_seconds',
+        effective='earliest_requested_configured_or_research_deadline',
+        starts='original_dispatch',recovery='query_or_resume_never_resets',
+        wait_seconds='early_receipt_only_not_execution_timeout')
+    content=(json.dumps(contract,ensure_ascii=False,sort_keys=True,allow_nan=False)+'\n').encode()
+    return AdapterCapability('execution_timeout','execution','scidiscovery.execution-timeout.v1',1,
+        'application/json',content,contract)
+
+
 def child_path(launcher):
     """Expose the task alias and known runtimes without copying host PATH."""
     paths = [str(launcher.parent), str(Path(sys.executable).parent), '/usr/local/bin',

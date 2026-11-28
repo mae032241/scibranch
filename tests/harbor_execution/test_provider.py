@@ -35,15 +35,17 @@ class FakeBackend:
         self.before_launch = None
         self.on_cancel = None
         self.timeouts = []
+        self.execution_deadlines = []
 
     def state(self, call_id):
         return self.native.get(call_id, dict(call_id=call_id, state="unknown", returncode=None,
             cleanup_confirmed=False, native_identity=None))
 
-    def launch(self, call_id, code_root, entry, arguments, *, deadline_epoch):
+    def launch(self, call_id, code_root, entry, arguments, *, deadline_epoch, execution_deadline=None):
         if self.before_launch is not None:
             self.before_launch(call_id)
         self.launches.append((call_id, code_root, entry, arguments, deadline_epoch))
+        self.execution_deadlines.append(execution_deadline)
         self.native[call_id] = dict(call_id=call_id, state="running", returncode=None,
             cleanup_confirmed=False, native_identity=dict(container_id=CONTAINER))
         if self.lose_reply:
@@ -94,7 +96,7 @@ def registered(tmp_path, monkeypatch):
         return metadata.parent
 
 
-def case(tmp_path, registered, extra=None):
+def case(tmp_path, registered, extra=None, *, command_options=None):
     scope = dict(step=1, role="W", job_ref=dict(path=str(tmp_path / "job.json")),
         execution_key=dict(path=str(tmp_path / "intent.json")), mechanism_ref=None,
         handoff_protocol=protocol.CURRENT)
@@ -109,8 +111,156 @@ def case(tmp_path, registered, extra=None):
     descriptor = LocalFileDescriptor(name="0001-call", local_path=str(source), size_bytes=source.stat().st_size,
         media_type="text/x-python")
     prepared = adapter.prepare(descriptor, preparation_profile="research_loop.v1", exchange_directory=adapter.records.root)
-    accepted = adapter.records.accept(prepared, adapter.acceptance_metadata(prepared), config["execution_interface"])
+    accepted = adapter.records.accept(prepared, adapter.acceptance_metadata(prepared,
+        command_options=command_options), config["execution_interface"])
     return config, adapter, backend, prepared, accepted
+
+
+@pytest.mark.parametrize("requested,max_seconds,expected", [(3, 30, 3), (100, 5, 5)])
+def test_requested_timeout_is_an_immutable_per_call_cap_without_config_mutation(
+        tmp_path, registered, monkeypatch, requested, max_seconds, expected):
+    config, adapter, backend, prepared, accepted = case(tmp_path, registered,
+        dict(max_seconds=max_seconds), command_options=dict(timeout_seconds=requested, arguments=["--x"]))
+    original = json.loads(json.dumps(adapter.config))
+    monkeypatch.setattr("harbor_execution.experiments.time.time", lambda: 100.)
+    dispatch(adapter, prepared, accepted)
+    assert accepted["timeout_seconds"] == requested
+    assert accepted["arguments"] == ["--x"]
+    assert backend.launches[0][-1] == 100. + expected
+    assert adapter.config == original
+    assert config["max_seconds"] == max_seconds
+    intent = json.loads((adapter.records.directory(prepared.name) / "harbor-dispatch.json").read_text())
+    assert intent["deadline_epoch"] == 100. + expected
+    monkeypatch.setattr("harbor_execution.experiments.time.time", lambda: 200.)
+    assert adapter.submit(prepared) == (prepared.name, "running")
+    assert len(backend.launches) == 1
+    assert adapter.records.accepted(prepared.name)["timeout_seconds"] == requested
+
+
+@pytest.mark.parametrize("timeout", [None, True, 0, -1, 1.5, "2"])
+def test_requested_timeout_rejects_nonpositive_or_noninteger_values(tmp_path, registered, timeout):
+    _, adapter, _, prepared, _ = case(tmp_path, registered)
+    with pytest.raises(e.CallerError, match="positive integer"):
+        adapter.acceptance_metadata(prepared, command_options=dict(timeout_seconds=timeout))
+
+
+def test_boot_bound_requested_timeout_starts_at_dispatch_and_survives_reconciliation(
+        tmp_path, registered, monkeypatch):
+    boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    now = time.clock_gettime(time.CLOCK_BOOTTIME)
+    _, adapter, backend, prepared, accepted = case(tmp_path, registered,
+        dict(max_seconds=30, research_deadline=dict(boot_id=boot_id, at_boottime=now + 20),
+            collection_deadline=dict(boot_id=boot_id, at_boottime=now + 40)),
+        command_options=dict(timeout_seconds=2))
+    original_clock = time.clock_gettime
+    monkeypatch.setattr("harbor_execution.experiments.time.clock_gettime",
+        lambda selected: now if selected == time.CLOCK_BOOTTIME else original_clock(selected))
+    dispatch(adapter, prepared, accepted)
+    assert backend.execution_deadlines == [dict(boot_id=boot_id, at_boottime=now + 2)]
+    intent = json.loads((adapter.records.directory(prepared.name) / "harbor-dispatch.json").read_text())
+    assert intent["execution_deadline"] == backend.execution_deadlines[0]
+    assert adapter.submit(prepared) == (prepared.name, "running")
+    assert len(backend.launches) == 1
+
+
+def test_real_cli_run_accepts_harbor_timeout_without_local_directory_option(
+        tmp_path, registered, monkeypatch, capsys):
+    config, adapter, backend, prepared, accepted = case(tmp_path, registered, dict(max_seconds=30))
+    dispatch(adapter, prepared, accepted)
+    scientific_files(backend)
+    backend.terminal(prepared.name)
+    assert adapter.result(prepared.name)["status"] == "known_success"
+    monkeypatch.setattr("harbor_execution.experiments.DockerBackend", lambda config: backend)
+    config_path = tmp_path / "cli-config.json"
+    config_path.write_text(json.dumps(config))
+    source = tmp_path / "cli-experiment.py"
+    source.write_text("print('CLI scientific output')\n")
+    assert e.main(["--config", str(config_path), "run", "--script", str(source),
+        "--timeout-seconds", "2"]) == 2  # A pending original has no terminal exit code yet.
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] in {"submitted", "running"}
+    assert len(backend.launches) == 2
+    original = adapter.records.accepted(result["call_id"])
+    assert original["timeout_seconds"] == 2
+    assert original["config_record"]["max_seconds"] == 30
+    assert 0 < backend.launches[-1][-1] - time.time() <= 2
+    call_id = result["call_id"]
+    directory = adapter.records.directory(call_id)
+    accepted_bytes = (directory / "accepted.json").read_bytes()
+    dispatch_bytes = (directory / "harbor-dispatch.json").read_bytes()
+    backend.native[call_id] = dict(call_id=call_id, state="failed", reason="timeout", returncode=-15,
+        started_at=10., finished_at=10.75, elapsed_seconds=.75, cleanup_confirmed=True,
+        native_identity=dict(container_id=CONTAINER, supervisor_pid=456))
+    scientific_files(backend)
+    backend.files["control/stdout.raw"] = b"partial scientific output before cutoff\n"
+    assert e.main(["--config", str(config_path), "query", "--call-id", call_id]) == 0
+    queried = json.loads(capsys.readouterr().out)
+    assert queried["call_id"] == call_id and queried["state"] == "failed"
+    assert queried["public_error"]["code"] == "execution_time_limit"
+    assert queried["public_error"]["terminal_reason"] == "timeout"
+    assert queried["public_error"]["elapsed_seconds"] == .75
+    assert queried["public_error"]["cleanup_confirmed"] is True
+    assert queried["public_error"]["returncode"] == -15
+    assert e.main(["--config", str(config_path), "collect", "--call-id", call_id]) == 0
+    collected = json.loads(capsys.readouterr().out)
+    assert collected["status"] == "collected"
+    assert collected["call_id"] == call_id and collected["timeout_seconds"] == 2
+    assert collected["terminal_reason"] == "timeout" and collected["elapsed_seconds"] == .75
+    assert collected["public_error"] == queried["public_error"]
+    assert (directory / "stdout.raw").read_bytes() == b"partial scientific output before cutoff\n"
+    completed = json.loads((directory / "completed.json").read_text())
+    assert completed["status"] == "known_failed" and completed["native_state"] == "failed"
+    assert completed["terminal_reason"] == "timeout" and completed["elapsed_seconds"] == .75
+    assert any(Path(item["path"]).read_bytes() == b"def predict(x): return x\n"
+        for item in completed["outputs"])
+    reads = list(backend.reads)
+    assert e.main(["--config", str(config_path), "collect", "--call-id", call_id]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "collected"
+    assert e.main(["--config", str(config_path), "query", "--call-id", call_id]) == 0
+    again = json.loads(capsys.readouterr().out)
+    assert again["public_error"] == queried["public_error"]
+    assert backend.reads == reads and len(backend.launches) == 2
+    assert (directory / "accepted.json").read_bytes() == accepted_bytes
+    assert (directory / "harbor-dispatch.json").read_bytes() == dispatch_bytes
+
+
+@pytest.mark.parametrize("same_boot", [False, True])
+def test_explicit_timeout_uses_earliest_accepted_host_research_cutoff(
+        tmp_path, registered, monkeypatch, same_boot):
+    boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    native_now = time.clock_gettime(time.CLOCK_BOOTTIME)
+    configured_cutoffs = (dict(research_deadline=dict(boot_id=boot_id, at_boottime=native_now + 15),
+        collection_deadline=dict(boot_id=boot_id, at_boottime=native_now + 60)) if same_boot else {})
+    config, adapter, backend, prepared, accepted = case(tmp_path, registered,
+        dict(max_seconds=30, deadline_epoch=time.time() + 60, **configured_cutoffs))
+    dispatch(adapter, prepared, accepted)
+    scientific_files(backend)
+    backend.terminal(prepared.name)
+    assert adapter.result(prepared.name)["status"] == "known_success"
+    backend.launches.clear()
+    backend.execution_deadlines.clear()
+    cutoff = dict(boot_id=boot_id, at_boottime=native_now + 2)
+    monkeypatch.setattr(e, "review_status", lambda config: dict(requested=False, reason=None,
+        enforced=False, inflight_usage_unknown=False, research_wall_deadline=cutoff))
+    monkeypatch.setattr("harbor_execution.experiments.DockerBackend", lambda config: backend)
+    original_clock = time.clock_gettime
+    monkeypatch.setattr("harbor_execution.experiments.time.clock_gettime",
+        lambda selected: native_now if selected == time.CLOCK_BOOTTIME else original_clock(selected))
+    epoch = time.time()
+    monkeypatch.setattr("harbor_execution.experiments.time.time", lambda: epoch)
+    source = tmp_path / "remote-experiment.py"
+    source.write_text("print('remote scientific output')\n")
+    result = e.dispatch(config, source, command_options=dict(arguments=[], timeout_seconds=20))
+    original = adapter.records.accepted(result["call_id"])
+    assert original["execution_research_deadline"] == cutoff
+    assert original["timeout_seconds"] == 20
+    if same_boot:
+        assert backend.execution_deadlines == [cutoff]
+        assert original["config_record"]["research_deadline"]["at_boottime"] == native_now + 15
+    else:
+        assert "research_deadline" not in original["config_record"]
+        assert backend.execution_deadlines == [None]
+    assert backend.launches[0][-1] == epoch + 2
 
 
 def dispatch(adapter, prepared, accepted):

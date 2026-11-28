@@ -276,7 +276,7 @@ class DockerBackend:
                     cleanup_confirmed=cleanup_confirmed,
                     native_identity={"container_id": self.container_id})
 
-    def launch(self, call_id, code_root, entry, arguments, *, deadline_epoch):
+    def launch(self, call_id, code_root, entry, arguments, *, deadline_epoch, execution_deadline=None):
         root = self._root(call_id)
         self._relative(entry)
         code_root = Path(code_root)
@@ -286,6 +286,12 @@ class DockerBackend:
             raise ValueError("scientific arguments must be a list of strings")
         if type(deadline_epoch) not in (int, float) or not math.isfinite(deadline_epoch):
             raise ValueError("finite original deadline is required")
+        if execution_deadline is not None and (not isinstance(execution_deadline, dict)
+                or set(execution_deadline) != {"boot_id", "at_boottime"}
+                or not isinstance(execution_deadline["boot_id"], str) or not execution_deadline["boot_id"]
+                or type(execution_deadline["at_boottime"]) not in (int, float)
+                or not math.isfinite(execution_deadline["at_boottime"]) or execution_deadline["at_boottime"] <= 0):
+            raise ValueError("finite original boot-bound execution deadline is required")
         deadline = min(float(deadline_epoch), time.time() + self.max_seconds)
         if self.config.get("deadline_epoch") is not None:
             deadline = min(deadline, float(self.config["deadline_epoch"]))
@@ -301,6 +307,10 @@ class DockerBackend:
             total = self.config.get("collection_deadline")
             now_boot = time.clock_gettime(time.CLOCK_BOOTTIME)
             cutoff = min(research["at_boottime"], now_boot + self.max_seconds)
+            if execution_deadline is not None:
+                if execution_deadline["boot_id"] != research["boot_id"]:
+                    raise BackendError("Original dispatch cutoff belongs to another host boot; no execution was prepared")
+                cutoff = min(cutoff, execution_deadline["at_boottime"])
             if total is not None:
                 if total["boot_id"] != research["boot_id"]:
                     raise BackendError("Original total cutoff belongs to another boot; no execution was prepared")
@@ -312,18 +322,22 @@ class DockerBackend:
                 # exact epoch fallback and omitted contract fields.
                 cutoff = min(cutoff, now_boot + max(0., deadline - time.time()))
             request["execution_deadline"] = dict(boot_id=research["boot_id"], at_boottime=cutoff)
+        elif execution_deadline is not None:
+            raise ValueError("boot-bound dispatch requires the original research clock")
         encoded = json.dumps(request, allow_nan=False, separators=(",", ":"))
         if self.runner_mode == "shell":
             values = dict(call_id=call_id, container_id=self.container_id,
-                          deadline_epoch=str(deadline), deadline_seconds=str(math.floor(deadline)))
+                          deadline_epoch=str(deadline), deadline_seconds=str(math.floor(deadline)),
+                          deadline_centiseconds=str(math.floor(deadline * 100)))
             settings = "\n".join(key + "=" + shlex.quote(value) for key, value in values.items())
             native_deadline = request.get("execution_deadline")
             if native_deadline is not None:
-                # /proc/uptime has the BOOTTIME basis. Round the absolute
-                # cutoff down so the shell fallback can stop slightly early,
-                # never after its original research permission.
+                # /proc/uptime has the BOOTTIME basis. Retain the historical
+                # seconds field and round the new runner's exact cutoff down
+                # to centiseconds so short calls keep their usable allowance.
                 settings += "\nexecution_boot_id=" + shlex.quote(native_deadline["boot_id"])
                 settings += "\nexecution_deadline_seconds=" + str(math.floor(native_deadline["at_boottime"]))
+                settings += "\nexecution_deadline_centiseconds=" + str(math.floor(native_deadline["at_boottime"] * 100))
             science = self.python_argv + [root + "/code/" + entry] + list(arguments)
             settings += "\nscience_argv=(" + shlex.join(science) + ")\n"
             prepared = self._json(self._exec(["/bin/bash", "-c", _PREPARE_SHELL,

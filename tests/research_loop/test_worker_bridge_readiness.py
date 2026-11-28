@@ -641,6 +641,8 @@ def test_client_explicit_positive_wait_cap_and_zero_receipt_budget(monkeypatch,t
     (False,['query','--call-id','call-A'],100.+bridge.WAIT_SECONDS),
     (True,['query','--call-id','call-A'],100.+bridge.WAIT_SECONDS),
     (True,['query','--call-id','call-A','--wait-seconds','.25'],100.25),
+    (True,['run','--script','probe.py','--timeout-seconds','1'],100.+bridge.WAIT_SECONDS),
+    (True,['run','--script','probe.py','--timeout-seconds','30','--wait-seconds','.25'],100.25),
     (True,['note','--wait-seconds','0'],105.),
 ])
 def test_staged_wait_marker_leaves_default_unsegmented_and_preserves_explicit_override(

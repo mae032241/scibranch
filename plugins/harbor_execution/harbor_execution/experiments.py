@@ -40,6 +40,7 @@ class _CallFacts:
 class HarborExecution:
     terminal_evidence_kind = "adapter_result"
     result_protocol = e.LOCAL_RESULT_PROTOCOL
+    supports_execution_timeout = True
 
     def __init__(self, config, *, frozen_interface=None, backend=None):
         self.config = validate(config, host=True)
@@ -80,14 +81,19 @@ class HarborExecution:
 
     def acceptance_metadata(self, payload, *, parent=None, new=False, change=None, command_options=None):
         options = command_options or {}
-        if not isinstance(options, dict) or set(options) - {"arguments"}:
+        if not isinstance(options, dict) or set(options) - {"arguments", "timeout_seconds"}:
             raise e.CallerError("Harbor experiments use the frozen code directory and a container scratch working directory. Use --script code/<entry> and optional arguments after --; omit --experiment-dir.")
         arguments = options.get("arguments", [])
         if not isinstance(arguments, list) or any(not isinstance(item, str) or "\0" in item for item in arguments):
             raise e.CallerError("Script arguments must be strings without NUL bytes; pass them after --.")
+        if "timeout_seconds" in options and (type(options["timeout_seconds"]) is not int
+                or options["timeout_seconds"] <= 0):
+            raise e.CallerError("--timeout-seconds must be a positive integer.")
         metadata = dict(parent=dict(status="unknown", candidate_id=None, source="none"),
             change_intent=None, arguments=list(arguments), config_record=self.config,
             local_observation_version=1)
+        if "timeout_seconds" in options:
+            metadata["timeout_seconds"] = options["timeout_seconds"]
         if parent is not None or change is not None:
             metadata["note"] = "This executor records ordinary experiments; parent and change-intent flags do not declare candidate lineage."
         return metadata
@@ -97,6 +103,15 @@ class HarborExecution:
                 or accepted.get("config_record") != self.config
                 or self.frozen_interface is not None and accepted.get("interface") != self.frozen_interface):
             raise e.IntegrityError("Original container execution binding changed")
+        if "timeout_seconds" in accepted and (type(accepted["timeout_seconds"]) is not int
+                or accepted["timeout_seconds"] <= 0):
+            raise e.IntegrityError("Original requested execution timeout changed")
+        bound = accepted.get("execution_research_deadline")
+        if bound is not None and (not isinstance(bound, dict) or set(bound) != {"boot_id", "at_boottime"}
+                or not isinstance(bound["boot_id"], str) or not bound["boot_id"]
+                or type(bound["at_boottime"]) not in (int, float)
+                or not 0 < bound["at_boottime"] < float("inf")):
+            raise e.IntegrityError("Original accepted research cutoff changed")
         if submission is not None:
             if (not isinstance(submission, dict) or submission.get("call_id") != accepted["call_id"]
                     or submission.get("scope") != accepted["scope"]
@@ -135,6 +150,12 @@ class HarborExecution:
                 or type(value.get("deadline_epoch")) not in (int, float)
                 or not 0 < value["deadline_epoch"] < float("inf")):
             raise e.IntegrityError("Original dispatch intent changed")
+        bound = value.get("execution_deadline")
+        if bound is not None and (not isinstance(bound, dict) or set(bound) != {"boot_id", "at_boottime"}
+                or not isinstance(bound["boot_id"], str) or not bound["boot_id"]
+                or type(bound["at_boottime"]) not in (int, float)
+                or not 0 < bound["at_boottime"] < float("inf")):
+            raise e.IntegrityError("Original dispatch execution deadline changed")
 
     def _check_terminal(self, accepted, intent, value):
         if value is None:
@@ -199,6 +220,16 @@ class HarborExecution:
         value = self.backend.state(accepted["call_id"])
         return self._retain_native(facts, value)
 
+    @staticmethod
+    def _timeout_feedback(native):
+        if native.get("reason") != "timeout":
+            return {}
+        return dict(public_error=dict(code="execution_time_limit",
+            diagnostic="The original experiment reached its execution deadline. Available outputs remain retained; query or collect this same call without relaunching it.",
+            terminal_observed=True, terminal_reason="timeout", returncode=native.get("returncode"),
+            cleanup_confirmed=native.get("cleanup_confirmed") is True,
+            elapsed_seconds=native.get("elapsed_seconds")))
+
     @e.record_effect
     def lookup_submission(self, submission):
         facts = self._load_call(submission.name)
@@ -248,14 +279,41 @@ class HarborExecution:
             if lease is None or lease[:2] != (submission.name, accepted["prepared"]):
                 raise e.UnsupportedExecution("No exact accepted dispatch lease; submission is not permitted")
             code_root, entry = self._code(accepted)
-            deadline = min(time.time() + self.config["max_seconds"], self.config.get("deadline_epoch") or float("inf"))
+            seconds = min(self.config["max_seconds"], accepted.get("timeout_seconds", float("inf")))
+            host_cutoff = accepted.get("execution_research_deadline") if "timeout_seconds" in accepted else None
+            if host_cutoff is not None:
+                if Path("/proc/sys/kernel/random/boot_id").read_text().strip() != host_cutoff["boot_id"]:
+                    raise e.UnsupportedExecution("Original research cutoff belongs to another host boot")
+                # This is the host's already accepted budget fact, even when
+                # Docker uses another boot. Send only its remaining duration
+                # through the epoch fallback, never that foreign BOOTTIME.
+                seconds = min(seconds, max(0., host_cutoff["at_boottime"] - time.clock_gettime(time.CLOCK_BOOTTIME)))
+            deadline = min(time.time() + seconds, self.config.get("deadline_epoch") or float("inf"))
             # This durable original precedes the first possibly uncertain Docker
             # effect. Neither lookup nor a repeated submit can issue launch again.
             intent = dict(call_id=submission.name, scope=accepted["scope"], prepared=accepted["prepared"],
                 target=self._target, deadline_epoch=deadline)
+            research = self.config.get("research_deadline")
+            if "timeout_seconds" in accepted and research is not None:
+                if Path("/proc/sys/kernel/random/boot_id").read_text().strip() != research["boot_id"]:
+                    raise e.UnsupportedExecution("Original research cutoff belongs to another host boot")
+                cutoff = min(time.clock_gettime(time.CLOCK_BOOTTIME) + seconds, research["at_boottime"])
+                if host_cutoff is not None:
+                    cutoff = min(cutoff, host_cutoff["at_boottime"])
+                total = self.config.get("collection_deadline")
+                if total is not None:
+                    if total["boot_id"] != research["boot_id"]:
+                        raise e.UnsupportedExecution("Original total cutoff belongs to another host boot")
+                    cutoff = min(cutoff, total["at_boottime"])
+                else:
+                    cutoff = min(cutoff, time.clock_gettime(time.CLOCK_BOOTTIME) + max(0., deadline - time.time()))
+                intent["execution_deadline"] = dict(boot_id=research["boot_id"], at_boottime=cutoff)
             e.write(self.records.directory(submission.name) / "harbor-dispatch.json", intent)
             facts = replace(facts, intent=intent)
-            value = self.backend.launch(submission.name, code_root, entry, accepted["arguments"], deadline_epoch=deadline)
+            launch_options = dict(deadline_epoch=deadline)
+            if "execution_deadline" in intent:
+                launch_options["execution_deadline"] = intent["execution_deadline"]
+            value = self.backend.launch(submission.name, code_root, entry, accepted["arguments"], **launch_options)
             state = self._retain_native(facts, value)["state"]
             return self.records.bind_external(submission.name, submission.name, state)
 
@@ -267,6 +325,13 @@ class HarborExecution:
         result = dict(call_id=call_id, state=native["state"], candidate_id=None,
             evaluation_key=None, metric=None, direction=None, parent_candidate=None,
             returncode=native.get("returncode"))
+        if "timeout_seconds" in accepted:
+            result["timeout_seconds"] = accepted["timeout_seconds"]
+        if native["state"] in _TERMINAL:
+            result["terminal_reason"] = native.get("reason")
+            if "elapsed_seconds" in native:
+                result["elapsed_seconds"] = native["elapsed_seconds"]
+            result.update(self._timeout_feedback(native))
         if native["state"] == "unknown":
             result["public_error"] = dict(code="native_terminal_missing",
                 diagnostic="The original container call has no confirmed native terminal returncode and descendant-cleanup receipt. "
@@ -445,6 +510,13 @@ class HarborExecution:
             candidate_id=None, run_id=None, model=None, parent=accepted["parent"], change_intent=None,
             returncode=native.get("returncode"), outputs=outputs, result=result, proofs=proofs,
             note="Observed original task-container execution and declared results; scientific validity remains unqualified.")
+        if "timeout_seconds" in accepted:
+            completed["timeout_seconds"] = accepted["timeout_seconds"]
+        if "reason" in native:
+            completed["terminal_reason"] = native["reason"]
+        if "elapsed_seconds" in native:
+            completed["elapsed_seconds"] = native["elapsed_seconds"]
+        completed.update(self._timeout_feedback(native))
         if result.get("status") in {"missing", "invalid", "unavailable"} or result.get("diagnostics"):
             completed["note"] += " Correct the result declaration or unavailable artifacts in a new experiment; retained result diagnostics identify the affected fields. Available observations remain retained."
         truncated = native.get("log_truncated")

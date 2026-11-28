@@ -724,6 +724,19 @@ def _worker(step,**extra):
     return job
 
 
+def test_execution_binding_exposes_supported_run_timeout_only_to_worker():
+    from scidiscovery.research_loop import native
+    job=_worker(3)
+    interface=_managed(3)['execution_interface']
+    def binding(role,options):
+        return native._execution_request_binding(dict(job,role=role),{},options,['exp'],None,None)
+    assert 'run_timeout' not in binding('W',interface)
+    supported=dict(interface,worker_run_max_seconds=6300)
+    assert 'run_timeout' not in binding('A',supported)
+    timeout=binding('W',supported)['run_timeout']
+    assert timeout['max_seconds']==6300 and '--timeout-seconds N' in timeout['usage']
+
+
 def _task_container_managed(step):
     from scidiscovery.operations.execution import LOCAL_RESULT_PROTOCOL
     from scidiscovery.research_loop.local_experiments import RESULT_SCHEMA

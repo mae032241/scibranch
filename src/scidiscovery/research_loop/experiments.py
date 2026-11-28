@@ -420,10 +420,18 @@ def _public_capabilities(adapter):
     return result
 
 
+def _supports_execution_timeout(adapter):
+    # Subclasses with a distinct invocation contract must opt in themselves.
+    return type(adapter).__dict__.get('supports_execution_timeout') is True
+
+
 def _worker_capabilities(adapter):
     """Producer-owned science contracts, separate from frozen host metadata."""
     method = getattr(adapter, 'worker_capabilities', None)
     items = tuple(method() if callable(method) else adapter.capabilities())
+    if _supports_execution_timeout(adapter):
+        from . import experiment_client
+        items=(*items,experiment_client.execution_timeout_capability(adapter.config['max_seconds']))
     return tuple(item for item in items if item.key not in {
         HOST_EXECUTION_GATE_KEY, RETIREMENT_KEY, INPUT_SOURCES_KEY})
 
@@ -438,7 +446,7 @@ def _status_view(value):
     """Status metadata is a control object; scientific metrics retain their names."""
     result = {key: value[key] for key in ('state', 'call_id', 'candidate_id', 'evaluation_key',
         'metric', 'direction', 'wall_seconds', 'parent_candidate', 'returncode', 'result',
-        'submission_disposition','public_error') if key in value}
+        'submission_disposition','public_error','timeout_seconds','terminal_reason','elapsed_seconds') if key in value}
     if isinstance(result.get('result'),dict):result['result']=_run_view(result['result'])
     return result
 
@@ -624,7 +632,8 @@ def scientific_result(config, accepted, completed, observation):
     """Read the frozen public projection; legacy records gain no new meaning."""
     if 'public_result' in observation:
         return _run_view(observation['public_result'])
-    result={key:completed[key] for key in ('status','native_state','returncode','wall_seconds','public_error') if key in completed}
+    result={key:completed[key] for key in ('status','native_state','returncode','wall_seconds','public_error',
+        'timeout_seconds','terminal_reason','elapsed_seconds') if key in completed}
     if config['execution_interface'].get('result_protocol')==LOCAL_RESULT_PROTOCOL and isinstance(completed.get('result'),dict):
         result['result']=_scientific_result(completed['result'])
     return result
@@ -985,7 +994,7 @@ def _collected_view(config, call_id, observation, adapter, *, operation_context=
         **_frozen_registered_candidate_view(observation))
 
 
-def freeze(config, executor, *, path=None):
+def freeze(config, executor, *, path=None, worker_options=None):
     """Host preparation only: freeze selected executor, configuration and flags."""
     from .protocol import require_scope
     require_scope(config.get('scope'))
@@ -1006,6 +1015,8 @@ def freeze(config, executor, *, path=None):
         raise ValueError('Finite frozen execution time limit required')
     value['execution_interface'] = dict(executor=executor)
     declared, adapter, body = _adapter(value, path or Path(config['record_dir']).parent / 'config.json')
+    if worker_options is not None and _supports_execution_timeout(adapter):
+        worker_options['max_seconds']=value['max_seconds']
     result_protocol=getattr(adapter,'result_protocol',None)
     if result_protocol is not None and (not isinstance(result_protocol,str) or not 0<len(result_protocol.encode())<=160):
         raise ValueError('An execution result protocol requires an explicit bounded identifier')
@@ -1025,7 +1036,7 @@ def freeze(config, executor, *, path=None):
 
 
 @instance_owner.effect
-def configure(root,step,executor,config,output):
+def configure(root,step,executor,config,output,*,worker_options=None):
     """Freeze a host-bound interface before the Worker enters its existing namespace."""
     from .protocol import require_current
     require_current(root)
@@ -1096,7 +1107,7 @@ def configure(root,step,executor,config,output):
     if configuration_updates.for_job(root, job).get('execution_resource_policy') is not None and job['role'] == 'W':
         from . import execution_authority
         value['host_execution_authority'] = execution_authority.contract(root, job)
-    value=freeze(value,executor,path=output)
+    value=freeze(value,executor,path=output,worker_options=worker_options)
     updates=[]
     # Complete originals remain in the existing host-control namespace.
     projection=root/'host-runtime/experiment-control'/f'{value["scope"]["step"]:03d}'/'interfaces'/f'{native_attempt["number"]:03d}.json'
@@ -1406,12 +1417,13 @@ class Records:
                 raise ConcurrentExecution('Another admission still owns its lease; no new call was accepted') from error
             yield
 
-    def admission_binding(self, mechanism, *, expected_calls=None, recovery_admission=None, recovery_binding=None, preflight_binding=None, _research_publish=False):
+    def admission_binding(self, mechanism, *, expected_calls=None, recovery_admission=None, recovery_binding=None, preflight_binding=None, _research_publish=False, review_facts=None):
         calls=self.calls()
         if expected_calls is not None and [path.name for path in calls]!=expected_calls:
             raise ConcurrentExecution('Another original execution was accepted; query its identity')
         if recovery_admission is None:
             review=review_status(self.config)
+            if review_facts is not None:review_facts.update(review)
             if review['requested'] and review['enforced']:
                 reason=review['reason']
                 if reason in _BudgetAdmissionUnavailable._REASONS:
@@ -1455,7 +1467,7 @@ class Records:
             [self.accepted(path.name,_validated_breadth=True,_breadth_rows=rows) for path in calls])
 
     @_configuration_effect
-    def preflight(self, *, expected_calls, mechanism=None):
+    def preflight(self, *, expected_calls, mechanism=None, review_facts=None):
         from . import storage_policy as storage
         from . import worker_research
         if worker_research.enabled(self.config):_require_new_execution(self.config)
@@ -1463,7 +1475,8 @@ class Records:
             # The real owner retains declaration originals before any adapter
             # preparation or allocation can acquire an external effect. Pure
             # request/state validators remain free of filesystem operations.
-            return self.admission_binding(mechanism,expected_calls=expected_calls,_research_publish=True)
+            return self.admission_binding(mechanism,expected_calls=expected_calls,_research_publish=True,
+                review_facts=review_facts)
 
     def accept(self, descriptor, metadata, interface, *, expected_calls=None, mechanism=None, recovery_admission=None, recovery_binding=None, operation_context=None, _local_preparation=False):
         from . import experiment_client
@@ -1472,7 +1485,7 @@ class Records:
             _local_preparation=_local_preparation,client_facts=experiment_client.load_client_facts(self.config))
 
     @_configuration_effect
-    def _accept(self, descriptor, metadata, interface, *, client_facts, expected_calls=None, mechanism=None, recovery_admission=None, recovery_binding=None, preflight_binding=None, operation_context=None, _local_preparation=False):
+    def _accept(self, descriptor, metadata, interface, *, client_facts, expected_calls=None, mechanism=None, recovery_admission=None, recovery_binding=None, preflight_binding=None, preflight_review=None, operation_context=None, _local_preparation=False):
         """Snapshot inputs before the short accept.lock publication section."""
         if not (self.config.get('research_strategy_version')==3 and recovery_admission is not None):
             _require_new_execution(self.config)
@@ -1492,6 +1505,10 @@ class Records:
         accepted = dict(metadata, call_id=descriptor.name, scope=self.config['scope'],
             source_script=metadata.get('source_script',descriptor.local_path) if direct_input else descriptor.local_path, script=source_proof,native_attempt=self.config.get('native_attempt'),
             prepared=descriptor.model_dump(mode='json'), interface=interface)
+        if 'timeout_seconds' in accepted and recovery_admission is None:
+            review=preflight_review if preflight_review is not None else review_status(self.config)
+            if review.get('research_wall_deadline') is not None:
+                accepted['execution_research_deadline']=dict(review['research_wall_deadline'])
         if instance is not None:
             job=c.read(c.regular(instance/'jobs'/f'{self.config["scope"]["step"]:03d}.json'))
             if job.get('project') is not None:
@@ -1553,9 +1570,16 @@ class Records:
                 else:
                     bind_input(original, target)
             with self.admission_lease(context=operation_context):
+                review_facts={}
                 binding=self.admission_binding(mechanism,expected_calls=expected_calls,
                     recovery_admission=recovery_admission,recovery_binding=recovery_binding,
-                    preflight_binding=preflight_binding,_research_publish=True)
+                    preflight_binding=preflight_binding,_research_publish=True,review_facts=review_facts)
+                if 'timeout_seconds' in accepted and review_facts.get('research_wall_deadline') is not None:
+                    earlier=accepted.get('execution_research_deadline')
+                    current=review_facts['research_wall_deadline']
+                    if (earlier is None or earlier['boot_id']!=current['boot_id']
+                            or earlier['at_boottime']>current['at_boottime']):
+                        raise ReviewRequired('Research execution deadline changed during preparation; no call was accepted')
                 from . import worker_research
                 if worker_research.enabled(self.config) and self.config.get('host_execution_authority') is not None:
                     allocation=c.read(c.regular(instance/'execution-authority/calls'/descriptor.name/'allocation.json'))
@@ -1724,7 +1748,8 @@ def local_process_status(terminal):
         return 'unknown'
     code=terminal.get('returncode')
     if type(code) is not int:return 'unknown'
-    if code!=0:return 'known_failed'
+    if code!=0 or terminal.get('deadline_reached') is True and type(terminal.get('timeout_seconds')) is int:
+        return 'known_failed'
     return 'known_success' if terminal.get('transport_complete') is True else 'unknown'
 
 
@@ -2300,6 +2325,12 @@ def _original_dispatch_state(config, payload, *, parent=None, new=False, change=
     if repair is not None and (parent!=repair['candidate_id'] or new or not change or Records(config).calls()):
         raise ValueError('Engineering repair allows one exact parent candidate call with a declared change')
     adapter = load(config)
+    if command_options is not None and 'timeout_seconds' in command_options:
+        timeout=command_options['timeout_seconds']
+        if type(timeout) is not int or timeout<=0:
+            raise CommandOptionsError('--timeout-seconds requires a positive integer.')
+        if not _supports_execution_timeout(adapter):
+            raise CommandOptionsError('Selected executor does not support --timeout-seconds; read exp capabilities.')
     if command_options is not None:
         signature = inspect.signature(adapter.acceptance_metadata)
         signature.bind(payload, parent=parent, new=new, change=change)
@@ -2340,7 +2371,8 @@ def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, cl
             and not experiment_client.supports_frozen_code_directory(config['execution_interface'])):
         raise UnsupportedExecution('Selected executor does not declare frozen code directory inputs; select a supported executor or a self-contained input.')
     _require_new_execution(config)
-    try:binding=records.preflight(expected_calls=expected_calls,mechanism=mechanism)
+    preflight_review={}
+    try:binding=records.preflight(expected_calls=expected_calls,mechanism=mechanism,review_facts=preflight_review)
     except (ReviewRequired,breadth.OpportunityRequired) as error:_raise_admission_refusal(error)
     except ConcurrentExecution:return None
     if binding is not None and not config.get('research_strategy_version')==3:mechanism=binding['mechanism_ref']
@@ -2398,6 +2430,10 @@ def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, cl
             if options:raise UnsupportedExecution('Selected executor does not support local command options') from error
             raise
         metadata=dict(metadata)
+        if 'execution_research_deadline' in metadata:
+            raise IntegrityError('Adapters cannot supply host-owned research execution deadlines')
+        if 'timeout_seconds' in (command_options or {}) and metadata.get('timeout_seconds')!=command_options['timeout_seconds']:
+            raise IntegrityError('Executor did not retain the exact requested execution timeout')
         if 'code_version' in metadata:
             raise IntegrityError('Adapters cannot supply host-owned code versions')
         if 'base_identity' in metadata:
@@ -2442,6 +2478,7 @@ def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, cl
             accepted = records._accept(prepared, metadata, config['execution_interface'],client_facts=client_facts,
                 expected_calls=expected_calls,mechanism=mechanism,operation_context=operation_context,
                 preflight_binding=binding if config.get('research_strategy_version')==3 else None,
+                preflight_review=preflight_review,
                 _local_preparation=local_preparation)
         except (ReviewRequired,breadth.OpportunityRequired,ConcurrentExecution) as error:
             if local_preparation:
@@ -2713,6 +2750,16 @@ def _research_input_reference(config,path,*,facts):
         _research_path_error(error)
 
 
+def _positive_timeout_seconds(value):
+    if re.fullmatch(r'[0-9]+',value) is None:
+        raise argparse.ArgumentTypeError('--timeout-seconds requires a positive integer')
+    try:seconds=int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError('--timeout-seconds requires a positive integer') from None
+    if seconds<=0:raise argparse.ArgumentTypeError('--timeout-seconds requires a positive integer')
+    return seconds
+
+
 def _cli_parser(*,configuration=True):
     parser=_CallerArgumentParser(prog='exp',description=__doc__)
     if configuration:parser.add_argument('--config',type=Path,required=True)
@@ -2722,6 +2769,8 @@ def _cli_parser(*,configuration=True):
     run.add_argument('--experiment-dir',type=Path,help='Current-W Local: independent experiments/<name> runtime directory, created if absent; script remains relative to the task workspace. Other executors use their declared invocation; directory code inputs do not enable this runtime option')
     choice=run.add_mutually_exclusive_group();choice.add_argument('--parent-plan');choice.add_argument('--new-plan',action='store_true')
     run.add_argument('--change-intent')
+    run.add_argument('--timeout-seconds',type=_positive_timeout_seconds,
+        help='Optional positive integer execution limit for Local/Harbor; capped by configured max_seconds and research deadline. Starts at original dispatch; query/resume never reset it. --wait-seconds controls early receipt only')
     research_choice=run.add_mutually_exclusive_group()
     research_choice.add_argument('--mechanism',help='Existing exact mechanism_ref, or a mechanism number from this task frozen catalog; reuses its accepted question and available criterion')
     research_choice.add_argument('--research',action=_ResearchFileArgument,help=RESEARCH_FILE_HELP)
@@ -2922,7 +2971,9 @@ def main(argv=None):
                 try:mechanism=worker_research.request(json.loads(raw))
                 except (ValueError,TypeError,KeyError) as error:raise CallerError(str(error)) from error
             arguments=args.arguments[1:] if args.arguments[:1]==['--'] else args.arguments
-            options=dict(arguments=arguments,experiment_directory=str(args.experiment_dir.absolute()) if args.experiment_dir else None)
+            options=dict(arguments=arguments)
+            if args.experiment_dir is not None:options['experiment_directory']=str(args.experiment_dir.absolute())
+            if args.timeout_seconds is not None:options['timeout_seconds']=args.timeout_seconds
             parent=args.parent_plan
             from .local_experiments import LocalExecution
             local_parent_unused=(type(adapter) is LocalExecution
@@ -2936,7 +2987,7 @@ def main(argv=None):
                     if isinstance(error,(IntegrityError,common.IntegrityError)):raise
                     raise CallerError('The --parent-plan reference does not select a listed candidate; choose its exact candidate reference.') from error
             result=_dispatch_script(config,args.script or args.payload,parent=parent,new=args.new_plan,change=args.change_intent,mechanism=mechanism,
-                command_options=options if arguments or args.experiment_dir else None,client_facts=client_facts)
+                command_options=options if arguments or args.experiment_dir or args.timeout_seconds is not None else None,client_facts=client_facts)
             observation=None
             if isinstance(result.get('call_id'),str):
                 call_id=result['call_id'];records=Records(config)
@@ -3053,6 +3104,11 @@ def main(argv=None):
                 if observed is None:raise IntegrityError('Collected execution has no verified terminal observation')
                 if instance_owner.configuration_root(config) is not None:
                     result=_collected_view(config,args.call_id,observed,adapter,operation_context=operation_context)
+                public=observed.get('public_result',{})
+                if 'timeout_seconds' in public:
+                    result['call_id']=args.call_id
+                    result.update({key:public[key] for key in
+                        ('timeout_seconds','terminal_reason','elapsed_seconds','returncode','public_error') if key in public})
             elif args.command in {'query','lookup'} and execution_status(result.get('state')) in {'known_success','known_failed'}:
                 if (Records(config).directory(args.call_id)/'execution-observation.json').exists():
                     observed=reconcile_saved_observation(config,adapter,args.call_id)

@@ -50,6 +50,95 @@ def test_local_process_launch_without_original_host_owner_is_rejected(tmp_path):
     finally:bridge._LOCAL_LAUNCH.reset(token)
 
 
+@pytest.mark.parametrize('value',['0','-1','1.5','nan','inf','True'])
+def test_execution_timeout_cli_rejects_nonpositive_or_noninteger_values(value):
+    parser,_=e._cli_parser(configuration=False)
+    with pytest.raises(e.CallerError):
+        parser.parse_args(['run','--script','code/run.py','--timeout-seconds',value])
+
+
+def test_execution_timeout_worker_contract_preserves_frozen_interface(local):
+    _,_,config,_=local
+    saved=e.encoded(config)
+    adapter=e.load(config)
+    contracts={row.key:row for row in e._worker_capabilities(adapter)}
+    view=contracts['execution_timeout'].public_summary
+    assert view['max_seconds']==10 and view['option']=='--timeout-seconds'
+    assert view['wait_seconds']=='early_receipt_only_not_execution_timeout'
+    assert e.encoded(config)==saved
+    assert 'execution_timeout' not in {row['key'] for row in config['execution_interface']['public_capabilities']}
+
+
+def test_execution_timeout_requires_concrete_adapter_opt_in(local,monkeypatch):
+    _,script,config,_=local
+    class OtherInvocation(LocalExecution):
+        pass
+    adapter=OtherInvocation(config)
+    assert not e._supports_execution_timeout(adapter)
+    assert 'execution_timeout' not in {row.key for row in e._worker_capabilities(adapter)}
+    monkeypatch.setattr(e,'load',lambda config:adapter)
+    with pytest.raises(e.CommandOptionsError,match='does not support --timeout-seconds'):
+        e.dispatch(config,script,command_options=dict(timeout_seconds=1))
+    assert e.Records(config).calls()==[]
+
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize('host_seconds,requested_seconds,research_seconds',[
+    (10,1,None),(.2,20,None),(10,2,.2)],ids=['requested','configured','research'])
+def test_local_execution_timeout_keeps_original_logs_and_never_resets(local,monkeypatch,capsys,
+        host_seconds,requested_seconds,research_seconds):
+    from scidiscovery.research_loop import budget
+    root,script,config,path=local
+    if host_seconds!=config['max_seconds']:
+        config=e.freeze(dict(config,max_seconds=host_seconds),'local_execution:command',path=path)
+        path.write_text(json.dumps(config))
+    if research_seconds is not None:
+        stamp=budget.clock_stamp()
+        cutoff=dict(boot_id=stamp['boot_id'],at_boottime=stamp['at_boottime']+research_seconds)
+        monkeypatch.setattr(e,'review_status',lambda config:dict(requested=False,reason=None,
+            enforced=False,inflight_usage_unknown=False,research_wall_deadline=cutoff))
+    script.write_text('import pathlib,subprocess,sys,time\n'
+        'child=subprocess.Popen([sys.executable,"-c","import time; time.sleep(30)"])\n'
+        'ticks=pathlib.Path(f"/proc/{child.pid}/stat").read_text().rsplit(")",1)[1].split()[19]\n'
+        'print("before timeout",flush=True)\nprint(child.pid,ticks,flush=True)\n'
+        'print("stderr before timeout",file=sys.stderr,flush=True)\ntime.sleep(30)\n')
+    assert e.main(['--config',str(path),'run','--script',str(script),
+        '--timeout-seconds',str(requested_seconds)])==1
+    result=json.loads(capsys.readouterr().out)
+    call=result['call_id'];directory=e.Records(config).directory(call)
+    assert result['status']=='known_failed'
+    assert result['public_error']['code']=='execution_time_limit'
+    assert result['public_error']['cleanup_confirmed'] is True
+    assert result['timeout_seconds']==requested_seconds
+    assert result['terminal_reason']=='execution_time_limit' and 0<result['elapsed_seconds']<5
+    accepted=e.Records(config).accepted(call)
+    assert accepted['timeout_seconds']==requested_seconds
+    assert accepted['config_record']['max_seconds']==host_seconds
+    if research_seconds is not None:assert accepted['execution_research_deadline']==cutoff
+    else:assert 'execution_research_deadline' not in accepted
+    terminal=json.loads((directory/'terminal.json').read_text())
+    assert terminal['deadline_reached'] is True and terminal['cleanup_confirmed'] is True
+    assert terminal['wall_seconds']<5
+    lines=(directory/'stdout.raw').read_text().splitlines()
+    assert lines[0]=='before timeout'
+    pid,ticks=lines[1].split();process_stat=Path('/proc',pid,'stat')
+    try:fields=process_stat.read_text().rsplit(')',1)[1].split()
+    except FileNotFoundError:fields=None
+    assert fields is None or fields[19]!=ticks or fields[0] in {'Z','X','x'}
+    assert (directory/'stderr.raw').read_text()=='stderr before timeout\n'
+    original={name:(directory/name).read_bytes() for name in
+        ('accepted.json','process.json','terminal.json','completed.json','stdout.raw','stderr.raw')}
+    assert json.loads(original['process.json'])['execution_deadline']['boot_id']==budget.clock_stamp()['boot_id']
+    adapter=e.load(config)
+    assert adapter.status(call)=='failed'
+    assert adapter.result(call)['public_error']['code']=='execution_time_limit'
+    worker=bridge._stdout_result(dict(code=1,result=dict(result)),None,command='run')
+    assert worker['call_id']==call and worker['terminal_reason']=='execution_time_limit'
+    assert worker['elapsed_seconds']==result['elapsed_seconds']
+    assert len(e.Records(config).calls())==1
+    assert all((directory/name).read_bytes()==raw for name,raw in original.items())
+
+
 def test_stopped_deliverables_ignore_legacy_byte_quotas_and_keep_exact_sizes(tmp_path):
     root=tmp_path/'instance';work=c.workspace(root,1)
     (work/'artifacts').mkdir(parents=True)

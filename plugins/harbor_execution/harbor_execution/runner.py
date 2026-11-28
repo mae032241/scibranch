@@ -46,17 +46,41 @@ elapsed_now() {
   local uptime ignored; read -r uptime ignored < /proc/uptime
   printf '%s\n' "${uptime%%.*}"
 }
+elapsed_centiseconds() {
+  local uptime ignored whole fraction; read -r uptime ignored < /proc/uptime
+  whole=${uptime%%.*}; fraction=${uptime#*.}00; fraction=${fraction:0:2}
+  printf '%s\n' "$((10#$whole * 100 + 10#$fraction))"
+}
 execution_now() {
   if [[ -n ${execution_boot_id-} ]]; then
     elapsed_now
   else date +%s; fi
 }
-clock_deadline=${execution_deadline_seconds:-$deadline_seconds}
+execution_centiseconds() {
+  if [[ -n ${execution_boot_id-} ]]; then elapsed_centiseconds
+  elif [[ -n ${deadline_centiseconds-} ]]; then
+    local epoch=${EPOCHREALTIME-} whole fraction
+    [[ "$epoch" =~ ^[0-9]+\.[0-9]+$ ]] || epoch=$(date +%s.%N)
+    whole=${epoch%%.*}; fraction=${epoch#*.}00; fraction=${fraction:0:2}
+    printf '%s\n' "$((10#$whole * 100 + 10#$fraction))"
+  else printf '%s\n' "$(( $(execution_now) * 100 ))"; fi
+}
+if [[ -n ${execution_boot_id-} ]]; then
+  clock_deadline=$((${execution_deadline_seconds:-$deadline_seconds} * 100))
+  clock_deadline=${execution_deadline_centiseconds:-$clock_deadline}
+else
+  clock_deadline=${deadline_centiseconds:-$((deadline_seconds * 100))}
+fi
 
 emit() {
   local state=$1 reason=$2 code=$3 cleaned=$4 started=${5:-null} finished=${6:-null}
-  printf '{"call_id":"%s","state":"%s","reason":"%s","returncode":%s,"cleanup_confirmed":%s,"started_at":%s,"finished_at":%s,"deadline_epoch":%s,"native_identity":{"container_id":"%s"},"log_truncated":%s}\n' \
-    "$call_id" "$state" "$reason" "$code" "$cleaned" "$started" "$finished" "$deadline_epoch" "$container_id" "$log_truncated"
+  local elapsed=null
+  if [[ -n ${started_elapsed-} ]]; then
+    local delta=$(( $(elapsed_centiseconds) - started_elapsed ))
+    printf -v elapsed '%d.%02d' "$((delta / 100))" "$((delta % 100))"
+  fi
+  printf '{"call_id":"%s","state":"%s","reason":"%s","returncode":%s,"cleanup_confirmed":%s,"started_at":%s,"finished_at":%s,"elapsed_seconds":%s,"deadline_epoch":%s,"native_identity":{"container_id":"%s"},"log_truncated":%s}\n' \
+    "$call_id" "$state" "$reason" "$code" "$cleaned" "$started" "$finished" "$elapsed" "$deadline_epoch" "$container_id" "$log_truncated"
 }
 status() {
   if [[ -f "$control/terminal.json" ]]; then cat "$control/terminal.json"; return; fi
@@ -106,14 +130,14 @@ case "$operation" in
     printf '%s\n' "$$" > "$control/supervisor.pid.part"
     mv "$control/supervisor.pid.part" "$control/supervisor.pid"
     started=$(date +%s)
+    started_elapsed=$(elapsed_centiseconds)
     reason=exited
     code=null
     clean=true
-    remaining=$((clock_deadline - $(execution_now)))
-    # Integer uptime can understate the current BOOTTIME by almost a second.
-    # Keep the detached timeout's relative bound conservative as well; the
-    # shell fallback may finish up to two seconds before the exact cutoff.
-    [[ -n ${execution_boot_id-} ]] && remaining=$((remaining - 1))
+    remaining=$((clock_deadline - $(execution_centiseconds)))
+    # Native clock observations round down to centiseconds. Stop at most one
+    # tick early when the original request supplies a precise cutoff.
+    [[ -n ${execution_boot_id-} || -n ${deadline_centiseconds-} ]] && remaining=$((remaining - 1))
     : > "$control/stdout.raw"
     : > "$control/stderr.raw"
     if ((remaining <= 0)); then
@@ -128,7 +152,8 @@ case "$operation" in
       cd "$root/work" || exit 2
       # GNU timeout retains the finite deadline even if this supervisor dies.
       # setsid gives this original command its own process group.
-      setsid timeout --signal=TERM --kill-after=1s "${remaining}s" "${science_argv[@]}" \
+      printf -v remaining_seconds '%d.%02d' "$((remaining / 100))" "$((remaining % 100))"
+      setsid timeout --signal=TERM --kill-after=1s "${remaining_seconds}s" "${science_argv[@]}" \
         > "$control/stdout.pipe" 2> "$control/stderr.pipe" & science=$!
       while kill -0 "$science" 2>/dev/null; do
         if [[ -f "$control/cancel" ]]; then
@@ -136,7 +161,7 @@ case "$operation" in
           kill -TERM -- "-$science" 2>/dev/null || true
           break
         fi
-        if (( $(execution_now) >= clock_deadline )); then reason=timeout; break; fi
+        if (( $(execution_centiseconds) >= clock_deadline )); then reason=timeout; break; fi
         sleep .05
       done
       # Finish/stop only the original timeout group. No container inventory or
@@ -482,6 +507,7 @@ def supervise(call_root):
     request = read_json(control / "request.json")
     validate_request(request)
     started = time.time()
+    started_monotonic = time.monotonic()
     clock, deadline = _execution_clock(request)
     deadline_monotonic = time.monotonic() + max(0., deadline - clock())
     identity = dict(call_id=request["call_id"], container_id=request.get("container_id"),
@@ -515,11 +541,11 @@ def supervise(call_root):
                 selector.register(stream, selectors.EVENT_READ, name)
             reason = "exited"
             while True:
-                if (control / "cancel.json").exists() and reason == "exited":
-                    reason = "cancelled"
-                if (clock() >= deadline or time.monotonic() >= deadline_monotonic) and reason == "exited":
-                    reason = "timeout"
                 returncode = child.poll()
+                if returncode is None and (control / "cancel.json").exists() and reason == "exited":
+                    reason = "cancelled"
+                if returncode is None and (clock() >= deadline or time.monotonic() >= deadline_monotonic) and reason == "exited":
+                    reason = "timeout"
                 stopping = reason != "exited" or returncode is not None
                 if stopping:
                     if cleanup_started is None:
@@ -584,6 +610,7 @@ def supervise(call_root):
                     reason=reason if cleanup_confirmed else "cleanup_unconfirmed",
                     returncode=returncode if cleanup_confirmed else None,
                     started_at=started, finished_at=time.time() if cleanup_confirmed else None,
+                    elapsed_seconds=time.monotonic() - started_monotonic,
                     deadline_epoch=request["deadline_epoch"], cleanup_confirmed=cleanup_confirmed,
                     native_identity=identity, log_bytes=sizes, log_truncated=truncated)
     atomic_json(control / ("terminal.json" if cleanup_confirmed else "unresolved.json"), terminal)

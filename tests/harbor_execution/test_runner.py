@@ -181,6 +181,88 @@ def test_original_research_cutoff_stops_native_after_client_exit_with_legacy_fal
         _stop(root)
 
 
+@pytest.mark.process_e2e
+@pytest.mark.parametrize("early_exit", [False, True])
+def test_original_per_call_boot_cap_stops_process_or_retains_true_early_exit(tmp_path, early_exit):
+    cutoff = dict(boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+        at_boottime=time.clock_gettime(time.CLOCK_BOOTTIME) + 1)
+    root = _call(tmp_path, "import pathlib,sys,time\n"
+        "pathlib.Path('available.txt').write_text('retained before cutoff')\n"
+        "print('available stdout',flush=True)\n"
+        + ("sys.exit(7)\n" if early_exit else "time.sleep(30)\n"),
+        seconds=30, execution_deadline=cutoff)
+    try:
+        _command(root, "launch")
+        terminal = _terminal(root, timeout=4)
+        assert terminal["state"] == "failed"
+        assert terminal["reason"] == ("exited" if early_exit else "timeout")
+        assert terminal["returncode"] == 7 if early_exit else terminal["returncode"] != 0
+        assert terminal["cleanup_confirmed"] is True
+        assert 0 <= terminal["elapsed_seconds"] < 3
+        assert terminal["deadline_epoch"] - time.time() > 20
+        assert (root / "work/available.txt").read_text() == "retained before cutoff"
+        assert (root / "control/stdout.raw").read_bytes() == b"available stdout\n"
+        assert _command(root, "launch") == terminal
+    finally:
+        _stop(root)
+
+
+@pytest.mark.process_e2e
+@pytest.mark.skipif(sys.platform != "linux", reason="Shell execution cutoff uses Linux uptime")
+@pytest.mark.parametrize("early_exit", [False, True])
+@pytest.mark.parametrize("boot_bound", [False, True])
+def test_shell_one_second_per_call_cap_preserves_available_output_and_early_exit(tmp_path, early_exit, boot_bound):
+    root = tmp_path / "shell-per-call"
+    control = root / "control"
+    control.mkdir(parents=True)
+    (root / "work").mkdir()
+    script = control / "runner.sh"
+    script.write_text(runner.SHELL_RUNNER)
+    total = time.time() + 30
+    cutoff = time.clock_gettime(time.CLOCK_BOOTTIME) + 1
+    epoch_deadline = total if boot_bound else time.time() + 1
+    settings = dict(call_id="shell-per-call", container_id="a" * 64,
+        deadline_epoch=str(epoch_deadline), deadline_seconds=str(int(epoch_deadline)),
+        deadline_centiseconds=str(int(epoch_deadline * 100)))
+    if boot_bound:
+        settings.update(execution_deadline_seconds=str(int(cutoff)),
+            execution_deadline_centiseconds=str(int(cutoff * 100)),
+            execution_boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+    request = "\n".join(key + "=" + shlex.quote(value) for key, value in settings.items())
+    science = "printf retained > available.txt; printf 'available stdout\\n'; " + ("exit 7" if early_exit else "sleep 30")
+    request += "\nscience_argv=(/bin/bash -c " + shlex.quote(science) + ")\n"
+    (control / "request.sh").write_text(request)
+    def command(operation):
+        result = subprocess.run(["/bin/bash", str(script), operation, str(root)], capture_output=True, timeout=6)
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)
+    def terminal():
+        until = time.monotonic() + 5
+        while time.monotonic() < until:
+            observed = command("status")
+            if observed["state"] in {"succeeded", "failed", "cancelled"}:
+                return observed
+            time.sleep(.03)
+        raise AssertionError("Shell runner did not retain its finite terminal receipt")
+    try:
+        command("launch")
+        observed = terminal()
+        assert observed["reason"] == ("exited" if early_exit else "timeout")
+        assert observed["state"] == "failed" and observed["cleanup_confirmed"] is True
+        assert observed["returncode"] == 7 if early_exit else observed["returncode"] != 0
+        assert 0 <= observed["elapsed_seconds"] < 4
+        if not early_exit:
+            assert observed["elapsed_seconds"] >= .5
+        assert total - time.time() > 20
+        assert (root / "work/available.txt").read_text() == "retained"
+        assert (control / "stdout.raw").read_bytes() == b"available stdout\n"
+        assert command("launch") == observed
+    finally:
+        if not (control / "terminal.json").exists():
+            command("cancel")
+            terminal()
+
+
 def test_boot_mismatch_cannot_prepare_or_claim_native_launch(tmp_path, monkeypatch):
     root = _call(tmp_path, "raise AssertionError('must not execute')\n")
     request = runner.read_json(root / 'control/request.json')

@@ -212,6 +212,41 @@ def _unbound_cli(root, snapshot, action):
         '--max-seconds', '10', '--authorization-note', 'Exact built-in local residual only'])
 
 
+@pytest.mark.process_e2e
+def test_explicit_timeout_cutoff_is_bound_before_scoped_preparation_snapshot(tmp_path,monkeypatch,remote_registry):
+    root,_,config,_=case(tmp_path,monkeypatch)
+    payload=_payload(root)
+    stamp=budget.clock_stamp()
+    cutoff=dict(boot_id=stamp['boot_id'],at_boottime=stamp['at_boottime']+10)
+    monkeypatch.setattr(e,'review_status',lambda config:dict(requested=False,reason=None,enforced=False,
+        inflight_usage_unknown=False,research_wall_deadline=cutoff))
+    original=DifferentExternalIdentity.acceptance_metadata
+    def with_timeout(self,payload,**options):
+        command=options.pop('command_options')
+        return dict(original(self,payload,**options),timeout_seconds=command['timeout_seconds'])
+    monkeypatch.setattr(DifferentExternalIdentity,'supports_execution_timeout',True,raising=False)
+    monkeypatch.setattr(DifferentExternalIdentity,'acceptance_metadata',with_timeout)
+    result=e.dispatch(config,payload,new=True,mechanism=research(root,'1'),
+        command_options=dict(timeout_seconds=5))
+    accepted=e.Records(config).accepted(result['call_id'])
+    assert accepted['execution_research_deadline']==cutoff
+    binding=Path(accepted['host_preparation']['path'])
+    binding=binding if binding.is_absolute() else root/binding
+    snapshot=c.read(binding)
+    assert snapshot['acceptance_base']['execution_research_deadline']==cutoff
+    assert snapshot['acceptance_base']==recovery._acceptance_base(accepted)
+    directory=e.Records(config).directory(result['call_id'])
+    saved={path:path.read_bytes() for path in (binding,directory/'accepted.json')}
+    # Cold observation of the accepted snapshot consumes its existing cutoff;
+    # a later host allowance cannot rewrite or extend that original.
+    cutoff=dict(cutoff,at_boottime=cutoff['at_boottime']+100)
+    _no_replay(monkeypatch)
+    rows=recovery.retained_preparations(root,Path(config['record_dir']))
+    assert len(rows)==1 and rows[0]['resolved'] is True
+    assert all(path.read_bytes()==raw for path,raw in saved.items())
+    assert e.Records(config).accepted(result['call_id'])['execution_research_deadline']!=cutoff
+
+
 @contextmanager
 def _local_writer(root, config, boundary='partial', *, payload=None):
     original = execution.record(root, 2, config['native_attempt']['number']) / 'experiment-config.json'

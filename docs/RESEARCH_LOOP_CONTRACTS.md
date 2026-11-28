@@ -1425,6 +1425,20 @@ and output when the command finishes. A prepared experiment can also use
 `scid_experiment.exp` directly. When using a yielding shell fallback, resume
 the original shell session.
 
+Local and Harbor accept `exp run --timeout-seconds N`, where N is a positive
+integer. Omission preserves the frozen executor `max_seconds`; the worker-facing
+`execution_timeout` capability reports that numeric ceiling without changing
+older frozen interface originals. The requested value belongs to the accepted
+call. Its single original dispatch deadline is the earliest of the request,
+configured ceiling and research cutoff. Approval wait before dispatch does not
+consume the requested interval; query/resume cannot restart it. Host execution
+and cleanup enforce the limit and retain actual timeout, exit, cleanup and
+available output evidence. After an opted-in Local timeout, retention has a
+separate IO allowance capped at 65 seconds and the configured collection limit
+(or `max_seconds` when absent); it grants no further execution. Unconfirmed
+cleanup remains unknown. `--wait-seconds`
+only requests an early receipt; it is not an execution timeout.
+
 The task-bound `exp` helper waits and queries verified originals in one W tool
 call. The frozen `same_turn_wait` / `scidiscovery.same-turn-wait.v1` capability
 lets Harbor publish a recoverable receipt before execution finishes. Each short

@@ -409,6 +409,9 @@ def _execution_request_binding(job, intent, interface, command, launcher, tool, 
             for row in ((job.get('search') or {}).get('breadth') or {}).get('mechanisms',[])]
     if job.get('role')=='W':
         from scidiscovery.operations.execution import LOCAL_RESULT_PROTOCOL
+        if 'worker_run_max_seconds' in interface:
+            binding['run_timeout']=dict(max_seconds=interface['worker_run_max_seconds'],
+                usage='For a short probe, exp run --timeout-seconds N stops the experiment at N seconds. The research deadline can end it earlier.')
         container=next((row.get('public_summary',{}) for row in interface.get('public_capabilities',[])
             if row.get('key')=='task_container' and row.get('schema_id')=='scidiscovery.task-container.v1'
             and row.get('kind')=='execution' and row.get('payload_schema_version')==1
@@ -1282,6 +1285,7 @@ def run_native(root: Path, step: int, attempt=0):
     if job.get('experiment_mode') != settings.get('experiment_mode'):
         raise ValueError('Frozen experiment mode changed')
     experiment_config=None
+    worker_options={}
     output_repair=intent.get('output_repair') is not None
     # Retained outputs and the original client remain available for reading;
     # output-only repair must not renew an active client or expose its bridge.
@@ -1299,7 +1303,8 @@ def run_native(root: Path, step: int, attempt=0):
             else:
                 experiments.validate_operator_configuration(selected)
                 executor=selected['executor'];configuration=selected['configuration']
-            experiment_config=experiments.configure(root,step,executor,configuration,work/'work/experiment-config.json')
+            experiment_config=experiments.configure(root,step,executor,configuration,work/'work/experiment-config.json',
+                worker_options=worker_options)
     origin_intent=intent
     if attempt:
         origin_intent=read(execution.origin(root, step) / 'native-intent.json')
@@ -1456,6 +1461,8 @@ def run_native(root: Path, step: int, attempt=0):
     command=None;interface=None;managed_launcher=None;managed_tool=None
     if experiment_config is not None:
         interface=experiment_config['execution_interface']
+        if 'max_seconds' in worker_options:
+            interface=dict(interface,worker_run_max_seconds=worker_options['max_seconds'])
         if job.get('worker_view_version')==1:
             from . import experiment_client
             from .worker_execution_bridge import SUBMISSION_DIRECTORY

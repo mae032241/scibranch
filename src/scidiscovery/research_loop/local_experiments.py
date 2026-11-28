@@ -42,6 +42,7 @@ RESULT_SCHEMA = dict(type='object',
 class LocalExecution:
     terminal_evidence_kind = 'local_process'
     result_protocol = e.LOCAL_RESULT_PROTOCOL
+    supports_execution_timeout = True
 
     def __init__(self, config, *, frozen_interface=None):
         argv=config.get('run_argv')
@@ -103,13 +104,16 @@ class LocalExecution:
 
     def acceptance_metadata(self,payload,*,parent=None,new=False,change=None,command_options=None,_code_version=None,client_facts=None):
         options=command_options or {}; arguments=options.get('arguments',[])
-        if (set(options)-{'arguments','experiment_directory','source_script'} or not isinstance(arguments,list)
+        if (set(options)-{'arguments','experiment_directory','source_script','timeout_seconds'} or not isinstance(arguments,list)
                 or any(not isinstance(item,str) or '\0' in item for item in arguments)):
             raise ValueError('Local command arguments must be a list of strings without NUL bytes; use -- before script arguments.')
+        if 'timeout_seconds' in options and (type(options['timeout_seconds']) is not int or options['timeout_seconds']<=0):
+            raise ValueError('--timeout-seconds requires a positive integer.')
         metadata=dict(parent=dict(status='unknown',candidate_id=None,source='none'),change_intent=None,
             local_observation_version=1,
             command=[*self.config['run_argv'],payload.local_path,*arguments],script_index=len(self.config['run_argv']),cwd=self.config.get('cwd'),
             config_record=self.config)
+        if 'timeout_seconds' in options:metadata['timeout_seconds']=options['timeout_seconds']
         if parent is not None or change is not None:
             metadata['note']='Local execution ignores --parent-plan and --change-intent; no candidate parent or change semantics are declared.'
         if _code_version is not None:
@@ -325,6 +329,24 @@ class LocalExecution:
             artifact_directory(self.config,call_id).mkdir(parents=True)
         deadline=self._execution_deadline(accepted)
         if deadline is None:deadline=started+self.config['max_seconds']
+        # Dispatch owns one original cutoff. Preparation and approval waits do
+        # not consume the requested run interval, and recovery never dispatches
+        # or creates a replacement deadline for an existing process.
+        execution_deadline=None
+        if 'timeout_seconds' in accepted:
+            deadline=min(deadline,started+min(self.config['max_seconds'],accepted['timeout_seconds']))
+            from . import budget
+            stamp=budget.clock_stamp()
+            research=accepted.get('execution_research_deadline')
+            if research is not None:
+                if research['boot_id']!=stamp['boot_id']:
+                    raise e.IntegrityError('Original research deadline belongs to another boot')
+                deadline=min(deadline,time.monotonic()+research['at_boottime']-stamp['at_boottime'])
+            execution_deadline=dict(boot_id=stamp['boot_id'],
+                at_boottime=stamp['at_boottime']+max(0.,deadline-time.monotonic()))
+        def expired():
+            return (time.monotonic()>=deadline or execution_deadline is not None
+                and time.clock_gettime(time.CLOCK_BOOTTIME)>=execution_deadline['at_boottime'])
         from . import experiment_client
         storage_root = experiment_client.root_for_configuration(self.config, allow_standalone=True) or self.records.root
         limits = storage.configuration(self.config.get('storage_policy'))
@@ -335,7 +357,7 @@ class LocalExecution:
             from . import worker_execution_bridge
             command,cwd,finish=worker_execution_bridge.local_process_launch(self.config,accepted,command,cwd,
                 operation_context=storage.Deadline(max(.001,deadline-time.monotonic())))
-            if deadline is not None and time.monotonic()>=deadline:
+            if expired():
                 raise TimeoutError('Original reserved experiment deadline reached before launch')
             from . import shared_input_views
             with shared_input_views.popen_arguments(command) as (launch_command,pass_fds):
@@ -344,6 +366,7 @@ class LocalExecution:
             identity=None
             try:
                 identity=runtime.process_identity(process.pid,dict(path=str(directory/'accepted.json')))
+                if execution_deadline is not None:identity['execution_deadline']=execution_deadline
                 self.records.publish(call_id,'process.json',identity)
                 with selectors.DefaultSelector() as selector:
                     selector.register(process.stdout,selectors.EVENT_READ);selector.register(process.stderr,selectors.EVENT_READ)
@@ -365,8 +388,8 @@ class LocalExecution:
                                 break
                             except TimeoutError:
                                 break
-                        if log_limited or time.monotonic()>=deadline:
-                            deadline_reached=time.monotonic()>=deadline
+                        if log_limited or expired():
+                            deadline_reached=expired()
                             transport_complete=False
                             break
             except BaseException:
@@ -398,12 +421,16 @@ class LocalExecution:
             atomic_files._finish(err,0o400)
         self.records.publish(call_id,'terminal.json',dict(returncode=returncode,cleanup_confirmed=cleanup,
             transport_complete=transport_complete,wall_seconds=time.monotonic()-started,
+            **(dict(timeout_seconds=accepted['timeout_seconds']) if 'timeout_seconds' in accepted else {}),
             **(dict(storage_limit_reached=True) if log_limited else {}),
             **(dict(deadline_reached=True) if deadline_reached else {})))
         # Output publication can fail after the child and its writers stopped.
         # Retain those execution facts before invoking the output adapter.
         if finish is not None:finish(returncode,cleanup,transport_complete)
-        completion_context=storage.Deadline(max(.001,deadline-time.monotonic()))
+        # After confirmed cleanup, output retention needs its own finite IO
+        # window. An expired execution limit must not erase timeout evidence.
+        completion_context=storage.Deadline(min(65,e.collection_operation_seconds(self.config))
+            if deadline_reached and 'timeout_seconds' in accepted else max(.001,deadline-time.monotonic()))
         if 'code_version' not in accepted:
             try:
                 for stream in ('stdout.raw','stderr.raw'):
@@ -445,6 +472,9 @@ class LocalExecution:
             note='Original local command outcome; no domain metric or candidate qualification')
         error=e.local_process_error(process_terminal)
         if error is not None:original['public_error']=error
+        if 'timeout_seconds' in accepted:
+            original.update(timeout_seconds=accepted['timeout_seconds'],elapsed_seconds=terminal['wall_seconds'],
+                terminal_reason=error['code'] if error is not None else 'execution_completed')
         if accepted.get('local_observation_version')!=1:return original
         outputs=[];result=dict(status='not_requested',metrics=[],outputs=[])
         if ('entry' in accepted or 'code_version' in accepted
@@ -643,6 +673,7 @@ class LocalExecution:
         return dict(state=state,call_id=external_run_id,candidate_id=None,evaluation_key=None,metric=None,
             direction=None,wall_seconds=result.get('wall_seconds'),returncode=result.get('returncode'),
             result=self.public_result(result).get('result'),parent_candidate=None,
+            **{key:result[key] for key in ('timeout_seconds','terminal_reason','elapsed_seconds') if key in result},
             **(dict(public_error=result['public_error']) if result.get('public_error') is not None else {}))
 
     def cancel(self,external_run_id):
@@ -677,7 +708,8 @@ class LocalExecution:
 
     @staticmethod
     def public_result(result):
-        view={key:result[key] for key in ('call_id','status','note','returncode','wall_seconds','public_error') if key in result}
+        view={key:result[key] for key in ('call_id','status','note','returncode','wall_seconds','public_error',
+            'timeout_seconds','terminal_reason','elapsed_seconds') if key in result}
         if 'result' in result:
             original=result['result'];compact={key:value for key,value in original.items() if key not in {'metrics','outputs','candidates','diagnostics'}}
             # These are display projections. Exact declarations remain in the

@@ -4,6 +4,7 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -74,6 +75,39 @@ def test_launch_uses_only_bound_id_preserves_exec_projection_and_exact_code_expo
     assert request["deadline_epoch"] == 50.
     assert request["arguments"] == ["--x", "1"]
     assert all(kwargs["max_output_bytes"] == module.MAX_RESPONSE_BYTES for _, kwargs in transport.commands)
+
+
+@pytest.mark.parametrize("runner_mode", ["python", "shell"])
+@pytest.mark.parametrize("requested,research_seconds,expected", [(2, 20, 2), (20, 2, 2), (20, 20, 10)])
+def test_launch_keeps_earliest_original_dispatch_host_and_research_cutoffs(
+        tmp_path, monkeypatch, runner_mode, requested, research_seconds, expected):
+    boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    native_now = [100.]
+    monkeypatch.setattr(module.time, "time", lambda: 1000.)
+    original_clock = time.clock_gettime
+    monkeypatch.setattr(module.time, "clock_gettime",
+        lambda selected: native_now[0] if selected == time.CLOCK_BOOTTIME else original_clock(selected))
+    transport = FakeTransport([{"Id": CONTAINER, "State": {"Running": True}}, {"created": True},
+        (0, b"", b""), (0, b"", b""), _state()])
+    monkeypatch.setattr(module, "run_bounded", transport)
+    config = _config(max_seconds=10, runner_mode=runner_mode,
+        research_deadline=dict(boot_id=boot_id, at_boottime=100. + research_seconds),
+        collection_deadline=dict(boot_id=boot_id, at_boottime=140.))
+    backend = module.DockerBackend(config)
+    dispatch_cutoff = dict(boot_id=boot_id, at_boottime=100. + min(requested, 10))
+    # Time spent between admission and native preparation consumes this call's
+    # original allowance. The backend must not grant another relative timeout.
+    native_now[0] += .5
+    backend.launch("call-1", tmp_path, "entry.py", [], deadline_epoch=1000. + requested,
+        execution_deadline=dispatch_cutoff)
+    prepare_command = transport.commands[1][0]
+    request = next(json.loads(part) for part in prepare_command if part.startswith('{"call_id":'))
+    assert request["execution_deadline"] == dict(boot_id=boot_id, at_boottime=100. + expected)
+    assert config["max_seconds"] == backend.config["max_seconds"] == 10
+    if runner_mode == "shell":
+        settings = prepare_command[-2]
+        assert "execution_deadline_centiseconds=" + str((100 + expected) * 100) in settings
+        assert "deadline_centiseconds=" + str(int(request["deadline_epoch"] * 100)) in settings
 
 
 def test_duplicate_transfer_claim_never_copies_or_launches_again(tmp_path, monkeypatch):
