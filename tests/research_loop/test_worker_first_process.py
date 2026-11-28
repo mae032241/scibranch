@@ -123,6 +123,15 @@ if step in (1,3) or CORRECTION and step==5:
    exploration=True,predecessors=['w001.bridge'])]
  batch.write_text(json.dumps(purpose))
  if step==5:
+  advice=[row for row in task['parents'] if row.get('conclusion')=='inputs/parents/004/conclusion.json']
+  assert len(advice)==1,task['parents']
+  advice=advice[0]
+  assert advice['role']=='A' and advice['relation']=='consultation_advice',advice
+  requested=advice['decision_request']
+  assert requested['question'] in request['prompt']
+  assert requested['change_criterion'] in request['prompt']
+  (work/'work/received-correction.json').write_text(json.dumps(dict(
+   source=advice['conclusion'],decision_request=requested,question_in_prompt=True,criterion_in_prompt=True)))
   denied=[];available=None
   # The public refusal supplies selectors even when the compact task omits its catalog.
   for outside in ('999','1000'):
@@ -233,7 +242,9 @@ def test_real_protocol_bridge_keeps_same_w_declaration_across_consultation_and_f
     assert not (root/'jobs/005.json').exists()
 
 
-def test_real_protocol_bounded_correction_uses_only_the_source_w_runtime_combination(tmp_path,composed_registry):
+@pytest.mark.parametrize('worker_delivery_owner',[False,True])
+def test_real_protocol_bounded_correction_uses_only_the_source_w_runtime_combination(
+        tmp_path,composed_registry,worker_delivery_owner):
     public=tmp_path/'public';public.mkdir()
     objective=public/'objective.md';objective.write_text('Retain opaque originals and permit one explicitly bounded correction.')
     launcher=tmp_path/'native-protocol.py';launcher.write_text('CORRECTION=True\n'+LAUNCHER)
@@ -241,6 +252,7 @@ def test_real_protocol_bounded_correction_uses_only_the_source_w_runtime_combina
     controller.prepare(root,objective,public,[sys.executable,str(launcher)],native_backend='protocol',
         model='deterministic-protocol-fixture',reasoning_effort=None,service_tier=None,
         max_tokens=5000,max_seconds=180,max_steps=8,
+        delivery_review_policy=dict(worker_delivery_owner=worker_delivery_owner),
         node_budget_policy={role:dict(max_observed_tokens=1000,max_seconds=30) for role in 'HWAE'},
         execution_config=dict(executor='composed_execution:fixture',configuration=dict(synchronous=True)))
     command=[sys.executable,'-m','scidiscovery.research_loop.cli','run','--root',str(root)]
@@ -249,6 +261,28 @@ def test_real_protocol_bounded_correction_uses_only_the_source_w_runtime_combina
     result=json.loads(reply.stdout)
     assert result['reason']=='scientific_delivery_declined',result
     assert [c.read(root/'jobs'/f'{step:03d}.json')['role'] for step in range(1,7)]==['W','H','W','A','W','A']
+    from scidiscovery.research_loop import guidance
+    for step in (1,3,5):
+        worker=c.read(root/'jobs'/f'{step:03d}.json')
+        assert worker.get('worker_delivery_owner',False) is worker_delivery_owner
+        assert worker['native_role_instruction']==guidance.role_instruction(worker)
+        stage=c.read(c.workspace(root,step)/'science-task.json')['stage_response']
+        if worker_delivery_owner:
+            assert 'final A' not in worker['native_role_instruction']+stage
+            assert 'self-contained' in worker['native_role_instruction']
+        else:
+            assert 'final A' in worker['native_role_instruction']+stage
+    for step in (4,6):
+        assessor=c.read(root/'jobs'/f'{step:03d}.json')
+        assert assessor['native_role_instruction']==guidance.DEFAULT['A']
+        assert assessor['evidence_return']['kind']=='delivery_review'
+    first_review=c.read(execution.origin(root,4)/'science-output.json')
+    returned=c.read(c.workspace(root,5)/'work/received-correction.json')
+    assert first_review['next_action']=='continue_w'
+    assert returned['source']=='inputs/parents/004/conclusion.json'
+    assert returned['decision_request']==first_review['decision_request']
+    assert returned['question_in_prompt'] and returned['criterion_in_prompt']
+    assert c.read(execution.origin(root,6)/'science-output.json')['next_action']=='finish'
     job=c.read(root/'jobs/005.json')
     assert job['evidence_return']['kind']=='delivery_correction'
     assert job['evidence_return']['corrections_used']==1

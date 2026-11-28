@@ -113,6 +113,15 @@ def test_delivery_review_declaration_requires_a_policy_table(tmp_path, policy):
         research_config.from_document(document, base=tmp_path)
 
 
+@pytest.mark.parametrize('value', ['1', '"true"', '[]'])
+def test_delivery_rework_enabled_requires_boolean(tmp_path, value):
+    path = declaration(tmp_path,
+        '\n[policies.delivery_review]\nrework_enabled = ' + value + '\n')
+    with pytest.raises(ValueError, match='delivery review policy'):
+        research_config.prepare(path)
+    assert not (tmp_path / 'instance').exists()
+
+
 @pytest.mark.parametrize('change', ['partial', 'invalid', 'null'])
 def test_frozen_delivery_review_settings_require_complete_valid_policy(tmp_path, change):
     settings = research_config.prepare(declaration(tmp_path,
@@ -157,6 +166,85 @@ def test_delivery_rework_selection_is_fixed_for_existing_instance(tmp_path, init
     with pytest.raises(ValueError, match='rework_enabled is immutable'):
         research_config.validate_update(root, document)
     assert (root / 'settings.json').read_bytes() == original
+
+
+@pytest.mark.parametrize('rework', [False, True])
+@pytest.mark.parametrize('owner', [False, True])
+def test_worker_delivery_owner_and_rework_are_independent_opt_ins(tmp_path, rework, owner):
+    from scidiscovery.research_loop import guidance
+    path = declaration(tmp_path, '\n[policies.delivery_review]\n'
+        'rework_enabled = ' + str(rework).lower() + '\n'
+        'worker_delivery_owner = ' + str(owner).lower() + '\n')
+    settings = research_config.prepare(path)
+    root = tmp_path / 'instance'
+    assert settings['delivery_review_policy']['rework_enabled'] is rework
+    assert settings['delivery_review_policy']['worker_delivery_owner'] is owner
+    assert settings['role_guidance']['W'] == guidance.role_instruction(
+        dict(role='W', worker_delivery_owner=owner))
+    for role in 'HAE':
+        assert settings['role_guidance'][role] == guidance.ADVISORY_WORKER_FIRST[role]
+    assert research_config.to_document(root)['policies']['delivery_review'] == settings['delivery_review_policy']
+    job = c.build_job(root, 1, 'W', [])
+    assert ('delivery_review_state' in job) is rework
+    assert job.get('worker_delivery_owner', False) is owner
+
+
+def test_worker_delivery_owner_alone_keeps_rework_disabled(tmp_path):
+    settings = research_config.prepare(declaration(tmp_path,
+        '\n[policies.delivery_review]\nworker_delivery_owner = true\n'))
+    assert settings['delivery_review_policy']['rework_enabled'] is False
+    job = c.build_job(tmp_path / 'instance', 1, 'W', [])
+    assert job['worker_delivery_owner'] is True
+    assert 'delivery_review_state' not in job
+
+
+@pytest.mark.parametrize('value', ['1', '"true"', '[]'])
+def test_worker_delivery_owner_requires_boolean(tmp_path, value):
+    path = declaration(tmp_path,
+        '\n[policies.delivery_review]\nworker_delivery_owner = ' + value + '\n')
+    with pytest.raises(ValueError, match='delivery review policy'):
+        research_config.prepare(path)
+    assert not (tmp_path / 'instance').exists()
+
+
+def test_worker_delivery_owner_revision_roundtrip_preserves_old_jobs(tmp_path):
+    from scidiscovery.research_loop import configuration_updates, guidance
+    from test_history_handoff import finish
+    research_config.prepare(declaration(tmp_path))
+    root = tmp_path / 'instance'
+    first, _, _ = finish(root, 1, 'W', [])
+    original = (root / 'jobs/001.json').read_bytes()
+    document = research_config.to_document(root)
+    document['policies']['delivery_review'] = dict(worker_delivery_owner=True)
+    configuration_updates.submit(root, document, expected_revision=0)
+    second, _, _ = finish(root, 2, 'W', [1])
+    selected = configuration_updates.for_job(root, second)
+    owner_text = guidance.role_instruction(dict(role='W', worker_delivery_owner=True))
+    assert selected['role_guidance']['W'] == second['native_role_instruction'] == owner_text
+    assert selected['delivery_review_policy']['rework_enabled'] is False
+    document = research_config.to_document(root, selected)
+    document['policies']['delivery_review']['worker_delivery_owner'] = False
+    configuration_updates.submit(root, document, expected_revision=1)
+    third = c.build_job(root, 3, 'W', [2])
+    restored = configuration_updates.for_job(root, third)
+    assert restored['role_guidance']['W'] == third['native_role_instruction'] == guidance.ADVISORY_WORKER_FIRST['W']
+    assert configuration_updates.for_job(root, second)['role_guidance']['W'] == owner_text
+    assert (root / 'jobs/001.json').read_bytes() == original
+    assert 'worker_delivery_owner' not in first
+    assert not any('delivery_review_state' in job for job in (first, second, third))
+
+
+def test_worker_delivery_owner_preserves_custom_worker_guidance(tmp_path):
+    from scidiscovery.research_loop import guidance
+    options = research_config.load(declaration(tmp_path))
+    custom = dict(guidance.ADVISORY_WORKER_FIRST, W='Explicit custom Worker instructions.')
+    settings = research_config.prepare(**dict(options, role_guidance=custom,
+        delivery_review_policy=dict(worker_delivery_owner=True)))
+    assert settings['role_guidance'] == custom
+    root = tmp_path / 'instance'
+    document = research_config.to_document(root)
+    document['policies']['delivery_review']['worker_delivery_owner'] = False
+    assert research_config.validate_update(root, document)['role_guidance'] == custom
 
 
 @pytest.mark.parametrize('seconds,expected', [(120, 15), (3600, 450), (7200, 900),

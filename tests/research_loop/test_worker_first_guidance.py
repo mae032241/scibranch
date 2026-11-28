@@ -574,6 +574,105 @@ def test_ordinary_worker_freezes_conditional_baseline_preservation_guidance(tmp_
     assert 'Ask final A for whole-package delivery assessment' in instruction
 
 
+def test_worker_delivery_owner_changes_only_worker_default_and_preserves_consultation():
+    assert guidance.policy(guidance.WORKER_DELIVERY_OWNER)==guidance.WORKER_DELIVERY_OWNER
+    for role in ('H','A','E'):
+        assert guidance.role_instruction(dict(role=role,worker_delivery_owner=True))==guidance.DEFAULT[role]
+    text=guidance.role_instruction(dict(role='W',worker_delivery_owner=True))
+    assert 'W owns the final deliverable' in text
+    assert 'self-contained' in text and 'originals that reproduce key claims' in text
+    assert 'registered candidate' in text
+    assert 'If none is deliverable, report why.' in text
+    assert 'uncertainty and limits' in text
+    assert len(text.encode())<len(guidance.DEFAULT['W'].encode())
+    assert 'A for scoped advice' in text
+    assert 'final A' not in text
+    assert guidance.role_instruction(dict(role='W'))==guidance.DEFAULT['W']
+
+
+@pytest.mark.parametrize('backend_name,transport',[('codex','developer'),('pi','prompt')])
+@pytest.mark.parametrize('context',['fresh','new_context','same_session','work_repair','output_repair'])
+def test_worker_delivery_owner_keeps_one_delivery_contract_on_reconnect(backend_name,transport,context):
+    from scidiscovery.research_loop import native
+    job=dict(role='W',step=3,research_strategy_version=3,advisory_scope_version=1,
+        worker_continuity_version=2,worker_delivery_owner=True,
+        native_role_instruction=guidance.WORKER_DELIVERY_OWNER['W'])
+    task=c.response_instructions(job)
+    intent={}
+    if context=='new_context':intent['context_mode']='new_context'
+    elif context!='fresh':
+        intent.update(context_mode='same_session',session=dict(thread_id='retained'))
+        if context in {'work_repair','output_repair'}:
+            intent[context]=dict(code='retained_gap',diagnostic='Preserve exact original evidence.')
+    prompt,instruction,schema=native.render_scientific_request(job,task,intent,
+        backend_name=backend_name,instruction_transport=transport,
+        requester_job=job if context not in {'fresh','new_context'} else None,
+        resume_session_accepted=context not in {'fresh','new_context'},
+        response_rules_delivered=True)
+    # Prompt transports already compose the instruction into the outgoing text.
+    wire=prompt if transport=='prompt' else prompt+'\n'+(instruction or '')
+    assert 'final A' not in wire
+    assert 'whole-package delivery readiness' not in wire
+    assert 'decision=submit your final deliverable.' in task['stage_response']
+    assert 'registered, self-contained' in task['stage_response']
+    assert 'reproduce key claims' in task['stage_response']
+    assert 'if none is deliverable, report why.' in task['stage_response']
+    control=c.response_instructions(dict(job,worker_delivery_owner=False))['stage_response']
+    assert len(task['stage_response'].encode())<len(control.encode())
+    assert 'review=scoped A advice' in task['stage_response']
+    assert 'worker_delivery_owner' not in schema['properties']
+    assert len(wire.encode())<=c.MAX_FIXED_RESPONSE_BYTES
+
+
+@pytest.mark.parametrize('custom',[False,True])
+def test_worker_delivery_owner_freezes_job_and_custom_guidance(tmp_path,monkeypatch,custom):
+    from scidiscovery.research_loop import accepted_budget,controller
+    public=tmp_path/'public';public.mkdir()
+    objective=public/'objective';objective.write_text('Produce a supported reusable scientific result.')
+    root=tmp_path/'instance'
+    advice=dict(guidance.DEFAULT,W='Custom scientific worker guidance.') if custom else None
+    controller.prepare(root,objective,public,['fake'],max_tokens=100000,max_seconds=3600,max_steps=8,
+        model='fake',reasoning_effort='high',search_policy=None,role_guidance=advice,
+        delivery_review_policy=dict(worker_delivery_owner=True))
+    job=c.build_job(root,1,'W',[])
+    assert job['worker_delivery_owner'] is True
+    assert job['native_role_instruction']==(advice['W'] if custom else guidance.WORKER_DELIVERY_OWNER['W'])
+    settings=c.settings(root);head=accepted_budget.read(root);work=c.workspace(root,1)
+    c.load_validated_input_facts(root,work,job,base=settings,policy=settings,head=head)
+    for value in ('missing',False,None,1):
+        changed=dict(job)
+        if value=='missing':changed.pop('worker_delivery_owner')
+        else:changed['worker_delivery_owner']=value
+        with pytest.raises(ValueError,match='delivery owner differs from its frozen configuration'):
+            c.load_validated_input_facts(root,work,changed,base=settings,policy=settings,head=head)
+    paths=(root/'jobs/001.json',c.workspace(root,1)/'science-task.json')
+    frozen={path:path.read_bytes() for path in paths}
+    monkeypatch.setitem(guidance.WORKER_DELIVERY_OWNER,'W','Changed future instructions.')
+    assert c.build_job(root,1,'W',[])==job
+    assert all(path.read_bytes()==value for path,value in frozen.items())
+
+
+def test_worker_delivery_owner_keeps_background_review_and_exact_repair_criteria():
+    from scidiscovery.research_loop import delivery_review,native
+    review=dict(role='A',step=2,research_strategy_version=3,advisory_scope_version=1,
+        evidence_return=delivery_review.make('delivery_review',1,0))
+    owner=dict(review,worker_delivery_owner=True)
+    assert guidance.role_contract(owner)==guidance.role_contract(review)
+    assert c.response_options(owner)==c.response_options(review)
+    request=dict(decision='candidate',question='Check the retained counterexample.',
+        change_criterion='Pass the exact original acceptance condition.')
+    for render in (guidance.resume_research,guidance.delivery_correction):
+        text=render(2,request,'Preserve retained evidence.',worker_delivery_owner=True)
+        assert 'final A' not in text
+        assert 'inputs/parents/002/conclusion.json' in text
+        assert request['question'] in text and request['change_criterion'] in text
+        assert 'final A' in render(2,request,'Preserve retained evidence.')
+    advice=dict(relation='consultation_advice',next_action='resume_research')
+    text=native._delivery_return_advice(dict(role='W',worker_delivery_owner=True),advice)['repair_guidance']
+    assert 'final A' not in text and 'registered self-contained result' in text
+    assert 'or report why none is deliverable' in text
+
+
 @pytest.mark.parametrize('backend_name,transport',[('codex','developer'),('pi','prompt')])
 def test_worker_request_renders_comparable_targets_and_discriminating_evidence(tmp_path,backend_name,transport):
     from scidiscovery.research_loop import native

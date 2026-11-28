@@ -290,15 +290,6 @@ def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str],
     if resource_policy is not None and (authority_policy is None or frozen_execution is None):
         raise ValueError('Execution resources require explicit authority and registered host execution')
     observer = history.observer_config(history_observer) if history_observer is not None else None
-    if role_guidance is _DEFAULT_ROLE_GUIDANCE:
-        if _existing_settings is not None:
-            role_guidance = _existing_settings.get('role_guidance')
-        else:
-            role_guidance = guidance.ADVISORY_WORKER_FIRST
-    literal_guidance = role_guidance
-    advice = guidance.policy(literal_guidance) if literal_guidance is not None else None
-    search_limits = search.policy(search_policy) if search_policy is not None else None
-    correction_limits = correction.policy(correction_policy) if correction_policy is not None else None
     from . import delivery_review
     review_limits = (delivery_review.policy(delivery_review_policy)
         if delivery_review_policy is not None else None)
@@ -306,6 +297,20 @@ def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str],
             and (review_limits or {}).get('rework_enabled', False)
                 != (_existing_settings.get('delivery_review_policy') or {}).get('rework_enabled', False)):
         raise ValueError('delivery review rework_enabled is immutable for an existing instance')
+    if role_guidance is _DEFAULT_ROLE_GUIDANCE:
+        if _existing_settings is not None:
+            role_guidance = _existing_settings.get('role_guidance')
+        else:
+            role_guidance = guidance.ADVISORY_WORKER_FIRST
+    literal_guidance = role_guidance
+    advice = guidance.policy(literal_guidance) if literal_guidance is not None else None
+    if advice is not None:
+        owner_guidance = guidance.role_instruction(dict(role='W', worker_delivery_owner=True))
+        if advice.get('W') in (guidance.ADVISORY_WORKER_FIRST['W'], owner_guidance):
+            advice = dict(advice, W=guidance.role_instruction(dict(role='W',
+                worker_delivery_owner=(review_limits or {}).get('worker_delivery_owner') is True)))
+    search_limits = search.policy(search_policy) if search_policy is not None else None
+    correction_limits = correction.policy(correction_policy) if correction_policy is not None else None
     if correction_limits is not None and search_limits is None:
         raise ValueError('Correction requires the frozen search policy')
     node_limits = budget.node_policy(node_budget_policy) if node_budget_policy is not None else None
@@ -1118,13 +1123,15 @@ def _route(root, step, role, result, job, current_h, current_w, *, audit_unavail
                 if result['next_action']=='resume_research':
                     return Route(role='W',parents=parents,
                         instruction=guidance.resume_research(step,result['decision_request'],instruction,
-                            include_request=job.get('worker_continuity_version')!=2),
+                            include_request=job.get('worker_continuity_version')!=2,
+                            worker_delivery_owner=job.get('worker_delivery_owner') is True),
                         current_h=current_h,current_w=current_w)
                 if bound['corrections_used']!=0:
                     raise ValueError('Delivery correction allowance is consumed')
                 return Route(role='W',parents=parents,
                     instruction=guidance.delivery_correction(step,result['decision_request'],instruction,
-                        include_request=job.get('worker_continuity_version')!=2),
+                        include_request=job.get('worker_continuity_version')!=2,
+                        worker_delivery_owner=job.get('worker_delivery_owner') is True),
                     evidence_return=delivery_review.make('delivery_correction',step,1),
                     current_h=current_h,current_w=current_w)
             return Route(role=None,current_h=current_h,current_w=current_w)

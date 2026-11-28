@@ -581,7 +581,7 @@ def validate_update(root, document, *, base=None):
         if key in original:
             settings[key] = copy.deepcopy(original[key])
     # Preserve historical options which have no public declaration field.
-    for key in ('role_guidance', 'node_budget_mode', 'handoff_authority_version',
+    for key in ('node_budget_mode', 'handoff_authority_version',
                 'lineage_projection_version', 'selection_protocol', 'live_feedback_version',
                 'experiment_interface_version', 'managed_admission_version', 'worker_view_version',
                 'research_strategy_version'):

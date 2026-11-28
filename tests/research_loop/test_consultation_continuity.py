@@ -142,9 +142,11 @@ def test_delivery_route_inlines_request_only_for_historical_a(tmp_path,monkeypat
     calls=[]
     function='resume_research' if action=='resume_research' else 'delivery_correction'
     original=getattr(guidance,function)
-    def record(step,selected,instruction,*,include_request=True):
+    def record(step,selected,instruction,*,include_request=True,worker_delivery_owner=False):
+        assert worker_delivery_owner is False
         calls.append((step,selected,instruction,include_request))
-        return original(step,selected,instruction,include_request=include_request)
+        return original(step,selected,instruction,include_request=include_request,
+            worker_delivery_owner=worker_delivery_owner)
     monkeypatch.setattr(guidance,function,record)
     route=controller._route(tmp_path,4,'A',result,advisor,None,3)
     assert route.role=='W'

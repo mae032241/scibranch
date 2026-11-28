@@ -461,14 +461,19 @@ def response_instructions(job):
         fields['stage_response']=(STAGE_INTENT_HEADER
             +'continue=keep working; handoff=new W from research_memory; revise_h=ask H; review=scoped A advice; '
             +('extract=ask E; ' if ordinary_research else '')
-            +'decision=final A before delivery. '
+            +('decision=submit your final deliverable. ' if job.get('worker_delivery_owner') is True
+                else 'decision=final A before delivery. ')
             +('revise_h/review/extract' if ordinary_research else 'revise_h/review')
             +' require a nonblank consultation_question. Replies return as advice.\n'
             +IMPLEMENTATION_REUSE+'\n'+RESEARCH_MEMORY_RULE+'\n'
             'Continuation context: '+(context if isinstance(context,str) else json.dumps(context,ensure_ascii=False,separators=(',',':'))
                 if job.get('worker_fragment_policy') else 'unavailable')
             +'.'
-            +(' For whole-package delivery readiness, use decision even with unresolved concerns. Nominate the '
+            +(' For decision, name the registered, self-contained candidate and intended use; cite exact originals, '
+                'comparisons, conditions and metric computation to reproduce key claims. State gaps and limits; '
+                'if none is deliverable, report why. Put scoped advice questions in consultation_question.'
+                if ordinary_research and job.get('worker_delivery_owner') is True else
+                ' For whole-package delivery readiness, use decision even with unresolved concerns. Nominate the '
                 'preferred candidate and intended use; give decisive comparisons with conditions and metrics. In '
                 'scientific_result and limitations, cite open concerns with exact evidence and what would change your next step. '
                 'For scoped advice, put the concrete gap in consultation_question.' if ordinary_research else ''))
@@ -509,8 +514,10 @@ def response_instructions(job):
         fields['stage_response']=(STAGE_INTENT_HEADER
             +'  continue: you keep working on this same correction.\n'
             '  handoff: a new W context takes over this exact gap.\n'
-            '  decision: return to the final A for its one reassessment.\n'
-            'Address only the requesting A\'s decision_request with one bounded focused check and report against its exact criterion; '
+            +('  decision: submit the corrected deliverable and exact evidence.\n'
+                if job.get('worker_delivery_owner') is True else
+                '  decision: return to the final A for its one reassessment.\n')
+            +'Address only the requesting A\'s decision_request with one bounded focused check and report against its exact criterion; '
             'you choose methods within the existing authorisation. '
             'No H/A/E consultation or new search: leave search_plan null or omitted.\n'
             'implementation_selection: null keeps the current inputs, [] clears them, and a list of IDs selects those.')
@@ -3043,6 +3050,10 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
     strategy=retained if retained is not None else policy
     job['research_strategy_version']=strategy['research_strategy_version']
     job['advisory_scope_version']=strategy['advisory_scope_version']
+    # Old jobs keep their absent marker and exact frozen text on rebuild.
+    if (retained.get('worker_delivery_owner') is True if retained is not None
+            else (policy.get('delivery_review_policy') or {}).get('worker_delivery_owner') is True):
+        job['worker_delivery_owner']=True
     if retained is not None:
         if 'worker_continuity_version' in retained:
             job['worker_continuity_version']=retained['worker_continuity_version']
@@ -3056,7 +3067,7 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
     from . import guidance
     job['native_role_instruction'] = (retained['native_role_instruction'] if retained is not None
                                       else advice if advice is not None else
-                                      guidance.ADVISORY_WORKER_FIRST[role])
+                                      guidance.role_instruction(job))
     if audit_projection_version == 1:
         job['audit_projection_version'] = 1
     job['selection_protocol'] = selection_protocol
@@ -3590,6 +3601,10 @@ def load_validated_input_facts(root,work,job,*,base,policy,head,sources=None):
             prefix=accepted_prefix.for_job(job))
     delivery_review.validate_parent(job,sources)
     delivery_review.validate_state_parent(job,sources=sources,selected=policy.get('delivery_review_policy'))
+    owner_enabled=(policy.get('delivery_review_policy') or {}).get('worker_delivery_owner') is True
+    if (('worker_delivery_owner' in job) != owner_enabled
+            or owner_enabled and job['worker_delivery_owner'] is not True):
+        raise ValueError('Worker delivery owner differs from its frozen configuration policy')
     inputs=qualification.input_facts(root,job,base=base,head=head,sources=sources,
         review_binding=review_binding)
     document=qualification.validate_inputs_from_facts(root,job,facts=inputs)

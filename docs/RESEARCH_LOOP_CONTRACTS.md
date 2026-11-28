@@ -286,6 +286,8 @@ metrics require verified identities and comparable evaluation conditions.
 
 Set `policies.delivery_review.rework_enabled = true` to enable the optional rework gate. With the gate enabled, when the remaining research time falls below the larger of 900 seconds and 15% of the total research time by default, the assessor can only deliver an exact candidate or finish. The same limit on available actions applies once the research chain has used its allowance of ordinary research returns (two `resume_research` decisions by default).
 
+An independent opt-in setting, `policies.delivery_review.worker_delivery_owner = true`, asks W to submit a registered, self-contained deliverable and the retained evidence needed to reproduce its key claims. W may consult H/A/E. The controller still routes the submission to an independent assessor with the review actions authorized for that task. Both options default to off.
+
 A negative result
 applies to the variant and conditions actually tested; feasible worthwhile
 material work remaining within the original budget and permissions calls for

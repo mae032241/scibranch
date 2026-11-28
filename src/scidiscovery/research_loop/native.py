@@ -518,8 +518,9 @@ def _delivery_return_advice(job, advice):
     if (job.get('role')!='W' or advice.get('relation')!='consultation_advice'
             or advice.get('next_action')!='resume_research'):
         return advice
-    from .guidance import DELIVERY_RETURN_REPAIR
-    return dict(advice,repair_guidance=DELIVERY_RETURN_REPAIR)
+    from .guidance import DELIVERY_RETURN_REPAIR, WORKER_DELIVERY_OWNER_RETURN_REPAIR
+    return dict(advice,repair_guidance=(WORKER_DELIVERY_OWNER_RETURN_REPAIR
+        if job.get('worker_delivery_owner') is True else DELIVERY_RETURN_REPAIR))
 
 
 def _empty_delivery_catalogue_view(job, task):
@@ -592,7 +593,8 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
         brief=dict(brief,parents=[_delivery_return_advice(job,row) for row in brief['parents']])
     schema=c.result_schema(job['role'],job.get('handoff_protocol',c.HANDOFF_PROTOCOL),
         'selection' in job,**c.response_options(job,author_closeout=bool(author)))
-    instruction=job.get('native_role_instruction',ROLE_INSTRUCTIONS[job['role']])
+    from .guidance import role_instruction
+    instruction=job.get('native_role_instruction',role_instruction(job))
     codex_thread=backend_name=='codex' and instruction_transport=='developer'
     author_base=False
     if author:

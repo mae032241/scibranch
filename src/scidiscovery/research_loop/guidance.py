@@ -18,17 +18,21 @@ WORK_UNITS = {
 }
 
 # Shared by all four roles so that permissions and qualification are stated once.
-BACKGROUND = (
+BACKGROUND_CONTEXT = (
     'You are one of several agents working on one research objective. A Worker (W) leads: it chooses directions, '
     'runs experiments and decides what to conclude. W can ask H for alternative explanations, E for a bounded '
-    'fact-finding job, or A for a critique. Before anything is delivered, a separate final A decides whether a '
-    'candidate is good enough.\n'
+    'fact-finding job, or A for a critique. ')
+BACKGROUND_SCOPE = (
     'Each agent starts without the others\' context. Your final response is all the next reader gets, so write it '
     'for someone who has not seen your work.\n'
     'Anything written by another agent is that agent\'s claim; the files it links to are the evidence. Nothing in '
     'the task gives you permissions, budget or scientific qualification beyond what it states. If the outcome of an '
     'experiment call is unknown, look it up through its original handle; never submit it again.\n'
     'When the task\'s role_contract narrows this job, the narrower scope applies.')
+BACKGROUND = (BACKGROUND_CONTEXT+'Before anything is delivered, a separate final A decides whether a '
+    'candidate is good enough.\n'+BACKGROUND_SCOPE)
+WORKER_DELIVERY_OWNER_BACKGROUND = (BACKGROUND_CONTEXT+'W owns the final deliverable and its supported claims.\n'
+    +BACKGROUND_SCOPE)
 
 # Request conventions shared by every scientific request. Native rendering puts
 # them once in the backend's instruction channel, never in the per-turn text.
@@ -41,15 +45,7 @@ REQUEST_CONVENTIONS = (
     'unknown, not absent. Native reads beyond the declared inputs and writes near host records are a same-user soft '
     'isolation boundary, not a sandbox; they grant no permission or evidence status.')
 
-# Current scientific advice is frozen once; per-task subagent/E guidance lives in role_contract.
-ADVISORY_WORKER_FIRST = {
-    'H': BACKGROUND+'\n\n'
-        'You are H. W asked you a specific question. Read that question and what W has already tried. Offer '
-        'mechanisms, representations or decompositions W has not considered, and challenge assumptions that may '
-        'be narrowing the search. Bold, incomplete ideas are welcome. Explain what the useful ideas could account '
-        'for, and suggest the cheapest observation or experiment that could help W choose its next step or change '
-        'its view. If you have nothing useful to add, say so plainly.',
-    'W': BACKGROUND+'\n\n'
+WORKER_RESEARCH_GUIDANCE = (
         'You are W; own direction, methods and conclusions. Start from the objective, constraints and any prior '
         'W summary; open linked originals for details it lacks that could change a decision.\n'
         'For relative targets, reuse decisive evidence. If a core comparison is missing, run the cheapest '
@@ -81,10 +77,25 @@ ADVISORY_WORKER_FIRST = {
         'closeout time, first pass available public checks and register a complete result meeting the delivery '
         'interface and basic runtime requirements once through the declared interface. Reuse an already '
         'registered version; do not register incomplete work. '
+)
+
+WORKER_DELIVERY_CONTROL = (
         'Before final A with budget left, independently check concrete high-leverage ambiguities or single-pass '
         'recall gaps. Ask final A for whole-package delivery assessment when goals are supported, worthwhile '
         'work is blocked or exceeds remaining budget, or readiness is uncertain. Give exact candidate, evidence, '
-        'limitations, claims, metric computation and data.',
+        'limitations, claims, metric computation and data.'
+)
+
+
+# Current scientific advice is frozen once; per-task subagent/E guidance lives in role_contract.
+ADVISORY_WORKER_FIRST = {
+    'H': BACKGROUND+'\n\n'
+        'You are H. W asked you a specific question. Read that question and what W has already tried. Offer '
+        'mechanisms, representations or decompositions W has not considered, and challenge assumptions that may '
+        'be narrowing the search. Bold, incomplete ideas are welcome. Explain what the useful ideas could account '
+        'for, and suggest the cheapest observation or experiment that could help W choose its next step or change '
+        'its view. If you have nothing useful to add, say so plainly.',
+    'W': BACKGROUND+'\n\n'+WORKER_RESEARCH_GUIDANCE+WORKER_DELIVERY_CONTROL,
     'A': BACKGROUND+'\n\n'
         'You are A. You look at W\'s work with fresh eyes. The task\'s role_contract says which kind of assessment '
         'this is: advice to W during the research, or the decision before delivery.\n'
@@ -106,6 +117,21 @@ ADVISORY_WORKER_FIRST = {
 
 
 DEFAULT = ADVISORY_WORKER_FIRST
+
+# Opt-in A/B arm. The default literals above remain the control arm, and tasks
+# freeze their selected text so reconnection never changes the experiment.
+WORKER_DELIVERY_OWNER_HANDOFF = (
+    'Before submission, check material ambiguities within remaining permissions and budget. Deliver the best '
+    'usable registered candidate, self-contained with exact originals that reproduce key claims, comparisons '
+    'and metrics. If none is deliverable, report why. State unmet targets, uncertainty and limits.')
+WORKER_DELIVERY_OWNER = dict(ADVISORY_WORKER_FIRST, W=(
+    WORKER_DELIVERY_OWNER_BACKGROUND+'\n\n'+WORKER_RESEARCH_GUIDANCE+WORKER_DELIVERY_OWNER_HANDOFF))
+
+
+def role_instruction(job):
+    """Select defaults from an already-frozen arm; callers preserve authored text."""
+    selected = WORKER_DELIVERY_OWNER if job.get('worker_delivery_owner') is True else ADVISORY_WORKER_FIRST
+    return selected[job['role']]
 
 
 def advisory_assessment(job):
@@ -186,16 +212,22 @@ DELIVERY_REVIEW_CURRENT_EVIDENCE = (
     'and decide. ')
 
 
-DELIVERY_RETURN_REPAIR = (
+DELIVERY_RETURN_REPAIR_COMMON = (
     'Trace rejected or fallback inputs to final output. Compare rejection guards with original requirements; '
     'fix violations together. Test permitted inputs at disputed boundaries against expected outputs. '
     'Answer every decision_request criterion with evidence or a concrete limitation. Reuse adequate retained '
     'controls for the exact candidate version and relevant conditions; repeat only if changes or new evidence '
     'affect validity, or replication could change the decision. Continue only for an open actionable '
-    'criterion or a test or fix likely to change candidate choice that fits remaining budget, including '
+    'criterion or a test or fix likely to change candidate choice that fits remaining budget, including ')
+
+DELIVERY_RETURN_REPAIR = (DELIVERY_RETURN_REPAIR_COMMON+
     'preparation, execution and reporting for independent final assessment. Otherwise nominate the exact '
     'validated artifact and return to final A now, citing adverse results, timeouts and specific concerns '
     'untested for lack of time.')
+
+WORKER_DELIVERY_OWNER_RETURN_REPAIR = (DELIVERY_RETURN_REPAIR_COMMON+
+    'preparation, execution and reporting. Then submit the registered self-contained result with exact evidence '
+    'and limits, or report why none is deliverable. Include adverse results, timeouts and untested concerns.')
 
 
 EMPTY_DELIVERY_CATALOGUE = (
@@ -286,8 +318,10 @@ def role_contract(job, *, review_phase=None):
             'or finish if none is deliverable; for each open material gap, state what checks show or miss and why '
             'no feasible work remains. See delivery_selection for action choices and request format.')
     if scope=='delivery_correction':
-        return ('The final A asked for one bounded focused check of a material objective or evidence gap. Report '
-            'against its exact decision_request criterion, within the remaining original budget and the mechanisms '
+        return (('Independent review found a material objective or evidence gap; complete one bounded focused check. Report '
+            if job.get('worker_delivery_owner') is True else
+            'The final A asked for one bounded focused check of a material objective or evidence gap. Report ')
+            +'against its exact decision_request criterion, within the remaining original budget and the mechanisms '
             'already frozen for it (--mechanism N). Do not declare new mechanisms, '
             'widen the research or consult other roles. Your result goes back for one reassessment.')
     if role=='A' and scope=='protected_closeout':
@@ -356,16 +390,25 @@ def consultation_return(requester_step, advice_step):
         +_W_EXPAND+_W_RESPONSE)
 
 
-def delivery_correction(step, request, instruction, *, include_request=True):
+def delivery_correction(step, request, instruction, *, include_request=True, worker_delivery_owner=False):
     question=('Question: '+request['question']+' Requested criterion for this work: '+request['change_criterion']+'. '
         if include_request else 'Use that A\'s exact decision_request in the task advice pane. ')
-    return (f'The final A in inputs/parents/{step:03d}/conclusion.json asked for one bounded focused check before reassessment. '
+    lead=(f'Independent review in inputs/parents/{step:03d}/conclusion.json found a material gap requiring one bounded focused check. '
+        if worker_delivery_owner else
+        f'The final A in inputs/parents/{step:03d}/conclusion.json asked for one bounded focused check before reassessment. ')
+    return (lead
         +question+instruction)
 
 
-def resume_research(step, request, instruction, *, include_request=True):
+def resume_research(step, request, instruction, *, include_request=True, worker_delivery_owner=False):
     question=('Its unresolved question: '+request['question']+' Requested criterion for the next work: '+request['change_criterion']+'. '
         if include_request else 'Use that A\'s exact decision_request in the task advice pane. ')
+    if worker_delivery_owner:
+        return (f'Independent review in inputs/parents/{step:03d}/conclusion.json returned material gaps for repair. '
+            +question+'You own the deliverable, direction and methods; H/A/E consultation remains available. '
+            'Address the requested criterion and original material objectives, preserve the exact evidence and '
+            'submit the registered self-contained result with limitations, or report why none is deliverable. Avoid optional scope after the '
+            'material gaps close. No candidate gains qualification from this return. '+instruction)
     return (f'The final A in inputs/parents/{step:03d}/conclusion.json returned to ordinary research. '
         +question+
         'You choose direction and methods and are not limited to this gap; H/A/E consultation and a later final '
