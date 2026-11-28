@@ -492,6 +492,7 @@ def response_instructions(job):
         fields['delivery_selection']=('deliver accepts one exact existing candidate: give candidate_recommendation as its ID string and your rationale. '
             'Only deliver authorises that exact candidate. '
             'finish declines every candidate: give no recommendation and state the limits truthfully. '
+            'For pure confirmation unlikely to change candidate selection, delivery or a key conclusion, record the limitation and decide. '
             'When worthwhile material work remains within the original remaining budget and permissions, prefer resume_research. '
             'Use it when multiple actionable gaps remain, confirming a suspicion would require repair or implementation work, '
             'or a gap requires iterative investigation, a new mechanism, or consultation. '

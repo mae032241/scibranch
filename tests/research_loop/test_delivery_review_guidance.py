@@ -266,6 +266,8 @@ def test_advisory_candidate_audit_is_conditional_advice_with_ordinary_consultati
             'feasible discriminating checks and uncovered scopes together in scientific_result'):
         assert item in task['role_contract']
     assert 'For direction diagnosis, suggest at most one' in task['role_contract']
+    assert 'identify the disputed assumptions and observations with different expected outcomes' in task['role_contract']
+    assert "do not choose W's explanation from wording alone" in task['role_contract']
     assert task['consultation']['question']==question
     assert question in prompt
     assert schema['properties']['next_action']['enum']==['continue_w']
@@ -281,6 +283,8 @@ def test_final_review_routes_confirming_checks_with_known_repair_back_to_worker_
     route=c.response_instructions(job)['delivery_selection']
     assert 'confirming a suspicion would require repair or implementation work' in route
     assert 'W chooses directions and methods, including testing suspicions, repair and retesting' in route
+    assert 'For pure confirmation unlikely to change candidate selection, delivery or a key conclusion' in route
+    assert 'record the limitation and decide' in route
     if corrections_used==0:
         assert 'Reserve continue_w for one bounded evidence check whose result A must assess before choosing further work' in route
         assert 'only already-frozen active mechanisms; no declarations or H/A/E' in route
@@ -311,7 +315,8 @@ def test_prepared_readiness_then_return_and_reassessment(tmp_path,backend_name,a
     assert guidance.DELIVERY_JUDGMENT not in prompt+instruction
     assert prompt.count(guidance.DELIVERY_HIGH_LEVERAGE_GAPS)==1
     assert guidance.DELIVERY_REASSESSMENT_CONVERGENCE not in prompt+instruction
-    assert 'materially improve an unmet or unverified objective' in task['role_contract']
+    assert 'Return work only for feasible action on an unmet objective or material evidence gap that could change the decision' in task['role_contract']
+    assert 'within remaining budget and permissions' in task['role_contract']
     assert task['role_contract']==first['role_purpose_instruction']
     # Final A whitelist: the reviewed W conclusion is the direct parent, so its
     # duplicate preview, unusable capabilities and generic graph prose are omitted.
@@ -734,6 +739,13 @@ def test_repair_criterion_advice_is_frozen_only_for_final_delivery_review(backen
     assert contract.count(advice)==expected
     rendered=instruction+'\n'+prompt if transport=='developer' else prompt
     assert rendered.count(advice)==expected
+    if role=='A':
+        for principle in ('all original success criteria, including hard constraints and relative objectives',
+                'missing core evidence over extra stress on criteria already met',
+                'comparisons use feasible baselines under the same conditions and task metric',
+                'a baseline failing the task constraints cannot establish proximity to a stronger reference',
+                'An observation compatible with competing explanations does not resolve them'):
+            assert rendered.count(principle)==(scope!='formal')
     path_rule=guidance.DELIVERY_HARD_REQUIREMENT_PATHS
     assert 'name the path and its evidence against the limit, or mark it unchecked' in path_rule
     assert rendered.count(path_rule)==expected
@@ -825,7 +837,8 @@ def test_worker_stage_rule_keeps_response_deliverables_and_scoped_direction_ques
             'For whole-package delivery readiness, use decision even with unresolved concerns',
             'scientific_result and limitations'):
         assert fact in stage
-    assert 'readiness judgment with unresolved concerns' in guidance.ADVISORY_WORKER_FIRST['W']
+    assert 'whole-package delivery assessment' in guidance.ADVISORY_WORKER_FIRST['W']
+    assert 'readiness is uncertain' in guidance.ADVISORY_WORKER_FIRST['W']
     assert 'For decision or abandoning a direction' not in stage
     assert 'Before abandoning a direction' in guidance.ADVISORY_WORKER_FIRST['W']
 

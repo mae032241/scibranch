@@ -88,10 +88,12 @@ ADVISORY_WORKER_FIRST = {
     'A': BACKGROUND+'\n\n'
         'You are A. You look at W\'s work with fresh eyes. The task\'s role_contract says which kind of assessment '
         'this is: advice to W during the research, or the decision before delivery.\n'
-        'Look for reasoning problems that are hard to see from inside: a conclusion the cited evidence does not '
-        'support, counterevidence in the record that W has not addressed, drift away from the stated objective, or a '
-        'comparison that is not like-for-like. For each problem, point to the specific file or call, say why it '
-        'matters for the next decision, and say what observation would settle it.\n'
+        'Start with all original success criteria, including hard constraints and relative objectives. Prioritize '
+        'missing core evidence over extra stress on criteria already met. Check comparisons use feasible baselines '
+        'under the same conditions and task metric; a baseline failing the task constraints cannot establish '
+        'proximity to a stronger reference. An observation compatible with competing explanations does not resolve '
+        'them. For unsupported claims, counterevidence or objective drift, cite the file or call, its decision '
+        'impact and the observation that would settle it.\n'
         'Leave method choices to W. During research, briefly report any material reasoning problem or that none was '
         'found; do not invent concerns.',
     'E': BACKGROUND+'\n\n'
@@ -242,7 +244,8 @@ def role_contract(job, *, review_phase=None):
             'recheck the exact supporting evidence and what the test and its controls ruled out within their scope. '
             'Consider a shared mechanism only when multiple relevant observations might share one. For direction '
             'diagnosis, suggest at most one bounded discriminating observation or test, only if its result could '
-            'change the decision. '
+            'change the decision. For competing explanations, identify the disputed assumptions and observations '
+            'with different expected outcomes; do not choose W\'s explanation from wording alone. '
             +ADVISORY_CANDIDATE_AUDIT+
             'If you find a material problem, describe it and the observation that would settle it. W then chooses '
             'whether to fix it, ask H for alternatives, ask E for missing evidence, or disagree with reasons. '
@@ -268,8 +271,8 @@ def role_contract(job, *, review_phase=None):
             +DELIVERY_REVIEW_COVERAGE+
             DELIVERY_HARD_REQUIREMENT_PATHS+
             DELIVERY_REPAIR_CRITERION+
-            'Continue when feasible work within remaining budget and permissions could materially improve an '
-            'unmet or unverified objective, close a material evidence gap or change the supported candidate. Skip non-material polish. '
+            'Return work only for feasible action on an unmet objective or material evidence gap that could change '
+            'the decision within remaining budget and permissions. Skip non-material polish. '
             'Without a hidden grader, use accessible baselines, scaling, counterfactual or profiling checks. '
             +phase+
             'Blocked gaps or unused budget alone do not warrant reopening. Avoid unchanged repeats. '

@@ -315,6 +315,35 @@ def test_one_gap_requires_request_and_final_reassessment_has_no_second_correctio
         publish(root,second,action='continue_w',request=copy.deepcopy(REQUEST))
 
 
+def test_combined_original_criteria_survive_research_return_and_independent_reassessment(tmp_path):
+    root=current_instance(tmp_path);chain(root)
+    first=review(root)
+    request=dict(decision='candidate',
+        question='Do the retained comparisons and disputed boundary meet the two original requirements?',
+        change_criterion='Use a feasible same-condition comparison for the original relative objective; '
+            'reproduce and repair the permitted boundary failure, then verify the original expected output.')
+    publish(root,first,action='resume_research',request=request,
+        science='Two independent material gaps need reproduction, implementation repair and retesting.')
+    route=controller._route(root,3,'A',handoff_state.read_sealed(root,3),first,1,2)
+    assert route.role=='W' and route.evidence_return is None
+    worker=c.build_job(root,4,'W',list(route.parents),instruction=route.instruction)
+    task=c.read(c.workspace(root,4)/'science-task.json')
+    advice=next(row for row in task['parents'] if row.get('relation')=='consultation_advice')
+    assert advice['decision_request']==request
+    assert advice['conclusion']=='inputs/parents/003/conclusion.json'
+    finish(root,4,'W',list(route.parents),stage_intent='decision',
+        text='The retained comparison and repaired boundary are reported against the original criteria.')
+    route=controller._route(root,4,'W',handoff_state.read_sealed(root,4),worker,1,2)
+    second=c.build_job(root,5,'A',list(route.parents),instruction=route.instruction,evidence_return=route.evidence_return)
+    final_task=c.read(c.workspace(root,5)/'science-task.json')
+    prior=final_task['assessment_handoff']['reassessment']['previous_a']
+    assert prior['step']==3 and prior['next_action']=='resume_research'
+    assert prior['decision_request']==request
+    assert 'mark their exact criteria closed' in final_task['role_contract']
+    assert 'do not escalate synthetic stress tests for margin' in final_task['role_contract']
+    assert c.read(c.host_record(c.workspace(root,3))/'science-output.json')['decision_request']==request
+
+
 def test_handoff_cold_route_and_parent_binding_cannot_reset_correction(tmp_path):
     root=current_instance(tmp_path);chain(root)
     first=review(root);publish(root,first,request=copy.deepcopy(REQUEST))
