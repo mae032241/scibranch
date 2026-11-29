@@ -78,7 +78,7 @@ def server(tmp_path, monkeypatch, execution_registry):
     record = root / 'native-evidence/001/continuations/001'
     record.mkdir(parents=True)
     ledger_path = submission_ledger.ledger_path(root)
-    configuration = dict(record_dir=str(root / 'private/records'),
+    configuration = dict(record_dir=str(root / 'private/records'), native_attempt=dict(number=1),
         scope=dict(step=1, role='W', handoff_protocol=protocol.CURRENT))
     value = SimpleNamespace(root=root, job=job, work=work, directory=directory, record=record,
         ledger_path=ledger_path, diagnostic=record / 'diagnostic.json', protected=source,
@@ -103,7 +103,7 @@ def seed(server, *, known=True, arguments=None):
     created, row = ledger.reserve(
         1,
         request['submission_ref'],
-        attempt=0,
+        attempt=server.client['attempt'],
         command=command,
         request_bytes=raw,
         config_sha256=config_sha256,

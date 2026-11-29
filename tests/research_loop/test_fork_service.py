@@ -956,7 +956,7 @@ def test_existing_child_retry_rejects_corrupt_retained_original(tmp_path, monkey
 
 @pytest.mark.parametrize('version', [None, 2])
 @pytest.mark.parametrize('entry', ['preview', 'create'])
-def test_real_fork_admission_rejects_old_task_without_publication(tmp_path, version, entry):
+def test_real_fork_admission_rejects_changed_accepted_task_without_publication(tmp_path, version, entry):
     from test_fork_runtime import high_source
     parent=high_source(tmp_path)
     job_path=parent/'jobs/200.json';job=c.read(job_path)
@@ -970,7 +970,8 @@ def test_real_fork_admission_rejects_old_task_without_publication(tmp_path, vers
     if entry=='create':kwargs.update(expected_preview_id='unsupported-source',operation_id='unsupported-source')
     with pytest.raises(service.ForkError) as error:
         getattr(service,entry)(parent,200,child,**kwargs)
-    assert error.value.code=='fork_source_unsupported'
+    assert error.value.code=='fork_origin_invalid'
+    assert 'Accepted scientific task seal changed' in str(error.value)
     assert not child.exists() and not (child/'host-runtime/fork/receipt.json').exists()
     assert not (tmp_path/'.scid-fork-operations/unsupported-source.json').exists()
     assert originals==(job_path.read_bytes(),task_path.read_bytes())

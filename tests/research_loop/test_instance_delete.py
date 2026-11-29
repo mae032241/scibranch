@@ -9,7 +9,7 @@ import sys
 
 import pytest
 
-from scidiscovery.research_loop import (budget, contracts as c, controller,
+from scidiscovery.research_loop import (accepted_budget, budget, contracts as c, controller,
     fork_service, fork_sources, instance_archive as archive, instance_delete as deletion,
     instance_owner as owner, protocol, runtime)
 from test_history_handoff import finish
@@ -435,7 +435,7 @@ def test_explicit_delete_accepts_quiescent_lifecycle_states(instance, monkeypatc
         assert c.validate(c.workspace(root, 2))['next_action'] == 'continue_w'
         with controller._writer(root):
             pass
-        assert fork_sources._parent_state(root) == []
+        assert fork_sources._parent_state(root, head=accepted_budget.read(root)) == []
     private = root / 'native-homes/001/private-cache'
     private.parent.mkdir(parents=True)
     private.write_bytes(b'Exact private native cache also belongs to this instance.')
@@ -784,7 +784,7 @@ def test_prepared_retirement_fences_fork_sources(instance, tmp_path, monkeypatch
     _finish(monkeypatch, root, 2, 'A', [1], action='continue_w')
     with controller._writer(root):
         pass
-    assert fork_sources._parent_state(root) == []
+    assert fork_sources._parent_state(root, head=accepted_budget.read(root)) == []
     limits = dict(max_tokens=200, max_seconds=30, max_steps=2)
     published = tmp_path / 'published-child'
     published_preview = fork_service.preview(root, 2, published, budget=limits)

@@ -360,8 +360,8 @@ def _perform(root, path, record):
                 if archive._read(marker) != request:
                     raise DeleteError('delete_operation_conflict', 'Instance already belongs to another delete operation')
             with ExitStack() as locks:
-                archive._owner_locks(locks, root, disposing=True)
-                archive._quiescent(root)
+                head = archive._owner_locks(locks, root, disposing=True)
+                archive._quiescent(root, head=head)
                 _preflight_owned_tree(root, identity, record.get('retained_settings', []))
                 _verify_instance(root, request)
                 _write_record(path, record)

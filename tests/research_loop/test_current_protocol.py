@@ -271,9 +271,9 @@ def test_protocol_33_refuses_across_run_resume_fork_and_experiments(
         origins={key: dict(identity=origin, original_root=str(root))},
         entries=[entry], prefix_entries=[], native_records={}))
     child_before = tree(child)
-    with pytest.raises(protocol.UnsupportedProtocol) as failure:
+    # This old child cannot establish task acceptance from its retained job alone.
+    with pytest.raises(ValueError, match='requires its exact job_accept reference'):
         fork_runtime.build_selected_job(child, 1)
-    assert failure.value.code == 'unsupported_protocol'
     assert tree(child) == child_before
 
     def forbidden(*args, **kwargs):
@@ -310,9 +310,8 @@ def test_protocol_33_refuses_across_run_resume_fork_and_experiments(
     settings['handoff_protocol'] = protocol.CURRENT
     c.write(root / 'settings.json', settings)
     mixed_before = tree(root)
-    with pytest.raises(protocol.UnsupportedProtocol) as failure:
+    with pytest.raises(ValueError, match='Accepted scientific task seal changed'):
         fork_sources.inspect_source(root, 1)
-    assert failure.value.code == 'unsupported_protocol'
     assert tree(root) == mixed_before
 
 

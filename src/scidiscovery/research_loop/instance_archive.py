@@ -158,7 +158,7 @@ def _lock(stack, path):
         raise files.ArchiveError('Original owner is active; archive was not created') from error
 
 
-def _managed_roots(root):
+def _managed_roots(root, *, head):
     for node in sorted((root / 'project/nodes').glob('*')):
         path = node / 'work/lineage'
         if path.exists():
@@ -166,9 +166,9 @@ def _managed_roots(root):
             if not path.is_dir() or not node.name.isdecimal():
                 raise files.ArchiveError('Unknown managed records namespace')
             yield path
-    from . import contracts as c, experiment_client
-    expected = {experiment_client.record_directory(root, c.read(c.regular(job))['step'])
-        for job in (root / 'jobs').glob('*.json')}
+    from . import experiment_client
+    expected = {experiment_client._record_directory_from_facts(root, step, None)
+        for step in head.job_steps()}
     for path in sorted((root / 'host-runtime/experiment-control').glob('*/records')):
         files.check_path(path)
         if not path.is_dir() or path not in expected:
@@ -211,10 +211,12 @@ def _owner_locks(stack, root, *, disposing=False, context=None):
         stack.enter_context(controller._writer(root))
     if (root / 'configuration.lock').exists():
         _lock(stack, root / 'configuration.lock')
+    from . import accepted_budget
+    head = accepted_budget.read(root)
     _lock(stack, root / 'execution-authority/ui.lock')
     for path in sorted((root / 'native-evidence').glob('*/**/native-intent.json')):
         _lock(stack, path.parent / 'runner.lock')
-    for records in _managed_roots(root):
+    for records in _managed_roots(root, head=head):
         for name in CALL_LOCKS:
             _lock(stack, records / name)
         for call in sorted((records / 'calls').glob('*')):
@@ -228,6 +230,7 @@ def _owner_locks(stack, root, *, disposing=False, context=None):
     _lock(stack, root / 'control-ledger.lock')
     from . import storage_policy as storage
     stack.enter_context(storage.writer_lock(root, context=context))
+    return head
 
 
 def _dead(identity, binding):
@@ -241,7 +244,7 @@ def _dead(identity, binding):
         raise files.ArchiveError('An original process is still active')
 
 
-def _quiescent(root):
+def _quiescent(root, *, head):
     """Only retained original facts; no plugin factory, query, snapshot or grant."""
     from . import budget, contracts as c, experiments as e, experiment_client
     for name in ('runner-process.json', 'native-process.json', 'watchdog-process.json'):
@@ -254,8 +257,10 @@ def _quiescent(root):
                 or len(relative.parts) == 3 and (relative.parts[1] != 'continuations' or not relative.parts[2].isdecimal())):
             raise files.ArchiveError('Unrecognized native attempt owner')
         job = root / 'jobs' / (relative.parts[0] + '.json')
+        accepted_job = head.row(f'job/{int(relative.parts[0]):03d}')
         intent = _read(path)
-        if intent.get('task_ref') != c.record_ref(c.regular(job)):
+        if (accepted_job is None or accepted_job['job_ref'] != c.record_ref(c.regular(job))
+                or intent.get('task_ref') != accepted_job['job_ref']):
             raise files.ArchiveError('Native intent lost its exact task')
         outcome_path = record / 'native-outcome.json'
         if not outcome_path.exists():
@@ -272,7 +277,8 @@ def _quiescent(root):
         cleanup = record / 'runner-cleanup.json'
         if cleanup.exists() and _read(cleanup).get('status') != 'observed_group_cleaned':
             raise files.ArchiveError('Native watchdog retained unknown cleanup')
-    for records in _managed_roots(root):
+    managed_roots = tuple(_managed_roots(root, head=head))
+    for records in managed_roots:
         snapshot = next(records.glob('.prepared-*'), None)
         if snapshot is not None:
             step = int(records.parent.name if records.name == 'records' else records.parent.parent.name)
@@ -309,9 +315,12 @@ def _quiescent(root):
     for path in (root / 'execution-authority/calls').glob('*/prepare-intent.json'):
         allocation = _read(path.with_name('allocation.json'))
         step = allocation['binding']['scope']['step']
-        if not (experiment_client.record_directory(root, step) / 'calls' / allocation['call_id'] / 'accepted.json').exists():
+        if (head.row(f'job/{step:03d}') is None or not
+                (experiment_client._record_directory_from_facts(root, step, None)
+                 / 'calls' / allocation['call_id'] / 'accepted.json').exists()):
             raise files.ArchiveError('Pre-accept preparation cannot be proved inactive')
-    state = budget.closeout_state(root)  # Pure retained-ledger fold, no lock or current clock.
+    # The final ledger lock fences the fresh mutable disposition observation.
+    state = budget.closeout_state(root)
     if (state['unresolved_operations'] or state['begin'] is not None
             and state['begin']['stop_reason'] == 'delivery_cleanup_unknown'
             or any(row['outcome'] is None or row['outcome']['result'].get('cleanup_confirmed') is not True
@@ -335,7 +344,7 @@ def _quiescent(root):
     process_paths = list((root / 'host-delivery/action-processes').glob('*.json'))
     process_paths += list((root / 'host-delivery/audit-recovery').glob('*/process.json'))
     process_paths += list((root / 'native-evidence').glob('*/candidate-audit/process.json'))
-    for records in _managed_roots(root):
+    for records in managed_roots:
         process_paths += list((records / 'calls').glob('*/engineering-check.process.json'))
     for path in process_paths:
         identity = _read(path)['identity']

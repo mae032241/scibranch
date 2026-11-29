@@ -70,10 +70,53 @@ def test_parent_quiescence_does_not_require_latest_finished_step(tmp_path, monke
         return validate(work)
 
     monkeypatch.setattr(c, 'validate', validate_endpoint)
-    blocked = fork_sources._parent_state(root)
+    from scidiscovery.research_loop import accepted_budget
+    blocked = fork_sources._parent_state(root, head=accepted_budget.read(root))
 
     assert validated == []
     assert blocked == []
+
+
+def test_fork_discovery_ignores_malformed_unaccepted_job_drafts(tmp_path):
+    root = completed_source(tmp_path)
+    for name in ('003.json', 'draft.json'):
+        (root / 'jobs' / name).write_bytes(b'{malformed unaccepted draft')
+    plan = fork_sources.inspect_source(root, 2)
+    assert plan['blocked_reasons'] == []
+    assert not any(row['path'] in {'jobs/003.json', 'jobs/draft.json'} for row in plan['entries'])
+
+
+@pytest.mark.parametrize('original', [
+    '003/native-intent.json', '0003/native-intent.json',
+    '003/runner-process.json', '003/native-process.json', '003/watchdog-process.json',
+])
+def test_fork_guard_rejects_physical_native_original_under_unaccepted_job(tmp_path, original):
+    root = completed_source(tmp_path)
+    (root / 'jobs/003.json').write_bytes(b'{malformed unaccepted draft')
+    c.write(root / 'native-evidence' / original,
+        dict(task_ref=c.record_ref(root / 'jobs/003.json')))
+    with pytest.raises(ValueError, match='no accepted (scientific task|intent original)'):
+        with fork_sources.source_guard(root):
+            pass
+
+
+def test_fork_guard_retains_soft_admission_lock_before_records_exist(tmp_path):
+    import fcntl
+    import os
+    root = completed_source(tmp_path)
+    admission = root / 'host-runtime/experiment-control/001'
+    admission.mkdir(parents=True, exist_ok=True)
+    assert not (admission / 'records').exists()
+    c.write(root / 'native-evidence/001/experiment-config.json',
+        dict(admission=dict(mode='soft', directory=str(admission))))
+    descriptor = os.open(admission / 'accept.lock', os.O_CREAT | os.O_RDONLY, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(BlockingIOError):
+            with fork_sources.source_guard(root):
+                pass
+    finally:
+        os.close(descriptor)
 
 
 def test_selected_cut_excludes_selected_output_and_keeps_exact_inputs(tmp_path):

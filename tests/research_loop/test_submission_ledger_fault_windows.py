@@ -1220,8 +1220,9 @@ def test_fw7_external_acceptance_temporarily_unknown_stays_pending_reconciliatio
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize('prepare_error', [ValueError, OSError], ids=['parse-error', 'io-error'])
-def test_fw7_external_prepare_effect_without_snapshot_keeps_original_identity(
+@pytest.mark.parametrize('prepare_error', [ValueError, OSError, e.IntegrityError, None],
+    ids=['parse-error', 'io-error', 'integrity-error', 'host-metadata-integrity-error'])
+def test_fw7_external_prepare_failure_keeps_original_identity_and_classification(
     tmp_path, monkeypatch, remote_registry, fixed_code, prepare_error
 ):
     root = _prepare_instance(
@@ -1242,12 +1243,15 @@ def test_fw7_external_prepare_effect_without_snapshot_keeps_original_identity(
     prepare_effects = []
     submit_calls = []
     bound_before_effect = []
+    original_prepare = DifferentExternalIdentity.prepare
 
     def prepare_then_fail(self, descriptor, **kwargs):
         bound_before_effect.append(ledger.get(1, 'S001'))
-        # Simulate the provider effect before parsing/IO fails. Deliberately do
-        # not call the fixture's prepare: no accepted call or snapshot exists.
+        # Simulate the provider effect before parsing/IO fails, or return its
+        # real preparation before exercising the host-owned metadata guard.
         prepare_effects.append(descriptor.name)
+        if prepare_error is None:
+            return original_prepare(self, descriptor, **kwargs)
         raise prepare_error('Provider effect happened before the preparation response failed')
 
     def forbidden_submit(self, descriptor):
@@ -1256,6 +1260,9 @@ def test_fw7_external_prepare_effect_without_snapshot_keeps_original_identity(
 
     monkeypatch.setattr(DifferentExternalIdentity, 'prepare', prepare_then_fail)
     monkeypatch.setattr(DifferentExternalIdentity, 'submit', forbidden_submit)
+    if prepare_error is None:
+        monkeypatch.setattr(DifferentExternalIdentity, 'acceptance_metadata',
+            lambda *args, **kwargs: dict(execution_research_deadline=dict(at_boottime=1)))
     run_args = [
         'run', '--payload', 'code/payload.json', '--new-plan', '--declare', 'prepare1',
         '--question', 'Prepare one external trial', '--criterion', 'Reconcile the original effect',
@@ -1268,30 +1275,158 @@ def test_fw7_external_prepare_effect_without_snapshot_keeps_original_identity(
     assert e.Records(config).calls() == []
     assert not (Path(config['record_dir']) / 'calls' / call_id).exists()
 
-    assert first['code'] == 2
-    assert first['result']['status'] == 'unknown'
+    hard_error = prepare_error in (e.IntegrityError, None)
+    expected_code, expected_status = (3, 'integrity_error') if hard_error else (2, 'unknown')
+    assert first['code'] == expected_code
+    assert first['result']['status'] == expected_status
     assert first['result']['call_id'] == call_id
     assert first['result']['handoff']['action'] == 'reconcile_or_stop'
     row = ledger.get(1, 'S001')
-    assert row['state'] == 'unknown'
+    assert row['state'] == expected_status
     assert row['call_id'] == call_id
     assert row['response']['call_id'] == call_id
     # The bridge's evidence collector must accept an original ledger binding
     # even though no accepted.json or preparation snapshot can be read.
     bridge._response_calls(server, first['request'], first, set())
+    original = row
 
     bridge._handle(server, raw)
     retry = c.read(server.directory / 'response.json')
     _, lookup = _send(server, 'S002', ['lookup', '--call-id', call_id])
     _, resumed = _send(server, 'S003', ['resume', '--submission-ref', 'S001'])
     for reply in (retry, lookup, resumed):
-        assert reply['result']['status'] == 'unknown'
+        assert reply['code'] == expected_code
+        assert reply['result']['status'] == expected_status
         assert reply['result']['call_id'] == call_id
         assert reply['result']['handoff']['action'] == 'reconcile_or_stop'
+        if hard_error:
+            assert reply['result']['diagnostic'] == first['result']['diagnostic']
     assert resumed['result']['submission_ref'] == 'S001'
-    assert ledger.get(1, 'S001')['call_id'] == call_id
+    assert ledger.get(1, 'S001') == original
     assert prepare_effects == [call_id]
     assert submit_calls == []
+
+
+def test_fw7_external_result_identity_mismatch_keeps_exact_original_integrity_receipt(
+    tmp_path, monkeypatch, remote_registry, fixed_code
+):
+    root = _prepare_instance(tmp_path, execution_config=dict(
+        executor='remote_execution:fixture', configuration=dict(max_seconds=60)))
+    work, config, config_path = _bind_attempt(root, 1, c.build_job(root, 1, 'W', []),
+        executor='remote_execution:fixture', exec_config=dict(max_seconds=60))
+    server = _make_bridge_server(root, 1, 0, config_path, config)
+    payload = work / 'code/payload.json'
+    payload.parent.mkdir(parents=True, exist_ok=True)
+    payload.write_text('{"message":"original"}', encoding='utf-8')
+    submissions = []
+    original_submit = DifferentExternalIdentity.submit
+    original_result = DifferentExternalIdentity.result
+
+    def submit(self, descriptor):
+        submissions.append(descriptor.name)
+        return original_submit(self, descriptor)
+
+    def wrong_result(self, call_id):
+        return dict(original_result(self, call_id), call_id='0001-wrong-original')
+
+    monkeypatch.setattr(DifferentExternalIdentity, 'submit', submit)
+    monkeypatch.setattr(DifferentExternalIdentity, 'result', wrong_result)
+    monkeypatch.setattr(e, 'record_observation', lambda *args, **kwargs: None)
+    raw, first = _send(server, 'S001', [
+        'run', '--payload', 'code/payload.json', '--new-plan', '--declare', 'identity1',
+        '--question', 'Preserve exact result identity', '--criterion', 'Reject a mismatched original',
+    ])
+    assert len(submissions) == 1
+    call_id = submissions[0]
+    ledger = submission_ledger.SubmissionLedger(server.ledger_path)
+    original = ledger.get(1, 'S001')
+    assert original['state'] == 'integrity_error'
+    assert original['call_id'] == call_id
+    directory = e.Records(config).directory(call_id)
+    originals_before = {name: (directory / name).read_bytes()
+        for name in ('accepted.json', 'completed.json', 'submission.json')}
+    bridge._handle(server, raw)
+    retry = c.read(server.directory / 'response.json')
+    _, lookup = _send(server, 'S002', ['lookup', '--call-id', call_id])
+    _, resumed = _send(server, 'S003', ['resume', '--submission-ref', 'S001'])
+    for reply in (first, retry, lookup, resumed):
+        assert reply['code'] == 3
+        assert reply['result']['status'] == 'integrity_error'
+        assert reply['result']['call_id'] == call_id
+        assert reply['result']['diagnostic'] == first['result']['diagnostic']
+    assert ledger.get(1, 'S001') == original
+    assert submissions == [call_id]
+    assert {name: (directory / name).read_bytes() for name in originals_before} == originals_before
+    replacement = directory / 'replacement-completed.json'
+    replacement.write_bytes(originals_before['completed.json'])
+    replacement.replace(directory / 'completed.json')
+    with pytest.raises(e.IntegrityError, match='original call changed'):
+        bridge._resolve_submission_internal(ledger, original, config=config, work=work, attempt=0,
+            config_sha256=submission_ledger.canonical_sha256(config), read_only=True)
+    _, changed_lookup = _send(server, 'S004', ['lookup', '--call-id', call_id])
+    assert changed_lookup['code'] == 3
+    assert changed_lookup['result']['status'] == 'integrity_error'
+    assert ledger.get(1, 'S001') == original
+    assert submissions == [call_id]
+
+
+def test_fw6_unpublished_binding_does_not_take_published_short_call_handle(
+    tmp_path, monkeypatch, execution_registry, fixed_code
+):
+    root = _prepare_instance(tmp_path)
+    work, config, config_path = _bind_attempt(root, 1, c.build_job(root, 1, 'W', []))
+    server = _make_bridge_server(root, 1, 0, config_path, config)
+    ledger = submission_ledger.SubmissionLedger(server.ledger_path)
+    code = work / 'code'
+    code.mkdir(parents=True, exist_ok=True)
+    (code / 'unpublished.py').write_text('raise AssertionError("never execute")\n', encoding='utf-8')
+    (code / 'published.py').write_text(
+        'from pathlib import Path\nPath("artifacts/report.txt").write_bytes(b"original report")\n',
+        encoding='utf-8')
+    original_publish = instance_archive._publish
+
+    def interrupted(source, destination):
+        if Path(destination).parent == Path(config['record_dir']) / 'calls':
+            raise _SimulatedCrash('Interrupted before publication')
+        return original_publish(source, destination)
+
+    def run_arguments(name):
+        return ['run', '--experiment-dir', 'experiments/' + name, '--script', 'code/' + name + '.py',
+            '--declare', name, '--question', 'Observe ' + name, '--criterion', 'Preserve exact originals']
+
+    with monkeypatch.context() as patch:
+        patch.setattr(instance_archive, '_publish', interrupted)
+        patch.setattr(e, 'uuid', SimpleNamespace(uuid4=lambda: SimpleNamespace(hex='0' * 32)))
+        with pytest.raises(_SimulatedCrash):
+            _send(server, 'S001', run_arguments('unpublished'))
+    unpublished = ledger.get(1, 'S001')['call_id']
+    _, unaccepted = _send(server, 'S002', ['lookup', '--call-id', unpublished])
+    assert unaccepted['result']['status'] == 'known_not_started'
+    _, published = _send(server, 'S003', [*run_arguments('published'), '--retain', 'artifacts/report.txt'])
+    assert published['code'] == 0
+    call_id = published['result']['call_id']
+    assert call_id != unpublished
+    assert e.resolve_call_id(e.Records(config), 'C001') == call_id
+    call_directory = e.Records(config).directory(call_id)
+    original_bytes = {name: (call_directory / name).read_bytes()
+        for name in ('accepted.json', 'completed.json', 'execution-observation.json')}
+    raw, short = _send(server, 'S004', ['query', '--call-id', 'C001'])
+    short_receipt = ledger.get(1, 'S004')
+    assert [call['call_id'] for call in short_receipt['result_ref']['calls']] == [call_id]
+    bridge._handle(server, raw)
+    retry = c.read(server.directory / 'response.json')
+    _, exact = _send(server, 'S005', ['query', '--call-id', call_id])
+    for reply in (short, retry, exact):
+        assert reply['code'] == 0
+        assert reply['result']['handoff']['call_id'] == call_id
+    assert ledger.get(1, 'S004') == short_receipt
+    _, recovered = _send(server, 'S006', ['resume', '--submission-ref', 'S001'])
+    _, exact_unpublished = _send(server, 'S007', ['lookup', '--call-id', unpublished])
+    for reply in (recovered, exact_unpublished):
+        assert reply['code'] == 2
+        assert reply['result']['status'] == 'known_not_started'
+        assert reply['result']['call_id'] == unpublished
+    assert {name: (call_directory / name).read_bytes() for name in original_bytes} == original_bytes
 
 
 def test_fw4_caller_error_resume_chain_keeps_root_and_correction_across_attempts(

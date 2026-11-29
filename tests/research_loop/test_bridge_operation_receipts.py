@@ -1,5 +1,6 @@
 """Cached CLI acknowledgements retain their own immutable operation originals via SQLite ledger."""
 from contextlib import nullcontext
+from copy import deepcopy
 import hashlib
 import json
 import os
@@ -17,6 +18,10 @@ from execution_fixtures import execution_registry
 from test_cli_one_line_registration import _w_config
 from scidiscovery.research_loop import contracts as c, experiment_client, experiments as e, submission_ledger
 from scidiscovery.research_loop import worker_execution_bridge as bridge
+
+
+_read_submission_configuration = bridge._submission_configuration
+_fixture_configurations = {}
 
 
 def _server(tmp_path, monkeypatch):
@@ -42,7 +47,35 @@ def _server(tmp_path, monkeypatch):
         launch=lambda *args: None,
         diagnostic_clean=lambda value, limit: value,
     )
-    monkeypatch.setattr(bridge, '_configuration', lambda _: server.configuration)
+    saved_attempts = set()
+    monkeypatch.setitem(_fixture_configurations, config['record_dir'], (server.root, saved_attempts))
+
+    def configuration(_):
+        attempt = server.configuration['native_attempt']['number']
+        if attempt not in saved_attempts:
+            original = (server.root / 'host-runtime/experiment-control/001/interfaces'
+                / f'{attempt:03d}.json')
+            original.parent.mkdir(parents=True, exist_ok=True)
+            c.write(original, server.configuration)
+            saved_attempts.add(attempt)
+        return server.configuration
+
+    def submission_configuration(config, row):
+        # Dispatch stays standalone; original-attempt acquisition uses the real
+        # managed path and the unmodified identity/digest checks.
+        root, acquired = _fixture_configurations[config['record_dir']]
+        if (row['original_attempt'] not in acquired
+                and row['original_attempt'] == config['native_attempt']['number']):
+            # Hand-built same-attempt rows retain this fixture's standalone
+            # contract; an acquired original is always required thereafter.
+            return _read_submission_configuration(config, row)
+        with monkeypatch.context() as originals:
+            originals.setattr(experiment_client, 'root_for_configuration',
+                lambda *args, **kwargs: root)
+            return _read_submission_configuration(config, row)
+
+    monkeypatch.setattr(bridge, '_configuration', configuration)
+    monkeypatch.setattr(bridge, '_submission_configuration', submission_configuration)
     monkeypatch.setattr(bridge, '_bridge_deadline', lambda *args: None)
     monkeypatch.setattr(experiment_client, 'root_for_configuration', lambda *args, **kwargs: None)
     monkeypatch.setattr(bridge, '_response_calls', lambda *args: [])
@@ -52,8 +85,35 @@ def _server(tmp_path, monkeypatch):
 
 def _switch_attempt(server, attempt):
     server.client['attempt'] = attempt
+    server.configuration = deepcopy(server.configuration)
     server.configuration['native_attempt']['number'] = attempt
     server.config_sha256 = submission_ledger.canonical_sha256(server.configuration)
+
+
+@pytest.mark.parametrize('damage', ['missing', 'changed'])
+def test_cross_attempt_recovery_requires_unchanged_original_configuration(
+        tmp_path, monkeypatch, execution_registry, damage):
+    server = _server(tmp_path, monkeypatch)
+    bridge._handle(server, bridge._encoded(dict(submission_ref='S001',
+        arguments=['memo', '--kind', 'next', '--text', 'Preserve the original attempt'])))
+    assert c.read(server.directory / 'response.json')['code'] == 0
+    original = server.root / 'host-runtime/experiment-control/001/interfaces/000.json'
+    original_bytes = original.read_bytes()
+    _switch_attempt(server, 1)
+    recovered = bridge._recover_submission(server, ['resume', '--submission-ref', 'S001'])
+    assert recovered['result']['recovery']['attempt'] == 0
+    assert original.read_bytes() == original_bytes
+
+    if damage == 'missing':
+        original.unlink()
+    else:
+        changed = json.loads(original_bytes)
+        changed['max_seconds'] += 1
+        original.write_text(json.dumps(changed), encoding='utf-8')
+    monkeypatch.setattr(e, 'main', lambda *args: pytest.fail('Recovery must not redispatch'))
+    with pytest.raises(e.IntegrityError, match='original configuration'):
+        bridge._recover_submission(server, ['resume', '--submission-ref', 'S001'])
+    assert original.exists() is (damage != 'missing')
 
 
 def _sql_exec(ledger_path, sql, params=()):
@@ -281,11 +341,11 @@ def test_resume_of_resume_keeps_receipt_and_ignores_writable_fetch_destination(
     s3_reply = c.read(server.directory / 'response.json')
     assert s3_reply['code'] == 0 and s3_reply['result']['status'] == 'fetched'
     assert s3_reply['result']['recovery'] == dict(
-        submission_ref='S002', attempt=0,
+        submission_ref='S001', attempt=0,
         current_attempt_match=False, original_call_bound=False, same_turn_wait=False,
     )
     assert server.ledger.get(1, 'S003', read_only=True)['result_ref'] == dict(
-        kind='resume', target_ref='S002', origin_attempt=0,
+        kind='resume', target_ref='S001', origin_attempt=0,
     )
 
     receipt = Path(server.configuration['record_dir']) / 'fetches/0001.json'
@@ -526,7 +586,7 @@ def test_new_attempt_can_read_completed_metadata_without_a_call_to_reconcile(
         assert (result['status'], result[field]) == (status, expected_value)
         assert result.get('handoff') is None
         assert result['recovery'] == dict(
-            submission_ref=source, attempt=0,
+            submission_ref='S001', attempt=0,
             current_attempt_match=False, original_call_bound=False, same_turn_wait=False,
         )
         assert str(receipt) not in json.dumps(reply)
@@ -554,7 +614,7 @@ def test_registered_receipt_stays_complete_without_observation_across_attempts(
         result = c.read(server.directory / 'response.json')['result']
         assert result['status'] == 'registered' and 'handoff' not in result
         assert result['recovery'] == dict(
-            submission_ref=source, attempt=0,
+            submission_ref='S001', attempt=0,
             current_attempt_match=False, original_call_bound=False, same_turn_wait=False,
         )
 
@@ -709,26 +769,49 @@ def test_new_declaration_reconciles_orphan_revision_before_advancing(tmp_path, m
 def test_compiled_metadata_replay_verifies_originals_across_attempts(tmp_path, monkeypatch, execution_registry, damaged):
     server = _server(tmp_path, monkeypatch)
     server.configuration['worker_view_version'] = 1
-    package = tmp_path / 'package.json'
+    monkeypatch.setattr(experiment_client, 'root_for_configuration', lambda *args, **kwargs: server.root)
+    monkeypatch.setattr(c, 'workspace', lambda *args: server.work)
+    private = Path(server.configuration['record_dir']).parent / 'implementations/I001'
+    private.mkdir(parents=True)
+    package = private / 'package.json'
     c.write(package, dict(version=1))
-    client = tmp_path / 'client.json'
-    c.write(client, dict(implementation_ref='I001'))
-    public = server.work / 'code/client.json'
-    c.write(public, dict(implementation_ref='I001'))
+    client = private / 'client.json'
+    public = server.work / 'artifacts/implementation.json'
+    public.parent.mkdir(parents=True)
+    stub = dict(worker_implementation_version=1, implementation_ref='I001')
+    c.write(client, dict(client=stub, public_path=str(public), package=e.proof(package)))
+    staging = public.parent / c.COMPILE_STAGING_DIRECTORY / '.stub-fixture'
+    staging.parent.mkdir()
+    c.write(staging, stub)
+    staging.chmod(0o400)
+    os.link(staging, public)
+    staging.unlink()
     originals = dict(package=package, client=client, public=public)
-    receipt = tmp_path / 'publication.json'
-    c.write(receipt, {key: e.proof(path) for key, path in originals.items()})
+    receipt = private / 'publication.json'
+    source = server.work / 'code/source.py'
+    source.write_text('implementation source', encoding='utf-8')
 
     def main(args):
         ctx = e._SUBMISSION_LEDGER_CONTEXT.get()
         assert ctx is not None
         public_result = dict(status='compiled', path='artifacts/implementation.json')
-        ctx.record_receipt('compile', dict(kind='compile', path=str(receipt), proof=e.proof(receipt), response=public_result))
+        proofs = {key: e._compiled_publication_proof(path) for key, path in originals.items()}
+        reference = dict(kind='compile', path=str(receipt), response=public_result,
+            source=str(source), aliases={},
+            configuration_sha256=hashlib.sha256(e.encoded(server.configuration)).hexdigest(),
+            scope=server.configuration['scope'], record_dir=server.configuration['record_dir'], **proofs)
+        ctx.record_staged_publication(source_path=str(source), destination_path=str(public),
+            staged_path=str(staging), staged_file_identity=list(proofs['public']['file_stat']),
+            expected_sha256=proofs['public']['sha256'], result_ref=reference)
+        row = server.ledger.get(1, 'S001', read_only=True)
+        assert e._recover_compiled_publication(server.configuration, row) == public_result
+        ctx.record_receipt('compile', reference)
         print(json.dumps(public_result))
         return 0
 
     monkeypatch.setattr(e, 'main', main)
     bridge._handle(server, bridge._encoded(dict(submission_ref='S001', arguments=['compile'])))
+    assert c.read(server.directory / 'response.json')['code'] == 0
     _switch_attempt(server, 1)
     response = bridge._recover_submission(server, ['resume', '--submission-ref', 'S001'])
     assert response['result']['status'] == 'compiled' and 'handoff' not in response['result']
@@ -956,7 +1039,9 @@ def test_fetch_resume_recovers_only_original_transfer_after_receipt_write_failur
 @pytest.mark.parametrize('publish', [True, False])
 def test_shell_and_chain_uses_worker_cli_registration_result(
         tmp_path, monkeypatch, execution_registry, publish):
+    response_calls = bridge._response_calls
     server = _server(tmp_path, monkeypatch)
+    monkeypatch.setattr(bridge, '_response_calls', response_calls)
     errors = []
     monkeypatch.setattr(bridge, '_publish_diagnostic', lambda server, error, ref: errors.append(str(error)))
     server.launch = lambda config, accepted, command, cwd: (command, cwd, None)

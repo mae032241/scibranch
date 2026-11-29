@@ -733,7 +733,7 @@ def test_tcad_invalid_payload_or_socket_with_retiring_research_preserves_state_a
 
 
 @pytest.mark.parametrize('failure_kind', ['caller_error', 'unsupported_execution'])
-def test_non_local_prepare_refusal_clears_bound_call_id_and_preserves_terminal_caller_error(
+def test_non_local_prepare_refusal_keeps_bound_original_and_requires_reconciliation(
         tmp_path, remote_registry, monkeypatch, failure_kind):
     import threading
     from types import SimpleNamespace
@@ -745,7 +745,7 @@ def test_non_local_prepare_refusal_clears_bound_call_id_and_preserves_terminal_c
     public = tmp_path.resolve() / 'public'
     public.mkdir()
     objective = public / 'objective'
-    objective.write_text('Verify non-local pre-accept refusal clears ghost call_id.\n', encoding='utf-8')
+    objective.write_text('Verify non-local prepare refusal preserves its exact original call.\n', encoding='utf-8')
     research_config.prepare(
         root=root,
         objective=objective,
@@ -834,26 +834,28 @@ def test_non_local_prepare_refusal_clears_bound_call_id_and_preserves_terminal_c
     response = json.loads((sub_dir / 'response.json').read_text(encoding='utf-8'))
     row = ledger.get(1, 'S001')
     assert row is not None
-    assert row['call_id'] is None
-
-    if failure_kind == 'caller_error':
-        assert response['code'] == 2
-        assert response['result']['status'] == 'caller_error'
-        assert response['result']['accepted'] is False
-        assert row['state'] == 'caller_error'
-        caller_error = worker_execution_bridge.terminal_caller_error(root, job, record)
-        assert caller_error is not None
-        assert 'Non-local prepare rejected caller payload' in caller_error['diagnostic']
-        assert caller_error['arguments'] == ['run', '--payload', 'code/run.py']
-    else:
-        assert response['code'] == 2
-        assert response['result']['status'] == 'unavailable'
-        assert row['state'] == 'completed'
-        assert worker_execution_bridge.terminal_caller_error(root, job, record) is None
-
-    with pytest.raises(ValueError, match='clear_call_id'):
-        ledger.record_response(
-            1, 'S001', state='caller_error', response_code=2,
-            response_json=dict(status='caller_error', accepted=False),
-            call_id='0001-conflict', clear_call_id=True,
-        )
+    call_id = bound_during_prepare[0]
+    assert row['call_id'] == call_id
+    assert row['state'] == 'unknown'
+    assert response['code'] == 2
+    assert response['result']['status'] == 'unknown'
+    assert response['result']['call_id'] == call_id
+    assert response['result'].get('accepted') is not False
+    assert response['result']['handoff']['action'] == 'reconcile_or_stop'
+    assert worker_execution_bridge.terminal_caller_error(root, job, record) is None
+    original = row
+    worker_execution_bridge._handle(server, request_bytes)
+    retry = c.read(sub_dir / 'response.json')
+    for reference, arguments in [
+        ('S002', ['lookup', '--call-id', call_id]),
+        ('S003', ['resume', '--submission-ref', 'S001']),
+    ]:
+        worker_execution_bridge._handle(server, worker_execution_bridge._encoded(
+            dict(submission_ref=reference, arguments=arguments)))
+        recovered = c.read(sub_dir / 'response.json')
+        assert recovered['code'] == 2
+        assert recovered['result']['status'] == 'unknown'
+        assert recovered['result']['call_id'] == call_id
+    assert retry['result']['status'] == 'unknown' and retry['result']['call_id'] == call_id
+    assert ledger.get(1, 'S001') == original
+    assert bound_during_prepare == [call_id]

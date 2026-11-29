@@ -47,9 +47,8 @@ def _kind(job):
     return 'normal'
 
 
-def _accept_lock(root, job, records):
-    from . import execution
-    for record, _ in execution.accepted_intents(root, job['step']):
+def _accept_lock(root, records, *, intents):
+    for record, _ in intents:
         config_path = record / 'experiment-config.json'
         if config_path.exists():
             admission = _json(config_path).get('admission') or {}
@@ -61,13 +60,25 @@ def _accept_lock(root, job, records):
     return records / 'accept.lock'
 
 
-def _parent_state(root, *, managed_steps=None):
+def _accepted_intents(root, step, *, head):
+    """Acquire native originals only for accepted tasks with physical attempts."""
+    from . import contracts as c, execution
+    first = execution.origin(root, step)
+    if not (first / 'native-intent.json').exists() and not (first / 'continuations').exists():
+        return ()
+    job = c.read_accepted_job(root, step, head=head)
+    policy = c.settings_for_job(root, job, base=head.base, head=head)
+    return tuple(execution.accepted_intents_from_facts(root, step, job=job,
+        base=head.base, policy=policy, head=head, task_ref=head.row(f'job/{step:03d}')['job_ref']))
+
+
+def _parent_state(root, *, head, managed_steps=None):
     """Read retained completion/effects; never create a source-side lock."""
-    from . import budget, contracts as c, execution, experiments, experiment_client
+    from . import budget, contracts as c, experiments, experiment_client, instance_archive
     blocked = []
     if not (root / 'host-run.lock').exists() and not (root / 'instance-owner.json').exists():
         blocked.append(dict(code='source_guard_unavailable', path='host-run.lock'))
-    jobs = sorted((root / 'jobs').glob('*.json'), key=lambda path: int(path.stem))
+    managed_roots = tuple(instance_archive._managed_roots(root, head=head))
     state = budget.closeout_state(root)
     if state['unresolved_operations']:
         blocked.append(dict(code='unknown_delivery_effect', path='control-ledger'))
@@ -77,9 +88,9 @@ def _parent_state(root, *, managed_steps=None):
         outcome = row['outcome']
         if outcome is None or outcome['result'].get('status') == 'unknown' or outcome['result'].get('cleanup_confirmed') is not True:
             blocked.append(dict(code='unknown_delivery_effect', path='control-ledger'))
-    for path in jobs:
-        job = c.read(c.regular(path))
-        for record, intent in execution.accepted_intents(root, job['step']):
+    for step in head.job_steps():
+        intents = _accepted_intents(root, step, head=head)
+        for record, intent in intents:
             outcome_path = record / 'native-outcome.json'
             if not outcome_path.exists():
                 blocked.append(dict(code='unknown_native_effect', path=record.relative_to(root).as_posix()))
@@ -90,14 +101,13 @@ def _parent_state(root, *, managed_steps=None):
                 blocked.append(dict(code='source_guard_unavailable', path=(record / 'runner.lock').relative_to(root).as_posix()))
             if outcome.get('native_started') is not False and (type(outcome.get('returncode')) is not int or outcome.get('cleanup') != 'observed_group_cleaned'):
                 blocked.append(dict(code='unknown_native_effect', path=record.relative_to(root).as_posix()))
-        if (job.get('experiment_mode') is not None
-                and (managed_steps is None or job['step'] in managed_steps)):
-            records = experiment_client.record_directory(root, job['step'])
+        records = experiment_client._record_directory_from_facts(root, step, None)
+        if records in managed_roots and (managed_steps is None or step in managed_steps):
             snapshot = next(records.glob('.prepared-*'), None)
             if snapshot is not None:
                 token = snapshot.name.removeprefix('.prepared-')
                 blocked.append(dict(code='unknown_managed_preparation', path=snapshot.relative_to(root).as_posix(),
-                    reason=f'Original preparation has not completed acceptance: --step {job["step"]} --snapshot-token {token}. '
+                    reason=f'Original preparation has not completed acceptance: --step {step} --snapshot-token {token}. '
                     'See scid-research execution-preparation-maintain --help. '
                     'Only for a proven built-in local unbound partial, use --unbound-local --action inspect; '
                     'bound or unknown preparations require the exact original call.'))
@@ -105,7 +115,7 @@ def _parent_state(root, *, managed_steps=None):
             if any(not row['resolved'] for row in preparation_recovery.retained_preparations(root, records)):
                 blocked.append(dict(code='unknown_managed_preparation', path=records.relative_to(root).as_posix()))
             for directory in sorted((records / 'calls').glob('*')):
-                for lock in (records / 'node.lock', _accept_lock(root, job, records)):
+                for lock in (records / 'node.lock', _accept_lock(root, records, intents=intents)):
                     if not lock.exists() and not (root / 'instance-owner.json').exists():
                         blocked.append(dict(code='source_guard_unavailable', path=lock.relative_to(root).as_posix()))
                 accepted_path = directory / 'accepted.json'
@@ -162,7 +172,7 @@ def _unresolved_source_submissions(root, steps):
             for step, call_id in pending:
                 if not experiments.ID.fullmatch(call_id) or call_id in {'.', '..'}:
                     raise ValueError('Invalid original submission binding')
-                accepted = experiment_client.record_directory(root, step) / 'calls' / call_id / 'accepted.json'
+                accepted = experiment_client._record_directory_from_facts(root, step, None) / 'calls' / call_id / 'accepted.json'
                 if accepted.is_symlink() or not accepted.is_file():
                     blocked.append(dict(code='unknown_managed_preparation', step=step,
                         path=submission_ledger.LEDGER_RELATIVE_PATH))
@@ -175,7 +185,7 @@ def _unresolved_source_submissions(root, steps):
 @contextmanager
 def source_guard(parent_root, *, create_gate=True):
     """Hold existing cooperative source-owner locks without creating a file."""
-    from . import execution, experiment_client, instance_owner, instance_archive
+    from . import accepted_budget, experiment_client, instance_owner, instance_archive
     root = files.check_path(Path(parent_root).absolute())
     descriptors = []
     outer = ExitStack()
@@ -207,20 +217,48 @@ def source_guard(parent_root, *, create_gate=True):
             instance_owner._active(root, binding)
         acquire(root / 'host-run.lock', required=binding is None)
         acquire(root / 'configuration.lock')
+        head = accepted_budget.read(root)
         acquire(root / 'execution-authority/ui.lock')
-        for path in sorted((root / 'jobs').glob('*.json')):
-            job = _json(path)
-            for record, _ in execution.accepted_intents(root, job['step']):
+        # Physical native originals retain their own orphan and lease checks;
+        # an unaccepted job draft cannot make an execution safe to overlook.
+        native_root = root / 'native-evidence'
+        for name in ('runner-process.json', 'native-process.json', 'watchdog-process.json'):
+            processes = [*native_root.glob('*/' + name),
+                *native_root.glob('*/continuations/*/' + name)]
+            if any(not path.with_name('native-intent.json').exists() for path in processes):
+                raise ValueError('Native writer has no accepted intent original')
+        physical_intents = [*native_root.glob('*/native-intent.json'),
+            *native_root.glob('*/continuations/*/native-intent.json')]
+        for path in sorted(physical_intents):
+            relative = path.parent.relative_to(root / 'native-evidence')
+            if (len(relative.parts) not in (1, 3) or not relative.parts[0].isdecimal()
+                    or int(relative.parts[0]) < 1 or relative.parts[0] != f'{int(relative.parts[0]):03d}'
+                    or len(relative.parts) == 3 and (relative.parts[1] != 'continuations'
+                        or not relative.parts[2].isdecimal() or int(relative.parts[2]) < 1
+                        or relative.parts[2] != f'{int(relative.parts[2]):03d}')
+                    or head.row(f'job/{int(relative.parts[0]):03d}') is None):
+                raise ValueError('Native original has no accepted scientific task')
+        intents_by_step = {}
+        for step in head.job_steps():
+            intents = _accepted_intents(root, step, head=head)
+            intents_by_step[step] = intents
+            for record, _ in intents:
                 outcome = _json(record / 'native-outcome.json')
                 acquire(record / 'runner.lock', required=binding is None and outcome.get('native_started') is not False)
-            records = experiment_client.record_directory(root, job['step'])
+        managed_roots = set(instance_archive._managed_roots(root, head=head))
+        managed_roots.update(experiment_client._record_directory_from_facts(root, step, None)
+            for step in intents_by_step)
+        for records in sorted(managed_roots):
+            step = int(records.parent.name if records.name == 'records' else records.parent.parent.name)
             calls = sorted((records / 'calls').glob('*'))
-            for path in (records / 'node.lock', _accept_lock(root, job, records)):
+            for path in (records / 'node.lock', _accept_lock(root, records, intents=intents_by_step.get(step, ()))):
                 acquire(path, required=bool(calls) and binding is None)
             for path in instance_archive.record_leases(records):
                 acquire(path, required=True)
             if records.parent.parent.name == 'experiment-control':
                 acquire(records.parent / 'accept.lock')
+        for path in sorted((root / 'host-runtime/experiment-control').glob('*/accept.lock')):
+            acquire(path)
         acquire(root / 'execution-authority/writer.lock')
         acquire(root / 'control-ledger.lock')
         if (root / 'host-runtime/storage.lock').exists():
@@ -1138,7 +1176,7 @@ def inspect_source(parent_root, selected_job_ref):
     local_steps = {row['step'] for row in prefix if row['origin_identity'] == direct}
     if source.origin_identity == direct:
         local_steps.add(step)
-    closure.blocked.extend(_parent_state(root, managed_steps=local_steps))
+    closure.blocked.extend(_parent_state(root, head=head, managed_steps=local_steps))
     closure.blocked.extend(_unresolved_source_submissions(root, local_steps))
     if direct in ancestry or len({o.identity_key(identity) for identity in ancestry}) != len(ancestry):
         raise ValueError('Fork ancestry contains a source identity cycle')

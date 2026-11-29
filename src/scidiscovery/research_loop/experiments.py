@@ -2883,6 +2883,8 @@ def _submit_descriptor(config, adapter, capabilities, prepared, accepted):
         observed=record_observation(config,adapter,call_id)
         operation='result'
         result=json.loads(read(observed['completed']['path'])) if observed is not None else adapter.result(call_id)
+        if result.get('call_id') not in (None,call_id):
+            raise IntegrityError('Execution response differs from its exact accepted original call')
         if observed is not None and result.get('status')!=observed['status']:
             result=dict(result,status=observed['status'],
                 public_error=observed.get('public_result',{}).get('public_error'))
@@ -4521,6 +4523,7 @@ def main(argv=None):
         _report_diagnostic(error)
         print(json.dumps(dict(status='integrity_error',note='Configuration client cannot be read; preserve its original and report the unavailable input.'),allow_nan=False));return 3
     owner_lease = ExitStack();feedback_config=None;accepted_call_id=None;original_operation_started=True
+    original_integrity_failure=False
     accepted=None;observed=None;feedback_work=None;registered_view=None;current_candidate_refs={}
     try:
         config=json.loads(read(args.config.absolute()))
@@ -4929,6 +4932,7 @@ def main(argv=None):
             dict(status='unknown',note=_diagnostic(error,'Execution preparation outcome is unknown; preserve the original preparation without replay',config=feedback_config)))
         code=2
     except (IntegrityError,common.IntegrityError,feedback.history.ObserverIntegrityError) as error:
+        original_integrity_failure=True
         _report_diagnostic(error)
         result=(_accepted_failure(feedback_config,accepted_call_id,error,args.command,operation_started=original_operation_started) if accepted_call_id is not None else
             dict(status='integrity_error',note=_diagnostic(error,'Execution original integrity check failed; preserve originals and report this call',config=feedback_config)))
@@ -4975,6 +4979,8 @@ def main(argv=None):
                     result=dict(status='integrity_error',call_id=original_id,
                         note='Execution response differs from its exact ledger-bound original call.')
                     code=3
+                elif original_integrity_failure:
+                    result=dict(result,call_id=original_id)
                 elif result.get('status') not in {'known_success','known_failed','authorization_required'}:
                     outcome=bound_call_outcome(feedback_config,original_id)
                     if outcome is None:

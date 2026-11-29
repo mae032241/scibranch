@@ -163,7 +163,8 @@ def test_equals_call_id_preserves_response_evidence_handoff_and_original_replay(
     directory = tmp_path/'submission'
     directory.mkdir()
     ledger_path = tmp_path/'submission-ledger.sqlite'
-    configuration = dict(scope=dict(step=2))
+    configuration = dict(scope=dict(step=2), record_dir=str(tmp_path/'records'),
+        native_attempt=dict(number=0))
     server = SimpleNamespace(directory=directory, work=tmp_path, ledger_path=ledger_path,
         configuration=configuration, client=dict(step=2, attempt=0),
         diagnostic=tmp_path/'diagnostic.json')

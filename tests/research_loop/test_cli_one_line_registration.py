@@ -749,6 +749,7 @@ def test_bridge_handle_resolves_short_call_and_keeps_claim_bytes(
         tmp_path,monkeypatch,capsys,execution_registry,trusted_local_launch,command):
     from scidiscovery.research_loop import experiment_client, submission_ledger
     work,config,config_path=_w_config(tmp_path)
+    config['native_attempt']=dict(number=0)
     script=work/'code'/'run.py'
     script.write_text('from pathlib import Path\nPath("artifacts").mkdir(exist_ok=True)\n'
         'Path("artifacts/report.txt").write_text("original")\n',encoding='utf-8')

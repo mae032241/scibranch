@@ -125,3 +125,27 @@ def test_arbitrary_managed_writer_lease_blocks_lifecycle_without_domain_names(tm
         assert root.exists() and material.exists()
     finally:
         os.close(descriptor)
+
+
+def test_lifecycle_discovery_ignores_malformed_job_drafts_but_rejects_orphan_records(tmp_path, monkeypatch):
+    from contextlib import ExitStack
+    from scidiscovery.research_loop import accepted_budget, fork_sources
+    root, _ = scene(tmp_path)
+    c.build_job(root, 1, 'H', [])
+    for name in ('002.json', 'draft.json'):
+        (root / 'jobs' / name).write_bytes(b'{malformed unaccepted draft')
+    head = accepted_budget.read(root)
+    def no_job_read(*args, **kwargs):
+        pytest.fail('Namespace discovery opened a frozen job')
+    monkeypatch.setattr(c, 'read_accepted_job', no_job_read)
+    monkeypatch.setattr(c, 'read_accepted_task', no_job_read)
+    assert list(archive._managed_roots(root, head=head)) == []
+    with fork_sources.source_guard(root):
+        pass
+    with ExitStack() as locks:
+        observed = archive._owner_locks(locks, root)
+        archive._quiescent(root, head=observed)
+    orphan = root / 'host-runtime/experiment-control/002/records'
+    orphan.mkdir(parents=True)
+    with pytest.raises(archive.files.ArchiveError, match='Unknown managed records namespace'):
+        list(archive._managed_roots(root, head=head))

@@ -102,7 +102,7 @@ def test_changed_consultation_source_and_public_view_are_rejected(scene):
     changed['parents'][0]['conclusion'] = 'inputs/parents/999/conclusion.json'
     c.write(work / 'science-task.json', changed)
     with pytest.raises(ValueError):
-        c._validate_task_view(scene, work, job)
+        c._validate_task_view(scene, work, job, view=c.read(work / 'science-task.json'))
     c.write(work / 'science-task.json', c.science_view(job, scene))
     job['direct_refs'][1]['path'] = 'inputs/parents/001/conclusion.json'
     with pytest.raises(ValueError):

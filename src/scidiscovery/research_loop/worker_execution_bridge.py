@@ -802,11 +802,31 @@ def _bound_call_ref(row):
         submission_ref=row['submission_ref'], origin_attempt=row['original_attempt'])
 
 
+def _has_accepted_call_evidence(row):
+    reference = row.get('result_ref')
+    calls = reference.get('calls') if isinstance(reference, dict) and reference.get('kind') == 'calls' else None
+    return isinstance(calls, list) and any(isinstance(call, dict)
+        and call.get('call_id') == row.get('call_id') and 'accepted' in call for call in calls)
+
+
 def _bound_call_response(ledger, row, config, *, read_only=False):
     """Reconcile an original ledger binding without requiring accepted.json."""
     from . import experiments as e, managed_wait, submission_ledger
     original = config
     reference = _bound_call_ref(row)
+    if row['state'] == 'integrity_error':
+        result = row.get('response')
+        result_ref = row.get('result_ref')
+        if (row.get('response_code') != 3 or not isinstance(result, dict)
+                or result.get('status') != 'integrity_error' or result.get('call_id') != row['call_id']
+                or not isinstance(result_ref, dict) or result_ref.get('kind') != 'calls'
+                or not isinstance(result_ref.get('calls'), list)
+                or sum(isinstance(call, dict) and call.get('call_id') == row['call_id']
+                    for call in result_ref['calls']) != 1):
+            raise e.IntegrityError('Bound original integrity failure receipt is malformed')
+        _verify_calls(original, result_ref['calls'], arguments=row['request']['arguments'],
+            response=dict(code=3, result=result), bound_rows={row['call_id']: row})
+        return dict(code=3, result=dict(result))
     if row['state'] == 'completed' and row.get('result_ref') == reference:
         result = row.get('response')
         if (row.get('response_code') != 2 or not isinstance(result, dict)
@@ -814,6 +834,13 @@ def _bound_call_response(ledger, row, config, *, read_only=False):
                 or result.get('status') != 'known_not_started' or result.get('accepted') is not False):
             raise e.IntegrityError('Confirmed unaccepted submission receipt is malformed')
         return dict(code=2, result=dict(result))
+    if _has_accepted_call_evidence(row):
+        # A published proof must be verified before an explicit provider lookup.
+        # Its later absence or corruption cannot become binding-only uncertainty.
+        _verify_calls(original, row['result_ref']['calls'], arguments=row['request']['arguments'],
+            response=dict(code=row['response_code'], result=row['response']),
+            bound_rows={row['call_id']: row})
+        return None
     result = e.bound_call_outcome(original, row['call_id'], read_only=read_only)
     if result is None:
         directory = e.Records(original).root / 'calls' / row['call_id']
@@ -979,7 +1006,8 @@ def _resolve_submission_internal(
         bound = _bound_call_response(ledger, target, target_config, read_only=read_only or command != 'run')
         if bound is not None:
             terminal = bound['result'].get('status') == 'known_not_started'
-            return _finish(bound['code'], bound['result'], 'completed' if terminal else 'unknown',
+            effective_state = 'integrity_error' if bound['result'].get('status') == 'integrity_error' else 'completed' if terminal else 'unknown'
+            return _finish(bound['code'], bound['result'], effective_state,
                 is_metadata=False, complete=terminal)
 
     if state == 'caller_error':
@@ -1082,7 +1110,8 @@ def _resolve_submission_internal(
         raise e.IntegrityError('Unsupported submission result_ref kind')
 
     # Non-terminal / unsealed / recoverable states: pending, dispatched, unknown, integrity_error.
-    if command == 'run' and isinstance(row.get('call_id'), str):
+    if (command == 'run' and isinstance(row.get('call_id'), str)
+            and (state == 'integrity_error' or not _has_accepted_call_evidence(row))):
         bound = _bound_call_response(ledger, row, config, read_only=read_only)
         if bound is not None:
             terminal = bound['result'].get('status') == 'known_not_started'
@@ -1090,7 +1119,8 @@ def _resolve_submission_internal(
                 for field in ('public_error', 'diagnostic', 'related_diagnostics'):
                     if field in stored_result:
                         bound['result'].setdefault(field, stored_result[field])
-            return _finish(bound['code'], bound['result'], 'completed' if terminal else 'unknown',
+            effective_state = 'integrity_error' if bound['result'].get('status') == 'integrity_error' else 'completed' if terminal else 'unknown'
+            return _finish(bound['code'], bound['result'], effective_state,
                 is_metadata=False, complete=terminal)
     if command in {'register', 'memo', 'research-declare'} or (
             command == 'compile' and config.get('worker_view_version') == 1 and config['scope']['role'] == 'W'):
@@ -1291,7 +1321,9 @@ def _response_calls(server, request, response, before, *, bound_rows=None):
             and not (arguments[:1]==['note'] and result.get('status')=='research_note_recorded')):
         index=arguments.index('--call-id')
         if index+1<len(arguments):
-            try:reference=e.resolve_call_reference(arguments[index+1],current | set(bound_rows))
+            # Ordinals belong to the published inventory; unpublished ledger
+            # bindings remain addressable by exact ID without taking a slot.
+            try:reference=e.resolve_call_reference(arguments[index+1],current)
             except e.CallerError:
                 # Request addressing is only an optional source of existing
                 # calls here. Its rejection cannot replace the operation's
@@ -1370,7 +1402,7 @@ def _handle(server, raw, *, retained=False):
                             and raw_args[0] in {'query', 'lookup', 'collect', 'cancel', 'reconcile', 'retire', 'note'}):
                         purpose = _request_consumption(raw_args)
                         bound_rows = _bound_run_rows(ledger, step)
-                        addressed = e.resolve_call_reference(purpose.call_id, before | set(bound_rows))
+                        addressed = e.resolve_call_reference(purpose.call_id, before)
                         if addressed in bound_rows and (addressed not in before or purpose.command == 'lookup'):
                             bound_row = bound_rows[addressed]
                             bound_config = _submission_configuration(config, bound_row)
@@ -1398,7 +1430,7 @@ def _handle(server, raw, *, retained=False):
             if command == 'run' and resume_meta is None:
                 bound_row = ledger.get(step, reference, read_only=True)
                 if (isinstance(bound_row.get('call_id'), str)
-                        and response['result'].get('status') in {'unknown', 'unresolved', 'integrity_error', 'caller_error', 'unavailable', 'known_not_started'}):
+                        and response['result'].get('status') in {'unknown', 'unresolved', 'caller_error', 'unavailable', 'known_not_started'}):
                     bound_config = _submission_configuration(config, bound_row)
                     bound = _bound_call_response(ledger, bound_row, bound_config, read_only=True)
                     if bound is not None:
@@ -1425,7 +1457,8 @@ def _handle(server, raw, *, retained=False):
                 if resume_meta is not None:
                     seal_state, seal_result_ref = 'completed', resume_meta
                 elif bound_meta is not None:
-                    seal_state = ('completed' if status == 'known_not_started' and res.get('accepted') is False else 'unknown')
+                    seal_state = ('integrity_error' if status == 'integrity_error' else
+                        'completed' if status == 'known_not_started' and res.get('accepted') is False else 'unknown')
                     seal_call_id, seal_result_ref = bound_meta['call_id'], bound_meta
                 elif code == 2 and status == 'caller_error' and res.get('accepted') is False:
                     if {path.name for path in e.Records(config).calls()} - before:

@@ -126,8 +126,13 @@ def test_legacy_pending_reuses_complete_c001_nomination_interpretation(tmp_path,
         result_sha256=hashlib.sha256((record/'result.json').read_bytes()).hexdigest())
     pending=dict(version=1,step=2,job_ref=task_ref,result_ref=seal['result_ref'],prepared_seal=seal)
     c.write(tmp_path/accepted_prefix.PENDING,pending)
-    inventory=SimpleNamespace(record=record,task_ref=task_ref,base={},managed_calls=[call])
-    monkeypatch.setattr(originals,'node_from_base',lambda *args,**kwargs:owner)
+    inventory=SimpleNamespace(record=record,task_ref=task_ref,head=object(),managed_calls=[call])
+
+    def accepted_owner(root, step, *, head):
+        assert (root, step, head) == (tmp_path, job['step'], inventory.head)
+        return owner
+
+    monkeypatch.setattr(originals,'node_from_head',accepted_owner)
     monkeypatch.setattr(c,'_candidate_resolution_facts',lambda *args,**kwargs:facts)
     paths=[record/'science-output.json',record/'result.json',tmp_path/accepted_prefix.PENDING]
     before=[(path.read_bytes(),path.stat().st_ino) for path in paths]
@@ -190,8 +195,13 @@ def test_legacy_pending_reuses_recommendation_with_relative_root(tmp_path,monkey
     c.write(root/accepted_prefix.PENDING,pending)
     monkeypatch.chdir(tmp_path)
     relative_root=Path('instance')
-    inventory=SimpleNamespace(record=relative_root/'native-evidence/002',task_ref=task_ref,base={},managed_calls=[])
-    monkeypatch.setattr(originals,'node_from_base',lambda *args,**kwargs:owner)
+    inventory=SimpleNamespace(record=relative_root/'native-evidence/002',task_ref=task_ref,head=object(),managed_calls=[])
+
+    def accepted_owner(root, step, *, head):
+        assert (root, step, head) == (relative_root, job['step'], inventory.head)
+        return owner
+
+    monkeypatch.setattr(originals,'node_from_head',accepted_owner)
     monkeypatch.setattr(c,'_candidate_resolution_facts',lambda *args,**kwargs:facts)
     assert c._current_candidate_payload(relative_root,job,authored,inventory=inventory)==legacy
 
