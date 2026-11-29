@@ -356,3 +356,163 @@ def test_inherited_managed_code_uses_child_git_after_parent_controls_and_git_rem
         assert Path(selected['source']['path']).read_bytes() == original_code
     finally:
         code_versions.cleanup_export(child, step=selected['step'], call_id=selected['call_id'])
+
+
+@pytest.mark.process_e2e
+def test_inherited_managed_code_leaf_phase_and_call_succeed_and_cleanup_export(
+        tmp_path, capsys, monkeypatch, execution_registry):
+    import sys
+    import time
+    from scidiscovery.research_loop import candidate_refs, controller, delivery, history
+    from test_cli_end_to_end_continuity import _registered_nomination_original
+    from test_fork_execution import remove_parent_controls
+    from test_history_handoff import finish
+    root, work, _, canonical = _registered_nomination_original(
+        tmp_path, capsys, monkeypatch, generation='current', reference='exact')
+    original_code = (work / 'code/baseline.py').read_bytes()
+    finish(root, 2, 'A', [1], action='continue_w')
+    with controller._writer(root):pass
+    child = (tmp_path / 'child').resolve()
+    limits = dict(max_tokens=1000, max_seconds=30, max_steps=2)
+    preview = fork_service.preview(root, 2, child, budget=limits)
+    fork_service.create(root, 2, child, budget=limits, expected_preview_id=preview['preview_id'],
+        operation_id='inherited-managed-code-call')
+    owner = originals.node(child, 1)
+    candidate_id = candidate_refs.origin_candidate(owner.origin_identity, canonical)
+    receipts = [dict(step=1, seal_ref=history.source_seal_ref(owner))]
+    adapter = tmp_path / 'smoke_adapter.py'
+    adapter.write_text(
+        'import json, pathlib, sys\n'
+        'req = json.load(sys.stdin)\n'
+        'label = ("inputs/" + req["context"]["source_code_version"]["entry"]\n'
+        '    if req["context"].get("kind") == "managed_local_result" else "source.py")\n'
+        'code_path = pathlib.Path(req["object_refs"][label]["path"])\n'
+        'assert str(code_path).startswith(req["config"]["expected_prefix"])\n'
+        'assert code_path.read_bytes().hex() == req["config"]["expected_bytes_hex"]\n'
+        'print(json.dumps(dict(status="ok", operation_id=req["operation_id"],\n'
+        '    candidate_id=req["candidate_id"], artifact_ref=req["artifact_ref"],\n'
+        '    note="verified inherited code export")))\n',
+        encoding='utf-8')
+    spec = dict(adapter=str(adapter), launcher_argv=[sys.executable], inputs=[], source_roots=[],
+        config=dict(expected_prefix=str(child / 'host-runtime/code-versions/exports'),
+            expected_bytes_hex=original_code.hex()),
+        target={}, capabilities=['smoke'])
+    settings = c.settings(child)
+    monkeypatch.setattr(delivery, '_settings', lambda *args: dict(settings,
+        delivery_policy=dict(cleanup_seconds=5)))
+    monkeypatch.setattr(delivery, '_adapter', lambda *args, **kwargs: spec)
+    remove_parent_controls(root, child)
+    shutil.rmtree(root / 'host-runtime/code-versions/repository.git')
+    (work / 'code/baseline.py').write_bytes(b'changed parent draft')
+    refs = delivery.freeze_sources(child, receipts, candidate_id=candidate_id)
+    item = refs['items'][0]
+    assert item['status'] == 'audit_pending'
+    label = ('inputs/' + item['context']['source_code_version']['entry']
+        if item['context'].get('kind') == 'managed_local_result' else 'source.py')
+    stage = tmp_path / 'direct-stage'; stage.mkdir()
+    request = dict(delivery._staged(child, spec, item, 'op-direct-fallback', stage),
+        phase='smoke', deadline_boottime=time.clock_gettime(time.CLOCK_BOOTTIME) + 10)
+    export_path = Path(request['object_refs'][label]['path'])
+    assert export_path.is_file() and export_path.read_bytes() == original_code
+    direct_reply = delivery._call(spec, request, 10)
+    assert direct_reply is not None and direct_reply['status'] == 'ok', direct_reply
+    assert not export_path.exists()
+    monkeypatch.chdir(child.parent)
+    relative_child = Path(child.name)
+    copied = originals.copied_control(relative_child, Path(item['context']['accepted']['path']))
+    assert copied is not None and copied[0].origin_identity == owner.origin_identity
+    assert delivery._selected_code(relative_child, item['context'])['root'] == child
+    leaf_reply = delivery.leaf_phase(relative_child, item, 'op-relative-leaf', 'smoke', 10)
+    assert leaf_reply['status'] == 'ok' and leaf_reply['cleanup_confirmed'] is True, leaf_reply
+    assert not export_path.exists()
+
+
+@pytest.mark.process_e2e
+def test_inherited_execution_observation_tampering_fails_closed(
+        tmp_path, capsys, monkeypatch, execution_registry):
+    from scidiscovery.research_loop import candidate_refs, controller, delivery, history
+    from test_cli_end_to_end_continuity import _registered_nomination_original
+    from test_fork_execution import remove_parent_controls
+    from test_history_handoff import finish
+    root, _, _, canonical = _registered_nomination_original(
+        tmp_path, capsys, monkeypatch, generation='current', reference='exact')
+    finish(root, 2, 'A', [1], action='continue_w')
+    with controller._writer(root):pass
+    child = (tmp_path / 'child').resolve()
+    limits = dict(max_tokens=1000, max_seconds=30, max_steps=2)
+    preview = fork_service.preview(root, 2, child, budget=limits)
+    fork_service.create(root, 2, child, budget=limits, expected_preview_id=preview['preview_id'],
+        operation_id='inherited-observation-tamper')
+    owner = originals.node(child, 1)
+    candidate_id = candidate_refs.origin_candidate(owner.origin_identity, canonical)
+    receipts = [dict(step=1, seal_ref=history.source_seal_ref(owner))]
+    settings = c.settings(child)
+    monkeypatch.setattr(delivery, '_settings', lambda *args: dict(settings,
+        delivery_policy=dict(cleanup_seconds=5)))
+    monkeypatch.setattr(delivery, '_adapter', lambda *args, **kwargs:
+        dict(inputs=[], source_roots=[], config={}, target={}, capabilities=[]))
+    remove_parent_controls(root, child)
+    shutil.rmtree(root / 'host-runtime/code-versions/repository.git')
+    refs = delivery.freeze_sources(child, receipts, candidate_id=candidate_id)
+    item = refs['items'][0]
+    assert delivery._selected_code(child, item['context'])['root'] == child
+    manifest = originals._manifest(child)
+    entry = next(row for row in manifest['entries']
+        if row['visibility'] == 'host_proof' and row['path'].endswith('/execution-observation.json'))
+    assert 'content_sha256' in entry
+    copied = child / originals.FORK_DIRECTORY / entry['storage_path']
+    raw = copied.read_bytes()
+    copied.chmod(0o600)
+    copied.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
+    assert copied.stat().st_size == entry['size_bytes']
+    with pytest.raises(ValueError, match='content changed'):
+        fork_sources.validate_manifest(child, full=True)
+    with pytest.raises(ValueError, match='content changed'):
+        delivery._selected_code(child, item['context'])
+
+
+def test_inherited_host_proof_without_content_sha256_does_not_bypass_file_stat(tmp_path, monkeypatch):
+    from scidiscovery.research_loop import delivery
+    child, _, _, row, candidate_id, receipts = _managed_delivery_copy(
+        tmp_path, monkeypatch, registered=False)
+    manifest_path = child / originals.MANIFEST
+    manifest = c.read(manifest_path)
+    removed = False
+    for entry in manifest['entries']:
+        if entry['path'] == row['completed']['snapshot']:
+            assert 'content_sha256' in entry
+            entry.pop('content_sha256')
+            removed = True
+    assert removed
+    manifest_path.chmod(0o600)
+    c.write(manifest_path, manifest)
+    freeze = getattr(delivery.freeze_sources, '__wrapped__', delivery.freeze_sources)
+    with pytest.raises(ValueError, match='changed before freezing'):
+        freeze(child, receipts, candidate_id=candidate_id)
+
+
+def test_fork_pause_before_first_local_step_seals_returns_inherited_summary(tmp_path):
+    from scidiscovery.research_loop import controller, execution, handoff_state
+    from test_history_handoff import finish
+    from test_worker_led_strategy import instance
+    parent = instance(tmp_path / 'source', strategy=3)
+    finish(parent, 1, 'W', [], stage_intent='handoff', text='Inherited worker summary before pause.')
+    c.build_job(parent, 2, 'W', [1])
+    with controller._writer(parent):pass
+    child = tmp_path / 'child'
+    limits = dict(max_tokens=1000, max_seconds=60, max_steps=3)
+    preview = fork_service.preview(parent, 2, child, budget=limits)
+    assert preview['status'] == 'fork_preview_ready', preview
+    fork_service.create(parent, 2, child, budget=limits,
+        expected_preview_id=preview['preview_id'], operation_id='pause-before-local-seal')
+    assert (child / 'pause.request').exists()
+    assert not (child / 'jobs/001.json').exists()
+    expected = handoff_state.read_sealed(child, 1)
+    result = controller.run(child)
+    assert result['status'] == 'paused', result
+    assert result['completed_steps'] == 1 and result['last_step'] == 1
+    assert result['role'] == 'W' and result['next_role'] == 'W'
+    assert result['summary'] == c.result_summary(expected)
+    assert result['limitations'] == expected['limitations']
+    assert result['scientific_output_path'] == str(execution.raw(child, 1))
+    assert 'control_outcome' not in result and 'final_overrun' not in result

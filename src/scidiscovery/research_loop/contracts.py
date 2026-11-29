@@ -694,10 +694,9 @@ def _parent_view(job, ref, *, source=None, limitation_bytes=1024):
         elif job['role']=='W' and view['role'] in {'H','A','E'}:
             advice_step=(job.get('worker_continuation') or {}).get('advice_step')
             delivery_advice=False
-            latest_parent=(max((int(row['path'].split('/')[2]) for row in job.get('direct_refs',[])),
-                default=job['step']-1) if (job.get('delivery_review_state') or {}).get('version')==2
-                else job['step']-1)
-            if (job.get('worker_continuity_version')==2 and view['role']=='A'
+            from . import continuation
+            latest_parent=continuation.advice_parent_step(job)
+            if (job.get('worker_continuity_version') in (2,3) and view['role']=='A'
                     and ref['path']==f'inputs/parents/{latest_parent:03d}/conclusion.json'):
                 prior=delivery_review.binding(source['facts']['job'])
                 current=delivery_review.binding(job)
@@ -3072,8 +3071,10 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
         if 'worker_continuity_version' in retained:
             job['worker_continuity_version']=retained['worker_continuity_version']
     else:
-
-        job['worker_continuity_version']=2
+        latest_parent=max((int(Path(ref['path']).parts[2]) for ref in job.get('direct_refs',[])),
+            default=step-1)
+        job['worker_continuity_version']=(3 if role=='W' and job.get('normal_resume') is not None
+            and latest_parent!=step-1 else 2)
     advice = retained.get('role_guidance') if retained is not None else policy.get('role_guidance', {}).get(role)
     if advice is not None:
         job['role_guidance'] = advice
@@ -3239,6 +3240,12 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
         job['correction_request'] = correction_request
         from . import correction
         correction.validate_job(root, job)
+    if retained is not None and 'delivery_review_state' in retained:
+        job['delivery_review_state']=retained['delivery_review_state']
+    elif retained is None and (policy.get('delivery_review_policy') or {}).get('rework_enabled') is True:
+        job['delivery_review_state']=delivery_review.freeze_state(job,sources=parent_facts,
+            selected=policy['delivery_review_policy'],
+            limits=budget._snapshot(root,base,events) if delivery_review.scope(job)=='delivery_review' else None)
     if retained is not None:
         if 'worker_continuation' in retained:
             job['worker_continuation']=retained['worker_continuation']
@@ -3300,12 +3307,6 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
     if role=='W' and (retained.get('optional_worker_summary') is True if retained is not None
             else response_options(job)['worker_evidence_consultation']):
         job['optional_worker_summary']=True
-    if retained is not None and 'delivery_review_state' in retained:
-        job['delivery_review_state']=retained['delivery_review_state']
-    elif retained is None and (policy.get('delivery_review_policy') or {}).get('rework_enabled') is True:
-        job['delivery_review_state']=delivery_review.freeze_state(job,sources=parent_facts,
-            selected=policy['delivery_review_policy'],
-            limits=budget._snapshot(root,base,events) if delivery_review.scope(job)=='delivery_review' else None)
     if retained is None:
         review_phase = (_load_delivery_review_phase(root, job, base=base,
             sources=dict(parent_facts), members=dict(parent_members))

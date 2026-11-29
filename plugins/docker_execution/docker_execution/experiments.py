@@ -93,8 +93,8 @@ class DockerExecution:
             raise e.IntegrityError("Prepared code export changed")
         return payload
 
-    def acceptance_metadata(self, payload, *, parent=None, new=False, change=None, command_options=None):
-        options = command_options or {}
+    def validate_command_options(self, command_options=None):
+        options = {} if command_options is None else command_options
         if not isinstance(options, dict) or set(options) - {"arguments", "timeout_seconds", "result_declaration"}:
             raise e.CallerError(self._acceptance_options_error)
         arguments = options.get("arguments", [])
@@ -104,7 +104,15 @@ class DockerExecution:
                 or options["timeout_seconds"] <= 0):
             raise e.CallerError("--timeout-seconds must be a positive integer.")
         if "result_declaration" in options:
-            e.validate_result_declaration(options["result_declaration"])
+            try:
+                e.validate_result_declaration(options["result_declaration"])
+            except ValueError as error:
+                raise e.CallerError(str(error)) from error
+        return options
+
+    def acceptance_metadata(self, payload, *, parent=None, new=False, change=None, command_options=None):
+        options = self.validate_command_options(command_options)
+        arguments = options.get("arguments", [])
         metadata = dict(parent=dict(status="unknown", candidate_id=None, source="none"),
             change_intent=None, arguments=list(arguments), config_record=self.config,
             local_observation_version=1)

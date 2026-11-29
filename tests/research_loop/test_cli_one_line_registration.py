@@ -1074,3 +1074,54 @@ def test_memo_delta_bounds_carried_non_negative_clues():
     assert len(result['clues']) == research_memory.MAX_MERGED_CLUES
     assert result['clues'][-1]['observed_fact'] == 'newest-fact'
     assert result['question'] == 'Keep me'
+
+
+def test_merge_result_declarations_fills_explicit_null_candidate_metric():
+    cli = e._build_cli_result_declaration(
+        registers=['artifacts/model.bin'], retains=[], metrics=[], label='Baseline', candidate_metric='loss'
+    )
+    file_value = dict(
+        version=1,
+        metrics=[dict(name='loss', value=0.25)],
+        outputs=[dict(path='artifacts/model.bin')],
+        candidates=[dict(artifact='artifacts/model.bin', metric=None, label=None)],
+    )
+    merged, diagnostics = LocalExecution.merge_result_declarations(file_value, cli)
+    assert diagnostics == []
+    assert merged['candidates'] == [dict(artifact='artifacts/model.bin', metric='loss', label='Baseline')]
+    parsed = LocalExecution.parse_result(merged, [dict(name='model.bin')])
+    assert parsed['candidates'] == [dict(artifact='artifacts/model.bin', metric='loss', label='Baseline')]
+    assert not parsed.get('diagnostics')
+
+
+def test_non_authority_local_w_registration_without_experiment_dir_rejects_before_code_capture(
+        tmp_path, monkeypatch, capsys, execution_registry, trusted_local_launch):
+    from scidiscovery.research_loop import code_versions, experiment_client, shared_input_views
+    work, config, config_path = _w_config(tmp_path)
+    assert config.get('host_execution_authority') is None
+    script = work / 'code/train.py'
+    script.write_text('print("train")\n', encoding='utf-8')
+    monkeypatch.setattr(experiment_client, 'load_client_facts',
+        lambda cfg: dict(root=tmp_path, work=work, job=dict(step=1, role='W')))
+    monkeypatch.setattr(experiment_client, '_observe_code_path', lambda path, *, facts: Path(path).absolute())
+    monkeypatch.setattr(experiment_client, '_observe_input_reference', lambda cfg, path, *, facts: e.proof(path))
+    monkeypatch.setattr(experiment_client, '_observe_payload_path', lambda cfg, path, *, facts: Path(path).absolute())
+    monkeypatch.setattr(experiment_client, '_observe_code_selection',
+        lambda cfg, logical, *, resolved, experiment_directory, facts: dict(
+            selection='directory', code_root=work / 'code', entry='train.py'))
+    monkeypatch.setattr(shared_input_views, 'dynamic_root', lambda *args, **kwargs: None)
+    monkeypatch.setattr(e, '_require_new_execution', lambda *args, **kwargs: None)
+    monkeypatch.setattr(code_versions, 'capture',
+        lambda *args, **kwargs: pytest.fail('code_versions.capture must not run before check_registration_runtime'))
+    code = e.main([
+        '--config', str(config_path), 'run',
+        '--script', str(script),
+        '--declare', 'probe', '--question', 'Check runtime',
+        '--register', 'artifacts/model.bin',
+    ])
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 2
+    assert payload['status'] == 'caller_error' and payload['accepted'] is False
+    assert '--experiment-dir' in payload['note']
+    assert not (Path(config['record_dir']) / 'research.json').exists()
+    assert e.Records(config).calls() == []

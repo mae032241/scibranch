@@ -942,12 +942,13 @@ def _finish(root, settings, status, completed, last, *, reason=None, next_role=N
             route_reason=last.get("route_reason", ""), summary=contracts.result_summary(last),
             limitations=last["limitations"],
             scientific_output_path=str(execution.raw(root, completed)))
-        control = contracts.read(_record(root, completed) / 'result-identity.json').get('control_outcome')
-        if control is not None:
-            result['control_outcome'] = control
-        completion = contracts.read(execution.record(root, completed) / 'native-outcome.json').get('final_a_completion')
-        if completion is not None:
-            result['final_overrun'] = completion['final_overrun']
+        if (Path(root) / 'jobs' / f'{completed:03d}.json').exists():
+            control = contracts.read(_record(root, completed) / 'result-identity.json').get('control_outcome')
+            if control is not None:
+                result['control_outcome'] = control
+            completion = contracts.read(execution.record(root, completed) / 'native-outcome.json').get('final_a_completion')
+            if completion is not None:
+                result['final_overrun'] = completion['final_overrun']
     if reason is not None:
         result["reason"] = reason
     if next_role is not None:
@@ -1123,14 +1124,14 @@ def _route(root, step, role, result, job, current_h, current_w, *, audit_unavail
                 if result['next_action']=='resume_research':
                     return Route(role='W',parents=parents,
                         instruction=guidance.resume_research(step,result['decision_request'],instruction,
-                            include_request=job.get('worker_continuity_version')!=2,
+                            include_request=job.get('worker_continuity_version') not in (2,3),
                             worker_delivery_owner=job.get('worker_delivery_owner') is True),
                         current_h=current_h,current_w=current_w)
                 if bound['corrections_used']!=0:
                     raise ValueError('Delivery correction allowance is consumed')
                 return Route(role='W',parents=parents,
                     instruction=guidance.delivery_correction(step,result['decision_request'],instruction,
-                        include_request=job.get('worker_continuity_version')!=2,
+                        include_request=job.get('worker_continuity_version') not in (2,3),
                         worker_delivery_owner=job.get('worker_delivery_owner') is True),
                     evidence_return=delivery_review.make('delivery_correction',step,1),
                     current_h=current_h,current_w=current_w)
@@ -1198,7 +1199,7 @@ def _route(root, step, role, result, job, current_h, current_w, *, audit_unavail
             return Route(role={'revise_h':'H','review':'A','extract':'E'}[intent],parents=_parents(current_h,step),
                 instruction=guidance.worker_consultation(step,instruction,
                     question=None if job.get('task_view_version')==contracts.TASK_VIEW_VERSION else consultation,intent=intent,
-                    same_session=job.get('worker_continuity_version') in (1,2)),
+                    same_session=job.get('worker_continuity_version') in (1,2,3)),
                 evidence_return=dict(role='W',step=step),current_h=current_h,current_w=current_w)
         if intent=='continue':
             return Route(role='A',parents=_parents(current_h,step),

@@ -627,7 +627,8 @@ class LocalExecution:
                         finite = len(observed) == 1 and type(observed[0].get('value')) in (int, float)
                         try:finite = finite and math.isfinite(observed[0]['value'])
                         except OverflowError:finite = False
-                        conflict = (artifact in existing_candidates and 'metric' in existing_candidates[artifact]
+                        conflict = (artifact in existing_candidates
+                            and existing_candidates[artifact].get('metric') is not None
                             and existing_candidates[artifact]['metric'] != name)
                         if not finite or static or conflict:
                             diagnostics.append(dict(field=f'cli.candidates[{index}].metric',

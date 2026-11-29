@@ -927,3 +927,116 @@ def test_terminal_registration_waits_for_container_measurements_and_keeps_script
     if measured:
         assert completed["result"]["candidates"][0]["metric"] == "loss"
     assert len(backend.launches) == 1
+
+
+def _research_container_config(tmp_path, executor):
+    from docker_execution.config import configure as docker_configure
+    configure_backend = configure if executor == "harbor_execution:experiment" else docker_configure
+    scope = dict(step=1, role="W", job_ref=dict(path=str(tmp_path / "job.json")),
+        execution_key=dict(path=str(tmp_path / "intent.json")), mechanism_ref=None,
+        handoff_protocol=protocol.CURRENT)
+    return e.freeze(dict(
+        configure_backend(dict(container_id=CONTAINER, container_root="/tmp/scid-trial"), None, binding="experiment"),
+        record_dir=str(tmp_path / "records"), scope=scope,
+        admission=dict(version=1, mode="hard"),
+        research_strategy_version=3, worker_research_goal_id="container-fixture", breadth=None,
+    ), executor)
+
+
+@pytest.mark.parametrize("executor", ["docker_execution:experiment", "harbor_execution:experiment"])
+def test_container_run_invalid_command_options_with_declare_preserves_research(
+        tmp_path, registered, monkeypatch, capsys, executor):
+    config = _research_container_config(tmp_path, executor)
+    config_path = tmp_path / "cli-config.json"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    code_dir = tmp_path / "code"
+    code_dir.mkdir()
+    script = code_dir / "run.py"
+    script.write_text("print('ok')\n", encoding="utf-8")
+    exp_dir = tmp_path / "experiments/x"
+    exp_dir.mkdir(parents=True)
+
+    assert e.main(["--config", str(config_path), "research-declare", "--declare", "base", "--question", "Baseline?"]) == 0
+    capsys.readouterr()
+    record_dir = Path(config["record_dir"])
+    before = (record_dir / "research.json").read_bytes()
+
+    backend = FakeBackend()
+    monkeypatch.setattr("harbor_execution.experiments.DockerBackend", lambda cfg: backend)
+    monkeypatch.setattr("docker_execution.experiments.DockerBackend", lambda cfg: backend)
+
+    code = e.main([
+        "--config", str(config_path), "run",
+        "--declare", "m1", "--question", "q",
+        "--script", str(script),
+        "--experiment-dir", str(exp_dir),
+    ])
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 2
+    assert payload["status"] == "caller_error" and payload["accepted"] is False
+    assert "--experiment-dir" in payload["note"]
+    assert (record_dir / "research.json").read_bytes() == before
+    assert not (record_dir / "research/000002.json").exists()
+    assert backend.launches == []
+    assert e.Records(config).calls() == []
+
+    # A valid run after the rejected option commits the declaration before external preparation.
+    valid_code = e.main([
+        "--config", str(config_path), "run",
+        "--declare", "m1", "--question", "q",
+        "--script", str(script),
+    ])
+    valid_payload = json.loads(capsys.readouterr().out)
+    assert valid_code == 2 and valid_payload["status"] in {"submitted", "running"}
+    assert len(backend.launches) == 1
+    pointer = json.loads((record_dir / "research.json").read_text(encoding="utf-8"))
+    assert pointer["revision"] == 2
+    assert "w001.m1" in json.loads(Path(pointer["original_ref"]["path"]).read_text(encoding="utf-8"))["mechanisms"]
+
+
+@pytest.mark.parametrize("executor", ["docker_execution:experiment", "harbor_execution:experiment"])
+def test_container_run_failed_code_capture_with_declare_preserves_research(
+        tmp_path, registered, monkeypatch, capsys, executor):
+    from scidiscovery.research_loop import code_versions, experiment_client, shared_input_views
+    config = _research_container_config(tmp_path, executor)
+    config_path = tmp_path / "cli-config.json"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    code_dir = tmp_path / "code"
+    code_dir.mkdir()
+    script = code_dir / "run.py"
+    script.write_text("print('ok')\n", encoding="utf-8")
+
+    assert e.main(["--config", str(config_path), "research-declare", "--declare", "base", "--question", "Baseline?"]) == 0
+    capsys.readouterr()
+    record_dir = Path(config["record_dir"])
+    before = (record_dir / "research.json").read_bytes()
+
+    backend = FakeBackend()
+    monkeypatch.setattr("harbor_execution.experiments.DockerBackend", lambda cfg: backend)
+    monkeypatch.setattr("docker_execution.experiments.DockerBackend", lambda cfg: backend)
+    monkeypatch.setattr(experiment_client, "load_client_facts",
+        lambda cfg: dict(root=tmp_path, work=tmp_path, job=dict(step=1, role="W")))
+    monkeypatch.setattr(experiment_client, "_observe_code_path", lambda path, *, facts: Path(path).absolute())
+    monkeypatch.setattr(experiment_client, "_observe_input_reference", lambda cfg, path, *, facts: e.proof(path))
+    monkeypatch.setattr(experiment_client, "_observe_payload_path", lambda cfg, path, *, facts: Path(path).absolute())
+    monkeypatch.setattr(experiment_client, "_observe_code_selection",
+        lambda cfg, logical, *, resolved, experiment_directory, facts: dict(
+            selection="directory", code_root=code_dir, entry="run.py"))
+    monkeypatch.setattr(shared_input_views, "dynamic_root", lambda *args, **kwargs: None)
+    monkeypatch.setattr(e, "_require_new_execution", lambda *args, **kwargs: None)
+    def fail_capture(*args, **kwargs):
+        raise ValueError("simulated capture failure")
+    monkeypatch.setattr(code_versions, "capture", fail_capture)
+
+    code = e.main([
+        "--config", str(config_path), "run",
+        "--declare", "m1", "--question", "q",
+        "--script", str(script),
+    ])
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 2
+    assert payload["status"] == "caller_error" and payload["accepted"] is False
+    assert (record_dir / "research.json").read_bytes() == before
+    assert not (record_dir / "research/000002.json").exists()
+    assert backend.launches == []
+    assert e.Records(config).calls() == []

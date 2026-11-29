@@ -19,6 +19,7 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 import re
+import stat
 import sys
 import time
 import traceback
@@ -78,15 +79,19 @@ def _metadata_prepare(command,path,value,result,*,existing=False):
         original=proof(path)
     else:
         staged=directory/'metadata-original.json'
-        if staged.exists():
-            if c.read(c.regular(staged))!=value:raise IntegrityError('Prepared metadata original changed')
+        if staged.exists() or staged.is_symlink():
+            try:existing_value=c.read(c.regular(staged))
+            except (OSError,ValueError) as error:raise IntegrityError('Prepared metadata original changed') from error
+            if existing_value!=value:raise IntegrityError('Prepared metadata original changed')
         else:
-            c.write(staged,value);staged.chmod(0o400)
+            atomic_files.publish_bytes(staged,encoded(value),mode=0o400)
         original=proof(staged)
     intent=dict(binding=binding,command=command,path=str(path),value=value,result=result,original=original)
     destination=directory/'metadata-publication.json'
-    if destination.exists():
-        if c.read(c.regular(destination))!=intent:raise IntegrityError('Original metadata publication changed')
+    if destination.exists() or destination.is_symlink():
+        try:existing_intent=c.read(c.regular(destination))
+        except (OSError,ValueError) as error:raise IntegrityError('Original metadata publication changed') from error
+        if existing_intent!=intent:raise IntegrityError('Original metadata publication changed')
     else:c.write(destination,intent)
     if not existing:
         path.parent.mkdir(parents=True,exist_ok=True)
@@ -1660,10 +1665,21 @@ class Records:
         from . import worker_research
         if worker_research.enabled(self.config):_require_new_execution(self.config)
         with self.admission_lease(context=storage.Deadline(self.config['max_seconds'])):
-            # External preparation can acquire effects. For an in-process Local
-            # preparation the same node writer can defer publication to acceptance.
+            # External preparation can acquire effects; callers defer
+            # declaration publication until external preparation starts or
+            # in-process Local acceptance commits.
             return self.admission_binding(mechanism,expected_calls=expected_calls,_research_publish=not defer_declaration,
                 review_facts=review_facts)
+
+    @_configuration_effect
+    def commit_pending_declaration(self, *, context=None):
+        if self._pending_declaration is None:
+            return
+        from . import worker_research
+        with self.admission_lease(context=context):
+            if self._pending_declaration is not None:
+                worker_research.publish(self.config, *self._pending_declaration)
+                self._pending_declaration = None
 
     def accept(self, descriptor, metadata, interface, *, expected_calls=None, mechanism=None, recovery_admission=None, recovery_binding=None, operation_context=None, _local_preparation=False):
         from . import experiment_client
@@ -2571,9 +2587,18 @@ def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, cl
     from .local_experiments import LocalExecution
     local_preparation=(type(adapter) is LocalExecution
         and config['execution_interface']['executor']=='local_execution:command')
+    if command_options is not None:
+        validate=getattr(adapter,'validate_command_options',None)
+        if callable(validate):
+            validate(command_options)
+        if not local_preparation:
+            parameters=inspect.signature(adapter.acceptance_metadata).parameters
+            if ('command_options' not in parameters
+                    and not any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values())):
+                raise UnsupportedExecution('Selected executor does not support local command options')
     preflight_review={}
     try:binding=records.preflight(expected_calls=expected_calls,mechanism=mechanism,review_facts=preflight_review,
-        defer_declaration=local_preparation)
+        defer_declaration=True)
     except (ReviewRequired,breadth.OpportunityRequired) as error:_raise_admission_refusal(error)
     except ConcurrentExecution:return None
     if binding is not None and not config.get('research_strategy_version')==3:mechanism=binding['mechanism_ref']
@@ -2583,19 +2608,20 @@ def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, cl
         except (UnsupportedExecution,common.UnsupportedExecution) as error:
             return dict(status='known_not_started',accepted=False,error='unsupported_execution',
                 note=_diagnostic(error,'Managed Local launch is unsupported',config=config,detail=True))
-        if config.get('host_execution_authority') is not None:
-            adapter.check_registration_runtime(command_options or {},frozen_code=selection is not None,
-                project=(client_facts.get('job') or {}).get('project'))
+        adapter.check_registration_runtime(command_options or {},frozen_code=selection is not None,
+            project=(client_facts.get('job') or {}).get('project'))
     call_id = f'{len(expected_calls)+1:04d}-{uuid.uuid4().hex}'
+    operation_context=storage.Deadline(config['max_seconds'])
     if config.get('host_execution_authority') is not None:
         from . import execution_authority
         try:call_id=execution_authority.host_services(config).call_identity(payload,len(expected_calls)+1,
             binding if config.get('research_strategy_version')==3 else
             binding['mechanism_ref'] if binding is not None else mechanism)
         except breadth.OpportunityRequired as error:_raise_admission_refusal(error)
+        if not local_preparation:
+            records.commit_pending_declaration(context=operation_context)
     descriptor = payload.model_copy(update={'name':call_id})
     options = dict(command_options=command_options) if command_options is not None else {}
-    operation_context=storage.Deadline(config['max_seconds'])
     # Legacy direct Local input selection is host-owned and effect-free. New W
     # code reaches every adapter through its exact Git export first.
     local_metadata=(_local_metadata(adapter,descriptor,parent=parent,new=new,change=change,**options)
@@ -2622,6 +2648,8 @@ def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, cl
                 local_metadata=_local_metadata(adapter,descriptor,parent=parent,new=new,change=change,
                     command_options=dict(command_options or {},source_script=str(logical)),
                     _code_version=dict(code_version),client_facts=client_facts)
+        if not local_preparation:
+            records.commit_pending_declaration(context=operation_context)
         preparation_started=True
         prepared = adapter.prepare(descriptor, preparation_profile='research_loop.v1', exchange_directory=records.root)
         try:
@@ -3247,43 +3275,97 @@ def call_registrations(call_dir, *, call_id, scope):
     return entries
 
 
-@_configuration_effect
-def recover_metadata_publication(config, *, binding, command, allow_repair=True, read_only=False):
+def _recover_metadata_publication(config, *, binding, command, allow_repair=True, read_only=False):
     """Recover a committed exact metadata original without redispatching it."""
     from . import contracts as c,worker_research
     directory=Path(binding['original']['path']).parent
     path=directory/'metadata-publication.json'
     try:path.lstat()
     except FileNotFoundError:return None
-    intent=c.read(c.regular(path))
+    try:intent=c.read(c.regular(path))
+    except (OSError,ValueError) as error:
+        raise IntegrityError('Metadata publication intent is unavailable') from error
     if (not isinstance(intent,dict) or set(intent)!={'binding','command','path','value','result','original'}
-            or intent['binding']!=binding or intent['command']!=command):
+            or intent['binding']!=binding or intent['command']!=command
+            or not isinstance(intent['path'],str)):
         raise IntegrityError('Metadata publication lost its original claim')
+    saved_original=intent['original']
+    if (not isinstance(saved_original,dict)
+            or not isinstance(saved_original.get('path'),str)
+            or type(saved_original.get('size_bytes')) is not int or saved_original['size_bytes']<0
+            or type(saved_original.get('file_stat')) is not list or len(saved_original['file_stat'])!=4
+            or any(type(item) is not int for item in saved_original['file_stat'])
+            or saved_original['file_stat'][2]!=saved_original['size_bytes']):
+        raise IntegrityError('Metadata publication original reference is invalid')
     original=Path(intent['path'])
     if (not original.is_absolute() or original.resolve()!=original
             or not (original.is_relative_to(Path(config['record_dir']))
                 or command=='research-declare' and original==directory/'metadata-result.json')):
         raise IntegrityError('Metadata publication escaped its original record namespace')
+    staged=directory/'metadata-original.json'
+    if saved_original['path'] not in {str(original),str(staged)}:
+        raise IntegrityError('Metadata publication original reference escaped its exact claim')
     ack=directory/'metadata-ack.json'
+    try:ack.lstat()
+    except FileNotFoundError:ack_present=False
+    else:
+        ack_present=True
+        try:c.regular(ack)
+        except (OSError,ValueError) as error:
+            raise IntegrityError('Metadata publication acknowledgement must be a regular file') from error
     try:original.lstat()
     except FileNotFoundError:
-        if ack.exists():raise IntegrityError('Acknowledged metadata original is unavailable') from None
+        if ack_present:raise IntegrityError('Acknowledged metadata original is unavailable') from None
         return None
-    if c.read(c.regular(original))!=intent['value']:
+    try:reference=proof(c.regular(original))
+    except (OSError,ValueError) as error:
+        raise IntegrityError('Metadata publication original must be a regular file') from error
+    staged_link=(saved_original['path']==str(staged) and original!=directory/'metadata-result.json')
+    if not ack_present and staged_link and reference['file_stat'][1]!=saved_original['file_stat'][1]:
+        if staged.exists() or staged.is_symlink():
+            try:staged_ref=proof(c.regular(staged))
+            except (OSError,ValueError) as error:
+                raise IntegrityError('Prepared metadata original must be a regular file') from error
+            if staged_ref['file_stat'][:2]!=reference['file_stat'][:2]:
+                return None
+        else:
+            return None
+    try:observed_value=c.read(c.regular(original))
+    except (OSError,ValueError) as error:
+        raise IntegrityError('Metadata publication original changed') from error
+    if observed_value!=intent['value']:
         raise IntegrityError('Metadata publication original changed')
-    reference=proof(original)
-    if (not isinstance(intent['original'],dict)
-            or intent['original'].get('size_bytes')!=reference['size_bytes']
-            or intent['original'].get('file_stat')!=reference['file_stat']):
+    if not _matches_retained_file(reference,saved_original):
         raise IntegrityError('Metadata publication belongs to a different original operation')
     expected=dict(binding=binding,command=command,original=reference,result=intent['result'])
-    if ack.exists():
-        if c.read(c.regular(ack))!=expected:raise IntegrityError('Metadata publication acknowledgement changed')
+    if ack_present:
+        try:ack_value=c.read(c.regular(ack))
+        except (OSError,ValueError) as error:
+            raise IntegrityError('Metadata publication acknowledgement changed') from error
+        if ack_value!=expected:raise IntegrityError('Metadata publication acknowledgement changed')
     elif not read_only:c.write(ack,expected)
     if not read_only and allow_repair and command=='research-declare' and original.parent==Path(config['record_dir'])/'research':
         with Records(config).admission_lease():
             worker_research.load(config,recover=True)
     return intent['result'],original
+
+
+@_configuration_effect
+def _recover_metadata_publication_write(config, *, binding, command, allow_repair=True):
+    return _recover_metadata_publication(config, binding=binding, command=command,
+        allow_repair=allow_repair, read_only=False)
+
+
+def recover_metadata_publication(config, *, binding, command, allow_repair=True, read_only=False):
+    """Recover a committed exact metadata original without redispatching it."""
+    if read_only:
+        if config.get('scope') is not None:
+            from .protocol import require_scope
+            require_scope(config['scope'])
+        return _recover_metadata_publication(config, binding=binding, command=command,
+            allow_repair=False, read_only=True)
+    return _recover_metadata_publication_write(config, binding=binding, command=command,
+        allow_repair=allow_repair)
 
 
 @_configuration_effect
@@ -3692,10 +3774,13 @@ def _fetch_file_matches(path, original, *, context):
 
 
 def _fetch_stage_cleanup(staged):
-    staged.unlink(missing_ok=True)
+    try:
+        staged.unlink(missing_ok=True)
+    except OSError:
+        pass
     try:
         staged.parent.rmdir()
-    except FileNotFoundError:
+    except OSError:
         pass
 
 
@@ -3792,9 +3877,78 @@ def _recover_anonymous_container_fetch(records, work, source, destination, recei
         allow_publish=False, recovery=True)
 
 
+def _load_fetch_recovery(config, source, destination, *, binding, work, records):
+    destination = Path(destination)
+    if not destination.is_absolute():
+        destination = work / destination
+    ready_path = _fetch_ready_path(records, binding)
+    if not ready_path.exists() and not ready_path.is_symlink():
+        return None
+    try:
+        ready = json.loads(read(ready_path, MAX_BYTES))
+    except (OSError, ValueError) as error:
+        raise IntegrityError('Container fetch recovery original is unreadable') from error
+    if (not isinstance(ready, dict) or set(ready) != {'version', 'scope', 'claim', 'staged_path',
+            'source', 'path', 'size_bytes', 'sha256', 'file_stat'}
+            or ready['version'] != 1 or ready['scope'] != config['scope'] or ready['claim'] != binding
+            or ready['source'] != source or ready['path'] != str(destination)
+            or not isinstance(ready['staged_path'], str)
+            or type(ready['size_bytes']) is not int or ready['size_bytes'] < 0
+            or not isinstance(ready['sha256'], str) or re.fullmatch(r'[0-9a-f]{64}', ready['sha256']) is None
+            or type(ready['file_stat']) is not list or len(ready['file_stat']) != 4
+            or any(type(item) is not int for item in ready['file_stat'])
+            or ready['file_stat'][2] != ready['size_bytes']):
+        raise IntegrityError('Container fetch recovery differs from its original claim')
+    staged = Path(ready['staged_path'])
+    if (staged.name != 'file' or not staged.parent.name.startswith('.scid-fetch-')
+            or staged.resolve() != staged or not staged.is_relative_to(work)):
+        raise IntegrityError('Container fetch staging namespace changed')
+    receipts = _fetch_receipts(records)
+    return destination, ready_path, ready, receipts
+
+
+def _recover_container_fetch_read_only(config, source, destination, *, binding):
+    from . import experiment_client, storage_policy as storage
+    if not isinstance(binding, dict):
+        raise IntegrityError('Container fetch recovery requires its exact original claim')
+    facts = experiment_client.load_client_facts(config)
+    if facts['work'] is None:
+        raise CallerError('Container file fetch requires an assigned task workspace.')
+    records = Records(config)
+    loaded = _load_fetch_recovery(config, source, destination, binding=binding,
+        work=facts['work'], records=records)
+    if loaded is None:
+        return None
+    destination, ready_path, ready, receipts = loaded
+    context = storage.Deadline(_fetch_operation_seconds(config))
+    reference = proof(ready_path, context=context)
+    matches = [(path, value) for path, value in receipts
+        if value.get('ready_original', {}).get('path') == str(ready_path)]
+    if len(matches) > 1:
+        raise IntegrityError('Container import has multiple original receipts')
+    fetched = {key: ready[key] for key in ('source', 'path', 'size_bytes', 'sha256')}
+    if matches:
+        receipt_path, receipt = matches[0]
+        if receipt != dict(version=2, sequence=receipt['sequence'], scope=config['scope'],
+                **fetched, ready_original=reference):
+            raise IntegrityError('Container import receipt changed its prepared original')
+        return dict(fetched, status='fetched', path=destination.relative_to(facts['work']).as_posix()), receipt_path
+    try:
+        st = destination.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_ino != ready['file_stat'][1]:
+        return None
+    try:
+        destination = _observe_fetch_destination(facts['work'], destination, allow_existing=True)
+        _fetch_file_matches(destination, ready, context=context)
+    except (CallerError, IntegrityError):
+        return None
+    return dict(fetched, status='fetched', path=destination.relative_to(facts['work']).as_posix()), ready_path
+
+
 @_configuration_effect
-def recover_container_fetch(config, source, destination, *, binding, allow_publish=True):
-    """Finish only the exact prepared original; never contact an executor."""
+def _recover_container_fetch_write(config, source, destination, *, binding, allow_publish=True):
     from . import experiment_client
     if not isinstance(binding, dict):
         raise IntegrityError('Container fetch recovery requires its exact original claim')
@@ -3803,23 +3957,11 @@ def recover_container_fetch(config, source, destination, *, binding, allow_publi
         raise CallerError('Container file fetch requires an assigned task workspace.')
     records = Records(config)
     with records.lease():
-        destination = Path(destination)
-        if not destination.is_absolute():
-            destination = facts['work'] / destination
-        ready_path = _fetch_ready_path(records, binding)
-        if not ready_path.exists() and not ready_path.is_symlink():
+        loaded = _load_fetch_recovery(config, source, destination, binding=binding,
+            work=facts['work'], records=records)
+        if loaded is None:
             return None
-        ready = json.loads(read(ready_path, MAX_BYTES))
-        if (not isinstance(ready, dict) or set(ready) != {'version', 'scope', 'claim', 'staged_path',
-                'source', 'path', 'size_bytes', 'sha256', 'file_stat'}
-                or ready['version'] != 1 or ready['scope'] != config['scope'] or ready['claim'] != binding
-                or ready['source'] != source or ready['path'] != str(destination)):
-            raise IntegrityError('Container fetch recovery differs from its original claim')
-        staged = Path(ready['staged_path'])
-        if (staged.name != 'file' or not staged.parent.name.startswith('.scid-fetch-')
-                or staged.resolve() != staged or not staged.is_relative_to(facts['work'])):
-            raise IntegrityError('Container fetch staging namespace changed')
-        receipts = _fetch_receipts(records)
+        destination, ready_path, ready, receipts = loaded
         if not any(value.get('ready_original', {}).get('path') == str(ready_path) for _, value in receipts):
             destination = _observe_fetch_destination(facts['work'], destination, allow_existing=True)
         completed = _complete_container_fetch(records, ready_path, ready, destination,
@@ -3828,6 +3970,17 @@ def recover_container_fetch(config, source, destination, *, binding, allow_publi
             return None
         fetched, receipt_path = completed
         return dict(fetched, status='fetched', path=destination.relative_to(facts['work']).as_posix()), receipt_path
+
+
+def recover_container_fetch(config, source, destination, *, binding, allow_publish=True, read_only=False):
+    """Finish only the exact prepared original; never contact an executor."""
+    if read_only:
+        if config.get('scope') is not None:
+            from .protocol import require_scope
+            require_scope(config['scope'])
+        return _recover_container_fetch_read_only(config, source, destination, binding=binding)
+    return _recover_container_fetch_write(config, source, destination,
+        binding=binding, allow_publish=allow_publish)
 
 
 @_configuration_effect
@@ -3912,12 +4065,23 @@ def fetch_container_file(config, adapter, source, destination):
             # through which to recover a prepared import. Undo only our exact,
             # unchanged generation when final receipt publication did not finish.
             final = records.root / 'fetches' / f'{len(receipts) + 1:04d}.json'
-            if binding is None and not final.exists() and ready is not None and destination.exists():
-                from . import storage_policy as storage
-                _fetch_file_matches(destination, ready, context=storage.Deadline(_fetch_operation_seconds(config)))
-                destination.unlink()
-                atomic_files._sync_directory(destination.parent)
-            if not ready_path.exists() or binding is None and not final.exists():
+            final_absent = not final.exists() and not final.is_symlink()
+            if binding is None and final_absent:
+                if ready is not None and destination.exists() and not destination.is_symlink():
+                    from . import storage_policy as storage
+                    try:
+                        _fetch_file_matches(destination, ready, context=storage.Deadline(_fetch_operation_seconds(config)))
+                        destination.unlink()
+                        atomic_files._sync_directory(destination.parent)
+                    except (OSError, ValueError, IntegrityError):
+                        pass
+                if ready_path.exists() and not ready_path.is_symlink() and not destination.exists() and not destination.is_symlink():
+                    try:
+                        ready_path.unlink(missing_ok=True)
+                        atomic_files._sync_directory(ready_path.parent)
+                    except OSError:
+                        pass
+            if (not ready_path.exists() and not ready_path.is_symlink()) or binding is None and final_absent:
                 _fetch_stage_cleanup(staged)
             raise
     return dict(fetched, status='fetched', path=destination.relative_to(facts['work']).as_posix())

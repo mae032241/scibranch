@@ -253,6 +253,7 @@ def test_final_budget_resume_keeps_exact_a_advice_and_rework_lineage_across_skip
     assert state['rework_window_seconds']==900.
     task=c.read(c.workspace(root,4)/'science-task.json')
     if legacy:
+        assert 'worker_continuation' not in worker and 'delivery_context' not in worker
         paths=[root/'jobs/004.json',c.workspace(root,4)/'science-task.json']
         originals={path:path.read_bytes() for path in paths}
         with monkeypatch.context() as readonly:
@@ -270,6 +271,8 @@ def test_final_budget_resume_keeps_exact_a_advice_and_rework_lineage_across_skip
             evidence_return=route.evidence_return)==worker
         assert all(path.read_bytes()==value for path,value in originals.items())
         return
+    assert worker['worker_continuation']['requester_step']==1
+    assert worker['worker_continuation']['advice_step']==2
     advice=next(row for row in task['parents'] if row.get('relation')=='consultation_advice')
     assert advice['conclusion']=='inputs/parents/002/conclusion.json'
     assert advice['decision_request']==REQUEST and advice['next_action']==action
@@ -432,7 +435,11 @@ def test_pre_rule_finish_original_validates_and_survives_real_sealed_and_fork_co
     plan=dict(manifest,source_root=str(root),entries=list(closure.entries.values()),
         source_paths=closure.paths,blocked_reasons=[])
     copied=fork_sources.copy_source(plan,tmp_path/'copied-controls')
-    assert copied['entries']==plan['entries']
+    assert [{key:value for key,value in row.items() if key!='content_sha256'} for row in copied['entries']]==plan['entries']
+    assert all('content_sha256' in row for row in copied['entries']
+        if row['visibility']=='host_proof'
+        and row['path'] not in {'settings.json','settings-identity.json'}
+        and Path(row['path']).name!='native.jsonl')
     assert {name:originals.source_record(source,name).read_bytes() for name in before}==before
 
 
@@ -1048,3 +1055,203 @@ def test_unavailable_consultation_cursor_uses_inherited_completed_job(tmp_path,m
     assert cursor.source_job is source and cursor.last is payload
     assert cursor.completed==2 and cursor.first_step==4 and list(cursor.route.parents)==[2]
     assert not (tmp_path/'jobs/002.json').exists()
+
+
+@pytest.mark.parametrize('rework_enabled',[True,False],ids=['rework-enabled','rework-disabled'])
+@pytest.mark.parametrize('action',['continue_w','resume_research'])
+def test_final_budget_resume_populates_continuation_and_delivery_context_across_skipped_step(
+        tmp_path,rework_enabled,action):
+    from unittest.mock import patch
+    from scidiscovery.research_loop import continuation, execution
+    root=instance(tmp_path,strategy=3,delivery_review_policy=dict(rework_enabled=rework_enabled))
+    memory=dict(
+        question='Does the candidate artifact satisfy the validation check?',
+        candidates=[dict(
+            candidate='artifacts/model.bin',
+            data='public split',
+            evaluation='validation check',
+            evidence=[],
+            failure_condition='none observed yet',
+            open_question='Check the single validation gap',
+            limitations=['Public split only'],
+        )],
+    )
+    write=c.write
+    def authored_w(path,value):
+        if path.name=='science-output.json':
+            value=dict(value,research_memory=copy.deepcopy(memory))
+        return write(path,value)
+    with patch.object(c,'write',authored_w):
+        finish(root,1,'W',[],stage_intent='decision',
+            files={'model.bin':'candidate bytes\n'},
+            text='Trained candidate artifacts/model.bin on the public split.')
+    assessor=review(root,step=2,source=1,parents=[1])
+    request=dict(decision='candidate',
+        question='Does artifacts/model.bin pass the validation check?',
+        change_criterion='Validation result on artifacts/model.bin decides delivery.')
+    publish(root,assessor,action=action,request=copy.deepcopy(request),
+        science='One bounded validation check is needed before delivery.')
+    route=controller._route(root,2,'A',handoff_state.read_sealed(root,2),assessor,None,1)
+    cursor=controller._route_payload(route)
+    cursor['source_refs']=[dict(step=number,seal_ref=c.record_ref(execution.origin(root,number)/'result-identity.json'))
+        for number in (1,2)]
+    begin=budget.begin_closeout(root,2,3,
+        'delivery_review_rework_window' if rework_enabled else 'wall_limit',
+        final_only=True,resume_cursor=cursor)
+    budget.amend(root,max_seconds=7200,authorization_note='Restore the exact retained research return.')
+    assert controller._resume_final(root,begin)
+    assert budget.normal_resume(root)['first_step']==4
+    worker=c.build_job(root,4,'W',list(route.parents),instruction=route.instruction,
+        evidence_return=route.evidence_return)
+    assert worker['normal_resume'] is not None
+    if rework_enabled:
+        state=worker['delivery_review_state']
+        assert state['version']==2 and state['lineage_known'] is True
+        assert state['resume_research_used']==int(action=='resume_research')
+        assert state['rework_window_seconds']==assessor['delivery_review_state']['window']['rework_seconds']
+    else:
+        assert 'delivery_review_state' not in worker
+    assert worker['worker_continuation']['requester_step']==1
+    assert worker['worker_continuation']['advice_step']==2
+    task=c.read(c.workspace(root,4)/'science-task.json')
+    advice=next(row for row in task['parents'] if row.get('relation')=='consultation_advice')
+    assert advice['conclusion']=='inputs/parents/002/conclusion.json'
+    assert advice['decision_request']==request and advice['next_action']==action
+    if action=='continue_w':
+        expected_subject=dict(path='inputs/parents/001/artifacts/model.bin',size_bytes=len(b'candidate bytes\n'))
+        assert worker['delivery_context']==dict(version=1,subject=expected_subject)
+        assert advice['correction_subject']==expected_subject
+    else:
+        assert 'delivery_context' not in worker
+        assert 'correction_subject' not in advice
+    c._validate_inputs(root,c.workspace(root,4),worker)
+    class _Backend:
+        name='fixture'
+        def recovery_capability(self,kind):
+            return dict(status='unsupported')
+    launch=continuation.consultation_launch(root,worker,settings=c.settings(root,worker),
+        backend=_Backend(),profile=worker.get('native_profile'))
+    assert launch['context_mode']=='new_context'
+    assert launch['worker_continuation']['requester_step']==1
+    assert launch['worker_continuation']['advice_step']==2
+
+
+def test_final_budget_resume_preserves_consultation_continuation_and_lineage_across_skipped_step(tmp_path):
+    from scidiscovery.research_loop import continuation, execution
+    root=gated_instance(tmp_path)
+    finish(root,1,'W',[],stage_intent='revise_h',
+        consultation_question='Which alternative representation addresses the retained counterevidence?')
+    w1=c.read_job(root/'jobs/001.json')
+    h_route=controller._route(root,1,'W',handoff_state.read_sealed(root,1),w1,None,None)
+    h_job=c.build_job(root,2,h_route.role,list(h_route.parents),instruction=h_route.instruction,
+        evidence_return=h_route.evidence_return)
+    finish(root,2,'H',list(h_route.parents),action='wait',
+        text='A different representation may explain the retained counterevidence.')
+    route=controller._route(root,2,'H',handoff_state.read_sealed(root,2),h_job,None,1)
+    cursor=controller._route_payload(route)
+    cursor['source_refs']=[dict(step=number,seal_ref=c.record_ref(execution.origin(root,number)/'result-identity.json'))
+        for number in (1,2)]
+    begin=budget.begin_closeout(root,2,3,'wall_limit',final_only=True,resume_cursor=cursor)
+    budget.amend(root,max_seconds=7200,authorization_note='Restore the exact retained consultation return.')
+    assert controller._resume_final(root,begin)
+    assert budget.normal_resume(root)['first_step']==4
+    worker=c.build_job(root,4,'W',list(route.parents),instruction=route.instruction,
+        evidence_return=route.evidence_return)
+    state=worker['delivery_review_state']
+    assert state['version']==2 and state['lineage_known'] is True
+    assert 'rework_window_seconds' not in state
+    assert worker['worker_continuation']['requester_step']==1
+    assert worker['worker_continuation']['advice_step']==2
+    task=c.read(c.workspace(root,4)/'science-task.json')
+    advice=next(row for row in task['parents'] if row.get('relation')=='consultation_advice')
+    assert advice['conclusion']=='inputs/parents/002/conclusion.json'
+    c._validate_inputs(root,c.workspace(root,4),worker)
+    class _Backend:
+        name='fixture'
+        def recovery_capability(self,kind):
+            return dict(status='unsupported')
+    launch=continuation.consultation_launch(root,worker,settings=c.settings(root,worker),
+        backend=_Backend(),profile=worker.get('native_profile'))
+    assert launch['context_mode']=='new_context'
+    assert launch['worker_continuation']['requester_step']==1
+    assert launch['worker_continuation']['advice_step']==2
+
+
+def test_pre_patch_frozen_normal_resume_without_rework_policy_replays_cleanly(tmp_path):
+    from scidiscovery.research_loop import accepted_prefix, execution
+    root=instance(tmp_path,strategy=3,delivery_review_policy=dict(rework_enabled=False))
+    finish(root,1,'W',[],stage_intent='decision')
+    assessor=review(root,step=2,source=1,parents=[1])
+    publish(root,assessor,action='continue_w',request=copy.deepcopy(REQUEST))
+    route=controller._route(root,2,'A',handoff_state.read_sealed(root,2),assessor,None,1)
+    cursor=controller._route_payload(route)
+    cursor['source_refs']=[dict(step=number,seal_ref=c.record_ref(execution.origin(root,number)/'result-identity.json'))
+        for number in (1,2)]
+    begin=budget.begin_closeout(root,2,3,'wall_limit',final_only=True,resume_cursor=cursor)
+    budget.amend(root,max_seconds=7200,authorization_note='Restore exact retained research return.')
+    assert controller._resume_final(root,begin)
+    worker=c.build_job(root,4,'W',list(route.parents),instruction=route.instruction,
+        evidence_return=route.evidence_return)
+    assert worker['worker_continuity_version']==3
+    # Simulate an already-frozen pre-patch v2 original with no worker_continuation/delivery_context.
+    legacy=copy.deepcopy(worker)
+    legacy['worker_continuity_version']=2
+    legacy.pop('worker_continuation',None)
+    legacy.pop('delivery_context',None)
+    facts=c.load_validated_input_facts(root,c.workspace(root,4),worker,base=c.settings(root),
+        policy=c.settings(root,worker),head=accepted_budget.read(root))
+    task_path=c.workspace(root,4)/'science-task.json'
+    task=c.read(task_path)
+    ref=next(row for row in legacy['direct_refs'] if row['path']=='inputs/parents/002/conclusion.json')
+    _,public=c._parent_public(legacy,ref,source=facts['sources'][2])
+    legacy_view=c._parent_view(legacy,ref,source=dict(facts=facts['sources'][2],public=public,
+        member=accepted_prefix.member(root,legacy['history']['prefix'],2)))
+    assert 'relation' not in legacy_view and 'decision_request' not in legacy_view
+    task['parents']=[legacy_view if row['conclusion']==ref['path'] else row for row in task['parents']]
+    c.write(root/'jobs/004.json',c.job_record(legacy))
+    c.write(task_path,task)
+    c._validate_inputs(root,c.workspace(root,4),legacy)
+    assert c.job_record(c.build_job(root,4,'W',list(route.parents),instruction=route.instruction,
+        evidence_return=route.evidence_return))==c.job_record(legacy)
+
+
+def test_fork_selected_post_normal_resume_consultation_retains_v2_state_and_continuation(tmp_path):
+    from scidiscovery.research_loop import continuation, execution, fork_runtime, fork_service
+    parent=gated_instance(tmp_path/'source')
+    finish(parent,1,'W',[],stage_intent='revise_h',
+        consultation_question='Which mechanism hypothesis resolves the retained discrepancy?')
+    w1=c.read_job(parent/'jobs/001.json')
+    h_route=controller._route(parent,1,'W',handoff_state.read_sealed(parent,1),w1,None,None)
+    h_job=c.build_job(parent,2,h_route.role,list(h_route.parents),instruction=h_route.instruction,
+        evidence_return=h_route.evidence_return)
+    finish(parent,2,'H',list(h_route.parents),action='wait',
+        text='Test the alternative coupling mechanism.')
+    route=controller._route(parent,2,'H',handoff_state.read_sealed(parent,2),h_job,None,1)
+    cursor=controller._route_payload(route)
+    cursor['source_refs']=[dict(step=number,seal_ref=c.record_ref(execution.origin(parent,number)/'result-identity.json'))
+        for number in (1,2)]
+    begin=budget.begin_closeout(parent,2,3,'wall_limit',final_only=True,resume_cursor=cursor)
+    budget.amend(parent,max_seconds=7200,authorization_note='Restore exact retained consultation return.')
+    assert controller._resume_final(parent,begin)
+    c.build_job(parent,4,'W',list(route.parents),instruction=route.instruction,
+        evidence_return=route.evidence_return)
+    with controller._writer(parent):
+        pass
+    child=tmp_path/'child';allowance=dict(max_tokens=1000,max_seconds=3600,max_steps=4)
+    preview=fork_service.preview(parent,4,child,budget=allowance)
+    assert preview['status']=='fork_preview_ready',preview
+    fork_service.create(parent,4,child,budget=allowance,
+        expected_preview_id=preview['preview_id'],operation_id='fork-normal-resume-gap')
+    admitted=fork_runtime.build_selected_job(child,4)
+    assert 'normal_resume' not in admitted
+    assert admitted['worker_continuity_version']==3
+    assert admitted['delivery_review_state']['version']==2 and admitted['delivery_review_state']['lineage_known'] is True
+    assert admitted['worker_continuation']['requester_step']==1 and admitted['worker_continuation']['advice_step']==2
+    class _Backend:
+        name='fixture'
+        def recovery_capability(self,kind):
+            return dict(status='unsupported')
+    launch=continuation.consultation_launch(child,admitted,settings=c.settings(child,admitted),
+        backend=_Backend(),profile=admitted.get('native_profile'))
+    assert launch['worker_continuation']['requester_step']==1
+    assert launch['worker_continuation']['advice_step']==2

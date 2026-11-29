@@ -470,12 +470,13 @@ def _bind_corrections(previous, result):
     if 'clues' in result:result['clues']=selected
 
 
-def _carry_negatives(previous, current_clues):
+def _carry_negatives(previous, current_clues, *, corrections=None):
     """Preserve earlier bound limited_negative clues omitted by a newer snapshot."""
     if not isinstance(previous, dict):
         return [], 0
     covered = {_negative_identity(row) for row in current_clues if _text(row.get('limited_negative'))}
-    corrections={_identity(row['supersedes']):row['source'] for row in current_clues if 'supersedes' in row}
+    if corrections is None:
+        corrections={_identity(row['supersedes']):row['source'] for row in current_clues if 'supersedes' in row}
     carried = []
     histories=set()
     for row in _prior_negatives(previous):
@@ -576,13 +577,14 @@ def retain(prior, job, payload, *, source, facts, memo_delta=False):
             return previous
     intentional_clear=(not memo_delta and not result['diagnostics'] and not result['candidates'] and not result['clues']
         and not _text(result.get('question')) and not _next_step(result.get('next_step')))
+    current_corrections={_identity(row['supersedes']):row['source'] for row in rows(result,'clues') if 'supersedes' in row}
+    if memo_delta:
+        _merge_memo_delta(previous,result)
     if not intentional_clear:
-        carried, omitted = _carry_negatives(previous, rows(result, 'clues'))
+        carried, omitted = _carry_negatives(previous, rows(result, 'clues'), corrections=current_corrections)
         if carried or omitted != 0:
             result['retained_negatives'] = carried
             if omitted != 0:
                 result['omitted_retained_negatives'] = omitted
-    if memo_delta:
-        _merge_memo_delta(previous,result)
     result['scope']='W-selected scientific claims and exact originals; applicability and limited negatives remain authored claims, never global rejection, ranking, execution permission or qualification.'
     return result

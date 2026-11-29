@@ -423,7 +423,8 @@ def freeze_sources(root, source_nodes, *, candidate_id=None, job=None):
             if logical.is_absolute() and logical.is_relative_to(owner.original_root):
                 logical = logical.relative_to(owner.original_root)
             entries = owner._index.get((originals.identity_key(owner.origin_identity), logical.as_posix()), ())
-            if len(entries) == 1 and entries[0].get('visibility') == 'host_proof':
+            if (len(entries) == 1 and entries[0].get('visibility') == 'host_proof'
+                    and entries[0].get('content_sha256') is not None):
                 # resolve_ref checked this exact transported control's binding
                 # and content. The saved parent inode cannot identify its copy.
                 expected = dict(size_bytes=proof['size_bytes'])
@@ -565,7 +566,7 @@ def freeze_sources(root, source_nodes, *, candidate_id=None, job=None):
             diagnostics, record_diagnostic = _diagnostic_recorder(root, spec, request)
             try:
                 resolved = _call(spec, request, deadline - time.clock_gettime(time.CLOCK_BOOTTIME),
-                    evidence=leaf_output(root), on_diagnostic=record_diagnostic)
+                    evidence=leaf_output(root), on_diagnostic=record_diagnostic, root=root)
             except DeliveryUnresolved as error:
                 if diagnostics:raise DeliveryUnresolved(error.code, diagnostic=diagnostics[-1]) from error
                 raise
@@ -710,6 +711,7 @@ def _selected_code(root, context_value, *, context=None, materialize=False):
     """Resolve the existing accepted/compiler pin without making exports permanent."""
     version=context_value.get('source_code_version')
     if version is None:return None
+    root=Path(root).resolve()
     from . import experiments as e, code_versions, execution_inputs
     accepted_ref=context_value.get('accepted')
     if not isinstance(accepted_ref,dict):raise ValueError('Selected code has no original accepted control')
@@ -719,7 +721,7 @@ def _selected_code(root, context_value, *, context=None, materialize=False):
     accepted=c.read(accepted_path)
     directory=Path(accepted['interface']['config_record']['record_dir'])/'calls'/accepted['call_id']
     if inherited_owner is None:
-        if accepted_path!=directory/'accepted.json' or not directory.is_relative_to(Path(root)):
+        if accepted_path!=directory/'accepted.json' or not directory.is_relative_to(root):
             raise ValueError('Selected code escaped its exact original call')
         observation_path = c.regular(directory/'execution-observation.json')
     else:
@@ -755,8 +757,12 @@ def _selected_code(root, context_value, *, context=None, materialize=False):
             raise ValueError('Selected code lost its exact compiler binding')
         step=metadata['subject']['producer_step']
         compiler = metadata['compiled']['compiler']
-        compiler_root = (Path(originals.source_for_ref(inherited_owner, compiler).original_root)
-            if inherited_owner is not None else root)
+        compiler_owner = (originals.source_for_ref(inherited_owner, compiler)
+            if inherited_owner is not None else originals.node(root, step))
+        compiler_path = Path(compiler['path'])
+        if compiler_path.is_absolute() and not compiler_path.is_relative_to(Path(compiler_owner.original_root)):
+            compiler_owner, _ = originals.material_owner(compiler_owner, dict(source=compiler['path']))
+        compiler_root = Path(compiler_owner.original_root)
         call=execution_inputs._compiler_call_id(compiler_root,step,compiler)
     code_versions.verify(root,step=step,call_id=call,code_version=version,context=context)
     result=dict(root=Path(root),step=step,call_id=call,code_version=version)
@@ -1073,7 +1079,7 @@ def _keep(evidence, request, outcome, returncode, streams):
         pass  # Diagnostics never change the bounded delivery outcome.
 
 
-def _call(spec, request, seconds, *, on_process=None, evidence=None, on_diagnostic=None):
+def _call(spec, request, seconds, *, on_process=None, evidence=None, on_diagnostic=None, root=None):
     leaf_ref = None
     leaf_stderr = None
     errors = bytearray()
@@ -1095,11 +1101,22 @@ def _call(spec, request, seconds, *, on_process=None, evidence=None, on_diagnost
             report('TimeoutError: original leaf deadline expired before dispatch')
             return None
     code=None
-    if request.get('context',{}).get('source_code_version') is not None:
-        accepted=Path(request['context']['accepted']['path'])
-        if not accepted.is_absolute() or len(accepted.parents)<7:
-            raise ValueError('Selected code has no exact instance control path')
-        code=_selected_code(accepted.parents[6],request['context'],materialize=True)
+    if (request.get('context') or {}).get('source_code_version') is not None:
+        if root is not None:
+            instance_root=Path(root).resolve()
+        else:
+            accepted_ref=request['context'].get('accepted')
+            if not isinstance(accepted_ref,dict) or not isinstance(accepted_ref.get('path'),str):
+                raise ValueError('Selected code has no exact instance control path')
+            accepted=Path(accepted_ref['path'])
+            if not accepted.is_absolute() or len(accepted.parents)<7:
+                raise ValueError('Selected code has no exact instance control path')
+            inherited=(len(accepted.parents)>=11
+                and accepted.parents[6].parent.name=='inherited'
+                and accepted.parents[6].parents[1].name=='fork'
+                and accepted.parents[6].parents[2].name=='host-runtime')
+            instance_root=accepted.parents[10] if inherited else accepted.parents[6]
+        code=_selected_code(instance_root,request['context'],materialize=True)
         label=('inputs/'+code['code_version']['entry'] if request['context'].get('kind')=='managed_local_result' else 'source.py')
         expected={key:code['source'][key] for key in ('path','size_bytes')}
         if request.get('object_refs',{}).get(label)!=expected:
@@ -1260,11 +1277,12 @@ def leaf_phase(root, source, operation_id, phase, seconds, *, on_process=None, j
     """One control screening phase on exact frozen originals; never promotes or confirms."""
     from .protocol import require_current
     require_current(root)
+    root = Path(root).resolve()
     if (phase not in {'smoke', 'audit'} or source.get('status') != 'audit_pending'
             or type(seconds) not in (int, float) or not 0 < seconds < float('inf')):
         raise ValueError('Control screening requires an exact pending original and bounded phase')
     deadline = time.clock_gettime(time.CLOCK_BOOTTIME) + seconds
-    spec = _adapter(Path(root).resolve(), job, context=_Deadline(deadline))
+    spec = _adapter(root, job, context=_Deadline(deadline))
     with _stage(root, 'scid-selection-') as directory:
         request = dict(_staged(root, spec, source, operation_id, Path(directory), job=job, context=_Deadline(deadline)),
             phase=phase, deadline_boottime=deadline)
@@ -1275,7 +1293,7 @@ def leaf_phase(root, source, operation_id, phase, seconds, *, on_process=None, j
         diagnostics, record_diagnostic = _diagnostic_recorder(root, spec, request)
         try:
             value = _call(spec, request, max(0, deadline - time.clock_gettime(time.CLOCK_BOOTTIME)), on_process=on_process,
-                evidence=leaf_output(root), on_diagnostic=record_diagnostic)
+                evidence=leaf_output(root), on_diagnostic=record_diagnostic, root=root)
         except DeliveryUnresolved as error:
             if error.code != 'delivery_cleanup_unknown':raise
             return dict(status='unknown', note=error.code, cleanup_confirmed=False,
@@ -1374,7 +1392,7 @@ def invoke(root, intent, max_seconds, *, on_process=None, audit_only=False):
             diagnostics, record_diagnostic = _diagnostic_recorder(root, spec, phase_request)
             try:
                 value = _call(spec, phase_request, remaining, on_process=on_process,
-                              evidence=leaf_output(root), on_diagnostic=record_diagnostic)
+                              evidence=leaf_output(root), on_diagnostic=record_diagnostic, root=root)
             except DeliveryUnresolved as error:
                 if error.code != 'delivery_cleanup_unknown':raise
                 if not diagnostics:record_diagnostic(dict(message=type(error).__name__ + ': ' + error.code))

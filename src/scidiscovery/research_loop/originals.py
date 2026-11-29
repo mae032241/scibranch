@@ -657,7 +657,9 @@ def resolve_ref(source, ref, *, context=None):
 
 def copied_control(root, path, *, context=None):
     """Recover the origin of a previously resolved host control in this fork."""
-    base = Path(root) / FORK_DIRECTORY / 'inherited'
+    root = files.check_path(Path(root).absolute())
+    path = Path(path).absolute()
+    base = root / FORK_DIRECTORY / 'inherited'
     if not path.is_relative_to(base):
         return None
     parts = path.relative_to(base).parts

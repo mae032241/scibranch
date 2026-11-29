@@ -1342,3 +1342,51 @@ def test_accepted_memory_references_reach_ui_and_fork_without_chains(tmp_path):
     fork_runtime.build_selected_job(child,4)
     inherited=accepted_prefix.navigation(child,accepted_prefix.current(child))['research']['candidate_memory']
     assert inherited==retained
+
+
+def test_memo_delta_overflow_does_not_silently_drop_repeated_prior_negative_or_correction():
+    evidence=[dict(ref='inputs/history/observation.json',relation='opposes',note='Retained observation')]
+    old_source=dict(source_step=1,source_role='W',
+        original='inputs/history/nodes/goal/001/scientific-original.json')
+    new_source=dict(source_step=2,source_role='W',
+        original='inputs/history/nodes/goal/002/memo-memory.json')
+    prior_x=dict(limited_negative='Prior negative X',applicability='Scope X',evidence=evidence)
+    prior_y=dict(limited_negative='Prior negative Y',applicability='Scope Y',evidence=evidence)
+    previous=research_memory.project(dict(question='Prior question',clues=[prior_x,prior_y]),
+        **memory_facts(),source=old_source)
+    target_y=dict(original=old_source['original'],pointer='/research_memory/clues/1')
+    # Current step overflows MAX_MERGED_CLUES: correction C and repeated X fall in the dropped prefix.
+    delta=dict(question='',clues=[
+        dict(observed_fact='Corrected Y',supersedes=target_y,evidence=evidence),
+        dict(limited_negative='Prior negative X',applicability='Scope X',evidence=evidence),
+        *[dict(limited_negative=f'New negative {index}',applicability='Scope N',evidence=evidence)
+            for index in range(research_memory.MAX_MERGED_CLUES)]])
+    result=research_memory.retain(dict(candidate_memory=previous),dict(role='W',research_strategy_version=3),
+        dict(research_memory=delta),source=new_source,facts=memory_facts(),memo_delta=True)
+    assert len(result['clues'])==research_memory.MAX_MERGED_CLUES
+    assert result['omitted_clues']==2
+    assert all(row.get('limited_negative')!='Prior negative X' for row in result['clues'])
+    assert result['retained_negatives'][0]==previous['clues'][0]
+    assert result['retained_negatives'][1]==dict(previous['clues'][1],
+        superseded_by=dict(new_source,pointer='/research_memory/clues/0'))
+    assert 'omitted_retained_negatives' not in result
+    assert research_memory.expand(research_memory.compact(result))==result
+
+    # When retained negatives are also at capacity, the dropped repeated prior negative
+    # is accounted in omitted_retained_negatives rather than silently vanishing.
+    many_prior=research_memory.project(dict(question='Prior question',clues=[
+        prior_x,
+        *[dict(limited_negative=f'Prior negative {index}',applicability='Scope P',evidence=evidence)
+            for index in range(research_memory.MAX_RETAINED_NEGATIVES)]]),
+        **memory_facts(),source=old_source)
+    overflow_delta=dict(question='',clues=[
+        dict(limited_negative='Prior negative X',applicability='Scope X',evidence=evidence),
+        *[dict(limited_negative=f'New negative {index}',applicability='Scope N',evidence=evidence)
+            for index in range(research_memory.MAX_MERGED_CLUES)]])
+    overflow=research_memory.retain(dict(candidate_memory=many_prior),dict(role='W',research_strategy_version=3),
+        dict(research_memory=overflow_delta),source=new_source,facts=memory_facts(),memo_delta=True)
+    assert len(overflow['clues'])==research_memory.MAX_MERGED_CLUES
+    assert overflow['omitted_clues']==1
+    assert overflow['retained_negatives']==many_prior['clues'][1:]
+    assert overflow['omitted_retained_negatives']==1
+    assert research_memory.expand(research_memory.compact(overflow))==overflow

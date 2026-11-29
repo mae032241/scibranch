@@ -380,3 +380,83 @@ def test_standalone_hard_stop_recovery_never_adopts_changed_or_different_origina
     assert destination.read_bytes() == expected
     assert destination.stat().st_ino == generation
     assert not (Path(config['record_dir']) / 'fetches').exists()
+
+
+def test_fetch_nonempty_staging_dir_preserves_caller_error_exit_code(import_workspace, monkeypatch, capsys):
+    from docker_execution.docker_backend import FileMissing
+    work, config = import_workspace
+    config_path = work / 'fetch-config.json'
+    config_path.write_text(json.dumps(config), encoding='utf-8')
+
+    def failing_fetch(source, destination):
+        staged = Path(destination)
+        (staged.parent / 'stray.tmp').write_bytes(b'leftover')
+        raise FileMissing('absent')
+
+    adapter = SimpleNamespace(fetch_file=failing_fetch)
+    with pytest.raises(e.CallerError, match='does not exist'):
+        e.fetch_container_file(config, adapter, '/app/missing.py', work / 'code/out.py')
+    assert not (work / 'code/out.py').exists()
+    assert not (Path(config['record_dir']) / 'fetches').exists()
+
+    monkeypatch.setattr(e, 'load', lambda cfg, path=None: adapter)
+    code = e.main(['--config', str(config_path), 'fetch', '--source', '/app/missing.py', '--to', str(work / 'code/out.py')])
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 2
+    assert payload['status'] == 'caller_error'
+    assert not (work / 'code/out.py').exists()
+    assert not (Path(config['record_dir']) / 'fetches').exists()
+
+
+def test_anonymous_fetch_rollback_cleans_ready_original_and_preserves_error_on_concurrent_edit(
+        import_workspace, monkeypatch):
+    from scidiscovery.research_loop import atomic_files
+    work, config = import_workspace
+    original = _fail_final_receipt(monkeypatch)
+    with pytest.raises(OSError, match='injected receipt'):
+        e.fetch_container_file(config, _fetch_adapter(_reader), '/app/source.py', 'code/source.py')
+    assert not (work / 'code/source.py').exists()
+    assert list((Path(config['record_dir']) / 'fetch-ready').iterdir()) == []
+    assert list((work / 'work').iterdir()) == []
+
+    # If destination was concurrently edited before rollback runs, preserve both
+    # the edited file and the original receipt write exception.
+    destination = work / 'code/concurrent.py'
+    def fail_after_concurrent_edit(path, *args, **kwargs):
+        if Path(path).parent.name == 'fetches':
+            destination.write_bytes(b'concurrent author edit')
+            raise OSError(28, 'injected receipt write failure')
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(atomic_files, 'publish_bytes', fail_after_concurrent_edit)
+    with pytest.raises(OSError, match='injected receipt'):
+        e.fetch_container_file(config, _fetch_adapter(_reader), '/app/source.py', destination)
+    assert destination.read_bytes() == b'concurrent author edit'
+    assert not (Path(config['record_dir']) / 'fetches').exists()
+    assert list((work / 'work').iterdir()) == []
+
+
+def test_recover_container_fetch_read_only_avoids_write_locks_and_side_effects(import_workspace, monkeypatch):
+    from scidiscovery.research_loop import contracts as c
+    work, config = import_workspace
+    _fail_final_receipt(monkeypatch)
+    with e.fetch_claim(_claim()), pytest.raises(OSError, match='injected receipt'):
+        e.fetch_container_file(config, _fetch_adapter(_reader), '/app/source.py', 'code/source.py')
+    staged_dirs = [path for path in (work / 'work').iterdir() if path.name.startswith('.scid-fetch-')]
+    assert len(staged_dirs) == 1
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError('read_only fetch recovery must not acquire write locks or mutate state')
+
+    with monkeypatch.context() as readonly:
+        readonly.setattr(e.instance_owner, 'lease_for_configuration', forbidden)
+        readonly.setattr(c, 'record_writer', forbidden)
+        readonly.setattr(e.Records, 'lease', forbidden)
+        recovered = e.recover_container_fetch(config, '/app/source.py', 'code/source.py',
+            binding=_claim(), allow_publish=False, read_only=True)
+    assert recovered is not None
+    result, reference = recovered
+    assert result['status'] == 'fetched' and result['path'] == 'code/source.py'
+    assert reference.parent.name == 'fetch-ready'
+    assert not (Path(config['record_dir']) / 'fetches').exists()
+    assert staged_dirs[0].exists()

@@ -47,10 +47,12 @@ def _lineage(job, sources, *, gap_rework=False):
             used += 1
         if observed is not None or returned:
             known.append(used)
-            rework_parent = (gap_rework and job['role'] == 'W' and number == latest_parent
-                and scope(original) == 'delivery_review'
-                and facts['payload'].get('next_action') in {'resume_research', 'continue_w'})
-            if observed is not None and (number == previous or rework_parent):
+            gap_resumed = job.get('normal_resume') is not None or job.get('worker_continuity_version') == 3
+            gap_parent = (gap_rework and job['role'] == 'W' and number == latest_parent
+                and (gap_resumed
+                    or scope(original) == 'delivery_review'
+                    and facts['payload'].get('next_action') in {'resume_research', 'continue_w'}))
+            if observed is not None and (number == previous or gap_parent):
                 complete = observed['lineage_known']
     # Preserve verifiable lower bounds even across forks or pre-policy ancestry;
     # unknown history is neither proof of failure nor a fresh allowance.
@@ -69,7 +71,11 @@ def freeze_state(job, *, sources, selected, limits):
         and 'window' in source['job'].get('delivery_review_state', {}))
     # v1 froze numeric adjacency, including an unknown lineage across a skipped
     # FINAL slot. Replay those originals without upgrading their state or view.
-    version = (2 if rework_parent and latest_parent != job['step'] - 1
+    gap_resumed = job.get('normal_resume') is not None or job.get('worker_continuity_version') == 3
+    gap_parent = (job['role'] == 'W' and source is not None
+        and latest_parent != job['step'] - 1
+        and (rework_parent or gap_resumed))
+    version = (2 if gap_parent
         and (job.get('delivery_review_state') or {}).get('version') != 1 else 1)
     state = dict(version=version, **_lineage(job, sources, gap_rework=version == 2),
         max_resume_research=selected['max_resume_research'])

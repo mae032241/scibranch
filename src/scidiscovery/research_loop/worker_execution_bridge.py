@@ -558,6 +558,8 @@ def _verify_calls(config, calls, *, arguments=None, response=None, notes=(), rec
             raise e.IntegrityError('Cached collection lost its exact original call acknowledgement')
     fields=('path','size_bytes','file_stat')
     def bound(item):
+        if not isinstance(item,dict) or not isinstance(item.get('path'),str):
+            raise e.IntegrityError('Cached submission original reference is invalid')
         reference={key:item[key] for key in fields if key in item}
         try:
             current=e.proof(reference['path'])
@@ -584,9 +586,18 @@ def _verify_calls(config, calls, *, arguments=None, response=None, notes=(), rec
                 raise e.IntegrityError('Cached submission operation receipt binding changed')
             bound(receipt['original'])
             if command=='compile':
-                compiled=json.loads(e.read(receipt['original']['path']))
+                try:
+                    compiled=json.loads(e.read(receipt['original']['path']))
+                except (OSError,ValueError) as error:
+                    raise e.IntegrityError('Cached compilation lost its immutable package') from error
                 if (not isinstance(compiled,dict) or set(compiled)!={'package','client','public'}
-                        or any(not isinstance(value,dict) for value in compiled.values())):
+                        or any(not isinstance(value,dict)
+                            or not isinstance(value.get('path'),str)
+                            or type(value.get('size_bytes')) is not int or value['size_bytes']<0
+                            or ('file_stat' in value and (type(value['file_stat']) is not list
+                                or len(value['file_stat'])!=4
+                                or any(type(part) is not int for part in value['file_stat'])))
+                            for value in compiled.values())):
                     raise e.IntegrityError('Cached compilation lost its immutable package')
                 for original in compiled.values():bound(original)
         metadata_receipt=expected
@@ -750,10 +761,11 @@ def _recover_submission(server,arguments):
             allow_repair=same_attempt)
         if recovered is None:return None
         result,path=recovered
+        emit_receipt=not (command=='research-declare' and binding['proof_version']<2)
         return dict(code=0,result=dict(result,submission_ref=reference,recovery=dict(
             submission_ref=reference,attempt=binding['attempt'],current_attempt_match=same_attempt,
             original_call_bound=False,same_turn_wait=False)),
-            operation_receipts=[dict(command=command,original=e.proof(path))],
+            operation_receipts=[dict(command=command,original=e.proof(path))] if emit_receipt else [],
             operation_receipt_version=binding['proof_version'])
 
     def recover_fetch():
@@ -776,8 +788,9 @@ def _recover_submission(server,arguments):
             operation_receipt_version=binding['proof_version'])
 
     response_path=claim/'response.json';outcome=claim/'outcome.json'
+    if outcome.is_symlink() or response_path.is_symlink():
+        raise e.IntegrityError('Recovered submission original must be an ordinary original')
     if not outcome.exists():
-        if outcome.is_symlink():raise e.IntegrityError('Recovered outcome must be an ordinary original')
         return recover_metadata() or recover_fetch() or incomplete()
     if not response_path.exists():
         if isinstance(request['arguments'],list) and request['arguments'][:1]==['fetch']:
@@ -946,7 +959,7 @@ def _handle(server, raw, *, retained=False):
                         arguments=request['arguments'],response=response,notes=expected.get('notes',()),
                         receipts=_claim_receipts(binding,expected),receipt_version=_claim_receipt_version(binding,expected)):response=_pending_cache(response,expected['calls'])
                 if (binding.get('proof_version') in {1,2} and response['result'].get('status')=='unknown' and isinstance(request['arguments'],list)
-                        and request['arguments'] and request['arguments'][0] in {'memo','register','research-declare'}):
+                        and request['arguments'] and request['arguments'][0] in {'fetch','memo','register','research-declare'}):
                     recovered=_recover_submission(server,['resume','--submission-ref',reference])
                     if recovered['result'].get('status')!='unknown':
                         recovered.pop('operation_receipts',None)
@@ -969,9 +982,29 @@ def _handle(server, raw, *, retained=False):
             elif (isinstance(request['arguments'],list) and request['arguments']
                     and (request['arguments'][0]=='fetch' or binding.get('proof_version') in {1,2}
                         and request['arguments'][0] in {'memo','register','research-declare'})):
+                if outcome.is_symlink() or response_path.is_symlink():
+                    raise e.IntegrityError('Submission original outcome must be an ordinary original')
                 response=_recover_submission(server,['resume','--submission-ref',reference])
-                response.pop('operation_receipts',None)
-                response.pop('operation_receipt_version',None)
+                receipts=response.pop('operation_receipts',[])
+                receipt_version=response.pop('operation_receipt_version',binding.get('proof_version',1))
+                sealable=bool(receipts) or (request['arguments'][0]=='research-declare' and receipt_version<2)
+                if response['result'].get('status')!='unknown' and sealable and not outcome.exists():
+                    sealed_result=dict(response['result'])
+                    sealed_result.pop('recovery',None)
+                    sealed_result.pop('submission_ref',None)
+                    sealed=dict(code=response['code'],result=sealed_result)
+                    calls=_response_calls(server,request,sealed,{path.name for path in e.Records(server.configuration).calls()})
+                    _verify_calls(server.configuration,calls,arguments=request['arguments'],response=sealed,notes=(),
+                        receipts=receipts,receipt_version=receipt_version)
+                    sealed_response=dict(sealed,submission_ref=reference,request=request)
+                    if response_path.exists():
+                        if json.loads(_read_file(response_path))!=sealed_response:
+                            raise e.IntegrityError('Submission original response changed')
+                    else:
+                        _publish(response_path,_encoded(sealed_response))
+                    c.write(outcome,dict(submission=e.proof(claim/'binding.json'),response=e.proof(response_path),
+                        calls=calls,receipts=receipts,
+                        **(dict(receipt_version=receipt_version) if receipt_version!=binding.get('proof_version',1) else {})))
             else:response=_unknown(note='The submission reference was already claimed, but its original response and '
                 'verified outcome acknowledgement are incomplete. Inspect the original claim and reconcile the same call; do not replay.')
         else:
@@ -1088,19 +1121,27 @@ def terminal_caller_error(root,job,record):
         effect=command not in readonly
         outcome_path=claim/'outcome.json';response_path=claim/'response.json'
         if not outcome_path.exists() or not response_path.exists():
+            if outcome_path.is_symlink() or response_path.is_symlink():
+                raise e.IntegrityError('Caller-error submission outcome must be an ordinary original')
             if effect:
-                if binding.get('proof_version') not in {1,2} or command not in {'memo','register','research-declare'}:
+                if binding.get('proof_version') not in {1,2} or command not in {'fetch','memo','register','research-declare'}:
                     return None
                 original_claim=_operation_claim_binding(binding,e.proof(binding_path),claim.name)
-                recovered=e.recover_metadata_publication(config,binding=original_claim,command=command,
-                    allow_repair=False,read_only=True)
-                if recovered is None:return None
-                result,original=recovered
-                # Publication is bounded above by the committed inode's ctime
-                # and the exact claim acknowledgement, when one was retained.
-                stamp=max(original.stat().st_ctime_ns,(claim/'metadata-publication.json').stat().st_mtime_ns)
-                ack=claim/'metadata-ack.json'
-                if ack.exists():stamp=max(stamp,ack.stat().st_mtime_ns)
+                if command=='fetch':
+                    try:purpose=_request_consumption(arguments)
+                    except e.CallerError:return None
+                    recovered=e.recover_container_fetch(config,purpose.source,purpose.to,
+                        binding=original_claim,allow_publish=False,read_only=True)
+                    if recovered is None:return None
+                    result,_=recovered
+                    ready_path=e._fetch_ready_path(e.Records(config),original_claim)
+                    stamp=max(binding_path.stat().st_mtime_ns,ready_path.stat().st_mtime_ns)
+                else:
+                    recovered=e.recover_metadata_publication(config,binding=original_claim,command=command,
+                        allow_repair=False,read_only=True)
+                    if recovered is None:return None
+                    result,original=recovered
+                    stamp=max(original.stat().st_mtime_ns,(claim/'metadata-publication.json').stat().st_mtime_ns)
                 response=dict(code=0,result=result,submission_ref=claim.name,request=request)
                 outcome=dict(calls=[])
                 if latest_stamp is None or stamp>latest_stamp:
@@ -1132,7 +1173,31 @@ def terminal_caller_error(root,job,record):
         if not terminal:return None
         if not effect:continue
         if response['result'].get('status') in {'unknown','integrity_error'} and not outcome['calls']:return None
-        stamp=outcome_path.stat().st_mtime_ns
+        if receipt_evidence:
+            if command in {'memo','register','research-declare'}:
+                pub_path=claim/'metadata-publication.json'
+                try:pub_path.lstat()
+                except FileNotFoundError:stamp=outcome_path.stat().st_mtime_ns
+                else:
+                    try:regular_pub=c.regular(pub_path)
+                    except (OSError,ValueError) as error:
+                        raise e.IntegrityError('Caller-error metadata publication must be an ordinary original') from error
+                    stamp=max(Path(receipt_evidence[0]['original']['path']).stat().st_mtime_ns,
+                        regular_pub.stat().st_mtime_ns)
+            elif command=='fetch' and binding.get('proof_version') in {1,2}:
+                ready_path=e._fetch_ready_path(e.Records(config),
+                    _operation_claim_binding(binding,e.proof(binding_path),claim.name))
+                try:ready_path.lstat()
+                except FileNotFoundError:stamp=outcome_path.stat().st_mtime_ns
+                else:
+                    try:regular_ready=c.regular(ready_path)
+                    except (OSError,ValueError) as error:
+                        raise e.IntegrityError('Caller-error fetch ready original must be an ordinary original') from error
+                    stamp=max(binding_path.stat().st_mtime_ns,regular_ready.stat().st_mtime_ns)
+            else:
+                stamp=outcome_path.stat().st_mtime_ns
+        else:
+            stamp=outcome_path.stat().st_mtime_ns
         if command=='run':
             # These host originals establish that the accepted call already
             # existed by this response, independent of its file's later mtime.

@@ -128,6 +128,7 @@ def run(root, spec, source, request, seconds, *, on_process=None, author_require
     import time
     from . import budget, delivery, native, runtime
     from .candidate_audit import _save
+    root = Path(root).resolve()
     deadline = deadline if deadline is not None else time.clock_gettime(time.CLOCK_BOOTTIME) + seconds
 
     def call(item, callback, *, retry=False):
@@ -144,7 +145,7 @@ def run(root, spec, source, request, seconds, *, on_process=None, author_require
                 candidate_audit.mark_dispatch(root,job,request['operation_id'])
             value = delivery._call(spec, phase_request,
                 max(0, deadline-time.clock_gettime(time.CLOCK_BOOTTIME)), on_process=callback,
-                evidence=delivery.leaf_output(root), on_diagnostic=record_diagnostic)
+                evidence=delivery.leaf_output(root), on_diagnostic=record_diagnostic, root=root)
         except delivery.DeliveryUnresolved as error:
             if not diagnostics:record_diagnostic(dict(message=type(error).__name__ + ': ' + error.code))
             if error.code == 'delivery_cleanup_unknown':

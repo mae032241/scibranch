@@ -1142,12 +1142,13 @@ def copy_source(plan, target_store):
         generations[key] = proof
         target = target_store / entry['storage_path']
         files.copy_original(source, target, dict(entry, kind='file'), context=context)
-        # Transport changes the inode. Bind the exact managed candidate
-        # controls; their owners already enforce the control JSON parse bound.
+        # Transport changes the inode. Bind copied host control proofs, excluding
+        # settings pairs (which carry their own semantic identity check) and
+        # native.jsonl (raw native stream, never bound via delivery).
         path = Path(entry['path'])
-        candidate_control = (path.name in {'accepted.json', 'completed.json'}
-            or path.parent.name == 'registrations' and path.suffix == '.json' and path.stem.isdecimal())
-        if entry['visibility'] == 'host_proof' and candidate_control:
+        if (entry['visibility'] == 'host_proof'
+                and entry['path'] not in {'settings.json', 'settings-identity.json'}
+                and path.name != 'native.jsonl'):
             entry['content_sha256'] = o._content_digest(target, context=context)
     for entry in entries:
         if entry['visibility'] in {'scientific_input', 'historical_science'}:
