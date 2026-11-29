@@ -368,7 +368,11 @@ W 交付核准确留存观察事实，真实 missing/blocked 和宿主例外保�
 `metadata-publication.json`、`metadata-ack.json`、`note-publication.json` 与
 `fetch-ready`）。同 `submission_ref` 重试、`exp resume --submission-ref Snnn` 以及
 只读 `terminal_caller_error` 共用同一条单轨恢复路径，终态调用方错误只读返回、不重跑
-也不修改状态。`register` 与 `collect` 事实分别独立记录和对账。`host-runtime/.submission-staging`
+也不修改状态。可能产生外部效果的准备在调用提供方前绑定原调用。Local 在准入锁内、发布受理
+目录前绑定。缺少受理回执时仍保留原 ID。只有证据确认目录从未发布，Local 才返回携带原 ID 的
+`known_not_started`。已发布调用缺启动证明时仍是已受理、启动未确认。`exp resume` 直接指向原提交
+并校验原 attempt 的冻结配置。fork 在源守护锁内只读核验相关账本，无法零写核验时拒绝该 fork，
+保留源实例原状。`register` 与 `collect` 事实分别独立记录和对账。`host-runtime/.submission-staging`
 仅暂存元数据发布（`register`、`memo`、`research-declare`），而 `fetch` 将容器文件暂存在
 `<work>/work/.scid-fetch-*/file`（跨挂载点时回退到 `destination.parent/.scid-fetch-*/file`，
 以保持与目标同文件系统供 `os.link` 使用），恢复时在确认发布前核对

@@ -7,7 +7,9 @@ the process_e2e lane.
 from __future__ import annotations
 
 import copy
+import fcntl
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -42,6 +44,7 @@ from scidiscovery.research_loop import (
     local_experiments,
     native,
     originals,
+    runtime,
     submission_ledger,
     worker_execution_bridge as bridge,
 )
@@ -1086,6 +1089,528 @@ def test_fw7_external_acceptance_temporarily_unknown_stays_pending_reconciliatio
 
 
 # ---------------------------------------------------------------------------
+# Batch B: Preparation identity and canonical root recovery regressions
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize('prepare_error', [ValueError, OSError], ids=['parse-error', 'io-error'])
+def test_fw7_external_prepare_effect_without_snapshot_keeps_original_identity(
+    tmp_path, monkeypatch, remote_registry, fixed_code, prepare_error
+):
+    root = _prepare_instance(
+        tmp_path,
+        execution_config=dict(executor='remote_execution:fixture', configuration=dict(max_seconds=60)),
+    )
+    job = c.build_job(root, 1, 'W', [])
+    work, config, config_path = _bind_attempt(
+        root, 1, job, executor='remote_execution:fixture', exec_config=dict(max_seconds=60),
+    )
+    server = _make_bridge_server(
+        root, 1, 0, config_path, config, launch=lambda *args: pytest.fail('remote only'),
+    )
+    ledger = submission_ledger.SubmissionLedger(server.ledger_path)
+    payload = work / 'code/payload.json'
+    payload.parent.mkdir(parents=True, exist_ok=True)
+    payload.write_text(json.dumps(dict(message='prepare-effect-once')), encoding='utf-8')
+    prepare_effects = []
+    submit_calls = []
+    bound_before_effect = []
+
+    def prepare_then_fail(self, descriptor, **kwargs):
+        bound_before_effect.append(ledger.get(1, 'S001'))
+        # Simulate the provider effect before parsing/IO fails. Deliberately do
+        # not call the fixture's prepare: no accepted call or snapshot exists.
+        prepare_effects.append(descriptor.name)
+        raise prepare_error('Provider effect happened before the preparation response failed')
+
+    def forbidden_submit(self, descriptor):
+        submit_calls.append(descriptor.name)
+        pytest.fail('A failed original preparation must not reach submit')
+
+    monkeypatch.setattr(DifferentExternalIdentity, 'prepare', prepare_then_fail)
+    monkeypatch.setattr(DifferentExternalIdentity, 'submit', forbidden_submit)
+    run_args = [
+        'run', '--payload', 'code/payload.json', '--new-plan', '--declare', 'prepare1',
+        '--question', 'Prepare one external trial', '--criterion', 'Reconcile the original effect',
+    ]
+    raw, first = _send(server, 'S001', run_args)
+    assert len(prepare_effects) == 1
+    call_id = prepare_effects[0]
+    assert bound_before_effect[0]['call_id'] == call_id
+    assert bound_before_effect[0]['state'] == 'dispatched'
+    assert e.Records(config).calls() == []
+    assert not (Path(config['record_dir']) / 'calls' / call_id).exists()
+
+    assert first['code'] == 2
+    assert first['result']['status'] == 'unknown'
+    assert first['result']['call_id'] == call_id
+    assert first['result']['handoff']['action'] == 'reconcile_or_stop'
+    row = ledger.get(1, 'S001')
+    assert row['state'] == 'unknown'
+    assert row['call_id'] == call_id
+    assert row['response']['call_id'] == call_id
+    # The bridge's evidence collector must accept an original ledger binding
+    # even though no accepted.json or preparation snapshot can be read.
+    bridge._response_calls(server, first['request'], first, set())
+
+    bridge._handle(server, raw)
+    retry = c.read(server.directory / 'response.json')
+    _, lookup = _send(server, 'S002', ['lookup', '--call-id', call_id])
+    _, resumed = _send(server, 'S003', ['resume', '--submission-ref', 'S001'])
+    for reply in (retry, lookup, resumed):
+        assert reply['result']['status'] == 'unknown'
+        assert reply['result']['call_id'] == call_id
+        assert reply['result']['handoff']['action'] == 'reconcile_or_stop'
+    assert resumed['result']['submission_ref'] == 'S001'
+    assert ledger.get(1, 'S001')['call_id'] == call_id
+    assert prepare_effects == [call_id]
+    assert submit_calls == []
+
+
+def test_fw4_caller_error_resume_chain_keeps_root_and_correction_across_attempts(
+    tmp_path, monkeypatch, execution_registry
+):
+    resume_policy = dict(
+        max_attempts=2, protocol='codex_exec_resume', usage_scope='turn', output_repair=True,
+    )
+    root = _prepare_instance(tmp_path, resume_policy=resume_policy)
+    job = c.build_job(root, 1, 'W', [])
+    _, config0, config_path = _bind_attempt(root, 1, job)
+    server0 = _make_bridge_server(root, 1, 0, config_path, config0)
+    ledger = submission_ledger.SubmissionLedger(server0.ledger_path)
+    _, refused = _send(server0, 'S001', ['run', '--script', 'code/missing.py'])
+    original = refused['result']
+    assert refused['code'] == 2
+    assert original['status'] == 'caller_error'
+    assert original['accepted'] is False
+    assert original['handoff']['action'] == 'correct_request'
+    assert ledger.get(1, 'S001')['call_id'] is None
+    monkeypatch.setattr(e, 'main', lambda *args: pytest.fail('Resuming a denial must not redispatch'))
+
+    _, first = _send(server0, 'S002', ['resume', '--submission-ref', 'S001'])
+    _, second = _send(server0, 'S003', ['resume', '--submission-ref', 'S002'])
+    _, config1, config_path = _bind_attempt(root, 1, job, attempt=1)
+    assert submission_ledger.canonical_sha256(config1) != submission_ledger.canonical_sha256(config0)
+    server1 = _make_bridge_server(root, 1, 1, config_path, config1)
+    _, continued = _send(server1, 'S004', ['resume', '--submission-ref', 'S003'])
+
+    for reply in (first, second, continued):
+        result = reply['result']
+        assert reply['code'] == 2
+        assert result['status'] == 'caller_error'
+        assert result['accepted'] is False
+        assert result['error'] == original['error']
+        assert result['note'] == original['note']
+        assert result['handoff'] == original['handoff']
+        assert result['submission_ref'] == 'S001'
+        assert result['recovery']['submission_ref'] == 'S001'
+        assert result['recovery']['attempt'] == 0
+        assert result['recovery']['original_call_bound'] is False
+    assert continued['result']['recovery']['current_attempt_match'] is False
+    for ref in ('S002', 'S003', 'S004'):
+        assert ledger.get(1, ref)['result_ref'] == dict(
+            kind='resume', target_ref='S001', origin_attempt=0,
+        )
+    assert ledger.get(1, 'S001')['state'] == 'caller_error'
+    assert e.Records(config1).calls() == []
+
+    # Another valid attempt configuration cannot replace the root's exact hash.
+    with sqlite3.connect(str(server0.ledger_path)) as connection:
+        connection.execute(
+            'UPDATE submissions SET config_sha256 = ? WHERE step = 1 AND submission_ref = ?',
+            (submission_ledger.canonical_sha256(config1), 'S001'),
+        )
+    _, changed_root = _send(server1, 'S005', ['resume', '--submission-ref', 'S001'])
+    assert changed_root['code'] == 3
+    assert changed_root['result']['status'] == 'integrity_error'
+    with sqlite3.connect(str(server0.ledger_path)) as connection:
+        connection.execute(
+            'UPDATE submissions SET config_sha256 = ? WHERE step = 1 AND submission_ref = ?',
+            (submission_ledger.canonical_sha256(config0), 'S001'),
+        )
+    outside_scope = dict(config1, scope=dict(config1['scope'], step=2))
+    with pytest.raises(e.IntegrityError, match='original task'):
+        bridge._resolve_submission_internal(
+            ledger, ledger.get(1, 'S001'), config=outside_scope,
+            work=server1.work, attempt=1,
+            config_sha256=submission_ledger.canonical_sha256(outside_scope),
+            read_only=True, for_resume=True,
+        )
+
+
+def test_fw6_local_bound_before_publish_recovers_known_not_started_without_relaunch(
+    tmp_path, monkeypatch, execution_registry, fixed_code
+):
+    resume_policy = dict(
+        max_attempts=2, protocol='codex_exec_resume', usage_scope='turn', output_repair=True,
+    )
+    root = _prepare_instance(tmp_path, resume_policy=resume_policy)
+    job = c.build_job(root, 1, 'W', [])
+    work, config0, config_path = _bind_attempt(root, 1, job)
+    forbid_launch = lambda *args: pytest.fail('An unpublished Local call must never launch during recovery')
+    server0 = _make_bridge_server(root, 1, 0, config_path, config0, launch=forbid_launch)
+    ledger = submission_ledger.SubmissionLedger(server0.ledger_path)
+    script = work / 'code/unpublished.py'
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text('raise RuntimeError("must never execute")\n', encoding='utf-8')
+    publication_attempts = []
+    bound_before_publication = []
+    real_publish = instance_archive._publish
+
+    def crash_before_call_publication(source, destination):
+        if Path(destination).parent == Path(config0['record_dir']) / 'calls':
+            publication_attempts.append(Path(destination).name)
+            bound_before_publication.append(ledger.get(1, 'S001'))
+            raise _SimulatedCrash('Interrupted after call binding, before atomic call publication')
+        return real_publish(source, destination)
+
+    monkeypatch.setattr(instance_archive, '_publish', crash_before_call_publication)
+    run_args = [
+        'run', '--experiment-dir', 'experiments/unpublished', '--script', 'code/unpublished.py',
+        '--declare', 'unpublished1', '--question', 'Probe pre-publication interruption',
+        '--criterion', 'Preserve the original admission result',
+    ]
+    raw = bridge._encoded(dict(submission_ref='S001', arguments=run_args))
+    with pytest.raises(_SimulatedCrash):
+        bridge._handle(server0, raw)
+    monkeypatch.setattr(instance_archive, '_publish', real_publish)
+    assert len(publication_attempts) == 1
+    call_id = publication_attempts[0]
+    assert bound_before_publication[0]['call_id'] == call_id
+    assert bound_before_publication[0]['state'] == 'dispatched'
+    assert not (Path(config0['record_dir']) / 'calls' / call_id).exists()
+    monkeypatch.setattr(
+        local_experiments.LocalExecution, 'prepare',
+        lambda *args, **kwargs: pytest.fail('Recovery must not prepare another Local call'),
+    )
+
+    bridge._handle(server0, raw)
+    retry = c.read(server0.directory / 'response.json')
+    _, lookup = _send(server0, 'S002', ['lookup', '--call-id', call_id])
+    _, resumed = _send(server0, 'S003', ['resume', '--submission-ref', 'S001'])
+    _, config1, config_path = _bind_attempt(root, 1, job, attempt=1)
+    server1 = _make_bridge_server(root, 1, 1, config_path, config1, launch=forbid_launch)
+    _, continued = _send(server1, 'S004', ['resume', '--submission-ref', 'S001'])
+    for reply in (retry, lookup, resumed, continued):
+        assert reply['code'] == 2
+        assert reply['result']['status'] == 'known_not_started'
+        assert reply['result']['accepted'] is False
+        assert reply['result']['call_id'] == call_id
+        assert reply['result']['handoff']['action'] == 'reconcile_or_stop'
+        assert reply['result']['handoff']['reason'] == 'execution_not_accepted'
+    assert ledger.get(1, 'S001')['call_id'] == call_id
+    assert ledger.get(1, 'S001')['state'] == 'completed'
+    assert e.Records(config1).calls() == []
+    assert publication_attempts == [call_id]
+
+
+@pytest.mark.parametrize('window', ['published-before-submit', 'popen-before-process-receipt'])
+def test_fw6_local_published_startup_windows_preserve_accepted_original_without_replay(
+    tmp_path, monkeypatch, execution_registry, fixed_code, window
+):
+    root = _prepare_instance(tmp_path)
+    job = c.build_job(root, 1, 'W', [])
+    work, config, config_path = _bind_attempt(root, 1, job)
+    launches = []
+    popen_calls = []
+    submissions = []
+    recovering = [False]
+    real_popen = subprocess.Popen
+
+    def tracked_launch(cfg, accepted, command, cwd):
+        assert not recovering[0], 'Accepted startup recovery must not relaunch'
+        launches.append(accepted['call_id'])
+        return command, cwd, None
+
+    server = _make_bridge_server(root, 1, 0, config_path, config, launch=tracked_launch)
+    ledger = submission_ledger.SubmissionLedger(server.ledger_path)
+    script = work / 'code/startup-window.py'
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text('raise RuntimeError("fake process only")\n', encoding='utf-8')
+
+    def stop_before_submit(self, descriptor):
+        submissions.append(descriptor.name)
+        assert self.records.directory(descriptor.name).joinpath('accepted.json').is_file()
+        raise _SimulatedCrash('Call was published before submit began')
+
+    def fake_popen(*args, **kwargs):
+        # subprocess is shared with the Git code-capture helper. Only replace
+        # the scientific launch after its real bridge launcher was entered.
+        if not launches:
+            return real_popen(*args, **kwargs)
+        assert not popen_calls, 'Only the original scientific process may start'
+        popen_calls.append(args[0])
+        return SimpleNamespace(
+            pid=987654321, returncode=0, stdout=io.BytesIO(), stderr=io.BytesIO(),
+            poll=lambda: 0, wait=lambda timeout: 0,
+        )
+
+    def stop_before_process_receipt(pid, task_ref):
+        assert pid == 987654321
+        raise _SimulatedCrash('Popen returned before process.json could be published')
+
+    if window == 'published-before-submit':
+        monkeypatch.setattr(local_experiments.LocalExecution, 'submit', stop_before_submit)
+    else:
+        monkeypatch.setattr(local_experiments.subprocess, 'Popen', fake_popen)
+        monkeypatch.setattr(runtime, 'process_identity', stop_before_process_receipt)
+    args = [
+        'run', '--experiment-dir', 'experiments/startup', '--script', 'code/startup-window.py',
+        '--declare', 'startup1', '--question', 'Probe the original startup boundary',
+        '--criterion', 'Reconcile the original accepted call',
+    ]
+    raw = bridge._encoded(dict(submission_ref='S001', arguments=args))
+    with pytest.raises(_SimulatedCrash):
+        bridge._handle(server, raw)
+    row = ledger.get(1, 'S001')
+    call_id = row['call_id']
+    assert isinstance(call_id, str)
+    directory = Path(config['record_dir']) / 'calls' / call_id
+    assert directory.joinpath('accepted.json').is_file()
+    assert not directory.joinpath('process.json').exists()
+    assert not directory.joinpath('terminal.json').exists()
+    assert len(popen_calls) == (window == 'popen-before-process-receipt')
+    assert submissions == ([call_id] if window == 'published-before-submit' else [])
+    launches_before = list(launches)
+    recovering[0] = True
+    monkeypatch.setattr(
+        local_experiments.LocalExecution, 'submit',
+        lambda *args, **kwargs: pytest.fail('Accepted startup recovery must not resubmit'),
+    )
+    bridge._handle(server, raw)
+    retry = c.read(server.directory / 'response.json')
+    _, lookup = _send(server, 'S002', ['lookup', '--call-id', call_id])
+    _, resumed = _send(server, 'S003', ['resume', '--submission-ref', 'S001'])
+    for reply in (retry, lookup, resumed):
+        assert reply['code'] == 2
+        assert reply['result']['status'] == 'unknown'
+        assert reply['result']['accepted'] is True
+        assert reply['result']['call_id'] == call_id
+        assert reply['result']['handoff']['action'] == 'reconcile_or_stop'
+    assert ledger.get(1, 'S001')['call_id'] == call_id
+    assert ledger.get(1, 'S001')['state'] != 'completed'
+    assert launches == launches_before
+
+
+@pytest.mark.parametrize('obstacle', [
+    'active-node-lock', 'active-accept-lock', 'missing-node-lock', 'missing-accept-lock',
+    'published-missing-accepted', 'published-malformed-accepted',
+])
+def test_fw6_local_unstable_writer_or_published_evidence_stays_unknown_without_new_locks(
+    tmp_path, monkeypatch, execution_registry, obstacle
+):
+    root = _prepare_instance(tmp_path)
+    job = c.build_job(root, 1, 'W', [])
+    work, config, _ = _bind_attempt(root, 1, job)
+    records = Path(config['record_dir'])
+    node_lock = records / 'node.lock'
+    accept_lock = (
+        Path(config['admission']['directory']) / 'accept.lock'
+        if config.get('admission', {}).get('mode') == 'soft' else records / 'accept.lock'
+    )
+    for path in (node_lock, accept_lock):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch(exist_ok=True)
+    ledger = submission_ledger.SubmissionLedger(submission_ledger.ledger_path(root))
+    ledger.reserve(
+        1, 'S001', attempt=0, command='run',
+        request_bytes=bridge._encoded(dict(submission_ref='S001', arguments=['run', '--script', 'code/original.py'])),
+        config_sha256=submission_ledger.canonical_sha256(config),
+    )
+    call_id = '0001-original-startup-unconfirmed'
+    ledger.bind_call(1, 'S001', call_id)
+    if obstacle.startswith('published-'):
+        directory = records / 'calls' / call_id
+        directory.mkdir(parents=True)
+        if obstacle == 'published-malformed-accepted':
+            (directory / 'accepted.json').write_text('{broken-json', encoding='utf-8')
+    if obstacle == 'missing-node-lock':
+        node_lock.unlink()
+    elif obstacle == 'missing-accept-lock':
+        accept_lock.unlink()
+    held = None
+    if obstacle.startswith('active-'):
+        active = node_lock if obstacle == 'active-node-lock' else accept_lock
+        held = os.open(active, os.O_RDONLY)
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    before_locks = {
+        path: (path.read_bytes(), path.stat().st_ino, path.stat().st_mtime_ns) if path.exists() else None
+        for path in (node_lock, accept_lock)
+    }
+    row = ledger.get(1, 'S001')
+    monkeypatch.setattr(e, 'main', lambda *args: pytest.fail('Read-only observation must not execute'))
+    try:
+        code, result, state, _ = bridge._resolve_submission_internal(
+            ledger, row, config=config, work=work, attempt=0,
+            config_sha256=submission_ledger.canonical_sha256(config), read_only=True,
+        )
+    finally:
+        if held is not None:
+            os.close(held)
+    assert code == 2
+    assert result['status'] == 'unknown'
+    assert result.get('accepted') is not False
+    assert result['call_id'] == call_id
+    assert result['handoff']['action'] == 'reconcile_or_stop'
+    assert state != 'completed'
+    assert ledger.get(1, 'S001') == row
+    assert {
+        path: (path.read_bytes(), path.stat().st_ino, path.stat().st_mtime_ns) if path.exists() else None
+        for path in (node_lock, accept_lock)
+    } == before_locks
+
+
+def _fork_ledger_file_state(root):
+    ledger_path = submission_ledger.ledger_path(root)
+    paths = [
+        ledger_path, Path(f'{ledger_path}-wal'), Path(f'{ledger_path}-shm'),
+        Path(f'{ledger_path}-journal'), root / 'host-run.lock',
+    ]
+    state = {}
+    for path in paths:
+        if not path.exists():
+            state[path.name] = None
+            continue
+        info = path.stat()
+        state[path.name] = (
+            path.read_bytes(), info.st_dev, info.st_ino, info.st_size,
+            info.st_mtime_ns, info.st_mode,
+        )
+    return state
+
+
+def _reserve_fork_probe(ledger, ref, *, step=1):
+    return ledger.reserve(
+        step, ref, attempt=0, command='run',
+        request_bytes=bridge._encoded(dict(
+            submission_ref=ref, arguments=['run', '--script', 'code/original.py'],
+        )),
+        config_sha256=submission_ledger.canonical_sha256(dict(fixture='strict-fork-source')),
+    )
+
+
+def test_fw7_fork_guard_reads_clean_ledger_immutably_and_scopes_bound_originals(
+    tmp_path, monkeypatch, execution_registry
+):
+    root = _prepare_instance(tmp_path)
+    c.build_job(root, 1, 'W', [])
+    (root / 'host-run.lock').touch(exist_ok=True)
+    ledger = submission_ledger.SubmissionLedger(submission_ledger.ledger_path(root))
+    _reserve_fork_probe(ledger, 'S001')
+    ledger.record_response(
+        1, 'S001', state='caller_error', response_code=2,
+        response_json=dict(status='caller_error', accepted=False, note='Input rejected before binding'),
+    )
+    original_query = submission_ledger.SubmissionLedger.unresolved_fork_runs
+    guarded_queries = []
+    connections = []
+    original_connect = sqlite3.connect
+
+    def guarded_query(self, steps):
+        assert str(root) in fork_sources._guarded.get()
+        guarded_queries.append(set(steps))
+        return original_query(self, steps)
+
+    def immutable_connect(database, *args, **kwargs):
+        connections.append(str(database))
+        assert kwargs.get('uri') is True
+        assert '?mode=ro&immutable=1' in str(database)
+        return original_connect(database, *args, **kwargs)
+
+    before_clean = _fork_ledger_file_state(root)
+    with monkeypatch.context() as observe:
+        observe.setattr(submission_ledger.SubmissionLedger, 'unresolved_fork_runs', guarded_query)
+        observe.setattr(sqlite3, 'connect', immutable_connect)
+        assert fork_sources._unresolved_source_submissions(root, {1}) == []
+    assert _fork_ledger_file_state(root) == before_clean
+    assert len(connections) == 1
+
+    _reserve_fork_probe(ledger, 'S002')
+    call_id = '0001-ledger-only-original'
+    ledger.bind_call(1, 'S002', call_id)
+    assert not (experiment_client.record_directory(root, 1) / 'calls' / call_id / 'accepted.json').exists()
+    before_pending = _fork_ledger_file_state(root)
+    with monkeypatch.context() as observe:
+        observe.setattr(submission_ledger.SubmissionLedger, 'unresolved_fork_runs', guarded_query)
+        observe.setattr(sqlite3, 'connect', immutable_connect)
+        assert fork_sources._unresolved_source_submissions(root, {1}) == [dict(
+            code='unknown_managed_preparation', step=1,
+            path=submission_ledger.LEDGER_RELATIVE_PATH,
+        )]
+        assert fork_sources._unresolved_source_submissions(root, {2}) == []
+    assert _fork_ledger_file_state(root) == before_pending
+    assert guarded_queries == [{1}, {1}, {2}]
+    assert len(connections) == 3
+
+    signature = submission_ledger._stat_signature(ledger.path)
+    unstable = iter((signature, (*signature[:3], signature[3] + 1)))
+    with monkeypatch.context() as observe:
+        observe.setattr(submission_ledger, '_stat_signature', lambda _: next(unstable))
+        observe.setattr(sqlite3, 'connect', immutable_connect)
+        blocked = fork_sources._unresolved_source_submissions(root, {1})
+    assert [row['code'] for row in blocked] == ['source_guard_unavailable']
+    assert len(connections) == 4
+    assert _fork_ledger_file_state(root) == before_pending
+
+
+@pytest.mark.parametrize('with_shm', [False, True], ids=['wal-without-shm', 'wal-with-shm'])
+def test_fw7_fork_guard_refuses_valid_wal_without_creating_or_modifying_sidecars(
+    tmp_path, monkeypatch, execution_registry, with_shm
+):
+    root = _prepare_instance(tmp_path)
+    c.build_job(root, 1, 'W', [])
+    (root / 'host-run.lock').touch(exist_ok=True)
+    ledger_path = submission_ledger.ledger_path(root)
+    ledger = submission_ledger.SubmissionLedger(ledger_path)
+    _reserve_fork_probe(ledger, 'S001')
+    ledger.bind_call(1, 'S001', '0001-wal-original')
+    wal_path = Path(f'{ledger_path}-wal')
+    shm_path = Path(f'{ledger_path}-shm')
+
+    # Capture a coherent idle database and a real committed WAL, then close its
+    # writer before restoring those exact bytes as an orphan-sidecar fixture.
+    writer = sqlite3.connect(str(ledger_path))
+    try:
+        writer.execute('PRAGMA wal_autocheckpoint = 0')
+        writer.execute('UPDATE submissions SET updated_at = updated_at + 1 WHERE submission_ref = ?', ('S001',))
+        writer.commit()
+        database_bytes = ledger_path.read_bytes()
+        wal_bytes = wal_path.read_bytes()
+        shm_bytes = shm_path.read_bytes()
+        assert len(wal_bytes) > 32
+    finally:
+        writer.close()
+    ledger_path.write_bytes(database_bytes)
+    wal_path.write_bytes(wal_bytes)
+    wal_path.chmod(0o600)
+    if with_shm:
+        shm_path.write_bytes(shm_bytes)
+        shm_path.chmod(0o600)
+    else:
+        shm_path.unlink(missing_ok=True)
+
+    before = _fork_ledger_file_state(root)
+    original_query = submission_ledger.SubmissionLedger.unresolved_fork_runs
+
+    def guarded_query(self, steps):
+        assert str(root) in fork_sources._guarded.get()
+        return original_query(self, steps)
+
+    monkeypatch.setattr(submission_ledger.SubmissionLedger, 'unresolved_fork_runs', guarded_query)
+    monkeypatch.setattr(
+        sqlite3, 'connect',
+        lambda *args, **kwargs: pytest.fail('Unsafe sidecars must be refused before opening SQLite'),
+    )
+    blocked = fork_sources._unresolved_source_submissions(root, {1})
+    assert len(blocked) == 1
+    assert blocked[0]['code'] == 'source_guard_unavailable'
+    assert blocked[0]['path'] == submission_ledger.LEDGER_RELATIVE_PATH
+    assert 'without writing' in blocked[0]['reason']
+    assert _fork_ledger_file_state(root) == before
+    assert shm_path.exists() is with_shm
+
+
+# ---------------------------------------------------------------------------
 # Fault Window 8: Old success recovered later after newer caller error -> ordered by submission_seq
 # ---------------------------------------------------------------------------
 
@@ -1290,20 +1815,29 @@ def test_fw9_same_version_fork_excludes_ledger_and_delivers_sqlite_scientific_ar
         gap_paths = {row['path'] for row in archive_entries if row['kind'] == 'gap'}
         assert not (gap_paths & (set(submission_ledger.LEDGER_EXCLUDED_PATHS) | {submission_ledger.STAGING_RELATIVE_DIR}))
 
-        # Fork child at Step 2 via real fork_service.create.
+        # An active WAL reader pins both sidecars. The fork cannot prove a
+        # zero-write read while they remain, and must leave the parent intact.
         child = tmp_path / 'child'
         fork_limits = dict(max_tokens=100_000, max_seconds=300, max_steps=6)
+        pinned_state = _fork_ledger_file_state(parent)
         preview = fork_service.preview(parent, 2, child, budget=fork_limits)
-        fork_service.create(
-            parent,
-            2,
-            child,
-            budget=fork_limits,
-            expected_preview_id=preview['preview_id'],
-            operation_id='fork-sqlite-artifact',
-        )
+        assert any(row['code'] == 'source_guard_unavailable' for row in preview['blockers'])
+        with pytest.raises(fork_service.ForkError, match='without writing'):
+            fork_service.create(
+                parent, 2, child, budget=fork_limits, expected_preview_id=preview['preview_id'],
+                operation_id='fork-sqlite-artifact-pinned',
+            )
+        assert _fork_ledger_file_state(parent) == pinned_state
+        assert not child.exists()
     finally:
         wal_pin.close()
+
+    preview = fork_service.preview(parent, 2, child, budget=fork_limits)
+    assert preview['blockers'] == []
+    fork_service.create(
+        parent, 2, child, budget=fork_limits, expected_preview_id=preview['preview_id'],
+        operation_id='fork-sqlite-artifact',
+    )
 
     # Assert forked child (manifest + inherited/ + child host-runtime) excludes ledger, -wal, -shm, staging.
     child_manifest = fork_sources.validate_manifest(child, full=True)

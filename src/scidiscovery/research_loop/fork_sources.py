@@ -61,7 +61,7 @@ def _accept_lock(root, job, records):
     return records / 'accept.lock'
 
 
-def _parent_state(root):
+def _parent_state(root, *, managed_steps=None):
     """Read retained completion/effects; never create a source-side lock."""
     from . import budget, contracts as c, execution, experiments, experiment_client
     blocked = []
@@ -90,7 +90,8 @@ def _parent_state(root):
                 blocked.append(dict(code='source_guard_unavailable', path=(record / 'runner.lock').relative_to(root).as_posix()))
             if outcome.get('native_started') is not False and (type(outcome.get('returncode')) is not int or outcome.get('cleanup') != 'observed_group_cleaned'):
                 blocked.append(dict(code='unknown_native_effect', path=record.relative_to(root).as_posix()))
-        if job.get('experiment_mode') is not None:
+        if (job.get('experiment_mode') is not None
+                and (managed_steps is None or job['step'] in managed_steps)):
             records = experiment_client.record_directory(root, job['step'])
             snapshot = next(records.glob('.prepared-*'), None)
             if snapshot is not None:
@@ -107,8 +108,16 @@ def _parent_state(root):
                 for lock in (records / 'node.lock', _accept_lock(root, job, records)):
                     if not lock.exists() and not (root / 'instance-owner.json').exists():
                         blocked.append(dict(code='source_guard_unavailable', path=lock.relative_to(root).as_posix()))
-                accepted = c.read(c.regular(directory / 'accepted.json'))
-                interface = accepted['interface']
+                accepted_path = directory / 'accepted.json'
+                try:
+                    accepted = c.read(c.regular(accepted_path))
+                    interface = accepted['interface']
+                    if not isinstance(interface, dict):
+                        raise ValueError('Execution interface is malformed')
+                except (OSError, ValueError, KeyError, TypeError):
+                    blocked.append(dict(code='unknown_managed_effect', path=accepted_path.relative_to(root).as_posix(),
+                        reason='The original call directory has no verifiable accepted receipt.'))
+                    continue
                 def original(proof):
                     path = Path(proof['path'])
                     return files.check_path(path if path.is_absolute() else root / path)
@@ -126,7 +135,7 @@ def _parent_state(root):
                     terminal = c.read(c.regular(terminal_path)) if terminal_path.exists() else None
                     status = experiments.local_terminal_status(accepted, c.read(c.regular(completion)), terminal)
                 if status not in {'known_success', 'known_failed', 'not_submitted'}:
-                    blocked.append(dict(code='unknown_managed_effect', path=(directory / 'accepted.json').relative_to(root).as_posix()))
+                    blocked.append(dict(code='unknown_managed_effect', path=accepted_path.relative_to(root).as_posix()))
     if str(root) not in _guarded.get():
         try:
             with source_guard(root, create_gate=False):
@@ -134,6 +143,33 @@ def _parent_state(root):
         except (OSError, RuntimeError, ValueError) as error:
             blocked.append(dict(code='source_guard_unavailable', path='source_owner_locks', reason=str(error)))
     return blocked
+
+
+def _unresolved_source_submissions(root, steps):
+    """Check ledger-only originals while continuously holding the source guard."""
+    from contextlib import nullcontext
+    from . import experiment_client, experiments
+
+    if not steps:
+        return []
+    guard = (nullcontext() if str(root) in _guarded.get()
+        else source_guard(root, create_gate=False))
+    try:
+        with guard:
+            ledger = submission_ledger.SubmissionLedger(submission_ledger.ledger_path(root))
+            pending = ledger.unresolved_fork_runs(steps)
+            blocked = []
+            for step, call_id in pending:
+                if not experiments.ID.fullmatch(call_id) or call_id in {'.', '..'}:
+                    raise ValueError('Invalid original submission binding')
+                accepted = experiment_client.record_directory(root, step) / 'calls' / call_id / 'accepted.json'
+                if accepted.is_symlink() or not accepted.is_file():
+                    blocked.append(dict(code='unknown_managed_preparation', step=step,
+                        path=submission_ledger.LEDGER_RELATIVE_PATH))
+            return blocked
+    except (OSError, RuntimeError, ValueError):
+        return [dict(code='source_guard_unavailable', path=submission_ledger.LEDGER_RELATIVE_PATH,
+            reason='The source submission ledger could not be verified without writing to it.')]
 
 
 @contextmanager
@@ -977,7 +1013,6 @@ def inspect_source(parent_root, selected_job_ref):
     require_job_format(selected_job)
     c.require_task_view_version(selected_job)
     closure = _Closure()
-    closure.blocked.extend(_parent_state(root))
     job, job_ref, task_ref, selected_settings = closure.task(source, selected=True, job=selected_job,
         accepted_seal=accepted_seal)
     if isinstance(selected_job_ref, dict):
@@ -1092,6 +1127,11 @@ def inspect_source(parent_root, selected_job_ref):
     inherited_manifest = o._manifest(root)
     ancestry = ([] if inherited_manifest is None else list(inherited_manifest.get('ancestry', [])))
     direct = o.local_identity(root)
+    local_steps = {row['step'] for row in prefix if row['origin_identity'] == direct}
+    if source.origin_identity == direct:
+        local_steps.add(step)
+    closure.blocked.extend(_parent_state(root, managed_steps=local_steps))
+    closure.blocked.extend(_unresolved_source_submissions(root, local_steps))
     if direct in ancestry or len({o.identity_key(identity) for identity in ancestry}) != len(ancestry):
         raise ValueError('Fork ancestry contains a source identity cycle')
     ancestry.append(direct)

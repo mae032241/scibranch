@@ -643,7 +643,7 @@ def _verify_note_evidence(config,notes,*,purpose,result):
         if value[key]!=e.proof(path):raise e.IntegrityError('Cached authored note original changed')
 
 
-def _verify_calls(config, calls, *, arguments=None, response=None, external_bindings=None):
+def _verify_calls(config, calls, *, arguments=None, response=None, external_bindings=None, bound_rows=None):
     """Pure original-byte verification; no factory, backend query or replay."""
     from . import experiments as e
     result=response.get('result',{}) if isinstance(response,dict) else {}
@@ -673,6 +673,12 @@ def _verify_calls(config, calls, *, arguments=None, response=None, external_bind
     fields=('path','size_bytes','file_stat')
     complete=True
     for call in calls:
+        if call.get('kind') == 'bound_call':
+            bound = (bound_rows or {}).get(call.get('call_id'))
+            if bound is None or call != _bound_call_ref(bound):
+                raise e.IntegrityError('Cached submission lost its original ledger call binding')
+            complete = False
+            continue
         records=e.Records(config);directory=records.directory(call['call_id'])
         current=_call_evidence(config,call['call_id'])
         if set(call)!=set(current) or any(value is not None and (
@@ -761,6 +767,71 @@ def _verify_calls(config, calls, *, arguments=None, response=None, external_bind
     return complete
 
 
+def _submission_configuration(config, row):
+    """Load the exact original attempt once and verify the ledger's frozen digest."""
+    from . import experiments as e, experiment_client, submission_ledger
+    number = row['original_attempt']
+    if type(number) is not int or number < 0:
+        raise e.IntegrityError('Submission original attempt is malformed')
+    root = experiment_client.root_for_configuration(config, allow_standalone=True)
+    if root is None:
+        original = config
+    else:
+        path = root / 'host-runtime/experiment-control' / f'{row["step"]:03d}' / 'interfaces' / f'{number:03d}.json'
+        try:
+            original = json.loads(e.read(path))
+        except (OSError, ValueError) as error:
+            raise e.IntegrityError('Submission original configuration is unavailable') from error
+    native_attempt = original.get('native_attempt') if isinstance(original, dict) else None
+    if (not isinstance(native_attempt, dict) or original.get('scope') != config['scope']
+            or original.get('record_dir') != config['record_dir']
+            or native_attempt.get('number') != number
+            or submission_ledger.canonical_sha256(original) != row['config_sha256']):
+        raise e.IntegrityError('Submission original configuration binding changed')
+    return original
+
+
+def _bound_run_rows(ledger, step):
+    """Address only host IDs already bound by this exact task's run submissions."""
+    return {row['call_id']: row for row in ledger.list_for_step(step, read_only=True)
+        if row['command'] == 'run' and isinstance(row['call_id'], str)}
+
+
+def _bound_call_ref(row):
+    return dict(kind='bound_call', call_id=row['call_id'],
+        submission_ref=row['submission_ref'], origin_attempt=row['original_attempt'])
+
+
+def _bound_call_response(ledger, row, config, *, read_only=False):
+    """Reconcile an original ledger binding without requiring accepted.json."""
+    from . import experiments as e, managed_wait, submission_ledger
+    original = config
+    reference = _bound_call_ref(row)
+    if row['state'] == 'completed' and row.get('result_ref') == reference:
+        result = row.get('response')
+        if (row.get('response_code') != 2 or not isinstance(result, dict)
+                or result.get('call_id') != row['call_id']
+                or result.get('status') != 'known_not_started' or result.get('accepted') is not False):
+            raise e.IntegrityError('Confirmed unaccepted submission receipt is malformed')
+        return dict(code=2, result=dict(result))
+    result = e.bound_call_outcome(original, row['call_id'], read_only=read_only)
+    if result is None:
+        directory = e.Records(original).root / 'calls' / row['call_id']
+        if (directory / 'accepted.json').is_file():
+            return None
+        result = dict(_unknown()['result'], call_id=row['call_id'])
+    if not isinstance(result, dict) or result.get('call_id') != row['call_id']:
+        raise e.IntegrityError('Bound original call outcome lost its identity')
+    result = dict(result)
+    result['handoff'] = managed_wait.handoff(None, result, 'run', row['call_id'])
+    terminal = result.get('status') == 'known_not_started' and result.get('accepted') is False
+    if terminal and not read_only:
+        ledger.record_response(row['step'], row['submission_ref'], state='completed', response_code=2,
+            response_json=submission_ledger._dumps_json(result), call_id=row['call_id'],
+            result_ref=reference, allow_recovery_transition=True)
+    return dict(code=2, result=result)
+
+
 def _resolve_submission_internal(
     ledger,
     row,
@@ -783,6 +854,8 @@ def _resolve_submission_internal(
         raise e.IntegrityError('Recovered submission differs from its original task')
     seen = set() if _seen is None else set(_seen)
     key = (step, ref)
+    if len(seen) >= 128:
+        raise e.IntegrityError('Submission recovery chain exceeds its bound')
     if key in seen:
         raise e.IntegrityError('Submission recovery cycle detected')
     seen.add(key)
@@ -800,10 +873,14 @@ def _resolve_submission_internal(
     state = row['state']
     origin_attempt = row['original_attempt']
     same_attempt = (origin_attempt == attempt and row['config_sha256'] == config_sha256)
+    config = _submission_configuration(config, row)
     result_ref = row.get('result_ref')
     stored_code = row.get('response_code')
     stored_result = dict(row['response']) if isinstance(row.get('response'), dict) else None
     stored_response = dict(code=stored_code, result=stored_result) if stored_result is not None else None
+    recorded_calls = result_ref.get('calls') if isinstance(result_ref, dict) else None
+    bound_rows = (_bound_run_rows(ledger, step) if isinstance(recorded_calls, list)
+        and any(isinstance(call, dict) and call.get('kind') == 'bound_call' for call in recorded_calls) else {})
 
     def _attach_resume_envelope(
         code,
@@ -843,7 +920,12 @@ def _resolve_submission_internal(
         )
         if is_metadata:
             out.pop('handoff', None)
-        elif not is_caller_error:
+        elif is_caller_error:
+            from . import managed_wait
+            out['handoff'] = managed_wait.handoff(None, result, 'run')
+        elif result.get('status') == 'known_not_started' and result.get('accepted') is False:
+            pass
+        else:
             queryable = (
                 same_att
                 and original_bound
@@ -884,9 +966,21 @@ def _resolve_submission_internal(
             origin_att=origin_attempt, same_att=same_attempt, is_caller_error=is_caller_error,
         )
         return out_code, out_result, effective_state, dict(
-            origin_attempt=origin_attempt, same_attempt=same_attempt,
+            origin_attempt=origin_attempt, same_attempt=same_attempt, root_ref=ref,
             is_metadata=is_metadata, complete=complete, external_bindings=bindings,
         )
+
+    if isinstance(result_ref, dict) and result_ref.get('kind') == 'bound_call':
+        target = ledger.get(step, result_ref.get('submission_ref'), read_only=True)
+        if (target is None or target['command'] != 'run' or result_ref != _bound_call_ref(target)
+                or row.get('call_id') != target['call_id']):
+            raise e.IntegrityError('Bound call receipt changed its original submission')
+        target_config = config if target['submission_ref'] == ref else _submission_configuration(config, target)
+        bound = _bound_call_response(ledger, target, target_config, read_only=read_only or command != 'run')
+        if bound is not None:
+            terminal = bound['result'].get('status') == 'known_not_started'
+            return _finish(bound['code'], bound['result'], 'completed' if terminal else 'unknown',
+                is_metadata=False, complete=terminal)
 
     if state == 'caller_error':
         if (stored_code != 2 or stored_result is None
@@ -919,7 +1013,7 @@ def _resolve_submission_internal(
             if not isinstance(calls, list):
                 raise e.IntegrityError('Cached authored note lost its call reference')
             _verify_note_evidence(config, result_ref.get('notes'), purpose=purpose, result=stored_result)
-            _verify_calls(config, calls, arguments=arguments, response=stored_response)
+            _verify_calls(config, calls, arguments=arguments, response=stored_response, bound_rows=bound_rows)
             if not read_only:
                 research_notes.refresh_navigation(config, note_id=purpose.note_id)
             return _finish(0, stored_result, 'completed')
@@ -932,10 +1026,13 @@ def _resolve_submission_internal(
             if command not in {'capabilities', 'describe', 'compile'}:
                 raise e.IntegrityError('Readonly result reference does not match its command')
             return _finish(stored_code, stored_result, 'completed')
+        if kind == 'bound_call':
+            raise e.IntegrityError('Confirmed unaccepted original gained inconsistent execution evidence')
         if kind == 'refusal':
             if stored_code != 2 or stored_result.get('status') not in _REFUSAL_STATUSES:
                 raise e.IntegrityError('Refusal submission record is malformed')
-            if not same_attempt:
+            if not same_attempt and not (stored_result.get('status') == 'known_not_started'
+                    and stored_result.get('accepted') is False):
                 pending = _pending_cache(stored_response, [])
                 out_code, out_result = pending['code'], pending['result']
             else:
@@ -948,7 +1045,7 @@ def _resolve_submission_internal(
             external_bindings = {}
             complete = _verify_calls(
                 config, calls, arguments=arguments, response=stored_response,
-                external_bindings=external_bindings,
+                external_bindings=external_bindings, bound_rows=bound_rows,
             )
             if not complete or not same_attempt:
                 pending = _pending_cache(stored_response, calls)
@@ -976,31 +1073,20 @@ def _resolve_submission_internal(
             )
             if t_meta['origin_attempt'] != recorded_origin:
                 raise e.IntegrityError('Resumed submission lost its originating attempt')
-            chained_same_attempt = same_attempt and t_meta['same_attempt'] and recorded_origin == attempt
-            if for_resume:
-                if 'recovery' in t_result:
-                    base_result = dict(t_result)
-                    base_result.pop('recovery', None)
-                    base_result.pop('submission_ref', None)
-                    out_code, out_result = _attach_resume_envelope(
-                        t_code, base_result,
-                        is_metadata=t_meta['is_metadata'], complete=t_meta['complete'],
-                        external_bindings=t_meta['external_bindings'],
-                        origin_att=recorded_origin, same_att=chained_same_attempt,
-                        is_caller_error=(t_state == 'caller_error'),
-                    )
-                else:
-                    out_code, out_result = t_code, dict(t_result, submission_ref=ref)
-            else:
-                out_code, out_result = t_code, t_result
-            return out_code, out_result, 'completed', dict(
-                origin_attempt=recorded_origin, same_attempt=chained_same_attempt,
-                is_metadata=t_meta['is_metadata'], complete=t_meta['complete'],
-                external_bindings=t_meta['external_bindings'],
-            )
+            return t_code, t_result, t_state, t_meta
         raise e.IntegrityError('Unsupported submission result_ref kind')
 
     # Non-terminal / unsealed / recoverable states: pending, dispatched, unknown, integrity_error.
+    if command == 'run' and isinstance(row.get('call_id'), str):
+        bound = _bound_call_response(ledger, row, config, read_only=read_only)
+        if bound is not None:
+            terminal = bound['result'].get('status') == 'known_not_started'
+            if not terminal and stored_result is not None:
+                for field in ('public_error', 'diagnostic', 'related_diagnostics'):
+                    if field in stored_result:
+                        bound['result'].setdefault(field, stored_result[field])
+            return _finish(bound['code'], bound['result'], 'completed' if terminal else 'unknown',
+                is_metadata=False, complete=terminal)
     if command in {'register', 'memo', 'research-declare'}:
         recovered = e.recover_staged_publication(config, row, read_only=read_only)
         if recovered is not None:
@@ -1070,7 +1156,7 @@ def _resolve_submission_internal(
                 raise e.IntegrityError('Submission call reference is malformed')
             _verify_calls(
                 config, calls, arguments=arguments, response=stored_response,
-                external_bindings=external_bindings,
+                external_bindings=external_bindings, bound_rows=bound_rows,
             )
             if state == 'integrity_error' and stored_result.get('status') == 'integrity_error':
                 out_code, out_result = stored_code, dict(stored_result)
@@ -1111,7 +1197,7 @@ def _resolve_submission_internal(
         resp['result']['call_id'] = row['call_id']
     resp['result']['original_attempt'] = origin_attempt
     return resp['code'], resp['result'], state, dict(
-        origin_attempt=origin_attempt, same_attempt=same_attempt,
+        origin_attempt=origin_attempt, same_attempt=same_attempt, root_ref=ref,
         is_metadata=False, complete=False, external_bindings={},
     )
 
@@ -1147,7 +1233,7 @@ def _recover_submission(server, arguments, *, ledger=None, current_ref=None):
     return dict(
         code=code,
         result=result,
-        target_ref=target_ref,
+        target_ref=meta['root_ref'],
         origin_attempt=meta['origin_attempt'],
     )
 
@@ -1175,12 +1261,17 @@ def _pending_cache(response,calls):
     return result
 
 
-def _response_calls(server, request, response, before):
+def _response_calls(server, request, response, before, *, bound_rows=None):
     from . import experiments as e
     records=e.Records(server.configuration)
     current={path.name for path in records.calls()}
     references=current-before
     result=response.get('result',{})
+    if bound_rows is None:
+        bound_rows = _bound_run_rows(_server_ledger(server), server.client['step'])
+    own = next((row for row in bound_rows.values() if row['submission_ref'] == request['submission_ref']), None)
+    if own is not None:
+        references.add(own['call_id'])
     if result.get('accepted') is False and not references:return []
     if isinstance(result.get('call_id'),str):references.add(result['call_id'])
     for row in result.get('calls',[]):
@@ -1194,30 +1285,20 @@ def _response_calls(server, request, response, before):
             and not (arguments[:1]==['note'] and result.get('status')=='research_note_recorded')):
         index=arguments.index('--call-id')
         if index+1<len(arguments):
-            try:reference=e.resolve_call_reference(arguments[index+1],current)
+            try:reference=e.resolve_call_reference(arguments[index+1],current | set(bound_rows))
             except e.CallerError:
                 # Request addressing is only an optional source of existing
                 # calls here. Its rejection cannot replace the operation's
                 # acquired unknown response or prevent sealing that response.
                 pass
             else:
-                if reference in current:references.add(reference)
-    calls=[];preparations=None
+                if reference in current or reference in bound_rows:references.add(reference)
+    calls=[]
     for reference in sorted(references):
         directory=records.root/'calls'/reference
-        if (arguments[:1]==['run'] and result.get('status')=='unknown'
-                and result.get('call_id')==reference
-                and e.ID.fullmatch(reference) and reference not in {'.','..'}
-                and not directory.exists() and not directory.is_symlink()):
-            from . import experiment_client,preparation_recovery,storage_policy as storage
-            if preparations is None:
-                root=experiment_client.root_for_configuration(server.configuration)
-                preparations=preparation_recovery.retained_preparations(root,records.root,
-                    context=storage.Deadline(65))
-            if any(row['call_id']==reference and not row['resolved'] for row in preparations):
-                # This existing original is preparation-unknown, with no accepted
-                # call facts to cache. Retain the unknown response and exact ID.
-                continue
+        if reference in bound_rows and not (directory/'accepted.json').is_file():
+            calls.append(_bound_call_ref(bound_rows[reference]))
+            continue
         calls.append(_call_evidence(server.configuration,reference))
     return calls
 
@@ -1262,6 +1343,7 @@ def _handle(server, raw, *, retained=False):
                 note_sealed['response'] = dict(code=0, result=ack_result)
 
             resume_meta = None
+            bound_meta = None
             try:
                 if request.get('client_error') == 'submission_frame_too_large':
                     raise _frame_refusal()
@@ -1281,19 +1363,41 @@ def _handle(server, raw, *, retained=False):
                     if (isinstance(raw_args, list) and raw_args and isinstance(raw_args[0], str)
                             and raw_args[0] in {'query', 'lookup', 'collect', 'cancel', 'reconcile', 'retire', 'note'}):
                         purpose = _request_consumption(raw_args)
-                        addressed = e.resolve_call_reference(purpose.call_id, before)
-                        if addressed not in before:
+                        bound_rows = _bound_run_rows(ledger, step)
+                        addressed = e.resolve_call_reference(purpose.call_id, before | set(bound_rows))
+                        if addressed in bound_rows and (addressed not in before or purpose.command == 'lookup'):
+                            bound_row = bound_rows[addressed]
+                            bound_config = _submission_configuration(config, bound_row)
+                            response = _bound_call_response(ledger, bound_row, bound_config, read_only=True)
+                            if response is not None:
+                                bound_meta = _bound_call_ref(bound_row)
+                        if addressed not in before and bound_meta is None:
                             raise e.CallerError(f'{purpose.command} requires an original call record addressable by the current W task. '
                                 'This refusal concerns this operation request only. '
                                 'Read earlier retained files from the assigned inputs/history node index and its material IDs. '
                                 'Preserve any existing unknown submission and reconcile it with its original owner. '
                                 'Do not resubmit the earlier experiment.', error='call_outside_current_task')
-                    response = _execute(
-                        server, request['arguments'], submission_ref=reference,
-                        ledger_context=ctx, note_ack=_ack_note if command == 'note' else None,
-                    )
+                    if bound_meta is None:
+                        response = _execute(
+                            server, request['arguments'], submission_ref=reference,
+                            ledger_context=ctx, note_ack=_ack_note if command == 'note' else None,
+                        )
             except e.CallerError as error:
                 response = _with_diagnostic(server, dict(code=2, result=e.caller_feedback(error)), error, reference)
+
+            if command == 'run' and resume_meta is None:
+                bound_row = ledger.get(step, reference, read_only=True)
+                if (isinstance(bound_row.get('call_id'), str)
+                        and response['result'].get('status') in {'unknown', 'unresolved', 'integrity_error', 'caller_error', 'unavailable', 'known_not_started'}):
+                    bound_config = _submission_configuration(config, bound_row)
+                    bound = _bound_call_response(ledger, bound_row, bound_config, read_only=True)
+                    if bound is not None:
+                        original_response = response['result']
+                        response = bound
+                        for key in ('public_error', 'diagnostic', 'related_diagnostics'):
+                            if key in original_response:
+                                response['result'].setdefault(key, original_response[key])
+                        bound_meta = _bound_call_ref(bound_row)
 
             if note_sealed['done']:
                 sealed_res = note_sealed['response']['result']
@@ -1307,21 +1411,23 @@ def _handle(server, raw, *, retained=False):
                 code = response['code']
                 status = res.get('status') if isinstance(res, dict) else None
                 seal_call_id = None
-                clear_call_id = False
                 seal_result_ref = None
                 if resume_meta is not None:
                     seal_state, seal_result_ref = 'completed', resume_meta
+                elif bound_meta is not None:
+                    seal_state = ('completed' if status == 'known_not_started' and res.get('accepted') is False else 'unknown')
+                    seal_call_id, seal_result_ref = bound_meta['call_id'], bound_meta
                 elif code == 2 and status == 'caller_error' and res.get('accepted') is False:
                     if {path.name for path in e.Records(config).calls()} - before:
                         raise e.IntegrityError('Rejected submission unexpectedly created an accepted call')
                     seal_state = 'caller_error'
-                    clear_call_id = True
                 elif retained:
                     seal_state = 'unknown'
                 elif status in {'integrity_error', 'unknown'} or code == 3:
                     seal_state = 'integrity_error' if status == 'integrity_error' else 'unknown'
                     if command in _CALL_TRACKING_COMMANDS:
-                        calls = _response_calls(server, request, response, before)
+                        bound_rows = _bound_run_rows(ledger, step)
+                        calls = _response_calls(server, request, response, before, bound_rows=bound_rows)
                         seal_call_id = _single_call_id(res, calls)
                         seal_result_ref = dict(kind='calls', calls=calls) if calls else None
                 elif (command in {'register', 'memo', 'research-declare', 'fetch', 'compile', 'note', 'capabilities', 'describe'}
@@ -1360,17 +1466,16 @@ def _handle(server, raw, *, retained=False):
                         raise e.IntegrityError('Readonly command returned an unexpected non-terminal response')
                     seal_state, seal_result_ref = 'completed', dict(kind='readonly')
                 else:
-                    calls = _response_calls(server, request, response, before)
-                    complete = _verify_calls(config, calls, arguments=request['arguments'], response=response)
+                    bound_rows = _bound_run_rows(ledger, step)
+                    calls = _response_calls(server, request, response, before, bound_rows=bound_rows)
+                    complete = _verify_calls(config, calls, arguments=request['arguments'], response=response, bound_rows=bound_rows)
                     seal_state = 'dispatched' if (calls and not complete) else 'completed'
                     seal_call_id = _single_call_id(res, calls)
-                    if seal_state == 'completed' and not calls and seal_call_id is None:
-                        clear_call_id = True
                     seal_result_ref = dict(kind='calls', calls=calls)
                 ledger.record_response(
                     step, reference, state=seal_state, response_code=code,
                     response_json=submission_ledger._dumps_json(res),
-                    call_id=seal_call_id, clear_call_id=clear_call_id, result_ref=seal_result_ref,
+                    call_id=seal_call_id, result_ref=seal_result_ref,
                 )
             response = dict(response, submission_ref=reference, request=request)
     except e.CallerError as error:

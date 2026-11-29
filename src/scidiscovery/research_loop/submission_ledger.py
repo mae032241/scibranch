@@ -81,6 +81,10 @@ class SubmissionConflictError(IntegrityError):
     """A submission reference was reused with different original request bytes."""
 
 
+class ReadOnlyUnavailable(IntegrityError):
+    """The source ledger cannot be observed without writing to its directory."""
+
+
 def is_excluded_path(relative_path: str) -> bool:
     """Return True iff normalized POSIX relative_path targets the host-private ledger or staging dir."""
     if not isinstance(relative_path, str) or not relative_path:
@@ -324,21 +328,41 @@ def _stat_signature(path: Path) -> tuple[int, int, int, int] | None:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
 
 
-def _run_read(path: Path, *, read_only: bool, query):
+def _run_read(path: Path, *, read_only: bool, query, strict_zero_write=False):
     path = Path(path)
     if not read_only:
         with _read_connection(path, read_only=False) as conn:
             return query(conn)
-    if not _check_ledger_files(path, must_exist=True):
-        return query(None)
+    present = _check_ledger_files(path, must_exist=True)
     wal_path = Path(f'{path}-wal')
     shm_path = Path(f'{path}-shm')
-    if not wal_path.exists() and not shm_path.exists():
+    journal_path = Path(f'{path}-journal')
+
+    def sidecars_absent():
+        if not strict_zero_write:
+            return not wal_path.exists() and not shm_path.exists()
+        for sidecar in (wal_path, shm_path, journal_path):
+            try:
+                sidecar.lstat()
+            except FileNotFoundError:
+                continue
+            return False
+        return True
+
+    if strict_zero_write and not sidecars_absent():
+        raise ReadOnlyUnavailable('Submission ledger has sidecars without a verified zero-write read path')
+    if not present:
+        if strict_zero_write and _stat_signature(path) is not None:
+            raise ReadOnlyUnavailable('Submission ledger appeared during its zero-write observation')
+        return query(None)
+    if sidecars_absent():
         before = _stat_signature(path)
         if before is not None:
             try:
                 conn = _connect_readonly(path, immutable=True)
                 if conn is None:
+                    if strict_zero_write:
+                        raise ReadOnlyUnavailable('Submission ledger disappeared during its zero-write observation')
                     return query(None)
                 try:
                     result = query(conn)
@@ -347,11 +371,13 @@ def _run_read(path: Path, *, read_only: bool, query):
                 finally:
                     conn.close()
             except IntegrityError:
-                if not wal_path.exists() and not shm_path.exists() and _stat_signature(path) == before:
+                if sidecars_absent() and _stat_signature(path) == before:
                     raise
             else:
-                if not wal_path.exists() and not shm_path.exists() and _stat_signature(path) == before:
+                if sidecars_absent() and _stat_signature(path) == before:
                     return result
+    if strict_zero_write:
+        raise ReadOnlyUnavailable('Submission ledger changed during its zero-write observation')
     with _read_connection(path, read_only=True) as conn:
         return query(conn)
 
@@ -695,7 +721,6 @@ class SubmissionLedger:
         response_code: int,
         response_json: str | dict[str, Any],
         call_id: str | None = None,
-        clear_call_id: bool = False,
         result_ref: dict[str, Any] | None = None,
         allow_recovery_transition: bool = False,
     ) -> dict[str, Any]:
@@ -715,10 +740,6 @@ class SubmissionLedger:
             response_json_str = response_json
             parsed_response = _req_json_dict(response_json_str, 'response_json')
         call_id = _validate_str(call_id, label='call_id', optional=True)
-        if type(clear_call_id) is not bool:
-            raise ValueError('clear_call_id must be a boolean')
-        if clear_call_id and call_id is not None:
-            raise ValueError('clear_call_id cannot be combined with a non-None call_id')
         result_ref_json, result_ref_obj = _serialize_result_ref(result_ref)
         if type(allow_recovery_transition) is not bool:
             raise ValueError('allow_recovery_transition must be a boolean')
@@ -734,7 +755,7 @@ class SubmissionLedger:
                     raise IntegrityError('Submission record cannot regress to dispatched')
                 if not allow_recovery_transition and state != existing_state:
                     raise IntegrityError(f'Submission record cannot transition from {existing_state} to {state}')
-            next_call_id = None if clear_call_id else (call_id if call_id is not None else parsed['call_id'])
+            next_call_id = call_id if call_id is not None else parsed['call_id']
             next_result_ref_json = result_ref_json if result_ref_json is not None else row['result_ref']
             next_result_ref = result_ref_obj if result_ref_json is not None else parsed['result_ref']
             now = time.time()
@@ -788,6 +809,26 @@ class SubmissionLedger:
             ).fetchall()
             return [_row_to_dict(row) for row in rows]
         return _run_read(self.path, read_only=read_only, query=query)
+
+    def unresolved_fork_runs(self, steps) -> list[tuple[int, str]]:
+        """Observe the exact fork cut under its caller's existing source guard."""
+        selected = {_validate_step(step) for step in steps}
+        if not selected:
+            return []
+
+        def query(conn):
+            if conn is None:
+                return []
+            rows = conn.execute(
+                "SELECT step, call_id FROM submissions WHERE command = 'run' "
+                "AND state NOT IN ('completed', 'caller_error') AND call_id IS NOT NULL "
+                'AND step BETWEEN ? AND ? ORDER BY submission_seq',
+                (min(selected), max(selected)),
+            )
+            return [(row['step'], _validate_str(row['call_id'], label='call_id'))
+                for row in rows if row['step'] in selected]
+
+        return _run_read(self.path, read_only=True, strict_zero_write=True, query=query)
 
     def call_ids_for_attempt(self, step: int, attempt: int, *, read_only: bool = True) -> dict[str, int]:
         step = _validate_step(step)

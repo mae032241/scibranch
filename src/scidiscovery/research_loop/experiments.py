@@ -1820,11 +1820,11 @@ class Records:
                 write(directory/'accepted.json',accepted,root=self.storage_root(),
                     policy=self.config.get('storage_policy'),context=operation_context)
                 destination.parent.mkdir(exist_ok=True)
-                from . import instance_archive
-                instance_archive._publish(directory,destination)
                 ctx=_SUBMISSION_LEDGER_CONTEXT.get()
                 if ctx is not None:
                     ctx.bind_call(descriptor.name)
+                from . import instance_archive
+                instance_archive._publish(directory,destination)
                 display_accepted=dict(accepted,_display_first_call=expected_calls==[])
                 self.live_status(descriptor.name,'accepted',accepted=display_accepted)
         finally:
@@ -1946,6 +1946,60 @@ class Records:
                 raise IntegrityError('Completed execution native terminal state changed')
             return state
         return {'known_success':'succeeded','known_failed':'failed','unknown':'unknown'}.get(completed.get('status'),'unknown')
+
+
+def bound_call_outcome(config, call_id, *, read_only=False):
+    """Observe an exact ledger-bound Local call, without creating a lock or receipt.
+
+    The caller owns the original ledger/configuration binding. Absence is useful
+    only while both existing admission locks exclude the original publisher.
+    A published namespace is never proof that execution did not start.
+    """
+    if config['execution_interface'].get('executor')!='local_execution:command':return None
+    if not isinstance(call_id,str) or not ID.fullmatch(call_id) or call_id in {'.','..'}:
+        raise IntegrityError('Exact ledger-bound execution identity required')
+    records=Records(config)
+    unknown=dict(status='unknown',call_id=call_id,
+        note='The original Local publication or writer observation is unconfirmed; reconcile this same call and never rerun or resubmit.')
+    node_lock=records.root/'node.lock'
+    accept_lock=(Path(config['admission']['directory'])/'accept.lock'
+        if config.get('admission',{}).get('mode')=='soft' else records.root/'accept.lock')
+    with ExitStack() as observation:
+        identities=[]
+        try:
+            for path in (node_lock,accept_lock):
+                if path.resolve()!=path:return unknown
+                fd=os.open(path,os.O_RDONLY|os.O_CLOEXEC|os.O_NOFOLLOW)
+                observation.callback(os.close,fd)
+                identity=os.fstat(fd)
+                if not stat.S_ISREG(identity.st_mode):return unknown
+                fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                identities.append((path,identity.st_dev,identity.st_ino))
+            def stable():
+                for path,device,inode in identities:
+                    current=path.lstat()
+                    if not stat.S_ISREG(current.st_mode) or (current.st_dev,current.st_ino)!=(device,inode):return False
+                return True
+            if not stable():return unknown
+            directory=records.root/'calls'/call_id
+            if directory.resolve()!=directory:return unknown
+            try:published=directory.lstat()
+            except FileNotFoundError:
+                if not stable():return unknown
+                return dict(status='known_not_started',accepted=False,call_id=call_id,
+                    note='The original Local call was bound but its call directory was never published. No execution was accepted; preserve this original identity.')
+            if not stat.S_ISDIR(published.st_mode):return unknown
+            try:accepted=records.accepted(call_id)
+            except (OSError,ValueError,KeyError,TypeError):return unknown
+            if (accepted.get('native_attempt')!=config.get('native_attempt')
+                    or accepted.get('interface')!=config['execution_interface']):return unknown
+            for name in ('process.json','terminal.json','completed.json','execution-observation.json'):
+                path=directory/name
+                if path.exists() or path.is_symlink():return None
+            if not stable():return unknown
+            return dict(status='unknown',accepted=True,call_id=call_id,
+                note='The original Local call was accepted, but process startup is unconfirmed. A missing process receipt does not prove that it never started; reconcile this same call and never rerun or resubmit.')
+        except (OSError,ValueError,KeyError,TypeError):return unknown
 
 
 def dispatch(config, script, *, parent=None, new=False, change=None, mechanism=None, command_options=None):
@@ -4529,7 +4583,7 @@ def main(argv=None):
                 verify_observation(observed,lambda item:Path(item['path']),interface=config['execution_interface'])
                 result=scientific_result(config,accepted,result,observed)
             elif result.get('status')=='known_not_started' and result.get('accepted') is False:
-                result={key:result[key] for key in ('status','accepted','error','note') if key in result}
+                result={key:result[key] for key in ('status','accepted','call_id','error','note') if key in result}
             elif result.get('accepted') is True and result.get('status') in {'unknown','integrity_error','unavailable','review_required'}:pass
             else:result=adapter.public_result(result)
             if local_parent_unused and (args.parent_plan is not None or args.change_intent is not None):
@@ -4730,6 +4784,28 @@ def main(argv=None):
             dict(status='unknown',note=_diagnostic(error,'Execution provider outcome is unknown; reconcile the original call and never repeat submission',config=feedback_config)))
         code=3
     finally:owner_lease.close()
+    if args.command=='run' and accepted_call_id is None:
+        ctx=_SUBMISSION_LEDGER_CONTEXT.get()
+        if ctx is not None:
+            try:row=ctx.ledger.get(ctx.step,ctx.submission_ref,read_only=True)
+            except (OSError,ValueError):row=None
+            original_id=row.get('call_id') if isinstance(row,dict) else None
+            if (isinstance(original_id,str) and row.get('command')=='run'
+                    and row.get('original_attempt')==ctx.attempt):
+                # A provider can fail after effects and before any accepted
+                # receipt. The exact ledger binding still owns that call.
+                if result.get('call_id') not in (None,original_id):
+                    result=dict(status='integrity_error',call_id=original_id,
+                        note='Execution response differs from its exact ledger-bound original call.')
+                    code=3
+                elif result.get('status') not in {'known_success','known_failed','authorization_required'}:
+                    outcome=bound_call_outcome(feedback_config,original_id)
+                    if outcome is None:
+                        outcome=dict(status='unknown',call_id=original_id,
+                            note='The original call is bound, but its preparation or execution outcome is unconfirmed. Reconcile this same original call if supported; never rerun or resubmit.')
+                    result.pop('accepted',None)
+                    result.update(outcome)
+                    code=2
     if result.get('status')=='integrity_error':code=3
     if (result.get('status') in {'unknown','unresolved','unavailable','integrity_error'}
             and result.get('public_error') is None and isinstance(result.get('note'),str)):

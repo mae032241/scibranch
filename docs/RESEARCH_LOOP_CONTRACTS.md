@@ -998,6 +998,16 @@ chain (`worker-submissions`/`claims/`, `outcome.json`, `recovered-outcome.json`,
 `fetch-ready`). Same-ref retries, `exp resume --submission-ref Snnn`, and
 read-only `terminal_caller_error` responses all share one single-track recovery
 path without re-executing or mutating state on terminal caller errors.
+An effectful external preparation binds the original call before invoking the
+provider. Local binds it under the admission lease before publishing its accepted
+directory. A bound call keeps its identity even if no accepted receipt was
+published. A Local call whose directory was proven never published returns
+`known_not_started` with its original ID. A published Local call with missing
+startup evidence remains accepted with startup unconfirmed. `exp resume`
+points directly to the original submission and validates its frozen attempt
+configuration. Fork source checks observe the relevant submission ledger under
+the source guard. If a zero-write observation is unavailable, the affected fork
+is refused and its source is preserved.
 `register` and `collect` facts are recorded and reconciled independently.
 `host-runtime/.submission-staging` stages metadata publications (`register`,
 `memo`, `research-declare`), whereas `fetch` stages container files under

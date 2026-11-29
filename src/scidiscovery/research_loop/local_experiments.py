@@ -784,6 +784,13 @@ class LocalExecution:
         path=directory/'completed.json'
         if not path.exists():
             terminal=directory/'terminal.json'
+            process=directory/'process.json'
+            if not terminal.exists() and not process.exists():
+                self.records.accepted(call_id)
+                return dict(status='unknown',accepted=True,call_id=call_id,
+                    note='The original Local call was accepted, but process startup is unconfirmed. Reconcile this same call; never rerun or resubmit.',
+                    public_error=dict(code='local_startup_unconfirmed',
+                        diagnostic='Missing process and terminal receipts do not prove that the accepted command never started.'))
             return dict(status='unknown',call_id=call_id,note='Original execution has no confirmed completion',
                 public_error=e.local_process_error(json.loads(e.read(terminal)) if terminal.exists() else None) or
                     dict(code='completion_evidence_missing',diagnostic='Original local process has terminal evidence but no confirmed completion receipt.'))
@@ -817,6 +824,7 @@ class LocalExecution:
         return dict(state=state,call_id=external_run_id,candidate_id=None,evaluation_key=None,metric=None,
             direction=None,wall_seconds=result.get('wall_seconds'),returncode=result.get('returncode'),
             result=self.public_result(result).get('result'),parent_candidate=None,
+            **{key:result[key] for key in ('accepted','note') if key in result},
             **{key:result[key] for key in ('timeout_seconds','terminal_reason','elapsed_seconds') if key in result},
             **(dict(public_error=result['public_error']) if result.get('public_error') is not None else {}))
 
@@ -852,7 +860,7 @@ class LocalExecution:
 
     @staticmethod
     def public_result(result):
-        view={key:result[key] for key in ('call_id','status','note','returncode','wall_seconds','public_error',
+        view={key:result[key] for key in ('call_id','status','accepted','note','returncode','wall_seconds','public_error',
             'timeout_seconds','terminal_reason','elapsed_seconds') if key in result}
         if 'result' in result:
             original=result['result'];compact={key:value for key,value in original.items() if key not in {'metrics','outputs','candidates','diagnostics'}}
