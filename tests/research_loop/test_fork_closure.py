@@ -813,10 +813,36 @@ def test_three_generation_unlaunched_fork_prepares_from_copied_control_originals
         parent = child
 
 
+def test_candidate_event_replay_binds_equal_raw_ids_to_exact_snapshot_origin(tmp_path):
+    from scidiscovery.research_loop import accepted_search, candidate_refs
+    identities = [dict(goal_id=name, settings_ref=dict(path=str(tmp_path/name/'settings.json')))
+        for name in ('parent-candidate', 'child-candidate')]
+    rows = {}
+    raw = 'same-candidate'
+    canonical = [candidate_refs.origin_candidate(identity, raw) for identity in identities]
+    for step, identity in enumerate(identities, 1):
+        originals.accepted_candidate_rows(rows, {accepted_search.key('candidate', raw): dict(
+            current=dict(origin_identity=identity, first_step=step, observation=dict(id=raw)))})
+    assert set(rows) == {accepted_search.key('candidate', identity) for identity in canonical}
+    for identity, candidate in zip(identities, canonical):
+        mapping = originals.candidate_mapping_from_rows(rows, origin=identity)
+        assert mapping[raw] == candidate
+        assert all(mapping[item] == item for item in canonical)
+    with pytest.raises(ValueError, match='ambiguous original instance identity'):
+        originals.candidate_mapping_from_rows(rows)
+    # A later event may retain an already projected original. Its raw spelling
+    # still belongs only to that exact origin when projecting its own snapshot.
+    originals.accepted_candidate_rows(rows, {accepted_search.key('candidate', canonical[0]): dict(
+        current=dict(origin_identity=identities[0], first_step=1, observation=dict(id=canonical[0])))})
+    assert originals.candidate_mapping_from_rows(rows, origin=identities[0])[raw] == canonical[0]
+    assert originals.candidate_mapping_from_rows(rows, origin=identities[1])[raw] == canonical[1]
+
+
 @pytest.mark.process_e2e
-def test_three_generation_nonempty_candidate_fork_preserves_direct_scientific_original(tmp_path):
+@pytest.mark.parametrize('same_raw_id', [False, True])
+def test_three_generation_nonempty_candidate_fork_preserves_direct_scientific_original(tmp_path, same_raw_id):
     from scidiscovery.research_loop import (
-        accepted_budget, accepted_search, candidate_refs, controller, fork_runtime)
+        accepted_budget, accepted_prefix, accepted_search, candidate_refs, controller, fork_runtime, selection)
     from test_fork_consumer_recovery import accept_fixture_native
     from test_fork_execution import remove_parent_controls
     from test_submission_ledger_fault_windows import _seal_w_step
@@ -828,11 +854,14 @@ def test_three_generation_nonempty_candidate_fork_preserves_direct_scientific_or
     observer = tmp_path / 'candidate-observer.py'
     observer.write_text(
         'import json,sys\n'
-        'request=json.load(sys.stdin);step=request["step"]\n'
-        'identity="candidate-"+str(step)\n'
+        'request=json.load(sys.stdin);step=request["step"]\n'+
+        ('identity="candidate-1"\n' if same_raw_id else 'identity="candidate-"+str(step)\n')+
         'artifact="project/nodes/"+format(step,"03d")+"/artifacts/model.bin"\n'
-        'print(json.dumps(dict(candidates=[dict(id=identity,label="Fixed candidate",\n'
-        ' implementation=None,evaluation_key=None,metric=None,direction=None,status="ok",evidence=[artifact])],\n'
+        'candidate=dict(id=identity,label="Fixed candidate",implementation=None,\n'
+        ' evaluation_key=None,metric=None,direction=None,status="ok",evidence=[artifact])\n'
+        'candidates=[candidate]\n'+
+        ('if step==2: candidates.append(dict(candidate,id="fresh-candidate"))\n' if same_raw_id else '')+
+        'print(json.dumps(dict(candidates=candidates,\n'
         ' current_candidate=dict(candidate_id=identity,evidence=[artifact]),\n'
         ' actual_submission=dict(candidate_id=identity,artifact=artifact,evidence=[artifact]),\n'
         ' coverage=dict(status="partial",note="Synthetic observation; no scientific qualification."))))\n')
@@ -882,7 +911,22 @@ def test_three_generation_nonempty_candidate_fork_preserves_direct_scientific_or
     accept_fixture_native(child, selected, c.host_record(c.workspace(child, 2)))
     _seal_w_step(child, 2, dict(scientific_result='Synthetic child candidate observation.',
         limitations=['Engineering fixture only.'], stage_intent='handoff'))
-    child_candidate = candidate_refs.origin_candidate(originals.node(child, 2).origin_identity, 'candidate-2')
+    child_raw_id = 'candidate-1' if same_raw_id else 'candidate-2'
+    child_candidate = candidate_refs.origin_candidate(originals.node(child, 2).origin_identity, child_raw_id)
+    sealed = child / 'native-evidence/002/result-identity.json'
+    sealed_bytes = sealed.read_bytes()
+    c.seal_result(child, 2)
+    assert sealed.read_bytes() == sealed_bytes
+    child_source = originals.node(child, 2)
+    child_seal = c.read(originals.source_record(child_source, 'result-identity.json'))
+    observation = c.read(originals.resolve_ref(child_source, child_seal['observations']))
+    assert observation['candidates'][0]['id'] == child_raw_id
+    if same_raw_id:
+        head = accepted_budget.read(child)
+        assert head['search']['candidate_count'] == 3
+        assert accepted_prefix.candidate(child, head['prefix'], 'candidate-1')['observation']['id'] == parent_candidate
+        assert accepted_prefix.candidate(child, head['prefix'], 'W002-C001')['observation']['id'] == child_candidate
+        assert accepted_prefix.candidate(child, head['prefix'], 'fresh-candidate')['observation']['id'] == 'fresh-candidate'
     c.build_job(child, 3, 'W', [2])
     assert not (child / 'native-evidence/003/native-intent.json').exists()
     with controller._writer(child):
@@ -903,8 +947,19 @@ def test_three_generation_nonempty_candidate_fork_preserves_direct_scientific_or
     assert snapshot['current_candidate']['candidate_id'] == child_candidate
     assert snapshot['actual_submission']['candidate_id'] == child_candidate
     head = accepted_budget.read(grandchild)
-    for identity in (parent_candidate, child_candidate):
+    expected_ids = [parent_candidate, child_candidate]
+    if same_raw_id:
+        expected_ids.append(candidate_refs.origin_candidate(child_source.origin_identity, 'fresh-candidate'))
+    for identity in expected_ids:
         assert head.row(accepted_search.key('candidate', identity))['observation']['id'] == identity
+    assert head['search']['candidate_count'] == len(expected_ids)
+    projected = selection.accepted_project(head['search'], head.row,
+        candidate_ids=expected_ids)
+    assert {row['id'] for row in projected['candidate_facts']} == set(expected_ids)
+    for public_id, identity in (('candidate-1', parent_candidate),
+            ('W002-C001' if same_raw_id else 'candidate-2', child_candidate)):
+        assert accepted_prefix.candidate(grandchild, head['prefix'], public_id)['observation']['id'] == identity
+        assert candidate_refs.resolve_reference(grandchild, selected, public_id) == identity
     assert head['prepared_count'] == 1 and head['dispatch_count'] == 0
     assert not (grandchild / 'native-evidence/003/native-intent.json').exists()
 

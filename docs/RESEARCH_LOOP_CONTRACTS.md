@@ -1002,7 +1002,8 @@ An effectful external preparation binds the original call before invoking the
 provider. Local binds it under the admission lease before publishing its accepted
 directory. A bound call keeps its identity even if no accepted receipt was
 published. A Local call whose directory was proven never published returns
-`known_not_started` with its original ID. A published Local call with missing
+`known_not_started` with its original ID. An explicit `lookup` that proves this
+outcome seals the original run before acknowledging the lookup. A published Local call with missing
 startup evidence remains accepted with startup unconfirmed. `exp resume`
 points directly to the original submission and validates its frozen attempt
 configuration. Fork source checks observe the relevant submission ledger under
@@ -1023,10 +1024,12 @@ its registration receipt and original execution status.
 a cross-mount boundary to stay on the same filesystem for `os.link`) and
 recovery verifies the staged file's inode and SHA-256 recorded in
 `host-runtime/submission-ledger.sqlite` before confirming publication. Managed W
-`exp compile` with worker view v1 stages its public client stub beside the
-target after retaining the private package and binding. It syncs the stub and
-directory before recording the staged identity, links the same inode without
-overwriting the target, then syncs the directory before recording publication.
+`exp compile` with worker view v1 stages its public client stub under the reserved
+`.scid-compile-staging` directory beside the target after retaining the private
+package and binding. The task's scientific inventory excludes that staging
+directory. Compile syncs the stub and directory before recording the staged
+identity, then atomically moves the same inode into place without replacing the
+target. Both directories are synced before recording publication.
 Retry and resume verify the original package, client and public stub against
 the staged identity. A missing staged proof leaves the result unknown. Read-only
 observation leaves pending publications untouched. Fork
@@ -1943,7 +1946,10 @@ unchanged; inherited readers use those declared copies rather than requiring the
 parent's copied jobs/control files to survive. Each retained task includes its
 exact `job_accept` event and the job, science-task view and result schema sealed
 by that event. Across generations, the child verifies each host history projection
-using the accepted scientific events from that hop's saved prefix. The branch and
+using the accepted scientific events from that hop's saved prefix. Candidate
+keys preserve their origins when raw IDs repeat across branches. The child uses
+its task-scoped public handle when the inherited alias already names another
+candidate. The branch and
 visibility root identify the local projection, while the frozen inputs and recovery
 references keep their original identities. Formal reviews retain their neutral
 history and verify the host projection separately. Fork manifest v2 enforces

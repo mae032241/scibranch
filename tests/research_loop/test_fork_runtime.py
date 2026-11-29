@@ -170,6 +170,7 @@ def test_accepted_job_reopen_rejects_same_size_member_tamper(tmp_path, kind, mem
 
 
 def test_fork_reopen_reuses_accepted_view_without_display_reconstruction(tmp_path, monkeypatch):
+    from scidiscovery.research_loop import fork_sources
     root, step, build = _publication_target(tmp_path, 'fork')
     job = build()
     work = c.workspace(root, step)
@@ -180,11 +181,53 @@ def test_fork_reopen_reuses_accepted_view_without_display_reconstruction(tmp_pat
     def forbidden(*args, **kwargs):
         pytest.fail('Reopening an accepted task rebuilt its frozen display')
 
+    original_selection = fork_sources.selected_task
+    selections = []
+
+    def select_once(root, **options):
+        selections.append(Path(root))
+        return original_selection(root, **options)
+
     monkeypatch.setattr(fork_runtime, '_selected_science_view', forbidden)
+    monkeypatch.setattr(fork_sources, 'selected_task', select_once)
     assert build() == job
+    assert selections == [root]
     assert {path: path.read_bytes() for path in members} == frozen
     assert accepted_budget.read(root)['prepared_count'] == 1
     assert budget.used_steps(root) == 1
+
+
+def test_nested_fork_selected_task_reads_each_accepted_task_once(tmp_path, monkeypatch):
+    from scidiscovery.research_loop import fork_sources, originals
+
+    root, step, build = _publication_target(tmp_path, 'fork')
+    parent = Path(build()['fork_source']['job']['origin_identity']['settings_ref']['path']).parent
+    with controller._writer(root):
+        pass
+    child = tmp_path / 'nested'
+    limits = dict(max_tokens=100, max_seconds=20, max_steps=2)
+    preview = fork_service.preview(root, step, child, budget=limits)
+    fork_service.create(root, step, child, budget=limits,
+        expected_preview_id=preview['preview_id'], operation_id='nested-read-count')
+
+    original_acceptance = originals.task_acceptance
+    original_members = originals.sealed_task_members
+    acceptances = []
+    members = []
+
+    def read_acceptance(source):
+        acceptances.append(Path(source.original_root))
+        return original_acceptance(source)
+
+    def read_members(source, event, **options):
+        members.append(Path(source.original_root))
+        return original_members(source, event, **options)
+
+    monkeypatch.setattr(originals, 'task_acceptance', read_acceptance)
+    monkeypatch.setattr(originals, 'sealed_task_members', read_members)
+    selected = fork_sources.selected_task(child)
+    assert selected['job']['step'] == step
+    assert acceptances == members == [root, parent]
 
 
 @pytest.mark.parametrize('kind', ['ordinary', 'fork'])

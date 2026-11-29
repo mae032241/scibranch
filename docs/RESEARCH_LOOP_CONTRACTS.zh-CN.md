@@ -370,7 +370,8 @@ W 交付核准确留存观察事实，真实 missing/blocked 和宿主例外保�
 只读 `terminal_caller_error` 共用同一条单轨恢复路径，终态调用方错误只读返回、不重跑
 也不修改状态。可能产生外部效果的准备在调用提供方前绑定原调用。Local 在准入锁内、发布受理
 目录前绑定。缺少受理回执时仍保留原 ID。只有证据确认目录从未发布，Local 才返回携带原 ID 的
-`known_not_started`。已发布调用缺启动证明时仍是已受理、启动未确认。`exp resume` 直接指向原提交
+`known_not_started`。显式 `lookup` 取得此确定结果时，先封存原 `run`，再确认查询回执。
+已发布调用缺启动证明时仍是已受理、启动未确认。`exp resume` 直接指向原提交
 并校验原 attempt 的冻结配置。fork 在源守护锁内只读核验相关账本，无法零写核验时拒绝该 fork，
 保留源实例原状。`register` 与 `collect` 事实分别独立记录和对账。首次登记可补齐缺失标签或绑定
 有限实测指标。标签或指标冲突时，该候选完整保留原声明，回执按产物记录冲突。匹配已密封声明可幂等
@@ -381,8 +382,9 @@ W 交付核准确留存观察事实，真实 missing/blocked 和宿主例外保�
 `<work>/work/.scid-fetch-*/file`（跨挂载点时回退到 `destination.parent/.scid-fetch-*/file`，
 以保持与目标同文件系统供 `os.link` 使用），恢复时在确认发布前核对
 `host-runtime/submission-ledger.sqlite` 中记录的暂存文件 inode 与 SHA-256。受管 W 的
-v1 `exp compile` 保留私有包与客户端绑定后，在目标同目录暂存公开 stub，先同步文件和目录，再将
-暂存身份写入账本。公开时链接同一 inode，目标已存在则拒绝覆盖。同步目标目录后记录发布证明。
+v1 `exp compile` 保留私有包与客户端绑定后，在目标旁的保留目录 `.scid-compile-staging` 暂存公开 stub。
+该目录在任务科学材料清单之外。先同步文件和目录，再将暂存身份写入账本。公开时原子移动同一 inode，
+目标已存在则拒绝覆盖。同步暂存目录和目标目录后记录发布证明。
 重试和 `resume` 按原暂存记录核验私有包、绑定与公开 stub。缺失暂存证明时结果保持 `unknown`。
 只读观察保留发布现场。fork 闭包／
 manifest 与实例归档仅按精确路径排除 `host-runtime/submission-ledger.sqlite{,-wal,-shm,-journal}`
@@ -882,7 +884,8 @@ commit/tree/blob 对象，传入子实例自有私有 Git；不依赖父仓库 a
 必要 job、seal、accepted、compiler、authority、history 与 recovery 控制复制到 child 的
 既有私有存储；原逻辑身份保持，继承读取器使用这些声明的副本，不要求父 jobs/control 中
 已复制的文件继续存在。每个保留任务包含精确 `job_accept` 事件及其密封的 job、科学任务视图
-和结果 schema。多代 fork 使用该跳冻结前缀中的已接受科学事件核验候选 ID 映射。分支与
+和结果 schema。多代 fork 使用该跳冻结前缀中的已接受科学事件核验候选 ID 映射。各代可使用相同
+原始 ID，候选键按来源区分。继承的公开别名已有绑定时，子实例的新候选使用本任务的公开句柄。分支与
 `visibility_root` 标识本地宿主投影，冻结输入和恢复引用保持原身份。正式审查保留中立历史，
 宿主投影单独核验。fork manifest v2 通过统一规则对所有复制的 `host_proof` 控制文件
 （不含 `settings.json`、`settings-identity.json` 与 `native.jsonl`）强制核对

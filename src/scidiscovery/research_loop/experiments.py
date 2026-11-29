@@ -2962,8 +2962,13 @@ def _compile_implementation(config,adapter,source,aliases,output,*,client_facts)
     root,work=client_facts['root'],client_facts['work']
     if root is None:experiment_client.root_for_configuration(config)
     output=Path(output).absolute()
+    ctx=_SUBMISSION_LEDGER_CONTEXT.get()
+    managed_compile=ctx is not None and root is not None and config.get('scope',{}).get('role')=='W'
     if output.resolve()!=output or not output.is_relative_to(work/'artifacts') or output.exists():
         raise CallerError('Choose a new scientific implementation output under this task artifacts; the selected output already exists or is outside artifacts/.')
+    if (root is not None and config.get('scope',{}).get('role')=='W'
+            and c.COMPILE_STAGING_DIRECTORY in output.relative_to(work/'artifacts').parts):
+        raise CallerError('Choose a scientific implementation output outside the reserved compile staging directory.')
     private=Path(config['record_dir']).parent/'implementations'
     private.mkdir(parents=True,exist_ok=True)
     entries=list(private.iterdir())
@@ -2980,8 +2985,7 @@ def _compile_implementation(config,adapter,source,aliases,output,*,client_facts)
     (directory/'client.json').chmod(0o400)
     receipt=directory/'publication.json'
     public_result=dict(status='compiled',path=str(output.relative_to(work)),qualification=result.get('qualification'))
-    ctx=_SUBMISSION_LEDGER_CONTEXT.get()
-    if ctx is None or root is None or config.get('scope',{}).get('role')!='W':
+    if not managed_compile:
         c.write(output,client);output.chmod(0o400)
         c.write(receipt,dict(package=original,client=proof(directory/'client.json'),public=proof(output)))
         receipt.chmod(0o400)
@@ -2991,13 +2995,18 @@ def _compile_implementation(config,adapter,source,aliases,output,*,client_facts)
     from . import atomic_files
     import tempfile
     output.parent.mkdir(parents=True,exist_ok=True)
-    descriptor,name=tempfile.mkstemp(prefix='.scid-compile-',dir=output.parent)
+    staging_dir=output.parent/c.COMPILE_STAGING_DIRECTORY
+    staging_dir.mkdir(mode=0o700,exist_ok=True)
+    if staging_dir.resolve()!=staging_dir or not staging_dir.is_dir():
+        raise IntegrityError('Compiled staging namespace changed')
+    descriptor,name=tempfile.mkstemp(prefix='.stub-',dir=staging_dir)
     staged=Path(name)
     recording_intent = False
     try:
         raw=encoded(client)
         with os.fdopen(descriptor,'wb') as stream:
             stream.write(raw);stream.flush();os.fchmod(stream.fileno(),0o400);os.fsync(stream.fileno())
+        atomic_files._sync_directory(staging_dir)
         atomic_files._sync_directory(output.parent)
         for original_path in (package,directory/'client.json'):
             with original_path.open('rb') as stream:os.fsync(stream.fileno())
@@ -3387,7 +3396,7 @@ def _compiled_publication_proof(path):
 
 def _recover_compiled_publication(config,row,*,read_only=False):
     """Own the managed compiler's frozen package and same-inode stub publication."""
-    from . import atomic_files, contracts as c, experiment_client
+    from . import atomic_files, contracts as c, experiment_client, instance_archive
     reference=row.get('result_ref');completed=row.get('state')=='completed'
     if reference is None:
         if completed:raise IntegrityError('Committed compilation lost its publication binding')
@@ -3413,6 +3422,7 @@ def _recover_compiled_publication(config,row,*,read_only=False):
         marker=Path(reference['path']);identity=row['staged_file_identity'];digest=row['expected_sha256']
         if (not destination.is_absolute() or '..' in destination.parts
                 or not destination.is_relative_to(work/'artifacts') or destination.resolve()!=destination
+                or c.COMPILE_STAGING_DIRECTORY in destination.relative_to(work/'artifacts').parts
                 or row.get('destination_path')!=str(destination)
                 or package_path.parent.parent!=Path(config['record_dir']).parent/'implementations'
                 or re.fullmatch(r'I[0-9]{3,}',package_path.parent.name) is None
@@ -3452,8 +3462,13 @@ def _recover_compiled_publication(config,row,*,read_only=False):
     if row.get('staged_path') is not None:
         try:staged=Path(row['staged_path'])
         except TypeError as error:raise IntegrityError('Compiled staging path is malformed') from error
-        if (not staged.is_absolute() or '..' in staged.parts or staged.parent!=destination.parent
-                or not staged.name.startswith('.scid-compile-') or staged==destination):
+        reserved = (staged.parent == destination.parent / c.COMPILE_STAGING_DIRECTORY
+            and staged.name.startswith('.stub-'))
+        # Completed receipts can still name the already retired same-directory alias.
+        retired = (completed and staged.parent == destination.parent
+            and staged.name.startswith('.scid-compile-'))
+        if (not staged.is_absolute() or '..' in staged.parts or staged.parent.resolve()!=staged.parent
+                or not (reserved or retired)):
             raise IntegrityError('Compiled staging path escaped its output directory')
     try:destination.lstat();public_exists=True
     except FileNotFoundError:public_exists=False
@@ -3468,10 +3483,11 @@ def _recover_compiled_publication(config,row,*,read_only=False):
     if not public_exists:
         if completed:raise IntegrityError('Committed compiled stub is unavailable')
         if read_only or not staged_exists:return None
-        os.link(staged,destination,follow_symlinks=False)
-        atomic_files._sync_directory(destination.parent)
+        instance_archive._publish(staged,destination)
+        staged_exists=False
     verify(destination,public)
-    if destination.stat().st_mode & 0o222 or json.loads(read(destination))!=expected_client:
+    if (destination.stat().st_mode & 0o222 or staged_exists
+            or json.loads(read(destination))!=expected_client):
         raise IntegrityError('Compiled public stub differs from its frozen client')
     marker_doc=dict(package=package,client=client,public=public)
     try:
@@ -3479,19 +3495,15 @@ def _recover_compiled_publication(config,row,*,read_only=False):
     except FileNotFoundError:
         if completed:raise IntegrityError('Committed compiled publication marker is unavailable')
         if read_only:return None
-        # The public link must be durable before retiring its temporary alias.
+        # A prior rename may have installed the stub before directory syncs.
         atomic_files._sync_directory(destination.parent)
-        if staged_exists:
-            staged.unlink();atomic_files._sync_directory(destination.parent);staged_exists=False
+        if staged is not None:atomic_files._sync_directory(staged.parent)
         atomic_files.publish_bytes(marker,encoded(marker_doc),mode=0o400)
     else:
         if (not stat.S_ISREG(marker_stat.st_mode) or marker.resolve()!=marker
                 or marker_stat.st_mode & 0o222
                 or _file_sha256(marker)!=hashlib.sha256(encoded(marker_doc)).hexdigest()):
             raise IntegrityError('Compiled publication marker changed')
-    if not read_only and staged_exists:
-        atomic_files._sync_directory(destination.parent)
-        staged.unlink();atomic_files._sync_directory(destination.parent)
     return dict(reference['response'])
 
 

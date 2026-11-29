@@ -906,14 +906,33 @@ def source_job(source):
     return sealed_task_members(source, event, names=('job',))['job']
 
 
-def candidate_mapping_from_rows(rows):
+def accepted_candidate_rows(rows, updates):
+    """Fold scientific events by exact candidate origin before raw keys collide."""
+    from . import accepted_search, candidate_refs
+    for name, change in updates.items():
+        if not name.startswith('search/'):
+            continue
+        row = change['current']
+        if name.startswith('search/candidate/'):
+            canonical = candidate_refs.origin_candidate(row['origin_identity'], row['observation']['id'])
+            name = accepted_search.key('candidate', canonical)
+        rows[name] = row
+
+
+def candidate_mapping_from_rows(rows, *, origin=None):
     """Reproduce only the accepted candidate identity projection, without IO."""
     from . import candidate_refs
     mapping = {}
     for name, row in rows.items():
         if name.startswith('search/candidate/'):
             raw = row['observation']['id']
-            mapping[raw] = candidate_refs.origin_candidate(row['origin_identity'], raw)
+            canonical = candidate_refs.origin_candidate(row['origin_identity'], raw)
+            mapping[canonical] = canonical
+            if origin is None or row['origin_identity'] == origin:
+                raw = candidate_refs.original_id(row['origin_identity'], raw)
+                if raw in mapping and mapping[raw] != canonical:
+                    raise ValueError('Candidate projection has ambiguous original instance identity')
+                mapping[raw] = canonical
     return mapping
 
 
@@ -1048,6 +1067,12 @@ def history_source(source, job):
         return source
     event, _, _ = task_acceptance(source)
     owner = sealed_task_members(source, event)['job']
+    return history_source_from_task(source, job, event=event, frozen_job=owner)
+
+
+def history_source_from_task(source, job, *, event, frozen_job):
+    """Validate history from the task owner's already verified accepted originals."""
+    owner = frozen_job
     if (owner.get('history', {}) != job.get('history', {})
             or owner.get('fork_source') != job.get('fork_source')):
         raise ValueError('Frozen history differs from its exact accepted task')
@@ -1089,9 +1114,7 @@ def history_source(source, job):
                     or scientific.get('step') != entry['step']
                     or not isinstance(scientific.get('index_updates'), dict)):
                 raise ValueError('Fork history lost its exact accepted scientific event')
-            for name, change in scientific['index_updates'].items():
-                if name.startswith('search/'):
-                    rows[name] = change['current']
+            accepted_candidate_rows(rows, scientific['index_updates'])
         row = event['index_updates'][f'job/{source.step:03d}']['current']
         parent_snapshot_ref = parent_history.get('breadth_snapshot')
         child_snapshot_ref = row.get('input_search_ref')
@@ -1100,7 +1123,8 @@ def history_source(source, job):
         parent_snapshot = _json(resolve_ref(source_for_ref(parent, parent_snapshot_ref), parent_snapshot_ref))
         child_snapshot = _json(resolve_ref(source_for_ref(source, child_snapshot_ref), child_snapshot_ref))
         validate_history_projection(parent_history, owner.get('history', {}),
-            mapping=candidate_mapping_from_rows(rows), parent_snapshot=parent_snapshot,
+            mapping=candidate_mapping_from_rows(rows,
+                origin=parent_snapshot_ref.get('origin_identity', parent.origin_identity)), parent_snapshot=parent_snapshot,
             child_snapshot=child_snapshot, child_identity=source.origin_identity,
             host_prefix=row.get('prefix'), host_snapshot_ref=child_snapshot_ref,
             formal_review=parent_job.get('formal_review') is not None)

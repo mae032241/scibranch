@@ -1374,7 +1374,11 @@ def _handle(server, raw, *, retained=False):
                         if addressed in bound_rows and (addressed not in before or purpose.command == 'lookup'):
                             bound_row = bound_rows[addressed]
                             bound_config = _submission_configuration(config, bound_row)
-                            response = _bound_call_response(ledger, bound_row, bound_config, read_only=True)
+                            # A fresh explicit lookup may seal the proven outcome
+                            # on its original run before sealing its own receipt.
+                            # Retained submissions never enter this dispatch path.
+                            response = _bound_call_response(
+                                ledger, bound_row, bound_config, read_only=purpose.command != 'lookup')
                             if response is not None:
                                 bound_meta = _bound_call_ref(bound_row)
                         if addressed not in before and bound_meta is None:

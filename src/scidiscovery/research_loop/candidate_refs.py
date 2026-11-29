@@ -145,16 +145,17 @@ def source_input_mapping(source, job, *, _active=None):
     return result
 
 
-def source_observation(source, job, value, *, input_mapping=None):
-    """Typed host projection of inherited observations, separate from originals."""
+def source_observation(source, job, value, *, input_mapping=None, own_ids=None):
+    """Project host observations, optionally limiting local IDs to a known collision."""
     inputs = source_input_mapping(source, job) if input_mapping is None else input_mapping
-    own = {row['id']: origin_candidate(source.origin_identity, row['id']) for row in value['candidates']}
+    own = {row['id']: origin_candidate(source.origin_identity, row['id'])
+        for row in value['candidates'] if own_ids is None or row['id'] in own_ids}
     result = copy.deepcopy(value)
     def bind(proof):
-        if isinstance(proof, dict) and proof.get('retention') == 'archived':
+        if own_ids is None and isinstance(proof, dict) and proof.get('retention') == 'archived':
             proof.setdefault('origin_identity', source.origin_identity)
     for row in result['candidates']:
-        row['id'] = own[row['id']]
+        row['id'] = own.get(row['id'], row['id'])
         for proof in row.get('evidence', []):
             bind(proof)
     for field in ('current_candidate', 'actual_submission'):
@@ -172,7 +173,8 @@ def source_observation(source, job, value, *, input_mapping=None):
         parent = row.get('parent')
         if parent is not None and parent.get('candidate_id') is not None:
             identity = parent['candidate_id']
-            parent['candidate_id'] = (own.get(identity, origin_candidate(source.origin_identity, identity))
+            local_parent = origin_candidate(source.origin_identity, identity) if own_ids is None else identity
+            parent['candidate_id'] = (own.get(identity, local_parent)
                 if parent.get('source') == 'same_node_completed_call' else inputs.get(identity, identity))
         for proof in row.get('proofs', []):
             bind(proof)

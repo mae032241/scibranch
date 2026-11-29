@@ -1338,7 +1338,7 @@ def selected_task(child_root, *, full=False, material_sources=None):
         sources=material_sources, source=source)
     from .protocol import require_job_format
     require_job_format(job)
-    o.history_source(source, job)
+    o.history_source_from_task(source, job, event=accepted, frozen_job=frozen['job'])
     fields = ('global_materials', 'direct_refs', 'direct_originals', 'material_refs', 'selected_inputs', 'history')
     canonical = c.job_record(job)
     return dict(source=source, job=job, material_sources=material_sources,

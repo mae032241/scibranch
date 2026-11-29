@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from scidiscovery.research_loop import (
-    atomic_files, contracts as c, execution_inputs as inputs, experiments as e,
+    atomic_files, contracts as c, execution_inputs as inputs, experiments as e, instance_archive,
     submission_ledger, worker_execution_bridge as bridge,
 )
 from test_history_handoff import finish
@@ -48,34 +48,24 @@ def test_managed_compile_recovers_original_package_before_public_stub(managed_co
     interruptions = []
     staged_identity = []
 
-    def interrupt_before_public(selector, staged=None):
-        # Both selectors stop after the same private package/client exist and
-        # before any public stub. The link selector survives staged publication.
+    def interrupt_before_public(staged):
         assert not public.exists()
         assert package.is_file() and client.is_file()
         assert len(compiled) == 1 and compiled[0] == e.proof(package)
-        if staged is not None:
-            stat = Path(staged).stat()
-            staged_identity.append([stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns])
-        interruptions.append(selector)
+        stat = Path(staged).stat()
+        staged_identity.append([stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns])
+        interruptions.append(staged)
         raise _SimulatedCrash('compile interrupted before public stub')
 
-    original_write = c.write
-    original_link = os.link
+    original_publish = instance_archive._publish
 
-    def stop_write(path, value):
-        if Path(path) == public:
-            interrupt_before_public('legacy_write')
-        return original_write(path, value)
-
-    def stop_link(source, destination, *args, **kwargs):
+    def stop_publish(source, destination):
         if Path(destination) == public:
-            interrupt_before_public('staged_link', source)
-        return original_link(source, destination, *args, **kwargs)
+            interrupt_before_public(source)
+        return original_publish(source, destination)
 
     with monkeypatch.context() as fault:
-        fault.setattr(c, 'write', stop_write)
-        fault.setattr(os, 'link', stop_link)
+        fault.setattr(instance_archive, '_publish', stop_publish)
         with pytest.raises(_SimulatedCrash, match='before public stub'):
             _send(case.server, case.reference, case.arguments)
 
@@ -85,9 +75,9 @@ def test_managed_compile_recovers_original_package_before_public_stub(managed_co
         _, response = _send(case.server, case.reference, case.arguments)
         _assert_original_compilation(case, response)
         assert e.proof(package) == original_package == compiled[0]
-    if staged_identity:
-        stat = public.stat()
-        assert [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns] == staged_identity[0]
+    stat = public.stat()
+    assert [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns] == staged_identity[0]
+    assert stat.st_nlink == 1
     assert not case.backend.prepared and case.backend.submits == 0
 
 
@@ -105,14 +95,24 @@ def _assert_original_compilation(case, response):
 def _interrupt_compilation(case, monkeypatch, window):
     with monkeypatch.context() as fault:
         if window == 'stub':
-            original = os.link
+            original = instance_archive._publish
 
-            def interrupt(source, destination, *args, **kwargs):
+            def interrupt(source, destination):
                 if Path(destination) == case.public:
                     raise _SimulatedCrash(window)
-                return original(source, destination, *args, **kwargs)
+                return original(source, destination)
 
-            fault.setattr(os, 'link', interrupt)
+            fault.setattr(instance_archive, '_publish', interrupt)
+        elif window == 'install':
+            original = instance_archive.files.fsync_directory
+
+            def interrupt(path):
+                if Path(path) == case.public.parent and case.public.exists():
+                    assert case.public.stat().st_nlink == 1
+                    raise _SimulatedCrash(window)
+                return original(path)
+
+            fault.setattr(instance_archive.files, 'fsync_directory', interrupt)
         elif window == 'marker':
             original = atomic_files.publish_bytes
 
@@ -151,16 +151,21 @@ def _next_compile_attempt(case):
 
 
 @pytest.mark.process_e2e
-@pytest.mark.parametrize('window', ['stub', 'marker', 'completion'])
+@pytest.mark.parametrize('window', ['stub', 'install', 'marker', 'completion'])
 @pytest.mark.parametrize('next_attempt', [False, True], ids=['same_attempt', 'cross_attempt'])
-def test_managed_compile_recovers_three_publication_windows(managed_compilation, monkeypatch, window, next_attempt):
+def test_managed_compile_recovers_publication_windows(managed_compilation, monkeypatch, window, next_attempt):
     case = managed_compilation
     row = _interrupt_compilation(case, monkeypatch, window)
     original_package = case.package.read_bytes()
+    materials, _ = _current_material_inventory(case.root, case.work, c.read(case.root / 'jobs/002.json'))
+    sources = {item['source'] for item in materials}
+    assert str(Path(row['staged_path'])) not in sources
+    assert (str(case.public) in sources) == (window != 'stub')
     if not next_attempt:
         # Observe the interrupted original directly, so response transport does
         # not hide writes behind an otherwise read-only recovery operation.
         paths = [case.package, case.client, case.marker, case.public, Path(row['staged_path']),
+            Path(row['staged_path']).parent,
             case.public.parent, case.private, case.server.ledger_path]
         paths += [Path(str(case.server.ledger_path) + suffix) for suffix in ('-wal', '-shm', '-journal')]
 
@@ -182,7 +187,9 @@ def test_managed_compile_recovers_three_publication_windows(managed_compilation,
 
         with monkeypatch.context() as observation:
             for owner, name in [(c, 'write'), (e, 'write'), (atomic_files, 'publish_bytes'),
-                    (os, 'link'), (os, 'unlink'), (submission_ledger.SubmissionLedger, 'record_response')]:
+                    (os, 'link'), (os, 'unlink'), (instance_archive, '_publish'),
+                    (atomic_files, '_sync_directory'), (instance_archive.files, 'fsync_directory'),
+                    (submission_ledger.SubmissionLedger, 'record_response')]:
                 observation.setattr(owner, name, no_write)
             code, result, _, _ = bridge._resolve_submission_internal(case.ledger, row,
                 config=case.config, work=case.work, attempt=0,
@@ -198,6 +205,7 @@ def test_managed_compile_recovers_three_publication_windows(managed_compilation,
     assert case.package.read_bytes() == original_package
     stat = case.public.stat()
     assert [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns] == row['staged_file_identity']
+    assert stat.st_nlink == 1
     assert not Path(row['staged_path']).exists() and case.marker.is_file()
 
 
@@ -250,6 +258,17 @@ def test_managed_compile_without_staged_evidence_stays_unknown(managed_compilati
     row = case.ledger.get(2, case.reference)
     assert row['staged_file_identity'] is None and row['result_ref'] is None
     assert len(staged) == 1 and not case.public.exists()
+    assert staged[0].is_file() and staged[0].parent == case.public.parent / c.COMPILE_STAGING_DIRECTORY
+    neighbor = case.public.with_name('.scid-compile-neighbor.json')
+    neighbor.write_bytes(b'{"ordinary_science":true}\n')
+    ordinary_directory = case.public.parent / (c.COMPILE_STAGING_DIRECTORY + '-report')
+    ordinary_directory.mkdir()
+    report = ordinary_directory / 'report.txt'
+    report.write_bytes(b'ordinary report\n')
+    materials, _ = _current_material_inventory(case.root, case.work, c.read(case.root / 'jobs/002.json'))
+    sources = {row['source'] for row in materials}
+    assert str(staged[0]) not in sources
+    assert {str(neighbor), str(report)} <= sources
     original_package = case.package.read_bytes()
     for _ in range(2):
         _, response = _send(case.server, case.reference, case.arguments)
@@ -259,13 +278,39 @@ def test_managed_compile_without_staged_evidence_stays_unknown(managed_compilati
 
 
 @pytest.mark.process_e2e
-def test_managed_compile_rejects_output_outside_artifacts(managed_compilation):
+@pytest.mark.parametrize('relative', ['code/compiled.json', 'artifacts/.scid-compile-staging/compiled.json',
+    'artifacts/nested/.scid-compile-staging/compiled.json'])
+def test_managed_compile_rejects_output_outside_artifacts_or_inside_staging(managed_compilation, relative):
     case = managed_compilation
-    outside = case.work / 'code/compiled.json'
+    outside = case.work / relative
     arguments = case.arguments[:-1] + [str(outside)]
     _, response = _send(case.server, case.reference, arguments)
     assert response['code'] == 2 and response['result']['status'] == 'caller_error', response
     assert not outside.exists() and not case.compiled and not case.package.exists()
+
+
+@pytest.mark.process_e2e
+def test_managed_compile_no_replace_rejects_concurrent_destination(managed_compilation, monkeypatch):
+    case = managed_compilation
+    original_publish = instance_archive._publish
+    occupied = b'{"ordinary_science":true}\n'
+    original_identity = []
+
+    def concurrent_publish(source, destination):
+        if Path(destination) == case.public:
+            case.public.write_bytes(occupied)
+            original_identity.append(e.proof(case.public))
+        return original_publish(source, destination)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(instance_archive, '_publish', concurrent_publish)
+        _, response = _send(case.server, case.reference, case.arguments)
+    assert response['code'] != 0
+    assert case.public.read_bytes() == occupied and e.proof(case.public) == original_identity[0]
+    _, response = _send(case.server, case.reference, case.arguments)
+    assert response['code'] == 3 and response['result']['status'] == 'integrity_error', response
+    assert case.public.read_bytes() == occupied and e.proof(case.public) == original_identity[0]
+    assert len(case.compiled) == 1 and not case.marker.exists()
 
 
 @pytest.mark.process_e2e
@@ -279,6 +324,10 @@ def test_completed_compile_cross_attempt_uses_original_after_source_edit(managed
         client_binding=row['client_binding'])
     assert compiled['output'] == e.proof(case.package)
     original_package = case.package.read_bytes()
+    completed = case.ledger.get(2, case.reference)
+    earlier = dict(completed, staged_path=str(case.public.parent / '.scid-compile-retired'))
+    os.link(case.public, case.work / 'work/retained-client.json')
+    assert e.recover_staged_publication(case.config, earlier, read_only=True) == completed['result_ref']['response']
     source = c.read(case.author)
     source['files'][0]['content'] = 'Solve { Coupled { Poisson } }\n'
     c.write(case.author, source)
@@ -289,14 +338,14 @@ def test_completed_compile_cross_attempt_uses_original_after_source_edit(managed
 
 
 @pytest.mark.process_e2e
-def test_managed_compile_syncs_staged_intent_and_public_link_in_order(managed_compilation, monkeypatch):
+def test_managed_compile_syncs_staged_intent_and_public_rename_in_order(managed_compilation, monkeypatch):
     case = managed_compilation
     events = []
     staged = []
     original_fsync = os.fsync
     original_staged = submission_ledger.SubmissionLedger.record_staged_publication
-    original_link = os.link
-    original_unlink = os.unlink
+    original_publish = instance_archive._publish
+    original_marker = atomic_files.publish_bytes
     original_response = submission_ledger.SubmissionLedger.record_response
 
     def synced(fd):
@@ -308,52 +357,66 @@ def test_managed_compile_syncs_staged_intent_and_public_link_in_order(managed_co
     def persist_staged(ledger, step, reference, **kwargs):
         path = Path(kwargs['staged_path'])
         stat, parent_stat = path.stat(), path.parent.stat()
+        output_parent_stat = case.public.parent.stat()
+        assert path.parent == case.public.parent / c.COMPILE_STAGING_DIRECTORY
         assert stat.st_mode & 0o777 == 0o400
+        assert stat.st_nlink == 1
         assert kwargs['staged_file_identity'] == [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns]
         assert ('fsync', stat.st_dev, stat.st_ino) in events
         assert ('fsync', parent_stat.st_dev, parent_stat.st_ino) in events
+        assert ('fsync', output_parent_stat.st_dev, output_parent_stat.st_ino) in events
         result = original_staged(ledger, step, reference, **kwargs)
         staged.append(path)
         events.append(('staged',))
         return result
 
-    def linked(source, destination, *args, **kwargs):
+    def published(source, destination):
         if Path(destination) == case.public:
             assert ('staged',) in events and Path(source) == staged[0]
-            result = original_link(source, destination, *args, **kwargs)
-            events.append(('link',))
+            events.append(('install',))
+            result = original_publish(source, destination)
+            assert not Path(source).exists() and case.public.stat().st_nlink == 1
+            events.append(('published',))
             return result
-        return original_link(source, destination, *args, **kwargs)
+        return original_publish(source, destination)
 
-    def unlinked(path, *args, **kwargs):
-        if staged and Path(path) == staged[0]:
-            parent_stat = case.public.parent.stat()
-            assert ('fsync', parent_stat.st_dev, parent_stat.st_ino) in events[events.index(('link',)) + 1:]
-            events.append(('cleanup',))
-        return original_unlink(path, *args, **kwargs)
+    def marked(path, *args, **kwargs):
+        if Path(path) == case.marker:
+            after_install = events[events.index(('install',)) + 1:]
+            for parent in (case.public.parent, staged[0].parent):
+                stat = parent.stat()
+                assert ('fsync', stat.st_dev, stat.st_ino) in after_install
+            assert not staged[0].exists() and case.public.stat().st_nlink == 1
+            events.append(('marker',))
+        return original_marker(path, *args, **kwargs)
 
     def completed(ledger, step, reference, **kwargs):
         if reference == case.reference and kwargs['state'] == 'completed':
-            assert case.marker.is_file() and ('cleanup',) in events
+            assert case.marker.is_file() and ('marker',) in events
             events.append(('completed',))
         return original_response(ledger, step, reference, **kwargs)
 
     monkeypatch.setattr(os, 'fsync', synced)
     monkeypatch.setattr(submission_ledger.SubmissionLedger, 'record_staged_publication', persist_staged)
-    monkeypatch.setattr(os, 'link', linked)
-    monkeypatch.setattr(os, 'unlink', unlinked)
+    monkeypatch.setattr(instance_archive, '_publish', published)
+    monkeypatch.setattr(atomic_files, 'publish_bytes', marked)
     monkeypatch.setattr(submission_ledger.SubmissionLedger, 'record_response', completed)
     _, response = _send(case.server, case.reference, case.arguments)
     _assert_original_compilation(case, response)
-    assert events.index(('staged',)) < events.index(('link',)) < events.index(('cleanup',)) < events.index(('completed',))
+    assert events.index(('staged',)) < events.index(('install',)) < events.index(('published',)) < events.index(('marker',)) < events.index(('completed',))
 
 
-def _capture_compilation(root, work, job):
+def _current_material_inventory(root, work, job):
     # Acceptance is not under test here: supply the stopped node's observed inventory.
     record = c.host_record(work)
     intent = c.read(record / 'native-intent.json') if (record / 'native-intent.json').exists() else None
     inventory = c.CurrentInventory(root, job, record, 0, [], {}, policy={}, native_intent=intent)
     inventory.materials, inventory.mutable_materials = c._material_inventory(root, 2, inventory=inventory)
+    return inventory.materials, inventory
+
+
+def _capture_compilation(root, work, job):
+    _, inventory = _current_material_inventory(root, work, job)
     materials = c.collect_materials(root, 2, inventory=inventory)
     rows = inputs.capture(root, job, materials)
     assert len(rows) == 1

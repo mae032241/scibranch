@@ -23,6 +23,7 @@ MAX_RESULT_BYTES = 64_000
 MAX_REUSED_INPUTS = 16
 MAX_UNRESOLVED_LINKS = 16
 REUSE_FRAGMENT = 'reuse-implementation'
+COMPILE_STAGING_DIRECTORY = '.scid-compile-staging'
 from .protocol import CURRENT
 from .instance_owner import effect as owner_effect
 from . import atomic_files
@@ -2546,7 +2547,7 @@ def _material_inventory(root: Path, step: int, *, inventory):
             logical=f'inputs/parents/{step:03d}/artifacts/{relative}'
         rows.append(dict(source=str(path),path=logical,size_bytes=size))
 
-    def artifacts(base, prefix=''):
+    def artifacts(base, prefix='', *, compile_staging=False):
         if not base.exists() and not base.is_symlink():
             return
         if base.is_symlink() or not base.is_dir():
@@ -2555,6 +2556,10 @@ def _material_inventory(root: Path, step: int, *, inventory):
             for name in subdirs:
                 if (Path(directory) / name).is_symlink():
                     raise ValueError('Managed output links are not sealed')
+            if compile_staging:
+                # Only this reserved managed-compile directory is control staging.
+                # Ordinary dotfiles and similarly named directories remain science.
+                subdirs[:] = [name for name in subdirs if name != COMPILE_STAGING_DIRECTORY]
             for name in sorted(files):
                 path = Path(directory) / name
                 add(path, prefix + path.relative_to(base).as_posix())
@@ -2575,7 +2580,7 @@ def _material_inventory(root: Path, step: int, *, inventory):
                     add(path, child_prefix + name)
             experiments(child / 'experiments', child_prefix + 'experiments/')
 
-    artifacts(work / 'artifacts')
+    artifacts(work / 'artifacts', compile_staging=job['role']=='W')
     experiments(work / 'experiments')
     if job['role']=='W':
         for call in calls:

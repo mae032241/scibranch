@@ -1365,8 +1365,9 @@ def test_fw4_caller_error_resume_chain_keeps_root_and_correction_across_attempts
         )
 
 
+@pytest.mark.parametrize('first_recovery', ['retry-first', 'lookup-first'])
 def test_fw6_local_bound_before_publish_recovers_known_not_started_without_relaunch(
-    tmp_path, monkeypatch, execution_registry, fixed_code
+    tmp_path, monkeypatch, execution_registry, fixed_code, first_recovery
 ):
     resume_policy = dict(
         max_attempts=2, protocol='codex_exec_resume', usage_scope='turn', output_repair=True,
@@ -1411,14 +1412,56 @@ def test_fw6_local_bound_before_publish_recovers_known_not_started_without_relau
         lambda *args, **kwargs: pytest.fail('Recovery must not prepare another Local call'),
     )
 
+    # Observation can prove non-acceptance without completing the original.
+    unsealed = ledger.get(1, 'S001')
+    before_observation = _fork_ledger_file_state(root)
+    code, result, _, _ = bridge._resolve_submission_internal(
+        ledger, unsealed, config=config0, work=work, attempt=0,
+        config_sha256=submission_ledger.canonical_sha256(config0), read_only=True,
+    )
+    assert code == 2 and result['status'] == 'known_not_started'
+    assert result['accepted'] is False
+    assert _fork_ledger_file_state(root) == before_observation
+    assert ledger.get(1, 'S001') == unsealed
+
+    # A lookup already present at bridge startup is also observation only.
+    _, retained_lookup = _send(server0, 'S005', ['lookup', '--call-id', call_id], retained=True)
+    assert retained_lookup['result']['status'] == 'unknown'
+    assert ledger.get(1, 'S001') == unsealed
+    before_fork_query = _fork_ledger_file_state(root)
+    assert ledger.unresolved_fork_runs({1}) == [(1, call_id)]
+    assert _fork_ledger_file_state(root) == before_fork_query
+
+    lookup_raw = bridge._encoded(dict(submission_ref='S002', arguments=['lookup', '--call-id', call_id]))
+    first_raw = raw if first_recovery == 'retry-first' else lookup_raw
+    bridge._handle(server0, first_raw)
+    first = c.read(server0.directory / 'response.json')
+    original = ledger.get(1, 'S001')
+    assert original['state'] == 'completed'
+    assert original['response_code'] == 2
+    assert original['response']['status'] == 'known_not_started'
+    assert original['response']['accepted'] is False
+    assert original['result_ref'] == bridge._bound_call_ref(original)
+    before_fork_query = _fork_ledger_file_state(root)
+    assert ledger.unresolved_fork_runs({1}) == []
+    assert _fork_ledger_file_state(root) == before_fork_query
+
+    # Replay both original run and lookup, keeping the first original receipt.
     bridge._handle(server0, raw)
     retry = c.read(server0.directory / 'response.json')
-    _, lookup = _send(server0, 'S002', ['lookup', '--call-id', call_id])
+    bridge._handle(server0, lookup_raw)
+    lookup = c.read(server0.directory / 'response.json')
     _, resumed = _send(server0, 'S003', ['resume', '--submission-ref', 'S001'])
+    assert ledger.get(1, 'S001') == original
+    lookup_receipt = ledger.get(1, 'S002')
     _, config1, config_path = _bind_attempt(root, 1, job, attempt=1)
     server1 = _make_bridge_server(root, 1, 1, config_path, config1, launch=forbid_launch)
+    bridge._handle(server1, raw)
+    continued_run = c.read(server1.directory / 'response.json')
+    bridge._handle(server1, lookup_raw)
+    continued_lookup = c.read(server1.directory / 'response.json')
     _, continued = _send(server1, 'S004', ['resume', '--submission-ref', 'S001'])
-    for reply in (retry, lookup, resumed, continued):
+    for reply in (first, retry, lookup, resumed, continued_run, continued_lookup, continued):
         assert reply['code'] == 2
         assert reply['result']['status'] == 'known_not_started'
         assert reply['result']['accepted'] is False
@@ -1426,7 +1469,9 @@ def test_fw6_local_bound_before_publish_recovers_known_not_started_without_relau
         assert reply['result']['handoff']['action'] == 'reconcile_or_stop'
         assert reply['result']['handoff']['reason'] == 'execution_not_accepted'
     assert ledger.get(1, 'S001')['call_id'] == call_id
-    assert ledger.get(1, 'S001')['state'] == 'completed'
+    assert ledger.get(1, 'S001') == original
+    assert ledger.get(1, 'S002') == lookup_receipt
+    assert ledger.unresolved_fork_runs({1}) == []
     assert e.Records(config1).calls() == []
     assert publication_attempts == [call_id]
 

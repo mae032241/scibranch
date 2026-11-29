@@ -660,7 +660,7 @@ def fork_seed(root,settings,*,search_seed,identity_root):
     accepted metadata from that same manifest's scientific events is copied;
     this does not interpret or replay the parent's scientific conclusions.
     """
-    from . import contracts as c,originals,accepted_search
+    from . import contracts as c,originals,accepted_search,candidate_refs
     import copy
     root=Path(root)
     manifest=originals._manifest(root)
@@ -681,9 +681,7 @@ def fork_seed(root,settings,*,search_seed,identity_root):
         event=c.read(originals.resolve_ref(event_owner,event_ref))
         if event.get('kind')!='scientific_seal' or event.get('step')!=entry['step']:
             raise ValueError('Fork member lost its exact accepted scientific event')
-        for name,change in event['index_updates'].items():
-            if name.startswith('search/'):
-                rows[name]=change['current']
+        originals.accepted_candidate_rows(rows,event['index_updates'])
         nav_ref=entry['navigation_ref']
         nav_owner=originals.source_for_ref(source,nav_ref)
         nav_path=originals.resolve_ref(nav_owner,nav_ref)
@@ -749,14 +747,19 @@ def fork_seed(root,settings,*,search_seed,identity_root):
             dict(origin_identity=value['origin_identity']))
         _write_once(root/MEMBERS/_view_key(prefix)/'ordinals'/f'{value["ordinal"]:09d}.json',
             dict(origin_identity=value['origin_identity'],step=value['step']))
-    mapping=originals.candidate_mapping_from_rows(rows)
+    snapshot_ref=manifest['cut']['history']['breadth_snapshot']
+    mapping=originals.candidate_mapping_from_rows(rows,
+        origin=snapshot_ref.get('origin_identity',source.origin_identity))
     inherited={}
     for name,row in rows.items():
         row=copy.deepcopy(row)
         if name.startswith('search/candidate/'):
-            canonical=mapping[row['observation']['id']]
+            canonical=candidate_refs.origin_candidate(row['origin_identity'],row['observation']['id'])
             row['observation']['id']=canonical
-            if row.get('parent') is not None:row['parent']=mapping.get(row['parent'],row['parent'])
+            if row.get('parent') is not None:
+                parent = candidate_refs.origin_candidate(row['origin_identity'], row['parent'])
+                if accepted_search.key('candidate', parent) in rows:
+                    row['parent'] = parent
             name=accepted_search.key('candidate',canonical)
             public=row.get('public_reference',canonical)
             _publish_candidate_alias(root,prefix,public,canonical,first_step=row['first_step'])
@@ -980,6 +983,27 @@ def prepare_node(root, job, payload, seal, *, inventory):
         original=f'inputs/history/{base}/science.json')
     recent.append(item)
     observation=inventory.observation_document if seal.get('observations') else None
+    if observation is not None and state.get('is_fork'):
+        collisions = set()
+        for value in observation['candidates']:
+            raw = value['id']
+            if candidate_refs.origin_candidate(origin, raw) == raw:
+                continue
+            alias = _key_file(root / MEMBERS / _view_key(prefix) / 'candidate-aliases', raw)
+            if not alias.exists() and not alias.is_symlink():
+                continue
+            reserved=c.read(c.regular(alias))['candidate_id']
+            if reserved!=raw:
+                retained=accepted_budget.search_row(root,accepted_search.key('candidate',reserved),head=state)
+                if (retained is None or retained.get('origin_identity')==origin
+                        or retained['observation']['id']!=reserved
+                        or candidate_refs.origin_candidate(retained['origin_identity'],raw)!=reserved):
+                    raise ValueError('Candidate public alias lost its exact accepted original')
+                collisions.add(raw)
+        if collisions:
+            source = originals.NodeSource(origin, job['step'], str(root), root)
+            observation = candidate_refs.source_observation(
+                source, job, observation, input_mapping={}, own_ids=collisions)
     budget_fraction=None
     completion_fraction=None
     supervision_facts=None

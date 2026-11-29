@@ -340,7 +340,9 @@ def build_selected_job(root, step):
         if acceptance['prior'] is not None:
             head=acceptance['state']
             job=c.read_accepted_task(root,step,head=head)['job']
-            guidance_current=user_guidance.load_binding_facts(root,retained=job)[0]
+            inherited = user_guidance.inherited_binding_from_selected(job, selected)
+            guidance_current, _ = user_guidance.load_binding_facts_from_inherited(
+                root, retained=job, inherited=inherited)
             accepted_budget.accept_job_from_facts(root,step,job,facts=acceptance,
                 guidance_current=guidance_current)
         else:

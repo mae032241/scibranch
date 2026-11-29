@@ -105,8 +105,13 @@ def binding(root, step, role, retained):
 
 def load_binding_facts(root, *, retained):
     """Produce current originals once while the binding owner holds its lock."""
-    root = Path(root)
     inherited = _inherited_binding(root, retained) if retained is not None else {}
+    return load_binding_facts_from_inherited(root, retained=retained, inherited=inherited)
+
+
+def load_binding_facts_from_inherited(root, *, retained, inherited):
+    """Read current local guidance using the caller's verified inherited bindings."""
+    root = Path(root)
     paths = (sorted((root / 'host-control' / 'guidance').glob('*.json'))
         if retained is None else [_path(root, identity) for identity in
             dict.fromkeys(row['guidance_id'] for row in retained.get('user_guidance', []))
@@ -126,7 +131,10 @@ def _inherited_binding(root, job):
     if not job.get('fork_source'):
         return {}
     from . import fork_sources
-    selected = fork_sources.selected_task(root)
+    return inherited_binding_from_selected(job, fork_sources.selected_task(root))
+
+
+def inherited_binding_from_selected(job, selected):
     identity = dict(job=selected['source_job_ref'], task=selected['source_task_ref'])
     values = selected['job'].get('user_guidance', [])
     if (job['fork_source'] != identity
