@@ -85,6 +85,47 @@ def test_artifact_candidate_needs_no_metric_and_never_chooses_first_measurement(
     assert result['metrics']==value['metrics']
 
 
+def test_cli_candidate_merge_is_atomic_per_member_and_preserves_compatible_neighbor():
+    original = dict(
+        version=1,
+        metrics=[dict(name='score', value=0.5)],
+        outputs=[dict(path='artifacts/reference.bin'), dict(path='artifacts/neighbor.bin')],
+        candidates=[dict(artifact='artifacts/reference.bin', label='reference'),
+                    dict(artifact='artifacts/neighbor.bin')],
+    )
+    before = copy.deepcopy(original)
+    requested = dict(metrics=[], outputs=[], candidates=[
+        dict(artifact='artifacts/reference.bin', label='faster', metric='score'),
+        dict(artifact='artifacts/neighbor.bin', label='compatible', metric='score'),
+    ])
+    merged, diagnostics = LocalExecution.merge_result_declarations(original, requested)
+    assert merged['candidates'] == [
+        before['candidates'][0],
+        dict(artifact='artifacts/neighbor.bin', label='compatible', metric='score'),
+    ]
+    assert any(item['code'] == 'cli_candidate_conflict' for item in diagnostics)
+    assert merged['metrics'] == before['metrics'] and original == before
+
+
+@pytest.mark.parametrize('value,source', [
+    (True, None), (float('nan'), None), (float('inf'), None),
+    (-float('inf'), None), (10**1000, None), (0.5, 'cli_declared'),
+], ids=['bool', 'nan', 'positive-infinity', 'negative-infinity', 'overflow', 'static-cli'])
+def test_cli_candidate_merge_rejects_nonobserved_metric_without_partial_label(value, source):
+    candidate = dict(artifact='artifacts/model.bin')
+    original = dict(version=1, metrics=[dict(name='score', value=value)],
+        outputs=[dict(path='artifacts/model.bin')], candidates=[candidate])
+    if source is not None:
+        original['metric_sources'] = [dict(name='score', source=source)]
+    requested = dict(metrics=[], outputs=[], candidates=[
+        dict(artifact='artifacts/model.bin', label='requested', metric='score'),
+    ])
+    merged, diagnostics = LocalExecution.merge_result_declarations(original, requested)
+    assert merged['candidates'] == [candidate]
+    assert original['candidates'] == [candidate]
+    assert any(item['code'] == 'cli_candidate_metric_unavailable' for item in diagnostics)
+
+
 def test_candidate_members_keep_identity_and_public_reference_when_projection_order_changes(tmp_path):
     from scidiscovery.research_loop import candidate_refs
     value=declaration()

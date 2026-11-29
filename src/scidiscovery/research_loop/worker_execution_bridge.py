@@ -1252,7 +1252,7 @@ def _pending_cache(response,calls):
     # when its historical pending state cannot be asserted as current. Never
     # reread diagnostics or turn a retained process returncode into acceptance.
     result['result'].update({key:original[key] for key in ('error','public_error','diagnostic','related_diagnostics',
-        'terminal_reason','returncode','timed_out','cleanup') if key in original})
+        'terminal_reason','returncode','timed_out','cleanup','registration','execution_status') if key in original})
     if isinstance(original.get('note'),str):
         result['result']['note']=original['note']+' '+result['result']['note']
     reference=original.get('call_id')

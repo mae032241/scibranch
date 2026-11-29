@@ -998,6 +998,133 @@ def test_fw6_native_restart_cross_attempt_recovery_preserves_budget_and_call_id(
 # ---------------------------------------------------------------------------
 
 
+def test_candidate_label_conflict_preserves_success_and_resume_receipt(
+    tmp_path, monkeypatch, execution_registry
+):
+    resume_policy = dict(
+        max_attempts=2, protocol='codex_exec_resume', usage_scope='turn', output_repair=True
+    )
+    root = _prepare_instance(tmp_path, resume_policy=resume_policy)
+    job = c.build_job(root, 1, 'W', [])
+    work, config0, config_path = _bind_attempt(root, 1, job)
+    launches = []
+
+    def tracked_launch(config, accepted, command, cwd):
+        launches.append(accepted['call_id'])
+        return _local_launch(config, accepted, command, cwd)
+
+    server0 = _make_bridge_server(root, 1, 0, config_path, config0, launch=tracked_launch)
+    script = work / 'code/candidates.py'
+    script.parent.mkdir(parents=True, exist_ok=True)
+    original_candidate = dict(artifact='artifacts/reference.bin', label='reference')
+    compatible_candidate = dict(artifact='artifacts/neighbor.bin', label='neighbor', metric='score')
+    declaration = dict(
+        version=1,
+        metrics=[dict(name='score', value=0.5, direction='max')],
+        outputs=[dict(path='artifacts/reference.bin'), dict(path='artifacts/neighbor.bin')],
+        candidates=[original_candidate, compatible_candidate],
+    )
+    raw_result = json.dumps(declaration)
+    script.write_text(
+        'import pathlib\n'
+        'pathlib.Path("artifacts/reference.bin").write_bytes(b"reference-original")\n'
+        'pathlib.Path("artifacts/neighbor.bin").write_bytes(b"neighbor-original")\n'
+        f'pathlib.Path("artifacts/result.json").write_text({raw_result!r})\n',
+        encoding='utf-8',
+    )
+    _, run_reply = _send(server0, 'S001', [
+        'run', '--experiment-dir', 'experiments/conflict', '--script', 'code/candidates.py',
+        '--declare', 'reference', '--question', 'Measure the reference once',
+        '--criterion', 'Retain both measured outputs',
+        '--register', 'artifacts/reference.bin', '--candidate-label', 'faster',
+        '--candidate-metric', 'score',
+    ])
+    run = run_reply['result']
+    call_id = run['call_id']
+    directory = e.Records(config0).directory(call_id)
+    completed = c.read(directory / 'completed.json')
+    # A rejected label must not leave a partially applied metric on this member.
+    assert completed['result']['candidates'] == [original_candidate, compatible_candidate]
+    assert run_reply['code'] == 1
+    assert run['status'] == run['execution_status'] == completed['status'] == 'known_success'
+    assert completed['returncode'] == run['returncode'] == 0
+    registration = run['registration']
+    assert registration['status'] == 'incomplete'
+    assert registration['requested_count'] == 1 and registration['registered_count'] == 0
+    assert registration['terminal_data'] == 'available'
+    assert registration['missing_artifacts'] == ['artifacts/reference.bin']
+    assert any(row['artifact'] == 'artifacts/reference.bin' and row['code'] == 'label_conflict'
+               for row in registration['conflicts'])
+    retained = {item['name']: Path(item['path']) for item in completed['outputs']}
+    frozen = {path: path.read_bytes() for path in (directory / 'completed.json',
+        directory / 'execution-observation.json', retained['result.json'],
+        retained['reference.bin'], retained['neighbor.bin'])}
+    assert retained['result.json'].read_text() == raw_result
+
+    for index, command in enumerate(('query', 'collect', 'reconcile'), 2):
+        _, reply = _send(server0, f'S{index:03d}', [command, '--call-id', call_id])
+        assert reply['code'] == 0
+        assert reply['result']['execution_status'] == 'known_success'
+        assert reply['result']['registration'] == registration
+
+    # Matching the sealed script declaration is idempotent; changing it is refused.
+    _, matching = _send(server0, 'S005', [
+        'register', '--call-id', call_id, '--artifact', 'artifacts/reference.bin',
+        '--label', 'reference',
+    ])
+    assert matching['code'] == 0 and matching['result']['already_registered'] is True
+    _, conflicting = _send(server0, 'S006', [
+        'register', '--call-id', call_id, '--artifact', 'artifacts/reference.bin',
+        '--label', 'faster', '--metric', 'score',
+    ])
+    assert conflicting['code'] == 2 and conflicting['result']['error'] == 'label_conflict'
+    _, sealed_metric = _send(server0, 'S007', [
+        'register', '--call-id', call_id, '--artifact', 'artifacts/reference.bin',
+        '--label', 'reference', '--metric', 'score',
+    ])
+    assert sealed_metric['code'] == 2 and sealed_metric['result']['error'] == 'metric_conflict'
+    assert e.call_registrations(directory, call_id=call_id, scope=config0['scope']) == []
+
+    pending_calls = []
+    pending_cache = bridge._pending_cache
+
+    def tracked_pending_cache(response, calls):
+        pending_calls.append(response)
+        return pending_cache(response, calls)
+
+    monkeypatch.setattr(bridge, '_pending_cache', tracked_pending_cache)
+    _, same_attempt = _send(server0, 'S008', ['resume', '--submission-ref', 'S001'])
+    assert same_attempt['result']['registration'] == registration
+    assert same_attempt['result']['execution_status'] == 'known_success'
+    assert same_attempt['result']['recovery']['attempt'] == 0
+    assert same_attempt['result']['recovery']['current_attempt_match'] is True
+
+    _, config1, config_path = _bind_attempt(root, 1, job, attempt=1)
+    usage_before = native.usage(root)
+    control_before = {path.name: path.read_bytes() for path in (root / 'control-ledger').iterdir()}
+
+    def forbid_launch(*args, **kwargs):
+        pytest.fail('Candidate reconciliation must not execute the script again')
+
+    server1 = _make_bridge_server(root, 1, 1, config_path, config1, launch=forbid_launch)
+    for ref in ('S009', 'S010'):
+        hits_before = len(pending_calls)
+        _, resumed = _send(server1, ref, ['resume', '--submission-ref', 'S001'])
+        assert len(pending_calls) > hits_before
+        assert resumed['code'] == 2 and resumed['result']['status'] == 'unknown'
+        assert resumed['result']['registration'] == registration
+        assert resumed['result']['execution_status'] == 'known_success'
+        assert resumed['result']['call_id'] == call_id
+        assert resumed['result']['recovery']['attempt'] == 0
+        assert resumed['result']['recovery']['current_attempt_match'] is False
+        assert resumed['result']['handoff']['action'] == 'reconcile_or_stop'
+
+    assert launches == [call_id] and len(e.Records(config1).calls()) == 1
+    assert native.usage(root) == usage_before
+    assert {path.name: path.read_bytes() for path in (root / 'control-ledger').iterdir()} == control_before
+    assert {path: path.read_bytes() for path in frozen} == frozen
+
+
 @pytest.mark.parametrize('failure_mode', ['transport_error', 'crash_in_submit'])
 def test_fw7_external_acceptance_temporarily_unknown_stays_pending_reconciliation(
     tmp_path, monkeypatch, remote_registry, fixed_code, failure_mode
@@ -1761,6 +1888,7 @@ def test_fw9_same_version_fork_excludes_ledger_and_delivers_sqlite_scientific_ar
     # and also populate .submission-staging for archive exclusion coverage.
     ledger_file = submission_ledger.ledger_path(parent)
     assert ledger_file.is_file()
+    journal_path = Path(f'{ledger_file}-journal')
     wal_pin = sqlite3.connect(str(ledger_file))
     try:
         wal_pin.execute('SELECT count(*) FROM submissions').fetchone()
@@ -1805,12 +1933,15 @@ def test_fw9_same_version_fork_excludes_ledger_and_delivers_sqlite_scientific_ar
         with controller._writer(parent):
             pass
 
-        # instance_archive must cleanly exclude ledger / -wal / -shm / .submission-staging with zero ledger gaps.
+        # The exact rollback-journal name is private even on a WAL installation.
+        journal_path.write_bytes(b'fixture-journal-exclusion')
+        # instance_archive must exclude the ledger companions with zero ledger gaps.
         archive_entries = list(instance_archive._inventory(parent))
         excluded_reasons = {row['path']: row['reason'] for row in archive_entries if row['kind'] == 'excluded'}
         assert excluded_reasons['host-runtime/submission-ledger.sqlite'] == 'host_private_submission_ledger'
         assert excluded_reasons['host-runtime/submission-ledger.sqlite-wal'] == 'host_private_submission_ledger'
         assert excluded_reasons['host-runtime/submission-ledger.sqlite-shm'] == 'host_private_submission_ledger'
+        assert excluded_reasons['host-runtime/submission-ledger.sqlite-journal'] == 'host_private_submission_ledger'
         assert excluded_reasons['host-runtime/.submission-staging'] == 'host_private_submission_staging'
         gap_paths = {row['path'] for row in archive_entries if row['kind'] == 'gap'}
         assert not (gap_paths & (set(submission_ledger.LEDGER_EXCLUDED_PATHS) | {submission_ledger.STAGING_RELATIVE_DIR}))
@@ -1830,6 +1961,7 @@ def test_fw9_same_version_fork_excludes_ledger_and_delivers_sqlite_scientific_ar
         assert _fork_ledger_file_state(parent) == pinned_state
         assert not child.exists()
     finally:
+        journal_path.unlink(missing_ok=True)
         wal_pin.close()
 
     preview = fork_service.preview(parent, 2, child, budget=fork_limits)
@@ -1852,6 +1984,7 @@ def test_fw9_same_version_fork_excludes_ledger_and_delivers_sqlite_scientific_ar
             'submission-ledger.sqlite',
             'submission-ledger.sqlite-wal',
             'submission-ledger.sqlite-shm',
+            'submission-ledger.sqlite-journal',
             '.submission-staging',
         ):
             assert not (inherited_hr / name).exists()
@@ -1863,6 +1996,7 @@ def test_fw9_same_version_fork_excludes_ledger_and_delivers_sqlite_scientific_ar
         'host-runtime/submission-ledger.sqlite',
         'host-runtime/submission-ledger.sqlite-wal',
         'host-runtime/submission-ledger.sqlite-shm',
+        'host-runtime/submission-ledger.sqlite-journal',
         'host-runtime/.submission-staging/tmp.staged',
     ):
         with pytest.raises(ValueError, match='submission ledger'):

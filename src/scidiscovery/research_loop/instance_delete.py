@@ -70,6 +70,7 @@ def _quiescence_namespace(parts):
             'submission-ledger.sqlite',
             'submission-ledger.sqlite-wal',
             'submission-ledger.sqlite-shm',
+            'submission-ledger.sqlite-journal',
             '.submission-staging',
         }
     if parts[0] == 'project':

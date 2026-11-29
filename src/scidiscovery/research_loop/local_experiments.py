@@ -609,6 +609,7 @@ class LocalExecution:
     @staticmethod
     def merge_result_declarations(file_value, cli_declaration):
         """Combine an optional result.json declaration with CLI-declared outputs/candidates/metrics."""
+        from . import generic_results
         if cli_declaration is None:
             return file_value, []
         if (not isinstance(file_value, dict) or type(file_value.get('version')) is not int
@@ -645,36 +646,22 @@ class LocalExecution:
             if isinstance(merged['candidates'], list):
                 existing_candidates = {item.get('artifact'): item for item in merged['candidates']
                     if isinstance(item, dict) and isinstance(item.get('artifact'), str)}
+                observed_metrics=generic_results.observed_metrics(file_value)
                 for index, candidate in enumerate(cli_candidates):
                     artifact = candidate['artifact']
-                    if 'metric' in candidate:
-                        name = candidate['metric']
-                        observed = [item for item in file_value['metrics']
-                            if isinstance(item, dict) and item.get('name') == name]
-                        sources = file_value.get('metric_sources', [])
-                        static = isinstance(sources, list) and any(isinstance(item, dict) and item.get('name') == name
-                            and item.get('source') == 'cli_declared' for item in sources)
-                        finite = len(observed) == 1 and type(observed[0].get('value')) in (int, float)
-                        try:finite = finite and math.isfinite(observed[0]['value'])
-                        except OverflowError:finite = False
-                        conflict = (artifact in existing_candidates
-                            and existing_candidates[artifact].get('metric') is not None
-                            and existing_candidates[artifact]['metric'] != name)
-                        if not finite or static or conflict:
-                            diagnostics.append(dict(field=f'cli.candidates[{index}].metric',
-                                code='cli_candidate_metric_conflict' if conflict else 'cli_candidate_metric_unavailable'))
-                            continue
-                    if artifact in existing_candidates:
-                        if 'metric' in candidate:
-                            existing_candidates[artifact]['metric'] = candidate['metric']
-                        if 'label' in candidate:
-                            if existing_candidates[artifact].get('label') is None:
-                                existing_candidates[artifact]['label'] = candidate['label']
-                            elif existing_candidates[artifact]['label'] != candidate['label']:
-                                diagnostics.append(dict(field=f'cli.candidates[{index}]', code='cli_candidate_conflict'))
+                    existing=existing_candidates.get(artifact)
+                    declaration,conflict=generic_results.adjudicate_candidate(existing,candidate,
+                        observed_metrics=observed_metrics,merge=True)
+                    if conflict is not None:
+                        metric_conflict=conflict['code'].startswith('metric_')
+                        diagnostics.append(dict(field=f'cli.candidates[{index}]'+('.metric' if metric_conflict else ''),
+                            code=('cli_candidate_'+conflict['code'] if metric_conflict else 'cli_candidate_conflict')))
+                        continue
+                    if existing is not None:
+                        existing.update(declaration)
                     else:
-                        merged['candidates'].append(copy.deepcopy(candidate))
-                        existing_candidates[artifact] = candidate
+                        merged['candidates'].append(copy.deepcopy(declaration))
+                        existing_candidates[artifact] = merged['candidates'][-1]
         return merged, diagnostics
 
     @staticmethod

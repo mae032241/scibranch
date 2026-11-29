@@ -6,6 +6,59 @@ from . import contracts as c
 from . import experiments as e
 
 
+def observed_metrics(result):
+    """Select unique finite measurements from an already loaded result."""
+    if not isinstance(result, dict) or not isinstance(result.get('metrics'), list):
+        return {}
+    sources = result.get('metric_sources', [])
+    static = {item['name'] for item in sources
+        if isinstance(item, dict) and isinstance(item.get('name'), str)
+        and item.get('source') == 'cli_declared'} if isinstance(sources, list) else set()
+    observed = {}
+    seen = set()
+    metrics = result['metrics']
+    for item in metrics:
+        if not isinstance(item, dict):
+            continue
+        name = item.get('name')
+        if not isinstance(name, str) or not name or name in static:
+            continue
+        if name in seen:
+            observed.pop(name, None)
+            continue
+        seen.add(name)
+        value = item.get('value')
+        try:
+            finite = type(value) in (int, float) and math.isfinite(value)
+        except OverflowError:
+            finite = False
+        if finite:
+            observed[name] = item
+    return observed
+
+
+def adjudicate_candidate(existing, request, *, observed_metrics, merge):
+    """Compare candidate fields, returning a complete compatible copy or one conflict.
+
+    Owners validate artifact membership and uniqueness. Only an unsealed merge
+    may fill absent fields; frozen declarations must already match the request.
+    """
+    artifact=request['artifact']
+    def conflict(code):return None,dict(artifact=artifact,code=code)
+    if existing is not None:
+        if existing.get('artifact')!=artifact:return conflict('artifact_conflict')
+        for field in ('label','metric'):
+            if field not in request:continue
+            current=existing.get(field)
+            if current!=request[field] and (not merge or current not in (None,'')):
+                return conflict(field+'_conflict')
+    if 'metric' in request and request['metric'] not in observed_metrics:
+        return conflict('metric_unavailable')
+    declaration=dict(existing) if existing is not None else dict(artifact=artifact)
+    declaration.update(request)
+    return declaration,None
+
+
 def identity(row, candidate):
     matches=[index for index, item in enumerate(declarations(row), 1) if item==candidate]
     if len(matches)!=1:

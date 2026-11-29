@@ -1008,7 +1008,15 @@ points directly to the original submission and validates its frozen attempt
 configuration. Fork source checks observe the relevant submission ledger under
 the source guard. If a zero-write observation is unavailable, the affected fork
 is refused and its source is preserved.
-`register` and `collect` facts are recorded and reconciled independently.
+`register` and `collect` facts are recorded and reconciled independently. An
+initial candidate declaration can fill missing fields using a finite observed
+metric. A conflicting label or metric preserves the entire original candidate
+and records a conflict for that artifact. Matching a sealed declaration is
+idempotent. If the requested registration is incomplete, `exp run` exits with
+code `1` and retains the successful execution status and outputs. Successful
+explicit observations exit with code `0` and return the same registration
+receipt. Cross-attempt `resume` identifies the original attempt and preserves
+its registration receipt and original execution status.
 `host-runtime/.submission-staging` stages metadata publications (`register`,
 `memo`, `research-declare`), whereas `fetch` stages container files under
 `<work>/work/.scid-fetch-*/file` (or `destination.parent/.scid-fetch-*/file` on
@@ -1023,9 +1031,13 @@ Retry and resume verify the original package, client and public stub against
 the staged identity. A missing staged proof leaves the result unknown. Read-only
 observation leaves pending publications untouched. Fork
 closures/manifests and instance archives exclude only the exact host-private
-paths `host-runtime/submission-ledger.sqlite{,-wal,-shm}` and
+paths `host-runtime/submission-ledger.sqlite{,-wal,-shm,-journal}` and
 `host-runtime/.submission-staging`—never a wildcard such as `*.sqlite`, so
 scientific SQLite artifacts like `artifacts/results.sqlite` remain deliverable.
+Clean ledgers without sidecars use `immutable=1` for zero-write observation.
+The general SQLite reader can create `-shm` when opening a copied database
+with a valid uncheckpointed `-wal` and missing `-shm`. Fork source checks
+require a proven zero-write read and refuse that source when sidecars prevent it.
 
 Without `[project]`, new W execution code belongs in the current scientific workspace's `code/`, with
 data, logs and outputs outside that directory. Local

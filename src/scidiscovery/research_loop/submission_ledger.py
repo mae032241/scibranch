@@ -27,6 +27,7 @@ LEDGER_EXCLUDED_PATHS = frozenset({
     'host-runtime/submission-ledger.sqlite',
     'host-runtime/submission-ledger.sqlite-wal',
     'host-runtime/submission-ledger.sqlite-shm',
+    'host-runtime/submission-ledger.sqlite-journal',
 })
 STAGING_RELATIVE_DIR = 'host-runtime/.submission-staging'
 SCHEMA_VERSION = 1

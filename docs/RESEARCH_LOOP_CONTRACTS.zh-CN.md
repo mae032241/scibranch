@@ -372,7 +372,11 @@ W 交付核准确留存观察事实，真实 missing/blocked 和宿主例外保�
 目录前绑定。缺少受理回执时仍保留原 ID。只有证据确认目录从未发布，Local 才返回携带原 ID 的
 `known_not_started`。已发布调用缺启动证明时仍是已受理、启动未确认。`exp resume` 直接指向原提交
 并校验原 attempt 的冻结配置。fork 在源守护锁内只读核验相关账本，无法零写核验时拒绝该 fork，
-保留源实例原状。`register` 与 `collect` 事实分别独立记录和对账。`host-runtime/.submission-staging`
+保留源实例原状。`register` 与 `collect` 事实分别独立记录和对账。首次登记可补齐缺失标签或绑定
+有限实测指标。标签或指标冲突时，该候选完整保留原声明，回执按产物记录冲突。匹配已密封声明可幂等
+核对。登记未完成时 `exp run` 返回 `1`，保留成功执行状态及产物。显式观察成功则返回 `0`，携带
+同一登记回执。跨 attempt `resume` 标明原 attempt，并保留该次登记回执和原执行状态。
+`host-runtime/.submission-staging`
 仅暂存元数据发布（`register`、`memo`、`research-declare`），而 `fetch` 将容器文件暂存在
 `<work>/work/.scid-fetch-*/file`（跨挂载点时回退到 `destination.parent/.scid-fetch-*/file`，
 以保持与目标同文件系统供 `os.link` 使用），恢复时在确认发布前核对
@@ -381,9 +385,11 @@ v1 `exp compile` 保留私有包与客户端绑定后，在目标同目录暂存
 暂存身份写入账本。公开时链接同一 inode，目标已存在则拒绝覆盖。同步目标目录后记录发布证明。
 重试和 `resume` 按原暂存记录核验私有包、绑定与公开 stub。缺失暂存证明时结果保持 `unknown`。
 只读观察保留发布现场。fork 闭包／
-manifest 与实例归档仅按精确路径排除 `host-runtime/submission-ledger.sqlite{,-wal,-shm}`
+manifest 与实例归档仅按精确路径排除 `host-runtime/submission-ledger.sqlite{,-wal,-shm,-journal}`
 与 `host-runtime/.submission-staging`，绝不使用 `*.sqlite` 通配符，因此
-`artifacts/results.sqlite` 等科学 SQLite 产物仍可正常交付。
+`artifacts/results.sqlite` 等科学 SQLite 产物仍可正常交付。无 sidecar 的干净账本用
+`immutable=1` 零写读取。通用只读路径打开带有效、未 checkpoint 的 `-wal` 但缺 `-shm` 的副本时，
+SQLite 可能创建 `-shm`。fork 源检查要求先证明可零写读取，无法证明时拒绝该源。
 
 未声明 `[project]` 时，W 新编写的执行代码须放在当前科学工作区的 `code/`，数据、日志和输出放在该目录之外。
 Local 的 `--experiment-dir experiments/<name>` 只选独立运行工作目录，并固定整个 `code/`

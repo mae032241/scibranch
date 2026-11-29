@@ -371,6 +371,20 @@ Codex 的此选择不屏蔽其它原生用户、系统或插件来源；Pi 的 c
 `caller_error`、`accepted=false`，提示修正参数；本次拒绝没有产生可用于 reconcile 的原调用。
 声明内容仍按原科学声明 schema 验证，文件路径参数不会转换或猜测机制身份与字段。
 
+普通 W 可用一条命令登记机制、运行实验并声明要留存的文件。例如，Local 在独立运行目录收集产物：
+
+```sh
+exp run --experiment-dir experiments/baseline --script code/train.py --declare baseline --question "基线误差是多少？" --retain artifacts/metrics.json --register artifacts/model.tar
+```
+
+回执返回准确的机制 ID，后续使用 `--mechanism <ID>`。脚本将实测指标写入 `artifacts/result.json`
+的 `metrics`。例如脚本报告 `{"name":"loss","value":0.25}` 时，在命令末尾加
+`--candidate-metric loss` 即可把该观测绑定到候选。运行前的 `--metric name=value` 只记录调用方声明。
+显式请求登记的文件或字段未获满足时，`exp run` 返回 `1`，回执列出缺项及冲突，保留脚本自身的
+`execution_status`。`query`、`collect`、`reconcile` 成功取得状态时返回 `0`，并携带同一登记结果。
+已完成的成功调用可用 `exp register --call-id C001 --artifact artifacts/model.tar` 补登已留存产物。
+提交与已密封声明匹配的字段会得到同一公开候选 `reference`，要求改写原字段会报相应冲突。
+
 ```sh
 cat > work/research-batch.json <<'JSON'
 {
@@ -395,14 +409,6 @@ exp run --payload work/run-payload.json --new-plan --research work/research-batc
 原预算和执行权限边界见[配置参考](RESEARCH_CONFIGURATION.md#prepare-once--一次准备)。
 Final A 要求的有限补正沿用任务冻结的 `--mechanism N`，只可使用准确源 W 保留的 active 机制；
 没有机制时仍可核对既有证据和补正结论文字，不能启动新实验，也不能新登记机制。
-
-普通 W 可用一条命令登记新机制、运行实验并声明要留存的文件。例如在提供脚本运行和产物收集的执行器中：
-
-```sh
-exp run --script code/train.py --declare baseline --question "基线误差是多少？" --retain artifacts/metrics.json --register artifacts/model.tar
-```
-
-回执返回准确的机制 ID，后续使用 `--mechanism <ID>`。Local 使用独立运行目录收集时加 `--experiment-dir experiments/<name>`。脚本将实测指标写入 `artifacts/result.json` 的 `metrics`。例如脚本报告 `{"name":"loss","value":0.25}` 时，在上面的命令末尾加 `--candidate-metric loss` 即可把该观测绑定到这一个候选。运行前的 `--metric name=value` 只记录调用方声明。显式要求登记的任一文件或指标绑定未完成时，终态回执列出缺项，发起运行的命令返回非零，脚本自身的执行状态单独保留。显式调用 `query`、`collect`、`reconcile` 成功取得状态时返回零，回执保留登记结果。已完成的成功调用可以用 `exp register --call-id C001 --artifact artifacts/model.tar` 将该调用已留存的文件补登为候选。Worker 首次或重复登记都能从回执的 `reference` 取得同一公开候选引用；修改原声明会报冲突。
 
 `exp memo --kind negative --text "粗网格上未收敛" --applicability "粗网格" --ref <输出路径>` 可记录阶段结论。一次调用有多个产物时可用 `--ref C001/artifacts/metrics.json` 指定其中一个。在当前 W 步，可直接复制回执中带该步号的完整候选引用来绑定准确文件。封存会逐条核对备忘的证据；引用失效时，诊断指出对应线索，其余有效线索仍进入后继节点。省略 `research_memory` 或设为 null 时，本步备忘增量更新既有记忆；显式提交的 JSON 仍按完整快照处理。若当前 Docker 执行器支持文件导入，`exp fetch --source /app/solver.py --to code/solver.py` 可把容器文件导入当前任务的 `code/` 或 `work/imports/` 下的空闲路径。同一 W 步切换 attempt 后，可用 `exp resume --submission-ref S001` 按提交号找回已确认的候选登记、备忘、导入、机制声明或编译回执。回执核对原件，恢复不会再次执行命令。已完成导入的回执记录当时的文件身份；随后编辑工作副本仍能查回这份回执。
 

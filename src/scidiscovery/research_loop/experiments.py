@@ -691,17 +691,25 @@ def _requested_registration(accepted, completed, *, status):
     projected={item['id']:item for item in generic_results.candidates([row])}
     declarations=declared.get('candidates', []) if isinstance(declared,dict) else []
     if not isinstance(declarations,list):declarations=[]
-    missing=[]
+    missing = []
+    conflicts = []
+    observed_metrics = generic_results.observed_metrics(declared)
     for request in requested:
         matches=[item for item in declarations if isinstance(item,dict)
-            and item.get('artifact')==request['artifact']
-            and ('metric' not in request or item.get('metric')==request['metric'])]
+            and item.get('artifact')==request['artifact']]
+        conflict = None
+        if terminal_available:
+            _, conflict = generic_results.adjudicate_candidate(matches[0] if len(matches) == 1 else None,
+                request, observed_metrics=observed_metrics, merge=False)
         candidate=projected.get(generic_results.identity(row,matches[0])) if len(matches)==1 else None
-        if candidate is None or 'metric' in request and candidate['metric'] is None:
+        if conflict is not None:conflicts.append(conflict)
+        if conflict is not None or candidate is None or 'metric' in request and candidate['metric'] is None:
             missing.append(request['artifact'])
     return dict(status='incomplete' if missing else 'complete',requested_count=len(requested),
         registered_count=len(requested)-len(missing),terminal_data='available' if terminal_available else 'unavailable',
         missing_artifacts=missing[:8],
+        **(dict(conflicts=conflicts[:8]) if conflicts else {}),
+        **(dict(conflicts_omitted_count=len(conflicts)-8) if len(conflicts)>8 else {}),
         **(dict(missing_artifacts_omitted_count=len(missing)-8) if len(missing)>8 else {}))
 
 
@@ -3684,6 +3692,17 @@ def publish_registration(config, *, call_id, artifact, label=None, metric=None):
         if not _matches_retained_file(current,retained):
             raise IntegrityError('Registered candidate retained output changed')
         result_block = completed.get('result') if isinstance(completed.get('result'), dict) else {}
+        observed_metrics=generic_results.observed_metrics(result_block)
+        request=dict(artifact=checked_artifact)
+        if label is not None:request['label']=label.strip()
+        if metric is not None:request['metric']=metric.strip()
+        def adjudicate(existing):
+            declaration,conflict=generic_results.adjudicate_candidate(existing,request,
+                observed_metrics=observed_metrics,merge=False)
+            if conflict is not None:
+                raise CallerError('The requested candidate fields conflict with the original declaration or its observed metrics.',
+                    error=conflict['code'])
+            return declaration
         base_candidates = result_block.get('candidates', []) if isinstance(result_block.get('candidates'), list) else []
         existing_regs = call_registrations(directory, call_id=resolved_id, scope=config['scope'])
         step = config['scope']['step']
@@ -3702,9 +3721,7 @@ def publish_registration(config, *, call_id, artifact, label=None, metric=None):
             candidate_id=f'local-{step:03d}-{resolved_id}-{index:03d}'
             if sum(item['id']==candidate_id for item in projected)!=1:
                 raise IntegrityError('Existing candidate registration has no exact retained output mapping')
-            if ((label is not None and item.get('label')!=label.strip())
-                    or (metric is not None and item.get('metric')!=metric.strip())):
-                raise CallerError('This artifact is already registered with a different label or metric; preserve its original declaration.')
+            adjudicate(item)
             response=registration_response(item,index,already_registered=True)
             ctx=_SUBMISSION_LEDGER_CONTEXT.get()
             if ctx is not None:
@@ -3728,18 +3745,7 @@ def publish_registration(config, *, call_id, artifact, label=None, metric=None):
             if reg['declaration'].get('artifact') == checked_artifact:
                 idx = len(base_candidates) + reg['sequence']
                 return existing_response(reg['declaration'],idx,reg['path'])
-        declaration = dict(artifact=checked_artifact)
-        if label is not None:
-            declaration['label'] = label.strip()
-        if metric is not None:
-            if any(isinstance(item,dict) and item.get('name')==metric.strip()
-                    and item.get('source')=='cli_declared' for item in result_block.get('metric_sources',[])):
-                raise CallerError('--metric must select a result metric; a static CLI declaration is not an observed measurement.')
-            metrics_list = result_block.get('metrics', []) if isinstance(result_block.get('metrics'), list) else []
-            found = [item for item in metrics_list if isinstance(item, dict) and item.get('name') == metric.strip()]
-            if len(found) != 1 or type(found[0].get('value')) not in (int, float) or not math.isfinite(found[0]['value']):
-                raise CallerError(f'Metric {metric!r} is not a finite declared metric on call {resolved_id}.')
-            declaration['metric'] = metric.strip()
+        declaration = adjudicate(None)
         sequence = len(existing_regs) + 1
         if sequence>9999:
             raise CallerError('This call has reached its immutable registration sequence limit.')

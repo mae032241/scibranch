@@ -61,6 +61,7 @@ def _excluded(root, parts):
         ('host-runtime', 'submission-ledger.sqlite'),
         ('host-runtime', 'submission-ledger.sqlite-wal'),
         ('host-runtime', 'submission-ledger.sqlite-shm'),
+        ('host-runtime', 'submission-ledger.sqlite-journal'),
     }:
         return 'host_private_submission_ledger'
     if len(parts) >= 2 and parts[:2] == ('host-runtime', '.submission-staging'):
