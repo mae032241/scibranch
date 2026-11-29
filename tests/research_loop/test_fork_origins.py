@@ -283,14 +283,14 @@ def test_nested_raw_payload_uses_ancestor_owner_and_preserves_logical_identity(t
         inputs.compiled_payload(child, material, source=owner)
 
 
-def test_portable_legacy_local_inputs_use_exact_work_lineage_namespace(tmp_path, monkeypatch):
+def test_portable_local_inputs_use_exact_host_control_records_namespace(tmp_path, monkeypatch):
     """Pure retained Local contract, not a new execution or scientific verdict."""
     import copy
     import shutil
     from scidiscovery.research_loop import execution_inputs as inputs, experiments as e, qualification as q
     from test_fork_closure import _copy_closure
     root = completed_source(tmp_path)
-    legacy = tmp_path / 'legacy-local-context'
+    legacy = tmp_path / 'portable-local-context'
     paths = []
     def write(path, value):
         actual = legacy / path
@@ -303,7 +303,7 @@ def test_portable_legacy_local_inputs_use_exact_work_lineage_namespace(tmp_path,
         actual.write_bytes(value)
         paths.append(actual)
         return dict(path=str(actual),  size_bytes=actual.stat().st_size)
-    settings = write('settings.json', dict(goal_id='legacy-local-source', handoff_protocol=c.CURRENT))
+    settings = write('settings.json', dict(goal_id='portable-local-source', handoff_protocol=c.CURRENT))
     provenance = write('source-provenance/inputs.json', dict(version=1, step=2, edges=[], scope=q.SCOPE))
     job = dict(step=2, role='W', handoff_protocol=c.CURRENT, global_materials=[], direct_refs=[], material_refs=[],
         direct_materials=[], selected_inputs=[], source_provenance=provenance)
@@ -319,9 +319,9 @@ def test_portable_legacy_local_inputs_use_exact_work_lineage_namespace(tmp_path,
     configuration = write('host-runtime/experiment-control/002/interfaces/000.json', config)
     directory = legacy / 'project/nodes/002/experiments/revision'
     authored = raw('project/nodes/002/experiments/revision/run.py', b'print("original author")\n')
-    snapshot = legacy / 'project/nodes/002/work/lineage/calls/one'
-    script = raw('project/nodes/002/work/lineage/calls/one/source.py', b'print("original author")\n')
-    raw('project/nodes/002/work/lineage/calls/one/inputs/run.py', b'print("original author")\n')
+    snapshot = legacy / 'host-runtime/experiment-control/002/records/calls/one'
+    script = raw('host-runtime/experiment-control/002/records/calls/one/source.py', b'print("original author")\n')
+    raw('host-runtime/experiment-control/002/records/calls/one/inputs/run.py', b'print("original author")\n')
     prepared = dict(local_path=script['path'], size_bytes=script['size_bytes'])
     view = dict(job=job_ref, native_intent=intent, configuration=configuration, prepared=prepared,
         files=[dict(name='run.py', origin=dict(kind='author', step=2))])
@@ -331,12 +331,12 @@ def test_portable_legacy_local_inputs_use_exact_work_lineage_namespace(tmp_path,
         snapshot_files=[dict(authored, name='run.py')], input_sources=dict(contract=contract, view=view),
         config_ref=dict(path=str(legacy/configuration['path'])),
         config_record={key: value for key, value in config.items() if key != 'execution_interface'})
-    identity = dict(goal_id='legacy-local-source', settings_ref=dict(path=str(legacy/settings['path'])))
+    identity = dict(goal_id='portable-local-source', settings_ref=dict(path=str(legacy/settings['path'])))
     local = originals.NodeSource(identity, 2, str(legacy), legacy)
     closure = fork_sources._Closure()
     for path in paths:
         closure.add(local, path.relative_to(legacy).as_posix())
-    child = tmp_path / 'legacy-local-reader'
+    child = tmp_path / 'portable-local-reader'
     _copy_closure(root, closure, child)
     shutil.rmtree(legacy)
     owner = originals.for_origin(child, identity, step=2)
@@ -345,6 +345,6 @@ def test_portable_legacy_local_inputs_use_exact_work_lineage_namespace(tmp_path,
     monkeypatch.setattr(inputs.experiment_client, 'record_directory', unexpected_live_lookup)
     assert inputs.validate_local_input_sources(child, job, accepted, source=owner) == []
     wrong = copy.deepcopy(accepted)
-    wrong['cwd'] = str(legacy / 'host-runtime/experiment-control/002/records/calls/one/inputs')
+    wrong['cwd'] = str(legacy / 'project/nodes/002/work/lineage/calls/one/inputs')
     with pytest.raises(q.IntegrityError, match='snapshot inventory'):
         inputs.validate_local_input_sources(child, job, wrong, source=owner)

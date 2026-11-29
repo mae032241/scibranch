@@ -411,8 +411,10 @@ def test_formal_request_uses_supplied_original_owner(tmp_path, monkeypatch, stor
         owner = originals.NodeSource(origin, 3, str(root), root)
         path = root/relative
     else:
+        import hashlib
         entry = dict(origin_identity=origin, path=relative, size_bytes=len(raw),
-            storage_path='inherited/original/'+relative, visibility='host_proof')
+            storage_path='inherited/original/'+relative, visibility='host_proof',
+            content_sha256=hashlib.sha256(raw).hexdigest())
         origins = {identity['goal_id']: dict(identity=identity, original_root=(
             '/child' if identity == owner_origin and storage == 'nested' else str(root)))
             for identity in (origin, owner_origin)}

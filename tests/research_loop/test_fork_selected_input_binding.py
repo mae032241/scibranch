@@ -22,10 +22,13 @@ def selected_page(tmp_path):
     store = tmp_path / 'child' / originals.FORK_DIRECTORY
 
     def entry(relative, visibility):
-        return dict(origin_identity=identity, path=relative,
+        row = dict(origin_identity=identity, path=relative,
             size_bytes=(root / relative).stat().st_size, mode=0o400,
             storage_path=f'inherited/{originals.identity_key(identity)}/{relative}',
             visibility=visibility)
+        if originals.requires_host_proof_digest(row):
+            row['content_sha256'] = originals._content_digest(root / relative)
+        return row
 
     control = entry(job_path, 'host_proof')
     archive_io.copy_original(root / job_path, store / control['storage_path'], dict(control, kind='file'))

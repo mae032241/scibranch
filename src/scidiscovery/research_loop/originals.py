@@ -58,17 +58,6 @@ def _valid_content_sha256(value):
         and all(character in '0123456789abcdef' for character in value))
 
 
-def _validate_host_proof_digest_version(manifest):
-    if not isinstance(manifest, dict):
-        raise ValueError('Unsupported fork source manifest')
-    if 'host_proof_digest_version' not in manifest:
-        return 1
-    version = manifest['host_proof_digest_version']
-    if type(version) is int and version == 2:
-        return 2
-    raise ValueError('Unsupported fork source manifest')
-
-
 def _manifest(root):
     from . import handoff_state
     state=handoff_state.current(root)
@@ -79,9 +68,10 @@ def _manifest(root):
     if not path.exists():
         return None
     value = _json(path)
-    if not isinstance(value, dict) or value.get('version') != 2 or value.get('kind') != 'scientific_fork':
+    if (not isinstance(value, dict) or value.get('version') != 2
+            or value.get('kind') != 'scientific_fork'
+            or 'host_proof_digest_version' in value):
         raise ValueError('Unsupported fork source manifest')
-    _validate_host_proof_digest_version(value)
     if state is not None:
         # Publication closes this binding for the controller scope. Absence is
         # never cached: a new fork can still publish its manifest in this scope.
@@ -98,29 +88,22 @@ class SourceSnapshot:
     origins: dict
     native_records: dict
     prefix_entries: tuple = ()
-    host_proof_digest_version: int = 1
-    requires_host_proof_digests: bool = True
 
 
 def _snapshot(manifest):
-    digest_version = _validate_host_proof_digest_version(manifest)
+    if not isinstance(manifest, dict) or 'host_proof_digest_version' in manifest:
+        raise ValueError('Unsupported fork source manifest')
     raw_entries = manifest['entries']
     index = _entry_index(raw_entries)
-    required_entries = [entry for entry in raw_entries if requires_host_proof_digest(entry)]
-    present = ['content_sha256' in entry for entry in required_entries]
-    if digest_version == 2:
-        if any('content_sha256' not in entry or not _valid_content_sha256(entry['content_sha256'])
-                for entry in required_entries):
-            raise ValueError('Fork manifest host proof lost its content digest')
-    elif any(present) and not all(present):
-        raise ValueError('Fork manifest host proof lost its content digest')
     for entry in raw_entries:
-        if 'content_sha256' in entry and not _valid_content_sha256(entry['content_sha256']):
+        if requires_host_proof_digest(entry):
+            if 'content_sha256' not in entry or not _valid_content_sha256(entry['content_sha256']):
+                raise ValueError('Fork manifest host proof lost its content digest')
+        elif 'content_sha256' in entry and not _valid_content_sha256(entry['content_sha256']):
             raise ValueError('Retained control content identity is malformed')
-    requires_digests = digest_version >= 2 or (bool(required_entries) and all(present))
     entries = tuple(row for row in raw_entries if row.get('visibility') != 'private_snapshot')
     return SourceSnapshot(entries, index, manifest['origins'], manifest.get('native_records', {}),
-        tuple(manifest.get('prefix_entries', ())), digest_version, requires_digests)
+        tuple(manifest.get('prefix_entries', ())))
 
 
 def _entry_index(entries):

@@ -1159,7 +1159,6 @@ def copy_source(plan, target_store):
     manifest = {key: copy.deepcopy(value) for key, value in plan.items()
         if key not in SOURCE_LOCATORS and key != 'entries'}
     manifest['entries'] = entries
-    manifest['host_proof_digest_version'] = 2
     files.durable_json(target_store / 'origins.json', manifest['origins'])
     files.durable_json(target_store / 'bootstrap.json', manifest['bootstrap'])
     files.durable_json(target_store / 'manifest.json', manifest)
@@ -1172,12 +1171,10 @@ def validate_manifest(child_root, *, full=False):
 
 
 def _validate_manifest(store, manifest, *, full=False):
-    if not isinstance(manifest, dict) or manifest.get('version') != 2 or manifest.get('kind') != 'scientific_fork':
+    if (not isinstance(manifest, dict) or manifest.get('version') != 2
+            or manifest.get('kind') != 'scientific_fork'
+            or 'host_proof_digest_version' in manifest):
         raise ValueError('Fork manifest identity changed')
-    try:
-        o._validate_host_proof_digest_version(manifest)
-    except ValueError as error:
-        raise ValueError('Fork manifest identity changed') from error
     if len(manifest['entries']) > MAX_ENTRIES or sum(row['size_bytes'] for row in manifest['entries']
             if row['visibility'] not in {'scientific_input', 'historical_science'}) > MAX_BYTES:
         raise ValueError('Fork source closure exceeds its finite bounds')

@@ -373,9 +373,9 @@ def _prepare(plan, request, transaction, *, _on_created=None):
     stage = transaction / 'child'
     final = Path(request['child_root'])
     _project_targets(plan['selected_settings'],transaction,stage,final)
-    _source_call(fork_sources.copy_source, plan, source_store)
+    manifest = _source_call(fork_sources.copy_source, plan, source_store)
     document = research_config.to_document(Path(request['parent_root']), plan['selected_settings'])
-    snapshot = originals._snapshot(plan)
+    snapshot = originals._snapshot(manifest)
     breadth_ref=plan['cut']['history']['breadth_snapshot']
     breadth_owner=originals._snapshot_source(source_store,snapshot,breadth_ref['origin_identity'],request['step'])
     breadth_seed=c.read(_source_call(originals.resolve_ref,breadth_owner,breadth_ref))

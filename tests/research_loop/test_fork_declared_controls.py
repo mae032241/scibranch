@@ -199,11 +199,15 @@ def test_tcad_dispatch_envelope_survives_parent_deletion_opaquely(tcad_dispatch_
     assert fork_sources._key(source.origin_identity,science_path,science_entry) not in closure.paths
     store=tmp_path/'retained'/originals.FORK_DIRECTORY
     # Archival unit custody only: this is not child publication or admission.
+    entries={key:dict(item) for key,item in closure.entries.items()}
     for key,path in closure.paths.items():
-        item=closure.entries[key]
-        archive_io.copy_original(Path(path),store/item['storage_path'],dict(item,kind='file'))
+        item=entries[key]
+        target=store/item['storage_path']
+        archive_io.copy_original(Path(path),target,dict(item,kind='file'))
+        if originals.requires_host_proof_digest(item):
+            item['content_sha256']=originals._content_digest(target)
     frozen=originals._snapshot_source(store,originals._snapshot(dict(
-        entries=list(closure.entries.values()),origins=closure.origins)),source.origin_identity,6)
+        entries=list(entries.values()),origins=closure.origins)),source.origin_identity,6)
     assert all(path.read_bytes()==raw for path,raw in row['originals'].items())
     assert e.proof(row['science'])==row['scientific']
     assert row['foreign'].read_bytes()==b'never follow envelope JSON'

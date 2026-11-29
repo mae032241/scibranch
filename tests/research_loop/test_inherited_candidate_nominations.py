@@ -162,7 +162,8 @@ def test_nested_frozen_cut_preserves_equal_custom_candidate_ids_from_two_origins
         stored='inherited/'+origin+'/'+path
         c.write(storage/stored,value)
         entries.append(dict(origin_identity=identities[origin],path=path,storage_path=stored,
-            size_bytes=(storage/stored).stat().st_size,visibility='host_proof'))
+            size_bytes=(storage/stored).stat().st_size,visibility='host_proof',
+            content_sha256=originals._content_digest(storage/stored)))
     for step,origin in enumerate(('A','B'),1):
         event_path=f'host-history/scientific-events/{step:03d}.json'
         row=dict(first_step=step,origin_identity=identities[origin],observation=dict(id='run-1'),

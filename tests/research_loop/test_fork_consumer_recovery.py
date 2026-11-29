@@ -216,11 +216,14 @@ def test_inherited_git_observer_uses_copied_controls_and_keeps_science_stat_chec
     managed=history._observe_managed_calls(root,job,call_ids=[call])[0]
     source=originals.node(root,job['step']);closure=fork_sources._Closure()
     closure.task(source,selected=True,job=saved_job);closure.call(source,managed)
-    entries=list(closure.entries.values());store=tmp_path/'reader-child'/originals.FORK_DIRECTORY
+    entries=[dict(item) for item in closure.entries.values()];store=tmp_path/'reader-child'/originals.FORK_DIRECTORY
     for entry in entries:
         if entry['visibility'] in {'host_proof','effect_only'}:
             key=f'{originals.identity_key(entry["origin_identity"])}:{entry["path"]}'
-            archive_io.copy_original(closure.paths[key],store/entry['storage_path'],dict(entry,kind='file'))
+            target=store/entry['storage_path']
+            archive_io.copy_original(closure.paths[key],target,dict(entry,kind='file'))
+            if originals.requires_host_proof_digest(entry):
+                entry['content_sha256']=originals._content_digest(target)
     snapshot=originals._snapshot(dict(entries=entries,origins=closure.origins,native_records=closure.records))
     inherited=originals._snapshot_source(store,snapshot,source.origin_identity,job['step'])
     science=[row['output'],row['directory']/'stdout.raw',row['directory']/'stderr.raw']
