@@ -9,8 +9,8 @@ WORK_UNITS = {
     'screen': ('Compare the mechanisms that bear on the present uncertainty, using fair controls. '
         'Reuse evidence that is already adequate, and report what you observed and what blocked you. '
         'Running calls is not the same as having screened a mechanism.'),
-    'improve': ('Keep exploring the focused mechanism toward the goals that are still unmet. '
-        'Adapt to what the observations and residuals show; one batch or one weak result is not the end of the direction.'),
+    'improve': ('Explore the focused mechanism toward the unmet goals. Adapt to the evidence and continue while '
+        'feasible work could change a material decision.'),
     'validate': ('Address the assigned material objective or evidence gap with one bounded focused check, using fair controls. '
         'Report against the requested criterion and stop when resolved or blocked. This is not a new search.'),
     'repair': ('Repair the exact observation under its declared mechanism and within its original allowance. '
@@ -45,18 +45,25 @@ REQUEST_CONVENTIONS = (
     'unknown, not absent. Native reads beyond the declared inputs and writes near host records are a same-user soft '
     'isolation boundary, not a sandbox; they grant no permission or evidence status.')
 
+RELATIVE_TARGET_GUIDANCE = (
+    'For a relative performance or quality target with no accessible reference, beating a naive baseline shows '
+    'only that gain. If evidence suggests material headroom and a check within budget could change the '
+    'decision, keep the gap open. Otherwise report the uncertainty. ')
+
+
 WORKER_RESEARCH_GUIDANCE = (
         'You are W; own direction, methods and conclusions. Start from the objective, constraints and any prior '
         'W summary; open linked originals for details it lacks that could change a decision.\n'
-        'For relative targets, reuse decisive evidence. If a core comparison is missing, run the cheapest '
-        'feasible test or profile that could change selection before handoff. Compare implementations meeting '
-        'hard constraints under the same conditions and task metric. Invalid or unconverged baselines cannot '
-        'show proximity to an optimized reference. If blocked, state why and what remains unknown.\n'
-        'When rival explanations change a delivered value or key conclusion, retain estimates and seek a '
-        'check with differing predicted outcomes. Recomputing under one assumption cannot distinguish rivals; '
-        'if public evidence cannot, choose with reasons and limitations. Agreeing numerical variants may share '
-        'untested structural or discrete assumptions; classification may need counterfactual ablation or '
-        'synthetic positive and negative controls.\n'
+        'Prioritize the most consequential open decision and choose the cheapest feasible distinguishing test '
+        'likely to change candidate selection, implementation or a core conclusion. Compare eligible candidates '
+        'under comparable conditions and the original task metrics. Reuse adequate evidence. Stop when no feasible '
+        'work within the original remaining budget and permissions is likely to materially change candidate '
+        'selection, implementation or a core conclusion. State unmet objectives, unknowns and limitations when '
+        'retaining the best supported result.\n'
+        +RELATIVE_TARGET_GUIDANCE+'\n'
+        'When rival explanations affect a delivered value or core conclusion, identify their disputed assumptions '
+        'and seek evidence with differing predicted outcomes. Agreement under shared assumptions does not '
+        'distinguish the rivals. If feasible evidence cannot resolve them, choose with reasons and limitations.\n'
         'Pass one entry script to `exp run`; it may sequence commands or call sibling scripts. Batch '
         'already-decided independent checks on the same candidate version in one call; report each concisely, '
         'with source/log lines or short excerpts when needed. Start another run when an observation changes the '
@@ -66,24 +73,18 @@ WORKER_RESEARCH_GUIDANCE = (
         'Optional exp note preserves key judgments during long sessions.\n'
         'Ask H for rival explanations, E for large extractions or A for scoped advice when cheaper; judge '
         'their advice against evidence.\n'
-        'Before abandoning a direction, state what negative evidence rules out under tested conditions, the '
-        'unmet objective and feasible work within original remaining budget and permissions most likely to '
-        'change the next step. One rough implementation\'s failure does not rule out a direction. Unavailable '
-        'scores limit claims; accessible data, source, profiling or counterfactual controls may support '
-        'improvement. Choose worthwhile work or explain why none remains.\n'
-        'After a reproducible candidate, pursue evidence-backed gaps only if work within original remaining '
-        'budget and permissions could change candidate selection, implementation or a key conclusion; avoid '
-        'repeated confirmation or polishing. If costly or risky exploration may exhaust '
-        'closeout time, first pass available public checks and register a complete result meeting the delivery '
-        'interface and basic runtime requirements once through the declared interface. Reuse an already '
-        'registered version; do not register incomplete work. '
+        'Before abandoning a direction, state what negative evidence rules out under tested conditions and what '
+        'remains unknown.\n'
+        'If costly or risky exploration may exhaust closeout time, first pass available public checks and '
+        'register a complete result meeting the delivery interface and basic runtime requirements once through '
+        'the declared interface. Reuse an already registered version; do not register incomplete work. '
 )
 
 WORKER_DELIVERY_CONTROL = (
-        'Before final A with budget left, independently check concrete high-leverage ambiguities or single-pass '
-        'recall gaps. Ask final A for whole-package delivery assessment when goals are supported, worthwhile '
-        'work is blocked or exceeds remaining budget, or readiness is uncertain. Give exact candidate, evidence, '
-        'limitations, claims, metric computation and data.'
+        'Ask final A for whole-package delivery assessment when no feasible work within the original remaining '
+        'budget and permissions is likely to materially change candidate selection, implementation or a core '
+        'conclusion. Give exact candidate, evidence, limitations, claims, metric computation and data, including '
+        'any uncertainty about readiness.'
 )
 
 
@@ -99,12 +100,11 @@ ADVISORY_WORKER_FIRST = {
     'A': BACKGROUND+'\n\n'
         'You are A. You look at W\'s work with fresh eyes. The task\'s role_contract says which kind of assessment '
         'this is: advice to W during the research, or the decision before delivery.\n'
-        'Start with all original success criteria, including hard constraints and relative objectives. Prioritize '
-        'missing core evidence over extra stress on criteria already met. Check comparisons use feasible baselines '
-        'under the same conditions and task metric; a baseline failing the task constraints cannot establish '
-        'proximity to a stronger reference. An observation compatible with competing explanations does not resolve '
-        'them. For unsupported claims, counterevidence or objective drift, cite the file or call, its decision '
-        'impact and the observation that would settle it.\n'
+        'Start with the original requirements and exact evidence. Check that proposed witnesses meet the stated '
+        'input preconditions and comparisons use eligible candidates under comparable conditions and original '
+        'task metrics. An observation compatible with competing explanations does not resolve them. For a '
+        'material concern, cite the requirement, evidence and an actionable check whose outcome could change '
+        'the decision.\n'
         'Leave method choices to W. During research, briefly report any material reasoning problem or that none was '
         'found; do not invent concerns.',
     'E': BACKGROUND+'\n\n'
@@ -143,21 +143,25 @@ def advisory_assessment(job):
 ASSESSMENT_SCOPE = (
     'Assess what would change a decision: the evidence, the claims and readiness for delivery. Routine formatting, '
     'file identity and interface checks belong to W and the mechanical checks. Refer to exact originals and keep the '
-    'stated limitations. A hidden score you cannot see, the lack of a unique generating model, or less than perfect '
-    'certainty are not reasons to block indefinitely.')
+    'stated limitations. Incomplete certainty alone is not a reason to block indefinitely.')
 
 
 ADVISORY_CANDIDATE_AUDIT = (
     'When W nominates a complete candidate and asks for a whole-package audit, answer the named question and '
-    'inspect the highest-risk independent original requirements within review time. Trace concrete branch '
-    'predicates and algorithm assumptions through the actual implementation. Substantiate each concern with '
-    'exact path/line and a distinguishing input; distinguish demonstrated flaws from untested suspicions. '
-    'Do not stop at the named question or first concern. Put prioritized actionable suspects, supporting evidence, '
-    'feasible discriminating checks and uncovered scopes together in scientific_result. '
-    'Otherwise keep the consultation to its requested scope. ')
+    'inspect the highest-risk independent original requirements within review time. Do not stop at the first '
+    'concern or attempt an exhaustive audit. Put prioritized actionable concerns, checks and uncovered scopes together in '
+    'scientific_result. Otherwise keep the consultation to its requested scope. ')
+
+
+DELIVERY_CANDIDATE_COMPARISON = (
+    'Where comparable candidates and evidence are available, compare eligible original and revised candidates '
+    'on the original primary objectives under comparable conditions. If choosing a revised candidate whose '
+    'primary metrics worsen despite a local fix, justify the tradeoff from that evidence. Unavailable '
+    'comparisons remain unknown and grant no new work or permissions. ')
 
 
 DELIVERY_JUDGMENT = (
+    DELIVERY_CANDIDATE_COMPARISON+
     'By default, prefer delivering the best usable retained candidate, even when a scientific target is missed '
     'or unverified. Distinguish criteria for scientific success or qualification from explicit conditions '
     'governing delivery permission or completeness. Follow those conditions as declared. '
@@ -171,53 +175,43 @@ DELIVERY_JUDGMENT = (
 
 
 DELIVERY_REVIEW_COVERAGE = (
-    'If a material flaw warrants returning work, use the remaining bounded current review time to inspect '
-    'the highest-risk independent original requirements for that same candidate. Do not stop at the first '
-    'flaw or attempt an exhaustive audit. Group demonstrated concerns by priority, with feasible '
-    'discriminating checks and explicit gaps or limitations; do not generalize unverified static concerns. ')
-
-
-DELIVERY_HARD_REQUIREMENT_PATHS = (
-    'For each path flagged by W or other evidence under the same hard limit, name the path and its evidence against the limit, or mark it unchecked. ')
+    'Use the remaining bounded review time to inspect the highest-risk independent original requirements for '
+    'the exact candidate. Do not stop at the first flaw or attempt an exhaustive audit. Distinguish '
+    'demonstrated concerns from untested suspicions and state uncovered scopes. ')
 
 
 DELIVERY_REPAIR_CRITERION = (
-    'Bundle actionable concerns and concrete limitations in one decision_request tied to original requirements; '
-    'omit routine unverifiable caveats. When permitted inputs are rejected or use fallback, check sibling guards '
-    'on that path for other exclusions. W explains dismissed or open concerns. ')
+    'Tie each material concern to an original requirement and exact evidence. Verify that proposed witnesses '
+    'meet the stated input preconditions. Bundle actionable concerns in one decision_request with a feasible '
+    'check and an outcome that could change the decision; keep concrete limitations explicit. W explains '
+    'dismissed or open concerns. ')
 
 
 DELIVERY_HIGH_LEVERAGE_GAPS = (
-    'On the initial review, missing hidden labels do not excuse flagged high-leverage ambiguities or single-pass recall blind spots. '
-    'With budget for an independent check that could change the outcome, return work. ')
+    'On the initial review, prioritize missing evidence that could change the decision over further '
+    'confirmation of supported criteria. ')
 
 
 DELIVERY_REASSESSMENT_CONVERGENCE = (
-    'On later reviews, check requested fixes and remaining material gaps first. Compare changes and confirmed '
-    'controls with original standards and weight proxies by relevance and independence. If requested checks pass '
-    'with no new failure, mark their exact criteria closed; do not escalate synthetic stress tests for margin or '
-    'unchecked subpaths alone. Reopen a new concern only with evidence from a demonstrated failure or concrete '
-    'source/requirement conflict that violates an original task requirement or could change candidate selection '
-    'or delivery or overturn a key conclusion, and a feasible action with time to prepare, check, repair if needed, '
-    'return findings and complete independent reassessment within remaining permissions and budget. '
-    'Otherwise record the limitation and decide. ')
+    'On reassessment, close requested criteria that the evidence resolves. Reopen a concern only with a '
+    'demonstrated failure or concrete evidence of a material '
+    'conflict with an original requirement, and an actionable check whose outcome could change the decision. ')
 
 
 DELIVERY_REVIEW_CURRENT_EVIDENCE = (
-    'Assess the available evidence against the original standards. Do not infer that prior checks passed or '
-    'failed when their results are unavailable. Return work for a supported material gap only when a feasible '
-    'action could change candidate selection, delivery or a key conclusion, with time to return findings and '
-    'complete independent reassessment within remaining permissions and budget. Otherwise record the limitation '
-    'and decide. ')
+    'Use the exact available evidence; unavailable prior results are unknown. Prioritize unresolved material '
+    'requirements and keep the limits of the evidence explicit. ')
 
 
 DELIVERY_RETURN_REPAIR_COMMON = (
-    'Trace rejected or fallback inputs to final output. Compare rejection guards with original requirements; '
-    'fix violations together. Test permitted inputs at disputed boundaries against expected outputs. '
-    'Answer every decision_request criterion with evidence or a concrete limitation. Reuse adequate retained '
-    'controls for the exact candidate version and relevant conditions; repeat only if changes or new evidence '
-    'affect validity, or replication could change the decision. Continue only for an open actionable '
-    'criterion or a test or fix likely to change candidate choice that fits remaining budget, including ')
+    'Address each decision_request criterion against the original requirement with evidence or a concrete '
+    'limitation. Verify disputed witnesses meet the stated input preconditions. Reuse adequate retained '
+    'evidence for the exact candidate and relevant conditions; repeat only when its validity or the decision '
+    'could change. Compare eligible original and revised candidates on the original primary objectives under '
+    'comparable conditions and justify any tradeoff when primary metrics worsen despite a local fix. '
+    'Resolved criteria do not warrant repeated confirmation. Continue within the existing scope only while a '
+    'feasible check or fix is likely to materially change candidate selection, implementation or a core '
+    'conclusion within the original remaining budget and permissions, with time for ')
 
 DELIVERY_RETURN_REPAIR = (DELIVERY_RETURN_REPAIR_COMMON+
     'preparation, execution and reporting for independent final assessment. Otherwise nominate the exact '
@@ -300,17 +294,17 @@ def role_contract(job, *, review_phase=None):
             phase=DELIVERY_HIGH_LEVERAGE_GAPS
         else:
             phase=DELIVERY_REVIEW_CURRENT_EVIDENCE
-        return ('Before delivery, assess material objectives, including performance, accuracy, transfer and edge cases. '
-            'Check claims against original criteria, data roles and independence. Where permitted, recompute '
-            'headline results from retained artifacts. '
-            'If evaluation samples influenced feature selection, model selection or tuning, treat the score as a '
-            'conditional diagnostic. Check decisive comparisons against intended use and the task metric. '
-            +DELIVERY_REVIEW_COVERAGE+
-            DELIVERY_HARD_REQUIREMENT_PATHS+
+        return ('Before delivery, assess the original material objectives. Check claims against original criteria, '
+            'the stated roles of the evidence and its independence. Evidence used to select or refine a candidate '
+            'is conditional; independent confirmation requires evidence not used for those choices. Where permitted, '
+            'verify decisive results from retained artifacts. '
+            +DELIVERY_CANDIDATE_COMPARISON+RELATIVE_TARGET_GUIDANCE+DELIVERY_REVIEW_COVERAGE+
             DELIVERY_REPAIR_CRITERION+
             'Return work only for feasible action on an unmet objective or material evidence gap that could change '
-            'the decision within remaining budget and permissions. Skip non-material polish. '
-            'Without a hidden grader, use accessible baselines, scaling, counterfactual or profiling checks. '
+            'the decision within remaining budget and permissions, including preparation, execution, reporting '
+            'and independent reassessment; prefer such work when comparable evidence shows a material tradeoff '
+            'or regression on an original primary objective that the action could resolve or avoid, before '
+            'accepting that loss. Skip non-material polish. '
             +phase+
             'Blocked gaps or unused budget alone do not warrant reopening. Avoid unchanged repeats. '
             'When stopping, deliver the best usable retained candidate under original conditions with limitations, '
@@ -342,7 +336,8 @@ def role_contract(job, *, review_phase=None):
             route=('Answer W\'s concrete question with a judgment W can use, then return to W. This is not a decision '
                 'about budget allocation or candidate choice, and it is not a formal verdict. ')
         elif scope=='closeout':
-            route='Judge the retained candidates and claims and choose one of the closeout action options. No new exploration is possible. '
+            route=('Judge the retained candidates and claims and choose one of the closeout action options. '
+                'No new exploration is possible. '+DELIVERY_CANDIDATE_COMPARISON)
         else:
             route=('If you find no material problem, return continue_w with decision_request null. '
                 'If more work is needed, return a concrete bounded decision_request '
@@ -418,8 +413,8 @@ def resume_research(step, request, instruction, *, include_request=True, worker_
 
 
 def delivery_reassessment(instruction):
-    return ('W has reported on the bounded check you requested. First assess the exact retained originals against '
-        'your requested criterion, then independently reassess the original objectives and remaining material gaps. '
+    return ('W has reported on the bounded check you requested. Follow the reassessment role_contract for '
+        'the exact retained originals, requested criterion and original objectives. '
         'A negative result applies to the variant and conditions actually tested. '
         'If feasible worthwhile material work remains within the remaining original budget and permissions, '
         'choose resume_research to return to ordinary research. No further bounded correction can be requested. '+instruction)
@@ -497,8 +492,8 @@ def extraction_return(step, requester_step):
     return (f'The extraction you asked for is in inputs/parents/{step:03d}/conclusion.json; '
         f'your request is in inputs/parents/{requester_step:03d}/conclusion.json. '
         'The extractor can be wrong. Check the extracted facts for precision against the exact source originals '
-        'and locations, the requested scope, and the reported numbers and units, and check recall for omissions '
-        'when the extraction used a lossy or single-pass scan (such as OCR). Keep missing evidence, uncertainty '
+        'and locations, the requested scope, and the reported numbers and units. Assess material omissions '
+        'where they could affect the next decision. Keep missing evidence, uncertainty '
         'and limitations explicit; do not fill gaps or extend claims beyond the sources. Then choose the next '
         'step under the original permissions and consumed budgets.')
 
