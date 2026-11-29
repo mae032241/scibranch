@@ -161,8 +161,8 @@ a bounded UTF-8 prefix before freezing, while compact views select rows and show
 revision/coverage labels from passed values without reopening original files.
 
 Protocol 34 keeps W as the research main line. `continue` resumes the same W;
-`handoff` seals and starts a new W, `revise_h` and `review` request serial H/A
-consultation returning to a new W, and `decision` requests an ordinary A assessment.
+`handoff` seals and starts a new W; `revise_h`, `review` and `extract` request serial
+H/A/E consultation returning to W, and `decision` requests pre-delivery Final A.
 These are jobs under the existing single writer, not nested same-thread calls.
 H/A consultations retain the requesting W's selected implementation inputs and
 materials; consultant `implementation_selection` does not alter control selection.
@@ -203,20 +203,22 @@ finite IO/execution windows, path/symlink safety and explicit permission remain.
 Transfers use chunked IO; this does not promise unlimited RAM or host hard isolation.
 
 H and W may register mechanisms through existing declarations. Their exact
-`source_step` and `source_role` are retained; a W declaration becomes executable
-only after a following W freezes the new catalog and passes admission; the current
-W cannot execute that declaration against its old catalog. H/A consultation is
+`source_step` and `source_role` are retained; the current W can execute its new
+active declaration after the existing preflight and admission checks. Each call
+freezes the exact declaration revision. H/A/E consultation is
 optional, without a registration prerequisite. Ordinary A consultation neither
 consumes an assessment cycle nor grants candidate recommendation or qualification.
 Ordinary A answers the W-authored high-level assessment question; an explicit W
-assessment request alone does not classify retained work as incomplete. Further
-research requires a bounded decision_request. A planning/coverage text does not
+assessment request alone does not classify retained work as incomplete. Ordinary
+A returns `continue_w` with `decision_request:null`; W decides how to respond to
+the diagnosis. A planning/coverage text does not
 change W focus, dispositions or grants, and no full inventory is mandatory.
 Mechanical identity/interface checks stay with control/W. Direction-round grouping,
 exact-call counting, A coverage and due supervision belong to the common accepted
 ledger/controller; launchers do not maintain separate counters. W can declare
-`exploration_rounds`; a scoped macro A returns `supervision_result` and may explicitly
-continue existing work without inventing a new decision request. The public research
+`exploration_rounds`; ordinary A may return the optional `supervision_result`
+marker, but control requires no redundant marker and does not fill it into the
+original answer. Explicit conflicting markers or routes still require correction. The public research
 view exposes the shared counts and due reasons. Only A decides scientific finalization
 or delivery; adapters execute its exact authorized choice and report actual outcomes.
 Formal independent review retains its neutral exact-subject contract. Protocols

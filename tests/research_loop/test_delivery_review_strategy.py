@@ -9,7 +9,7 @@ import zlib
 import pytest
 
 from scidiscovery.research_loop import (
-    accepted_budget, budget, contracts as c, controller, delivery, delivery_review, handoff_state,
+    accepted_budget, accepted_prefix, budget, contracts as c, controller, delivery, delivery_review, handoff_state,
     native, role_share, supervision,
 )
 from scidiscovery.research_loop.output_repair import OutputRepairRequired
@@ -201,6 +201,48 @@ def test_resume_research_count_survives_ordinary_w_and_caps_both_returns(tmp_pat
         finish(root,step+1,'W',list(route.parents),stage_intent='decision')
 
 
+def test_first_publication_rejects_reset_direct_parent_rework_count(tmp_path,monkeypatch):
+    root=gated_instance(tmp_path);chain(root)
+    assessor=review(root)
+    publish(root,assessor,action='resume_research',request=copy.deepcopy(REQUEST))
+    route=controller._route(root,3,'A',handoff_state.read_sealed(root,3),assessor,1,2)
+    freeze=delivery_review.freeze_state
+    def reset(job,**kwargs):
+        state=freeze(job,**kwargs)
+        assert state['resume_research_used']==1
+        return dict(state,resume_research_used=0)
+    monkeypatch.setattr(delivery_review,'freeze_state',reset)
+    before=accepted_budget.read(root)['prepared_count']
+    with pytest.raises(ValueError,match='parent lineage'):
+        c.build_job(root,4,'W',list(route.parents),instruction=route.instruction)
+    head=accepted_budget.read(root)
+    assert head['prepared_count']==before and head.row('job/004') is None
+    assert not (root/'jobs/004.json').exists()
+
+
+@pytest.mark.parametrize('known',[False,True])
+@pytest.mark.parametrize('action,used',[('resume_research',2),('continue_w',1)])
+def test_first_publication_retains_direct_source_lower_bound_even_when_lineage_unknown(known,action,used):
+    selected=delivery_review.policy(dict(rework_enabled=True,max_resume_research=3))
+    parent=dict(step=2,role='A',direct_refs=[dict(path='inputs/parents/001/conclusion.json')],
+        evidence_return=delivery_review.make('delivery_review',1,0),
+        delivery_review_state=dict(version=1,lineage_known=known,resume_research_used=1,
+            max_resume_research=3,window=dict(seconds_remaining=3600.,total_seconds=3600.,rework_seconds=900.)))
+    job=dict(step=3,role='W',direct_refs=[dict(path='inputs/parents/002/conclusion.json')])
+    sources={2:dict(job=parent,payload=dict(next_action=action))}
+    job['delivery_review_state']=delivery_review.freeze_state(job,sources=sources,selected=selected,limits=None)
+    assert job['delivery_review_state']['resume_research_used']==used
+    assert job['delivery_review_state']['lineage_known'] is known
+    delivery_review.validate_state_parent(job,sources=sources,selected=selected,first_publication=True)
+    reset=dict(job,delivery_review_state=dict(job['delivery_review_state'],resume_research_used=used-1))
+    with pytest.raises(ValueError,match='parent lineage'):
+        delivery_review.validate_state_parent(reset,sources=sources,selected=selected,first_publication=True)
+    if not known:
+        claimed=dict(job,delivery_review_state=dict(job['delivery_review_state'],lineage_known=True))
+        with pytest.raises(ValueError,match='parent lineage'):
+            delivery_review.validate_state_parent(claimed,sources=sources,selected=selected,first_publication=True)
+
+
 def test_unknown_lineage_retains_known_counter_lower_bound_without_inventing_exhaustion():
     selected=delivery_review.policy(dict(rework_enabled=True))
     ancestor=dict(step=1,role='W',research_strategy_version=3,direct_refs=[])
@@ -215,7 +257,11 @@ def test_unknown_lineage_retains_known_counter_lower_bound_without_inventing_exh
     assert job['delivery_review_state']['lineage_known'] is False
     assert job['delivery_review_state']['resume_research_used']==1
     assert delivery_review.rework_reason(job) is None
-    delivery_review.validate_state_parent(job,sources=sources,selected=selected)
+    delivery_review.validate_state_parent(job,sources=sources,selected=selected,first_publication=True)
+    with pytest.raises(ValueError,match='parent lineage'):
+        delivery_review.validate_state_parent(
+            dict(job,delivery_review_state=dict(job['delivery_review_state'],resume_research_used=0)),
+            sources=sources,selected=selected,first_publication=True)
     with pytest.raises(ValueError,match='Invalid immutable delivery review state'):
         delivery_review.validate_state_parent(
             dict(job,delivery_review_state=dict(job['delivery_review_state'],resume_research_used=-1)),
@@ -480,6 +526,9 @@ def test_one_gap_requires_request_and_final_reassessment_has_no_second_correctio
     route=controller._route(root,4,'W',handoff_state.read_sealed(root,4),correction,1,2)
     second=c.build_job(root,5,'A',list(route.parents),instruction=route.instruction,evidence_return=route.evidence_return)
     assert delivery_review.binding(second)['corrections_used']==1
+    assert 'inputs/parents/003/' not in second['instruction']
+    assert 'choose resume_research' not in second['instruction']
+    assert 'delivery_selection' in second['instruction']
     assert 'continue_w' not in c.result_schema('A',**c.response_options(second))['properties']['next_action']['enum']
     with pytest.raises(OutputRepairRequired):
         publish(root,second,action='continue_w',request=copy.deepcopy(REQUEST))
@@ -519,7 +568,8 @@ def test_handoff_cold_route_and_parent_binding_cannot_reset_correction(tmp_path)
     root=current_instance(tmp_path);chain(root)
     first=review(root);publish(root,first,request=copy.deepcopy(REQUEST))
     binding=delivery_review.make('delivery_correction',3,1)
-    job=c.build_job(root,4,'W',[1,2,3],evidence_return=binding)
+    correction=controller._route(root,3,'A',handoff_state.read_sealed(root,3),first,1,2)
+    job=c.build_job(root,4,'W',[1,2,3],instruction=correction.instruction,evidence_return=binding)
     finish(root,4,'W',[1,2,3],stage_intent='handoff')
     route=controller._route(root,4,'W',handoff_state.read_sealed(root,4),job,1,2)
     controller._save_route(root,4,route,resumed=None)
@@ -527,6 +577,16 @@ def test_handoff_cold_route_and_parent_binding_cannot_reset_correction(tmp_path)
     assert saved['route']['evidence_return']==delivery_review.make('delivery_correction',4,1)
     next_job=c.build_job(root,5,'W',list(route.parents),evidence_return=route.evidence_return,instruction=route.instruction)
     assert delivery_review.binding(next_job)['corrections_used']==1
+    assert 'A step 003' in next_job['instruction']
+    work=c.workspace(root,5)
+    assert 'inputs/parents/003/' not in next_job['instruction']
+    assert not (work/'inputs/parents/003/conclusion.json').exists()
+    # The reviewer request remains reachable in the handed-off W's public history.
+    from scidiscovery.research_loop import originals
+    key=originals.identity_key(next_job['history']['prefix']['branch'])
+    public=root/next_job['history']['prefix']['visibility_root']['path']
+    source=c.read(public/f'nodes/{key}/003/scientific-original.json')
+    assert source['decision_request']==REQUEST
     with pytest.raises(ValueError,match='allowance|scope'):
         c.build_job(root,6,'A',[1,4],evidence_return=delivery_review.make('delivery_review',4,0))
     with pytest.raises(ValueError,match='source'):
@@ -854,6 +914,19 @@ def test_input_owner_rejects_changed_scope_before_sealing(tmp_path,changed):
     with pytest.raises(ValueError,match='scope|allowance'):
         c.load_validated_input_facts(root,c.workspace(root,3),changed_job,
             base=base,policy=base,head=head)
+
+
+@pytest.mark.parametrize('key,foreign',[('current_w','current_h'),('current_h','current_w')])
+def test_assessment_current_parent_role_rejected_by_semantic_validator(tmp_path,key,foreign):
+    root=current_instance(tmp_path);chain(root);job=review(root)
+    base=c.settings(root);head=accepted_budget.read(root)
+    facts=c.load_validated_input_facts(root,c.workspace(root,3),job,base=base,policy=base,head=head)
+    sources=facts['sources']
+    members={step:accepted_prefix.member(root,accepted_prefix.for_job(job),step) for step in sources}
+    changed=copy.deepcopy(job)
+    changed['assessment_handoff'][key]=job['assessment_handoff'][foreign]
+    with pytest.raises(ValueError,match='exact W/H decision lineage'):
+        c._validate_assessment_handoff(root,changed,base=base,head=head,sources=sources,members=members)
 
 
 
@@ -1365,6 +1438,7 @@ def test_frozen_task_recovery_never_regenerates_summaries_or_role_contract(tmp_p
     monkeypatch.setattr(guidance, 'role_contract', forbidden)
     monkeypatch.setattr(native, 'role_contract', forbidden)
     monkeypatch.setattr(delivery_review, 'freeze_state', forbidden)
+    monkeypatch.setattr(delivery_review, '_lineage', forbidden)
 
     # Recovery validation, idempotent reload, and request rendering must all succeed.
     reassess_base = c.settings(reassess_root)
@@ -1480,46 +1554,42 @@ def test_frozen_task_recovery_negative_controls_still_fail_closed(tmp_path, monk
     work4 = c.workspace(root, 4)
     task4_path = work4 / 'science-task.json'
     orig_task4 = c.read(task4_path)
-    c.load_validated_input_facts(root, work4, a4, base=base, policy=policy, head=head)
+    facts=c.load_validated_input_facts(root, work4, a4, base=base, policy=policy, head=head)
+    sources=facts['sources']
+    members={step:accepted_prefix.member(root,accepted_prefix.for_job(a4),step) for step in sources}
 
-    # (b) Edited frozen bindings fail at the accepted-task seal even when the
-    # in-memory job and task carry matching foreign steps, origins or roles.
+    # Semantic validation sees already loaded facts directly, so these cases
+    # cannot pass merely because a generic accepted-task seal rejected edits.
+    c._validate_assessment_handoff(root,a4,base=base,head=head,sources=sources,members=members)
     bad_step = copy.deepcopy(a4)
-    bad_step_task = copy.deepcopy(orig_task4)
     bad_step['assessment_handoff']['reassessment']['previous_a']['step'] = 99
+    with pytest.raises(ValueError, match='exact W/H decision lineage'):
+        c._validate_assessment_handoff(root,bad_step,base=base,head=head,sources=sources,members=members)
+
+    bad_origin = copy.deepcopy(a4)
+    bad_origin['assessment_handoff']['reassessment']['previous_a']['original'] = (
+        'inputs/history/nodes/foreign-instance/002/science.json')
+    with pytest.raises(ValueError, match='exact W/H decision lineage'):
+        c._validate_assessment_handoff(root,bad_origin,base=base,head=head,sources=sources,members=members)
+
+    bad_role = copy.deepcopy(a4)
+    w3_original = a4['assessment_handoff']['reassessment']['previous_a']['original'].replace('/002/', '/003/')
+    bad_role['assessment_handoff']['reassessment']['previous_a']['step'] = 3
+    bad_role['assessment_handoff']['reassessment']['previous_a']['original'] = w3_original
+    with pytest.raises(ValueError, match='exact W/H decision lineage'):
+        c._validate_assessment_handoff(root,bad_role,base=base,head=head,sources=sources,members=members)
+
+    bad_parent = copy.deepcopy(a4)
+    bad_parent['direct_refs'] = [dict(path='inputs/parents/099/conclusion.json', size_bytes=1)]
+    with pytest.raises(ValueError, match='exact W/H decision lineage'):
+        c._validate_assessment_handoff(root,bad_parent,base=base,head=head,sources=sources,members=members)
+
+    # Preserve an independent proof that edits to the persisted task are sealed.
+    bad_step_task = copy.deepcopy(orig_task4)
     bad_step_task['assessment_handoff']['reassessment']['previous_a']['step'] = 99
     c.write(task4_path, bad_step_task)
     with pytest.raises(ValueError, match='Accepted scientific task seal changed'):
         c.load_validated_input_facts(root, work4, bad_step, base=base, policy=policy, head=head)
-
-    bad_origin = copy.deepcopy(a4)
-    bad_origin_task = copy.deepcopy(orig_task4)
-    bad_origin['assessment_handoff']['reassessment']['previous_a']['original'] = (
-        'inputs/history/nodes/foreign-instance/002/science.json')
-    bad_origin_task['assessment_handoff']['reassessment']['previous_a']['original'] = (
-        'inputs/history/nodes/foreign-instance/002/science.json')
-    c.write(task4_path, bad_origin_task)
-    with pytest.raises(ValueError, match='Accepted scientific task seal changed'):
-        c.load_validated_input_facts(root, work4, bad_origin, base=base, policy=policy, head=head)
-
-    bad_role = copy.deepcopy(a4)
-    bad_role_task = copy.deepcopy(orig_task4)
-    w1_original = a4['assessment_handoff']['reassessment']['previous_a']['original'].replace('/002/', '/001/')
-    bad_role['assessment_handoff']['reassessment']['previous_a']['step'] = 1
-    bad_role['assessment_handoff']['reassessment']['previous_a']['original'] = w1_original
-    bad_role_task['assessment_handoff']['reassessment']['previous_a']['step'] = 1
-    bad_role_task['assessment_handoff']['reassessment']['previous_a']['original'] = w1_original
-    c.write(task4_path, bad_role_task)
-    with pytest.raises(ValueError, match='Accepted scientific task seal changed'):
-        c.load_validated_input_facts(root, work4, bad_role, base=base, policy=policy, head=head)
-
-    bad_parent = copy.deepcopy(a4)
-    bad_parent_task = copy.deepcopy(orig_task4)
-    bad_parent['direct_refs'] = [dict(path='inputs/parents/099/conclusion.json', size_bytes=1)]
-    bad_parent_task['parents'][0]['conclusion'] = 'inputs/parents/099/conclusion.json'
-    c.write(task4_path, bad_parent_task)
-    with pytest.raises(ValueError, match='Accepted scientific task seal changed'):
-        c.load_validated_input_facts(root, work4, bad_parent, base=base, policy=policy, head=head)
 
     c.write(task4_path, orig_task4)
 

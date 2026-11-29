@@ -26,7 +26,7 @@ def policy(value=None):
     return selected
 
 
-def _lineage(job, sources, *, gap_rework=False):
+def _lineage(job, sources):
     """Retain verifiable bounds from exact direct sources produced by the owner."""
     if job['step'] == 1:
         return dict(lineage_known=True, resume_research_used=0)
@@ -49,7 +49,7 @@ def _lineage(job, sources, *, gap_rework=False):
             used += 1
         if observed is not None or returned:
             known.append(used)
-            gap_parent = (gap_rework and job['role'] == 'W' and number == latest_parent
+            gap_parent = (job['role'] == 'W' and number == latest_parent
                 and (gap_resumed
                     or scope(original) == 'delivery_review'
                     and facts['payload'].get('next_action') in {'resume_research', 'continue_w'}))
@@ -62,7 +62,6 @@ def _lineage(job, sources, *, gap_rework=False):
 
 def freeze_state(job, *, sources, selected, limits):
     """Freeze counter lineage and the research balance, excluding FINAL time."""
-    from . import continuation
     selected = policy(selected)
     parent_steps = [int(ref['path'].split('/')[2]) for ref in job.get('direct_refs', [])]
     latest_parent = max(parent_steps, default=job['step'] - 1)
@@ -71,10 +70,7 @@ def freeze_state(job, *, sources, selected, limits):
         and scope(source['job']) == 'delivery_review'
         and source['payload'].get('next_action') in {'resume_research', 'continue_w'}
         and 'window' in source['job'].get('delivery_review_state', {}))
-    gap_parent = (job['role'] == 'W' and source is not None
-        and latest_parent != job['step'] - 1
-        and (rework_parent or continuation.is_gap_resumed(job)))
-    state = dict(version=1, **_lineage(job, sources, gap_rework=gap_parent),
+    state = dict(version=1, **_lineage(job, sources),
         max_resume_research=selected['max_resume_research'])
     if scope(job) == 'delivery_review':
         total = limits['max_seconds']
@@ -116,8 +112,8 @@ def validate_state(job):
     return state
 
 
-def validate_state_parent(job, *, sources, selected):
-    """Validate immutable frozen delivery review state against policy without re-deriving lineage."""
+def validate_state_parent(job, *, sources, selected, first_publication=False):
+    """Check policy and direct-source bounds without replaying ancestor history."""
     state = validate_state(job)
     if state is None:
         if selected is not None and selected.get('rework_enabled') is True:
@@ -128,6 +124,11 @@ def validate_state_parent(job, *, sources, selected):
     expected_policy = policy(selected)
     if state['max_resume_research'] != expected_policy['max_resume_research']:
         raise ValueError('Delivery review state changed its exact parent lineage or policy')
+    if first_publication:
+        direct = _lineage(job, sources)
+        if (state['resume_research_used'] < direct['resume_research_used']
+                or state['lineage_known'] and not direct['lineage_known']):
+            raise ValueError('Delivery review state changed its exact parent lineage or policy')
     if scope(job) == 'delivery_review':
         window = state['window']
         expected_rework = max(expected_policy['min_rework_seconds'],

@@ -159,16 +159,18 @@ def _lock(stack, path):
 
 
 def _managed_roots(root, *, head):
+    steps = head.job_steps()
+    accepted_nodes = {f'{step:03d}' for step in steps}
     for node in sorted((root / 'project/nodes').glob('*')):
         path = node / 'work/lineage'
         if path.exists():
             files.check_path(path)
-            if not path.is_dir() or not node.name.isdecimal():
+            if not path.is_dir() or node.name not in accepted_nodes:
                 raise files.ArchiveError('Unknown managed records namespace')
             yield path
     from . import experiment_client
     expected = {experiment_client._record_directory_from_facts(root, step, None)
-        for step in head.job_steps()}
+        for step in steps}
     for path in sorted((root / 'host-runtime/experiment-control').glob('*/records')):
         files.check_path(path)
         if not path.is_dir() or path not in expected:
@@ -244,17 +246,24 @@ def _dead(identity, binding):
         raise files.ArchiveError('An original process is still active')
 
 
+def canonical_native_attempt(relative):
+    parts = relative.parts
+    if len(parts) != 1 and not (len(parts) == 3 and parts[1] == 'continuations'):
+        return False
+    return all(name.isascii() and name.isdecimal() and int(name) > 0 and name == f'{int(name):03d}'
+        for name in parts[::2])
+
+
 def _quiescent(root, *, head):
     """Only retained original facts; no plugin factory, query, snapshot or grant."""
-    from . import budget, contracts as c, experiments as e, experiment_client
+    from . import budget, contracts as c, experiments as e, experiment_client, submission_ledger
     for name in ('runner-process.json', 'native-process.json', 'watchdog-process.json'):
         for path in (root / 'native-evidence').glob('*/**/' + name):
             if not path.with_name('native-intent.json').exists():
                 raise files.ArchiveError('Native writer has no accepted intent original')
     for path in sorted((root / 'native-evidence').glob('*/**/native-intent.json')):
         record = path.parent; relative = record.relative_to(root / 'native-evidence')
-        if (len(relative.parts) not in (1, 3) or not relative.parts[0].isdecimal()
-                or len(relative.parts) == 3 and (relative.parts[1] != 'continuations' or not relative.parts[2].isdecimal())):
+        if not canonical_native_attempt(relative):
             raise files.ArchiveError('Unrecognized native attempt owner')
         job = root / 'jobs' / (relative.parts[0] + '.json')
         accepted_job = head.row(f'job/{int(relative.parts[0]):03d}')
@@ -278,6 +287,7 @@ def _quiescent(root, *, head):
         if cleanup.exists() and _read(cleanup).get('status') != 'observed_group_cleaned':
             raise files.ArchiveError('Native watchdog retained unknown cleanup')
     managed_roots = tuple(_managed_roots(root, head=head))
+    terminal_calls = set()
     for records in managed_roots:
         snapshot = next(records.glob('.prepared-*'), None)
         if snapshot is not None:
@@ -312,6 +322,18 @@ def _quiescent(root, *, head):
                 result = _read(call / 'engineering-check.outcome.json')
                 if result.get('intent_ref') != c.record_ref(replay) or result.get('result', {}).get('cleanup_confirmed') is not True:
                     raise files.ArchiveError('Engineering replay has unconfirmed cleanup')
+            scope = accepted.get('scope')
+            if isinstance(scope, dict) and type(scope.get('step')) is int:
+                terminal_calls.add((scope['step'], call / 'accepted.json'))
+    # A provider effect may precede accepted.json. Native transport cleanup
+    # cannot prove that this separately bound original external call stopped.
+    ledger = submission_ledger.SubmissionLedger(submission_ledger.ledger_path(root))
+    for step, call_id in ledger.unresolved_fork_runs():
+        if not e.ID.fullmatch(call_id) or call_id in {'.', '..'}:
+            raise files.ArchiveError('Invalid original submission binding')
+        accepted = experiment_client._record_directory_from_facts(root, step, None) / 'calls' / call_id / 'accepted.json'
+        if (step, accepted) not in terminal_calls:
+            raise files.ArchiveError('Bound original submission has no verified terminal or permanent retirement original')
     for path in (root / 'execution-authority/calls').glob('*/prepare-intent.json'):
         allocation = _read(path.with_name('allocation.json'))
         step = allocation['binding']['scope']['step']

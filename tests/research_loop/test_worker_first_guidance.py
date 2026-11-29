@@ -658,7 +658,8 @@ def test_worker_delivery_owner_keeps_background_review_and_exact_repair_criteria
     for render in (guidance.resume_research,guidance.delivery_correction):
         text=render(2,request,'Preserve retained evidence.',worker_delivery_owner=True)
         assert 'final A' not in text
-        assert 'inputs/parents/002/conclusion.json' in text
+        source = 'A step 002' if render is guidance.delivery_correction else 'inputs/parents/002/conclusion.json'
+        assert source in text
         assert request['question'] in text and request['change_criterion'] in text
         assert 'final A' in render(2,request,'Preserve retained evidence.')
     advice=dict(relation='consultation_advice',next_action='resume_research')

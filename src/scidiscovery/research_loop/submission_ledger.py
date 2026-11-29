@@ -196,29 +196,29 @@ def _check_ledger_files(path: Path, *, must_exist: bool = False) -> bool:
 
 
 def _ensure_private_file_mode(path: Path, *, create: bool = False) -> None:
-    flags = (
-        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
-        if create else
-        os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
-    )
     try:
-        fd = os.open(path, flags, 0o600) if create else os.open(path, flags)
+        if create:
+            try:
+                descriptor = os.open(path,
+                    os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            except FileExistsError:
+                pass
+            else:
+                os.close(descriptor)
+        # Closing an independently opened database or SHM descriptor drops
+        # this process's POSIX locks, including locks held by SQLite. Inspect
+        # existing files without opening another descriptor for their inode.
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise IntegrityError('Submission ledger must be an ordinary regular file')
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            os.chmod(path, 0o600, follow_symlinks=False)
     except FileNotFoundError:
         if not create:
             return
         raise IntegrityError('Submission ledger file permissions could not be verified') from None
     except OSError as error:
         raise IntegrityError('Submission ledger file permissions could not be verified') from error
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise IntegrityError('Submission ledger must be an ordinary regular file')
-        if stat.S_IMODE(info.st_mode) != 0o600:
-            os.fchmod(fd, 0o600)
-    except OSError as error:
-        raise IntegrityError('Submission ledger file permissions could not be verified') from error
-    finally:
-        os.close(fd)
 
 
 def _ensure_private_ledger_modes(path: Path) -> None:
@@ -811,23 +811,26 @@ class SubmissionLedger:
             return [_row_to_dict(row) for row in rows]
         return _run_read(self.path, read_only=read_only, query=query)
 
-    def unresolved_fork_runs(self, steps) -> list[tuple[int, str]]:
-        """Observe the exact fork cut under its caller's existing source guard."""
-        selected = {_validate_step(step) for step in steps}
-        if not selected:
+    def unresolved_fork_runs(self, steps=None) -> list[tuple[int, str]]:
+        """Observe bound unresolved runs under the caller's existing owner guard."""
+        selected = None if steps is None else {_validate_step(step) for step in steps}
+        if selected == set():
             return []
 
         def query(conn):
             if conn is None:
                 return []
-            rows = conn.execute(
+            statement = (
                 "SELECT step, call_id FROM submissions WHERE command = 'run' "
                 "AND state NOT IN ('completed', 'caller_error') AND call_id IS NOT NULL "
-                'AND step BETWEEN ? AND ? ORDER BY submission_seq',
-                (min(selected), max(selected)),
             )
-            return [(row['step'], _validate_str(row['call_id'], label='call_id'))
-                for row in rows if row['step'] in selected]
+            parameters = ()
+            if selected is not None:
+                statement += 'AND step BETWEEN ? AND ? '
+                parameters = (min(selected), max(selected))
+            rows = conn.execute(statement + 'ORDER BY submission_seq', parameters)
+            return [(_validate_step(row['step']), _validate_str(row['call_id'], label='call_id'))
+                for row in rows if selected is None or row['step'] in selected]
 
         return _run_read(self.path, read_only=True, strict_zero_write=True, query=query)
 

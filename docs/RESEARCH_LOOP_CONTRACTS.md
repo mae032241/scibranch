@@ -33,7 +33,7 @@ Control does not hash scientific data or outputs by default. Hashing is
 restricted to approval bindings, small control requests that require durable
 idempotency, the three prepared task records, copied `host_proof` controls in fork manifest v2 (excluding
 `settings.json`, `settings-identity.json`, and `native.jsonl`), staged `fetch`
-files verified on host-private submission-ledger recovery, and host-owned Git
+files and public `compile` client stubs verified on host-private submission-ledger recovery, and host-owned Git
 code capture. Declared project bases use ordinary Git worktree checks, without
 control reading or hashing every base file. Approval/idempotency helpers must
 not traverse scientific files, code, logs, observations, inputs, results, Skills
@@ -60,6 +60,8 @@ task publication point. It binds the exact path, size and SHA-256 of the job,
 its `science-task.json` view and its result schema. The accepted job index
 projects this binding while `job_ref` and `task_ref` retain their path-only
 format. Files left before the event are drafts and consume no prepared step.
+Accepted-budget membership uses this accepted index; incomplete job drafts do not
+enter accepted task or budget membership.
 Readers that only need preparation status use the accepted state. The owner
 opening a frozen task verifies the relevant originals. An accepted task can
 reopen after an interrupted head update. Recovery retains the original view and
@@ -102,8 +104,8 @@ Ordinary scientific responses require only summary, scientific_result and limita
 plus H/A next_action and route_reason or W stage_intent. Newly prepared ordinary W
 tasks allow an omitted summary and require a nonblank scientific_result. Views
 may use its first sentence for display. The original scientific response is
-preserved as authored. Under v3, W's `revise_h`
-and `review` also require a concrete nonblank `consultation_question`. Standard Codex requests JSON
+preserved as authored. Under v3, W's `revise_h`,
+`review` and `extract` also require a concrete nonblank `consultation_question`. Standard Codex requests JSON
 in the prompt; local validation checks required fields and the explicit control choices
 actually consumed. Output repair names the exact role, JSON path and expected
 shape, preserving unrelated scientific content. Other scientific content stays open, without nested optional-field
@@ -939,8 +941,8 @@ separately. Known process success can still require scientific repair. Unknown
 execution, missing or changed originals, ambiguity and exhausted repair allowance
 remain barriers, reported in the author's control outcome before a dependent W.
 No old screening qualification, spent opportunity or budget is transferred or
-refunded. A may use `continue_w` with a concrete evidence question and change
-criterion; W retains its focus and chooses any revision. Prior stage usage remains
+refunded. Ordinary A uses `continue_w` with `decision_request:null` to return its
+diagnosis; W chooses how to respond. Prior stage usage remains
 consumed; H/W revisions cannot reset budgets.
 Initial/grant counts remain historical observations and planning advice; they no longer gate scheduling or reserve first-screening opportunities. Exact call identity, real execution budgets, waived mechanisms and the frozen focus still govern admission. Runtime budgets and execution permissions come from operator configuration and the control ledger. H proposes revisable explanations; W owns research choices against the control allowance; A answers the requested scientific judgment. H/A resource estimates and suggested call/audit counts do not become runtime caps or H-renewal triggers. Scientific design counts, user/task requirements and actual per-call limits retain their meaning.
 
@@ -948,15 +950,15 @@ Ordinary W guidance favors incremental implementation and validation, sizing the
 
 H offers revisable scientific mechanisms and method suggestions, without making a provisional method an extra boundary against W revision. W owns experimental design, implementation, parameters and batches within the original user/task constraints, frozen dispatch/catalog, explicit focus/evidence gaps and execution permissions; A proposes necessary result validation. Ordinary A's `continue_w` returns a diagnosis; W decides whether and how to respond. Within that direction, W observes, runs experiments, compares and adjusts through a coherent exploration before independent A judgment. A single completed experiment, weak score or locally repairable issue does not require a role handoff. Existing reports and indexes carry local observations, counterevidence, unresolved combinations and questions with exact source locators, alongside reusable drivers/helpers and residuals. The next A or H checks how its previous decision actually changed the work and what the resulting evidence supports; no new report schema is required.
 
-Each next batch addresses an unresolved judgment with a discriminator and outcomes that could change the next step. W may continue, seal a handoff to a new W, or request H/A consultation as needed; a mechanism or scope change does not require A first. When ready for finite closure, W requests `decision` with explicit limitations: this requests pre-delivery Final A. Final judgment remains with independent A. Remaining token/time and suggested downstream A needs guide planning without adding quotas or reserves. Token and time targets guide current-batch closeout; the context-window policy seals the current partial result and starts a new W at its observable boundary. Actual execution limits and consumed budgets remain binding.
+Each next batch addresses an unresolved judgment with a discriminator and outcomes that could change the next step. W may continue, seal a handoff to a new W, or request H/A/E consultation as needed; a mechanism or scope change does not require A first. When ready for finite closure, W requests `decision` with explicit limitations: this requests pre-delivery Final A. Final judgment remains with independent A. Remaining token/time and suggested downstream A needs guide planning without adding quotas or reserves. Token and time targets guide current-batch closeout; the context-window policy seals the current partial result and starts a new W at its observable boundary. Actual execution limits and consumed budgets remain binding.
 
 Initial `screen` fairly compares plausible mechanisms through informative shallow checks. Unresolved alternatives remain explicit while W chooses discriminating follow-ups within the frozen focus and original task constraints, without requiring every alternative to be resolved before deepening. Ordinary `improve` concentrates on one scientific mechanism, rather than an algorithm label, and does not end merely because a suggested comparison is complete. `validate` stops when its assigned gap is resolved or blocked, and `repair` stays bound to the exact retained scientific observation; neither expands into a new search. These work-unit definitions add no experiment quota or required reporting fields; user/task counts, stopping conditions and purpose-specific response contracts remain binding.
 
-Task navigation uses a direct parent conclusion as the primary reading route only when its frozen source seal matches the historical source. Its optional `history_alias` retains the alternate text-page route; the two representations describe the same scientific source, not necessarily identical bytes. Full historical pages and complete indexes remain available. Agents inspect JSON shapes and selected fields, analyze numerical arrays with their own local code, and reread missing or conflicting evidence as needed. The ordinary assessment or Final A requested by `decision` under the frozen strategy retains independent A; control does not author scientific summaries or impose a read-once limit.
+Task navigation uses a direct parent conclusion as the primary reading route only when its frozen source seal matches the historical source. Its optional `history_alias` retains the alternate text-page route; the two representations describe the same scientific source, not necessarily identical bytes. Full historical pages and complete indexes remain available. Agents inspect JSON shapes and selected fields, analyze numerical arrays with their own local code, and reread missing or conflicting evidence as needed. The pre-delivery Final A requested by `decision` retains independent A; control does not author scientific summaries or impose a read-once limit.
 
 Historical index entries identify retained originals; they do not mount every artifact into the current task. All ordinary roles can return `implementation_selection` with exact listed artifact IDs from their frozen history. Control accepts the selection after the turn and binds those originals to the next task. Select needed originals before requesting E; E can select newly identified originals for its returning requester. Prose evidence requests do not select inputs. Private execution records are outside this scientific artifact interface. Execution commands address the current W's call records; a scope refusal describes the operation request, without changing the original call's known or unknown state.
 
-E returns its answer and limitations to the exact H/A requester for a fresh scientific decision. The original extraction question remains in the requester parent; control does not reissue that completed action as the returning task's instruction. Another useful evidence question remains allowed. An unchanged unavailable host capability remains a limitation rather than a reason to repeat the same extraction.
+E returns its answer and limitations to the exact H/W/A requester for a fresh scientific decision. The original extraction question remains in the requester parent; control does not reissue that completed action as the returning task's instruction. Another useful evidence question remains allowed. An unchanged unavailable host capability remains a limitation rather than a reason to repeat the same extraction.
 
 New ordinary A tasks may include an `assessment_handoff` naming the exact current W/H and the prior A reached through their frozen decision route, or the explicit extraction/audit requester. The prior assessment is context, including after an H scope revision; it grants no qualification. A independently checks the current evidence and decision-changing gaps, reopening historical evidence when coverage is missing, results conflict, or scope/evaluation criteria change. Local tools and selected-field/difference/statistical queries keep numerical grids and repeated source bodies out of unnecessary tool output; needed originals remain readable. Useful A review scripts and small reports must be declared under `artifacts/` to be retained. The exact prior A's declared artifacts can enter the new A's readonly input view through existing original bindings, without copying its work directory. If that optional set exceeds the existing combined input bound, it is omitted with an availability reason while the assessment originals remain available. Existing frozen tasks retain their original inputs; author-only, correction, formal review and FINAL keep their existing scope.
 
@@ -1014,7 +1016,16 @@ directory. A bound call keeps its identity even if no accepted receipt was
 published. A Local call whose directory was proven never published returns
 `known_not_started` with its original ID. An explicit `lookup` that proves this
 outcome seals the original run before acknowledging the lookup. A published Local call with missing
-startup evidence remains accepted with startup unconfirmed. `exp resume`
+startup evidence remains accepted with startup unconfirmed. Its accepted original
+proof is retained when first observed; later loss or corruption is an integrity
+failure, never proof of nonacceptance or binding-only uncertainty. A retained
+`integrity_error` remains an integrity failure across retry, lookup and resume.
+Short handles such as `C001` address the published accepted-call inventory;
+an unpublished binding is addressed by its exact `call_id` and takes no ordinal.
+A proven `known_not_started`, `accepted=false` refusal remains valid across
+attempts, including when no call was bound. An explicit non-Local preparation
+refusal after binding retains its original `call_id` without redispatch.
+`exp resume`
 points directly to the original submission and validates its frozen attempt
 configuration. Fork source checks observe the relevant submission ledger under
 the source guard. If a zero-write observation is unavailable, the affected fork
@@ -1698,7 +1709,7 @@ or multi-argument launchers and the protocol backend are unsupported for this pa
 
 New default automatic recovery shares a total of eight automatic attempts,
 with per-action caps of eight and exponential backoff from 5 to 300 seconds,
-0.1 jitter and 1,800 seconds cumulative service waiting. Explicit frozen policies
+zero jitter and 1,800 seconds cumulative service waiting. Explicit frozen policies
 retain their declared limits; future configuration revisions cannot reset the
 original job's counters, waiting or consumed budgets. The
 [configuration reference](RESEARCH_CONFIGURATION.md#automatic-recovery--自动接续)
@@ -1801,7 +1812,7 @@ The ordinary control boundaries remain distinct:
 | Retained choice or control fact | Next boundary |
 | --- | --- |
 | H `wait` | Durable FINAL; `final_unavailable` if its frozen capability is absent. Preserve original running, pending or unknown call facts and errors without resubmission or invented termination. |
-| W `decision`, budget available | Pre-delivery Final A: exact delivery, reject-all finish, or one bounded correction followed by at most one reassessment. |
+| W `decision`, budget available | Pre-delivery Final A: exact delivery, reject-all finish, one bounded correction followed by at most one reassessment, or `resume_research` to ordinary W research under the existing rework gates. |
 | Shared budget exhausted | Protected Final A from originals only; reject-all finish remains available despite candidate inventory. |
 | Known completed output needs repair | Use only its frozen finite repair permission; exhaustion reports `output_repair_unavailable`. |
 | Scientific clarification allowance exhausted | Report `semantic_correction_required`; preserve the first root and consumed attempts. |
@@ -1978,7 +1989,7 @@ original transaction and inode checks without retrying external execution.
 Native homes, credentials, model sessions, tools, solvers, licenses and the
 execution environment are not copied; fork closures/manifests and instance
 archives also exclude the exact host-private paths
-`host-runtime/submission-ledger.sqlite{,-wal,-shm}` and
+`host-runtime/submission-ledger.sqlite{,-wal,-shm,-journal}` and
 `host-runtime/.submission-staging` (never a wildcard such as `*.sqlite`, so
 scientific SQLite artifacts like `artifacts/results.sqlite` remain deliverable). Frozen model, permission and launcher declarations remain declarations;
 arbitrary unfrozen native reads are not portable. Declared external runtime/adapter

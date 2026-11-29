@@ -231,11 +231,7 @@ def source_guard(parent_root, *, create_gate=True):
             *native_root.glob('*/continuations/*/native-intent.json')]
         for path in sorted(physical_intents):
             relative = path.parent.relative_to(root / 'native-evidence')
-            if (len(relative.parts) not in (1, 3) or not relative.parts[0].isdecimal()
-                    or int(relative.parts[0]) < 1 or relative.parts[0] != f'{int(relative.parts[0]):03d}'
-                    or len(relative.parts) == 3 and (relative.parts[1] != 'continuations'
-                        or not relative.parts[2].isdecimal() or int(relative.parts[2]) < 1
-                        or relative.parts[2] != f'{int(relative.parts[2]):03d}')
+            if (not instance_archive.canonical_native_attempt(relative)
                     or head.row(f'job/{int(relative.parts[0]):03d}') is None):
                 raise ValueError('Native original has no accepted scientific task')
         intents_by_step = {}

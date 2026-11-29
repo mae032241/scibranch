@@ -834,29 +834,43 @@ def _bound_call_response(ledger, row, config, *, read_only=False):
                 or result.get('status') != 'known_not_started' or result.get('accepted') is not False):
             raise e.IntegrityError('Confirmed unaccepted submission receipt is malformed')
         return dict(code=2, result=dict(result))
-    if _has_accepted_call_evidence(row):
+    has_accepted = _has_accepted_call_evidence(row)
+    if has_accepted:
         # A published proof must be verified before an explicit provider lookup.
         # Its later absence or corruption cannot become binding-only uncertainty.
         _verify_calls(original, row['result_ref']['calls'], arguments=row['request']['arguments'],
             response=dict(code=row['response_code'], result=row['response']),
             bound_rows={row['call_id']: row})
-        return None
     result = e.bound_call_outcome(original, row['call_id'], read_only=read_only)
+    if has_accepted and (result is None or result.get('accepted') is not True):
+        return None
+
+    # A published call with process/terminal evidence is addressable through
+    # normal lookup. Preserve its acceptance before the first writable recovery returns.
+    observe_current = False
     if result is None:
-        directory = e.Records(original).root / 'calls' / row['call_id']
-        if (directory / 'accepted.json').is_file():
+        accepted_path = e.Records(original).root / 'calls' / row['call_id'] / 'accepted.json'
+        observe_current = accepted_path.is_file()
+        if observe_current and (read_only or original['execution_interface'].get('executor') != 'local_execution:command'):
             return None
         result = dict(_unknown()['result'], call_id=row['call_id'])
+        if observe_current:
+            result['accepted'] = True
     if not isinstance(result, dict) or result.get('call_id') != row['call_id']:
         raise e.IntegrityError('Bound original call outcome lost its identity')
     result = dict(result)
     result['handoff'] = managed_wait.handoff(None, result, 'run', row['call_id'])
-    terminal = result.get('status') == 'known_not_started' and result.get('accepted') is False
-    if terminal and not read_only:
+    if not read_only and not has_accepted and result.get('accepted') is True:
+        calls = [_call_evidence(original, row['call_id'])]
+        _verify_calls(original, calls, arguments=row['request']['arguments'])
+        ledger.record_response(row['step'], row['submission_ref'], state='unknown', response_code=2,
+            response_json=submission_ledger._dumps_json(result), call_id=row['call_id'],
+            result_ref=dict(kind='calls', calls=calls), allow_recovery_transition=True)
+    elif not read_only and result.get('status') == 'known_not_started' and result.get('accepted') is False:
         ledger.record_response(row['step'], row['submission_ref'], state='completed', response_code=2,
             response_json=submission_ledger._dumps_json(result), call_id=row['call_id'],
             result_ref=reference, allow_recovery_transition=True)
-    return dict(code=2, result=result)
+    return None if observe_current else dict(code=2, result=result)
 
 
 def _resolve_submission_internal(
@@ -1080,7 +1094,9 @@ def _resolve_submission_internal(
                 config, calls, arguments=arguments, response=stored_response,
                 external_bindings=external_bindings, bound_rows=bound_rows,
             )
-            if not complete or not same_attempt:
+            unaccepted = (stored_result.get('status') == 'known_not_started'
+                and stored_result.get('accepted') is False and not calls)
+            if not complete or not same_attempt and not unaccepted:
                 pending = _pending_cache(stored_response, calls)
                 out_code, out_result = pending['code'], pending['result']
             else:
@@ -1283,6 +1299,7 @@ def _pending_cache(response,calls):
     # reread diagnostics or turn a retained process returncode into acceptance.
     result['result'].update({key:original[key] for key in ('error','public_error','diagnostic','related_diagnostics',
         'terminal_reason','returncode','timed_out','cleanup','registration','execution_status') if key in original})
+    if original.get('accepted') is True:result['result']['accepted']=True
     if isinstance(original.get('note'),str):
         result['result']['note']=original['note']+' '+result['result']['note']
     reference=original.get('call_id')
@@ -1398,6 +1415,7 @@ def _handle(server, raw, *, retained=False):
                     response = dict(code=recovered['code'], result=recovered['result'])
                 else:
                     raw_args = request['arguments']
+                    bound_response = False
                     if (isinstance(raw_args, list) and raw_args and isinstance(raw_args[0], str)
                             and raw_args[0] in {'query', 'lookup', 'collect', 'cancel', 'reconcile', 'retire', 'note'}):
                         purpose = _request_consumption(raw_args)
@@ -1412,14 +1430,16 @@ def _handle(server, raw, *, retained=False):
                             response = _bound_call_response(
                                 ledger, bound_row, bound_config, read_only=purpose.command != 'lookup')
                             if response is not None:
-                                bound_meta = _bound_call_ref(bound_row)
-                        if addressed not in before and bound_meta is None:
+                                bound_response = True
+                                if response['result'].get('accepted') is not True:
+                                    bound_meta = _bound_call_ref(bound_row)
+                        if addressed not in before and not bound_response:
                             raise e.CallerError(f'{purpose.command} requires an original call record addressable by the current W task. '
                                 'This refusal concerns this operation request only. '
                                 'Read earlier retained files from the assigned inputs/history node index and its material IDs. '
                                 'Preserve any existing unknown submission and reconcile it with its original owner. '
                                 'Do not resubmit the earlier experiment.', error='call_outside_current_task')
-                    if bound_meta is None:
+                    if not bound_response:
                         response = _execute(
                             server, request['arguments'], submission_ref=reference,
                             ledger_context=ctx, note_ack=_ack_note if command == 'note' else None,
@@ -1439,7 +1459,8 @@ def _handle(server, raw, *, retained=False):
                         for key in ('public_error', 'diagnostic', 'related_diagnostics'):
                             if key in original_response:
                                 response['result'].setdefault(key, original_response[key])
-                        bound_meta = _bound_call_ref(bound_row)
+                        if response['result'].get('accepted') is not True:
+                            bound_meta = _bound_call_ref(bound_row)
 
             if note_sealed['done']:
                 sealed_res = note_sealed['response']['result']

@@ -284,6 +284,35 @@ def test_handle_and_resume_verify_operation_original_without_reexecution(
     assert len(invocations) == 1
 
 
+def test_register_recovery_accepts_large_original_completed_record(
+        tmp_path, monkeypatch, execution_registry):
+    server = _server(tmp_path, monkeypatch)
+    directory = _install_register_call(server, monkeypatch, existing=True)
+    completed_path = directory / 'completed.json'
+    completed = c.read(completed_path)
+    completed['result']['metrics'] = [dict(name='loss', value=0.25, unit='x' * e.MAX_BYTES)]
+    c.write(completed_path, completed)
+    assert completed_path.stat().st_size > e.MAX_BYTES
+    raw = bridge._encoded(dict(submission_ref='S001',
+        arguments=['register', '--call-id', 'original', '--artifact', 'artifacts/model.bin']))
+    bridge._handle(server, raw)
+    first = c.read(server.directory / 'response.json')
+    assert first['code'] == 0
+    assert first['result']['already_registered'] is True
+    original = server.ledger.get(1, 'S001')
+    original_bytes = completed_path.read_bytes()
+    monkeypatch.setattr(e, 'main', lambda *args: pytest.fail('Registration recovery must not redispatch'))
+    bridge._handle(server, raw)
+    replayed = c.read(server.directory / 'response.json')
+    resumed = bridge._recover_submission(server, ['resume', '--submission-ref', 'S001'])
+    for receipt in (replayed, resumed):
+        assert receipt['code'] == 0
+        assert receipt['result']['status'] == 'registered'
+        assert receipt['result']['already_registered'] is True
+    assert server.ledger.get(1, 'S001') == original
+    assert completed_path.read_bytes() == original_bytes
+
+
 def test_submission_conflict_returns_integrity_error_without_mutating_ledger_row(
         tmp_path, monkeypatch, execution_registry):
     server = _server(tmp_path, monkeypatch)

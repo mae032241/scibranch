@@ -2,6 +2,7 @@
 import copy
 import json
 import os
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 from contextlib import contextmanager
@@ -9,6 +10,7 @@ from contextlib import contextmanager
 import pytest
 
 from execution_fixtures import execution_registry
+from accepted_task_fixtures import retain_accepted_task
 
 from scidiscovery.research_loop import (
     candidate_nominations, candidate_refs, contracts as c, experiments,
@@ -46,15 +48,19 @@ def frozen_source(tmp_path,monkeypatch,*,receipt_step=2,raw_step=2,status='known
         candidates=candidates,managed_calls=[call],current_candidate=None,actual_submission=None,contexts=[])
     seal=dict(raw_ref=dict(path=str(parent/'native-evidence/002/continuations/001/science-output.json'),size_bytes=10),
         observations=dict(path=f'host-history/observations/{receipt_step:03d}.json'))
-    values={'settings.json':dict(goal_id='origin'),'jobs/002.json':job,
+    entries=retain_accepted_task(parent,storage,identity,job)
+    values={'settings.json':c.read(parent/'settings.json'),
         'native-evidence/002/result-identity.json':seal,
         f'host-history/observations/{receipt_step:03d}.json':observation}
-    entries=[]
     for relative,value in values.items():
         stored=f'inherited/origin/{relative}'
         c.write(storage/stored,value)
-        entries.append(dict(origin_identity=identity,path=relative,storage_path=stored,
-            size_bytes=(storage/stored).stat().st_size,visibility='host_proof'))
+        entry=dict(origin_identity=identity,path=relative,storage_path=stored,
+            size_bytes=(storage/stored).stat().st_size,visibility='host_proof')
+        if originals.requires_host_proof_digest(entry):
+            entry['content_sha256']=originals._content_digest(storage/stored)
+        entries.append(entry)
+    shutil.rmtree(parent)
     source=originals.NodeSource(identity,2,str(parent),storage,tuple(entries))
     validated=[]
     def validate_managed(owner,task,rows,*,controls_only=False):

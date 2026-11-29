@@ -3566,6 +3566,7 @@ def recover_staged_publication(config, row, *, read_only=False):
         raise IntegrityError('Staged publication escaped its original record namespace')
 
     call_id = None
+    original_limit = MAX_BYTES
     if command == 'memo':
         if dest.parent != record_root / 'memos' or re.fullmatch(r'M[0-9]{3,}\.json', dest.name) is None:
             raise IntegrityError('Staged memo escaped its original record namespace')
@@ -3582,6 +3583,8 @@ def recover_staged_publication(config, row, *, read_only=False):
                 or (dest.parent == call_dir / 'registrations'
                     and re.fullmatch(r'[0-9]{4}\.json', dest.name) is not None)):
             raise IntegrityError('Staged registration escaped its original record namespace')
+        if dest == call_dir / 'completed.json':
+            original_limit = None
 
     try:
         st = dest.lstat()
@@ -3595,7 +3598,7 @@ def recover_staged_publication(config, row, *, read_only=False):
         raise IntegrityError('Staged publication original must be an ordinary regular file')
 
     try:
-        observed = proof(c.regular(dest, limit=MAX_BYTES))
+        observed = proof(c.regular(dest, limit=original_limit))
     except (OSError, ValueError) as error:
         raise IntegrityError('Staged publication original is unavailable') from error
     if observed['file_stat'][1] != identity[1]:
@@ -3606,14 +3609,14 @@ def recover_staged_publication(config, row, *, read_only=False):
         raise IntegrityError('Staged publication original changed')
     try:
         actual_sha256 = _file_sha256(dest)
-        after = proof(c.regular(dest, limit=MAX_BYTES))
+        after = proof(c.regular(dest, limit=original_limit))
     except (OSError, ValueError) as error:
         raise IntegrityError('Staged publication original is unreadable') from error
     if actual_sha256 != expected_sha256 or after != observed:
         raise IntegrityError('Staged publication original changed')
 
     try:
-        doc = json.loads(read(dest, MAX_BYTES))
+        doc = json.loads(read(dest, original_limit))
     except (OSError, ValueError) as error:
         raise IntegrityError('Staged publication original is malformed') from error
 

@@ -2859,8 +2859,12 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
             correction_request=correction_request,author_correction=author_correction)
         expected_purpose=('formal_review' if (evidence_return or {}).get('kind')=='formal_review' else
             'worker_consultation' if (evidence_return or {}).get('role')=='W' else purpose)
+        # Formal review is routed from its selected producer; the review task
+        # exposes the subject alone and has no direct parent conclusions.
+        parent_steps=([retained['selected_inputs'][0]['origin_step']] if retained.get('formal_review')
+            else [int(Path(ref['path']).parts[2]) for ref in retained['direct_refs']])
         if (any(retained.get(key)!=value for key,value in requested.items())
-                or [int(Path(ref['path']).parts[2]) for ref in retained['direct_refs']]!=parents
+                or parent_steps!=parents
                 or retained.get('purpose')!=expected_purpose or retained.get('source_cutoff')!=source_cutoff
                 or retained.get('delivery_sources')!=delivery_sources
                 or engineering_repair is not None and retained.get('engineering_repair')!=engineering_repair
@@ -2950,6 +2954,8 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
         from . import formal_review
         if role!='A':raise ValueError('Formal review requires its native A node')
         review_binding=formal_review.input_binding(root,evidence_return['request'])
+        if parents != [review_binding['selected'][0]['origin_step']]:
+            raise ValueError('Formal review route differs from its selected producer')
         audit_projection_version=0
     work = workspace(root, step)
     work.mkdir(parents=True, exist_ok=True)
@@ -3260,6 +3266,8 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
         delivery_context=continuation.delivery_context_from_facts(job,parents=parent_facts)
         if delivery_context is not None:
             job['delivery_context']=delivery_context
+    delivery_review.validate_state_parent(job,sources=parent_facts,
+        selected=policy.get('delivery_review_policy'),first_publication=True)
     if purpose == 'closeout' and delivery_sources.get('catalogue'):
         catalogue_path = work / 'inputs/delivery-candidates.json'
         catalogue = dict(items=delivery_sources['items'], omitted_count=delivery_sources['omitted_count'])

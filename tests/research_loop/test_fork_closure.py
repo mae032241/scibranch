@@ -1024,6 +1024,9 @@ def test_three_generation_unlaunched_formal_review_keeps_neutral_history(chain, 
     role, parents, instruction, back = formal_review.request_route(
         parent, assessment, c.read(record / 'result.json'), [3])
     selected = c.build_job(parent, 4, role, parents, instruction, back)
+    assert c.build_job(parent, 4, role, parents, instruction, back) == selected
+    with pytest.raises(ValueError, match='Frozen scientific task changed'):
+        c.build_job(parent, 4, role, [3], instruction, back)
     neutral_history = copy.deepcopy(selected['history'])
     assert selected['purpose'] == 'formal_review'
     assert not (parent / 'native-evidence/004/native-intent.json').exists()

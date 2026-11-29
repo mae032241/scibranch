@@ -57,6 +57,14 @@ def test_current_task_view_binds_inputs_without_host_paths_and_diagnoses_old_ver
         assert 'formal_review_capability' not in task
 
 
+def test_assessor_author_correction_uses_its_bound_control_instruction():
+    job = dict(role='A', author_correction=dict(reason='implementation_unresolved'))
+    assert not guidance.advisory_assessment(job)
+    contract = guidance.role_contract(job)
+    assert 'author correction in the task instruction' in contract
+    assert 'supervision_result' not in contract and 'Returning deliver or finish' not in contract
+
+
 def test_task_projection_retains_unresolved_and_diagnosed_calls_and_note_uncertainty():
     rows=[dict(call_id=call,status=status,observation_basis='accepted_terminal',
         scientific_result=science,selected_code=None) for call,status,science in (

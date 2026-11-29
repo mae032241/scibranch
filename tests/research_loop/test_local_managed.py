@@ -600,16 +600,18 @@ def test_legacy_unknown_failure_receipt_reconciles_same_call_without_replay(loca
     assert marker.read_text()=='executed once' and len(e.Records(config).calls())==1
 
 
-def test_missing_terminal_receipt_returns_specific_missing_evidence(local,monkeypatch):
+def test_missing_process_and_terminal_receipts_return_unconfirmed_startup(local,monkeypatch):
     root,script,config,_=local
     monkeypatch.setattr(LocalExecution,'_execute',lambda *args:None)
     result=e.dispatch(config,script,command_options=dict(experiment_directory=str(root),arguments=[]))
     assert result['status']=='unknown'
-    assert result['public_error']['code']=='terminal_evidence_missing'
+    assert result['public_error']['code']=='local_startup_unconfirmed'
     adapter=e.load(config)
     detail=adapter.status_details(result['call_id'])
     assert detail['state']=='unknown' and detail['public_error']==result['public_error']
-    assert not (e.Records(config).directory(result['call_id'])/'execution-observation.json').exists()
+    directory=e.Records(config).directory(result['call_id'])
+    assert not (directory/'process.json').exists() and not (directory/'terminal.json').exists()
+    assert not (directory/'execution-observation.json').exists()
 
 
 @pytest.mark.process_e2e
@@ -620,7 +622,7 @@ def test_new_explicit_local_run_proceeds_after_missing_original_terminal(local,m
         unknown=e.dispatch(config,script,command_options=dict(experiment_directory=str(root),arguments=[]))
     old=e.Records(config).directory(unknown['call_id'])
     original={name:(old/name).read_bytes() for name in ('accepted.json','submission.json')}
-    assert unknown['status']=='unknown' and unknown['public_error']['code']=='terminal_evidence_missing'
+    assert unknown['status']=='unknown' and unknown['public_error']['code']=='local_startup_unconfirmed'
     script.write_text('print("new independent request")\n')
     result=e.dispatch(config,script,command_options=dict(experiment_directory=str(root),arguments=['new-experiment']))
     assert result['status']=='known_success' and result['call_id']!=unknown['call_id']

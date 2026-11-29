@@ -157,7 +157,7 @@ DELIVERY_CANDIDATE_COMPARISON = (
     'Where comparable candidates and evidence are available, compare eligible original and revised candidates '
     'on the original primary objectives under comparable conditions. If choosing a revised candidate whose '
     'primary metrics worsen despite a local fix, justify the tradeoff from that evidence. Unavailable '
-    'comparisons remain unknown and grant no new work or permissions. ')
+    'comparisons remain unknown. ')
 
 
 DELIVERY_JUDGMENT = (
@@ -176,13 +176,14 @@ DELIVERY_JUDGMENT = (
 
 DELIVERY_REVIEW_COVERAGE = (
     'Use the remaining bounded review time to inspect the highest-risk independent original requirements for '
-    'the exact candidate. Do not stop at the first flaw or attempt an exhaustive audit. Distinguish '
+    'the exact candidate. Do not stop at the first flaw or attempt an exhaustive audit. Check concerns where '
+    'feasible before returning work. Distinguish '
     'demonstrated concerns from untested suspicions and state uncovered scopes. ')
 
 
 DELIVERY_REPAIR_CRITERION = (
     'Tie each material concern to an original requirement and exact evidence. Verify that proposed witnesses '
-    'meet the stated input preconditions. Bundle actionable concerns in one decision_request with a feasible '
+    'meet the stated input preconditions. Bundle actionable concerns in one decision_request by priority, with a feasible '
     'check and an outcome that could change the decision; keep concrete limitations explicit. W explains '
     'dismissed or open concerns. ')
 
@@ -339,16 +340,9 @@ def role_contract(job, *, review_phase=None):
             route=('Judge the retained candidates and claims and choose one of the closeout action options. '
                 'No new exploration is possible. '+DELIVERY_CANDIDATE_COMPARISON)
         else:
-            route=('If you find no material problem, return continue_w with decision_request null. '
-                'If more work is needed, return a concrete bounded decision_request '
-                '{decision: candidate|mechanism|compliance, question, change_criterion} whose answer would change the decision; W chooses the methods. '
-                'Returning deliver or finish asks for the mandatory final assessment before delivery; it does not authorise delivery itself. ')
-            if job.get('supervision_request') is not None:
-                if job['supervision_request'].get('review_kind')=='ordinary_reflection':
-                    route+='Reflect on W\'s question, clues and evidence; finding no new problem is a valid result. '
-                route+=('Set supervision_result to match: continue_existing goes with continue_w and no decision_request; '
-                    'request_evidence goes with continue_w, revise_h or extract and a decision_request; '
-                    'finalize goes with finish or deliver and asks for the final assessment. ')
+            # Ordinary advice was handled above. A returning as an author
+            # has a specific control correction and its own frozen action menu.
+            route='Address the author correction in the task instruction using the available response fields. '
         return route+ASSESSMENT_SCOPE
     return ''
 
@@ -386,12 +380,10 @@ def consultation_return(requester_step, advice_step):
 
 def delivery_correction(step, request, instruction, *, include_request=True, worker_delivery_owner=False):
     question=('Question: '+request['question']+' Requested criterion for this work: '+request['change_criterion']+'. '
-        if include_request else 'Use that A\'s exact decision_request in the task advice pane. ')
-    lead=(f'Independent review in inputs/parents/{step:03d}/conclusion.json found a material gap requiring one bounded focused check. '
-        if worker_delivery_owner else
-        f'The final A in inputs/parents/{step:03d}/conclusion.json asked for one bounded focused check before reassessment. ')
-    return (lead
-        +question+instruction)
+        if include_request else "Use its decision_request from the task or the original in node history. ")
+    lead=(f'Independent review at A step {step:03d} requires one bounded focused check. '
+        if worker_delivery_owner else f'The final A step {step:03d} requested one bounded focused check before reassessment. ')
+    return lead+question+instruction
 
 
 def resume_research(step, request, instruction, *, include_request=True, worker_delivery_owner=False):
@@ -416,8 +408,7 @@ def delivery_reassessment(instruction):
     return ('W has reported on the bounded check you requested. Follow the reassessment role_contract for '
         'the exact retained originals, requested criterion and original objectives. '
         'A negative result applies to the variant and conditions actually tested. '
-        'If feasible worthwhile material work remains within the remaining original budget and permissions, '
-        'choose resume_research to return to ordinary research. No further bounded correction can be requested. '+instruction)
+        'Use delivery_selection for the actions available in this review. '+instruction)
 
 
 def pre_delivery_assessment(instruction, *, ordinary_request=False):

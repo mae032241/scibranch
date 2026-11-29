@@ -2,8 +2,8 @@
 import pytest
 
 from execution_fixtures import execution_registry
+from accepted_task_fixtures import retain_accepted_task
 
-from scidiscovery import archive_io
 from scidiscovery.research_loop import contracts as c, experiments, fork_sources, originals
 
 
@@ -16,8 +16,7 @@ def selected_page(tmp_path):
     c.write(actual, dict(nodes=[], limitation='No scientific conclusion is asserted.'))
     material = dict(path='inputs/history/index.json', source=str(actual),
         size_bytes=actual.stat().st_size)
-    job_path = 'jobs/003.json'
-    c.write(root / job_path, dict(step=3, history=dict(inputs=[material])))
+    job = dict(step=3, role='W', history=dict(inputs=[material]))
     identity = dict(goal_id='selected-page-fixture', settings_ref=dict(path=str(root / 'settings.json')))
     store = tmp_path / 'child' / originals.FORK_DIRECTORY
 
@@ -30,11 +29,10 @@ def selected_page(tmp_path):
             row['content_sha256'] = originals._content_digest(root / relative)
         return row
 
-    control = entry(job_path, 'host_proof')
-    archive_io.copy_original(root / job_path, store / control['storage_path'], dict(control, kind='file'))
+    controls = retain_accepted_task(root, store, identity, job)
 
     def source(visibility='scientific_input'):
-        entries = [control, *([entry(path, visibility)] if visibility is not None else [])]
+        entries = [*controls, *([entry(path, visibility)] if visibility is not None else [])]
         snapshot = originals._snapshot(dict(entries=entries, origins={originals.identity_key(identity):
             dict(identity=identity, original_root=str(root))}))
         return originals._snapshot_source(store, snapshot, identity, 3)

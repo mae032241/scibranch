@@ -1497,11 +1497,11 @@ W 的 `science-task.json` 会报告 `managed_execution_wait.wake_authorized`。
 
 `exp run/query/lookup/collect/reconcile/cancel` 的回执增加宿主生成的 `handoff` 投影，
 与宿主等待使用同一状态判定规则，不改原 accepted/terminal/seal：
-明确的 `caller_error` 且 `accepted=false` 返回 `correct_request`，要求修正指出的参数或输入后提交修正请求，同时保留任何独立已接受原调用。Local 不消费 `--parent-plan` 和 `--change-intent`，忽略这些说明并保留未建立父模型关系的事实；真正消费父模型的执行器仍检查准确引用。这次未接受请求没有需要查找的原调用。单凭缺少 call ID 不能证明未接受，其余未决事实仍按原调用核对。
+明确的 `caller_error` 且 `accepted=false` 返回 `correct_request`，要求修正指出的参数或输入后提交修正请求，同时保留任何独立已接受原调用。Local 不消费 `--parent-plan` 和 `--change-intent`，忽略这些说明并保留未建立父模型关系的事实；真正消费父模型的执行器仍检查准确引用。若本次拒绝未绑定调用，就没有需要查找的原调用；非 Local 准备在绑定后明确拒绝时仍保留原 `call_id`，不重新派发。单凭缺少 call ID 不能证明未接受，其余未决事实仍按原调用核对。
 对既有调用查询、收集或取消失败，不会抹去已核验的原执行终态。失败回执的 `status` 描述
 本次操作，存在的 `state` 来自已核验原终态。除原件完整性错误外，明确发生在该操作开始前
 的加载、资源或其他预检失败均报不可用，审查要求单独保留；宿主配置问题不授权 W 修改冻结
-配置。真正提交后失联仍保留原 ID 与 unknown。执行 bridge 捕获的错误及其 CLI 原异常
+配置。真正提交后失联仍保留原 ID 与 unknown。已发布的 Local 调用缺启动证明时仍保持已受理，首次观察的受理原件证明会保留；随后原件丢失或损坏返回 `integrity_error`，不能变成 `known_not_started` 或只剩绑定的 unknown。已保留的完整性失败在重试、`lookup` 和 `resume` 中保持失败。`C001` 等短句柄只按已发布受理调用编号，未发布绑定须用准确 `call_id`，不占短句柄序号。已证明未受理的 `known_not_started`、`accepted=false` 回执跨 attempt 保持有效。执行 bridge 捕获的错误及其 CLI 原异常
 owner 报告的错误，会在回执 `diagnostic` 中给出唯一 `reference`、任务相对 `path` 和
 `read_hint`；Agent 可按需读取 `work/experiment/diagnostics/<diagnostic.reference>.json` 形式的 JSON
 文件，展开经私有路径和凭据净化的完整原异常链及源码帧。实际路径以回执 `diagnostic.path`

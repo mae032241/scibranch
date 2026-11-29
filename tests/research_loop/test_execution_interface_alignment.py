@@ -3,7 +3,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from accepted_task_fixtures import retain_published_task
+from test_history_handoff import scene, finish
 
+from scidiscovery import archive_io
 from scidiscovery import execution_security as security
 from scidiscovery.research_loop import accepted_budget, contracts as c
 from scidiscovery.research_loop import execution_authority as authority, execution_inputs
@@ -264,10 +267,10 @@ def test_native_payload_callbacks_keep_expanded_compiler_job(tmp_path, monkeypat
 
 
 @pytest.fixture
-def inherited_compiler_inputs(tmp_path):
+def inherited_compiler_inputs(tmp_path, scene):
     root = tmp_path/'fork'
-    original_root = tmp_path/'original'
-    identity = dict(goal_id='a'*32, settings_ref=dict(path=str(original_root/'settings.json')))
+    original_root = scene
+    identity = originals.local_identity(original_root)
     storage = root/originals.FORK_DIRECTORY
     entries = []
 
@@ -283,33 +286,42 @@ def inherited_compiler_inputs(tmp_path):
         entries.append(row)
         return dict(path=relative, size_bytes=size)
 
-    data = original_root/'project/nodes/001/artifacts/data.csv'
-    data.parent.mkdir(parents=True)
-    data.write_bytes(b'1,2\n')
-    material = dict(path='inputs/parents/001/artifacts/data.csv', source=str(data), size_bytes=4)
+    def retained(relative):
+        source = original_root / relative
+        entry = dict(origin_identity=identity, path=relative,
+            storage_path=f'inherited/{identity["goal_id"]}/{relative}',
+            size_bytes=source.stat().st_size, visibility='host_proof', mode=0o400)
+        if originals.requires_host_proof_digest(entry):
+            entry['content_sha256'] = originals._content_digest(source)
+        archive_io.copy_original(source, storage/entry['storage_path'], dict(entry, kind='file'))
+        entries.append(entry)
+        return dict(path=relative, size_bytes=entry['size_bytes'])
+
+    finish(original_root, 1, 'H', [], action='experiment', files={'data.csv': '1,2\n'})
+    c.build_job(original_root, 2, 'W', [1])
+    producer = c.read(original_root/'native-evidence/001/result-identity.json')
+    material = {key: value for key, value in producer['materials'][0].items() if key != 'file_stat'}
+    data = Path(material['source'])
     relative = data.relative_to(original_root).as_posix()
     entries.append(dict(origin_identity=identity, path=relative,
         storage_path='inherited/'+identity['goal_id']+'/'+relative,
         size_bytes=4, visibility='scientific_input'))
-    transported('settings.json', dict(goal_id=identity['goal_id']))
-    transported('jobs/001.json', dict(step=1, role='H', material_refs=[]))
-    raw_ref = transported('native-evidence/001/science-output.json', dict(scientific_result='Exact input'))
-    result_ref = dict(path=str(original_root/'native-evidence/001/result.json'))
-    producer_seal = transported('native-evidence/001/result-identity.json', dict(
-        job_ref=dict(path=str(original_root/'jobs/001.json')),
-        raw_ref=dict(raw_ref, path=str(original_root/raw_ref['path'])),
-        result_ref=result_ref, materials=[material]))
-    provenance = transported('source-provenance/compiler-inputs.json', dict(
-        version=1, step=2, scope=q.SCOPE, edges=[dict(kind='producer', step=1,
-            seal=producer_seal, missing_reason='legacy_producer_without_source_proof')]))
-    list_ref = dict(origin_identity=identity, step=1,
-        path=str(original_root/'native-evidence/001/result-identity.json'))
-    selection = dict(label='Exact input', origin_step=1, origin_result_ref=result_ref,
-        material_ref=dict(list_ref=list_ref, id='H001-I001'))
-    job_ref = transported('jobs/002.json', dict(step=2, role='W',
-        material_refs=[dict(list_ref=list_ref, ids=['H001-I001'])],
-        selected_inputs=[selection], global_materials=[],
-        direct_refs=[dict(path='inputs/parents/001/conclusion.json')], source_provenance=provenance))
+    accepted_head = accepted_budget.read(original_root)
+    for step in (1, 2):
+        entries.extend(retain_published_task(original_root, storage, identity, step, head=accepted_head))
+        task = c.read(original_root/f'jobs/{step:03d}.json')
+        if task.get('source_provenance') is not None:
+            retained(task['source_provenance']['path'])
+    settings = c.settings(original_root)
+    retained('settings.json')
+    if settings.get('source_provenance') is not None:
+        retained(settings['source_provenance']['path'])
+    retained('native-evidence/001/science-output.json')
+    result_ref = producer['result_ref']
+    producer_seal = retained('native-evidence/001/result-identity.json')
+    job_ref = q._ref(original_root, original_root/'jobs/002.json')
+    for step in (1, 2):
+        (original_root/f'jobs/{step:03d}.json').unlink()
     original = dict(instance_id=identity['goal_id'], producer_step=1,
         producer_seal=producer_seal, material_path=material['path'], size_bytes=4)
     declared = dict(semantic_name='train', original=original, size_bytes=4, media_type='text/csv')
@@ -337,6 +349,8 @@ def test_inherited_compiler_inputs_keep_original_namespace(inherited_compiler_in
     scene = inherited_compiler_inputs
     transported_job = originals.resolve_root_ref(scene.root, dict(scene.job_ref, origin_identity=scene.identity))
     assert transported_job != scene.original_root/scene.job_ref['path']
+    assert not (scene.original_root/'jobs/001.json').exists()
+    assert not (scene.original_root/'jobs/002.json').exists()
     # Archive parents cannot stand in for the consuming fork's original source.
     with pytest.raises((OSError, ValueError)):
         c.read_job(transported_job)
@@ -353,5 +367,8 @@ def test_inherited_compiler_inputs_keep_original_namespace(inherited_compiler_in
         host.root, host.job = scene.root, scene.job
         metadata, open_input = host.for_payload(object(), [item])
         assert metadata(item) == (4, 'text/csv')
-        with open_input(item) as source:
-            assert source.read() == b'1,2\n'
+        from scidiscovery.research_loop import handoff_state
+        with handoff_state.scope(scene.root) as state:
+            state.handles[1] = originals.for_origin(scene.root, scene.identity, step=1)
+            with open_input(item) as source:
+                assert source.read() == b'1,2\n'

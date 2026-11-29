@@ -76,14 +76,15 @@ def _enroll_legacy_owner(root, tmp_path):
         return owner.enroll(root, anchors)
 
 
-def _stopped_managed_call(root, *, retired=False):
+def _stopped_managed_call(root, *, retired=False, records=None, scope_step=1):
     """Finite retained native controls, checked by the actual lifecycle verifiers."""
     from scidiscovery.research_loop import experiments as e
     c.build_job(root, 1, 'H', [])
     call = '0001-' + 'a' * 32
-    directory = root / 'project/nodes/001/work/lineage/calls' / call
+    records = root / 'project/nodes/001/work/lineage' if records is None else records
+    directory = records / 'calls' / call
     directory.mkdir(parents=True)
-    scope = dict(step=1, role='H', job_ref=c.record_ref(root / 'jobs/001.json'))
+    scope = dict(step=scope_step, role='H', job_ref=c.record_ref(root / 'jobs/001.json'))
     common = dict(call_id=call, scope=scope, mechanism_binding=None)
     script = directory / 'source.py'
     script.write_bytes(b'print("retained historical code")\n')
@@ -503,6 +504,16 @@ def test_live_owner_guards_preserve_originals_and_budget(instance, guard):
         assert not (instance / owner.RETIREMENT).exists()
 
 
+@pytest.mark.parametrize('directory', ['002', '0001'])
+def test_legacy_managed_directory_requires_exact_accepted_step(instance, directory):
+    c.build_job(instance, 1, 'H', [])
+    records = instance / 'project/nodes' / directory / 'work/lineage'
+    records.mkdir(parents=True)
+    with pytest.raises(archive.files.ArchiveError, match='Unknown managed records namespace'):
+        deletion.delete_instance(instance, **_request(instance))
+    assert records.is_dir()
+
+
 @pytest.mark.parametrize('fault', ['pending_native', 'cleanup_unknown', 'live_process',
     'watchdog_unknown', 'managed_unknown', 'preaccept', 'delivery_cleanup_unknown'])
 def test_unknown_or_live_originals_never_cancel_or_reset_budget(instance, monkeypatch, fault):
@@ -568,6 +579,68 @@ def test_delete_uses_terminal_controls_without_requiring_missing_science(instanc
             deletion.delete_instance(instance, **request)
         _assert_retained(instance, before)
         assert not (instance / owner.RETIREMENT).exists()
+
+
+@pytest.mark.parametrize('state', ['dispatched', 'unknown', 'integrity_error'])
+@pytest.mark.parametrize('accepted_task', [False, True])
+def test_delete_preserves_bound_submission_without_terminal_original(instance, state, accepted_task):
+    from scidiscovery.research_loop import submission_ledger
+    if accepted_task:
+        c.build_job(instance, 1, 'W', [])
+    ledger = submission_ledger.SubmissionLedger(submission_ledger.ledger_path(instance))
+    ledger.reserve(1, 'S001', attempt=0, command='run',
+        request_bytes=b'{"submission_ref":"S001","arguments":["run"]}', config_sha256='a' * 64)
+    ledger.bind_call(1, 'S001', '0001-' + 'b' * 32, state=state)
+    request = _request(instance)
+    before = _retained(instance)
+    with pytest.raises(archive.files.ArchiveError, match='Bound original submission'):
+        deletion.delete_instance(instance, **request)
+    _assert_retained(instance, before)
+    assert ledger.get(1, 'S001')['state'] == state
+    assert not (instance / owner.RETIREMENT).exists()
+
+
+@pytest.mark.parametrize('retired', [False, True])
+def test_delete_reconciles_unknown_response_from_verified_same_call_terminal(instance, retired):
+    from scidiscovery.research_loop import submission_ledger
+    _stopped_managed_call(instance, retired=retired,
+        records=instance / 'host-runtime/experiment-control/001/records')
+    ledger = submission_ledger.SubmissionLedger(submission_ledger.ledger_path(instance))
+    ledger.reserve(1, 'S001', attempt=0, command='run',
+        request_bytes=b'{"submission_ref":"S001","arguments":["run"]}', config_sha256='a' * 64)
+    ledger.bind_call(1, 'S001', '0001-' + 'a' * 32, state='unknown')
+    assert deletion.delete_instance(instance, **_request(instance))['status'] == 'instance_deleted'
+
+
+@pytest.mark.parametrize('retired', [False, True])
+def test_delete_keeps_bound_submission_when_terminal_call_declares_another_step(instance, retired):
+    from scidiscovery.research_loop import submission_ledger
+    _stopped_managed_call(instance, retired=retired, scope_step=2,
+        records=instance / 'host-runtime/experiment-control/001/records')
+    ledger = submission_ledger.SubmissionLedger(submission_ledger.ledger_path(instance))
+    ledger.reserve(1, 'S001', attempt=0, command='run', request_bytes=b'{}', config_sha256='a' * 64)
+    ledger.bind_call(1, 'S001', '0001-' + 'a' * 32, state='unknown')
+    request = _request(instance)
+    before = _retained(instance)
+    with pytest.raises(archive.files.ArchiveError, match='Bound original submission'):
+        deletion.delete_instance(instance, **request)
+    _assert_retained(instance, before)
+    assert not (instance / owner.RETIREMENT).exists()
+
+
+@pytest.mark.parametrize('relative', ['0001', '001/continuations/1', '001/continuations/000',
+    '001/continuations/0001', '001/continuations/\u0660\u0660\u0661'])
+def test_delete_rejects_noncanonical_native_owner(instance, relative):
+    c.build_job(instance, 1, 'W', [])
+    record = instance / 'native-evidence' / relative
+    c.write(record / 'native-intent.json', dict(task_ref=c.record_ref(instance / 'jobs/001.json')))
+    c.write(record / 'native-outcome.json', dict(native_started=False))
+    request = _request(instance)
+    before = _retained(instance)
+    with pytest.raises(archive.files.ArchiveError, match='Unrecognized native attempt owner'):
+        deletion.delete_instance(instance, **request)
+    _assert_retained(instance, before)
+    assert not (instance / owner.RETIREMENT).exists()
 
 
 @pytest.mark.parametrize('damage', ['science_missing', 'native_missing', 'assertion_missing'])

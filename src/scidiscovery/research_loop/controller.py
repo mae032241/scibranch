@@ -1130,7 +1130,6 @@ def _route(root, step, role, result, job, current_h, current_w, *, audit_unavail
                     current_h=current_h,current_w=current_w)
             return Route(role=None,current_h=current_h,current_w=current_w)
         current_w=step
-        instruction=job.get('instruction','')+(' Latest W handoff: '+instruction if instruction else '')
         context_handoff=False
         if result['stage_intent']=='continue':
             record=execution.record(root,step)
@@ -1138,6 +1137,7 @@ def _route(root, step, role, result, job, current_h, current_w, *, audit_unavail
             context_handoff=ended is not None and ended['reason'] in {
                 'worker_context_review_due','worker_context_observation_unknown'}
         if result['stage_intent']=='handoff' or context_handoff:
+            instruction=job.get('instruction','')+(' Latest W handoff: '+instruction if instruction else '')
             return Route(role='W',parents=_parents(current_h,step),instruction=instruction,
                 evidence_return=delivery_review.make('delivery_correction',step,1),
                 current_h=current_h,current_w=current_w)
