@@ -570,7 +570,7 @@ def test_ordinary_worker_freezes_conditional_baseline_preservation_guidance(tmp_
     assert 'once through the declared interface' in instruction
     assert 'Reuse an already registered version; do not register incomplete work.' in instruction
     # Baseline preservation leaves further research and the delivery decision open.
-    assert 'could change candidate selection, implementation or a key conclusion' in instruction
+    assert 'likely to change candidate selection, implementation or a core conclusion' in instruction
     assert 'Ask final A for whole-package delivery assessment' in instruction
 
 
@@ -674,7 +674,7 @@ def test_worker_delivery_owner_keeps_background_review_and_exact_repair_criteria
 
 
 @pytest.mark.parametrize('backend_name,transport',[('codex','developer'),('pi','prompt')])
-def test_worker_request_renders_comparable_targets_and_discriminating_evidence(tmp_path,backend_name,transport):
+def test_worker_request_renders_decision_value_comparable_targets_and_stopping_rule(tmp_path,backend_name,transport):
     from scidiscovery.research_loop import native
     root=prepare(tmp_path,None,research_strategy_version=3)
     job=c.build_job(root,1,'W',[])
@@ -682,18 +682,13 @@ def test_worker_request_renders_comparable_targets_and_discriminating_evidence(t
     prompt,instruction,_=native.render_scientific_request(job,task,{},backend_name=backend_name,
         instruction_transport=transport)
     wire=prompt if transport=='prompt' else prompt+'\n'+(instruction or '')
-    assert 'For relative targets, reuse decisive evidence.' in wire
-    assert 'If a core comparison is missing, run the cheapest feasible test or profile' in wire
-    assert 'that could change selection before handoff' in wire
-    assert wire.count('Compare implementations meeting hard constraints under the same conditions and task metric')==1
-    assert 'Invalid or unconverged baselines cannot show proximity to an optimized reference' in wire
-    assert 'If blocked, state why and what remains unknown.' in wire
-    assert 'rival explanations change a delivered value or key conclusion' in wire
-    assert 'retain estimates and seek a check with differing predicted outcomes' in wire
-    assert 'Recomputing under one assumption cannot distinguish rivals' in wire
-    assert 'if public evidence cannot, choose with reasons and limitations.' in wire
-    assert 'Agreeing numerical variants may share untested structural or discrete assumptions' in wire
-    assert 'counterfactual ablation or synthetic positive and negative controls' in wire
+    for principle in ('most consequential open decision', 'cheapest feasible distinguishing test',
+            'eligible candidates under comparable conditions', 'original task metrics',
+            'Reuse adequate evidence', 'Stop when no feasible work',
+            'original remaining budget and permissions'):
+        assert principle in wire
+    assert 'differing predicted outcomes' in wire
+    assert 'choose with reasons and limitations' in wire
     assert 'independent checks on the same candidate version in one call' in wire
 
 

@@ -172,16 +172,12 @@ for every scientific question.
 
 Before abandoning a direction or requesting final assessment, W explains what any
 negative evidence tested and ruled out under its conditions, the remaining material
-gap, and the most useful feasible next work within the original remaining budget
-and permissions, or why none remains. A rough implementation's failure stays
-conditional on that test. An unavailable hidden score limits claims. Accessible
-data, source inspection, profiling or counterfactual controls may still support
-material improvement.
-
-When uncertainty could change the next decision, W may consider whether agreeing
-numerical variants share untested structural or discrete assumptions. If a
-classification label drives the conclusion, a counterfactual ablation or synthetic
-positive and negative controls may help distinguish the explanations.
+gap, and the feasible check with the highest expected decision value within the
+original remaining budget and permissions, or why none remains. W uses that check
+when it could materially change the next decision, and stops when evidence is
+sufficient or worthwhile remaining work is infeasible. Negative evidence remains
+conditional on the variant and conditions tested; inaccessible evidence limits
+claims without prescribing a substitute method.
 
 H offers distinct explanations, representations or decompositions with their
 evidence and uncertainty. New strategy-3 preparations additionally freeze
@@ -212,27 +208,37 @@ requests one pre-delivery Final A (`delivery_review`) before irreversible final
 lock. A assesses each material requirement honestly. If a material flaw warrants
 returning work, A uses the remaining bounded current review time to inspect the
 highest-risk independent original requirements for the same candidate, rather
-than stopping at the first flaw. This is not an exhaustive audit. When the evidence flags several execution paths under one hard limit, A checks each implicated path against the limit or identifies it as unchecked. A groups
-demonstrated concerns by priority, gives feasible discriminating checks, and
-states evidence gaps and limitations without generalizing unverified static
-concerns. When a valid input is rejected or takes a fallback, A ties the repair criterion to the original requirement and checks other conditions along that path. On `resume_research`, W traces the affected input class to its final output, repairs related violations of that requirement together, and validates a case that distinguishes the fixes. W answers every `decision_request` criterion with evidence or a concrete limitation. W continues only when work on an unanswered actionable criterion or a test or fix likely to change the candidate choice fits the remaining budget, including time to prepare, run and return findings for independent final assessment. Otherwise W nominates the exact validated artifact and returns to Final A immediately, citing evidence including adverse results, timeouts and specific concerns left untested for lack of time. Only in this pre-delivery
+than stopping at the first flaw. This is not an exhaustive audit. A ties each
+actionable concern to an original requirement, retained evidence and its possible
+effect on the decision. A witness, when used, must satisfy the task's input domain
+and relevant conditions. Before returning work, A performs a feasible
+discriminating check within the review budget, or states why the concern remains
+unverified. A groups demonstrated concerns by priority and states evidence gaps
+and limitations. On `resume_research`, W addresses the original requirement and
+validates the result with decision-relevant evidence. W answers every
+`decision_request` criterion with evidence or a concrete limitation. W continues
+only when work on an unanswered actionable criterion or a test or fix likely to
+change the candidate choice fits the remaining budget, including time to prepare,
+run and return findings for independent final assessment. Otherwise W nominates
+the exact validated artifact and returns to Final A immediately, citing evidence
+including adverse results, timeouts and specific concerns left untested for lack
+of time. Only in this pre-delivery
 assessment where further work is available, A continues by default when a stated
 material objective is unmet or unverified and feasible next work within the original
 remaining budget and permissions could materially improve a stated objective,
 resolve a material evidence gap, or change which candidate the evidence supports.
 Non-material polish outside stated objectives is no reason to delay delivery.
-When an official reference or hidden grader is unavailable, A may consider
-accessible baselines, scaling/convergence checks, counterfactual tests, or
-profiling/optimization that meet those conditions. Missing hidden labels do not
-excuse an uninvestigated high-leverage ambiguity (such as a borderline item
-between competing classes) or a single-pass extraction recall blind spot
-flagged in the evidence: with budget remaining, both W before requesting final
-assessment and A on initial delivery review prioritize an independent
-discriminator or verification pass rather than only listing it as a limitation.
+Unavailable evidence limits the conclusion; W and A still investigate a material
+uncertainty when a feasible check could change the decision within the remaining
+budget and permissions. For a relative performance or quality target with an unavailable
+reference, beating a naive baseline establishes the gain over that baseline. W and the
+delivery assessor keep the target open when evidence points to material room for
+improvement and a feasible check within the remaining budget could change the decision.
+Otherwise they report the uncertainty at closeout.
 On reassessment, A first verifies the requested repairs against their original criteria.
 When requested checks pass with no newly demonstrated failure, their exact criteria
-are closed. A does not escalate to harder synthetic stress tests solely for wider
-margin or unchecked subpaths. A returns a newly identified concern to W only when a
+are closed. Further work requires new decision-relevant evidence against an
+original requirement. A returns a newly identified concern to W only when a
 demonstrated failure or concrete source/requirement conflict shows a violation of an
 original task requirement or could change the delivery decision, candidate choice, or
 a key conclusion. The proposed action must fit the remaining permissions and budget,
@@ -268,8 +274,12 @@ descriptions to `delivery_selection`; W receives the exact requested criterion a
 reuses adequate retained controls for the same candidate version and relevant
 conditions, repeating only when changes or new evidence affect their validity or
 replication itself could change the decision. Reassessment first applies the criterion
-to the retained originals, then compares changes
-and already confirmed controls against the original objectives, focusing on
+to the retained originals, then compares eligible original and revised candidates
+on comparable primary objectives and evaluation conditions. When rework is permitted
+and comparable evidence shows a material tradeoff or regression on an original primary
+objective, A prefers a concrete feasible action within the remaining budget and
+permissions that could resolve or avoid the loss before accepting it. A justifies any
+accepted worsening by a tradeoff grounded in the original task, focusing on
 unresolved material evidence and credible uncovered requirements within the
 review budget. Newly prepared version-5 assessment handoffs
 (`assessment_handoff_version=5`) retain the exact previous delivery assessment as

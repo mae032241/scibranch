@@ -161,6 +161,7 @@ def test_frozen_rework_window_closes_both_actions_and_replays_without_clock_read
     choices=c.result_schema('A',**c.response_options(job))['properties']['next_action']['enum']
     assert ('resume_research' not in choices)==closed
     assert ('continue_w' not in choices)==closed
+    assert job['role_purpose_instruction'].count(c.guidance.DELIVERY_CANDIDATE_COMPARISON)==1
     from scidiscovery.research_loop import budget_notice
     notice=budget_notice.closeout_notice(job,{},dimension='time',target_reached=False,
         shared_reached=False,delivery_rework_closed=closed)
@@ -573,8 +574,9 @@ def test_combined_original_criteria_survive_research_return_and_independent_reas
     prior=final_task['assessment_handoff']['reassessment']['previous_a']
     assert prior['step']==3 and prior['next_action']=='resume_research'
     assert prior['decision_request']==request
-    assert 'mark their exact criteria closed' in final_task['role_contract']
-    assert 'do not escalate synthetic stress tests for margin' in final_task['role_contract']
+    for principle in ('close requested criteria', 'eligible original and revised candidates',
+            'original primary objectives', 'primary metrics worsen', 'justify the tradeoff'):
+        assert principle in final_task['role_contract']
     assert c.read(c.host_record(c.workspace(root,3))/'science-output.json')['decision_request']==request
 
 
@@ -1376,8 +1378,8 @@ def test_next_delivery_review_after_post_normal_resume_w_keeps_reassessment_and_
     assert c._load_delivery_review_phase(root,final,base=c.settings(root),sources={},members={})=='reassessment'
     without_handoff={key:value for key,value in final.items() if key!='assessment_handoff'}
     assert c._load_delivery_review_phase(root,without_handoff,base=c.settings(root),sources={},members={})=='reassessment'
-    assert 'mark their exact criteria closed' in final['role_purpose_instruction']
-    assert 'do not escalate synthetic stress tests for margin' in final['role_purpose_instruction']
+    assert 'close requested criteria' in final['role_purpose_instruction']
+    assert 'original primary objectives' in final['role_purpose_instruction']
     final_task=c.read(c.workspace(root,5)/'science-task.json')
     assert final_task['role_contract']==final['role_purpose_instruction']
     assert final_task['assessment_handoff']['reassessment']['previous_a']['step']==2
