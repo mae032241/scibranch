@@ -280,15 +280,15 @@ def test_third_party_postprepare_admission_refusal_returns_exact_pending_call(tm
 
 
 def test_bridge_keeps_verified_preparation_unknown_and_cached_retry_without_prepare(tmp_path, monkeypatch, remote_registry):
-    from scidiscovery.research_loop import worker_execution_bridge as bridge
+    from scidiscovery.research_loop import submission_ledger, worker_execution_bridge as bridge
     root,_,config,_=case(tmp_path,monkeypatch)
     work=c.workspace(root,2);config_path=work/'work/experiment-config.json'
     directory=work/bridge.SUBMISSION_DIRECTORY;directory.mkdir(exist_ok=True)
     private=Path(config['record_dir']).parent
-    claims=private/'worker-submissions';claims.mkdir(exist_ok=True)
+    ledger_file=submission_ledger.ledger_path(root)
     diagnostic=private/'bridge-diagnostics/latest-error.json';diagnostic.parent.mkdir(exist_ok=True)
     server=SimpleNamespace(work=work,directory=directory,config_path=config_path,configuration=config,
-        client=c.read(config_path),claims=claims,diagnostic=diagnostic,record=execution.origin(root,2),
+        client=c.read(config_path),root=root,ledger_path=ledger_file,diagnostic=diagnostic,record=execution.origin(root,2),
         diagnostic_clean=None,
         stop=threading.Event(),environment={},launch=lambda *args:pytest.fail('External preparation cannot launch a local process'))
     effect=tmp_path/'bridge-external-preparation';prepare=DifferentExternalIdentity.prepare
@@ -304,16 +304,18 @@ def test_bridge_keeps_verified_preparation_unknown_and_cached_retry_without_prep
     assert first['code']==2 and first['result']['status']=='unknown' and first['result']['call_id']==call
     assert first['result']['handoff']['call_id']==call
     assert first['result'].get('accepted') is not False
-    outcome=claims/'S001/outcome.json'
-    assert c.read(outcome)['calls']==[] and e.Records(config).calls()==[]
-    originals={claims/'S001'/name:(claims/'S001'/name).read_bytes()
-        for name in ('submit.json','binding.json','response.json','outcome.json')}
+    ledger=submission_ledger.SubmissionLedger(ledger_file)
+    original_row=ledger.get(2,'S001')
+    assert original_row is not None and original_row['state']=='unknown' and original_row['call_id']==call
+    assert original_row['result_ref'] is None and e.Records(config).calls()==[]
+    assert not (private/'worker-submissions').exists()
+    assert not (root/'host-runtime/worker-submissions').exists()
     def forbidden(*args,**kwargs):pytest.fail('Bridge replayed an unresolved external preparation')
     monkeypatch.setattr(DifferentExternalIdentity,'prepare',forbidden)
     bridge._handle(server,raw)
     cached=c.read(directory/'response.json')
     assert cached['code']==2 and cached['result']['status']=='unknown' and cached['result']['call_id']==call
-    assert all(path.read_bytes()==value for path,value in originals.items())
+    assert ledger.get(2,'S001')==original_row
     independent=dict(submission_ref='S002',arguments=['run','--payload',str(_source(root,'independent.py')),
         '--new-plan','--research',_research_file(root,config,'Q')])
     bridge._handle(server,bridge._encoded(independent))
@@ -323,7 +325,9 @@ def test_bridge_keeps_verified_preparation_unknown_and_cached_retry_without_prep
     assert repeated['result']['reason']=='shared_budget_exhausted'
     assert repeated['result']['handoff']['reason']=='shared_budget_exhausted'
     assert effect.read_text().splitlines()==[call]
-    assert all(path.read_bytes()==value for path,value in originals.items())
+    assert ledger.get(2,'S001')==original_row
+    second_row=ledger.get(2,'S002')
+    assert second_row is not None and second_row['submission_seq']>original_row['submission_seq']
     failure=c.read(diagnostic)
     assert failure['submission_ref']==independent['submission_ref']
     assert failure['error']=='_AdmissionBudgetRefused'

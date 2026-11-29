@@ -747,7 +747,7 @@ def test_post_hoc_registration_rejects_static_metric_and_unknown_original(
 @pytest.mark.parametrize('command',['query','collect'])
 def test_bridge_handle_resolves_short_call_and_keeps_claim_bytes(
         tmp_path,monkeypatch,capsys,execution_registry,trusted_local_launch,command):
-    from scidiscovery.research_loop import experiment_client
+    from scidiscovery.research_loop import experiment_client, submission_ledger
     work,config,config_path=_w_config(tmp_path)
     script=work/'code'/'run.py'
     script.write_text('from pathlib import Path\nPath("artifacts").mkdir(exist_ok=True)\n'
@@ -757,9 +757,9 @@ def test_bridge_handle_resolves_short_call_and_keeps_claim_bytes(
         '--retain','artifacts/report.txt'])==0
     call_id=json.loads(capsys.readouterr().out)['call_id']
     directory=work/'work'/'experiment';directory.mkdir()
-    claims=tmp_path/'claims';claims.mkdir()
+    ledger_path=tmp_path/'submission-ledger.sqlite'
     record=tmp_path/'native-record';record.mkdir()
-    server=SimpleNamespace(work=work,directory=directory,claims=claims,record=record,
+    server=SimpleNamespace(work=work,directory=directory,ledger_path=ledger_path,record=record,
         configuration=config,config_path=config_path,client=dict(step=1,attempt=0),
         stop=threading.Event(),environment={},launch=lambda body,accepted,argv,cwd:(argv,cwd,None),
         diagnostic=record/'diagnostic.json',diagnostic_clean=lambda text,limit:text if limit is None else text[:limit])
@@ -776,10 +776,15 @@ def test_bridge_handle_resolves_short_call_and_keeps_claim_bytes(
         server.diagnostic.read_text(encoding='utf-8') if server.diagnostic.exists() else None)
     assert response['result'].get('error')!='call_outside_current_task'
     assert response['result']['handoff']['call_id']==call_id
-    assert (claims/'S001'/'submit.json').read_bytes()==raw
+    ledger=submission_ledger.SubmissionLedger(ledger_path)
+    original_row=ledger.get(1,'S001')
+    assert original_row is not None and original_row['state']=='completed' and original_row['call_id']==call_id
+    assert original_row['request_json'].encode('utf-8')==raw
     assert response['request']==request
-    outcome=json.loads((claims/'S001'/'outcome.json').read_text())
-    assert [call['call_id'] for call in outcome['calls']]==[call_id]
+    assert original_row['result_ref']['kind']=='calls'
+    assert [call['call_id'] for call in original_row['result_ref']['calls']]==[call_id]
+    assert not (tmp_path/'worker-submissions').exists()
+    assert not (Path(config['record_dir']).parent/'worker-submissions').exists()
     monkeypatch.setattr(bridge,'_execute',lambda *args,**options:pytest.fail('Cached claims must never replay'))
     bridge._handle(server,raw)
     cached=json.loads((directory/'response.json').read_text())
@@ -793,7 +798,7 @@ def test_bridge_handle_resolves_short_call_and_keeps_claim_bytes(
         bridge._handle(server,raw)
         rejected=json.loads((directory/'response.json').read_text())
         assert rejected['code']==3 and rejected['result']['status']=='integrity_error'
-        assert (claims/'S001'/'submit.json').read_bytes()==raw
+        assert ledger.get(1,'S001')==original_row
 
 
 def test_declare_idempotency_rejects_retirement_and_predecessor_conflicts(tmp_path):

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from scidiscovery.research_loop import contracts as c, experiment_client, experiments as e
-from scidiscovery.research_loop import managed_wait, worker_execution_bridge as bridge
+from scidiscovery.research_loop import managed_wait, submission_ledger, worker_execution_bridge as bridge
 
 
 @pytest.mark.parametrize('command,source_option', [('run', '--script'), ('compile', '--implementation')])
@@ -162,17 +162,17 @@ def test_execute_forwards_validated_equals_options_with_opaque_script_tail(tmp_p
 def test_equals_call_id_preserves_response_evidence_handoff_and_original_replay(tmp_path, monkeypatch):
     directory = tmp_path/'submission'
     directory.mkdir()
-    claims = tmp_path/'claims'
-    claims.mkdir()
+    ledger_path = tmp_path/'submission-ledger.sqlite'
     configuration = dict(scope=dict(step=2))
-    server = SimpleNamespace(directory=directory, claims=claims, configuration=configuration,
-        client=dict(step=2, attempt=0), diagnostic=tmp_path/'diagnostic.json')
+    server = SimpleNamespace(directory=directory, work=tmp_path, ledger_path=ledger_path,
+        configuration=configuration, client=dict(step=2, attempt=0),
+        diagnostic=tmp_path/'diagnostic.json')
     monkeypatch.setattr(bridge, '_configuration', lambda given: configuration)
     monkeypatch.setattr(e, 'Records', lambda given: SimpleNamespace(
         root=tmp_path/'records', calls=lambda: [Path('original-call')]))
     executions = []
 
-    def execute(given, arguments, *, submission_ref=None):
+    def execute(given, arguments, *, submission_ref=None, ledger_context=None, note_ack=None):
         assert submission_ref=='S001'
         executions.append(list(arguments))
         return dict(code=2, result=dict(status='unknown'))
@@ -188,17 +188,25 @@ def test_equals_call_id_preserves_response_evidence_handoff_and_original_replay(
     response = c.read(directory/'response.json')
     assert response['result']['handoff'] == dict(command='collect', call_id='original-call')
     assert response['request']['arguments'] == ['collect', '--call-id=original-call']
-    claim = claims/'S001'
-    assert (claim/'submit.json').read_bytes() == raw
-    assert c.read(claim/'outcome.json')['calls'] == [dict(
-        call_id='original-call', observation={}, retirement=None)]
-    originals = {name: (claim/name).read_bytes() for name in (
-        'submit.json', 'binding.json', 'response.json', 'outcome.json')}
+    ledger = submission_ledger.SubmissionLedger(ledger_path)
+    original_row = ledger.get(2, 'S001')
+    assert original_row is not None and original_row['state'] == 'unknown'
+    assert original_row['call_id'] == 'original-call'
+    assert original_row['request_json'].encode('utf-8') == raw
+    assert original_row['result_ref'] == dict(kind='calls', calls=[dict(
+        call_id='original-call', observation={}, retirement=None)])
+    assert not (tmp_path/'worker-submissions').exists()
     bridge._handle(server, raw)
-    assert c.read(directory/'response.json') == response
+    replayed = c.read(directory/'response.json')
+    assert replayed['code'] == 2
+    assert replayed['submission_ref'] == 'S001'
+    assert replayed['request'] == response['request']
+    assert replayed['result']['status'] == 'unknown'
+    assert replayed['result']['call_id'] == 'original-call'
+    assert replayed['result']['handoff'] == dict(command='collect', call_id='original-call')
     assert executions == [['collect', '--call-id=original-call']]
     changed = bridge._encoded(dict(submission_ref='S001', arguments=['collect', '--call-id', 'original-call']))
     bridge._handle(server, changed)
     assert c.read(directory/'response.json')['code'] == 3
     assert len(executions) == 1
-    assert all((claim/name).read_bytes() == original for name, original in originals.items())
+    assert ledger.get(2, 'S001') == original_row

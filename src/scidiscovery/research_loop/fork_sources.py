@@ -15,7 +15,7 @@ import stat
 from pathlib import Path
 
 from scidiscovery import archive_io as files
-from . import originals as o
+from . import originals as o, submission_ledger
 
 MAX_ENTRIES = 65536
 MAX_BYTES = 4 * 1024**3
@@ -262,6 +262,8 @@ class _Closure:
 
     def add(self, source, path, *, proof=None, visibility='host_proof'):
         path = o.relative(path)
+        if submission_ledger.is_excluded_path(path):
+            raise ValueError('Host-private submission ledger cannot enter a fork closure')
         if visibility in {'scientific_input', 'historical_science'}:
             return self.reference(source, path, proof=proof, visibility=visibility)
         identity = source.origin_identity
@@ -271,7 +273,10 @@ class _Closure:
         except (OSError, ValueError):
             if proof is None or proof.get('retention') != 'archived' or not proof.get('snapshot'):
                 raise
-            actual = o.resolve_ref(source, dict(ref, path=o.relative(proof['snapshot'])))
+            snapshot = o.relative(proof['snapshot'])
+            if submission_ledger.is_excluded_path(snapshot):
+                raise ValueError('Host-private submission ledger cannot enter a fork closure')
+            actual = o.resolve_ref(source, dict(ref, path=snapshot))
         checked = files.stat_file(actual)
         if any(field in ref and checked[field] != ref[field] for field in ('size_bytes',)):
             raise ValueError('Original changed while collecting its exact proof')
@@ -307,6 +312,8 @@ class _Closure:
     def reference(self, source, path, *, proof, visibility='historical_science'):
         """Keep a declared scientific locator without reading its original bytes."""
         path = o.relative(path)
+        if submission_ledger.is_excluded_path(path):
+            raise ValueError('Host-private submission ledger cannot enter a fork closure')
         if proof is None:
             proof = files.stat_file(o.resolve_ref(source, dict(path=path)))
         if not isinstance(proof, dict) or type(proof.get('size_bytes')) is not int or proof['size_bytes'] < 0:
@@ -581,6 +588,8 @@ class _Closure:
             else:
                 raw=raw.relative_to(source.original_root)
         path=o.relative(raw.as_posix())
+        if submission_ledger.is_excluded_path(path):
+            raise ValueError('Host-private submission ledger cannot enter a fork closure')
         if path.startswith('host-runtime/code-versions/exports/'):
             return  # An expired execution view is not a permanent original.
         if self.entry(source.origin_identity,path,required=False) is None:
@@ -594,7 +603,10 @@ class _Closure:
             if not raw.is_relative_to(source.original_root):
                 source,_=o.material_owner(source,dict(source=str(raw)))
             raw=raw.relative_to(source.original_root)
-        return self.add(source,o.relative(raw.as_posix()),proof=proof)
+        relative=o.relative(raw.as_posix())
+        if submission_ledger.is_excluded_path(relative):
+            raise ValueError('Host-private submission ledger cannot enter a fork closure')
+        return self.add(source,relative,proof=proof)
 
     def call(self, source, row):
         """Keep the exact accepted/terminal controls named by one frozen call row."""
@@ -1180,6 +1192,8 @@ def _validate_manifest(store, manifest, *, full=False):
         raise ValueError('Fork source closure exceeds its finite bounds')
     seen = set()
     for entry in manifest['entries']:
+        if submission_ledger.is_excluded_path(o.relative(entry['path'])):
+            raise ValueError('Fork manifest cannot include host-private submission ledger')
         key = _key(entry['origin_identity'], entry['path'], entry)
         if key in seen:
             raise ValueError('Fork manifest repeats an original identity')

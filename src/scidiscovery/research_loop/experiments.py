@@ -9,7 +9,7 @@ import errno
 from collections.abc import Mapping
 from contextlib import contextmanager, ExitStack
 from contextvars import ContextVar
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, field
 import fcntl
 import hashlib
 import importlib.metadata
@@ -23,6 +23,7 @@ import stat
 import sys
 import time
 import traceback
+from typing import Any
 import uuid
 from functools import wraps
 
@@ -54,85 +55,106 @@ INPUT_SOURCES_CONTRACT = dict(version=1, view='exact_snapshot_sources',
     authoring='current_job_experiment_directory', inputs='frozen_job_originals_and_read_copies',
     scope='framework_declared_inputs_only')
 _DIAGNOSTIC_REPORTER = ContextVar('execution_diagnostic_reporter',default=None)
-_OPERATION_RECEIPT_REPORTER = ContextVar('execution_operation_receipt_reporter',default=None)
-_FETCH_CLAIM = ContextVar('execution_fetch_claim', default=None)
-_METADATA_CLAIM = ContextVar('execution_metadata_claim', default=None)
+
+
+@dataclass
+class SubmissionLedgerContext:
+    """Host-private submission ledger context active only during bridged execution."""
+    ledger: Any
+    step: int
+    submission_ref: str
+    attempt: int
+    receipts: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+
+    def bind_call(self, call_id: str) -> dict[str, Any]:
+        return self.ledger.bind_call(self.step, self.submission_ref, call_id)
+
+    def record_staged_publication(self, **kwargs: Any) -> dict[str, Any]:
+        return self.ledger.record_staged_publication(self.step, self.submission_ref, **kwargs)
+
+    def record_receipt(self, kind: str, payload: dict[str, Any]) -> None:
+        self.receipts.append((kind, payload))
+
+    def ensure_staging_dir(self) -> Path:
+        return self.ledger.ensure_staging_dir()
+
+
+_SUBMISSION_LEDGER_CONTEXT: ContextVar[SubmissionLedgerContext | None] = ContextVar(
+    'execution_submission_ledger_context', default=None
+)
 
 
 @contextmanager
-def metadata_claim(binding):
-    """Retain metadata publication intent under one exact bridge claim."""
-    if not isinstance(binding,dict):raise IntegrityError('Metadata publication requires its exact original claim')
-    token=_METADATA_CLAIM.set(json.loads(encoded(binding)))
-    try:yield
-    finally:_METADATA_CLAIM.reset(token)
-
-
-def _metadata_prepare(command,path,value,result,*,existing=False):
-    """Persist the intended original before its publisher can commit it."""
-    from . import atomic_files,contracts as c
-    binding=_METADATA_CLAIM.get()
-    if binding is None:return False
-    directory=Path(binding['original']['path']).parent
-    path=Path(path)
-    if existing:
-        original=proof(path)
-    else:
-        staged=directory/'metadata-original.json'
-        if staged.exists() or staged.is_symlink():
-            try:existing_value=c.read(c.regular(staged))
-            except (OSError,ValueError) as error:raise IntegrityError('Prepared metadata original changed') from error
-            if existing_value!=value:raise IntegrityError('Prepared metadata original changed')
-        else:
-            atomic_files.publish_bytes(staged,encoded(value),mode=0o400)
-        original=proof(staged)
-    intent=dict(binding=binding,command=command,path=str(path),value=value,result=result,original=original)
-    destination=directory/'metadata-publication.json'
-    if destination.exists() or destination.is_symlink():
-        try:existing_intent=c.read(c.regular(destination))
-        except (OSError,ValueError) as error:raise IntegrityError('Original metadata publication changed') from error
-        if existing_intent!=intent:raise IntegrityError('Original metadata publication changed')
-    else:c.write(destination,intent)
-    if not existing:
-        path.parent.mkdir(parents=True,exist_ok=True)
-        os.link(staged,path,follow_symlinks=False)
-        atomic_files._sync_directory(path.parent)
-    return True
-
-
-def _metadata_published(command,path,result):
-    from . import contracts as c
-    binding=_METADATA_CLAIM.get()
-    if binding is not None:
-        directory=Path(binding['original']['path']).parent
-        c.write(directory/'metadata-ack.json',dict(binding=binding,command=command,
-            original=proof(path),result=result))
-    _operation_receipt(command,path)
-
-
-@contextmanager
-def fetch_claim(binding):
-    """Bind import recovery to one immutable original submission identity."""
-    if not isinstance(binding, dict):
-        raise IntegrityError('Container fetch requires its exact original claim')
-    token = _FETCH_CLAIM.set(json.loads(encoded(binding)))
+def submission_ledger_context(context: SubmissionLedgerContext | None):
+    """Bind host-private submission ledger operations for one bridged request."""
+    if context is not None and not isinstance(context, SubmissionLedgerContext):
+        raise IntegrityError('Submission ledger context must be a SubmissionLedgerContext instance')
+    token = _SUBMISSION_LEDGER_CONTEXT.set(context)
     try:
-        yield
+        yield context
     finally:
-        _FETCH_CLAIM.reset(token)
+        _SUBMISSION_LEDGER_CONTEXT.reset(token)
 
 
-@contextmanager
-def operation_receipt_reporter(reporter):
-    """Pass exact successful host receipt locators to the active claim owner."""
-    token=_OPERATION_RECEIPT_REPORTER.set(reporter)
-    try:yield
-    finally:_OPERATION_RECEIPT_REPORTER.reset(token)
+def _file_sha256(path, *, context=None):
+    digest = hashlib.sha256()
+    with Path(path).open('rb') as stream:
+        while True:
+            if context is not None:
+                context.remaining_seconds()
+            block = stream.read(65536)
+            if not block:
+                break
+            digest.update(block)
+    return digest.hexdigest()
 
 
-def _operation_receipt(command,path):
-    reporter=_OPERATION_RECEIPT_REPORTER.get()
-    if reporter is not None:reporter(command,path)
+def _publish_staged_metadata(path, raw, *, kind, result_ref, call_id=None):
+    """Publish immutable metadata atomically; when bridged, commit staging proof to ledger first."""
+    from . import atomic_files
+    import tempfile
+    ctx = _SUBMISSION_LEDGER_CONTEXT.get()
+    path = Path(path)
+    if ctx is None:
+        atomic_files.publish_bytes(path, raw, mode=0o400)
+        return
+    staging_dir = ctx.ensure_staging_dir()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temp_name = tempfile.mkstemp(prefix='.meta-', suffix='.staged', dir=staging_dir)
+    staged_path = Path(temp_name)
+    committed = False
+    try:
+        with os.fdopen(descriptor, 'wb') as output:
+            output.write(raw)
+            output.flush()
+            os.fchmod(output.fileno(), 0o400)
+            os.fsync(output.fileno())
+        atomic_files._sync_directory(staging_dir)
+        staged_proof = proof(staged_path)
+        digest = hashlib.sha256(raw).hexdigest()
+        ctx.record_staged_publication(
+            call_id=call_id,
+            destination_path=str(path),
+            staged_path=str(staged_path),
+            staged_file_identity=list(staged_proof['file_stat']),
+            expected_sha256=digest,
+            result_ref=result_ref,
+        )
+        committed = True
+        os.link(staged_path, path, follow_symlinks=False)
+        atomic_files._sync_directory(path.parent)
+        try:
+            staged_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        ctx.record_receipt(kind, result_ref)
+    except BaseException:
+        if not committed:
+            try:
+                staged_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
 
 
 @contextmanager
@@ -1800,6 +1822,9 @@ class Records:
                 destination.parent.mkdir(exist_ok=True)
                 from . import instance_archive
                 instance_archive._publish(directory,destination)
+                ctx=_SUBMISSION_LEDGER_CONTEXT.get()
+                if ctx is not None:
+                    ctx.bind_call(descriptor.name)
                 display_accepted=dict(accepted,_display_first_call=expected_calls==[])
                 self.live_status(descriptor.name,'accepted',accepted=display_accepted)
         finally:
@@ -2627,6 +2652,9 @@ def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, cl
                     _code_version=dict(code_version),client_facts=client_facts,preflight=preflight)
         if not local_preparation:
             records.commit_pending_declaration(context=operation_context)
+            ctx=_SUBMISSION_LEDGER_CONTEXT.get()
+            if ctx is not None:
+                ctx.bind_call(call_id)
         preparation_started=True
         prepared = adapter.prepare(descriptor, preparation_profile='research_loop.v1', exchange_directory=records.root)
         if local_preparation:
@@ -2901,8 +2929,11 @@ def _compile_implementation(config,adapter,source,aliases,output,*,client_facts)
     receipt=directory/'publication.json'
     c.write(receipt,dict(package=original,client=proof(directory/'client.json'),public=proof(output)))
     receipt.chmod(0o400)
-    _operation_receipt('compile',receipt)
-    return dict(status='compiled',path=str(output.relative_to(work)),qualification=result.get('qualification'))
+    public_result=dict(status='compiled',path=str(output.relative_to(work)),qualification=result.get('qualification'))
+    ctx=_SUBMISSION_LEDGER_CONTEXT.get()
+    if ctx is not None:
+        ctx.record_receipt('compile',dict(kind='compile',path=str(receipt),proof=proof(receipt),response=public_result))
+    return public_result
 
 
 class CallerError(ValueError):
@@ -3250,104 +3281,152 @@ def call_registrations(call_dir, *, call_id, scope):
     return entries
 
 
-def _recover_metadata_publication(config, *, binding, command, allow_repair=True, read_only=False):
-    """Recover a committed exact metadata original without redispatching it."""
-    from . import contracts as c,worker_research
-    directory=Path(binding['original']['path']).parent
-    path=directory/'metadata-publication.json'
-    try:path.lstat()
-    except FileNotFoundError:return None
-    try:intent=c.read(c.regular(path))
-    except (OSError,ValueError) as error:
-        raise IntegrityError('Metadata publication intent is unavailable') from error
-    if (not isinstance(intent,dict) or set(intent)!={'binding','command','path','value','result','original'}
-            or intent['binding']!=binding or intent['command']!=command
-            or not isinstance(intent['path'],str)):
-        raise IntegrityError('Metadata publication lost its original claim')
-    saved_original=intent['original']
-    if (not isinstance(saved_original,dict)
-            or not isinstance(saved_original.get('path'),str)
-            or type(saved_original.get('size_bytes')) is not int or saved_original['size_bytes']<0
-            or type(saved_original.get('file_stat')) is not list or len(saved_original['file_stat'])!=4
-            or any(type(item) is not int for item in saved_original['file_stat'])
-            or saved_original['file_stat'][2]!=saved_original['size_bytes']):
-        raise IntegrityError('Metadata publication original reference is invalid')
-    original=Path(intent['path'])
-    if (not original.is_absolute() or original.resolve()!=original
-            or not (original.is_relative_to(Path(config['record_dir']))
-                or command=='research-declare' and original==directory/'metadata-result.json')):
-        raise IntegrityError('Metadata publication escaped its original record namespace')
-    staged=directory/'metadata-original.json'
-    if saved_original['path'] not in {str(original),str(staged)}:
-        raise IntegrityError('Metadata publication original reference escaped its exact claim')
-    ack=directory/'metadata-ack.json'
-    try:ack.lstat()
-    except FileNotFoundError:ack_present=False
-    else:
-        ack_present=True
-        try:c.regular(ack)
-        except (OSError,ValueError) as error:
-            raise IntegrityError('Metadata publication acknowledgement must be a regular file') from error
-    try:original.lstat()
-    except FileNotFoundError:
-        if ack_present:raise IntegrityError('Acknowledged metadata original is unavailable') from None
-        return None
-    try:reference=proof(c.regular(original))
-    except (OSError,ValueError) as error:
-        raise IntegrityError('Metadata publication original must be a regular file') from error
-    staged_link=(saved_original['path']==str(staged) and original!=directory/'metadata-result.json')
-    if not ack_present and staged_link and reference['file_stat'][1]!=saved_original['file_stat'][1]:
-        if staged.exists() or staged.is_symlink():
-            try:staged_ref=proof(c.regular(staged))
-            except (OSError,ValueError) as error:
-                raise IntegrityError('Prepared metadata original must be a regular file') from error
-            if staged_ref['file_stat'][:2]!=reference['file_stat'][:2]:
-                return None
-        else:
-            return None
-    try:observed_value=c.read(c.regular(original))
-    except (OSError,ValueError) as error:
-        raise IntegrityError('Metadata publication original changed') from error
-    if observed_value!=intent['value']:
-        raise IntegrityError('Metadata publication original changed')
-    if not _matches_retained_file(reference,saved_original):
-        raise IntegrityError('Metadata publication belongs to a different original operation')
-    expected=dict(binding=binding,command=command,original=reference,result=intent['result'])
-    if ack_present:
-        try:ack_value=c.read(c.regular(ack))
-        except (OSError,ValueError) as error:
-            raise IntegrityError('Metadata publication acknowledgement changed') from error
-        if (not isinstance(ack_value,dict) or set(ack_value)!={'binding','command','original','result'}
-                or ack_value['binding']!=binding or ack_value['command']!=command
-                or ack_value['result']!=intent['result']
-                or not isinstance(ack_value['original'],dict)
-                or set(ack_value['original'])!={'path','size_bytes','file_stat'}
-                or ack_value['original'].get('path')!=str(original)
-                or not _matches_retained_file(reference,ack_value['original'])):
-            raise IntegrityError('Metadata publication acknowledgement changed')
-    elif not read_only:c.write(ack,expected)
-    if not read_only and allow_repair and command=='research-declare' and original.parent==Path(config['record_dir'])/'research':
-        with Records(config).admission_lease():
-            worker_research.load(config,recover=True)
-    return intent['result'],original
-
-
 @_configuration_effect
-def _recover_metadata_publication_write(config, *, binding, command, allow_repair=True):
-    return _recover_metadata_publication(config, binding=binding, command=command,
-        allow_repair=allow_repair, read_only=False)
+def _repair_research_head(config):
+    from . import worker_research
+    with Records(config).admission_lease():
+        worker_research.load(config, recover=True)
 
 
-def recover_metadata_publication(config, *, binding, command, allow_repair=True, read_only=False):
-    """Recover a committed exact metadata original without redispatching it."""
-    if read_only:
-        if config.get('scope') is not None:
-            from .protocol import require_scope
-            require_scope(config['scope'])
-        return _recover_metadata_publication(config, binding=binding, command=command,
-            allow_repair=False, read_only=True)
-    return _recover_metadata_publication_write(config, binding=binding, command=command,
-        allow_repair=allow_repair)
+def recover_staged_publication(config, row, *, read_only=False):
+    """Verify or recover one staged metadata publication from its SQLite ledger row."""
+    from . import contracts as c, worker_research
+    if config.get('scope') is not None:
+        from .protocol import require_scope
+        require_scope(config['scope'])
+    if not isinstance(row, dict):
+        raise IntegrityError('Staged publication recovery requires a submission ledger row')
+    command = row.get('command')
+    if command not in {'register', 'memo', 'research-declare'}:
+        raise IntegrityError('Unsupported staged publication command')
+    completed_state = row.get('state') == 'completed'
+    result_ref = row.get('result_ref')
+    if result_ref is None:
+        if completed_state:
+            raise IntegrityError('Committed publication record lost its result reference')
+        return None
+    if (not isinstance(result_ref, dict) or result_ref.get('kind') != command
+            or not isinstance(result_ref.get('response'), dict)):
+        raise IntegrityError('Staged publication result reference is malformed')
+    if command == 'research-declare' and result_ref.get('noop') is True and result_ref.get('path') is None:
+        if (row.get('destination_path') is not None
+                or row.get('staged_file_identity') is not None
+                or row.get('expected_sha256') is not None):
+            raise IntegrityError('No-op research declaration has unexpected file bindings')
+        init_state = worker_research.initial(config)
+        if (result_ref.get('revision') != init_state['revision']
+                or result_ref['response'].get('status') != 'research_declared'
+                or result_ref['response'].get('research') != worker_research.project(init_state)):
+            raise IntegrityError('No-op research declaration differs from its initial task state')
+        try:
+            worker_research.load(config, recover=False)
+        except (OSError, ValueError) as error:
+            raise IntegrityError('Research declaration head is unreadable') from error
+        return dict(result_ref['response'])
+
+    dest_str = row.get('destination_path')
+    identity = row.get('staged_file_identity')
+    expected_sha256 = row.get('expected_sha256')
+    if (not isinstance(dest_str, str) or not dest_str or result_ref.get('path') != dest_str
+            or type(identity) is not list or len(identity) != 4
+            or any(type(part) is not int for part in identity)
+            or not isinstance(expected_sha256, str)
+            or re.fullmatch(r'[0-9a-f]{64}', expected_sha256) is None):
+        raise IntegrityError('Staged publication identity is malformed')
+
+    record_root = Path(config['record_dir'])
+    dest = Path(dest_str)
+    if not dest.is_absolute() or '..' in dest.parts:
+        raise IntegrityError('Staged publication escaped its original record namespace')
+
+    call_id = None
+    if command == 'memo':
+        if dest.parent != record_root / 'memos' or re.fullmatch(r'M[0-9]{3,}\.json', dest.name) is None:
+            raise IntegrityError('Staged memo escaped its original record namespace')
+    elif command == 'research-declare':
+        if dest.parent != record_root / 'research' or re.fullmatch(r'[0-9]{6}\.json', dest.name) is None:
+            raise IntegrityError('Staged research declaration escaped its original record namespace')
+    else:  # register
+        call_id = result_ref.get('call_id')
+        if (not isinstance(call_id, str) or not ID.fullmatch(call_id) or call_id in {'.', '..'}
+                or row.get('call_id') != call_id):
+            raise IntegrityError('Staged registration lost its exact original call binding')
+        call_dir = record_root / 'calls' / call_id
+        if not (dest == call_dir / 'completed.json'
+                or (dest.parent == call_dir / 'registrations'
+                    and re.fullmatch(r'[0-9]{4}\.json', dest.name) is not None)):
+            raise IntegrityError('Staged registration escaped its original record namespace')
+
+    try:
+        st = dest.lstat()
+    except FileNotFoundError:
+        if completed_state:
+            raise IntegrityError('Committed publication original is unavailable') from None
+        return None
+    except OSError as error:
+        raise IntegrityError('Staged publication original is unreadable') from error
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or dest.resolve() != dest:
+        raise IntegrityError('Staged publication original must be an ordinary regular file')
+
+    try:
+        observed = proof(c.regular(dest, limit=MAX_BYTES))
+    except (OSError, ValueError) as error:
+        raise IntegrityError('Staged publication original is unavailable') from error
+    if observed['file_stat'][1] != identity[1]:
+        if completed_state:
+            raise IntegrityError('Committed publication original changed')
+        return None
+    if observed['file_stat'][1:] != identity[1:]:
+        raise IntegrityError('Staged publication original changed')
+    try:
+        actual_sha256 = _file_sha256(dest)
+        after = proof(c.regular(dest, limit=MAX_BYTES))
+    except (OSError, ValueError) as error:
+        raise IntegrityError('Staged publication original is unreadable') from error
+    if actual_sha256 != expected_sha256 or after != observed:
+        raise IntegrityError('Staged publication original changed')
+
+    try:
+        doc = json.loads(read(dest, MAX_BYTES))
+    except (OSError, ValueError) as error:
+        raise IntegrityError('Staged publication original is malformed') from error
+
+    if command == 'register':
+        Records(config).accepted(call_id)
+        if not isinstance(doc, dict) or doc.get('call_id') != call_id or doc.get('scope') != config['scope']:
+            raise IntegrityError('Staged registration original differs from its call binding')
+    elif command == 'memo':
+        if (not isinstance(doc, dict) or doc.get('scope') != config['scope']
+                or doc.get('memo_id') != result_ref.get('memo_id')):
+            raise IntegrityError('Staged memo original differs from its task binding')
+    else:  # research-declare
+        try:
+            state_doc = worker_research.validate_state(doc, config['scope'])
+        except ValueError as error:
+            raise IntegrityError('Staged research declaration is malformed') from error
+        if (state_doc['revision'] != result_ref.get('revision')
+                or state_doc['goal_id'] != config.get('worker_research_goal_id')):
+            raise IntegrityError('Staged research declaration differs from its task binding')
+        if not read_only and not result_ref.get('noop'):
+            try:
+                head = worker_research.load(config, recover=False)
+            except (OSError, ValueError) as error:
+                raise IntegrityError('Research declaration head is unreadable') from error
+            if head['revision'] < state_doc['revision']:
+                _repair_research_head(config)
+
+    if not read_only and isinstance(row.get('staged_path'), str) and row['staged_path']:
+        staged = Path(row['staged_path'])
+        if (staged.is_absolute() and '..' not in staged.parts
+                and staged.parent.name == '.submission-staging'
+                and staged.name.startswith('.meta-')):
+            try:
+                staged_st = staged.lstat()
+                if stat.S_ISREG(staged_st.st_mode):
+                    staged.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return dict(result_ref['response'])
 
 
 @_configuration_effect
@@ -3423,8 +3502,20 @@ def publish_registration(config, *, call_id, artifact, label=None, metric=None):
                     or (metric is not None and item.get('metric')!=metric.strip())):
                 raise CallerError('This artifact is already registered with a different label or metric; preserve its original declaration.')
             response=registration_response(item,index,already_registered=True)
-            _metadata_prepare('register',receipt,json.loads(read(receipt)),response,existing=True)
-            _metadata_published('register',receipt,response)
+            ctx=_SUBMISSION_LEDGER_CONTEXT.get()
+            if ctx is not None:
+                existing_proof=proof(receipt)
+                existing_digest=_file_sha256(receipt)
+                result_ref=dict(kind='register',path=str(receipt),call_id=resolved_id,response=response)
+                ctx.record_staged_publication(
+                    call_id=resolved_id,
+                    destination_path=str(receipt),
+                    staged_path=None,
+                    staged_file_identity=list(existing_proof['file_stat']),
+                    expected_sha256=existing_digest,
+                    result_ref=result_ref,
+                )
+                ctx.record_receipt('register',result_ref)
             return response
         for idx, item in enumerate(base_candidates, 1):
             if isinstance(item, dict) and item.get('artifact') == checked_artifact:
@@ -3453,9 +3544,8 @@ def publish_registration(config, *, call_id, artifact, label=None, metric=None):
         reg_path = reg_dir / f'{sequence:04d}.json'
         record = dict(version=1, sequence=sequence, call_id=resolved_id, scope=config['scope'], declaration=declaration)
         response=registration_response(declaration,len(base_candidates)+sequence,already_registered=False)
-        if not _metadata_prepare('register',reg_path,record,response):
-            atomic_files.publish_bytes(reg_path, encoded(record), mode=0o400)
-        _metadata_published('register',reg_path,response)
+        result_ref=dict(kind='register',path=str(reg_path),call_id=resolved_id,response=response)
+        _publish_staged_metadata(reg_path,encoded(record),kind='register',result_ref=result_ref,call_id=resolved_id)
         return response
 
 
@@ -3650,9 +3740,8 @@ def publish_memo(config, *, kind, text, refs=(), applicability=None, action=None
             raise CallerError('Memo exceeds the accepted record size.')
         result=dict(status='memo_recorded', memo_id=memo_id, kind=kind, refs=resolved_refs)
         path=memo_dir / f'{memo_id}.json'
-        if not _metadata_prepare('memo',path,doc,result):
-            atomic_files.publish_bytes(path, body, mode=0o400)
-        _metadata_published('memo',path,result)
+        result_ref=dict(kind='memo', path=str(path), memo_id=memo_id, response=result)
+        _publish_staged_metadata(path, body, kind='memo', result_ref=result_ref)
         return result
 
 
@@ -3726,60 +3815,49 @@ def _fetch_receipts(records):
         except (OSError, ValueError) as error:
             raise IntegrityError('Fetch receipt is unreadable') from error
         if (not isinstance(value, dict)
-                or type(value.get('version')) is not int or value['version'] not in (1, 2)
-                or type(value.get('sequence')) is not int or value['sequence'] != index
-                or value.get('scope') != records.config['scope']):
+                or set(value) != {'version', 'sequence', 'scope', 'submission', 'source',
+                                  'path', 'relative_path', 'size_bytes', 'sha256', 'file_stat'}
+                or value['version'] != 3
+                or type(value['sequence']) is not int or value['sequence'] != index
+                or value['scope'] != records.config['scope']
+                or not isinstance(value['source'], str) or not value['source']
+                or not isinstance(value['path'], str) or not value['path']
+                or not isinstance(value['relative_path'], str) or not value['relative_path']
+                or type(value['size_bytes']) is not int or value['size_bytes'] < 0
+                or not isinstance(value['sha256'], str) or re.fullmatch(r'[0-9a-f]{64}', value['sha256']) is None
+                or type(value['file_stat']) is not list or len(value['file_stat']) != 4
+                or any(type(item) is not int for item in value['file_stat'])
+                or value['file_stat'][2] != value['size_bytes']):
             raise IntegrityError('Fetch receipt changed its original task binding')
-        if 'ready_original' in value or value['version'] == 2:
-            ready_original = value.get('ready_original')
-            if (not isinstance(ready_original, dict)
-                    or set(ready_original) != {'path', 'size_bytes', 'file_stat'}
-                    or not isinstance(ready_original.get('path'), str)
-                    or type(ready_original.get('size_bytes')) is not int or ready_original['size_bytes'] < 0
-                    or type(ready_original.get('file_stat')) is not list or len(ready_original['file_stat']) != 4
-                    or any(type(item) is not int for item in ready_original['file_stat'])):
-                raise IntegrityError('Fetch receipt changed its original task binding')
+        submission = value['submission']
+        if submission is not None and (
+                not isinstance(submission, dict)
+                or set(submission) != {'step', 'submission_ref'}
+                or type(submission['step']) is not int or submission['step'] < 1
+                or submission['step'] != records.config['scope']['step']
+                or not isinstance(submission['submission_ref'], str) or not submission['submission_ref']):
+            raise IntegrityError('Fetch receipt changed its original task binding')
         receipts.append((path, value))
     return receipts
 
 
-def _fetch_ready_path(records, binding):
-    name = uuid.uuid4().hex if binding is None else hashlib.sha256(encoded(binding)).hexdigest()
-    directory = records.root / 'fetch-ready'
-    if directory.resolve() != directory or directory.exists() and not directory.is_dir():
-        raise IntegrityError('Fetch transaction namespace changed')
-    return directory / (name + '.json')
-
-
-def _fetch_file_matches(path, original, *, context):
+def _fetch_file_matches(path, expected_identity, expected_sha256, *, context=None):
     """Observe both generation and bytes; equal content never adopts a replacement."""
-    observed = proof(path, context=context)
-    if not _matches_retained_file(observed, original):
+    if (type(expected_identity) is not list or len(expected_identity) != 4
+            or any(type(item) is not int for item in expected_identity)
+            or not isinstance(expected_sha256, str)
+            or re.fullmatch(r'[0-9a-f]{64}', expected_sha256) is None):
+        raise IntegrityError('Prepared container import identity is invalid')
+    reference = dict(size_bytes=expected_identity[2], file_stat=expected_identity)
+    try:
+        observed = proof(path, context=context)
+    except (OSError, ValueError) as error:
+        raise IntegrityError('Prepared container import file changed') from error
+    if not _matches_retained_file(observed, reference):
         raise IntegrityError('Prepared container import file changed')
-    digest = hashlib.sha256()
-    with Path(path).open('rb') as stream:
-        while True:
-            context.remaining_seconds()
-            block = stream.read(65536)
-            if not block:
-                break
-            digest.update(block)
-    if digest.hexdigest() != original['sha256'] or proof(path, context=context) != observed:
+    if _file_sha256(path, context=context) != expected_sha256 or proof(path, context=context) != observed:
         raise IntegrityError('Prepared container import file changed')
     return observed
-
-
-def _fetch_receipt_matches(receipt, ready_path, fetched, scope, reference):
-    expected_keys = {'version', 'sequence', 'scope', 'source', 'path', 'size_bytes', 'sha256', 'ready_original'}
-    ready_original = receipt.get('ready_original') if isinstance(receipt, dict) else None
-    return (isinstance(receipt, dict) and set(receipt) == expected_keys
-        and receipt['version'] == 2 and type(receipt['sequence']) is int and receipt['sequence'] >= 1
-        and receipt['scope'] == scope
-        and all(receipt[key] == fetched[key] for key in ('source', 'path', 'size_bytes', 'sha256'))
-        and isinstance(ready_original, dict)
-        and set(ready_original) == {'path', 'size_bytes', 'file_stat'}
-        and ready_original['path'] == str(ready_path)
-        and _matches_retained_file(reference, ready_original))
 
 
 def _fetch_stage_cleanup(staged):
@@ -3793,212 +3871,193 @@ def _fetch_stage_cleanup(staged):
         pass
 
 
+def _cleanup_verified_fetch_stage(staged_path, identity, *, context=None, work=None, strict_match=False):
+    if not isinstance(staged_path, (str, Path)) or not str(staged_path):
+        return
+    staged = Path(staged_path)
+    if work is not None and not (
+            staged.is_absolute() and '..' not in staged.parts
+            and staged.name == 'file' and staged.parent.name.startswith('.scid-fetch-')
+            and staged.is_relative_to(work)):
+        return
+    if not (staged.exists() or staged.is_symlink()):
+        return
+    if identity is not None:
+        observed = proof(staged, context=context)
+        if observed['file_stat'][1] != identity[1] or (
+                strict_match and not _matches_retained_file(observed, dict(size_bytes=identity[2], file_stat=identity))):
+            raise IntegrityError('Prepared container import staging file changed')
+    _fetch_stage_cleanup(staged)
+
+
 def _fetch_operation_seconds(config):
     # Direct Python imports historically need no managed execution timeout;
     # retain the adapter's finite default while honoring configured collection.
     return config.get('collection_seconds', config.get('max_seconds', 60))
 
 
-def _complete_container_fetch(records, ready_path, ready, destination, receipts, *, allow_publish, recovery):
-    from . import atomic_files, storage_policy as storage
-    context = storage.Deadline(_fetch_operation_seconds(records.config))
-    staged = Path(ready['staged_path'])
-    reference = proof(ready_path, context=context)
-    matches = [(path, value) for path, value in receipts
-        if isinstance(value.get('ready_original'), dict) and value['ready_original'].get('path') == str(ready_path)]
+def _publish_fetch_receipt(records, *, destination, source, relative_path, dest_proof, expected_sha256, submission, receipts):
+    from . import atomic_files
+    atomic_files._sync_directory(destination.parent)
+    sequence = len(receipts) + 1
+    receipt_path = records.root / 'fetches' / f'{sequence:04d}.json'
+    receipt = dict(
+        version=3, sequence=sequence, scope=records.config['scope'], submission=submission,
+        source=source, path=str(destination), relative_path=relative_path,
+        size_bytes=dest_proof['size_bytes'], sha256=expected_sha256, file_stat=list(dest_proof['file_stat']),
+    )
+    atomic_files.publish_bytes(receipt_path, encoded(receipt), mode=0o400)
+    return receipt_path
+
+
+def _install_container_fetch(
+    records, *, staged, destination, source, relative_path,
+    staged_identity, expected_sha256, submission, receipts, context,
+):
+    expected_ref = dict(size_bytes=staged_identity[2], file_stat=staged_identity)
+    if not _matches_retained_file(proof(staged, context=context), expected_ref):
+        raise IntegrityError('Prepared container import file changed')
+    os.link(staged, destination, follow_symlinks=False)
+    dest_proof = proof(destination, context=context)
+    if not _matches_retained_file(dest_proof, expected_ref):
+        raise IntegrityError('Prepared container import file changed')
+    receipt_path = _publish_fetch_receipt(
+        records, destination=destination, source=source, relative_path=relative_path,
+        dest_proof=dest_proof, expected_sha256=expected_sha256, submission=submission, receipts=receipts,
+    )
+    _cleanup_verified_fetch_stage(staged, staged_identity, context=context)
+    return receipt_path
+
+
+def _recover_container_fetch_body(config, row, *, same_attempt=False, read_only=False):
+    from . import experiment_client, storage_policy as storage
+    if not isinstance(row, dict) or row.get('command') != 'fetch':
+        raise IntegrityError('Container fetch recovery requires a fetch submission record')
+    step, submission_ref = row.get('step'), row.get('submission_ref')
+    if type(step) is not int or step < 1 or not isinstance(submission_ref, str) or not submission_ref:
+        raise IntegrityError('Container fetch recovery requires a valid submission identity')
+    submission = dict(step=step, submission_ref=submission_ref)
+    facts = experiment_client.load_client_facts(config)
+    if facts['work'] is None:
+        raise CallerError('Container file fetch requires an assigned task workspace.')
+    work = Path(facts['work']).absolute()
+    records = Records(config)
+    context = storage.Deadline(_fetch_operation_seconds(config))
+    source, dest_str = row.get('source_path'), row.get('destination_path')
+    identity, expected_sha256 = row.get('staged_file_identity'), row.get('expected_sha256')
+
+    receipts = _fetch_receipts(records)
+    matches = [(path, value) for path, value in receipts if value.get('submission') == submission]
     if len(matches) > 1:
         raise IntegrityError('Container import has multiple original receipts')
-    fetched = {key: ready[key] for key in ('source', 'path', 'size_bytes', 'sha256')}
     if matches:
         receipt_path, receipt = matches[0]
-        if not _fetch_receipt_matches(receipt, ready_path, fetched, records.config['scope'], reference):
+        if (source is not None and receipt['source'] != source
+                or dest_str is not None and receipt['path'] != dest_str
+                or expected_sha256 is not None and receipt['sha256'] != expected_sha256
+                or identity is not None and receipt['file_stat'][1:] != identity[1:]):
             raise IntegrityError('Container import receipt changed its prepared original')
-        # The sealed receipt describes a completed historical import. Its new
-        # writable code can subsequently change or disappear without replay.
-    else:
-        if destination.exists():
-            _fetch_file_matches(destination, ready, context=context)
-        else:
-            if not allow_publish:
-                return None
-            if recovery:
-                _fetch_file_matches(staged, ready, context=context)
-            elif proof(staged, context=context)['file_stat'] != ready['file_stat']:
-                raise IntegrityError('Prepared container import file changed')
-            os.link(staged, destination, follow_symlinks=False)
-            if not _matches_retained_file(proof(destination, context=context), ready):
-                raise IntegrityError('Prepared container import file changed')
-        # Recovery may observe a link installed immediately before a crash;
-        # that existing name still needs its directory durability boundary.
-        atomic_files._sync_directory(destination.parent)
-        receipt_path = records.root / 'fetches' / f'{len(receipts) + 1:04d}.json'
-        receipt = dict(version=2, sequence=len(receipts) + 1, scope=records.config['scope'],
-            **fetched, ready_original=reference)
-        atomic_files.publish_bytes(receipt_path, encoded(receipt), mode=0o400)
-    if staged.exists() or staged.is_symlink():
-        # The mutable workspace link never becomes an immutable payload proof.
-        # Only the small, sealed ready/receipt records remain after completion.
-        observed = proof(staged, context=context)
-        if observed['file_stat'][1] != ready['file_stat'][1] or not matches and not _matches_retained_file(observed, ready):
-            raise IntegrityError('Prepared container import staging file changed')
-        _fetch_stage_cleanup(staged)
-    return fetched, receipt_path
+        public_result = dict(
+            status='fetched', source=receipt['source'], path=receipt['relative_path'],
+            size_bytes=receipt['size_bytes'], sha256=receipt['sha256'],
+        )
+        if not read_only:
+            _cleanup_verified_fetch_stage(row.get('staged_path'), identity, context=context, work=work)
+        return public_result, receipt_path
 
+    if row.get('state') == 'completed':
+        raise IntegrityError('Sealed fetch submission lost its original receipt')
 
-def _recover_anonymous_container_fetch(records, work, source, destination, receipts):
-    """Reconcile an installed standalone original without adopting it for a claim."""
-    directory = records.root / 'fetch-ready'
-    if directory.resolve() != directory or directory.exists() and not directory.is_dir():
-        raise IntegrityError('Fetch transaction namespace changed')
-    if not directory.exists():
+    if not (isinstance(source, str) and source
+            and isinstance(dest_str, str) and dest_str
+            and type(identity) is list and len(identity) == 4
+            and all(type(item) is int for item in identity)
+            and isinstance(expected_sha256, str)
+            and re.fullmatch(r'[0-9a-f]{64}', expected_sha256) is not None):
         return None
-    completed = {value['ready_original'].get('path') for _, value in receipts
-        if isinstance(value.get('ready_original'), dict)}
-    observed = proof(destination)
-    matches = []
-    for path in sorted(directory.iterdir()):
-        # Anonymous transactions use random 32-digit identities. Exact bridge
-        # claims use 64-digit binding hashes and can only recover by that claim.
-        if re.fullmatch(r'[0-9a-f]{32}\.json', path.name) is None or str(path) in completed:
-            continue
-        ready = json.loads(read(path, MAX_BYTES))
-        if (not isinstance(ready, dict) or ready.get('claim') is not None
-                or ready.get('scope') != records.config['scope'] or ready.get('source') != source
-                or ready.get('path') != str(destination)
-                or ready.get('size_bytes') != observed['size_bytes']
-                or not _matches_retained_file(observed, ready)):
-            continue
-        if (set(ready) != {'version', 'scope', 'claim', 'staged_path', 'source', 'path',
-                'size_bytes', 'sha256', 'file_stat'} or ready['version'] != 1):
-            raise IntegrityError('Standalone container fetch original changed')
-        staged = Path(ready['staged_path'])
-        if (staged.name != 'file' or not staged.parent.name.startswith('.scid-fetch-')
-                or staged.resolve() != staged or not staged.is_relative_to(work)):
-            raise IntegrityError('Container fetch staging namespace changed')
-        matches.append((path, ready))
-    if len(matches) > 1:
-        raise IntegrityError('Standalone container import has multiple prepared originals')
-    if not matches:
-        return None
-    ready_path, ready = matches[0]
-    # This route never installs a missing path and never consults the adapter.
-    return _complete_container_fetch(records, ready_path, ready, destination, receipts,
-        allow_publish=False, recovery=True)
 
+    dest = Path(dest_str)
+    if not dest.is_absolute() or '..' in dest.parts or not dest.is_relative_to(work):
+        raise IntegrityError('Container fetch destination escaped its assigned workspace')
+    rel_path = dest.relative_to(work).as_posix()
+    public_result = dict(status='fetched', source=source, path=rel_path, size_bytes=identity[2], sha256=expected_sha256)
 
-def _load_fetch_recovery(config, source, destination, *, binding, work, records):
-    destination = Path(destination)
-    if not destination.is_absolute():
-        destination = work / destination
-    ready_path = _fetch_ready_path(records, binding)
-    if not ready_path.exists() and not ready_path.is_symlink():
-        return None
     try:
-        ready = json.loads(read(ready_path, MAX_BYTES))
-    except (OSError, ValueError) as error:
-        raise IntegrityError('Container fetch recovery original is unreadable') from error
-    if (not isinstance(ready, dict) or set(ready) != {'version', 'scope', 'claim', 'staged_path',
-            'source', 'path', 'size_bytes', 'sha256', 'file_stat'}
-            or ready['version'] != 1 or ready['scope'] != config['scope'] or ready['claim'] != binding
-            or ready['source'] != source or ready['path'] != str(destination)
-            or not isinstance(ready['staged_path'], str)
-            or type(ready['size_bytes']) is not int or ready['size_bytes'] < 0
-            or not isinstance(ready['sha256'], str) or re.fullmatch(r'[0-9a-f]{64}', ready['sha256']) is None
-            or type(ready['file_stat']) is not list or len(ready['file_stat']) != 4
-            or any(type(item) is not int for item in ready['file_stat'])
-            or ready['file_stat'][2] != ready['size_bytes']):
-        raise IntegrityError('Container fetch recovery differs from its original claim')
-    staged = Path(ready['staged_path'])
+        st = dest.lstat()
+        dest_present = True
+    except FileNotFoundError:
+        st, dest_present = None, False
+    except OSError as error:
+        if read_only:
+            return None
+        raise IntegrityError('Prepared container import file changed') from error
+
+    if dest_present:
+        if read_only:
+            if not stat.S_ISREG(st.st_mode) or st.st_ino != identity[1]:
+                return None
+            try:
+                _observe_fetch_destination(work, dest, allow_existing=True)
+                _fetch_file_matches(dest, identity, expected_sha256, context=context)
+            except TimeoutError:
+                raise
+            except (CallerError, IntegrityError, OSError):
+                return None
+            return public_result, None
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise IntegrityError('Prepared container import file changed')
+        _observe_fetch_destination(work, dest, allow_existing=True)
+        dest_proof = _fetch_file_matches(dest, identity, expected_sha256, context=context)
+        receipt_path = _publish_fetch_receipt(
+            records, destination=dest, source=source, relative_path=rel_path,
+            dest_proof=dest_proof, expected_sha256=expected_sha256, submission=submission, receipts=receipts,
+        )
+        _cleanup_verified_fetch_stage(row.get('staged_path'), identity, context=context, work=work, strict_match=True)
+        return public_result, receipt_path
+
+    if not same_attempt or read_only:
+        return None
+    staged_str = row.get('staged_path')
+    if not isinstance(staged_str, str) or not staged_str:
+        return None
+    staged = Path(staged_str)
     if (staged.name != 'file' or not staged.parent.name.startswith('.scid-fetch-')
             or staged.resolve() != staged or not staged.is_relative_to(work)):
         raise IntegrityError('Container fetch staging namespace changed')
-    receipts = _fetch_receipts(records)
-    return destination, ready_path, ready, receipts
-
-
-def _recover_container_fetch_read_only(config, source, destination, *, binding):
-    from . import experiment_client, storage_policy as storage
-    if not isinstance(binding, dict):
-        raise IntegrityError('Container fetch recovery requires its exact original claim')
-    facts = experiment_client.load_client_facts(config)
-    if facts['work'] is None:
-        raise CallerError('Container file fetch requires an assigned task workspace.')
-    records = Records(config)
-    loaded = _load_fetch_recovery(config, source, destination, binding=binding,
-        work=facts['work'], records=records)
-    if loaded is None:
+    if not staged.exists() and not staged.is_symlink():
         return None
-    destination, ready_path, ready, receipts = loaded
-    context = storage.Deadline(_fetch_operation_seconds(config))
-    reference = proof(ready_path, context=context)
-    matches = [(path, value) for path, value in receipts
-        if isinstance(value.get('ready_original'), dict) and value['ready_original'].get('path') == str(ready_path)]
-    if len(matches) > 1:
-        raise IntegrityError('Container import has multiple original receipts')
-    fetched = {key: ready[key] for key in ('source', 'path', 'size_bytes', 'sha256')}
-    if matches:
-        receipt_path, receipt = matches[0]
-        if not _fetch_receipt_matches(receipt, ready_path, fetched, config['scope'], reference):
-            raise IntegrityError('Container import receipt changed its prepared original')
-        return dict(fetched, status='fetched', path=destination.relative_to(facts['work']).as_posix()), receipt_path
-    try:
-        st = destination.lstat()
-    except TimeoutError:
-        raise
-    except OSError:
-        return None
-    if not stat.S_ISREG(st.st_mode) or st.st_ino != ready['file_stat'][1]:
-        return None
-    try:
-        destination = _observe_fetch_destination(facts['work'], destination, allow_existing=True)
-        _fetch_file_matches(destination, ready, context=context)
-    except TimeoutError:
-        raise
-    except (CallerError, IntegrityError, OSError):
-        return None
-    return dict(fetched, status='fetched', path=destination.relative_to(facts['work']).as_posix()), ready_path
+    _fetch_file_matches(staged, identity, expected_sha256, context=context)
+    _observe_fetch_destination(work, dest, allow_existing=False)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    receipt_path = _install_container_fetch(
+        records, staged=staged, destination=dest, source=source, relative_path=rel_path,
+        staged_identity=identity, expected_sha256=expected_sha256,
+        submission=submission, receipts=receipts, context=context,
+    )
+    return public_result, receipt_path
 
 
 @_configuration_effect
-def _recover_container_fetch_write(config, source, destination, *, binding, allow_publish=True):
-    from . import experiment_client
-    if not isinstance(binding, dict):
-        raise IntegrityError('Container fetch recovery requires its exact original claim')
-    facts = experiment_client.load_client_facts(config)
-    if facts['work'] is None:
-        raise CallerError('Container file fetch requires an assigned task workspace.')
+def _recover_container_fetch_write(config, row, *, same_attempt=False):
     records = Records(config)
     with records.lease():
-        loaded = _load_fetch_recovery(config, source, destination, binding=binding,
-            work=facts['work'], records=records)
-        if loaded is None:
-            return None
-        destination, ready_path, ready, receipts = loaded
-        if not any(isinstance(value.get('ready_original'), dict) and value['ready_original'].get('path') == str(ready_path) for _, value in receipts):
-            destination = _observe_fetch_destination(facts['work'], destination, allow_existing=True)
-        completed = _complete_container_fetch(records, ready_path, ready, destination,
-            receipts, allow_publish=allow_publish, recovery=True)
-        if completed is None:
-            return None
-        fetched, receipt_path = completed
-        return dict(fetched, status='fetched', path=destination.relative_to(facts['work']).as_posix()), receipt_path
+        return _recover_container_fetch_body(config, row, same_attempt=same_attempt, read_only=False)
 
 
-def recover_container_fetch(config, source, destination, *, binding, allow_publish=True, read_only=False):
-    """Finish only the exact prepared original; never contact an executor."""
+def recover_container_fetch(config, row, *, same_attempt=False, read_only=False):
+    """Verify or complete one exact staged container fetch from its SQLite ledger row."""
     if read_only:
         if config.get('scope') is not None:
             from .protocol import require_scope
             require_scope(config['scope'])
-        return _recover_container_fetch_read_only(config, source, destination, binding=binding)
-    return _recover_container_fetch_write(config, source, destination,
-        binding=binding, allow_publish=allow_publish)
+        return _recover_container_fetch_body(config, row, same_attempt=False, read_only=True)
+    return _recover_container_fetch_write(config, row, same_attempt=same_attempt)
 
 
 @_configuration_effect
 def fetch_container_file(config, adapter, source, destination):
     """Prepare durable provenance before exposing a new writable workspace file."""
-    from . import atomic_files, experiment_client
+    from . import atomic_files, experiment_client, storage_policy as storage
     import tempfile
     _require_new_execution(config)
     fetcher = getattr(adapter, 'fetch_file', None)
@@ -4007,33 +4066,32 @@ def fetch_container_file(config, adapter, source, destination):
     facts = experiment_client.load_client_facts(config)
     if facts['work'] is None:
         raise CallerError('Container file fetch requires an assigned task workspace.')
+    work = Path(facts['work']).absolute()
     records = Records(config)
-    binding = _FETCH_CLAIM.get()
+    ctx = _SUBMISSION_LEDGER_CONTEXT.get()
     with records.lease():
-        destination = _observe_fetch_destination(facts['work'], destination, allow_existing=binding is None)
+        destination = _observe_fetch_destination(work, destination, allow_existing=False)
+        rel_path = destination.relative_to(work).as_posix()
         receipts = _fetch_receipts(records)
-        if binding is None and destination.exists():
-            recovered = _recover_anonymous_container_fetch(records, facts['work'], source, destination, receipts)
-            if recovered is None:
-                raise CallerError('--to must name a new ordinary file inside the assigned workspace code/ or work/imports/.')
-            fetched, receipt_path = recovered
-            _operation_receipt('fetch', receipt_path)
-            return dict(fetched, status='fetched', path=destination.relative_to(facts['work']).as_posix())
-        ready_path = _fetch_ready_path(records, binding)
-        if ready_path.exists() or ready_path.is_symlink():
-            raise IntegrityError('Container fetch claim already has a prepared original; recover that exact claim')
+        if ctx is not None:
+            submission = dict(step=ctx.step, submission_ref=ctx.submission_ref)
+            if any(value.get('submission') == submission for _, value in receipts):
+                raise IntegrityError('Container fetch submission already has a recorded receipt; recover that exact submission')
+        else:
+            submission = None
         try:
             destination.parent.mkdir(parents=True, exist_ok=True)
         except (FileExistsError, NotADirectoryError):
-            _observe_fetch_destination(facts['work'], destination)
+            _observe_fetch_destination(work, destination)
             raise
-        stage_root = Path(facts['work']) / 'work'
+        stage_root = work / 'work'
         if (stage_root.resolve() != stage_root or not stage_root.is_dir()
                 or stage_root.stat().st_dev != destination.parent.stat().st_dev):
             stage_root = destination.parent
         staged = Path(tempfile.mkdtemp(prefix='.scid-fetch-', dir=stage_root)) / 'file'
-        ready = None
-        receipt_path = None
+        staged_committed = False
+        staged_identity = None
+        expected_sha256 = None
         try:
             try:
                 fetched = fetcher(source, staged)
@@ -4058,45 +4116,55 @@ def fetch_container_file(config, adapter, source, destination):
                     or not isinstance(fetched['sha256'], str)
                     or re.fullmatch(r'[0-9a-f]{64}', fetched['sha256']) is None):
                 raise IntegrityError('Fetched file lost its exact import provenance')
-            original = proof(staged)
-            if original['size_bytes'] != fetched['size_bytes']:
-                raise IntegrityError('Fetched file lost its exact import provenance')
             with staged.open('rb') as stream:
                 os.fsync(stream.fileno())
             atomic_files._sync_directory(staged.parent)
             atomic_files._sync_directory(stage_root)
-            fetched = dict(fetched, path=str(destination))
-            ready = dict(version=1, scope=config['scope'], claim=binding, staged_path=str(staged),
-                **fetched, file_stat=original['file_stat'])
-            atomic_files.publish_bytes(ready_path, encoded(ready), mode=0o400)
-            fetched, receipt_path = _complete_container_fetch(records, ready_path, ready, destination,
-                receipts, allow_publish=True, recovery=False)
-            _operation_receipt('fetch', receipt_path)
+            context = storage.Deadline(_fetch_operation_seconds(config))
+            original = proof(staged, context=context)
+            if original['size_bytes'] != fetched['size_bytes']:
+                raise IntegrityError('Fetched file lost its exact import provenance')
+            staged_identity = list(original['file_stat'])
+            expected_sha256 = fetched['sha256']
+            public_result = dict(
+                status='fetched', source=source, path=rel_path,
+                size_bytes=original['size_bytes'], sha256=expected_sha256,
+            )
+            staged_ref = dict(
+                kind='fetch', source=source, path=str(destination), relative_path=rel_path,
+                size_bytes=original['size_bytes'], sha256=expected_sha256, response=public_result,
+            )
+            if ctx is not None:
+                ctx.record_staged_publication(
+                    source_path=source, destination_path=str(destination), staged_path=str(staged),
+                    staged_file_identity=staged_identity, expected_sha256=expected_sha256, result_ref=staged_ref,
+                )
+                staged_committed = True
+            receipt_path = _install_container_fetch(
+                records, staged=staged, destination=destination, source=source, relative_path=rel_path,
+                staged_identity=staged_identity, expected_sha256=expected_sha256,
+                submission=submission, receipts=receipts, context=context,
+            )
+            if ctx is not None:
+                ctx.record_receipt('fetch', {**staged_ref, 'receipt_path': str(receipt_path), 'proof': proof(receipt_path)})
         except BaseException:
-            # Anonymous standalone callers have no immutable submission reference
-            # through which to recover a prepared import. Undo only our exact,
-            # unchanged generation when final receipt publication did not finish.
             final = records.root / 'fetches' / f'{len(receipts) + 1:04d}.json'
             final_absent = not final.exists() and not final.is_symlink()
-            if binding is None and final_absent:
-                if ready is not None and destination.exists() and not destination.is_symlink():
-                    from . import storage_policy as storage
+            if ctx is None and final_absent:
+                if staged_identity is not None and destination.exists() and not destination.is_symlink():
                     try:
-                        _fetch_file_matches(destination, ready, context=storage.Deadline(_fetch_operation_seconds(config)))
+                        _fetch_file_matches(
+                            destination, staged_identity, expected_sha256,
+                            context=storage.Deadline(_fetch_operation_seconds(config)),
+                        )
                         destination.unlink()
                         atomic_files._sync_directory(destination.parent)
                     except (OSError, ValueError, IntegrityError):
                         pass
-                if ready_path.exists() and not ready_path.is_symlink() and not destination.exists() and not destination.is_symlink():
-                    try:
-                        ready_path.unlink(missing_ok=True)
-                        atomic_files._sync_directory(ready_path.parent)
-                    except OSError:
-                        pass
-            if (not ready_path.exists() and not ready_path.is_symlink()) or binding is None and final_absent:
+            if not staged_committed or (ctx is None and final_absent):
                 _fetch_stage_cleanup(staged)
             raise
-    return dict(fetched, status='fetched', path=destination.relative_to(facts['work']).as_posix())
+    return public_result
 
 
 def _cli_parser(*,configuration=True):
@@ -4305,23 +4373,48 @@ def main(argv=None):
                     selected=declared['declarations'][0]['mechanism_ref']
                 if selected in current['mechanisms'] and current['mechanisms'][selected]['status']=='active':
                     result['mechanism_ref']=selected
-                receipt=Path(config['record_dir'])/'research'/f'{current["revision"]:06d}.json'
-                private_receipt=current==previous and not receipt.exists()
-                if private_receipt:
-                    binding=_METADATA_CLAIM.get()
-                    receipt=(Path(binding['original']['path']).parent/'metadata-result.json'
-                        if binding is not None else None)
-                if receipt is not None:
-                    prepared=_metadata_prepare('research-declare',receipt,current,result,existing=current==previous and receipt.exists())
-                else:prepared=False
-                if prepared and current!=previous:
-                    worker_research._publish_head(config,current,receipt)
-                else:worker_research.publish(config,previous,current)
-                if receipt is not None:
-                    if private_receipt and not receipt.exists():
-                        from . import contracts as c
-                        c.write(receipt,current);receipt.chmod(0o400)
-                    _metadata_published('research-declare',receipt,result)
+                rev_path=Path(config['record_dir'])/'research'/f'{current["revision"]:06d}.json'
+                ctx=_SUBMISSION_LEDGER_CONTEXT.get()
+                if current!=previous:
+                    worker_research.validate_state(current,config['scope'])
+                    if ctx is not None:
+                        result_ref=dict(
+                            kind='research-declare',
+                            path=str(rev_path),
+                            revision=current['revision'],
+                            noop=False,
+                            response=result,
+                        )
+                        _publish_staged_metadata(rev_path,encoded(current),kind='research-declare',result_ref=result_ref)
+                        worker_research._publish_head(config,current,rev_path)
+                    else:
+                        worker_research.publish(config,previous,current)
+                elif ctx is not None:
+                    existing_rev_path=rev_path if rev_path.exists() and not rev_path.is_symlink() else None
+                    if existing_rev_path is not None:
+                        existing_proof=proof(existing_rev_path)
+                        existing_digest=_file_sha256(existing_rev_path)
+                        dest_str=str(existing_rev_path)
+                        file_identity=list(existing_proof['file_stat'])
+                    else:
+                        dest_str=None
+                        file_identity=None
+                        existing_digest=None
+                    result_ref=dict(
+                        kind='research-declare',
+                        path=dest_str,
+                        revision=current['revision'],
+                        noop=True,
+                        response=result,
+                    )
+                    ctx.record_staged_publication(
+                        destination_path=dest_str,
+                        staged_path=None,
+                        staged_file_identity=file_identity,
+                        expected_sha256=existing_digest,
+                        result_ref=result_ref,
+                    )
+                    ctx.record_receipt('research-declare',result_ref)
                 records.research_status(current)
             print(json.dumps(result,allow_nan=False,separators=(',',':')))
             return 0
@@ -4468,6 +4561,8 @@ def main(argv=None):
             accepted_call_id=args.call_id
             config,adapter=original_adapter(config,args.call_id,'retire')
             accepted_call_id=args.call_id
+            ctx=_SUBMISSION_LEDGER_CONTEXT.get()
+            if ctx is not None:ctx.bind_call(args.call_id)
             original_operation_started=True
             result=retire_original(config,adapter,args.call_id)
             result={key:result[key] for key in ('call_id','status','note','resource_accounting') if key in result}
@@ -4484,6 +4579,8 @@ def main(argv=None):
                 from . import storage_policy as storage
                 operation_context=storage.Deadline(collection_operation_seconds(config))
                 storage.check(operation_context)
+            ctx=_SUBMISSION_LEDGER_CONTEXT.get()
+            if ctx is not None:ctx.bind_call(args.call_id)
             original_operation_started=True
             if args.command=='query':result=adapter.status_details(args.call_id)
             elif args.command=='reconcile':

@@ -65,7 +65,13 @@ def _quiescence_namespace(parts):
     if parts[0] in {'jobs', 'native-evidence', 'execution-authority', 'host-delivery', 'control-ledger'}:
         return True
     if parts[0] == 'host-runtime':
-        return len(parts) == 1 or parts[1] == 'experiment-control'
+        return len(parts) == 1 or parts[1] in {
+            'experiment-control',
+            'submission-ledger.sqlite',
+            'submission-ledger.sqlite-wal',
+            'submission-ledger.sqlite-shm',
+            '.submission-staging',
+        }
     if parts[0] == 'project':
         return (len(parts) == 1 or parts[1] == 'nodes' and
                 (len(parts) <= 3 or parts[3] == 'work' and

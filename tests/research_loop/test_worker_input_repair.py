@@ -8,18 +8,18 @@ import pytest
 
 from execution_fixtures import execution_registry, remote_registry
 from test_nonlocal_execution_observation import case, research, research_path
-from scidiscovery.research_loop import contracts as c, execution, experiment_client, experiments as e
+from scidiscovery.research_loop import contracts as c, execution, experiment_client, experiments as e, submission_ledger
 from scidiscovery.research_loop import worker_delivery, worker_execution_bridge as bridge
 
 
 def _receiver(root, config, monkeypatch, *, launch=None):
     """Run the real host handler synchronously when the real client publishes."""
     work=c.workspace(root,2);slot=work/bridge.SUBMISSION_DIRECTORY;slot.mkdir()
-    claims=Path(config['record_dir']).parent/'worker-submissions';claims.mkdir()
-    server=SimpleNamespace(directory=slot,claims=claims,work=work,
+    ledger_file=submission_ledger.ledger_path(root)
+    server=SimpleNamespace(directory=slot,root=root,ledger_path=ledger_file,work=work,
         config_path=work/'work/experiment-config.json',client=c.read(work/'work/experiment-config.json'),
         configuration=config,environment={},record=execution.record(root,2),
-        diagnostic=claims.parent/'diagnostic.json',diagnostic_clean=None,
+        diagnostic=Path(config['record_dir']).parent/'diagnostic.json',diagnostic_clean=None,
         stop=threading.Event(),launch=launch)
     publish=bridge._publish
     def deliver(path, raw):
@@ -87,17 +87,22 @@ def test_real_client_caches_actionable_input_refusals_for_worker_correction(tmp_
         ['compile','--implementation','code/missing.json','--scientific-files','code/directory','--output','artifacts/new.json'],
         ['compile','--scientific-files','code/directory','--implementation','code/missing.json','--output','artifacts/new.json'],
         ['run','--experiment-dir','experiments/direct','--script','run.py','--research',research_path(root,'1')]]
+    ledger=submission_ledger.SubmissionLedger(server.ledger_path)
     for arguments in cases:
         _assert_refusal(bridge.client(server.directory,arguments),root)
-        request=c.read(server.directory/'submit.json');claim=server.claims/request['submission_ref']
-        assert c.read(claim/'outcome.json')['calls']==[]
-        assert c.read(claim/'response.json')['result']['accepted'] is False
+        request=c.read(server.directory/'submit.json')
+        row=ledger.get(2,request['submission_ref'])
+        assert row is not None and row['state']=='caller_error'
+        assert row['call_id'] is None and row['result_ref'] is None
+        assert row['response_code']==2 and row['response']['accepted'] is False
+    assert not (Path(config['record_dir']).parent/'worker-submissions').exists()
+    assert not (root/'host-runtime/worker-submissions').exists()
     assert not (work/'experiments/direct').exists()
     original=(server.directory/'submit.json').read_bytes()
-    originals={name:(claim/name).read_bytes() for name in ('submit.json','binding.json','response.json','outcome.json')}
+    before_row=ledger.get(2,request['submission_ref'])
     bridge._handle(server,original)
     _assert_refusal(c.read(server.directory/'response.json'),root)
-    assert all((claim/name).read_bytes()==raw for name,raw in originals.items())
+    assert ledger.get(2,request['submission_ref'])==before_row
     record=execution.record(root,2)
     refusal=bridge.terminal_caller_error(root,job,record)
     assert refusal['arguments']==cases[-1] and 'run.py' in refusal['diagnostic']

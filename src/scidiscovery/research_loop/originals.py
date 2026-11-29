@@ -91,11 +91,14 @@ class SourceSnapshot:
 
 
 def _snapshot(manifest):
+    from . import submission_ledger
     if not isinstance(manifest, dict) or 'host_proof_digest_version' in manifest:
         raise ValueError('Unsupported fork source manifest')
     raw_entries = manifest['entries']
     index = _entry_index(raw_entries)
     for entry in raw_entries:
+        if submission_ledger.is_excluded_path(relative(entry['path'])):
+            raise ValueError('Fork manifest cannot include host-private submission ledger')
         if requires_host_proof_digest(entry):
             if 'content_sha256' not in entry or not _valid_content_sha256(entry['content_sha256']):
                 raise ValueError('Fork manifest host proof lost its content digest')

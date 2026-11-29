@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from scidiscovery.research_loop import experiment_client, experiments as e, public_output
+from scidiscovery.research_loop import experiment_client, experiments as e, public_output, submission_ledger
 from scidiscovery.research_loop import worker_execution_bridge as bridge
 
 
@@ -18,13 +18,14 @@ def research_bridge(tmp_path,monkeypatch):
     (work/'code/explore.py').write_text('pass\n')
     (work/'work/experiment').mkdir(parents=True)
     private=tmp_path/'private';private.mkdir()
-    claims=private/'claims';claims.mkdir()
+    ledger_path=private/'submission-ledger.sqlite'
     records=private/'records';(records/'calls').mkdir(parents=True)
     config=dict(record_dir=str(records),scope=dict(role='W',step=1),max_seconds=30)
     client=dict(worker_view_version=1,step=1,attempt=0)
     config_path=work/'work/experiment-config.json';config_path.write_text(json.dumps(client))
     server=SimpleNamespace(work=work,directory=work/'work/experiment',
-        config_path=config_path,configuration=config,client=client,claims=claims,
+        config_path=config_path,configuration=config,client=client,
+        ledger_path=ledger_path,private=private,
         diagnostic=private/'latest-error.json',record=private,
         stop=threading.Event(),environment={},launch=Mock(),
         diagnostic_clean=public_output.cleaner(tmp_path,{}),real_main=e.main)
@@ -57,7 +58,10 @@ def assert_unaccepted(server,main,dispatch,response,*,error=None):
     assert result['handoff']['reason']=='execution_not_accepted'
     assert 'call_id' not in result and 'call_id' not in result['handoff']
     assert list((Path(server.configuration['record_dir'])/'calls').iterdir())==[]
-    assert json.loads((server.claims/response['submission_ref']/'outcome.json').read_bytes())['calls']==[]
+    row=submission_ledger.SubmissionLedger(server.ledger_path).get(1,response['submission_ref'])
+    assert row is not None and row['state']=='caller_error'
+    assert row['call_id'] is None and row['result_ref'] is None
+    assert not (server.private/'worker-submissions').exists()
     main.assert_not_called();dispatch.assert_not_called();server.launch.assert_not_called()
     diagnostic=result['diagnostic']
     assert diagnostic['path'].startswith('work/experiment/diagnostics/D')
@@ -83,11 +87,11 @@ def test_inline_json_is_rejected_before_path_probe(research_bridge,monkeypatch,c
     response,raw=submit(server,arguments)
     assert_unaccepted(server,main,dispatch,response,error='research_file_required')
     assert '--research work/research.json' in response['result']['note']
-    claim=server.claims/'S001'
-    assert (claim/'submit.json').read_bytes()==raw
-    saved={name:(claim/name).read_bytes() for name in ('submit.json','binding.json','response.json','outcome.json')}
+    ledger=submission_ledger.SubmissionLedger(server.ledger_path)
+    row=ledger.get(1,'S001')
+    assert row is not None and row['request_json'].encode('utf-8')==raw
     bridge._handle(server,raw)
-    assert all((claim/name).read_bytes()==data for name,data in saved.items())
+    assert ledger.get(1,'S001')==row
     main.assert_not_called()
 
 
@@ -136,8 +140,9 @@ def test_original_client_tamper_remains_integrity_and_never_replays(research_bri
     research=server.work/'work/research.json';research.write_text('{}')
     response,raw=submit(server,['run','--script','code/explore.py','--research','work/research.json'])
     assert response['result']['accepted'] is False
-    claim=server.claims/'S001'
-    saved={name:(claim/name).read_bytes() for name in ('submit.json','binding.json','response.json','outcome.json')}
+    ledger=submission_ledger.SubmissionLedger(server.ledger_path)
+    saved=ledger.get(1,'S001')
+    assert saved is not None and saved['state']=='caller_error'
     main.reset_mock()
     server.config_path.write_text(json.dumps(dict(server.client,attempt=1)))
     bridge._handle(server,raw)
@@ -145,15 +150,15 @@ def test_original_client_tamper_remains_integrity_and_never_replays(research_bri
     assert response['code']==3 and response['result']['status']=='integrity_error'
     assert response['result']['handoff']['action']=='reconcile_or_stop'
     assert 'accepted' not in response['result']
-    assert all((claim/name).read_bytes()==data for name,data in saved.items())
+    assert ledger.get(1,'S001')==saved
     main.assert_not_called();dispatch.assert_not_called();server.launch.assert_not_called()
 
 
 def test_bound_research_original_tamper_remains_integrity(research_bridge,monkeypatch):
     server,main,dispatch=research_bridge
-    original=server.claims.parent/'original-research.json';original.write_text('{}')
+    original=server.private/'original-research.json';original.write_text('{}')
     material=dict(path='work/research.json',source=str(original),size_bytes=2)
-    facts=experiment_client.client_bindings_from_facts(server.claims.parent,server.work,
+    facts=experiment_client.client_bindings_from_facts(server.private,server.work,
         dict(direct_materials=[material]),material_paths={material['path']:original},material_sources={})
     monkeypatch.setattr(experiment_client,'load_client_facts',lambda config:facts)
     original.write_text('{"changed":true}')
@@ -238,7 +243,7 @@ def test_generic_exception_links_full_chain_but_redacts_host_paths_and_credentia
     research=server.work/'work/research.json';research.write_text('{}')
     credential='sensitive-diagnostic-value'
     def fail(argv):
-        try:raise OSError(errno.EIO,f'Original host path {server.claims} api_key={credential}')
+        try:raise OSError(errno.EIO,f'Original host path {server.ledger_path} api_key={credential}')
         except OSError as error:raise RuntimeError('Unusual adapter failure') from error
     main.side_effect=fail
     response,_=submit(server,['run','--script','code/explore.py','--research','work/research.json'])
@@ -253,7 +258,7 @@ def test_generic_exception_links_full_chain_but_redacts_host_paths_and_credentia
     assert causes[1]['errno']==errno.EIO and 'EIO' in causes[1]['message']
     assert 'direct cause' in private
     assert 'Unusual adapter failure' in private and 'Unusual adapter failure' not in view
-    assert credential in private and str(server.claims) in private
+    assert credential in private and str(server.ledger_path) in private
     assert credential not in view and str(server.work.parent) not in view
     assert credential not in json.dumps(response) and str(server.work.parent) not in json.dumps(response)
     dispatch.assert_not_called();server.launch.assert_not_called()
@@ -266,7 +271,7 @@ def test_diagnostic_write_failure_preserves_classification_without_fake_link(res
     from scidiscovery.research_loop import contracts as c
     server,main,dispatch=research_bridge
     if failure=='public_symlink':
-        external=server.claims.parent/'outside';external.mkdir()
+        external=server.private/'outside';external.mkdir()
         (server.directory/'diagnostics').symlink_to(external,target_is_directory=True)
     else:
         write=c.write
@@ -277,7 +282,7 @@ def test_diagnostic_write_failure_preserves_classification_without_fake_link(res
             return write(path,value)
         monkeypatch.setattr(c,'write',refused)
     if generic:
-        def fail(server,arguments,*,submission_ref=None):raise RuntimeError('Unexpected fixture error')
+        def fail(server,arguments,*,submission_ref=None,ledger_context=None,note_ack=None):raise RuntimeError('Unexpected fixture error')
         monkeypatch.setattr(bridge,'_execute',fail)
         arguments=['run','--script','code/explore.py']
     else:arguments=['run','--script','code/explore.py','--research','{}']
@@ -426,7 +431,7 @@ def test_detailed_owner_feedback_reuses_produced_cleaner_without_reloading(resea
     monkeypatch.setattr(c,'settings',unexpected_read)
     monkeypatch.setattr(public_output,'cleaner',unexpected_read)
     def classified(argv):
-        try:raise RuntimeError(f'Host original at {server.claims} token=private-owner-token')
+        try:raise RuntimeError(f'Host original at {server.ledger_path} token=private-owner-token')
         except RuntimeError as error:
             note=e._diagnostic(error,'Inspect declared execution options',config=server.configuration,detail=True)
         print(json.dumps(dict(status='unknown',note=note)))

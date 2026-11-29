@@ -206,7 +206,7 @@ def test_real_protocol_bridge_keeps_same_w_declaration_across_consultation_and_f
         max_tokens=5000,max_seconds=180,max_steps=8,
         node_budget_policy={role:dict(max_observed_tokens=1000,max_seconds=30) for role in 'HWAE'},
         execution_config=dict(executor='composed_execution:fixture',configuration=dict(synchronous=True)))
-    assert c.settings(root)['research_strategy_version']==3
+    assert c.settings(root)['handoff_protocol']==c.CURRENT and 'research_strategy_version' not in c.settings(root)
     command=[sys.executable,'-m','scidiscovery.research_loop.cli','run','--root',str(root)]
     reply=subprocess.run(command,capture_output=True,text=True,timeout=90)
     assert reply.returncode==0,_failure_diagnostics(root,reply)

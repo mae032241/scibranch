@@ -455,20 +455,19 @@ def test_native_owner_interrupt_keeps_usage_and_cleans_exact_original(tmp_path, 
 @pytest.mark.process_e2e
 @pytest.mark.parametrize('cleanup', ['observed_group_cleaned', 'cleanup_unknown'])
 def test_interrupt_bridge_skips_future_operation_deadline_and_preserves_unknown(tmp_path, monkeypatch, cleanup):
-    from scidiscovery.research_loop import budget, execution, experiment_client, experiments, worker_execution_bridge as bridge
+    from scidiscovery.research_loop import budget, execution, experiment_client, experiments, protocol, submission_ledger, worker_execution_bridge as bridge
     root, record, target = accepted_scene(tmp_path, monkeypatch)
     work = c.workspace(root, 1)
     directory = work / bridge.SUBMISSION_DIRECTORY
     directory.mkdir(parents=True)
     private = root / 'private'
-    claims = private / 'worker-submissions'
-    claims.mkdir(parents=True)
-    configuration = dict(record_dir=str(private / 'records'), scope=dict(step=1, role='H'))
+    ledger_file = submission_ledger.ledger_path(root)
+    configuration = dict(record_dir=str(private / 'records'),
+        scope=dict(step=1, role='H', handoff_protocol=protocol.CURRENT))
     config_path = work / 'work/experiment-config.json'
     c.write(config_path, dict(step=1, attempt=0))
-    seeded = SimpleNamespace(directory=directory, claims=claims, configuration=configuration)
-    raw, claim = seed_bridge(seeded, known=False, arguments=['research-declare'])
-    originals = {path: path.read_bytes() for path in (claim / 'submit.json', claim / 'binding.json')}
+    seeded = SimpleNamespace(directory=directory, root=root, ledger_path=ledger_file, configuration=configuration)
+    raw, seeded_row = seed_bridge(seeded, known=False, arguments=['research-declare'])
     marker = record / 'fixture-blocked-operation'
     monkeypatch.setattr(experiment_client, 'resolve', lambda *args: configuration)
     monkeypatch.setattr(experiment_client, 'root_for_configuration', lambda *args: root)
@@ -511,9 +510,12 @@ def test_interrupt_bridge_skips_future_operation_deadline_and_preserves_unknown(
     assert time.monotonic() - entered < 8
     assert c.read(record / 'bridge-outcome.json')['cleanup'] == cleanup
     assert json.loads((directory / 'response.json').read_bytes())['result']['status'] == 'unknown'
-    assert {path: path.read_bytes() for path in originals} == originals
-    assert (claim / 'submit.json').read_bytes() == raw
-    assert not (claim / 'outcome.json').exists() and not (claim / 'response.json').exists()
+    after_row = submission_ledger.SubmissionLedger(ledger_file).get(1, 'S001')
+    assert after_row == seeded_row
+    assert after_row['request_json'].encode('utf-8') == raw
+    assert after_row['state'] == 'pending' and after_row['response'] is None and after_row['result_ref'] is None
+    assert not (private / 'worker-submissions').exists()
+    assert not (root / 'host-runtime/worker-submissions').exists()
 
 
 @pytest.mark.process_e2e

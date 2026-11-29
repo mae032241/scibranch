@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import select
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -21,7 +22,7 @@ from execution_fixtures import execution_registry
 from scidiscovery.operations.execution import LocalFileDescriptor
 from scidiscovery.research_loop import controller, contracts as c, experiments as e
 from scidiscovery.research_loop import experiment_client, managed_wait, protocol
-from scidiscovery.research_loop import shared_input_views as views
+from scidiscovery.research_loop import shared_input_views as views, submission_ledger
 from scidiscovery.research_loop import worker_execution_bridge as bridge
 
 
@@ -76,11 +77,11 @@ def server(tmp_path, monkeypatch, execution_registry):
     source.chmod(0o400)
     record = root / 'native-evidence/001/continuations/001'
     record.mkdir(parents=True)
-    claims = root / 'private/worker-submissions'
-    claims.mkdir(parents=True)
-    configuration = dict(record_dir=str(root / 'private/records'), scope=dict(step=1, role='W'))
+    ledger_path = submission_ledger.ledger_path(root)
+    configuration = dict(record_dir=str(root / 'private/records'),
+        scope=dict(step=1, role='W', handoff_protocol=protocol.CURRENT))
     value = SimpleNamespace(root=root, job=job, work=work, directory=directory, record=record,
-        claims=claims, diagnostic=record / 'diagnostic.json', protected=source,
+        ledger_path=ledger_path, diagnostic=record / 'diagnostic.json', protected=source,
         client=dict(step=1, attempt=1), configuration=configuration,
         identity=dict(path=str(root / 'jobs/001.json')), stop=FiniteStop(), launch=forbidden)
     value.response_calls = bridge._response_calls
@@ -96,20 +97,32 @@ def server(tmp_path, monkeypatch, execution_registry):
 def seed(server, *, known=True, arguments=None):
     request = dict(submission_ref='S001', arguments=arguments or ['capabilities'])
     raw = bridge._encoded(request)
-    claim = server.claims / request['submission_ref']
-    claim.mkdir()
-    bridge._publish(claim / 'submit.json', raw)
-    c.write(claim / 'binding.json', dict(step=1, attempt=0,
-        configuration=server.configuration, retained_at_start=False,
-        submission=e.proof(claim / 'submit.json')))
-    response = dict(code=0, result=dict(capabilities=[]), submission_ref='S001', request=request)
+    command = bridge._request_command(request['arguments'])
+    ledger = bridge._server_ledger(server)
+    config_sha256 = bridge._server_config_sha256(server)
+    created, row = ledger.reserve(
+        1,
+        request['submission_ref'],
+        attempt=0,
+        command=command,
+        request_bytes=raw,
+        config_sha256=config_sha256,
+    )
+    assert created
+    result = dict(capabilities=[])
+    response = dict(code=0, result=result, submission_ref='S001', request=request)
     if known:
-        bridge._publish(claim / 'response.json', bridge._encoded(response))
-        c.write(claim / 'outcome.json', dict(submission=e.proof(claim / 'binding.json'),
-            response=e.proof(claim / 'response.json'), calls=[]))
+        row = ledger.record_response(
+            1,
+            request['submission_ref'],
+            state='completed',
+            response_code=0,
+            response_json=submission_ledger._dumps_json(result),
+            result_ref=dict(kind='readonly'),
+        )
     bridge._publish(server.directory / 'submit.json', raw)
     bridge._publish(server.directory / 'response.json', bridge._encoded(response))
-    return raw, claim
+    return raw, row
 
 
 def mount_facts(server):
@@ -138,15 +151,20 @@ def after_workspace_walk(monkeypatch, server, action):
 
 
 def test_old_ready_first_schedule_rejects_legitimate_cached_response(server, monkeypatch):
-    raw, claim = seed(server)
+    raw, seeded_row = seed(server)
     reply = server.directory / 'response.json'
     original = e.proof(reply)
-    cached = e.proof(claim / 'response.json')
+    expected_reply = bridge._encoded(dict(
+        code=seeded_row['response_code'],
+        result=seeded_row['response'],
+        submission_ref='S001',
+        request=seeded_row['request'],
+    ))
     events = []
     def retained_replacement():
         events.append('retained')
         bridge._watch(server, FiniteStop(), raw)
-        assert reply.read_bytes() == (claim / 'response.json').read_bytes()
+        assert reply.read_bytes() == expected_reply
         assert e.proof(reply)['file_stat'][:2] != original['file_stat'][:2]
     fired = after_workspace_walk(monkeypatch, server, retained_replacement)
     # This is the old process's ready -> parent inventory -> initial _watch
@@ -155,14 +173,19 @@ def test_old_ready_first_schedule_rejects_legitimate_cached_response(server, mon
     with pytest.raises(e.UnsupportedExecution, match='workspace alias changed during launch inventory'):
         mount_facts(server)
     assert fired == [True] and events == ['ready', 'retained']
-    assert e.proof(claim / 'response.json') == cached
+    assert bridge._server_ledger(server).get(1, 'S001') == seeded_row
 
 
 def test_watch_settles_atomic_cached_publish_before_ready_and_deduplicates(server, monkeypatch):
-    raw, claim = seed(server)
+    raw, seeded_row = seed(server)
     reply = server.directory / 'response.json'
     before = e.proof(reply)
-    originals = {path: e.proof(path) for path in claim.iterdir()}
+    expected_reply = bridge._encoded(dict(
+        code=seeded_row['response_code'],
+        result=seeded_row['response'],
+        submission_ref='S001',
+        request=seeded_row['request'],
+    ))
     calls = []
     handle = bridge._handle
     def tracked(selected, message, *, retained=False):
@@ -172,7 +195,7 @@ def test_watch_settles_atomic_cached_publish_before_ready_and_deduplicates(serve
     observations = []
     def ready():
         assert calls == [(raw, True)]
-        assert reply.read_bytes() == (claim / 'response.json').read_bytes()
+        assert reply.read_bytes() == expected_reply
         assert e.proof(reply)['file_stat'][:2] != before['file_stat'][:2]
         facts = mount_facts(server)
         assert str(server.protected) in facts['mappings']
@@ -180,7 +203,9 @@ def test_watch_settles_atomic_cached_publish_before_ready_and_deduplicates(serve
     bridge._watch(server, FiniteStop(polls=3), raw, on_ready=ready)
     assert len(observations) == 1 and e.proof(reply) == observations[0]
     assert calls == [(raw, True)]  # Unchanged retained bytes never become fresh.
-    assert {path: e.proof(path) for path in originals} == originals
+    assert bridge._server_ledger(server).get(1, 'S001') == seeded_row
+    assert not (server.root / 'private/worker-submissions').exists()
+    assert not (server.root / 'host-runtime/worker-submissions').exists()
 
 
 def test_watch_without_initial_signals_ready_once(server):
@@ -192,14 +217,27 @@ def test_watch_without_initial_signals_ready_once(server):
 
 @pytest.mark.parametrize('state', ['unknown', 'unclaimed', 'damaged'])
 def test_retained_unknown_or_error_never_grants_fresh_dispatch(server, state):
-    raw, claim = seed(server, known=False, arguments=['research-declare'])
+    raw, _ = seed(server, known=False, arguments=['research-declare'])
+    ledger = bridge._server_ledger(server)
     if state == 'unclaimed':
-        for path in claim.iterdir():
-            path.unlink()
-        claim.rmdir()
+        conn = sqlite3.connect(str(server.ledger_path))
+        try:
+            with conn:
+                conn.execute('DELETE FROM submissions WHERE step = 1 AND submission_ref = ?', ('S001',))
+        finally:
+            conn.close()
     elif state == 'damaged':
-        bridge._publish(claim / 'submit.json', b'different original bytes\n')
-    originals = {path: e.proof(path) for path in claim.iterdir()} if claim.exists() else {}
+        other = bridge._encoded(dict(submission_ref='S001', arguments=['capabilities'])).decode('utf-8')
+        conn = sqlite3.connect(str(server.ledger_path))
+        try:
+            with conn:
+                conn.execute(
+                    'UPDATE submissions SET request_json = ?, request_sha256 = ? WHERE step = 1 AND submission_ref = ?',
+                    (other, submission_ledger.raw_sha256(other.encode('utf-8')), 'S001'),
+                )
+        finally:
+            conn.close()
+    before_row = ledger.get(1, 'S001')
     responses = []
     publications = []
     def ready():
@@ -212,10 +250,15 @@ def test_retained_unknown_or_error_never_grants_fresh_dispatch(server, state):
     assert response['submission_ref'] == 'S001'
     assert response['request'] == json.loads(raw)
     assert response['result']['status'] == ('integrity_error' if state == 'damaged' else 'unknown')
-    assert {path: e.proof(path) for path in originals} == originals
     if state == 'unclaimed':
-        assert c.read(claim / 'binding.json')['retained_at_start'] is True
-        assert c.read(claim / 'outcome.json')['calls'] == []
+        row = ledger.get(1, 'S001')
+        assert row is not None and row['state'] == 'unknown'
+        assert row['call_id'] is None and row['result_ref'] is None
+        assert 'present when the bridge started' in row['response']['note']
+    else:
+        assert ledger.get(1, 'S001') == before_row
+    assert not (server.root / 'private/worker-submissions').exists()
+    assert not (server.root / 'host-runtime/worker-submissions').exists()
 
 
 @pytest.mark.parametrize('failure', ['stop', 'exception'])
@@ -245,8 +288,7 @@ def test_invalid_initial_frame_does_not_signal_ready(server):
 
 
 def test_retained_publication_failure_does_not_signal_ready(server, monkeypatch):
-    raw, claim = seed(server)
-    original = e.proof(claim / 'response.json')
+    raw, seeded_row = seed(server)
     publish = bridge._publish
     def failed_publish(path, data):
         if path == server.directory / 'response.json':
@@ -256,7 +298,7 @@ def test_retained_publication_failure_does_not_signal_ready(server, monkeypatch)
     ready = []
     with pytest.raises(OSError, match='retained publication failed'):
         bridge._watch(server, FiniteStop(), raw, on_ready=lambda: ready.append(True))
-    assert ready == [] and e.proof(claim / 'response.json') == original
+    assert ready == [] and bridge._server_ledger(server).get(1, 'S001') == seeded_row
 
 
 def test_protected_source_replacement_after_ready_still_fails_closed(server, monkeypatch):
@@ -279,7 +321,13 @@ def test_protected_source_replacement_after_ready_still_fails_closed(server, mon
 @pytest.mark.parametrize('completion', ['known', 'exception', 'stop'])
 def test_real_bridge_ready_fd_follows_retained_settlement(server, monkeypatch, completion):
     """Exercise _bridge_process itself: moving only _watch cannot satisfy this."""
-    raw, claim = seed(server)
+    raw, seeded_row = seed(server)
+    expected_reply = bridge._encoded(dict(
+        code=seeded_row['response_code'],
+        result=seeded_row['response'],
+        submission_ref='S001',
+        request=seeded_row['request'],
+    ))
     entered = server.record / 'retained-entered'
     release = server.record / 'release-retained'
     server.stop = threading.Event()
@@ -316,7 +364,7 @@ def test_real_bridge_ready_fd_follows_retained_settlement(server, monkeypatch, c
         assert select.select([read_ready], [], [], 3)[0], 'Readiness descriptor was not settled'
         assert os.read(read_ready, 1) == (b'1' if completion == 'known' else b'')
         if completion == 'known':
-            assert (server.directory / 'response.json').read_bytes() == (claim / 'response.json').read_bytes()
+            assert (server.directory / 'response.json').read_bytes() == expected_reply
     finally:
         release.touch()
         try:
@@ -412,7 +460,8 @@ def test_lost_helper_recovers_exact_run_before_and_after_another_slot(server, mo
                 time.sleep(.01)
             assert sleeping.exists(), helper_error.read_text() if helper_error.exists() else 'Helper never reached unlocked polling'
         else:
-            assert not (server.claims / 'S001/response.json').exists()
+            row = submission_ledger.SubmissionLedger(server.ledger_path).get(1, 'S001')
+            assert row is not None and row['state'] == 'pending' and row['response'] is None
         # The exact reference is available before the lost first reply.
         assert json.loads((server.directory / 'submit.json').read_bytes())['submission_ref'] == 'S001'
         os.kill(helper, signal.SIGKILL)
@@ -429,7 +478,12 @@ def test_lost_helper_recovers_exact_run_before_and_after_another_slot(server, mo
             assert recovered['result']['status'] == 'submitted'
             assert recovered['result']['handoff']['action'] == 'poll_original'
         assert launches == [descriptor.name]
-        original_receipt = (server.claims / 'S001/response.json').read_bytes()
+        ledger = submission_ledger.SubmissionLedger(server.ledger_path)
+        original_row = ledger.get(1, 'S001')
+        assert original_row is not None and original_row['state'] == 'dispatched'
+        assert original_row['call_id'] == descriptor.name
+        assert not (server.root / 'private/worker-submissions').exists()
+        assert not (server.root / 'host-runtime/worker-submissions').exists()
         queried = bridge.client(server.directory, ['query', '--call-id', descriptor.name], allow_early_receipt=True, wait_seconds=0)
         assert queried['result']['state'] == 'running'
         assert queried['result']['submission_ref'] != 'S001'
@@ -437,7 +491,7 @@ def test_lost_helper_recovers_exact_run_before_and_after_another_slot(server, mo
         recovered_again = bridge.client(server.directory, ['resume', '--submission-ref', 'S001'], allow_early_receipt=True, wait_seconds=0)
         assert recovered_again['result']['call_id'] == descriptor.name
         assert recovered_again['result']['recovery']['current_attempt_match'] is True
-        assert (server.claims / 'S001/response.json').read_bytes() == original_receipt
+        assert ledger.get(1, 'S001') == original_row
         assert records.external(descriptor.name) == 'native-original'
         assert launches == [descriptor.name] and not errors
     finally:
@@ -781,27 +835,33 @@ def test_resume_absent_claim_is_caller_error(server):
     assert result['error']=='submission_claim_missing'
 
 
-@pytest.mark.parametrize('missing',['submit.json','binding.json','outcome.json'])
-def test_resume_partial_original_claim_remains_unknown(server,missing):
-    _,claim=seed(server)
-    (claim/missing).unlink()
-    if missing=='outcome.json':
-        binding=c.read(claim/'binding.json')
-        binding['configuration']=dict(server.configuration,native_attempt=dict(number=0))
-        c.write(claim/'binding.json',binding)
-        server.configuration=binding['configuration']
-    response=bridge._recover_submission(server,['resume','--submission-ref','S001'])
-    assert response['result']['status']=='unknown'
-    assert response['result']['submission_ref']=='S001'
+@pytest.mark.parametrize('partial_state', ['pending', 'dispatched'])
+def test_resume_partial_original_claim_remains_unknown(server, partial_state):
+    seed(server, known=False, arguments=['run', '--script', 'inert.py'])
+    if partial_state == 'dispatched':
+        submission_ledger.SubmissionLedger(server.ledger_path).bind_call(1, 'S001', 'original-call')
+    response = bridge._recover_submission(server, ['resume', '--submission-ref', 'S001'])
+    assert response['result']['status'] == 'unknown'
+    assert response['result']['submission_ref'] == 'S001'
     assert 'recovery' not in response['result']
+    if partial_state == 'dispatched':
+        assert response['result']['call_id'] == 'original-call'
 
 
 def test_resume_changed_original_binding_remains_integrity_error(server):
-    _,claim=seed(server)
-    binding=c.read(claim/'binding.json');binding['step']=2
-    c.write(claim/'binding.json',binding)
+    seed(server)
+    tampered = bridge._encoded(dict(submission_ref='S002', arguments=['capabilities'])).decode('utf-8')
+    conn = sqlite3.connect(str(server.ledger_path))
+    try:
+        with conn:
+            conn.execute(
+                'UPDATE submissions SET request_json = ?, request_sha256 = ? WHERE step = 1 AND submission_ref = ?',
+                (tampered, submission_ledger.raw_sha256(tampered.encode('utf-8')), 'S001'),
+            )
+    finally:
+        conn.close()
     with pytest.raises(e.IntegrityError):
-        bridge._recover_submission(server,['resume','--submission-ref','S001'])
+        bridge._recover_submission(server, ['resume', '--submission-ref', 'S001'])
 
 
 @pytest.mark.parametrize('external,same_turn,current,query',[
@@ -826,18 +886,17 @@ def test_resume_polling_requires_verified_same_attempt_external_binding(
     call_id=accepted['call_id']
     if external:records.bind_external(call_id,'native-original','running')
     request=dict(submission_ref='S001',arguments=['run','--script',str(source)])
-    claim=server.claims/'S001';claim.mkdir()
-    bridge._publish(claim/'submit.json',bridge._encoded(request))
-    c.write(claim/'binding.json',dict(step=1,attempt=1,configuration=server.configuration,
-        retained_at_start=False,submission=e.proof(claim/'submit.json')))
-    response=dict(code=2,result=dict(status='submitted',call_id=call_id,
-        handoff=dict(action='return_control',reason='host_wait_authorized',call_id=call_id)),
-        submission_ref='S001',request=request)
-    bridge._publish(claim/'response.json',bridge._encoded(response))
-    c.write(claim/'outcome.json',dict(submission=e.proof(claim/'binding.json'),
-        response=e.proof(claim/'response.json'),calls=[bridge._call_evidence(server.configuration,call_id)]))
+    raw=bridge._encoded(request)
+    ledger=submission_ledger.SubmissionLedger(server.ledger_path)
+    config_sha256=submission_ledger.canonical_sha256(server.configuration)
+    created,_=ledger.reserve(1,'S001',attempt=1,command='run',request_bytes=raw,config_sha256=config_sha256)
+    assert created
+    stored_result=dict(status='submitted',call_id=call_id,
+        handoff=dict(action='return_control',reason='host_wait_authorized',call_id=call_id))
+    original_row=ledger.record_response(1,'S001',state='dispatched',response_code=2,
+        response_json=submission_ledger._dumps_json(stored_result),call_id=call_id,
+        result_ref=dict(kind='calls',calls=[bridge._call_evidence(server.configuration,call_id)]))
     if not current:server.client['attempt']=2
-    original=(claim/'response.json').read_bytes()
     receipt=bridge._recover_submission(server,['resume','--submission-ref','S001'])
     recovered=receipt['result']
     assert recovered['status']=='unknown'
@@ -864,7 +923,9 @@ def test_resume_polling_requires_verified_same_attempt_external_binding(
     if polling:
         assert result['status']=='collected'
         assert result['original_submission_ref']=='S001' and result['submission_ref']=='S003'
-    assert (claim/'response.json').read_bytes()==original
+    assert ledger.get(1,'S001')==original_row
+    assert not (server.root/'private/worker-submissions').exists()
+    assert not (server.root/'host-runtime/worker-submissions').exists()
     assert records.external(call_id)==('native-original' if external else None)
 
 
@@ -1064,10 +1125,7 @@ def test_pending_other_request_is_typed_prepublication_contention(server,monkeyp
 
 
 def test_partial_recovery_has_specific_handoff_reason(server):
-    _,claim=seed(server,known=False)
-    binding=c.read(claim/'binding.json')
-    binding['configuration']=dict(server.configuration,native_attempt=dict(number=0))
-    c.write(claim/'binding.json',binding);server.configuration=binding['configuration']
+    seed(server,known=False)
     result=bridge._recover_submission(server,['resume','--submission-ref','S001'])['result']
     assert result['handoff']['reason']=='original_submission_incomplete'
     pending=bridge._pending_cache(dict(result=dict(call_id='call-A')),[])

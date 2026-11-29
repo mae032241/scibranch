@@ -11,7 +11,7 @@ from test_execution_fact_feedback import _server
 from test_mutable_run_inputs import fixed_code, live_fragment, live_terminal_code
 from test_research_note_operation import _claim_server
 from scidiscovery.research_loop import contracts as c, experiments as e
-from scidiscovery.research_loop import instance_owner, storage_policy as storage
+from scidiscovery.research_loop import instance_owner, storage_policy as storage, submission_ledger
 from scidiscovery.research_loop import worker_execution_bridge as bridge
 
 
@@ -31,10 +31,19 @@ def test_registration_unknown_seals_original_response_with_invalid_request_addre
     bridge._handle(server,raw)
     response=c.read(server.directory/'response.json')
     assert response['result']['status']=='unknown'
-    assert c.read(server.claims/'S001/response.json')['result']==response['result']
-    assert c.read(server.claims/'S001/outcome.json')['calls']==[]
+    ledger=bridge._server_ledger(server)
+    row=ledger.get(1,'S001')
+    assert row is not None and row['state']=='unknown'
+    assert row['response']==response['result']
+    assert row['call_id'] is None and row['result_ref'] is None
+    assert not (Path(server.configuration['record_dir']).parent/'worker-submissions').exists()
     bridge._handle(server,raw)
-    assert c.read(server.directory/'response.json')==response
+    replayed=c.read(server.directory/'response.json')
+    assert replayed['code']==response['code']
+    assert replayed['submission_ref']==response['submission_ref']
+    assert replayed['request']==response['request']
+    assert {key:value for key,value in replayed['result'].items() if key!='original_attempt'}==response['result']
+    assert replayed['result'].get('original_attempt')==0
     assert bridge._recover_submission(server,['resume','--submission-ref','S001'])['result']['status']=='unknown'
     assert invocations==[1]
     assert e.Records(server.configuration).calls()==[]
@@ -46,22 +55,33 @@ def test_note_short_handle_freezes_canonical_call_through_claim_recovery(
     root,job,record=live_fragment
     terminal=live_terminal_code();config=terminal['config']
     server=_claim_server(_server(root,job,record,config))
+    ledger=bridge._server_ledger(server)
     call=terminal['accepted']['call_id']
     source=server.work/'work/short-note.txt';source.write_text('Original interpretation')
     arguments=['note','--call-id','C001','--note-id','short-note','--note-file',str(source)]
     raw=bridge._encoded(dict(submission_ref='S001',arguments=arguments))
     if receipt=='before_ack':
         class Crash(BaseException):pass
-        saved=bridge._save_note_ack
+        record_response=ledger.record_response
         def crash(*args,**kwargs):raise Crash()
-        monkeypatch.setattr(bridge,'_save_note_ack',crash)
+        monkeypatch.setattr(ledger,'record_response',crash)
         with pytest.raises(Crash):bridge._handle(server,raw)
-        monkeypatch.setattr(bridge,'_save_note_ack',saved)
+        monkeypatch.setattr(ledger,'record_response',record_response)
+        assert ledger.get(job['step'],'S001')['state']=='pending'
+    elif receipt=='after_ack':
+        class Crash(BaseException):pass
+        publish=bridge._publish
+        def crash_publish(path,data):
+            if Path(path)==server.directory/'response.json':raise Crash()
+            return publish(path,data)
+        monkeypatch.setattr(bridge,'_publish',crash_publish)
+        with pytest.raises(Crash):bridge._handle(server,raw)
+        monkeypatch.setattr(bridge,'_publish',publish)
+        assert not (server.directory/'response.json').exists()
+        assert ledger.get(job['step'],'S001')['state']=='completed'
     else:
         bridge._handle(server,raw)
         assert c.read(server.directory/'response.json')['result']['status']=='research_note_recorded'
-        if receipt=='after_ack':
-            for name in ('response.json','outcome.json'):(server.claims/'S001'/name).unlink()
     source.unlink()
     def forbidden(*args,**kwargs):pytest.fail('Recovery reexecuted the original note')
     monkeypatch.setattr(bridge,'_execute',forbidden)
@@ -75,9 +95,12 @@ def test_note_short_handle_freezes_canonical_call_through_claim_recovery(
     response=c.read(server.directory/'response.json')
     assert response['code']==0 and response['result']['call_id']==call
     assert response['request']['arguments']==arguments
-    outcome=c.read(server.claims/'S001/outcome.json')
-    assert [row['call_id'] for row in outcome['calls']]==[call]
-    assert outcome['notes'][0]['call_id']==call
+    row=ledger.get(job['step'],'S001')
+    assert row is not None and row['state']=='completed' and row['call_id']==call
+    assert row['result_ref']['kind']=='note'
+    assert [item['call_id'] for item in row['result_ref']['calls']]==[call]
+    assert row['result_ref']['notes'][0]['call_id']==call
+    assert not (Path(config['record_dir']).parent/'worker-submissions').exists()
     assert (server.work/response['result']['note']['original']).read_text()=='Original interpretation'
     public=server.work/response['result']['note']['record']
     public.chmod(0o600);public.write_text('{}')
@@ -146,8 +169,9 @@ def test_pending_run_later_terminal_does_not_hide_latest_caller_error(live_fragm
     root,job,record=live_fragment
     terminal=live_terminal_code();config=terminal['config'];call=terminal['accepted']['call_id']
     server=_claim_server(_server(root,job,record,config))
-    server.claims=Path(config['record_dir']).parent/'worker-submissions'
-    server.claims.mkdir(parents=True,exist_ok=True)
+    server.root=root
+    server.ledger_path=submission_ledger.ledger_path(root)
+    server.ledger=submission_ledger.SubmissionLedger(server.ledger_path)
     assert (record/'experiment-config.json').exists()
     execute=bridge._execute
     monkeypatch.setattr(bridge,'_execute',lambda *args,**kwargs:dict(code=2,
@@ -155,8 +179,12 @@ def test_pending_run_later_terminal_does_not_hide_latest_caller_error(live_fragm
     bridge._handle(server,bridge._encoded(dict(submission_ref='S001',arguments=[
         'run','--script',terminal['accepted']['source_script']])))
     assert c.read(server.directory/'response.json')['result']['status']=='unknown'
-    outcome=c.read(server.claims/'S001/outcome.json')
-    assert len(outcome['calls'])==1 and outcome['calls'][0]['observation'] is None
+    row=server.ledger.get(job['step'],'S001')
+    assert row is not None and row['state']=='unknown' and row['call_id']==call
+    assert row['result_ref']['kind']=='calls'
+    assert len(row['result_ref']['calls'])==1 and row['result_ref']['calls'][0]['observation'] is None
+    assert not (Path(config['record_dir']).parent/'worker-submissions').exists()
+    assert not (root/'host-runtime/worker-submissions').exists()
     monkeypatch.setattr(bridge,'_execute',execute)
     bridge._handle(server,bridge._encoded(dict(submission_ref='S002',arguments=['compile'])))
     assert c.read(server.directory/'response.json')['result']['status']=='caller_error'

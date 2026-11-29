@@ -1,6 +1,7 @@
 """Fresh observation/collect/cache composition; no backend, Git or process runs."""
 from copy import deepcopy
 from pathlib import Path
+import sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -9,7 +10,7 @@ from execution_fixtures import execution_registry
 from test_mutable_run_inputs import (fixed_code,fragment,live_fragment,terminal_code,
     _configuration,_code,_prepare)
 from scidiscovery.research_loop import (budget,code_versions,contracts as c,experiments as e,
-    worker_execution_bridge as bridge)
+    submission_ledger,worker_execution_bridge as bridge)
 
 
 def _saved(path,value):
@@ -47,19 +48,25 @@ def _cached_case(terminal_code,fragment,monkeypatch,*,command='query',terminal=T
         skipped=result['outputs'].pop();result['outputs_omitted_count']=1
     arguments=([command,'--script',str(draft),'--new-plan'] if command=='run' else [command,'--call-id',call_id])
     request=dict(submission_ref='S001',arguments=arguments);raw=bridge._encoded(request)
-    claims=root/'host-runtime/worker-submissions';claim=claims/'S001';claim.mkdir(parents=True)
     public=work/bridge.SUBMISSION_DIRECTORY;public.mkdir(parents=True,exist_ok=True)
-    (claim/'submit.json').write_bytes(raw)
     config_path=work/'work/version-config.json';client=c.read(config_path)
     assert client['step']==job['step'] and client['attempt']==0
-    _saved(claim/'binding.json',dict(step=client['step'],attempt=client['attempt'],configuration=config,
-        retained_at_start=False,submission=e.proof(claim/'submit.json')))
     response=dict(code=0 if terminal else 2,result=result,submission_ref='S001',request=request)
-    (claim/'response.json').write_bytes(bridge._encoded(response))
     calls=[bridge._call_evidence(config,call_id)]
     assert bridge._verify_calls(config,calls,arguments=arguments,response=response)==terminal
-    _saved(claim/'outcome.json',dict(submission=e.proof(claim/'binding.json'),
-        response=e.proof(claim/'response.json'),calls=calls))
+    ledger_file=submission_ledger.ledger_path(root)
+    ledger=submission_ledger.SubmissionLedger(ledger_file)
+    config_sha256=submission_ledger.canonical_sha256(config)
+    created,_=ledger.reserve(client['step'],'S001',attempt=client['attempt'],command=command,
+        request_bytes=raw,config_sha256=config_sha256)
+    assert created
+    original_row=ledger.record_response(client['step'],'S001',
+        state='completed' if terminal else 'dispatched',
+        response_code=response['code'],
+        response_json=submission_ledger._dumps_json(result),
+        call_id=call_id,
+        result_ref=dict(kind='calls',calls=calls))
+    assert not (root/'host-runtime/worker-submissions').exists()
     execution=[]
     def forbidden(*args,**kwargs):pytest.fail('A cache read consumed Git, built a backend, or replayed the call')
     def execute(*args,**kwargs):execution.append((args,kwargs));forbidden()
@@ -67,12 +74,11 @@ def _cached_case(terminal_code,fragment,monkeypatch,*,command='query',terminal=T
     monkeypatch.setattr(e,'load',forbidden)
     for name in ('verify','materialize','capture'):monkeypatch.setattr(code_versions,name,forbidden)
     server=SimpleNamespace(work=work,directory=public,config_path=config_path,configuration=config,client=client,
-        claims=claims,diagnostic=root/'cache-diagnostic.json')
-    originals={path:path.read_bytes() for path in [claim/name for name in (
-        'submit.json','binding.json','response.json','outcome.json')]}
+        root=root,ledger_path=ledger_file,config_sha256=config_sha256,diagnostic=root/'cache-diagnostic.json')
     return SimpleNamespace(root=root,config=config,directory=directory,accepted=accepted,observation=observed,
-        collected=collected,skipped=skipped,draft=draft,server=server,raw=raw,claim=claim,response=response,
-        originals=originals,execution=execution,record=record)
+        collected=collected,skipped=skipped,draft=draft,server=server,raw=raw,ledger=ledger,
+        original_row=original_row,step=client['step'],response=response,
+        execution=execution,record=record)
 
 
 def _reply(case):
@@ -89,7 +95,7 @@ def test_cached_terminal_preserves_fresh_projection_without_code_or_backend(
     result=_reply(case)
     assert result['code']==0 and result['result']['status']=='known_success'
     assert result['result']['call_id']==case.accepted['call_id'] and case.execution==[]
-    assert all(path.read_bytes()==raw for path,raw in case.originals.items())
+    assert case.ledger.get(case.step,'S001')==case.original_row
 
 
 def test_cached_collect_reuses_fresh_retained_outputs_and_logs(terminal_code,fragment,monkeypatch):
@@ -97,7 +103,7 @@ def test_cached_collect_reuses_fresh_retained_outputs_and_logs(terminal_code,fra
     result=_reply(case)
     assert result['code']==0 and result['result']['status']=='collected'
     assert result['result']['outputs']==case.collected['outputs'] and case.execution==[]
-    assert all(path.read_bytes()==raw for path,raw in case.originals.items())
+    assert case.ledger.get(case.step,'S001')==case.original_row
 
 
 def test_cached_collect_rejects_replaced_returned_log_without_reexecution(terminal_code,fragment,monkeypatch):
@@ -107,7 +113,7 @@ def test_cached_collect_rejects_replaced_returned_log_without_reexecution(termin
     path=Path(output['path']);_replaced(path,path.read_bytes())
     result=_reply(case)
     assert result['code']==3 and result['result']['status']=='integrity_error' and case.execution==[]
-    assert all(path.read_bytes()==raw for path,raw in case.originals.items())
+    assert case.ledger.get(case.step,'S001')==case.original_row
 
 
 def test_cached_collect_does_not_consume_unreturned_retained_output(terminal_code,fragment,monkeypatch):
@@ -124,13 +130,29 @@ def test_cached_collect_does_not_consume_unreturned_retained_output(terminal_cod
 def test_cached_control_rejects_changed_mandatory_originals(terminal_code,fragment,monkeypatch,fault):
     case=_cached_case(terminal_code,fragment,monkeypatch)
     assert _reply(case)['result']['status']=='known_success'
-    paths=dict(accepted=case.directory/'accepted.json',process=case.directory/'process.json',
-        terminal=case.directory/'terminal.json',binding=case.claim/'binding.json',
-        response=case.claim/'response.json',outcome=case.claim/'outcome.json')
-    path=paths[fault];_replaced(path,b'{"changed_original":true}\n' if fault=='outcome' else path.read_bytes())
+    file_paths=dict(accepted=case.directory/'accepted.json',process=case.directory/'process.json',
+        terminal=case.directory/'terminal.json')
+    if fault in file_paths:
+        path=file_paths[fault];_replaced(path,path.read_bytes())
+    else:
+        conn=sqlite3.connect(str(case.ledger.path))
+        try:
+            with conn:
+                if fault=='binding':
+                    conn.execute('UPDATE submissions SET request_sha256 = ? WHERE step = ? AND submission_ref = ?',
+                        ('0'*64,case.step,'S001'))
+                elif fault=='response':
+                    conn.execute('UPDATE submissions SET response_json = ? WHERE step = ? AND submission_ref = ?',
+                        ('{corrupt',case.step,'S001'))
+                else:
+                    conn.execute('UPDATE submissions SET result_ref = ? WHERE step = ? AND submission_ref = ?',
+                        ('{"changed_original":true}',case.step,'S001'))
+        finally:
+            conn.close()
     result=_reply(case)
     assert result['code']==3 and result['result']['status']=='integrity_error' and case.execution==[]
-    assert all(item.read_bytes()==raw for item,raw in case.originals.items() if item!=path)
+    if fault in file_paths:
+        assert case.ledger.get(case.step,'S001')==case.original_row
 
 
 def test_cached_unknown_keeps_same_calls_and_consumed_budget(terminal_code,fragment,fixed_code,monkeypatch):
@@ -153,7 +175,7 @@ def test_cached_unknown_keeps_same_calls_and_consumed_budget(terminal_code,fragm
     assert budget.snapshot(root,sample_stamp=stamp)==before and not usage.exists()
     assert [path.name for path in e.Records(case.config).calls()]==calls and case.execution==[]
     assert not (case.directory/'execution-observation.json').exists()
-    assert all(path.read_bytes()==raw for path,raw in case.originals.items())
+    assert case.ledger.get(case.step,'S001')==case.original_row
 
 
 def test_bridge_publish_syncs_file_then_replace_then_parent(tmp_path, monkeypatch):

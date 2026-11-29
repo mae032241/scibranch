@@ -204,7 +204,7 @@ def _publish(path, data):
 
 
 def _encoded(value):
-    return (json.dumps(value,ensure_ascii=False,allow_nan=False)+'\n').encode()
+    return (json.dumps(value,ensure_ascii=False,allow_nan=False,sort_keys=True)+'\n').encode()
 
 
 def _submission(raw):
@@ -366,111 +366,225 @@ def _with_diagnostic(server,response,error,submission_ref):
     return response
 
 
-def _operation_claim_binding(binding,original,submission_ref):
-    """Bind the owner-loaded original claim, independently of today's attempt."""
-    return dict(step=binding['step'],attempt=binding['attempt'],
-        submission_ref=submission_ref,original=original)
+_CALL_TRACKING_COMMANDS = frozenset({
+    'run', 'query', 'lookup', 'collect', 'cancel', 'reconcile', 'retire', 'lineage-status',
+})
+_READONLY_TERMINAL_COMMANDS = frozenset({
+    'capabilities', 'describe', 'lineage-status', 'query', 'lookup', 'resume', 'help', '--help', '-h',
+})
+_REFUSAL_STATUSES = frozenset({
+    'review_required', 'unavailable', 'unresolved', 'budget_exhausted', 'budget_unavailable', 'known_not_started',
+})
 
 
-def _save_note_ack(server,submission_ref,arguments,result,*,binding):
-    from . import contracts as c
-    response=dict(code=0,result=result)
-    value=dict(binding=binding,response=response,
-        notes=_note_evidence(server.configuration,arguments,response))
-    path=server.claims/submission_ref/'note-publication.json'
-    if path.exists():
-        if c.read(c.regular(path))!=value:raise ValueError('Original authored note acknowledgement changed')
-    else:c.write(path,value)
-    path.chmod(0o400)
+def _server_ledger(server):
+    from . import submission_ledger
+    ledger = getattr(server, 'ledger', None)
+    if ledger is not None:
+        return ledger
+    ledger_file = getattr(server, 'ledger_path', None)
+    if ledger_file is not None:
+        ledger = submission_ledger.SubmissionLedger(Path(ledger_file))
+        server.ledger = ledger
+        return ledger
+    ledger = submission_ledger.SubmissionLedger(
+        submission_ledger.for_configuration(server.configuration, root=getattr(server, 'root', None))
+    )
+    server.ledger = ledger
+    return ledger
 
 
-def _recover_note_ack(server,submission_ref,arguments,*,binding):
-    from . import contracts as c, research_notes
-    purpose=_request_consumption(arguments)
-    path=server.claims/submission_ref/'note-publication.json'
-    if path.exists():
-        value=c.read(c.regular(path))
-        if set(value)!={'binding','response','notes'} or value['binding']!=binding:
-            raise ValueError('Original authored note publication changed')
-        _verify_note_evidence(server.configuration,value['notes'],purpose=purpose,result=value['response']['result'])
-        research_notes.refresh_navigation(server.configuration,note_id=purpose.note_id)
-        return value['response']
-    result=research_notes.recover(server.configuration,note_id=purpose.note_id,
-        call_id=purpose.call_id,binding=binding)
-    if result is None:return None
-    _save_note_ack(server,submission_ref,arguments,result,binding=binding)
-    return dict(code=0,result=result)
+def _server_config_sha256(server):
+    from . import submission_ledger
+    digest = getattr(server, 'config_sha256', None)
+    if isinstance(digest, str) and len(digest) == 64:
+        return digest
+    digest = submission_ledger.canonical_sha256(server.configuration)
+    server.config_sha256 = digest
+    return digest
 
 
-def _execute(server, arguments, *, submission_ref=None, claim_binding=None):
+def _request_command(arguments, *, default='unknown'):
+    if isinstance(arguments, list) and arguments and isinstance(arguments[0], str) and arguments[0]:
+        return arguments[0]
+    return default
+
+
+def _single_call_id(result, calls):
     from . import experiments as e
-    config=_configuration(server)
-    if arguments[:1]==['resume']:
-        return _recover_submission(server,arguments)
-    arguments=_arguments(arguments,server.work,config)
-    if submission_ref is not None and arguments[:1]==['note'] and not isinstance(claim_binding,dict):
-        raise e.IntegrityError('Claimed authored note requires its explicit original claim binding')
-    from . import contracts as c,experiment_client,budget,budget_limits
-    shared_deadline=_bridge_deadline(experiment_client.root_for_configuration(config),config)
-    operation_seconds=(e.collection_operation_seconds(config)
-        if arguments[:1] in (['collect'],['reconcile']) else config['max_seconds'])
-    deadline=budget_limits.minimum(shared_deadline,
-        time.clock_gettime(time.CLOCK_BOOTTIME)+operation_seconds+8)
-    c.write(server.record/'bridge-operation.json',dict(boot_id=budget.clock_stamp()['boot_id'],deadline_boottime=deadline))
-    if server.stop.is_set():return _unknown(note='The original task submission lifetime ended before command dispatch. '
-        'No command response was acquired; inspect the original submission and reconcile any original call without replay.')
-    out=io.StringIO();err=io.StringIO()
-    def trusted_launch(body,accepted,command,cwd):
-        expected={key:value for key,value in config.items() if key!='execution_interface'}
-        if (body!=expected or accepted.get('scope')!=config['scope']
-                or accepted.get('native_attempt')!=config.get('native_attempt')
-                or accepted.get('interface')!=config['execution_interface']
-                or accepted.get('config_record')!=config['execution_interface']['config_record']
-                or e.Records(config).accepted(accepted['call_id'])!=accepted):
+    candidate = result.get('call_id') if isinstance(result, dict) else None
+    if isinstance(candidate, str) and e.ID.fullmatch(candidate) and candidate not in {'.', '..'}:
+        return candidate
+    if isinstance(calls, list) and len(calls) == 1 and isinstance(calls[0].get('call_id'), str):
+        return calls[0]['call_id']
+    return None
+
+
+def _verify_proof(item):
+    from . import experiments as e
+    if not isinstance(item, dict) or not isinstance(item.get('path'), str):
+        raise e.IntegrityError('Cached submission original reference is invalid')
+    try:
+        current = e.proof(item['path'])
+    except (OSError, ValueError) as error:
+        raise e.IntegrityError('Cached submission original is unavailable') from error
+    if current['path'] != item['path']:
+        raise e.IntegrityError('Cached submission original changed')
+    if 'size_bytes' in item and current['size_bytes'] != item['size_bytes']:
+        raise e.IntegrityError('Cached submission original changed')
+    if 'file_stat' in item:
+        saved = item['file_stat']
+        if (type(saved) is not list or len(saved) != 4
+                or any(type(part) is not int for part in saved)
+                or current['file_stat'][1:] != saved[1:]):
+            raise e.IntegrityError('Cached submission original changed')
+    return current
+
+
+def _verify_compile_ref(result_ref, stored_result):
+    from . import experiments as e
+    if (not isinstance(result_ref, dict) or result_ref.get('kind') != 'compile'
+            or not isinstance(result_ref.get('path'), str)
+            or not isinstance(result_ref.get('proof'), dict)
+            or set(result_ref['proof']) != {'path', 'size_bytes', 'file_stat'}
+            or result_ref['proof']['path'] != result_ref['path']
+            or not isinstance(stored_result, dict)
+            or stored_result.get('status') != 'compiled'):
+        raise e.IntegrityError('Cached compilation lost its immutable package')
+    _verify_proof(result_ref['proof'])
+    try:
+        compiled = json.loads(e.read(result_ref['path']))
+    except (OSError, ValueError) as error:
+        raise e.IntegrityError('Cached compilation lost its immutable package') from error
+    if (not isinstance(compiled, dict) or set(compiled) != {'package', 'client', 'public'}
+            or any(not isinstance(value, dict)
+                or not isinstance(value.get('path'), str)
+                or type(value.get('size_bytes')) is not int or value['size_bytes'] < 0
+                or ('file_stat' in value and (type(value['file_stat']) is not list
+                    or len(value['file_stat']) != 4
+                    or any(type(part) is not int for part in value['file_stat'])))
+                for value in compiled.values())):
+        raise e.IntegrityError('Cached compilation lost its immutable package')
+    for original in compiled.values():
+        _verify_proof(original)
+
+
+def _verify_fetch_ref(config, row, result_ref, stored_result):
+    from . import experiments as e
+    if (not isinstance(result_ref, dict) or result_ref.get('kind') != 'fetch'
+            or not isinstance(result_ref.get('receipt_path'), str)
+            or not isinstance(result_ref.get('proof'), dict)
+            or set(result_ref['proof']) != {'path', 'size_bytes', 'file_stat'}
+            or result_ref['proof']['path'] != result_ref['receipt_path']):
+        raise e.IntegrityError('Cached container import lost its immutable receipt')
+    receipt_path = Path(result_ref['receipt_path'])
+    if (not receipt_path.is_absolute() or '..' in receipt_path.parts
+            or receipt_path.parent != Path(config['record_dir']) / 'fetches'
+            or re.fullmatch(r'[0-9]{4}\.json', receipt_path.name) is None):
+        raise e.IntegrityError('Cached container import receipt escaped its record namespace')
+    _verify_proof(result_ref['proof'])
+    try:
+        receipt = json.loads(e.read(receipt_path, e.MAX_BYTES))
+    except (OSError, ValueError) as error:
+        raise e.IntegrityError('Cached container import receipt is unreadable') from error
+    expected_submission = dict(step=row['step'], submission_ref=row['submission_ref'])
+    if (not isinstance(receipt, dict) or receipt.get('version') != 3
+            or receipt.get('scope') != config['scope']
+            or receipt.get('submission') != expected_submission
+            or receipt.get('source') != result_ref.get('source')
+            or receipt.get('path') != result_ref.get('path')
+            or receipt.get('relative_path') != result_ref.get('relative_path')
+            or receipt.get('size_bytes') != result_ref.get('size_bytes')
+            or receipt.get('sha256') != result_ref.get('sha256')):
+        raise e.IntegrityError('Cached container import receipt changed its original binding')
+    expected_public = dict(
+        status='fetched',
+        source=receipt['source'],
+        path=receipt['relative_path'],
+        size_bytes=receipt['size_bytes'],
+        sha256=receipt['sha256'],
+    )
+    if stored_result != expected_public:
+        raise e.IntegrityError('Cached container import response differs from its immutable receipt')
+
+
+def _execute(server, arguments, *, submission_ref=None, ledger_context=None, note_ack=None):
+    from . import experiments as e
+    config = _configuration(server)
+    arguments = _arguments(arguments, server.work, config)
+    from . import contracts as c, experiment_client, budget, budget_limits
+    shared_deadline = _bridge_deadline(experiment_client.root_for_configuration(config), config)
+    operation_seconds = (e.collection_operation_seconds(config)
+        if arguments[:1] in (['collect'], ['reconcile']) else config['max_seconds'])
+    deadline = budget_limits.minimum(shared_deadline,
+        time.clock_gettime(time.CLOCK_BOOTTIME) + operation_seconds + 8)
+    c.write(server.record / 'bridge-operation.json', dict(boot_id=budget.clock_stamp()['boot_id'], deadline_boottime=deadline))
+    if server.stop.is_set():
+        return _unknown(note='The original task submission lifetime ended before command dispatch. '
+            'No command response was acquired; inspect the original submission and reconcile any original call without replay.')
+    out = io.StringIO(); err = io.StringIO()
+    def trusted_launch(body, accepted, command, cwd):
+        expected = {key: value for key, value in config.items() if key != 'execution_interface'}
+        if (body != expected or accepted.get('scope') != config['scope']
+                or accepted.get('native_attempt') != config.get('native_attempt')
+                or accepted.get('interface') != config['execution_interface']
+                or accepted.get('config_record') != config['execution_interface']['config_record']
+                or e.Records(config).accepted(accepted['call_id']) != accepted):
             raise e.IntegrityError('Scientific process differs from its accepted frozen configuration')
         _configuration(server)
-        if server.stop.is_set():raise e.IntegrityError('Original task submission lifetime ended')
+        if server.stop.is_set():
+            raise e.IntegrityError('Original task submission lifetime ended')
         if not accepted.get('execution_authority'):
             # Retain the local call's finite max_seconds and existing wait(5)
             # plus group-cleanup(3) grace within the frozen shared permission.
-            c.write(server.record/'bridge-operation.json',dict(boot_id=budget.clock_stamp()['boot_id'],
+            c.write(server.record / 'bridge-operation.json', dict(boot_id=budget.clock_stamp()['boot_id'],
                 deadline_boottime=budget_limits.minimum(shared_deadline,
-                    time.clock_gettime(time.CLOCK_BOOTTIME)+config['max_seconds']+8)))
-        return server.launch(config,accepted,command,cwd)
-    trusted_launch.check_available=getattr(server.launch,'check_available',lambda:None)
-    token=_LOCAL_LAUNCH.set(trusted_launch)
-    diagnostics=[];reported={};receipts=[]
-    def retain_receipt(command,path):
-        receipts.append(dict(command=command,original=e.proof(path)))
+                    time.clock_gettime(time.CLOCK_BOOTTIME) + config['max_seconds'] + 8)))
+        return server.launch(config, accepted, command, cwd)
+    trusted_launch.check_available = getattr(server.launch, 'check_available', lambda: None)
+    token = _LOCAL_LAUNCH.set(trusted_launch)
+    diagnostics = []; reported = {}
     def report(error):
-        if id(error) in reported:return
+        if id(error) in reported:
+            return
         # Retain only this operation's actual objects, preventing ID reuse from
         # merging two distinct exceptions before the invocation completes.
-        reported[id(error)]=error
-        if submission_ref is None:return
-        diagnostic=_publish_diagnostic(server,error,submission_ref)
-        if diagnostic is not None:diagnostics.append(diagnostic)
+        reported[id(error)] = error
+        if submission_ref is None:
+            return
+        diagnostic = _publish_diagnostic(server, error, submission_ref)
+        if diagnostic is not None:
+            diagnostics.append(diagnostic)
     try:
-        reporting=(e.diagnostic_reporter(report,clean=server.diagnostic_clean)
+        reporting = (e.diagnostic_reporter(report, clean=server.diagnostic_clean)
             if submission_ref is not None else nullcontext())
         from . import research_notes
-        note_publication=(research_notes.publication_request(
-            claim_binding,
-            lambda result:_save_note_ack(server,submission_ref,arguments,result,binding=claim_binding))
-            if submission_ref is not None and arguments[:1]==['note'] else nullcontext())
-        fetch_request=(e.fetch_claim(claim_binding)
-            if claim_binding is not None and arguments[:1]==['fetch'] else nullcontext())
-        metadata_request=(e.metadata_claim(claim_binding)
-            if claim_binding is not None and arguments[0] in {'memo','register','research-declare'} else nullcontext())
-        with _environment(server.environment),redirect_stdout(out),redirect_stderr(err),reporting,note_publication,fetch_request,metadata_request,e.operation_receipt_reporter(retain_receipt):
-            try:code=e.main(['--config',str(server.config_path),*arguments])
-            except SystemExit:raise ValueError('Scientific execution command options are invalid') from None
-    finally:_LOCAL_LAUNCH.reset(token)
-    result=json.loads(out.getvalue())
+        if submission_ref is not None and arguments[:1] == ['note'] and note_ack is not None:
+            note_binding = dict(
+                step=server.client['step'],
+                attempt=server.client['attempt'],
+                submission_ref=submission_ref,
+            )
+            note_publication = research_notes.publication_request(
+                note_binding,
+                lambda ack_result: note_ack(arguments, ack_result),
+            )
+        else:
+            note_publication = nullcontext()
+        ledger_scope = (e.submission_ledger_context(ledger_context)
+            if ledger_context is not None else nullcontext())
+        with _environment(server.environment), redirect_stdout(out), redirect_stderr(err), reporting, note_publication, ledger_scope:
+            try:
+                code = e.main(['--config', str(server.config_path), *arguments])
+            except SystemExit:
+                raise ValueError('Scientific execution command options are invalid') from None
+    finally:
+        _LOCAL_LAUNCH.reset(token)
+    result = json.loads(out.getvalue())
     if diagnostics:
-        result=dict(result,diagnostic=diagnostics[-1],
-            **(dict(related_diagnostics=diagnostics[:-1]) if len(diagnostics)>1 else {}))
-    return dict(code=code,result=result,**(dict(operation_receipts=receipts) if receipts else {}))
+        result = dict(result, diagnostic=diagnostics[-1],
+            **(dict(related_diagnostics=diagnostics[:-1]) if len(diagnostics) > 1 else {}))
+    return dict(code=code, result=result)
 
 
 def _unknown(*, note=None, reason='original_submission_unconfirmed'):
@@ -529,7 +643,7 @@ def _verify_note_evidence(config,notes,*,purpose,result):
         if value[key]!=e.proof(path):raise e.IntegrityError('Cached authored note original changed')
 
 
-def _verify_calls(config, calls, *, arguments=None, response=None, notes=(), receipts=None, external_bindings=None, receipt_version=2):
+def _verify_calls(config, calls, *, arguments=None, response=None, external_bindings=None):
     """Pure original-byte verification; no factory, backend query or replay."""
     from . import experiments as e
     result=response.get('result',{}) if isinstance(response,dict) else {}
@@ -557,50 +671,6 @@ def _verify_calls(config, calls, *, arguments=None, response=None, notes=(), rec
         if not any(call.get('call_id')==purpose.call_id for call in calls):
             raise e.IntegrityError('Cached collection lost its exact original call acknowledgement')
     fields=('path','size_bytes','file_stat')
-    def bound(item):
-        if not isinstance(item,dict) or not isinstance(item.get('path'),str):
-            raise e.IntegrityError('Cached submission original reference is invalid')
-        reference={key:item[key] for key in fields if key in item}
-        try:
-            current=e.proof(reference['path'])
-        except (OSError,ValueError) as error:
-            raise e.IntegrityError('Cached submission original is unavailable') from error
-        if any(current.get(key)!=saved for key,saved in reference.items()):
-            raise e.IntegrityError('Cached submission original changed')
-    metadata_receipt=False
-    if receipts is not None:
-        command=arguments[0] if isinstance(arguments,list) and arguments else None
-        succeeded={'register':'registered','memo':'memo_recorded','fetch':'fetched'}
-        if receipt_version>=2:
-            succeeded['research-declare']='research_declared'
-            if config.get('worker_view_version')==1:succeeded['compile']='compiled'
-        if command=='resume':
-            command=next((key for key,value in succeeded.items() if result.get('status')==value),None)
-        expected=command in succeeded and result.get('status')==succeeded[command]
-        if not isinstance(receipts,list) or len(receipts)!=(1 if expected else 0):
-            raise e.IntegrityError('Cached submission lost its operation receipt')
-        for receipt in receipts:
-            if (not isinstance(receipt,dict) or set(receipt)!={'command','original'}
-                    or receipt['command']!=command or not isinstance(receipt['original'],dict)
-                    or set(receipt['original'])!={'path','size_bytes','file_stat'}):
-                raise e.IntegrityError('Cached submission operation receipt binding changed')
-            bound(receipt['original'])
-            if command=='compile':
-                try:
-                    compiled=json.loads(e.read(receipt['original']['path']))
-                except (OSError,ValueError) as error:
-                    raise e.IntegrityError('Cached compilation lost its immutable package') from error
-                if (not isinstance(compiled,dict) or set(compiled)!={'package','client','public'}
-                        or any(not isinstance(value,dict)
-                            or not isinstance(value.get('path'),str)
-                            or type(value.get('size_bytes')) is not int or value['size_bytes']<0
-                            or ('file_stat' in value and (type(value['file_stat']) is not list
-                                or len(value['file_stat'])!=4
-                                or any(type(part) is not int for part in value['file_stat'])))
-                            for value in compiled.values())):
-                    raise e.IntegrityError('Cached compilation lost its immutable package')
-                for original in compiled.values():bound(original)
-        metadata_receipt=expected
     complete=True
     for call in calls:
         records=e.Records(config);directory=records.directory(call['call_id'])
@@ -626,10 +696,6 @@ def _verify_calls(config, calls, *, arguments=None, response=None, notes=(), rec
             e.verify_observation(observed,lambda item:Path(item['path']),
                 interface=accepted['interface'],verify_files=False)
             if consume and call['call_id']==purpose.call_id:
-                # Bind only outputs returned in this bounded cached response.
-                # Reading a cache never reruns the frozen public projection.
-                # Standalone collect returns the adapter's original descriptors;
-                # mounted task views return the scientific projection instead.
                 selected=(observed.get('scientific_outputs',observed['outputs'])
                     if work is not None else observed['outputs'])
         elif current['retirement'] is not None:
@@ -653,12 +719,12 @@ def _verify_calls(config, calls, *, arguments=None, response=None, notes=(), rec
                     raise e.IntegrityError('Cached submission snapshot namespace changed')
             for item in [accepted['script'],*completed.get('proofs',[])]:
                 reference={key:item[key] for key in fields if key in item}
-                if item['path'] in controls or reference not in science:bound(item)
-            if accepted.get('execution_authority') is not None:bound(accepted['execution_authority'])
+                if item['path'] in controls or reference not in science:_verify_proof(item)
+            if accepted.get('execution_authority') is not None:_verify_proof(accepted['execution_authority'])
             if isinstance(accepted.get('tcad'),dict):
                 for key in ('prepared_ref','authority'):
                     item=accepted['tcad'].get(key)
-                    if isinstance(item,dict) and 'path' in item:bound(item)
+                    if isinstance(item,dict) and 'path' in item:_verify_proof(item)
             if external_bindings is None and (directory/'submission.json').exists():records.external(call['call_id'])
             process=directory/'process.json'
             if accepted.get('interface',{}).get('terminal_evidence')=='local_process' and process.exists():
@@ -687,347 +753,403 @@ def _verify_calls(config, calls, *, arguments=None, response=None, notes=(), rec
                     matches.append(dict({key:item[key] for key in fields if key in item},path=path))
                 if not matches or any(item!=matches[0] for item in matches):
                     raise e.IntegrityError('Cached collection lost its declared original output')
-                bound(matches[0])
+                _verify_proof(matches[0])
         if call['observation'] is None and call['retirement'] is None:complete=False
     if note_request:
-        if result.get('status')=='research_note_recorded':
-            _verify_note_evidence(config,notes,purpose=purpose,result=result)
         # A note-only response never inherits the referenced call's wait state.
         return True
-    # A proven metadata publication is complete independently of the state of
-    # any experiment it references. It conveys no execution observation.
-    return complete or metadata_receipt
+    return complete
 
 
-def _claim_receipts(binding,outcome):
-    """Old frozen claims keep their shape; versioned claims cannot drop proofs."""
-    from . import experiments as e
-    if 'proof_version' not in binding:return None
-    if type(binding['proof_version']) is not int or binding['proof_version'] not in {1,2} or not isinstance(outcome.get('receipts'),list):
-        raise e.IntegrityError('Submission original operation receipts are missing')
-    return outcome['receipts']
+def _resolve_submission_internal(
+    ledger,
+    row,
+    *,
+    config,
+    work,
+    attempt,
+    config_sha256,
+    read_only=False,
+    _seen=None,
+    for_resume=False,
+):
+    """Single-track verification and recovery for one ledger row across retry, resume, and read-only inspection."""
+    from . import experiments as e, experiment_client, research_notes, submission_ledger
+    if not isinstance(row, dict):
+        raise e.IntegrityError('Submission ledger row is malformed')
+    step = row.get('step')
+    ref = row.get('submission_ref')
+    if step != config['scope']['step'] or not isinstance(ref, str) or not SUBMISSION_REF.fullmatch(ref):
+        raise e.IntegrityError('Recovered submission differs from its original task')
+    seen = set() if _seen is None else set(_seen)
+    key = (step, ref)
+    if key in seen:
+        raise e.IntegrityError('Submission recovery cycle detected')
+    seen.add(key)
 
-
-def _claim_receipt_version(binding,outcome):
-    """A resumed legacy result retains its original proof requirements."""
-    from . import experiments as e
-    version=outcome.get('receipt_version',binding.get('proof_version',1))
-    if type(version) is not int or version not in {1,2} or version>binding.get('proof_version',1):
-        raise e.IntegrityError('Submission original receipt version changed')
-    return version
-
-
-def _validate_binding(binding, claim, *, step, attempt=None, configuration=None, exact_config=False,
-        require_native_attempt=False, message='Submission original binding differs'):
-    from . import experiments as e
-    if (not isinstance(binding,dict)
-            or set(binding)-{'proof_version','submission_seq'}!={'step','attempt','configuration','retained_at_start','submission'}
-            or type(binding.get('step')) is not int or binding['step']!=step
-            or type(binding['attempt']) is not int or binding['attempt']<0
-            or (attempt is not None and binding['attempt']!=attempt)
-            or not isinstance(binding['configuration'],dict)
-            or not isinstance(binding['submission'],dict) or not binding['submission']):
-        raise e.IntegrityError(message)
-    if 'submission_seq' in binding and (type(binding['submission_seq']) is not int or binding['submission_seq']<1):
-        raise e.IntegrityError(message)
-    if configuration is not None:
-        if exact_config:
-            if binding['configuration']!=configuration:
-                raise e.IntegrityError(message)
-        elif (binding['configuration'].get('scope')!=configuration['scope']
-                or binding['configuration'].get('record_dir')!=configuration.get('record_dir')):
-            raise e.IntegrityError(message)
-    if require_native_attempt:
-        native=binding['configuration'].get('native_attempt')
-        if not isinstance(native,dict) or native.get('number')!=binding['attempt']:
-            raise e.IntegrityError(message)
-    submit_proof=e.proof(claim/'submit.json')
-    if any(submit_proof.get(key)!=value for key,value in binding['submission'].items()):
-        raise e.IntegrityError(message)
-    return binding
-
-
-def _next_submission_seq(server):
-    from . import contracts as c
-    claims=server.claims;attempt=server.client['attempt']
-    state=getattr(server,'_submission_seq_state',None)
-    if state is None or state[0]!=claims or state[1]!=attempt:
-        highest=0
-        try:entries=list(claims.iterdir())
-        except OSError:entries=[]
-        for entry in entries:
-            if not SUBMISSION_REF.fullmatch(entry.name):continue
-            try:
-                if entry.is_symlink() or not entry.is_dir():continue
-                binding_path=entry/'binding.json'
-                if binding_path.is_symlink() or not binding_path.is_file():continue
-                binding=c.read(c.regular(binding_path))
-            except (OSError,ValueError):continue
-            if (isinstance(binding,dict)
-                    and type(binding.get('attempt')) is int and binding['attempt']==attempt
-                    and type(binding.get('submission_seq')) is int and binding['submission_seq']>=1):
-                highest=max(highest,binding['submission_seq'])
-        seq=highest
-    else:
-        seq=state[2]
-    seq+=1
-    server._submission_seq_state=(claims,attempt,seq)
-    return seq
-
-
-def _recover_operation_proof(configuration, claim, binding, binding_path, reference, arguments, *, same_attempt, read_only):
-    """Recover a committed fetch or metadata publication for one exact bridge claim."""
-    from . import contracts as c, experiments as e
-    if (not isinstance(arguments,list) or not arguments or not isinstance(arguments[0],str)
-            or binding.get('proof_version') not in {1,2}):
-        return None
-    command=arguments[0]
-    if command not in {'fetch','memo','register','research-declare'}:
-        return None
-    original_claim=_operation_claim_binding(binding,e.proof(binding_path),reference)
-    if command=='fetch':
-        try:purpose=_request_consumption(arguments)
-        except e.CallerError:return None
-        recovered=e.recover_container_fetch(configuration,purpose.source,purpose.to,
-            binding=original_claim,allow_publish=(same_attempt and not read_only),read_only=read_only)
-        if recovered is None:return None
-        result,path=recovered
-        ready_path=e._fetch_ready_path(e.Records(configuration),original_claim)
-        try:regular_ready=c.regular(ready_path)
-        except (OSError,ValueError) as error:
-            raise e.IntegrityError('Fetch ready original must be an ordinary original') from error
-        orig_stamp=max(binding_path.stat().st_mtime_ns,regular_ready.stat().st_mtime_ns)
-        return dict(command='fetch',result=result,path=path,
-            receipts=[dict(command='fetch',original=e.proof(path))] if not read_only else [],
-            receipt_version=binding['proof_version'],orig_stamp=orig_stamp)
-    pub_path=claim/'metadata-publication.json'
-    try:pub_path.lstat()
-    except FileNotFoundError:return None
-    try:regular_pub=c.regular(pub_path)
-    except (OSError,ValueError) as error:
-        raise e.IntegrityError('Metadata publication must be an ordinary original') from error
-    recovered=e.recover_metadata_publication(configuration,binding=original_claim,command=command,
-        allow_repair=(same_attempt and not read_only),read_only=read_only)
-    if recovered is None:return None
-    result,original=recovered
-    orig_stamp=max(original.stat().st_mtime_ns,regular_pub.stat().st_mtime_ns)
-    emit_receipt=not (command=='research-declare' and binding['proof_version']<2)
-    return dict(command=command,result=result,path=original,
-        receipts=[dict(command=command,original=e.proof(original))] if (emit_receipt and not read_only) else [],
-        receipt_version=binding['proof_version'],orig_stamp=orig_stamp)
-
-
-def _verify_recovered_outcome(configuration, claim, binding, request, saved, *,
-        expected_code, expected_result, expected_receipts, expected_receipt_version,
-        expected_call_ids=None, message='Submission recovery outcome changed'):
-    """Validate a retained recovered-outcome.json monotonically against live originals."""
-    from . import experiments as e
-    if (not isinstance(saved,dict)
-            or set(saved)-{'receipt_version'}!={'submission','original_response','code','result','calls','receipts'}
-            or not isinstance(saved.get('submission'),dict)
-            or not isinstance(saved.get('original_response'),dict)
-            or saved['submission']!=e.proof(claim/'binding.json')
-            or saved['original_response']!=e.proof(claim/'response.json')
-            or type(saved.get('code')) is not int or saved['code']!=expected_code
-            or not isinstance(saved.get('result'),dict) or saved['result']!=expected_result
-            or not isinstance(saved.get('receipts'),list)
-            or not isinstance(saved.get('calls'),list)
-            or any(not isinstance(item,dict) or not isinstance(item.get('call_id'),str)
-                or not e.ID.fullmatch(item['call_id']) or item['call_id'] in {'.','..'}
-                for item in saved['calls'])):
-        raise e.IntegrityError(message)
-    rec_version=_claim_receipt_version(binding,saved)
-    if expected_receipt_version is not None:
-        if (rec_version!=expected_receipt_version
-                or ('receipt_version' in saved)!=(expected_receipt_version!=binding.get('proof_version',1))):
-            raise e.IntegrityError(message)
-    if expected_receipts is not None and saved['receipts']!=expected_receipts:
-        raise e.IntegrityError(message)
-    if expected_call_ids is not None and [item['call_id'] for item in saved['calls']]!=expected_call_ids:
-        raise e.IntegrityError(message)
+    request = row['request']
     try:
-        complete=_verify_calls(configuration,saved['calls'],arguments=request['arguments'],
-            response=dict(code=saved['code'],result=saved['result']),notes=(),
-            receipts=saved['receipts'],receipt_version=rec_version)
-    except OSError as error:
-        raise e.IntegrityError(message) from error
-    if not complete:
-        raise e.IntegrityError(message)
-    return saved
+        parsed_request = _submission(row['request_json'].encode('utf-8'))
+    except ValueError as error:
+        raise e.IntegrityError('Submission ledger request is malformed') from error
+    if parsed_request != request or request['submission_ref'] != ref:
+        raise e.IntegrityError('Submission ledger request binding differs')
+
+    arguments = request.get('arguments')
+    command = row['command']
+    state = row['state']
+    origin_attempt = row['original_attempt']
+    same_attempt = (origin_attempt == attempt and row['config_sha256'] == config_sha256)
+    result_ref = row.get('result_ref')
+    stored_code = row.get('response_code')
+    stored_result = dict(row['response']) if isinstance(row.get('response'), dict) else None
+    stored_response = dict(code=stored_code, result=stored_result) if stored_result is not None else None
+
+    def _attach_resume_envelope(
+        code,
+        result,
+        *,
+        is_metadata,
+        complete,
+        external_bindings,
+        origin_att,
+        same_att,
+        is_caller_error=False,
+    ):
+        if not for_resume:
+            return code, result
+        call_id = result.get('call_id') if isinstance(result.get('call_id'), str) else None
+        original_bound = (
+            not is_metadata
+            and not is_caller_error
+            and isinstance(call_id, str)
+            and external_bindings.get(call_id) is not None
+        )
+        same_turn = (
+            same_att
+            and original_bound
+            and experiment_client.supports_same_turn_wait(config['execution_interface'])
+        )
+        out = dict(
+            result,
+            submission_ref=ref,
+            recovery=dict(
+                submission_ref=ref,
+                attempt=origin_att,
+                current_attempt_match=same_att,
+                original_call_bound=original_bound,
+                same_turn_wait=same_turn,
+            ),
+        )
+        if is_metadata:
+            out.pop('handoff', None)
+        elif not is_caller_error:
+            queryable = (
+                same_att
+                and original_bound
+                and config['execution_interface'].get('capabilities', {}).get('query') is True
+            )
+            if queryable and not complete:
+                out['handoff'] = dict(
+                    action='poll_original',
+                    reason='same_attempt_original_bound',
+                    call_id=call_id,
+                    **(dict(same_turn_wait=True) if same_turn else {}),
+                    instruction='This cached receipt does not establish the current execution state. '
+                        'Query only this verified same-attempt original call to obtain a current observation; never resubmit.',
+                )
+            if not same_att:
+                out['handoff'] = dict(
+                    action='reconcile_or_stop',
+                    reason='original_attempt_reconciliation_required',
+                    instruction='This receipt belongs to another original native attempt. Use explicit reconcile for its exact call_id under the current task permissions before further operations; this receipt grants no current execution authority. Never repeat the submission.',
+                    **(dict(call_id=call_id) if isinstance(call_id, str) else {}),
+                )
+        return code, out
+
+    def _finish(
+        code,
+        result,
+        effective_state,
+        *,
+        is_metadata=True,
+        complete=True,
+        external_bindings=None,
+        is_caller_error=False,
+    ):
+        bindings = {} if external_bindings is None else external_bindings
+        out_code, out_result = _attach_resume_envelope(
+            code, result,
+            is_metadata=is_metadata, complete=complete, external_bindings=bindings,
+            origin_att=origin_attempt, same_att=same_attempt, is_caller_error=is_caller_error,
+        )
+        return out_code, out_result, effective_state, dict(
+            origin_attempt=origin_attempt, same_attempt=same_attempt,
+            is_metadata=is_metadata, complete=complete, external_bindings=bindings,
+        )
+
+    if state == 'caller_error':
+        if (stored_code != 2 or stored_result is None
+                or stored_result.get('status') != 'caller_error'
+                or stored_result.get('accepted') is not False):
+            raise e.IntegrityError('Caller-error submission record is malformed')
+        return _finish(2, stored_result, 'caller_error', is_metadata=False, is_caller_error=True)
+
+    if state == 'completed':
+        if stored_result is None or not isinstance(result_ref, dict) or not isinstance(result_ref.get('kind'), str):
+            raise e.IntegrityError('Completed submission record lost its result reference')
+        kind = result_ref['kind']
+        if kind in {'register', 'memo', 'research-declare'}:
+            if command != kind or stored_code != 0:
+                raise e.IntegrityError('Committed publication record differs from its command')
+            verified = e.recover_staged_publication(config, row, read_only=read_only)
+            if verified is None or verified != stored_result:
+                raise e.IntegrityError('Committed publication original changed')
+            return _finish(0, stored_result, 'completed')
+        if kind == 'fetch':
+            if command != 'fetch' or stored_code != 0:
+                raise e.IntegrityError('Committed container import record differs from its command')
+            _verify_fetch_ref(config, row, result_ref, stored_result)
+            return _finish(0, stored_result, 'completed')
+        if kind == 'note':
+            if command != 'note' or stored_code != 0 or stored_result.get('status') != 'research_note_recorded':
+                raise e.IntegrityError('Committed authored note record differs from its command')
+            purpose = _request_consumption(arguments)
+            calls = result_ref.get('calls')
+            if not isinstance(calls, list):
+                raise e.IntegrityError('Cached authored note lost its call reference')
+            _verify_note_evidence(config, result_ref.get('notes'), purpose=purpose, result=stored_result)
+            _verify_calls(config, calls, arguments=arguments, response=stored_response)
+            if not read_only:
+                research_notes.refresh_navigation(config, note_id=purpose.note_id)
+            return _finish(0, stored_result, 'completed')
+        if kind == 'compile':
+            if command != 'compile' or stored_code != 0:
+                raise e.IntegrityError('Committed compilation record differs from its command')
+            _verify_compile_ref(result_ref, stored_result)
+            return _finish(0, stored_result, 'completed')
+        if kind == 'readonly':
+            if command not in {'capabilities', 'describe', 'compile'}:
+                raise e.IntegrityError('Readonly result reference does not match its command')
+            return _finish(stored_code, stored_result, 'completed')
+        if kind == 'refusal':
+            if stored_code != 2 or stored_result.get('status') not in _REFUSAL_STATUSES:
+                raise e.IntegrityError('Refusal submission record is malformed')
+            if not same_attempt:
+                pending = _pending_cache(stored_response, [])
+                out_code, out_result = pending['code'], pending['result']
+            else:
+                out_code, out_result = stored_code, stored_result
+            return _finish(out_code, out_result, 'completed', is_metadata=False)
+        if kind == 'calls':
+            if command not in _CALL_TRACKING_COMMANDS or not isinstance(result_ref.get('calls'), list):
+                raise e.IntegrityError('Submission call reference is malformed')
+            calls = result_ref['calls']
+            external_bindings = {}
+            complete = _verify_calls(
+                config, calls, arguments=arguments, response=stored_response,
+                external_bindings=external_bindings,
+            )
+            if not complete or not same_attempt:
+                pending = _pending_cache(stored_response, calls)
+                out_code, out_result = pending['code'], pending['result']
+            else:
+                out_code, out_result = stored_code, stored_result
+            return _finish(
+                out_code, out_result, 'completed' if complete else 'dispatched',
+                is_metadata=False, complete=complete, external_bindings=external_bindings,
+            )
+        if kind == 'resume':
+            if command != 'resume':
+                raise e.IntegrityError('Resume result reference does not match its command')
+            target_ref = result_ref.get('target_ref')
+            recorded_origin = result_ref.get('origin_attempt')
+            if (not isinstance(target_ref, str) or not SUBMISSION_REF.fullmatch(target_ref)
+                    or type(recorded_origin) is not int or not 0 <= recorded_origin <= origin_attempt):
+                raise e.IntegrityError('Resumed submission lost its originating target binding')
+            target_row = ledger.get(step, target_ref, read_only=read_only)
+            if target_row is None:
+                raise e.IntegrityError('Resumed submission lost its target submission record')
+            t_code, t_result, t_state, t_meta = _resolve_submission_internal(
+                ledger, target_row, config=config, work=work, attempt=attempt,
+                config_sha256=config_sha256, read_only=read_only, _seen=seen, for_resume=True,
+            )
+            if t_meta['origin_attempt'] != recorded_origin:
+                raise e.IntegrityError('Resumed submission lost its originating attempt')
+            chained_same_attempt = same_attempt and t_meta['same_attempt'] and recorded_origin == attempt
+            if for_resume:
+                if 'recovery' in t_result:
+                    base_result = dict(t_result)
+                    base_result.pop('recovery', None)
+                    base_result.pop('submission_ref', None)
+                    out_code, out_result = _attach_resume_envelope(
+                        t_code, base_result,
+                        is_metadata=t_meta['is_metadata'], complete=t_meta['complete'],
+                        external_bindings=t_meta['external_bindings'],
+                        origin_att=recorded_origin, same_att=chained_same_attempt,
+                        is_caller_error=(t_state == 'caller_error'),
+                    )
+                else:
+                    out_code, out_result = t_code, dict(t_result, submission_ref=ref)
+            else:
+                out_code, out_result = t_code, t_result
+            return out_code, out_result, 'completed', dict(
+                origin_attempt=recorded_origin, same_attempt=chained_same_attempt,
+                is_metadata=t_meta['is_metadata'], complete=t_meta['complete'],
+                external_bindings=t_meta['external_bindings'],
+            )
+        raise e.IntegrityError('Unsupported submission result_ref kind')
+
+    # Non-terminal / unsealed / recoverable states: pending, dispatched, unknown, integrity_error.
+    if command in {'register', 'memo', 'research-declare'}:
+        recovered = e.recover_staged_publication(config, row, read_only=read_only)
+        if recovered is not None:
+            if not read_only:
+                ledger.record_response(
+                    step, ref, state='completed', response_code=0,
+                    response_json=submission_ledger._dumps_json(recovered),
+                    call_id=row['call_id'], result_ref=row['result_ref'], allow_recovery_transition=True,
+                )
+            return _finish(0, recovered, 'completed')
+    elif command == 'fetch':
+        recovered = e.recover_container_fetch(config, row, same_attempt=same_attempt, read_only=read_only)
+        if recovered is not None:
+            public_result, receipt_path = recovered
+            if not read_only:
+                if receipt_path is None:
+                    raise e.IntegrityError('Recovered container import lost its immutable receipt')
+                try:
+                    receipt = json.loads(e.read(receipt_path, e.MAX_BYTES))
+                except (OSError, ValueError) as error:
+                    raise e.IntegrityError('Recovered container import receipt is unreadable') from error
+                dest_path = (receipt.get('path') if isinstance(receipt, dict) else None) or row['destination_path']
+                if not isinstance(dest_path, str) or not dest_path:
+                    raise e.IntegrityError('Recovered container import lost its destination path')
+                new_result_ref = dict(
+                    kind='fetch', receipt_path=str(receipt_path), proof=e.proof(receipt_path),
+                    source=public_result['source'], path=dest_path, relative_path=public_result['path'],
+                    size_bytes=public_result['size_bytes'], sha256=public_result['sha256'],
+                    response=public_result,
+                )
+                ledger.record_response(
+                    step, ref, state='completed', response_code=0,
+                    response_json=submission_ledger._dumps_json(public_result),
+                    result_ref=new_result_ref, allow_recovery_transition=True,
+                )
+            return _finish(0, public_result, 'completed')
+    elif command == 'note':
+        try:
+            purpose = _request_consumption(arguments)
+        except e.CallerError:
+            purpose = None
+        if purpose is not None:
+            note_binding = dict(step=step, attempt=origin_attempt, submission_ref=ref)
+            recovered = research_notes.recover(
+                config, note_id=purpose.note_id, call_id=purpose.call_id,
+                binding=note_binding, read_only=read_only,
+            )
+            if recovered is not None:
+                if not read_only:
+                    notes_evidence = _note_evidence(config, arguments, dict(code=0, result=recovered))
+                    calls = [_call_evidence(config, recovered['call_id'])]
+                    _verify_note_evidence(config, notes_evidence, purpose=purpose, result=recovered)
+                    ledger.record_response(
+                        step, ref, state='completed', response_code=0,
+                        response_json=submission_ledger._dumps_json(recovered),
+                        call_id=recovered['call_id'],
+                        result_ref=dict(kind='note', notes=notes_evidence, calls=calls),
+                        allow_recovery_transition=True,
+                    )
+                return _finish(0, recovered, 'completed')
+
+    if stored_response is not None:
+        external_bindings = {}
+        if isinstance(result_ref, dict) and result_ref.get('kind') == 'calls':
+            calls = result_ref.get('calls')
+            if not isinstance(calls, list):
+                raise e.IntegrityError('Submission call reference is malformed')
+            _verify_calls(
+                config, calls, arguments=arguments, response=stored_response,
+                external_bindings=external_bindings,
+            )
+            if state == 'integrity_error' and stored_result.get('status') == 'integrity_error':
+                out_code, out_result = stored_code, dict(stored_result)
+            else:
+                pending = _pending_cache(stored_response, calls)
+                out_code, out_result = pending['code'], pending['result']
+            if row['call_id'] is not None and 'call_id' not in out_result:
+                out_result['call_id'] = row['call_id']
+            return _finish(out_code, out_result, state, is_metadata=False, complete=False, external_bindings=external_bindings)
+        out_result = dict(stored_result)
+        if row['call_id'] is not None and 'call_id' not in out_result:
+            out_result['call_id'] = row['call_id']
+        if isinstance(out_result.get('call_id'), str):
+            try:
+                call_dir = e.Records(config).root / 'calls' / out_result['call_id']
+                if (call_dir / 'submission.json').exists():
+                    external_bindings[out_result['call_id']] = e.Records(config).external(out_result['call_id'])
+            except (OSError, ValueError):
+                pass
+        if not for_resume:
+            out_result.setdefault('original_attempt', origin_attempt)
+        return _finish(stored_code, out_result, state, is_metadata=False, complete=False, external_bindings=external_bindings)
+
+    # Unsealed pending/dispatched row without any response yet.
+    if for_resume:
+        resp = _unknown(
+            reason='original_submission_incomplete',
+            note='This exact submission claim has no sealed original response yet. '
+                 'Wait for or reconcile this same submission; never repeat its operation.',
+        )
+        resp['result']['submission_ref'] = ref
+    else:
+        resp = _unknown(
+            note='The submission reference was already claimed, but its original response and '
+                 'verified outcome acknowledgement are incomplete. Inspect the original claim and reconcile the same call; do not replay.',
+        )
+    if row['call_id'] is not None:
+        resp['result']['call_id'] = row['call_id']
+    resp['result']['original_attempt'] = origin_attempt
+    return resp['code'], resp['result'], state, dict(
+        origin_attempt=origin_attempt, same_attempt=same_attempt,
+        is_metadata=False, complete=False, external_bindings={},
+    )
 
 
-def _verify_sealed_v1_research_declare(configuration, claim, binding, binding_path, reference,
-        arguments, response, expected, *, verified_receipts, receipt_version, complete,
-        same_attempt, read_only):
-    """Verify a sealed proof_version=1 research-declare against its committed original when tracked."""
-    from . import experiments as e
-    if not (not verified_receipts and not expected['calls'] and complete and receipt_version<2
-            and isinstance(arguments,list) and arguments[:1]==['research-declare']
-            and isinstance(response,dict) and isinstance(response.get('result'),dict)
-            and response['result'].get('status')=='research_declared'):
-        return None
-    pub_path=claim/'metadata-publication.json'
-    try:pub_path.lstat()
-    except FileNotFoundError:return None
-    recovered=_recover_operation_proof(configuration,claim,binding,binding_path,
-        reference,arguments,same_attempt=same_attempt,read_only=read_only)
-    if recovered is None or recovered['result']!=response['result']:
-        raise e.IntegrityError('Sealed v1 research declaration lost its original')
-    return recovered
-
-
-def _record_recovery_outcome(server, claim, binding, request, recovered, *, same_attempt):
-    """Verify and retain a recovered outcome without mutating the original error response."""
-    from . import contracts as c, experiments as e
-    recovered_path=claim/'recovered-outcome.json'
-    if recovered_path.is_symlink():
-        raise e.IntegrityError('Submission recovery outcome must be an ordinary original')
-    receipts=list(recovered.get('operation_receipts',[]))
-    receipt_version=recovered.get('operation_receipt_version',binding.get('proof_version',1))
-    sealed_result=dict(recovered['result'])
-    sealed_result.pop('recovery',None)
-    sealed_result.pop('submission_ref',None)
-    sealed=dict(code=recovered['code'],result=sealed_result)
-    calls=_response_calls(server,request,sealed,{path.name for path in e.Records(server.configuration).calls()})
-    if recovered_path.exists():
-        try:saved=c.read(c.regular(recovered_path))
-        except (OSError,ValueError) as error:
-            raise e.IntegrityError('Submission recovery outcome changed') from error
-        _verify_recovered_outcome(server.configuration,claim,binding,request,saved,
-            expected_code=recovered['code'],expected_result=sealed_result,
-            expected_receipts=receipts,expected_receipt_version=receipt_version,
-            expected_call_ids=[item['call_id'] for item in calls])
-        return
-    complete=_verify_calls(server.configuration,calls,arguments=request['arguments'],response=sealed,notes=(),
-        receipts=receipts,receipt_version=receipt_version)
-    if not complete:
-        raise e.IntegrityError('Submission recovery outcome is incomplete')
-    if same_attempt:
-        record=dict(submission=e.proof(claim/'binding.json'),original_response=e.proof(claim/'response.json'),
-            code=recovered['code'],result=sealed_result,calls=calls,receipts=receipts,
-            **(dict(receipt_version=receipt_version) if receipt_version!=binding.get('proof_version',1) else {}))
-        c.write(recovered_path,record)
-
-
-def _recover_submission(server,arguments):
+def _recover_submission(server, arguments, *, ledger=None, current_ref=None):
     """Recover only one exact claimed response; never repeat its operation."""
-    from . import contracts as c,experiments as e,experiment_client
-    if (len(arguments)!=3 or arguments[1]!='--submission-ref'
+    from . import experiments as e
+    if (len(arguments) != 3 or arguments[1] != '--submission-ref'
             or not SUBMISSION_REF.fullmatch(arguments[2])):
         raise e.CallerError('Use exp resume --submission-ref Snnn to recover that exact original submission.')
-    reference=arguments[2];claim=server.claims/reference
-    try:mode=claim.lstat().st_mode
-    except FileNotFoundError:
+    target_ref = arguments[2]
+    config = _configuration(server)
+    ledger = _server_ledger(server) if ledger is None else ledger
+    step = server.client['step']
+    attempt = server.client['attempt']
+    config_sha256 = _server_config_sha256(server)
+    target_row = ledger.get(step, target_ref, read_only=False)
+    if target_row is None:
         raise e.CallerError('The requested submission reference has no original claim.',
-            error='submission_claim_missing') from None
-    if not stat.S_ISDIR(mode):raise e.IntegrityError('Recovered submission claim namespace changed')
-    def incomplete():
-        response=_unknown(reason='original_submission_incomplete',note='This exact submission claim has no sealed original response yet. '
-            'Wait for or reconcile this same submission; never repeat its operation.')
-        response['result']['submission_ref']=reference
-        return response
-    try:
-        request=_submission(_read_file(claim/'submit.json'))
-        binding_path=claim/'binding.json'
-        binding_path.lstat()  # Clean absence is partial; existing aliases still fail regular validation.
-        binding=c.read(c.regular(binding_path))
-    except FileNotFoundError:return incomplete()
-    if request['submission_ref']!=reference:
-        raise e.IntegrityError('Recovered submission differs from its original task and attempt')
-    _validate_binding(binding,claim,step=server.client['step'],configuration=server.configuration,
-        require_native_attempt=True,message='Recovered submission differs from its original task and attempt')
-    same_attempt=(binding['attempt']==server.client['attempt']
-        and binding['configuration']==server.configuration)
-    def recover_operation():
-        recovered=_recover_operation_proof(server.configuration,claim,binding,binding_path,
-            reference,request['arguments'],same_attempt=same_attempt,read_only=False)
-        if recovered is None:return None
-        return dict(code=0,result=dict(recovered['result'],submission_ref=reference,recovery=dict(
-            submission_ref=reference,attempt=binding['attempt'],current_attempt_match=same_attempt,
-            original_call_bound=False,same_turn_wait=False)),
-            operation_receipts=recovered['receipts'],
-            operation_receipt_version=recovered['receipt_version'])
-
-    response_path=claim/'response.json';outcome=claim/'outcome.json'
-    if outcome.is_symlink() or response_path.is_symlink():
-        raise e.IntegrityError('Recovered submission original must be an ordinary original')
-    if not outcome.exists():
-        return recover_operation() or incomplete()
-    if not response_path.exists():
-        if isinstance(request['arguments'],list) and request['arguments'][:1]==['fetch']:
-            raise e.IntegrityError('Sealed fetch outcome lost its original response')
-        return incomplete()
-    expected=c.read(c.regular(outcome));response=json.loads(_read_file(response_path))
-    if (not isinstance(expected,dict) or set(expected)-{'notes','receipts','receipt_version'}!={'submission','response','calls'}
-            or any(e.proof(claim/'binding.json').get(key)!=value for key,value in expected['submission'].items())
-            or any(e.proof(response_path).get(key)!=value for key,value in expected['response'].items())
-            or not isinstance(expected['calls'],list)
-            or set(response)!={'submission_ref','request','code','result'}
-            or response['submission_ref']!=reference or response['request']!=request):
-        raise e.IntegrityError('Recovered submission original acknowledgement changed')
-    external_bindings={}
-    verified_receipts=_claim_receipts(binding,expected)
-    receipt_version=_claim_receipt_version(binding,expected)
-    complete=_verify_calls(server.configuration,expected['calls'],arguments=request['arguments'],
-        response=response,notes=expected.get('notes',()),receipts=verified_receipts,external_bindings=external_bindings,
-        receipt_version=receipt_version)
-    if response['result'].get('status') in {'unknown','integrity_error'}:
-        recovered=recover_operation()
-        if recovered is not None:
-            _record_recovery_outcome(server,claim,binding,request,recovered,same_attempt=same_attempt)
-            return recovered
-    v1_research=_verify_sealed_v1_research_declare(server.configuration,claim,binding,binding_path,
-        reference,request['arguments'],response,expected,verified_receipts=verified_receipts,
-        receipt_version=receipt_version,complete=complete,same_attempt=same_attempt,
-        read_only=not same_attempt)
-    v1_research_receipt=([dict(command='research-declare',original=e.proof(v1_research['path']))]
-        if v1_research is not None else None)
-    # A sealed memo or file import is a historical fact without a pending
-    # experiment. Across attempts keep the result and the originating attempt.
-    metadata_receipt=(bool(v1_research_receipt) or bool(verified_receipts) and complete
-        and verified_receipts[0]['command'] in {'memo','fetch','register','research-declare','compile'})
-    original_attempt=binding['attempt']
-    if request['arguments'][:1]==['resume']:
-        prior=response['result'].get('recovery')
-        if prior is None and not metadata_receipt:
-            # An unanswered or rejected lookup has no original attempt to lend.
-            same_attempt=False
-        else:
-            if (not isinstance(prior,dict) or type(prior.get('attempt')) is not int
-                    or not 0<=prior['attempt']<=original_attempt or type(prior.get('current_attempt_match')) is not bool):
-                raise e.IntegrityError('Resumed submission lost its originating attempt')
-            original_attempt=prior['attempt']
-            same_attempt=same_attempt and prior['current_attempt_match'] and original_attempt==server.client['attempt']
-    if not complete or (not same_attempt and not metadata_receipt):
-        response=_pending_cache(response,expected['calls'])
-    call_id=response['result'].get('call_id')
-    original_bound=(not metadata_receipt and isinstance(call_id,str)
-        and external_bindings.get(call_id) is not None)
-    same_turn=(same_attempt and original_bound
-        and experiment_client.supports_same_turn_wait(binding['configuration']['execution_interface']))
-    result=dict(response['result'],submission_ref=reference,
-        recovery=dict(submission_ref=reference,attempt=original_attempt,
-            current_attempt_match=same_attempt,
-            original_call_bound=original_bound,same_turn_wait=same_turn))
-    if metadata_receipt:result.pop('handoff',None)
-    queryable=(same_attempt and original_bound
-        and binding['configuration']['execution_interface'].get('capabilities',{}).get('query') is True)
-    if queryable and not complete:
-        result['handoff']=dict(action='poll_original',reason='same_attempt_original_bound',
-            call_id=call_id,**(dict(same_turn_wait=True) if same_turn else {}),
-            instruction='This cached receipt does not establish the current execution state. '
-                'Query only this verified same-attempt original call to obtain a current observation; never resubmit.')
-    if not same_attempt and not metadata_receipt:
-        result['handoff']=dict(action='reconcile_or_stop',reason='original_attempt_reconciliation_required',
-            instruction='This receipt belongs to another original native attempt. Use explicit reconcile for its exact call_id under the current task permissions before further operations; this receipt grants no current execution authority. Never repeat the submission.',
-            **(dict(call_id=result['call_id']) if isinstance(result.get('call_id'),str) else {}))
-    if v1_research_receipt:
-        receipts=v1_research_receipt;returned_receipt_version=2
-    else:
-        receipts=expected.get('receipts',[]) if result.get('status') in {'registered','memo_recorded','fetched','research_declared','compiled'} else []
-        returned_receipt_version=receipt_version
-    return dict(code=response['code'],result=result,operation_receipt_version=returned_receipt_version,
-        **(dict(operation_receipts=receipts) if receipts else {}))
+            error='submission_claim_missing')
+    seen = {(step, current_ref)} if current_ref is not None else None
+    code, result, _, meta = _resolve_submission_internal(
+        ledger,
+        target_row,
+        config=config,
+        work=server.work,
+        attempt=attempt,
+        config_sha256=config_sha256,
+        read_only=False,
+        _seen=seen,
+        for_resume=True,
+    )
+    return dict(
+        code=code,
+        result=result,
+        target_ref=target_ref,
+        origin_attempt=meta['origin_attempt'],
+    )
 
 
 def _pending_cache(response,calls):
@@ -1101,389 +1223,299 @@ def _response_calls(server, request, response, before):
 
 
 def _handle(server, raw, *, retained=False):
-    from . import contracts as c,experiments as e
-    request=_submission(raw);reference=request['submission_ref']
-    claim=server.claims/reference
+    from . import experiments as e, submission_ledger
+    request = _submission(raw); reference = request['submission_ref']
     try:
-        _configuration(server)
-        # The private directory claims this reference before any effect. A crash
-        # after this point can only produce unknown, never another execution.
-        try:claim.mkdir(mode=0o700)
-        except FileExistsError:
-            if _read_file(claim/'submit.json')!=raw:
-                raise ValueError('Submission reference already belongs to different original bytes')
-            binding_path=claim/'binding.json'
-            binding=_validate_binding(c.read(c.regular(binding_path)),claim,
-                step=server.client['step'],configuration=server.configuration,
-                message='Submission original binding differs')
-            response_path=claim/'response.json';outcome=claim/'outcome.json'
-            if response_path.exists() and outcome.exists():
-                expected=c.read(c.regular(outcome))
-                if (not isinstance(expected,dict) or set(expected)-{'notes','receipts','receipt_version'}!={'submission','response','calls'}
-                        or any(e.proof(binding_path).get(key)!=item for key,item in expected['submission'].items())
-                        or any(e.proof(response_path).get(key)!=item for key,item in expected['response'].items())
-                        or not isinstance(expected['calls'],list)):
-                    raise ValueError('Submission original result differs')
-                response=json.loads(_read_file(response_path))
-                verified_receipts=_claim_receipts(binding,expected)
-                receipt_version=_claim_receipt_version(binding,expected)
-                complete=_verify_calls(server.configuration,expected['calls'],
-                        arguments=request['arguments'],response=response,notes=expected.get('notes',()),
-                        receipts=verified_receipts,receipt_version=receipt_version)
-                same_attempt=(binding['attempt']==server.client['attempt']
-                    and binding['configuration']==server.configuration)
-                _verify_sealed_v1_research_declare(server.configuration,claim,binding,binding_path,
-                    reference,request['arguments'],response,expected,verified_receipts=verified_receipts,
-                    receipt_version=receipt_version,complete=complete,same_attempt=same_attempt,
-                    read_only=not same_attempt)
-                if not complete:response=_pending_cache(response,expected['calls'])
-                if (binding.get('proof_version') in {1,2} and response['result'].get('status') in {'unknown','integrity_error'} and isinstance(request['arguments'],list)
-                        and request['arguments'] and request['arguments'][0] in {'fetch','memo','register','research-declare'}):
-                    recovered=_recover_submission(server,['resume','--submission-ref',reference])
-                    if recovered['result'].get('status') not in {'unknown','integrity_error'}:
-                        recovered.pop('operation_receipts',None)
-                        recovered.pop('operation_receipt_version',None)
-                        response=recovered
-            elif isinstance(request['arguments'],list) and request['arguments'][:1]==['note']:
-                # Note publication is independently idempotent, including a crash
-                # after immutable publication but before the response is sealed.
-                original_claim=_operation_claim_binding(binding,e.proof(binding_path),reference)
-                response=_recover_note_ack(server,reference,request['arguments'],binding=original_claim)
-                if response is None:response=_execute(server,request['arguments'],submission_ref=reference,claim_binding=original_claim)
-                receipts=response.pop('operation_receipts',[])
-                calls=_response_calls(server,request,response,{path.name for path in e.Records(server.configuration).calls()})
-                note_proofs=_note_evidence(server.configuration,request['arguments'],response)
-                _verify_calls(server.configuration,calls,arguments=request['arguments'],response=response,notes=note_proofs,receipts=receipts)
-                response=dict(response,submission_ref=reference,request=request)
-                _publish(response_path,_encoded(response))
-                c.write(outcome,dict(submission=e.proof(binding_path),response=e.proof(response_path),calls=calls,receipts=receipts,
-                    **(dict(notes=note_proofs) if note_proofs else {})))
-            elif (isinstance(request['arguments'],list) and request['arguments']
-                    and (request['arguments'][0]=='fetch' or binding.get('proof_version') in {1,2}
-                        and request['arguments'][0] in {'memo','register','research-declare'})):
-                if outcome.is_symlink() or response_path.is_symlink():
-                    raise e.IntegrityError('Submission original outcome must be an ordinary original')
-                response=_recover_submission(server,['resume','--submission-ref',reference])
-                receipts=response.pop('operation_receipts',[])
-                receipt_version=response.pop('operation_receipt_version',binding.get('proof_version',1))
-                sealable=bool(receipts) or (request['arguments'][0]=='research-declare' and receipt_version<2)
-                same_attempt=(binding['attempt']==server.client['attempt']
-                    and binding['configuration']==server.configuration)
-                if response['result'].get('status') not in {'unknown','integrity_error'} and sealable and not outcome.exists():
-                    sealed_result=dict(response['result'])
-                    sealed_result.pop('recovery',None)
-                    sealed_result.pop('submission_ref',None)
-                    sealed=dict(code=response['code'],result=sealed_result)
-                    calls=_response_calls(server,request,sealed,{path.name for path in e.Records(server.configuration).calls()})
-                    _verify_calls(server.configuration,calls,arguments=request['arguments'],response=sealed,notes=(),
-                        receipts=receipts,receipt_version=receipt_version)
-                    sealed_response=dict(sealed,submission_ref=reference,request=request)
-                    if response_path.exists():
-                        try:existing=json.loads(_read_file(response_path))
-                        except ValueError as error:
-                            raise e.IntegrityError('Submission original response changed') from error
-                        if (not isinstance(existing,dict) or set(existing)!={'submission_ref','request','code','result'}
-                                or existing['submission_ref']!=reference or existing['request']!=request
-                                or type(existing['code']) is not int or not isinstance(existing['result'],dict)):
-                            raise e.IntegrityError('Submission original response changed')
-                        if existing==sealed_response:
-                            if same_attempt:
-                                c.write(outcome,dict(submission=e.proof(binding_path),response=e.proof(response_path),
-                                    calls=calls,receipts=receipts,
-                                    **(dict(receipt_version=receipt_version) if receipt_version!=binding.get('proof_version',1) else {})))
-                        elif existing['result'].get('status') in {'unknown','integrity_error'}:
-                            _verify_calls(server.configuration,[],arguments=request['arguments'],response=existing,notes=(),
-                                receipts=[],receipt_version=binding.get('proof_version',1))
-                            if same_attempt:
-                                c.write(outcome,dict(submission=e.proof(binding_path),response=e.proof(response_path),
-                                    calls=[],receipts=[]))
-                            _record_recovery_outcome(server,claim,binding,request,
-                                dict(response,operation_receipts=receipts,operation_receipt_version=receipt_version),
-                                same_attempt=same_attempt)
-                        else:
-                            raise e.IntegrityError('Submission original response changed')
-                    elif same_attempt:
-                        _publish(response_path,_encoded(sealed_response))
-                        c.write(outcome,dict(submission=e.proof(binding_path),response=e.proof(response_path),
-                            calls=calls,receipts=receipts,
-                            **(dict(receipt_version=receipt_version) if receipt_version!=binding.get('proof_version',1) else {})))
-            else:response=_unknown(note='The submission reference was already claimed, but its original response and '
-                'verified outcome acknowledgement are incomplete. Inspect the original claim and reconcile the same call; do not replay.')
+        config = _configuration(server)
+        ledger = _server_ledger(server)
+        step = server.client['step']
+        attempt = server.client['attempt']
+        config_sha256 = _server_config_sha256(server)
+        command = _request_command(request.get('arguments'))
+        created, row = ledger.reserve(
+            step, reference, attempt=attempt, command=command,
+            request_bytes=raw, config_sha256=config_sha256,
+        )
+        if not created:
+            code, res, _, _ = _resolve_submission_internal(
+                ledger, row, config=config, work=server.work, attempt=attempt,
+                config_sha256=config_sha256, read_only=False, for_resume=False,
+            )
+            response = dict(code=code, result=res, submission_ref=reference, request=request)
         else:
-            _publish(claim/'submit.json',raw)
-            binding=dict(step=server.client['step'],attempt=server.client['attempt'],
-                configuration=server.configuration,retained_at_start=retained,
-                submission=e.proof(claim/'submit.json'),proof_version=2,
-                submission_seq=_next_submission_seq(server))
-            c.write(claim/'binding.json',binding)
-            before={path.name for path in e.Records(server.configuration).calls()}
+            before = {path.name for path in e.Records(config).calls()}
+            ctx = e.SubmissionLedgerContext(ledger=ledger, step=step, submission_ref=reference, attempt=attempt)
+            note_sealed = {'done': False, 'response': None}
+
+            def _ack_note(resolved_args, ack_result):
+                notes_evidence = _note_evidence(config, resolved_args, dict(code=0, result=ack_result))
+                calls = [_call_evidence(config, ack_result['call_id'])]
+                purpose = _request_consumption(resolved_args)
+                _verify_note_evidence(config, notes_evidence, purpose=purpose, result=ack_result)
+                ledger.record_response(
+                    step, reference, state='completed', response_code=0,
+                    response_json=submission_ledger._dumps_json(ack_result),
+                    call_id=ack_result['call_id'],
+                    result_ref=dict(kind='note', notes=notes_evidence, calls=calls),
+                )
+                note_sealed['done'] = True
+                note_sealed['response'] = dict(code=0, result=ack_result)
+
+            resume_meta = None
             try:
-                if request.get('client_error')=='submission_frame_too_large':raise _frame_refusal()
-                if len(raw)>MAX_REQUEST_BYTES:raise _frame_refusal(len(raw))
-                if (not retained and isinstance(request['arguments'],list)
-                        and request['arguments'] and isinstance(request['arguments'][0],str)
-                        and request['arguments'][0] in {'query','lookup','collect','cancel','reconcile','retire','note'}):
-                    purpose=_request_consumption(request['arguments'])
-                    addressed=e.resolve_call_reference(purpose.call_id,before)
-                    if addressed not in before:
-                        # Only reject this operation's current addressing scope;
-                        # absence here says nothing about another original's state.
-                        raise e.CallerError(f'{purpose.command} requires an original call record addressable by the current W task. '
-                            'This refusal concerns this operation request only. '
-                            'Read earlier retained files from the assigned inputs/history node index and its material IDs. '
-                            'Preserve any existing unknown submission and reconcile it with its original owner. '
-                            'Do not resubmit the earlier experiment.',error='call_outside_current_task')
-                if retained:response=_unknown(note='This submission was present when the bridge started, without a verified '
-                    'original response acknowledgement. Preserve its exact reference and reconcile the original call; do not replay.')
-                elif (isinstance(request['arguments'],list) and request['arguments']
-                        and request['arguments'][0] in {'note','fetch','memo','register','research-declare'}):
-                    original_claim=_operation_claim_binding(binding,e.proof(claim/'binding.json'),reference)
-                    response=_execute(server,request['arguments'],submission_ref=reference,claim_binding=original_claim)
-                else:response=_execute(server,request['arguments'],submission_ref=reference)
+                if request.get('client_error') == 'submission_frame_too_large':
+                    raise _frame_refusal()
+                if len(raw) > MAX_REQUEST_BYTES:
+                    raise _frame_refusal(len(raw))
+                if retained:
+                    response = _unknown(note='This submission was present when the bridge started, without a verified '
+                        'original response acknowledgement. Preserve its exact reference and reconcile the original call; do not replay.')
+                elif command == 'resume':
+                    recovered = _recover_submission(server, request['arguments'], ledger=ledger, current_ref=reference)
+                    resume_meta = dict(
+                        kind='resume', target_ref=recovered['target_ref'], origin_attempt=recovered['origin_attempt'],
+                    )
+                    response = dict(code=recovered['code'], result=recovered['result'])
+                else:
+                    raw_args = request['arguments']
+                    if (isinstance(raw_args, list) and raw_args and isinstance(raw_args[0], str)
+                            and raw_args[0] in {'query', 'lookup', 'collect', 'cancel', 'reconcile', 'retire', 'note'}):
+                        purpose = _request_consumption(raw_args)
+                        addressed = e.resolve_call_reference(purpose.call_id, before)
+                        if addressed not in before:
+                            raise e.CallerError(f'{purpose.command} requires an original call record addressable by the current W task. '
+                                'This refusal concerns this operation request only. '
+                                'Read earlier retained files from the assigned inputs/history node index and its material IDs. '
+                                'Preserve any existing unknown submission and reconcile it with its original owner. '
+                                'Do not resubmit the earlier experiment.', error='call_outside_current_task')
+                    response = _execute(
+                        server, request['arguments'], submission_ref=reference,
+                        ledger_context=ctx, note_ack=_ack_note if command == 'note' else None,
+                    )
             except e.CallerError as error:
-                response=_with_diagnostic(server,dict(code=2,result=e.caller_feedback(error)),error,reference)
-            receipts=response.pop('operation_receipts',[])
-            receipt_version=response.pop('operation_receipt_version',binding['proof_version'])
-            calls=[] if retained else _response_calls(server,request,response,before)
-            note_proofs=_note_evidence(server.configuration,request['arguments'],response)
-            _verify_calls(server.configuration,calls,arguments=request['arguments'],response=response,notes=note_proofs,receipts=receipts,
-                receipt_version=receipt_version)
-            # A fresh e.main return owns its verified pending state and handle.
-            # Only reuse of an older pending response is qualified as unknown.
-            response=dict(response,submission_ref=reference,request=request)
-            _publish(claim/'response.json',_encoded(response))
-            c.write(claim/'outcome.json',dict(submission=e.proof(claim/'binding.json'),response=e.proof(claim/'response.json'),calls=calls,receipts=receipts,
-                **(dict(receipt_version=receipt_version) if receipt_version!=binding['proof_version'] else {}),
-                **(dict(notes=note_proofs) if note_proofs else {})))
-        response=dict(response,submission_ref=reference,request=request)
+                response = _with_diagnostic(server, dict(code=2, result=e.caller_feedback(error)), error, reference)
+
+            if note_sealed['done']:
+                sealed_res = note_sealed['response']['result']
+                if (response.get('code') != 0
+                        or response.get('result', {}).get('status') != 'research_note_recorded'
+                        or response.get('result', {}).get('note_id') != sealed_res['note_id']
+                        or response.get('result', {}).get('call_id') != sealed_res['call_id']):
+                    raise e.IntegrityError('Authored note response differed from its sealed ledger acknowledgement')
+            else:
+                res = response['result']
+                code = response['code']
+                status = res.get('status') if isinstance(res, dict) else None
+                seal_call_id = None
+                seal_result_ref = None
+                if resume_meta is not None:
+                    seal_state, seal_result_ref = 'completed', resume_meta
+                elif code == 2 and status == 'caller_error' and res.get('accepted') is False:
+                    if {path.name for path in e.Records(config).calls()} - before:
+                        raise e.IntegrityError('Rejected submission unexpectedly created an accepted call')
+                    seal_state = 'caller_error'
+                elif retained:
+                    seal_state = 'unknown'
+                elif status in {'integrity_error', 'unknown'} or code == 3:
+                    seal_state = 'integrity_error' if status == 'integrity_error' else 'unknown'
+                    if command in _CALL_TRACKING_COMMANDS:
+                        calls = _response_calls(server, request, response, before)
+                        seal_call_id = _single_call_id(res, calls)
+                        seal_result_ref = dict(kind='calls', calls=calls) if calls else None
+                elif (command in {'register', 'memo', 'research-declare', 'fetch', 'compile', 'note', 'capabilities', 'describe'}
+                        and code == 2 and not ctx.receipts and status in _REFUSAL_STATUSES):
+                    seal_state, seal_result_ref = 'completed', dict(kind='refusal')
+                elif command in {'register', 'memo', 'research-declare'}:
+                    if code != 0 or len(ctx.receipts) != 1 or ctx.receipts[0][0] != command:
+                        raise e.IntegrityError('Published metadata operation lost its ledger receipt')
+                    pub_ref = ctx.receipts[0][1]
+                    if pub_ref.get('response') != res:
+                        raise e.IntegrityError('Published metadata response differs from its staged original')
+                    seal_state, seal_call_id, seal_result_ref = 'completed', pub_ref.get('call_id'), pub_ref
+                elif command == 'fetch':
+                    if code != 0 or len(ctx.receipts) != 1 or ctx.receipts[0][0] != 'fetch':
+                        raise e.IntegrityError('Container fetch operation lost its ledger receipt')
+                    fetch_ref = ctx.receipts[0][1]
+                    _verify_proof(fetch_ref['proof'])
+                    if fetch_ref.get('response') != res:
+                        raise e.IntegrityError('Container fetch response differs from its immutable receipt')
+                    seal_state, seal_result_ref = 'completed', fetch_ref
+                elif command == 'compile':
+                    if code != 0:
+                        raise e.IntegrityError('Compilation operation lost its ledger receipt')
+                    if config.get('worker_view_version') == 1 and status == 'compiled':
+                        if len(ctx.receipts) != 1 or ctx.receipts[0][0] != 'compile':
+                            raise e.IntegrityError('Compilation operation lost its ledger receipt')
+                        compile_ref = ctx.receipts[0][1]
+                        _verify_compile_ref(compile_ref, res)
+                    else:
+                        compile_ref = dict(kind='readonly')
+                    seal_state, seal_result_ref = 'completed', compile_ref
+                elif command == 'note':
+                    raise e.IntegrityError('Authored note operation lost its ledger acknowledgement')
+                elif command in {'capabilities', 'describe'}:
+                    if code != 0:
+                        raise e.IntegrityError('Readonly command returned an unexpected non-terminal response')
+                    seal_state, seal_result_ref = 'completed', dict(kind='readonly')
+                else:
+                    calls = _response_calls(server, request, response, before)
+                    complete = _verify_calls(config, calls, arguments=request['arguments'], response=response)
+                    seal_state = 'dispatched' if (calls and not complete) else 'completed'
+                    seal_call_id = _single_call_id(res, calls)
+                    seal_result_ref = dict(kind='calls', calls=calls)
+                ledger.record_response(
+                    step, reference, state=seal_state, response_code=code,
+                    response_json=submission_ledger._dumps_json(res),
+                    call_id=seal_call_id, result_ref=seal_result_ref,
+                )
+            response = dict(response, submission_ref=reference, request=request)
     except e.CallerError as error:
-        response=_with_diagnostic(server,dict(code=2,result=e.caller_feedback(error),submission_ref=reference,request=request),error,reference)
+        response = _with_diagnostic(server, dict(code=2, result=e.caller_feedback(error), submission_ref=reference, request=request), error, reference)
     except Exception as error:
-        response=dict(code=3,result=dict(status='integrity_error',
-            note='Scientific submission could not be verified; preserve original calls'),submission_ref=reference,request=request)
-        response=_with_diagnostic(server,response,error,reference)
-    arguments=request['arguments']
-    if (isinstance(arguments,list) and arguments and isinstance(arguments[0],str)
-            and (arguments[0] in {'run','query','lookup','collect','cancel','reconcile'}
-                or arguments[0] in {'compile','retire','research-declare'} and response['result'].get('status')=='caller_error'
+        response = dict(code=3, result=dict(status='integrity_error',
+            note='Scientific submission could not be verified; preserve original calls'), submission_ref=reference, request=request)
+        response = _with_diagnostic(server, response, error, reference)
+    arguments = request['arguments']
+    if (isinstance(arguments, list) and arguments and isinstance(arguments[0], str)
+            and (arguments[0] in {'run', 'query', 'lookup', 'collect', 'cancel', 'reconcile'}
+                or arguments[0] in {'compile', 'retire', 'research-declare'} and response['result'].get('status') == 'caller_error'
                 and response['result'].get('accepted') is False)):
-        # Recompute only the public projection, never cached claim originals.
+        # Recompute only the public projection, never cached ledger originals.
         # A retained unknown remains unknown even if its old hint said to wait.
         from . import managed_wait
-        control=_option_arguments(arguments)
-        if '--' in control:control=control[:control.index('--')]
-        call_id=response['result'].get('call_id')
+        control = _option_arguments(arguments)
+        if '--' in control:
+            control = control[:control.index('--')]
+        call_id = response['result'].get('call_id')
         if '--call-id' in control:
-            index=control.index('--call-id')
-            if call_id is None and index+1<len(control):
-                try:call_id=e.resolve_call_id(e.Records(server.configuration),control[index+1])
-                except e.CallerError:pass
-        response['result']=dict(response['result'],handoff=managed_wait.handoff(
-            server.configuration,response['result'],arguments[0],call_id))
-    if len(_encoded(response))>MAX_BYTES:
+            index = control.index('--call-id')
+            if call_id is None and index + 1 < len(control):
+                try:
+                    call_id = e.resolve_call_id(e.Records(server.configuration), control[index + 1])
+                except e.CallerError:
+                    pass
+        response['result'] = dict(response['result'], handoff=managed_wait.handoff(
+            server.configuration, response['result'], arguments[0], call_id))
+    if len(_encoded(response)) > MAX_BYTES:
         from . import managed_wait
-        result=dict(status='integrity_error',note='Execution response exceeds its declared bound')
-        result['handoff']=managed_wait.handoff(None,result,'run')
-        response=dict(code=3,result=result,submission_ref=reference,request=request)
-    _publish(server.directory/'response.json',_encoded(response))
+        result = dict(status='integrity_error', note='Execution response exceeds its declared bound')
+        result['handoff'] = managed_wait.handoff(None, result, 'run')
+        response = dict(code=3, result=result, submission_ref=reference, request=request)
+    _publish(server.directory / 'response.json', _encoded(response))
 
 
-def terminal_caller_error(root,job,record):
-    """Read a final rejected work command from its host claim, never public files."""
-    from . import contracts as c,execution,experiments as e,public_output
-    root=Path(root);record=Path(record)
-    config_path=record/'experiment-config.json'
-    if not config_path.exists():return None
-    config=c.read(c.regular(config_path))
-    attempt=config.get('native_attempt')
-    if (not isinstance(attempt,dict) or config.get('scope',{}).get('step')!=job['step']
-            or execution.record(root,job['step'],attempt['number'])!=record):
-        raise e.IntegrityError('Caller-error evidence differs from its original native attempt')
-    claims=Path(config['record_dir']).parent/'worker-submissions'
-    if not claims.exists():return None
-    entries=[];seen_seqs=set();accepted_claims={};accepted_claim_seqs={}
-    readonly={'capabilities','describe','lineage-status','query','lookup','resume','help','--help','-h'}
-    for claim in sorted(claims.iterdir()):
-        if not SUBMISSION_REF.fullmatch(claim.name) or claim.resolve()!=claim or not claim.is_dir():
-            raise e.IntegrityError('Original scientific submission namespace changed')
-        binding_path=claim/'binding.json'
-        if not binding_path.exists():
-            if binding_path.is_symlink():
-                raise e.IntegrityError('Caller-error submission binding changed')
-            recovered_path=claim/'recovered-outcome.json'
-            if recovered_path.is_symlink() or recovered_path.exists():
-                raise e.IntegrityError('Submission recovery outcome changed')
-            submit=claim/'submit.json'
-            if submit.exists():
-                pending=_submission(_read_file(submit)).get('arguments')
-                if isinstance(pending,list) and pending and isinstance(pending[0],str) and pending[0] in readonly:continue
-            return None
-        binding=c.read(c.regular(binding_path))
-        if not isinstance(binding,dict):
-            raise e.IntegrityError('Caller-error submission binding changed')
-        if binding.get('attempt')!=attempt['number']:continue
-        _validate_binding(binding,claim,step=job['step'],attempt=attempt['number'],
-            configuration=config,exact_config=True,message='Caller-error submission binding changed')
-        seq=binding.get('submission_seq')
-        if seq is not None:
-            if seq in seen_seqs:
-                raise e.IntegrityError('Submission sequence identity collided')
-            seen_seqs.add(seq)
-        request=_submission(_read_file(claim/'submit.json'))
-        arguments=request.get('arguments')
-        command=arguments[0] if isinstance(arguments,list) and arguments and isinstance(arguments[0],str) else None
-        effect=command not in readonly
-        outcome_path=claim/'outcome.json';response_path=claim/'response.json'
-        recovered_path=claim/'recovered-outcome.json'
-        if recovered_path.is_symlink():
-            raise e.IntegrityError('Caller-error recovery outcome must be an ordinary original')
-        if not outcome_path.exists() or not response_path.exists():
-            if outcome_path.is_symlink() or response_path.is_symlink():
-                raise e.IntegrityError('Caller-error submission outcome must be an ordinary original')
-            if recovered_path.exists():
-                raise e.IntegrityError('Submission recovery outcome changed')
-            if effect:
-                recovered=_recover_operation_proof(config,claim,binding,binding_path,claim.name,
-                    arguments,same_attempt=False,read_only=True)
-                if recovered is None:return None
-                response=dict(code=0,result=recovered['result'],submission_ref=claim.name,request=request)
-                outcome=dict(calls=[])
-                entries.append((seq,recovered['orig_stamp'],recovered['orig_stamp'],(request,response,outcome)))
-            continue
-        outcome=c.read(c.regular(outcome_path))
-        response=json.loads(_read_file(response_path))
-        if (set(outcome)-{'notes','receipts','receipt_version'}!={'submission','response','calls'}
-                or any(e.proof(binding_path).get(key)!=value for key,value in outcome['submission'].items())
-                or any(e.proof(response_path).get(key)!=value for key,value in outcome['response'].items())
-                or set(response)!={'code','result','submission_ref','request'}
-                or response['submission_ref']!=claim.name or request['submission_ref']!=claim.name
-                or response['request']!=request or not isinstance(outcome['calls'],list)):
-            raise e.IntegrityError('Caller-error original response changed')
-        receipt_evidence=_claim_receipts(binding,outcome)
-        receipt_version=_claim_receipt_version(binding,outcome)
-        complete=_verify_calls(config,outcome['calls'],arguments=request['arguments'],response=response,notes=outcome.get('notes',()),
-            receipts=receipt_evidence,receipt_version=receipt_version)
-        recoverable_status=(isinstance(response.get('result'),dict)
-            and response['result'].get('status') in {'unknown','integrity_error'})
-        has_recovered=recovered_path.exists()
-        if has_recovered and not recoverable_status:
-            raise e.IntegrityError('Submission recovery outcome changed')
-        if recoverable_status:
-            recovered=_recover_operation_proof(config,claim,binding,binding_path,claim.name,
-                arguments,same_attempt=False,read_only=True)
-            if has_recovered:
-                if recovered is None:
-                    raise e.IntegrityError('Submission recovery outcome changed')
-                try:recovered_outcome=c.read(c.regular(recovered_path))
-                except (OSError,ValueError) as error:
-                    raise e.IntegrityError('Caller-error recovery outcome must be an ordinary original') from error
-                if recovered['command']=='fetch':
-                    if recovered['path'].parent!=Path(config['record_dir'])/'fetches':
-                        raise e.IntegrityError('Submission recovery outcome changed')
-                    expected_receipts=[dict(command='fetch',original=e.proof(recovered['path']))]
-                else:
-                    emit_receipt=not (recovered['command']=='research-declare' and recovered['receipt_version']<2)
-                    expected_receipts=[dict(command=recovered['command'],original=e.proof(recovered['path']))] if emit_receipt else []
-                _verify_recovered_outcome(config,claim,binding,request,recovered_outcome,
-                    expected_code=0,expected_result=recovered['result'],
-                    expected_receipts=expected_receipts,expected_receipt_version=recovered['receipt_version'])
-            if recovered is not None:
-                wall_stamp=outcome_path.stat().st_mtime_ns
-                response=dict(code=0,result=recovered['result'],submission_ref=claim.name,request=request)
-                entries.append((seq,recovered['orig_stamp'],wall_stamp,(request,response,outcome)))
-                continue
-        # Execution outcomes may acquire a current observation after their
-        # original pending response. Metadata completeness is independent of
-        # that wait state; ordinary calls still use their current originals.
-        terminal=bool(receipt_evidence)
-        if not terminal:
-            terminal=True
-            for call in outcome['calls']:
-                current=_call_evidence(config,call['call_id'])
-                if current['observation'] is None and current['retirement'] is None:
-                    terminal=False;break
-        if not terminal:return None
-        if not effect:continue
-        if recoverable_status and not outcome['calls']:
-            return None
-        wall_stamp=outcome_path.stat().st_mtime_ns
-        if receipt_evidence:
-            if command in {'memo','register','research-declare'}:
-                pub_path=claim/'metadata-publication.json'
-                try:pub_path.lstat()
-                except FileNotFoundError:stamp=wall_stamp
-                else:
-                    try:regular_pub=c.regular(pub_path)
-                    except (OSError,ValueError) as error:
-                        raise e.IntegrityError('Caller-error metadata publication must be an ordinary original') from error
-                    stamp=max(Path(receipt_evidence[0]['original']['path']).stat().st_mtime_ns,
-                        regular_pub.stat().st_mtime_ns)
-            elif command=='fetch' and binding.get('proof_version') in {1,2}:
-                ready_path=e._fetch_ready_path(e.Records(config),
-                    _operation_claim_binding(binding,e.proof(binding_path),claim.name))
-                try:ready_path.lstat()
-                except FileNotFoundError:stamp=wall_stamp
-                else:
-                    try:regular_ready=c.regular(ready_path)
-                    except (OSError,ValueError) as error:
-                        raise e.IntegrityError('Caller-error fetch ready original must be an ordinary original') from error
-                    stamp=max(binding_path.stat().st_mtime_ns,regular_ready.stat().st_mtime_ns)
-            else:
-                stamp=wall_stamp
-        else:
-            v1_research=_verify_sealed_v1_research_declare(config,claim,binding,binding_path,claim.name,
-                arguments,response,outcome,verified_receipts=receipt_evidence,receipt_version=receipt_version,
-                complete=complete,same_attempt=False,read_only=True)
-            stamp=v1_research['orig_stamp'] if v1_research is not None else wall_stamp
-        if command=='run':
-            # These host originals establish that the accepted call already
-            # existed by this response, independent of its file's later mtime.
-            for call in outcome['calls']:
-                reference=call['call_id']
-                accepted_claims[reference]=min(stamp,accepted_claims.get(reference,stamp))
-                if seq is not None:
-                    accepted_claim_seqs[reference]=min(seq,accepted_claim_seqs.get(reference,seq))
-        entries.append((seq,stamp,wall_stamp,(request,response,outcome)))
-    if not entries:return None
-    use_seq=all(entry[0] is not None for entry in entries)
-    if use_seq:
-        winning_seq,winning_stamp,winning_wall_stamp,(request,response,outcome)=max(entries,key=lambda entry:entry[0])
-    else:
-        winning_seq=None
-        winning_stamp=max(entry[1] for entry in entries)
-        latest=[entry for entry in entries if entry[1]==winning_stamp]
-        # An older tie cannot hide a later request encountered after it. Only an
-        # actual latest tie leaves the final work request ambiguous.
-        if len(latest)!=1:return None
-        _,winning_stamp,winning_wall_stamp,(request,response,outcome)=latest[0]
-    result=response['result']
-    arguments=request['arguments']
-    command=arguments[0] if isinstance(arguments,list) and arguments and isinstance(arguments[0],str) else None
-    correctable=command in {'run','compile'} or (command not in COMMANDS and command not in readonly)
-    if (not isinstance(arguments,list) or not correctable or response['code']!=2
-            or result.get('status')!='caller_error' or result.get('accepted') is not False
-            or outcome['calls'] or not isinstance(result.get('note'),str)):
+def terminal_caller_error(root, job, record):
+    """Read a final rejected work command from its host SQLite ledger, never public files."""
+    from . import contracts as c, execution, experiments as e, public_output, submission_ledger
+    root = Path(root); record = Path(record)
+    config_path = record / 'experiment-config.json'
+    if not config_path.exists():
         return None
-    # A direct host operation after this response may have no bridge claim.
-    # A later acceptance still prevents treating the rejected request as work.
-    records=e.Records(config)
-    for call in records.calls():
-        accepted=records.accepted(call.name)
-        if accepted.get('native_attempt')!=attempt:continue
-        if use_seq and call.name in accepted_claim_seqs:
-            if accepted_claim_seqs[call.name]>=winning_seq:return None
-        elif use_seq:
-            if (call/'accepted.json').stat().st_mtime_ns>=winning_wall_stamp:return None
+    config = c.read(c.regular(config_path))
+    attempt = config.get('native_attempt')
+    if (not isinstance(attempt, dict) or config.get('scope', {}).get('step') != job['step']
+            or execution.record(root, job['step'], attempt['number']) != record):
+        raise e.IntegrityError('Caller-error evidence differs from its original native attempt')
+    step = job['step']
+    attempt_number = attempt['number']
+    config_sha256 = submission_ledger.canonical_sha256(config)
+    work = c.workspace(root, step)
+    ledger = submission_ledger.SubmissionLedger(submission_ledger.ledger_path(root))
+    rows = ledger.list_for_attempt(step, attempt_number, read_only=True)
+    if not rows:
+        return None
+    seen_seqs = set()
+    accepted_run_seqs = {}
+    winning_row = None
+    winning_response = None
+    for row in rows:
+        seq = row['submission_seq']
+        if seq in seen_seqs:
+            raise e.IntegrityError('Submission sequence identity collided')
+        seen_seqs.add(seq)
+        if row['config_sha256'] != config_sha256:
+            raise e.IntegrityError('Caller-error submission binding changed')
+        request = row['request']
+        arguments = request.get('arguments')
+        arg_command = _request_command(arguments, default=None)
+        effect = arg_command not in _READONLY_TERMINAL_COMMANDS
+        code, result, effective_state, _ = _resolve_submission_internal(
+            ledger, row, config=config, work=work, attempt=attempt_number,
+            config_sha256=config_sha256, read_only=True,
+        )
+        if effective_state in {'completed', 'caller_error'}:
+            terminal = True
+        elif effective_state != 'integrity_error' and row['response'] is not None:
+            result_ref = row.get('result_ref')
+            ref_calls = (
+                result_ref.get('calls')
+                if isinstance(result_ref, dict) and result_ref.get('kind') == 'calls'
+                and isinstance(result_ref.get('calls'), list)
+                else []
+            )
+            terminal = bool(ref_calls) and all(
+                (current := _call_evidence(config, call['call_id']))['observation'] is not None
+                or current['retirement'] is not None
+                for call in ref_calls
+            )
         else:
-            accepted_stamp=accepted_claims.get(call.name)
-            if ((accepted_stamp is None and (call/'accepted.json').stat().st_mtime_ns>=winning_stamp)
-                    or accepted_stamp is not None and accepted_stamp>=winning_stamp):return None
-        current=_call_evidence(config,call.name)
-        _verify_calls(config,[current])
-        if current['observation'] is None and current['retirement'] is None:return None
-    clean=public_output.cleaner(root,c.settings(root,job))
-    note=clean(result['note'],2048).encode('utf-8')[:240].decode('utf-8',errors='ignore')
-    return dict(diagnostic=note,arguments=request['arguments'])
+            terminal = False
+
+        if not terminal:
+            if not effect and row['response'] is None and row['state'] == 'pending' and row['call_id'] is None:
+                continue
+            return None
+
+        if arg_command == 'run':
+            run_call_ids = set()
+            if isinstance(row.get('call_id'), str):
+                run_call_ids.add(row['call_id'])
+            result_ref = row.get('result_ref')
+            if isinstance(result_ref, dict) and isinstance(result_ref.get('calls'), list):
+                for call in result_ref['calls']:
+                    if isinstance(call, dict) and isinstance(call.get('call_id'), str):
+                        run_call_ids.add(call['call_id'])
+            for cid in run_call_ids:
+                accepted_run_seqs[cid] = min(seq, accepted_run_seqs.get(cid, seq))
+
+        if effect:
+            winning_row = row
+            winning_response = (code, result, effective_state)
+
+    if winning_row is None:
+        return None
+    code, result, effective_state = winning_response
+    request = winning_row['request']
+    arguments = request.get('arguments')
+    arg_command = _request_command(arguments, default=None)
+    correctable = (
+        arg_command in {'run', 'compile'}
+        or (arg_command not in COMMANDS and arg_command not in _READONLY_TERMINAL_COMMANDS)
+    )
+    if (effective_state != 'caller_error'
+            or not isinstance(arguments, list) or not correctable or code != 2
+            or result.get('status') != 'caller_error' or result.get('accepted') is not False
+            or winning_row.get('call_id') is not None
+            or not isinstance(result.get('note'), str)):
+        return None
+    winning_seq = winning_row['submission_seq']
+    known_calls = {item['call_id']: item['submission_seq'] for item in rows if item['call_id'] is not None}
+    records = e.Records(config)
+    for call in records.calls():
+        accepted = records.accepted(call.name)
+        if accepted.get('native_attempt') != attempt:
+            continue
+        if call.name not in known_calls or call.name not in accepted_run_seqs:
+            return None
+        if accepted_run_seqs[call.name] >= winning_seq:
+            return None
+        current = _call_evidence(config, call.name)
+        _verify_calls(config, [current])
+        if current['observation'] is None and current['retirement'] is None:
+            return None
+    clean = public_output.cleaner(root, c.settings(root, job))
+    note = clean(result['note'], 2048).encode('utf-8')[:240].decode('utf-8', errors='ignore')
+    return dict(diagnostic=note, arguments=request['arguments'])
 
 
 def _watch(server, stop, initial, *, on_ready=None):
@@ -1543,7 +1575,7 @@ def _cleanup_bridge_children(identity):
 
 
 def _bridge_process(server,initial,parent_pid,ready):
-    from . import contracts as c,instance_owner,runtime
+    from . import contracts as c,instance_owner,runtime,submission_ledger
     def interrupted(*_):raise _BridgeStopped()
     try:
         signal.signal(signal.SIGUSR1,lambda *_:server.stop.set())
@@ -1562,6 +1594,7 @@ def _bridge_process(server,initial,parent_pid,ready):
             if descriptor>=3 and descriptor!=ready:
                 try:os.close(descriptor)
                 except OSError:pass
+        server.ledger=submission_ledger.SubmissionLedger(server.ledger_path)
         identity=runtime.process_identity(os.getpid(),server.identity)
         c.write(server.record/'bridge-process.json',identity)
         (server.record/'bridge-outcome.json').unlink(missing_ok=True)
@@ -1592,7 +1625,7 @@ def _bridge_process(server,initial,parent_pid,ready):
 def _bridge_deadline(root,configuration):
     """Freeze the original task's remaining wall permission, never extend it."""
     from . import budget,execution,native,contracts as c
-    job=c.read(c.regular(root/'jobs'/f'{configuration['scope']['step']:03d}.json'))
+    job=c.read(c.regular(root/'jobs'/f'{configuration["scope"]["step"]:03d}.json'))
     record=execution.record(root,job['step'],configuration['native_attempt']['number'])
     c.read(c.regular(record/'native-intent.json'))
     stamp=budget.clock_stamp();limits=budget.snapshot(root,sample_stamp=stamp)
@@ -1604,7 +1637,7 @@ def _bridge_deadline(root,configuration):
 @contextmanager
 def serve(directory, config_path, work, *, launch, environment=None, diagnostic_clean=None, cancelled=None):
     """One isolated host bridge, stopped and reaped before the task can seal."""
-    from . import contracts as c,experiment_client,experiments as e,execution,runtime
+    from . import contracts as c,experiment_client,experiments as e,execution,runtime,submission_ledger
     directory=Path(directory).absolute();work=Path(work).absolute();config_path=Path(config_path).absolute()
     if (directory!=work/SUBMISSION_DIRECTORY or directory.resolve()!=directory
             or work.resolve()!=work or not callable(launch)
@@ -1617,14 +1650,16 @@ def serve(directory, config_path, work, *, launch, environment=None, diagnostic_
         raise ValueError('Submission workspace differs from its accepted task')
     e.load(configuration,path=config_path)
     private=Path(configuration['record_dir']).parent
-    claims=private/'worker-submissions';claims.mkdir(mode=0o700,parents=True,exist_ok=True)
     diagnostic=private/'bridge-diagnostics';diagnostic.mkdir(mode=0o700,parents=True,exist_ok=True)
+    ledger_file=submission_ledger.for_configuration(configuration,root=root)
+    config_sha256=submission_ledger.canonical_sha256(configuration)
     record=execution.record(root,client['step'],client['attempt'])
     identity=execution.identity(root,client['step'],client['attempt'])
     server=SimpleNamespace(directory=directory,work=work,config_path=config_path,client=client,
-        configuration=configuration,launch=launch,environment=dict(environment or {}),
+        configuration=configuration,root=root,ledger_path=ledger_file,config_sha256=config_sha256,
+        launch=launch,environment=dict(environment or {}),
         diagnostic_clean=diagnostic_clean,
-        claims=claims,diagnostic=diagnostic/'latest-error.json',record=record,identity=identity,stop=threading.Event())
+        diagnostic=diagnostic/'latest-error.json',record=record,identity=identity,stop=threading.Event())
     try:initial=_read_file(directory/'submit.json')
     except FileNotFoundError:initial=None
     read_ready,write_ready=os.pipe()

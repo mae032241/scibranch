@@ -8,7 +8,7 @@ import pytest
 from execution_fixtures import DifferentExternalIdentity, execution_registry, remote_registry
 from test_mutable_run_inputs import fixed_code, live_fragment, live_terminal_code
 from test_execution_fact_feedback import _remote_owner, _server
-from scidiscovery.research_loop import contracts as c, experiments as e, research_notes
+from scidiscovery.research_loop import contracts as c, experiments as e, research_notes, submission_ledger
 from scidiscovery.research_loop import worker_execution_bridge as bridge
 
 
@@ -63,7 +63,8 @@ def test_note_after_reading_preserves_originals_and_no_provider_calls(
 def _claim_server(server):
     server.directory=server.work/bridge.SUBMISSION_DIRECTORY
     server.directory.mkdir(parents=True,exist_ok=True)
-    server.claims=server.record/'note-test-claims';server.claims.mkdir()
+    server.ledger_path=server.record/'note-test-ledger.sqlite'
+    server.ledger=submission_ledger.SubmissionLedger(server.ledger_path)
     private=server.record/'note-test-diagnostics';private.mkdir()
     server.diagnostic=private/'latest.json'
     server.diagnostic_clean=lambda value,limit:value
@@ -79,22 +80,42 @@ def test_pending_call_note_cached_ack_and_crash_before_reply_never_replay(
     monkeypatch.setattr(DifferentExternalIdentity,'submit',submit)
     run=bridge._execute(server,['run','--script',str(source),'--research',str(research)])
     call=run['result']['call_id'];assert run['result']['status']=='unknown'
+    step=server.client['step']
     source=server.work/'work/note.txt';source.write_text('Unknown transport: preserve this original.')
     arguments=['note','--call-id',call,'--note-id','unknown-note','--note-file',str(source)]
     raw=bridge._encoded(bridge._client_request('S001',arguments))
     bridge._handle(server,raw)
     first=json.loads((server.directory/'response.json').read_text())
     assert first['result']['status']=='research_note_recorded'
+    row=server.ledger.get(step,'S001',read_only=True)
+    assert row is not None and row['state']=='completed'
+    assert row['call_id']==call and row['result_ref']['kind']=='note'
+    assert row['response']==first['result']
+    private_note=c.read(Path(config['record_dir'])/'research-notes/unknown-note/note.json')
+    assert private_note['publication_binding']==dict(step=step,attempt=server.client['attempt'],submission_ref='S001')
     def forbidden(*args,**kwargs):pytest.fail('Cached note reinvoked an operation')
     execute=bridge._execute;monkeypatch.setattr(bridge,'_execute',forbidden)
     bridge._handle(server,raw)
     assert json.loads((server.directory/'response.json').read_text())==first
     monkeypatch.setattr(bridge,'_execute',execute)
-    # Simulate a durable note and claimed request with an interrupted reply.
-    (server.claims/'S001/response.json').unlink()
-    (server.claims/'S001/outcome.json').unlink()
-    bridge._handle(server,raw,retained=True)
-    assert json.loads((server.directory/'response.json').read_text())['result']==first['result']
+    # Simulate a durable note and claimed submission interrupted before ledger seal.
+    class Crash(BaseException):pass
+    arguments2=['note','--call-id',call,'--note-id','unknown-note-2','--note-file',str(source)]
+    raw2=bridge._encoded(bridge._client_request('S002',arguments2))
+    record_response=server.ledger.record_response
+    def crash_seal(*args,**kwargs):raise Crash()
+    monkeypatch.setattr(server.ledger,'record_response',crash_seal)
+    with pytest.raises(Crash):bridge._handle(server,raw2)
+    monkeypatch.setattr(server.ledger,'record_response',record_response)
+    unsealed=server.ledger.get(step,'S002',read_only=True)
+    assert unsealed is not None and unsealed['state']=='pending' and unsealed['response'] is None
+    monkeypatch.setattr(bridge,'_execute',forbidden)
+    bridge._handle(server,raw2,retained=True)
+    recovered=json.loads((server.directory/'response.json').read_text())
+    assert recovered['code']==0 and recovered['result']['status']=='research_note_recorded'
+    assert recovered['result']['note_id']=='unknown-note-2' and recovered['result']['call_id']==call
+    sealed=server.ledger.get(step,'S002',read_only=True)
+    assert sealed['state']=='completed' and sealed['result_ref']['kind']=='note'
     assert counts==dict(submit=1)
     assert not (e.Records(config).directory(call)/'execution-observation.json').exists()
 
@@ -191,31 +212,48 @@ def test_stopped_note_loader_repairs_publish_before_public_reply_and_preserves_s
     assert retry['result'].get('note_id')=='interrupted'
 
 
-@pytest.mark.parametrize('receipt',['before_ack','after_ack'])
+@pytest.mark.parametrize('crash_point',['before_public','before_seal'])
 @pytest.mark.parametrize('source_change',['replace','delete'])
 @pytest.mark.parametrize('reentry',['same_attempt','later_attempt'])
 def test_claimed_note_recovers_original_ack_without_mutable_source(
-        live_fragment,live_terminal_code,monkeypatch,receipt,source_change,reentry):
+        live_fragment,live_terminal_code,monkeypatch,crash_point,source_change,reentry):
     root,job,record=live_fragment;terminal=live_terminal_code();config=terminal['config']
     server=_claim_server(_server(root,job,record,config));call=terminal['accepted']['call_id']
+    step=server.client['step']
     source=server.work/'work/claim-note.txt';source.write_text('Original exact claim')
     arguments=['note','--call-id',call,'--note-id','claimed-note','--note-file',str(source)]
     raw=bridge._encoded(bridge._client_request('S001',arguments))
-    if receipt=='before_ack':
-        class Crash(BaseException):pass
-        saved=bridge._save_note_ack
+    class Crash(BaseException):pass
+    if crash_point=='before_public':
+        saved=research_notes._publish_public
         def crash(*args,**kwargs):raise Crash()
-        monkeypatch.setattr(bridge,'_save_note_ack',crash)
+        monkeypatch.setattr(research_notes,'_publish_public',crash)
         with pytest.raises(Crash):bridge._handle(server,raw)
-        monkeypatch.setattr(bridge,'_save_note_ack',saved)
-        assert not (server.claims/'S001/note-publication.json').exists()
+        monkeypatch.setattr(research_notes,'_publish_public',saved)
     else:
-        bridge._handle(server,raw)
-        for name in ('response.json','outcome.json'):(server.claims/'S001'/name).unlink()
+        saved=server.ledger.record_response
+        def crash(*args,**kwargs):raise Crash()
+        monkeypatch.setattr(server.ledger,'record_response',crash)
+        with pytest.raises(Crash):bridge._handle(server,raw)
+        monkeypatch.setattr(server.ledger,'record_response',saved)
+    unsealed=server.ledger.get(step,'S001',read_only=True)
+    assert unsealed is not None and unsealed['state']=='pending' and unsealed['response'] is None
+    expected_binding=dict(step=step,attempt=0,submission_ref='S001')
+    private_note=c.read(Path(config['record_dir'])/'research-notes/claimed-note/note.json')
+    assert private_note['publication_binding']==expected_binding
+    with pytest.raises(e.IntegrityError):
+        research_notes._normalize_publication_binding(dict(expected_binding,original=dict(path='/legacy')))
     index=server.work/'work/execution-results/research-notes/index.json'
     index.unlink(missing_ok=True)
     if source_change=='replace':source.write_text('Later mutable bytes')
     else:source.unlink()
+    # Read-only recovery validates and projects the durable note without side effects.
+    ro=research_notes.recover(config,note_id='claimed-note',call_id=call,binding=expected_binding,read_only=True)
+    assert ro is not None and ro['status']=='research_note_recorded' and ro['note_id']=='claimed-note'
+    assert not index.exists()
+    if crash_point=='before_public':
+        assert not (server.work/'work/execution-results/research-notes/claimed-note').exists()
+    assert server.ledger.get(step,'S001',read_only=True)['state']=='pending'
     execute=bridge._execute
     def forbidden(*args,**kwargs):pytest.fail('Recovery reread the mutable note request or invoked provider')
     monkeypatch.setattr(bridge,'_execute',forbidden)
@@ -231,6 +269,8 @@ def test_claimed_note_recovers_original_ack_without_mutable_source(
     assert response['code']==0 and response['result']['status']=='research_note_recorded'
     assert (server.work/response['result']['note']['original']).read_text()=='Original exact claim'
     assert str(root) not in json.dumps(response['result'])
+    sealed=server.ledger.get(step,'S001',read_only=True)
+    assert sealed['state']=='completed' and sealed['original_attempt']==0 and sealed['result_ref']['kind']=='note'
     recovered=json.loads(index.read_text())
     assert recovered['note_count']==1 and recovered['omitted_rows']==0
     assert {row['note_id'] for row in recovered['notes']}=={'claimed-note'}

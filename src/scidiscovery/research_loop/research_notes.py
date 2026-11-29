@@ -17,9 +17,23 @@ import tempfile
 _PUBLICATION_REQUEST=ContextVar('research_note_publication_request',default=None)
 
 
+def _normalize_publication_binding(binding):
+    from .experiments import IntegrityError
+    if binding is None:
+        return None
+    if (not isinstance(binding, dict)
+            or set(binding) != {'step', 'attempt', 'submission_ref'}
+            or type(binding['step']) is not int or binding['step'] < 1
+            or type(binding['attempt']) is not int or binding['attempt'] < 0
+            or not isinstance(binding['submission_ref'], str) or not binding['submission_ref']):
+        raise IntegrityError('Authored note publication binding must specify exact step, attempt and submission_ref')
+    return dict(step=binding['step'], attempt=binding['attempt'], submission_ref=binding['submission_ref'])
+
+
 @contextmanager
 def publication_request(binding,acknowledge):
-    token=_PUBLICATION_REQUEST.set(dict(binding=binding,acknowledge=acknowledge))
+    normalized=_normalize_publication_binding(binding)
+    token=_PUBLICATION_REQUEST.set(dict(binding=normalized,acknowledge=acknowledge))
     try:yield
     finally:_PUBLICATION_REQUEST.reset(token)
 
@@ -374,13 +388,16 @@ def _acknowledgement(value):
         call_id=value['call_id'],note=value['public'])
 
 
-def recover(config,*,note_id,call_id,binding):
+def recover(config,*,note_id,call_id,binding,read_only=False):
     """Confirm publication by this claimed request, without source rereads."""
     from . import contracts as c, experiments as e, experiment_client
+    expected_binding=_normalize_publication_binding(binding)
+    if expected_binding is None:return None
     directory=_paths(config,note_id)
-    if not directory.exists():return None
+    try:directory.lstat()
+    except FileNotFoundError:return None
     value=c.read(c.regular(directory/'note.json'))
-    if value.get('publication_binding')!=binding:return None
+    if value.get('publication_binding')!=expected_binding:return None
     # The immutable publication bound this exact claim before acknowledgement.
     # Its canonical ID survives any later change to ordinal call handles.
     original_call_id=value.get('call_id')
@@ -389,6 +406,8 @@ def recover(config,*,note_id,call_id,binding):
         raise e.IntegrityError('Authored note recovery differs from its original request call')
     accepted=e.Records(config).accepted(original_call_id)
     loaded=_acquire(config,directory,accepted=accepted,value=value)
+    if read_only:
+        return _acknowledgement(loaded)
     root=experiment_client._configuration_root(config,allow_standalone=False)
     work=c.workspace(root,config['scope']['step'])
     published=_publish_public(config,loaded,work=work)

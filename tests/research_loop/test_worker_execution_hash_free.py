@@ -195,7 +195,7 @@ def test_fixed_host_bridge_rejects_authority_and_preserves_originals(tmp_path, m
 
 def test_ordinary_submission_claims_do_not_replay_or_rebind(tmp_path,monkeypatch,remote_registry):
     import time
-    from scidiscovery.research_loop import worker_execution_bridge as bridge
+    from scidiscovery.research_loop import submission_ledger, worker_execution_bridge as bridge
     root,_,config,_=case(tmp_path,monkeypatch)
     work=c.workspace(root,2);slot=work/bridge.SUBMISSION_DIRECTORY;slot.mkdir()
     source=_code_payload(work)
@@ -228,9 +228,16 @@ def test_ordinary_submission_claims_do_not_replay_or_rebind(tmp_path,monkeypatch
         c.write(slot/'submit.json',dict(submission_ref='S002',arguments=['capabilities']))
         assert wait('S002')['code']==3
         assert len(e.Records(config).calls())==1
-    private=Path(config['record_dir']).parent/'worker-submissions/S002'
-    assert (private/'submit.json').read_bytes()==original
-    assert c.read(private/'binding.json')['attempt']==0
+    ledger_file=submission_ledger.ledger_path(root)
+    assert ledger_file.is_file()
+    row=submission_ledger.SubmissionLedger(ledger_file).get(2,'S002')
+    assert row is not None and row['state']=='completed'
+    assert row['request_json'].encode('utf-8')==original
+    assert row['original_attempt']==0
+    assert not (Path(config['record_dir']).parent/'worker-submissions').exists()
+    assert not (root/'host-runtime/worker-submissions').exists()
+    assert re.search(rb'[0-9a-f]{64}',original) is None
+    assert re.search(r'[0-9a-f]{64}',json.dumps(first)) is None
     # Restarting the lifecycle preserves the original cached result and call.
     (slot/'submit.json').write_bytes(original);(slot/'response.json').unlink()
     with bridge.serve(slot,work/'work/experiment-config.json',work,launch=no_local_launch):
@@ -324,7 +331,7 @@ def test_concurrent_thin_clients_keep_exact_response_bindings(tmp_path,monkeypat
 
 def test_response_atomic_replacement_retries_only_the_read(tmp_path,monkeypatch,remote_registry):
     import os
-    from scidiscovery.research_loop import worker_execution_bridge as bridge
+    from scidiscovery.research_loop import submission_ledger, worker_execution_bridge as bridge
     root,_,config,_=case(tmp_path,monkeypatch)
     work=c.workspace(root,2);slot=work/bridge.SUBMISSION_DIRECTORY;reply=slot/'response.json'
     original_fstat=os.fstat;observed=0;replaced=False
@@ -345,7 +352,10 @@ def test_response_atomic_replacement_retries_only_the_read(tmp_path,monkeypatch,
         monkeypatch.setattr(os,'fstat',fstat)
         assert bridge.client(slot,['capabilities'])['code']==0
         assert replaced
-        assert len(list((Path(config['record_dir']).parent/'worker-submissions').iterdir()))==1
+        ledger=submission_ledger.SubmissionLedger(submission_ledger.ledger_path(root))
+        assert [row['submission_ref'] for row in ledger.list_for_step(2)]==['S001']
+        assert not (Path(config['record_dir']).parent/'worker-submissions').exists()
+        assert not (root/'host-runtime/worker-submissions').exists()
         assert e.Records(config).calls()==[]
 
 

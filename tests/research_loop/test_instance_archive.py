@@ -108,17 +108,13 @@ def test_arbitrary_managed_writer_lease_blocks_lifecycle_without_domain_names(tm
     import os
     from scidiscovery.research_loop import fork_sources, instance_delete
     root, material = scene(tmp_path)
-    records = root / 'project/nodes/001/work/lineage'
+    records = root / 'host-runtime/experiment-control/001/records'
     records.mkdir(parents=True)
     lease = records / ('custom-adapter.lock' if legacy else 'record-writer.lock')
     descriptor = os.open(lease, os.O_CREAT | os.O_RDONLY, 0o600)
     try:
         fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
         c.build_job(root, 1, 'H', [])
-        job_path = root / 'jobs/001.json'
-        job = c.read(job_path)
-        job.pop('worker_view_version', None)
-        c.write(job_path, job)
         with pytest.raises(BlockingIOError):
             with fork_sources.source_guard(root):
                 pass

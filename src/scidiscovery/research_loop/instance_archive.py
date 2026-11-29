@@ -57,6 +57,14 @@ def _excluded(root, parts):
         return 'managed_storage_lease'
     if parts == ('host-runtime', 'shared-input-views'):
         return 'derived_host_shared_input_directory_pins'
+    if parts in {
+        ('host-runtime', 'submission-ledger.sqlite'),
+        ('host-runtime', 'submission-ledger.sqlite-wal'),
+        ('host-runtime', 'submission-ledger.sqlite-shm'),
+    }:
+        return 'host_private_submission_ledger'
+    if len(parts) >= 2 and parts[:2] == ('host-runtime', '.submission-staging'):
+        return 'host_private_submission_staging'
     if len(parts) == 2 and parts[0] == 'execution-authority' and parts[1] in AUTHORITY_EXCLUDED:
         return 'private_key_locator_or_transient_ui_or_authority_lock'
     if (parts[0] == 'native-evidence' and parts[-1] == 'runner.lock'

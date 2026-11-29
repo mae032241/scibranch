@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from scidiscovery.research_loop import contracts as c, experiments as e
+from scidiscovery.research_loop import contracts as c, experiments as e, submission_ledger
 from scidiscovery.research_loop import worker_execution_bridge as bridge
 
 
@@ -17,8 +17,8 @@ def server(tmp_path,monkeypatch):
     config=dict(record_dir=str(tmp_path/'current-records'),
         scope=dict(step=6,role='W'),native_attempt=dict(number=0,execution_key='current'))
     directory=tmp_path/'work/experiment';directory.mkdir(parents=True)
-    claims=tmp_path/'claims';claims.mkdir()
-    server=SimpleNamespace(directory=directory,claims=claims,configuration=config,
+    ledger_path=tmp_path/'submission-ledger.sqlite'
+    server=SimpleNamespace(work=tmp_path,directory=directory,ledger_path=ledger_path,configuration=config,
         client=dict(step=6,attempt=0),diagnostic=tmp_path/'bridge-diagnostic.json')
     monkeypatch.setattr(bridge,'_configuration',lambda server:config)
     return server
@@ -63,16 +63,18 @@ def test_call_outside_current_task_is_cached_caller_error(server,tmp_path,monkey
     assert result['handoff']['reason']=='execution_not_accepted'
     assert 'state' not in result and 'call_id' not in result
     assert str(tmp_path) not in json.dumps(result)
-    assert c.read(server.claims/'S001/outcome.json')['calls']==[]
+    ledger=submission_ledger.SubmissionLedger(server.ledger_path)
+    original_row=ledger.get(6,'S001')
+    assert original_row is not None and original_row['state']=='caller_error'
+    assert original_row['call_id'] is None and original_row['result_ref'] is None
+    assert not (tmp_path/'worker-submissions').exists()
     assert server.diagnostic.exists()
-    originals={name:(server.claims/'S001'/name).read_bytes()
-        for name in ('submit.json','binding.json','response.json','outcome.json')}
     published=(server.directory/'response.json').read_bytes()
 
     bridge._handle(server,raw)
 
     assert (server.directory/'response.json').read_bytes()==published
-    assert all((server.claims/'S001'/name).read_bytes()==value for name,value in originals.items())
+    assert ledger.get(6,'S001')==original_row
     assert len(parses)==1 and executions==[]
     assert all(path.read_bytes()==value for path,value in historical_files.items())
     assert e.Records(server.configuration).calls()==[]
@@ -92,7 +94,7 @@ def test_request_id_without_current_original_does_not_create_a_proof(server,comm
 def test_invalid_call_arguments_are_parser_caller_errors(server,monkeypatch,options):
     # All six commands register the same required --call-id parser option.
     command='collect'
-    monkeypatch.setattr(bridge,'_execute',lambda *args:pytest.fail('Invalid call arguments cannot execute'))
+    monkeypatch.setattr(bridge,'_execute',lambda *args,**kwargs:pytest.fail('Invalid call arguments cannot execute'))
 
     bridge._handle(server,_request([command,*options]))
 
@@ -100,7 +102,10 @@ def test_invalid_call_arguments_are_parser_caller_errors(server,monkeypatch,opti
     assert response['code']==2 and result['status']=='caller_error'
     assert result['accepted'] is False and result['error']=='invalid_arguments'
     assert result['handoff']['action']=='correct_request'
-    assert c.read(server.claims/'S001/outcome.json')['calls']==[]
+    row=submission_ledger.SubmissionLedger(server.ledger_path).get(6,'S001')
+    assert row is not None and row['state']=='caller_error'
+    assert row['call_id'] is None and row['result_ref'] is None
+    assert not (server.ledger_path.parent/'worker-submissions').exists()
     assert server.diagnostic.exists()
     assert str(server.diagnostic.parent) not in json.dumps(result)
 
@@ -108,14 +113,17 @@ def test_invalid_call_arguments_are_parser_caller_errors(server,monkeypatch,opti
 @pytest.mark.parametrize('command',CALL_COMMANDS)
 def test_scope_uses_the_parser_selected_call_id(server,monkeypatch,command):
     call_id='current-accepted-call';_accepted(server,call_id)
-    monkeypatch.setattr(bridge,'_execute',lambda *args:pytest.fail('The final selected call is outside this task'))
+    monkeypatch.setattr(bridge,'_execute',lambda *args,**kwargs:pytest.fail('The final selected call is outside this task'))
 
     bridge._handle(server,_request([command,'--call-id',call_id,'--call-id=old-W002-call']))
 
     result=c.read(server.directory/'response.json')['result']
     assert result['status']=='caller_error' and result['error']=='call_outside_current_task'
     assert result['handoff']['action']=='correct_request'
-    assert c.read(server.claims/'S001/outcome.json')['calls']==[]
+    row=submission_ledger.SubmissionLedger(server.ledger_path).get(6,'S001')
+    assert row is not None and row['state']=='caller_error'
+    assert row['call_id'] is None and row['result_ref'] is None
+    assert not (server.ledger_path.parent/'worker-submissions').exists()
 
 
 def _accepted(server,call_id):
@@ -151,24 +159,24 @@ def test_current_corrupt_original_is_not_a_scope_caller_error(server,monkeypatch
 @pytest.mark.parametrize('command',CALL_COMMANDS)
 def test_changed_current_accepted_original_remains_integrity_error(server,monkeypatch,command):
     call_id='current-accepted-call';directory,accepted=_accepted(server,call_id)
-    raw=_request([command,'--call-id',call_id]);request=json.loads(raw)
-    claim=server.claims/'S001';claim.mkdir()
-    bridge._publish(claim/'submit.json',raw)
-    c.write(claim/'binding.json',dict(step=6,attempt=0,configuration=server.configuration,
-        retained_at_start=False,submission=e.proof(claim/'submit.json')))
-    c.write(claim/'response.json',dict(code=2,result=dict(status='unknown',accepted=True,call_id=call_id),
-        submission_ref='S001',request=request))
-    c.write(claim/'outcome.json',dict(submission=e.proof(claim/'binding.json'),
-        response=e.proof(claim/'response.json'),calls=[bridge._call_evidence(server.configuration,call_id)]))
-    originals={name:(claim/name).read_bytes() for name in ('submit.json','binding.json','response.json','outcome.json')}
+    raw=_request([command,'--call-id',call_id])
+    ledger=submission_ledger.SubmissionLedger(server.ledger_path)
+    config_sha256=submission_ledger.canonical_sha256(server.configuration)
+    created,_=ledger.reserve(6,'S001',attempt=0,command=command,request_bytes=raw,config_sha256=config_sha256)
+    assert created
+    original_row=ledger.record_response(6,'S001',state='unknown',response_code=2,
+        response_json=submission_ledger._dumps_json(dict(status='unknown',accepted=True,call_id=call_id)),
+        call_id=call_id,
+        result_ref=dict(kind='calls',calls=[bridge._call_evidence(server.configuration,call_id)]))
     c.write(directory/'accepted.json',dict(accepted,scope=dict(step=2,role='W')))
-    monkeypatch.setattr(bridge,'_execute',lambda *args:pytest.fail('A retained claim must not execute again'))
+    monkeypatch.setattr(bridge,'_execute',lambda *args,**kwargs:pytest.fail('A retained claim must not execute again'))
 
     bridge._handle(server,raw)
 
     response=c.read(server.directory/'response.json')
     assert response['code']==3 and response['result']['status']=='integrity_error'
-    assert all((claim/name).read_bytes()==value for name,value in originals.items())
+    assert ledger.get(6,'S001')==original_row
+    assert not (server.ledger_path.parent/'worker-submissions').exists()
 
 
 @pytest.mark.parametrize('command',CALL_COMMANDS)
@@ -195,14 +203,17 @@ def test_current_accepted_unknown_stays_unknown_and_is_not_reexecuted(server,mon
 
 @pytest.mark.parametrize('command',CALL_COMMANDS)
 def test_retained_unfinished_call_claim_stays_unknown(server,monkeypatch,command):
-    monkeypatch.setattr(bridge,'_execute',lambda *args:pytest.fail('Retained requests cannot execute'))
+    monkeypatch.setattr(bridge,'_execute',lambda *args,**kwargs:pytest.fail('Retained requests cannot execute'))
     raw=_request([command,'--call-id','old-W002-call'])
 
     bridge._handle(server,raw,retained=True)
 
     result=c.read(server.directory/'response.json')['result']
     assert result['status']=='unknown'
-    assert c.read(server.claims/'S001/outcome.json')['calls']==[]
+    row=submission_ledger.SubmissionLedger(server.ledger_path).get(6,'S001')
+    assert row is not None and row['state']=='unknown'
+    assert row['call_id'] is None and row['result_ref'] is None
+    assert not (server.ledger_path.parent/'worker-submissions').exists()
 
 
 @pytest.fixture
@@ -233,26 +244,33 @@ def test_unaccepted_unknown_preparation_retains_original_call_and_does_not_reexe
     result=c.read(server.directory/'response.json')['result']
     assert first['status']==result['status']=='unknown'
     assert first['call_id']==result['call_id']==scene.call_id
-    assert c.read(server.claims/'S001/outcome.json')['calls']==[]
+    row=submission_ledger.SubmissionLedger(server.ledger_path).get(6,'S001')
+    assert row is not None and row['state']=='unknown' and row['call_id']==scene.call_id
+    assert row['result_ref'] is None
+    assert not (server.ledger_path.parent/'worker-submissions').exists()
     assert len(scene.executions)==len(scene.preparations)==1
 
 
 def test_new_query_cannot_reclassify_an_unknown_preparation(server,unknown_preparation):
     scene=unknown_preparation
     bridge._handle(server,scene.raw)
-    claim=server.claims/'S001'
-    originals={name:(claim/name).read_bytes()
-        for name in ('submit.json','binding.json','response.json','outcome.json')}
+    ledger=submission_ledger.SubmissionLedger(server.ledger_path)
+    original_row=ledger.get(6,'S001')
+    assert original_row is not None and original_row['state']=='unknown'
 
     bridge._handle(server,_request(['query',f'--call-id={scene.call_id}'],reference='S002'))
 
     result=c.read(server.directory/'response.json')['result']
     assert result['status']=='caller_error' and result['accepted'] is False
     assert result['error']=='call_outside_current_task' and 'state' not in result
-    assert all((claim/name).read_bytes()==value for name,value in originals.items())
-    preserved=c.read(claim/'response.json')['result']
+    assert ledger.get(6,'S001')==original_row
+    preserved=original_row['response']
     assert preserved['status']=='unknown' and preserved['call_id']==scene.call_id
-    assert c.read(server.claims/'S002/outcome.json')['calls']==[]
+    second_row=ledger.get(6,'S002')
+    assert second_row is not None and second_row['state']=='caller_error'
+    assert second_row['call_id'] is None and second_row['result_ref'] is None
+    assert second_row['submission_seq']>original_row['submission_seq']
+    assert not (server.ledger_path.parent/'worker-submissions').exists()
     assert len(scene.executions)==len(scene.preparations)==1
 
     bridge._handle(server,scene.raw)
@@ -293,7 +311,7 @@ def test_refused_collect_preserves_existing_historical_implementation_read(serve
     monkeypatch.setattr(handoff_state,'source_facts',source_facts)
     monkeypatch.setattr(handoff_state,'source_from_facts',
         lambda selected:(dict(role='W',step=2),None,seal,receipt['seal_ref']))
-    monkeypatch.setattr(bridge,'_execute',lambda *args:pytest.fail('Historical reading cannot execute a call'))
+    monkeypatch.setattr(bridge,'_execute',lambda *args,**kwargs:pytest.fail('Historical reading cannot execute a call'))
 
     bridge._handle(server,_request(['collect','--call-id',old]))
     assert c.read(server.directory/'response.json')['result']['status']=='caller_error'

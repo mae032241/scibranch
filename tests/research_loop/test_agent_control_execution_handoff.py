@@ -12,7 +12,7 @@ from execution_fixtures import execution_registry
 from test_local_managed import local
 from test_native_execution_inputs import chain
 from scidiscovery.research_loop import (contracts as c, controller, execution,
-    experiments as e, native_execution, worker_execution_bridge as bridge)
+    experiments as e, native_execution, submission_ledger, worker_execution_bridge as bridge)
 from scidiscovery.research_loop.local_experiments import LocalExecution
 
 
@@ -206,8 +206,9 @@ def test_client_oversized_request_gets_host_claim_and_terminal_caller_repair(cha
     job=c.read(root/'jobs/002.json');work=c.workspace(root,2);record=c.host_record(work)
     c.write(record/'experiment-config.json',config)
     directory=work/bridge.SUBMISSION_DIRECTORY;directory.mkdir(parents=True,exist_ok=True)
-    claims=Path(config['record_dir']).parent/'worker-submissions';claims.mkdir(parents=True,exist_ok=True)
-    server=SimpleNamespace(configuration=config,directory=directory,claims=claims,
+    ledger_file=submission_ledger.ledger_path(root)
+    server=SimpleNamespace(configuration=config,directory=directory,work=work,root=root,
+        ledger_path=ledger_file,
         client=dict(step=2,attempt=config['native_attempt']['number']),
         diagnostic=Path(config['record_dir']).parent/'frame-diagnostic.json')
     monkeypatch.setattr(bridge,'_configuration',lambda actual:config)
@@ -230,13 +231,18 @@ def test_client_oversized_request_gets_host_claim_and_terminal_caller_repair(cha
     assert result['status']=='caller_error' and result['accepted'] is False
     assert result['error']=='submission_frame_too_large'
     assert not backend.prepared and backend.submits==0 and not e.Records(config).calls()
-    request=bridge._submission(bridge._read_file(claims/'S001/submit.json'))
-    outcome=c.read(claims/'S001/outcome.json')
-    assert outcome['calls']==[]
+    row=submission_ledger.SubmissionLedger(ledger_file).get(2,'S001')
+    assert row is not None and row['state']=='caller_error'
+    assert row['call_id'] is None and row['result_ref'] is None
+    assert row['response_code']==2 and row['response']['accepted'] is False
+    assert not (Path(config['record_dir']).parent/'worker-submissions').exists()
+    assert not (root/'host-runtime/worker-submissions').exists()
+    request_bytes=row['request_json'].encode('utf-8')
+    request=bridge._submission(request_bytes)
     if frame=='request-limit':assert request['arguments']==arguments
     else:
         assert request['client_error']=='submission_frame_too_large' and request['arguments']==[command]
-        assert len(bridge._read_file(claims/'S001/submit.json'))<bridge.MAX_REQUEST_BYTES
+        assert len(request_bytes)<bridge.MAX_REQUEST_BYTES
     repair=bridge.terminal_caller_error(root,job,record)
     if command=='capabilities':assert repair is None
     else:
@@ -274,8 +280,9 @@ def test_host_rejected_unknown_command_returns_original_arguments_for_repair(cha
     job=c.read(root/'jobs/002.json');work=c.workspace(root,2);record=c.host_record(work)
     c.write(record/'experiment-config.json',config)
     directory=work/bridge.SUBMISSION_DIRECTORY;directory.mkdir(parents=True,exist_ok=True)
-    claims=Path(config['record_dir']).parent/'worker-submissions';claims.mkdir(parents=True,exist_ok=True)
-    server=SimpleNamespace(configuration=config,directory=directory,claims=claims,work=work,
+    ledger_file=submission_ledger.ledger_path(root)
+    server=SimpleNamespace(configuration=config,directory=directory,root=root,
+        ledger_path=ledger_file,work=work,
         client=dict(step=2,attempt=config['native_attempt']['number']),
         diagnostic=Path(config['record_dir']).parent/'caller-diagnostic.json')
     monkeypatch.setattr(bridge,'_configuration',lambda actual:config)
@@ -288,6 +295,10 @@ def test_host_rejected_unknown_command_returns_original_arguments_for_repair(cha
     assert response['code']==2 and response['result']['status']=='caller_error'
     assert response['result']['accepted'] is False
     assert not backend.prepared and backend.submits==0 and not e.Records(config).calls()
+    row=submission_ledger.SubmissionLedger(ledger_file).get(2,'S001')
+    assert row is not None and row['state']=='caller_error' and row['call_id'] is None
+    assert not (Path(config['record_dir']).parent/'worker-submissions').exists()
+    assert not (root/'host-runtime/worker-submissions').exists()
     repair=bridge.terminal_caller_error(root,job,record)
     if repair_expected:
         assert repair['arguments']==arguments
