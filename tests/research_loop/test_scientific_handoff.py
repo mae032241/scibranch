@@ -338,16 +338,10 @@ def test_consultation_prompt_states_the_exact_question_once_and_keeps_frozen_bin
     assert 'candidates' not in brief['lineage'] and 'unfinished_plan' not in brief['lineage'].get('mechanisms', {})
 
 
-@pytest.mark.parametrize('version', [None, 2])
-def test_sealed_ordinary_task_reads_its_frozen_shape_without_rewriting_originals(scene, version):
+def test_sealed_ordinary_task_reads_its_frozen_shape_without_rewriting_originals(scene):
     finish(scene,1,'H',[])
     work=c.workspace(scene,1);job_path=scene/'jobs/001.json';task_path=work/'science-task.json'
-    job=c.read(job_path);task=c.read(task_path)
-    if version is None:
-        job.pop('task_view_version');task['public_root']=job['public_root']
-    else:job['task_view_version']=version
-    if 'source_restrictions' in job:task['source_restrictions']=job['source_restrictions']
-    c.write(job_path,job);c.write(task_path,task)
+    task=c.read(task_path)
     seal_path=c.host_record(work)/'result-identity.json';seal=c.read(seal_path)
     paths=[job_path,task_path,seal_path,Path(seal['raw_ref']['path']),Path(seal['result_ref']['path'])]
     before={path:path.read_bytes() for path in paths}

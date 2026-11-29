@@ -215,9 +215,15 @@ def test_unknown_lineage_retains_known_counter_lower_bound_without_inventing_exh
     assert job['delivery_review_state']['resume_research_used']==1
     assert delivery_review.rework_reason(job) is None
     delivery_review.validate_state_parent(job,sources=sources,selected=selected)
-    job['delivery_review_state']['resume_research_used']=0
+    with pytest.raises(ValueError,match='Invalid immutable delivery review state'):
+        delivery_review.validate_state_parent(
+            dict(job,delivery_review_state=dict(job['delivery_review_state'],resume_research_used=-1)),
+            sources=sources,selected=selected)
     with pytest.raises(ValueError,match='parent lineage'):
-        delivery_review.validate_state_parent(job,sources=sources,selected=selected)
+        delivery_review.validate_state_parent(
+            dict(job,delivery_review_state=dict(job['delivery_review_state'],
+                max_resume_research=selected['max_resume_research']+1)),
+            sources=sources,selected=selected)
 
 
 @pytest.mark.parametrize('action',['resume_research','continue_w'])
@@ -936,7 +942,7 @@ def test_selected_rework_fork_below_window_creates_only_protected_final(tmp_path
     assert not (child/'jobs/004.json').exists()
 
 
-@pytest.mark.parametrize('changed',['missing_state','count','lineage','limit','window','missing_owner','false_owner'])
+@pytest.mark.parametrize('changed',['missing_state','invalid_count','invalid_lineage','limit','window','missing_owner','false_owner'])
 def test_selected_fork_rechecks_delivery_state_and_owner_against_original_policy(tmp_path,changed):
     from scidiscovery.research_loop import fork_runtime, fork_service, fork_sources
     parent=instance(tmp_path/'source',strategy=3,
@@ -953,15 +959,15 @@ def test_selected_fork_rechecks_delivery_state_and_owner_against_original_policy
     selected=fork_sources.selected_task(child)
     original=selected['job']=copy.deepcopy(selected['job'])
     if changed=='missing_state':original.pop('delivery_review_state')
-    elif changed=='count':original['delivery_review_state']['resume_research_used']+=1
-    elif changed=='lineage':original['delivery_review_state']['lineage_known']=False
+    elif changed=='invalid_count':original['delivery_review_state']['resume_research_used']=-1
+    elif changed=='invalid_lineage':original['delivery_review_state']['lineage_known']='unknown'
     elif changed=='limit':original['delivery_review_state']['max_resume_research']+=1
     elif changed=='window':original['delivery_review_state']['window']['rework_seconds']+=1
     elif changed=='missing_owner':original.pop('worker_delivery_owner')
     else:original['worker_delivery_owner']=False
     base=c.settings(child);head=accepted_budget.read(child)
     policy=c.settings_for_job(child,admitted,base=base,head=head)
-    with pytest.raises(ValueError,match='immutable state|parent lineage|delivery owner'):
+    with pytest.raises(ValueError,match='immutable.*state|parent lineage|delivery owner'):
         fork_runtime._load_selected_base_facts(child,selected,base=base,policy=policy,head=head)
 
 
@@ -1309,3 +1315,245 @@ def test_continuity_predicates_single_source_of_truth():
     assert continuation.is_first_delivery_correction(
         dict(a4,evidence_return=delivery_review.make('delivery_review',2,0)),
         same_context=False,continuation_active=False) is False
+
+
+def test_frozen_task_recovery_never_regenerates_summaries_or_role_contract(tmp_path, monkeypatch):
+    from scidiscovery.research_loop import guidance
+
+    # 1) Build a real Protocol 34 W1 -> A2 -> W3 -> A4 delivery reassessment chain.
+    reassess_root = gated_instance(tmp_path / 'reassess')
+    finish(reassess_root, 1, 'W', [], stage_intent='decision', files={'candidate.txt': 'v1'})
+    a2 = review(reassess_root, step=2, source=1, parents=[1])
+    publish(reassess_root, a2, action='resume_research', request=copy.deepcopy(REQUEST),
+        science='Material gap needs targeted verification before delivery.')
+    r3 = controller._route(reassess_root, 2, 'A', handoff_state.read_sealed(reassess_root, 2), a2, None, 1)
+    w3 = c.build_job(reassess_root, 3, r3.role, list(r3.parents), instruction=r3.instruction,
+        evidence_return=r3.evidence_return)
+    finish(reassess_root, 3, 'W', list(r3.parents), stage_intent='decision', files={'candidate.txt': 'v2'})
+    r4 = controller._route(reassess_root, 3, 'W', handoff_state.read_sealed(reassess_root, 3), w3, None, 1)
+    a4 = c.build_job(reassess_root, 4, r4.role, list(r4.parents), instruction=r4.instruction,
+        evidence_return=r4.evidence_return)
+    assert 'reassessment' in a4['assessment_handoff']
+    assert a4['assessment_handoff']['reassessment']['previous_a']['step'] == 2
+    assert 'role_purpose_instruction' in a4 and 'delivery_review_state' in a4
+
+    # 2) Build a real Protocol 34 W delivery correction task.
+    corr_root = gated_instance(tmp_path / 'correction')
+    finish(corr_root, 1, 'W', [], stage_intent='decision', files={'candidate.txt': 'v1'})
+    a2_corr = review(corr_root, step=2, source=1, parents=[1])
+    publish(corr_root, a2_corr, action='continue_w', request=copy.deepcopy(REQUEST),
+        science='One bounded check is needed before delivery.')
+    r3_corr = controller._route(corr_root, 2, 'A', handoff_state.read_sealed(corr_root, 2), a2_corr, None, 1)
+    w3_corr = c.build_job(corr_root, 3, r3_corr.role, list(r3_corr.parents), instruction=r3_corr.instruction,
+        evidence_return=r3_corr.evidence_return)
+    assert delivery_review.scope(w3_corr) == 'delivery_correction'
+    assert 'role_purpose_instruction' in w3_corr and 'delivery_review_state' in w3_corr
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError('must not regenerate frozen handoff/display on recovery')
+
+    monkeypatch.setattr(c, '_assessment_handoff', forbidden)
+    monkeypatch.setattr(c, '_assessment_reassessment', forbidden)
+    monkeypatch.setattr(c, '_parent_view', forbidden)
+    monkeypatch.setattr(c, '_science_view', forbidden)
+    monkeypatch.setattr(guidance, 'role_contract', forbidden)
+    monkeypatch.setattr(native, 'role_contract', forbidden)
+    monkeypatch.setattr(delivery_review, 'freeze_state', forbidden)
+
+    # Recovery validation, idempotent reload, and request rendering must all succeed.
+    reassess_base = c.settings(reassess_root)
+    reassess_head = accepted_budget.read(reassess_root)
+    reassess_policy = c.settings_for_job(reassess_root, a4, base=reassess_base, head=reassess_head)
+    work4 = c.workspace(reassess_root, 4)
+    c.load_validated_input_facts(reassess_root, work4, a4,
+        base=reassess_base, policy=reassess_policy, head=reassess_head)
+    assert c.build_job(reassess_root, 4, r4.role, list(r4.parents), instruction=r4.instruction,
+        evidence_return=r4.evidence_return) == a4
+    task4 = c.read(work4 / 'science-task.json')
+    for backend_name, transport in (('codex', 'developer'), ('protocol', 'prompt')):
+        prompt, instruction, schema = native.render_scientific_request(a4, task4, {},
+            backend_name=backend_name, instruction_transport=transport)
+        assert json.dumps(a4['role_purpose_instruction'], ensure_ascii=False) in (prompt + '\n' + instruction)
+        assert 'next_action' in schema['properties']
+
+    corr_base = c.settings(corr_root)
+    corr_head = accepted_budget.read(corr_root)
+    corr_policy = c.settings_for_job(corr_root, w3_corr, base=corr_base, head=corr_head)
+    work3_corr = c.workspace(corr_root, 3)
+    c.load_validated_input_facts(corr_root, work3_corr, w3_corr,
+        base=corr_base, policy=corr_policy, head=corr_head)
+    assert c.build_job(corr_root, 3, r3_corr.role, list(r3_corr.parents), instruction=r3_corr.instruction,
+        evidence_return=r3_corr.evidence_return) == w3_corr
+    task3_corr = c.read(work3_corr / 'science-task.json')
+    for backend_name, transport in (('codex', 'developer'), ('protocol', 'prompt')):
+        prompt, instruction, schema = native.render_scientific_request(w3_corr, task3_corr, {},
+            backend_name=backend_name, instruction_transport=transport)
+        assert json.dumps(w3_corr['role_purpose_instruction'], ensure_ascii=False) in (prompt + '\n' + instruction)
+        assert 'stage_intent' in schema['properties']
+
+    # Mutating a frozen prose excerpt in reassessment.previous_a (with matching science-task.json)
+    # still passes load_validated_input_facts without regenerating summaries.
+    mutated_a4 = copy.deepcopy(a4)
+    mutated_task4 = copy.deepcopy(task4)
+    mutated_a4['assessment_handoff']['reassessment']['previous_a']['summary'] = 'Edited frozen summary excerpt.'
+    mutated_task4['assessment_handoff']['reassessment']['previous_a']['summary'] = 'Edited frozen summary excerpt.'
+    c.write(work4 / 'science-task.json', mutated_task4)
+    c.load_validated_input_facts(reassess_root, work4, mutated_a4,
+        base=reassess_base, policy=reassess_policy, head=reassess_head)
+
+
+def test_frozen_delivery_review_state_gates_ui_routing_and_admission_consistently(tmp_path, monkeypatch):
+    # Case 1: resume_research_used >= max_resume_research on frozen delivery_review_state.
+    limit_root = instance(tmp_path / 'limit', strategy=3,
+        delivery_review_policy=dict(rework_enabled=True, max_resume_research=1))
+    chain(limit_root)
+    a3 = review(limit_root)
+    publish(limit_root, a3, action='resume_research', request=copy.deepcopy(REQUEST))
+    r4 = controller._route(limit_root, 3, 'A', handoff_state.read_sealed(limit_root, 3), a3, 1, 2)
+    c.build_job(limit_root, 4, 'W', list(r4.parents), instruction=r4.instruction)
+    finish(limit_root, 4, 'W', list(r4.parents), stage_intent='decision')
+    a5 = review(limit_root, step=5, source=4, parents=[1, 4])
+    assert a5['delivery_review_state']['resume_research_used'] == 1
+    assert a5['delivery_review_state']['max_resume_research'] == 1
+
+    # Case 2: seconds_remaining < rework_window_seconds on both delivery_review A and fresh rework W.
+    window_root = gated_instance(tmp_path / 'window')
+    chain(window_root)
+    a3_open = review(window_root)
+    publish(window_root, a3_open, action='resume_research', request=copy.deepcopy(REQUEST))
+    r4_open = controller._route(window_root, 3, 'A', handoff_state.read_sealed(window_root, 3), a3_open, 1, 2)
+    w4_rework = c.build_job(window_root, 4, 'W', list(r4_open.parents), instruction=r4_open.instruction)
+    assert w4_rework['delivery_review_state']['rework_window_seconds'] == 900.
+
+    window_a_root = gated_instance(tmp_path / 'window-a')
+    chain(window_a_root)
+    real_snapshot = budget._snapshot
+    monkeypatch.setattr(budget, '_snapshot', lambda *args, **kwargs:
+        dict(real_snapshot(*args, **kwargs), seconds_remaining=899., max_seconds=3600.))
+    a3_closed = review(window_a_root)
+    assert a3_closed['delivery_review_state']['window']['seconds_remaining'] == 899.
+    assert a3_closed['delivery_review_state']['window']['rework_seconds'] == 900.
+
+    # All downstream gates must rely solely on frozen delivery_review_state, never calling freeze_state.
+    monkeypatch.setattr(delivery_review, 'freeze_state',
+        lambda *args, **kwargs: pytest.fail('Gating must read frozen delivery_review_state, not freeze_state'))
+
+    # Rework count limit: rework_reason, schema/UI actions, and controller._route all refuse consistently.
+    assert delivery_review.rework_reason(a5) == 'delivery_review_rework_limit'
+    assert c.result_schema('A', **c.response_options(a5))['properties']['next_action']['enum'] == ['deliver', 'finish']
+    for action in ('resume_research', 'continue_w'):
+        with pytest.raises(ValueError, match='rework is closed'):
+            controller._route(limit_root, 5, 'A', dict(next_action=action), a5, 1, 4)
+
+    # Rework window exhausted: rework_reason, schema/UI actions, controller._route, and budget.node_admission
+    # all refuse consistently.
+    assert delivery_review.rework_reason(a3_closed) == 'delivery_review_rework_window'
+    assert c.result_schema('A', **c.response_options(a3_closed))['properties']['next_action']['enum'] == ['deliver', 'finish']
+    for action in ('resume_research', 'continue_w'):
+        with pytest.raises(ValueError, match='rework is closed'):
+            controller._route(window_a_root, 3, 'A', dict(next_action=action), a3_closed, 1, 2)
+
+    assert delivery_review.rework_reason(w4_rework, seconds_remaining=899.) == 'delivery_review_rework_window'
+    assert budget.node_admission(window_root, w4_rework) == 'delivery_review_rework_window'
+    with pytest.raises(budget.NodeBudgetUnavailable, match='delivery_review_rework_window'):
+        budget.accept_node(window_root, w4_rework)
+
+
+def test_frozen_task_recovery_negative_controls_still_fail_closed(tmp_path, monkeypatch):
+    # Prepare a real W1 -> A2 -> W3 -> A4 reassessment chain with a bound deliverable file.
+    root = gated_instance(tmp_path / 'controls')
+    finish(root, 1, 'W', [], stage_intent='decision', files={'candidate.bin': 'original-v1\n'})
+    a2 = review(root, step=2, source=1, parents=[1])
+    publish(root, a2, action='resume_research', request=copy.deepcopy(REQUEST))
+    r3 = controller._route(root, 2, 'A', handoff_state.read_sealed(root, 2), a2, None, 1)
+    w3 = c.build_job(root, 3, r3.role, list(r3.parents), instruction=r3.instruction,
+        evidence_return=r3.evidence_return)
+    finish(root, 3, 'W', list(r3.parents), stage_intent='decision', files={'candidate.bin': 'original-v2\n'})
+    r4 = controller._route(root, 3, 'W', handoff_state.read_sealed(root, 3), w3, None, 1)
+    a4 = c.build_job(root, 4, r4.role, list(r4.parents), instruction=r4.instruction,
+        evidence_return=r4.evidence_return)
+    base = c.settings(root)
+    head = accepted_budget.read(root)
+    policy = c.settings_for_job(root, a4, base=base, head=head)
+    work4 = c.workspace(root, 4)
+    task4_path = work4 / 'science-task.json'
+    orig_task4 = c.read(task4_path)
+    c.load_validated_input_facts(root, work4, a4, base=base, policy=policy, head=head)
+
+    # (b) Foreign/non-prefix step or wrong instance in direct_refs or assessment_handoff fails closed.
+    bad_step = copy.deepcopy(a4)
+    bad_step_task = copy.deepcopy(orig_task4)
+    bad_step['assessment_handoff']['reassessment']['previous_a']['step'] = 99
+    bad_step_task['assessment_handoff']['reassessment']['previous_a']['step'] = 99
+    c.write(task4_path, bad_step_task)
+    with pytest.raises(ValueError, match='Assessment sources changed'):
+        c.load_validated_input_facts(root, work4, bad_step, base=base, policy=policy, head=head)
+
+    bad_origin = copy.deepcopy(a4)
+    bad_origin_task = copy.deepcopy(orig_task4)
+    bad_origin['assessment_handoff']['reassessment']['previous_a']['original'] = (
+        'inputs/history/nodes/foreign-instance/002/science.json')
+    bad_origin_task['assessment_handoff']['reassessment']['previous_a']['original'] = (
+        'inputs/history/nodes/foreign-instance/002/science.json')
+    c.write(task4_path, bad_origin_task)
+    with pytest.raises(ValueError, match='Assessment sources changed'):
+        c.load_validated_input_facts(root, work4, bad_origin, base=base, policy=policy, head=head)
+
+    bad_role = copy.deepcopy(a4)
+    bad_role_task = copy.deepcopy(orig_task4)
+    w1_original = a4['assessment_handoff']['reassessment']['previous_a']['original'].replace('/002/', '/001/')
+    bad_role['assessment_handoff']['reassessment']['previous_a']['step'] = 1
+    bad_role['assessment_handoff']['reassessment']['previous_a']['original'] = w1_original
+    bad_role_task['assessment_handoff']['reassessment']['previous_a']['step'] = 1
+    bad_role_task['assessment_handoff']['reassessment']['previous_a']['original'] = w1_original
+    c.write(task4_path, bad_role_task)
+    with pytest.raises(ValueError, match='Assessment sources changed'):
+        c.load_validated_input_facts(root, work4, bad_role, base=base, policy=policy, head=head)
+
+    bad_parent = copy.deepcopy(a4)
+    bad_parent_task = copy.deepcopy(orig_task4)
+    bad_parent['direct_refs'] = [dict(path='inputs/parents/099/conclusion.json', size_bytes=1)]
+    bad_parent_task['parents'][0]['conclusion'] = 'inputs/parents/099/conclusion.json'
+    c.write(task4_path, bad_parent_task)
+    with pytest.raises(ValueError):
+        c.load_validated_input_facts(root, work4, bad_parent, base=base, policy=policy, head=head)
+
+    c.write(task4_path, orig_task4)
+
+    # (c) Mutate frozen delivery_review_state / execution config, and revoke budget launch admission.
+    bad_policy_state = copy.deepcopy(a4)
+    bad_policy_state['delivery_review_state']['max_resume_research'] += 1
+    with pytest.raises(ValueError, match='parent lineage or policy'):
+        c.load_validated_input_facts(root, work4, bad_policy_state, base=base, policy=policy, head=head)
+
+    bad_exec = copy.deepcopy(a4)
+    bad_exec['experiment_mode'] = 'local' if a4.get('experiment_mode') != 'local' else 'external'
+    with pytest.raises(ValueError, match='experiment mode'):
+        c.load_validated_input_facts(root, work4, bad_exec, base=base, policy=policy, head=head)
+
+    bad_cfg = copy.deepcopy(a4)
+    bad_cfg['execution_config_record'] = dict(executor='forged')
+    with pytest.raises(ValueError, match='execution selection'):
+        c.load_validated_input_facts(root, work4, bad_cfg, base=base, policy=policy, head=head)
+
+    revoked_root = gated_instance(tmp_path / 'revoked')
+    chain(revoked_root)
+    a3_rev = review(revoked_root)
+    publish(revoked_root, a3_rev, action='resume_research', request=copy.deepcopy(REQUEST))
+    r4_rev = controller._route(revoked_root, 3, 'A', handoff_state.read_sealed(revoked_root, 3), a3_rev, 1, 2)
+    w4_rev = c.build_job(revoked_root, 4, 'W', list(r4_rev.parents), instruction=r4_rev.instruction)
+    real_snapshot = budget._snapshot
+    with monkeypatch.context() as mp:
+        mp.setattr(budget, '_snapshot', lambda *args, **kwargs:
+            dict(real_snapshot(*args, **kwargs), seconds_remaining=0.))
+        assert budget.node_admission(revoked_root, w4_rev) == 'delivery_review_rework_window'
+        with pytest.raises(budget.NodeBudgetUnavailable, match='delivery_review_rework_window'):
+            budget.accept_node(revoked_root, w4_rev)
+
+    # (a) Replace a bound candidate original file with different bytes/size -> fail closed.
+    artifact = c.workspace(root, 3) / 'artifacts/candidate.bin'
+    assert any(row['path'] == 'inputs/parents/003/artifacts/candidate.bin' for row in a4['direct_materials'])
+    artifact.chmod(0o600)
+    artifact.write_bytes(b'replaced-candidate-bytes-with-different-length!\n')
+    with pytest.raises(ValueError):
+        c.load_validated_input_facts(root, work4, a4, base=base, policy=policy, head=head)

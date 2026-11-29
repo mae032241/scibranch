@@ -435,7 +435,7 @@ def result_schema(role: str,protocol=CURRENT,comparison=False,*,formal_review=Fa
 def response_instructions(job):
     """The current fixed output instructions shown in the scientific task."""
     fields=dict(implementation_reuse=implementation_guidance(job))
-    contract=job.get('role_purpose_instruction',guidance.role_contract(job))
+    contract=job['role_purpose_instruction'] if 'role_purpose_instruction' in job else guidance.role_contract(job)
     if contract:fields['role_contract']=contract
     if job.get('formal_review'):
         fields['final_response']=list(result_schema(job['role'],job['handoff_protocol'],
@@ -1933,7 +1933,7 @@ def _science_view(job, root, *, parent_sources, policy, qualified_materials, exe
     if job.get('formal_review'):
         view = dict(formal_review.public(root,job), **user_guidance.public(job))
         view['review'] = {key: value for key, value in view['review'].items() if key != 'instruction'}
-        view['role_contract']=job.get('role_purpose_instruction',guidance.role_contract(job))
+        view['role_contract']=job['role_purpose_instruction'] if 'role_purpose_instruction' in job else guidance.role_contract(job)
         return view
     protocol = job['handoff_protocol']
     question = job['instruction']
@@ -3151,7 +3151,8 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
         if source.stat().st_size!=original['size_bytes']:raise ValueError('Direct producer original changed')
         job['direct_refs'].append(dict(path=original['path'],
             size_bytes=target.stat().st_size if target.exists() else original['size_bytes']))
-        parent_views[parent]=dict(facts=facts,member=parent_members[parent],public=public)
+        if retained is None:
+            parent_views[parent]=dict(facts=facts,member=parent_members[parent],public=public)
     job['implementation_options'] = options[:16]
     job['implementation_options_omitted_count'] = retained.get('implementation_options_omitted_count',0) if retained is not None else max(0, len(options) - 16)
     if review_binding is None and retained is None:
@@ -3272,7 +3273,7 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
         if statements:
             job['user_guidance'] = statements
         for path, value in ((root / 'jobs' / f'{step:03d}.json', job_record(job)),
-                            (work / 'science-task.json', read(regular(work / 'science-task.json')) if retained is not None else _science_view(job,root,parent_sources=parent_views,policy=policy,qualified_materials=authority_facts['qualified_materials'],execution_fact_view=job['history'].get('execution_facts'))),
+                            (work / 'science-task.json', _validate_task_view(root, work, job) if retained is not None else _science_view(job,root,parent_sources=parent_views,policy=policy,qualified_materials=authority_facts['qualified_materials'],execution_fact_view=job['history'].get('execution_facts'))),
                             (host_record(work) / 'science-result.schema.json', read(regular(host_record(work) / 'science-result.schema.json')) if retained is not None else result_schema(role, protocol, 'selection' in job,**response_options(job)))):
             if path.exists():
                 if read(regular(path)) != value:
@@ -3732,11 +3733,109 @@ def _validate_task_view(root, work, job):
     """Check frozen scientific input bindings, not a later prompt generator."""
     view=read(regular(work/'science-task.json'))
     if job.get('formal_review'):
-        if view!=science_view(job,root):raise ValueError('Frozen formal review task changed')
+        from . import formal_review, user_guidance
+        expected_guidance=user_guidance.public(job)
+        review=view.get('review') if isinstance(view,dict) else None
+        if (not isinstance(view,dict) or view.get('role')!=job['role']
+                or view.get('question')!=job['instruction']
+                or view.get('global_inputs')!=[row['path'] for row in job['global_materials']]
+                or view.get('final_response')!=list(formal_review.schema()['properties'])
+                or view.get('outputs')!='artifacts/'
+                or 'public_root' in view
+                or not isinstance(review,dict) or 'instruction' in review
+                or ('role_purpose_instruction' in job and view.get('role_contract')!=job['role_purpose_instruction'])
+                or ('user_guidance' in view)!=('user_guidance' in expected_guidance)
+                or view.get('user_guidance')!=expected_guidance.get('user_guidance')):
+            raise ValueError('Frozen formal review task changed')
+        direct_paths=[row['path'] for row in job['direct_materials']]
+        selected=job.get('selected_inputs',[])
+        expected_subject=(selected[0]['material']['path'] if len(selected)==1
+            else direct_paths[0] if direct_paths else None)
+        if expected_subject is None or review.get('subject')!=expected_subject or expected_subject not in direct_paths:
+            raise ValueError('Frozen formal review task changed')
+        compiled=None
+        expected_impl=None
+        if 'inputs/review/scientific-implementation.json' in direct_paths:
+            expected_impl='inputs/review/scientific-implementation.json'
+        else:
+            compiled=formal_review.selected_compiler(root,job['formal_review'],controls_only=True)
+            if compiled is not None and 'code_version' in compiled[1]:
+                expected_impl='inputs/review/scientific-implementation.json'
+        if expected_impl is not None:
+            expected_inputs=[path for path in direct_paths if path!=expected_subject and path!=expected_impl]
+            if (review.get('scientific_implementation')!=expected_impl
+                    or review.get('scientific_inputs')!=expected_inputs):
+                raise ValueError('Frozen formal review task changed')
+        elif ('scientific_implementation' in review or 'scientific_inputs' in review
+                or compiled is None and direct_paths!=[expected_subject]):
+            raise ValueError('Frozen formal review task changed')
         return view
     from . import shared_input_views
     shared_input_views.validate_task_from_facts(job,view)
     return view
+
+
+def _validate_assessment_handoff(root, job, *, base, head, sources, members):
+    """Validate frozen assessment handoff bindings without regenerating summaries."""
+    handoff = job['assessment_handoff']
+    if not isinstance(handoff, dict) or set(handoff) - {'current_w', 'current_h', 'previous_a', 'reassessment'}:
+        raise ValueError('Assessment sources changed their exact W/H decision lineage')
+    direct_refs = {ref['path'] for ref in job['direct_refs']}
+    for key in ('current_w', 'current_h'):
+        if key in handoff and (not isinstance(handoff[key], str) or handoff[key] not in direct_refs):
+            raise ValueError('Assessment sources changed their exact W/H decision lineage')
+    from . import accepted_prefix
+    prefix = accepted_prefix.for_job(job)
+    if 'previous_a' in handoff:
+        prior = handoff['previous_a']
+        if not isinstance(prior, dict) or type(prior.get('step')) is not int or not 0 < prior['step'] < job['step']:
+            raise ValueError('Assessment sources changed their exact W/H decision lineage')
+        step = prior['step']
+        if step not in members:
+            members[step] = accepted_prefix.member(root, prefix, step)
+        _load_parent_source(root, step, base=base, head=head, sources=sources, members=members, prefix=prefix)
+        if sources[step]['job']['role'] != 'A':
+            raise ValueError('Assessment sources changed their exact W/H decision lineage')
+        if prior.get('original') != f'inputs/context/{step:03d}/scientific-original.json':
+            raise ValueError('Assessment sources changed their exact W/H decision lineage')
+        original = _assessment_original(handoff, sources=sources)
+        if original is not None and [row for row in job['history']['inputs'] if row['path'] == original['path']] != [original]:
+            raise ValueError('Assessment original differs from its exact producer')
+        materials = prior.get('materials')
+        if not isinstance(materials, list) or any(not isinstance(item, str) for item in materials):
+            raise ValueError('Assessment sources changed their exact W/H decision lineage')
+        if not set(materials) <= {row['path'] for row in job['direct_materials']}:
+            raise ValueError('Assessment materials are absent from its exact inputs')
+    if 'reassessment' in handoff:
+        reassess = handoff['reassessment']
+        if not isinstance(reassess, dict) or not isinstance(reassess.get('previous_a'), dict):
+            raise ValueError('Assessment sources changed their exact W/H decision lineage')
+        prev = reassess['previous_a']
+        step = prev.get('step')
+        if type(step) is not int or not 0 < step < job['step']:
+            raise ValueError('Assessment sources changed their exact W/H decision lineage')
+        if step not in members:
+            members[step] = accepted_prefix.member(root, prefix, step)
+        _load_parent_source(root, step, base=base, head=head, sources=sources, members=members, prefix=prefix)
+        if sources[step]['job']['role'] != 'A':
+            raise ValueError('Assessment sources changed their exact W/H decision lineage')
+        expected_original = 'inputs/history/' + str(Path(members[step]['navigation']['path']).parent) + '/science.json'
+        if prev.get('original') != expected_original:
+            raise ValueError('Assessment sources changed their exact W/H decision lineage')
+        if 'prior_assessments' in reassess:
+            rows = reassess['prior_assessments']
+            if not isinstance(rows, list):
+                raise ValueError('Assessment sources changed their exact W/H decision lineage')
+            for row in rows:
+                if not isinstance(row, dict) or type(row.get('step')) is not int or not 0 < row['step'] < job['step']:
+                    raise ValueError('Assessment sources changed their exact W/H decision lineage')
+                prior_step = row['step']
+                if prior_step not in members:
+                    members[prior_step] = accepted_prefix.member(root, prefix, prior_step)
+                member = members[prior_step]
+                expected_prior = 'inputs/history/' + str(Path(member['navigation']['path']).parent) + '/science.json'
+                if row.get('original') != expected_prior:
+                    raise ValueError('Assessment sources changed their exact W/H decision lineage')
 
 
 def _validate_inputs(root, work, job, *, _policy=None, _sources=None):
@@ -3893,15 +3992,7 @@ def load_validated_input_facts(root,work,job,*,base,policy,head,sources=None):
     from . import history
     history.validate(root, work, job['history'])
     if 'assessment_handoff' in job:
-        handoff=_load_assessment_handoff(root,job,base=base,head=head,sources=sources,members=members,policy=policy)
-        if job['assessment_handoff'] != handoff:
-            raise ValueError('Assessment sources changed their exact W/H decision lineage')
-        original = _assessment_original(job['assessment_handoff'],sources=sources)
-        if original is not None and [row for row in job['history']['inputs'] if row['path'] == original['path']] != [original]:
-            raise ValueError('Assessment original differs from its exact producer')
-        prior = job['assessment_handoff'].get('previous_a')
-        if prior is not None and not set(prior['materials']) <= {row['path'] for row in job['direct_materials']}:
-            raise ValueError('Assessment materials are absent from its exact inputs')
+        _validate_assessment_handoff(root, job, base=base, head=head, sources=sources, members=members)
     expected = []
     previous = f'inputs/parents/{job["step"] - 1:03d}/conclusion.json'
     if job.get('formal_review'):

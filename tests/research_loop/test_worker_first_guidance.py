@@ -79,7 +79,7 @@ def test_real_same_session_intents_render_only_continuation_deltas(kind,context_
 
 
 @pytest.mark.parametrize('repair',[None,'work_repair','output_repair'])
-@pytest.mark.parametrize('thread',['ordinary','retained','author','retained_author'])
+@pytest.mark.parametrize('thread',['ordinary','author','retained_author'])
 def test_codex_developer_repairs_repeat_fields_on_validated_same_thread(repair,thread):
     from scidiscovery.research_loop import native
     job=dict(role='W',step=1)
@@ -87,13 +87,7 @@ def test_codex_developer_repairs_repeat_fields_on_validated_same_thread(repair,t
     intent=dict(context_mode='same_session',session=dict(thread_id='original-session'))
     if repair:intent[repair]=dict(code='retained_gap',diagnostic='Repair only this retained gap.')
     author=dict(facts='work/author-facts.json',limits={}) if 'author' in thread else None
-    retained=None
-    if thread=='retained':
-        schema=c.result_schema('W',**c.response_options(job))
-        retained=(native.ROLE_INSTRUCTIONS['W']+'\nCurrent response rules; scope binds: '
-            +json.dumps(task,ensure_ascii=False,separators=(',',':'))
-            +backends.renderer('codex').response_guidance(schema))
-    elif thread=='retained_author':retained=native.AUTHOR_THREAD_INSTRUCTION
+    retained=native.AUTHOR_THREAD_INSTRUCTION if thread=='retained_author' else None
     prompt,instruction,schema=native.render_scientific_request(job,task,intent,
         backend_name='codex',instruction_transport='developer',author=author,
         retained_instruction=retained,requester_job=job,resume_session_accepted=True,

@@ -135,26 +135,3 @@ def test_direct_brief_omits_only_a_whole_repeated_parent_summary(monkeypatch,rol
 def test_worker_guidance_explains_how_to_edit_a_sealed_source_copy():
     text=guidance.ADVISORY_WORKER_FIRST['W']
     assert 'cp --no-preserve=mode' in text and 'chmod u+w on the working copy' in text
-
-
-def test_legacy_developer_bytes_are_reused_only_with_the_same_rules_and_required_fields():
-    import json
-    job,task=task_values()
-    job.update(role='W',step=1,native_role_instruction='Retained W role',research_strategy_version=3)
-    task.update(c.response_instructions(job))
-    rules=c.response_instructions(job)
-    legacy=(job['native_role_instruction']+'\nCurrent response rules; scope binds: '
-        +json.dumps(rules,ensure_ascii=False,separators=(',',':'))
-        +'\nRequired: summary/scientific_result:text; limitations:text[]; stage_intent:continue|handoff|revise_h|review|decision')
-    intent=dict(context_mode='same_context',output_repair=dict(code='layout',diagnostic='Correct the response.'))
-    def render(**updates):
-        return native.render_scientific_request(dict(job,**updates),task,intent,
-            backend_name='codex',instruction_transport='developer',retained_instruction=legacy)
-    prompt,instruction,_=render()
-    assert instruction==legacy and native.OUTPUT_REPAIR_INSTRUCTION in prompt
-    assert render(step=3)[1]!=legacy
-    prompt,instruction,schema=render(optional_worker_summary=True)
-    assert instruction!=legacy
-    assert 'summary' not in schema['required']
-    assert 'Required: scientific_result:text; limitations:text[]; stage_intent:' in prompt
-    assert 'Optional: summary:text' in prompt

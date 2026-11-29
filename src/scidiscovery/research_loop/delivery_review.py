@@ -117,7 +117,7 @@ def validate_state(job):
 
 
 def validate_state_parent(job, *, sources, selected):
-    """Replay the immutable counter, never resample the historical clock."""
+    """Validate immutable frozen delivery review state against policy without re-deriving lineage."""
     state = validate_state(job)
     if state is None:
         if selected is not None and selected.get('rework_enabled') is True:
@@ -125,11 +125,15 @@ def validate_state_parent(job, *, sources, selected):
         return  # Older and explicitly disabled policies keep their contract.
     if selected is None or selected.get('rework_enabled') is not True:
         raise ValueError('Delivery review state requires its original policy')
-    window = state.get('window', {})
-    expected = freeze_state(job, sources=sources, selected=selected,
-        limits=dict(max_seconds=window.get('total_seconds'), seconds_remaining=window.get('seconds_remaining')))
-    if state != expected:
+    expected_policy = policy(selected)
+    if state['max_resume_research'] != expected_policy['max_resume_research']:
         raise ValueError('Delivery review state changed its exact parent lineage or policy')
+    if scope(job) == 'delivery_review':
+        window = state['window']
+        expected_rework = max(expected_policy['min_rework_seconds'],
+            0. if window['total_seconds'] is None else expected_policy['rework_fraction'] * window['total_seconds'])
+        if window['rework_seconds'] != expected_rework:
+            raise ValueError('Delivery review state changed its exact parent lineage or policy')
 
 
 def rework_reason(job, *, seconds_remaining=None):

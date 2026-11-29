@@ -280,28 +280,6 @@ class _OperatorInterrupt(RuntimeError):
     pass
 
 
-def _legacy_thread_instruction(text, role, rules, delta, schema):
-    """Recognize only a compatible old same-job rule block and field menu."""
-    if not isinstance(text,str) or not text.startswith(role+'\n'):return False
-    body,separator,menu=text[len(role)+1:].rpartition('\nRequired: ')
-    if not separator:return False
-    full='Current response rules; scope binds: '+json.dumps(rules,ensure_ascii=False,separators=(',',':'))
-    if body not in (full,delta):return False
-    # Older menus grouped text fields with slashes. Match every field, type
-    # and action against the current schema before reusing those exact bytes.
-    menu_lines=menu.splitlines()
-    if not menu_lines:return False
-    expected_lines=backends.Codex.response_guidance(schema).splitlines()
-    if len(expected_lines)<2 or menu_lines[1:]!=expected_lines[2:]:return False
-    expanded=[]
-    for field in menu_lines[0].split('; '):
-        names,colon,shape=field.partition(':')
-        if not colon:return False
-        expanded.extend(name+':'+shape for name in names.split('/'))
-    required=expected_lines[1].removeprefix('Required: ')
-    return sorted(expanded)==sorted(required.split('; '))
-
-
 def _thread_instruction(base):
     """The Codex developer text: one fixed prefix per role thread, never per turn."""
     return base+'\n'+CODEX_TURN_SCOPE+'\n'+REQUEST_CONVENTIONS
@@ -599,7 +577,7 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
     schema=c.result_schema(job['role'],job.get('handoff_protocol',c.HANDOFF_PROTOCOL),
         'selection' in job,**c.response_options(job,author_closeout=bool(author)))
     from .guidance import role_instruction
-    instruction=job.get('native_role_instruction',role_instruction(job))
+    instruction=job['native_role_instruction'] if 'native_role_instruction' in job else role_instruction(job)
     codex_thread=backend_name=='codex' and instruction_transport=='developer'
     author_base=False
     if author:
@@ -608,7 +586,7 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
         if not (codex_thread and same_context):instruction=AUTHOR_INSTRUCTION;author_base=True
     if formal:
         instruction=task['review_instruction']
-        contract=job.get('role_purpose_instruction',role_contract(job))
+        contract=job['role_purpose_instruction'] if 'role_purpose_instruction' in job else role_contract(job)
         if task.get('role_contract')!=contract:instruction+='\n'+contract
         if codex_thread:instruction+='\n'+CODEX_TURN_SCOPE
         prompt=('Read science-task.json and exact reviewed inputs. Assess evidence independently before requester explanations. '
@@ -647,10 +625,8 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             return text
         full_rules_rendered=not additions and replacements==rules
         menu=backends.renderer(backend_name).response_guidance(schema)
-        retained=(codex_thread and same_context and not continuation and (
-            author and retained_instruction==AUTHOR_THREAD_INSTRUCTION
-            or not author and _legacy_thread_instruction(retained_instruction,instruction,rules,
-                rule_text(replacements,additions),schema)))
+        retained=bool(codex_thread and same_context and not continuation
+            and author and retained_instruction==AUTHOR_THREAD_INSTRUCTION)
         # Rules fixed for this whole thread go to the developer text: all rules
         # of a non-W task (its thread never changes task), and only the
         # role-wide memory rule of W, whose thread may change node or scope.
