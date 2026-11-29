@@ -352,6 +352,38 @@ def test_cov_invalid_parent_plan_does_not_commit_deferred_research_revision(tmp_
     assert sorted(records.glob('calls/*/accepted.json')) == []
     assert not (runs / 'backend-calls.jsonl').exists()
 
+    from scidiscovery.research_loop import worker_research
+
+    frozen = json.loads(config.read_text())
+    retire_file = tmp_path / 'retire-base.json'
+    retire_file.write_text(json.dumps(dict(
+        declarations=[
+            dict(action='retire', mechanism_ref='w002.base'),
+            dict(action='declare', mechanism_ref='w002.next', question='Replacement?'),
+        ],
+        mechanism_ref='w002.next',
+        experiment_question=dict(question='Does replacement improve score?', change_criterion='Switch if improved.'),
+    )))
+    rc = experiments.main([
+        '--config', str(config),
+        'run',
+        '--research', str(retire_file),
+        '--script', str(script),
+        '--parent-plan', 'absent-candidate',
+    ])
+    assert rc == 2
+    reply = json.loads(capsys.readouterr().out)
+    assert reply['status'] == 'unresolved'
+    assert 'parent_plan_unresolved' in reply['note']
+    assert research_path.read_bytes() == before_bytes
+    assert not (records / 'research/000002.json').exists()
+    state = worker_research.load(frozen)
+    assert state['revision'] == 1
+    assert state['mechanisms']['w002.base']['status'] == 'active'
+    assert 'w002.next' not in state['mechanisms']
+    assert sorted(records.glob('calls/*/accepted.json')) == []
+    assert not (runs / 'backend-calls.jsonl').exists()
+
 
 def test_cov_valid_parent_plan_reads_parent_lineage_once(wrapper, monkeypatch, capsys):
     from scidiscovery.research_loop import worker_execution_bridge as bridge

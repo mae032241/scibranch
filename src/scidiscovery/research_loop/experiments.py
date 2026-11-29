@@ -500,8 +500,9 @@ def _adapter(config, path, *, host_services=None):
     if not isinstance(contribution, RuntimePluginContribution) or binding not in contribution.execution_adapters:
         raise UnsupportedExecution('Registered execution binding unavailable')
     adapter = contribution.execution_adapters[binding]
-    if any(not callable(getattr(adapter,name,None)) for name in MANAGED_METHODS):
-        raise UnsupportedExecution('Implementation does not provide the managed execution interface')
+    missing = [name for name in MANAGED_METHODS if not callable(getattr(adapter, name, None))]
+    if missing:
+        raise UnsupportedExecution(f'Implementation does not provide the managed execution interface (missing: {", ".join(missing)})')
     if services is not None:
         gates=[item for item in adapter.capabilities() if item.key==HOST_EXECUTION_GATE_KEY]
         if (len(gates)!=1 or gates[0].schema_id!=HOST_EXECUTION_GATE_SCHEMA
@@ -2535,13 +2536,6 @@ def _original_dispatch_state(config, payload, *, parent=None, new=False, change=
             raise CommandOptionsError('--timeout-seconds requires a positive integer.')
         if not _supports_execution_timeout(adapter):
             raise CommandOptionsError('Selected executor does not support --timeout-seconds; read exp capabilities.')
-    if command_options is not None:
-        signature = inspect.signature(adapter.acceptance_metadata)
-        signature.bind(payload, parent=parent, new=new, change=change)
-        try:
-            signature.bind(payload, parent=parent, new=new, change=change, command_options=command_options)
-        except TypeError as error:
-            raise CommandOptionsError('Selected executor does not support --experiment-dir or script arguments; read its public capabilities and use the declared invocation') from error
     capabilities = lifecycle_capabilities(adapter)
     if not capabilities.atomic_admission:
         raise UnsupportedExecution('Implementation does not support managed admission')
@@ -2578,16 +2572,8 @@ def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, cl
     from .local_experiments import LocalExecution
     local_preparation=(type(adapter) is LocalExecution
         and config['execution_interface']['executor']=='local_execution:command')
-    validate_request=getattr(adapter,'validate_request',None)
-    preflight=None
-    if callable(validate_request):
-        preflight=validate_request(parent=parent,new=new,change=change,command_options=command_options,
-            frozen_code=selection is not None,project=(client_facts.get('job') or {}).get('project'))
-    elif command_options is not None and not local_preparation:
-        parameters=inspect.signature(adapter.acceptance_metadata).parameters
-        if ('command_options' not in parameters
-                and not any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values())):
-            raise UnsupportedExecution('Selected executor does not support local command options')
+    preflight=adapter.validate_request(parent=parent,new=new,change=change,command_options=command_options,
+        frozen_code=selection is not None,project=(client_facts.get('job') or {}).get('project'))
     preflight_review={}
     try:binding=records.preflight(expected_calls=expected_calls,mechanism=mechanism,review_facts=preflight_review,
         defer_declaration=True)
@@ -2615,7 +2601,7 @@ def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, cl
     options = dict(command_options=command_options) if command_options is not None else {}
     # Legacy direct Local input selection is host-owned and effect-free. New W
     # code reaches every adapter through its exact Git export first.
-    local_metadata=(_local_metadata(adapter,descriptor,parent=parent,new=new,change=change,**options)
+    local_metadata=(_local_metadata(adapter,descriptor,parent=parent,new=new,change=change,preflight=preflight,**options)
         if local_preparation and selection is None else None)
     code_version=None;preparation_started=False;published=False
     try:
@@ -2635,25 +2621,18 @@ def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, cl
                 raise CommandOptionsError('Selected code could not be fixed before preparation; check the dedicated code scope, supported file types and capture limits.') from error
             if local_preparation:
                 if (command_options or {}).get('experiment_directory') is not None:
-                    adapter.prepare_runtime_directory(command_options['experiment_directory'],logical)
+                    adapter.prepare_runtime_directory(command_options['experiment_directory'],logical,client_facts=client_facts)
                 local_metadata=_local_metadata(adapter,descriptor,parent=parent,new=new,change=change,
                     command_options=dict(command_options or {},source_script=str(logical)),
-                    _code_version=dict(code_version),client_facts=client_facts)
+                    _code_version=dict(code_version),client_facts=client_facts,preflight=preflight)
         if not local_preparation:
             records.commit_pending_declaration(context=operation_context)
         preparation_started=True
         prepared = adapter.prepare(descriptor, preparation_profile='research_loop.v1', exchange_directory=records.root)
-        try:
-            if local_preparation:
-                metadata=local_metadata
-            else:
-                metadata_options=dict(options)
-                if 'preflight' in inspect.signature(adapter.acceptance_metadata).parameters:
-                    metadata_options['preflight']=preflight
-                metadata=adapter.acceptance_metadata(prepared,parent=parent,new=new,change=change,**metadata_options)
-        except TypeError as error:
-            if options:raise UnsupportedExecution('Selected executor does not support local command options') from error
-            raise
+        if local_preparation:
+            metadata=local_metadata
+        else:
+            metadata=adapter.acceptance_metadata(prepared,parent=parent,new=new,change=change,preflight=preflight,**options)
         metadata=dict(metadata)
         if 'execution_research_deadline' in metadata:
             raise IntegrityError('Adapters cannot supply host-owned research execution deadlines')

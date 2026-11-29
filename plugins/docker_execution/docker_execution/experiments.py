@@ -110,8 +110,9 @@ class DockerExecution:
                 raise e.CallerError(str(error)) from error
         return options
 
-    def acceptance_metadata(self, payload, *, parent=None, new=False, change=None, command_options=None):
-        options = self.validate_request(parent=parent, new=new, change=change, command_options=command_options)
+    def acceptance_metadata(self, payload, *, parent=None, new=False, change=None, command_options=None, preflight=None):
+        options = preflight if preflight is not None else self.validate_request(
+            parent=parent, new=new, change=change, command_options=command_options)
         arguments = options.get("arguments", [])
         metadata = dict(parent=dict(status="unknown", candidate_id=None, source="none"),
             change_intent=None, arguments=list(arguments), config_record=self.config,

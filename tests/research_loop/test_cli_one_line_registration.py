@@ -629,9 +629,8 @@ def test_post_hoc_exp_register_promotes_retained_output_without_rerunning(
     assert src['candidate_id'] == reg_out['candidate_id']
 
 
-@pytest.mark.parametrize('worker_view_version',[None,1])
 def test_registration_public_receipt_keeps_exact_reference_on_repeat(
-        tmp_path,monkeypatch,capsys,execution_registry,trusted_local_launch,worker_view_version):
+        tmp_path,monkeypatch,capsys,execution_registry,trusted_local_launch):
     from scidiscovery.research_loop import experiment_client
     work,config,config_path=_w_config(tmp_path)
     script=work/'code/train.py'
@@ -643,9 +642,9 @@ def test_registration_public_receipt_keeps_exact_reference_on_repeat(
     call_id=json.loads(capsys.readouterr().out)['call_id']
     completed=Path(config['record_dir'])/'calls'/call_id/'completed.json'
     original=completed.read_bytes()
-    c.write(tmp_path/'jobs/001.json',dict(worker_view_version=worker_view_version))
+    c.write(tmp_path/'jobs/001.json',dict(step=1,role='W'))
     # Isolate public projection from lifecycle admission, using the completed
-    # call originals produced above and a frozen Worker-view marker on disk.
+    # call originals produced above.
     monkeypatch.setattr(e,'_require_new_execution',lambda *args,**kwargs:None)
     monkeypatch.setattr(e.instance_owner,'configuration_root',lambda config:tmp_path)
     monkeypatch.setattr(experiment_client,'root_for_configuration',lambda config,**kwargs:tmp_path)
@@ -653,8 +652,7 @@ def test_registration_public_receipt_keeps_exact_reference_on_repeat(
     first=publish(config,call_id='C001',artifact='artifacts/model.bin',label='Baseline')
     repeated=publish(config,call_id=call_id,artifact='artifacts/model.bin')
     reference='W001-C001/artifacts/model.bin'
-    expected=reference if worker_view_version==1 else f'local-001-{call_id}-001'
-    assert first['candidate_id']==repeated['candidate_id']==expected
+    assert first['candidate_id']==repeated['candidate_id']==reference
     assert first['reference']==repeated['reference']==reference
     assert dict(first,already_registered=True)==repeated
     assert completed.read_bytes()==original

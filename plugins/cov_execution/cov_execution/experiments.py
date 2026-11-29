@@ -81,7 +81,7 @@ class CovExecution(LocalExecution):
 
     def validate_request(self,*,parent=None,new=False,change=None,command_options=None,frozen_code=False,project=None):
         if command_options is not None:
-            raise e.UnsupportedExecution('Selected executor does not support local command options')
+            raise e.CommandOptionsError('Selected executor does not support --experiment-dir or script arguments; read its public capabilities and use the declared invocation')
         channel=self.config.get('receipt_channel')
         if self.config.get('worker_view_version')==1 and channel!='public_runner_main':
             raise e.UnsupportedExecution('Retained receipt channel has no qualified scientific execution namespace')

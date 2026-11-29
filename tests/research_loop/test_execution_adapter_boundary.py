@@ -161,3 +161,279 @@ def test_cov_prepare_defaults_produce_a_readable_observer(tmp_path,execution_reg
     conflicting['execution_config']=dict(options['execution_config'],configuration=dict(options['execution_config']['configuration'],
         runs_root=str(tmp_path/'conflict/runs')))
     with pytest.raises(ValueError,match='conflicts'):research_config.normalize(conflicting)
+
+
+def test_load_rejects_registered_plugin_missing_validate_request(tmp_path, monkeypatch):
+    from scidiscovery.operations.execution import ExecutionInterfaceRegistration
+    from scidiscovery.operations.runtime_plugins import RuntimePluginContribution, RuntimePluginFactory
+
+    class CompleteAdapter(DifferentExternalIdentity):
+        pass
+
+    class IncompleteAdapter(DifferentExternalIdentity):
+        validate_request = None
+
+    complete = ExecutionInterfaceRegistration('incomplete_fixture', '1', RuntimePluginFactory(
+        lambda context: RuntimePluginContribution(
+            execution_adapters={'fixture': CompleteAdapter(json.loads(context.config_bytes))})))
+    incomplete = ExecutionInterfaceRegistration('incomplete_fixture', '1', RuntimePluginFactory(
+        lambda context: RuntimePluginContribution(
+            execution_adapters={'fixture': IncompleteAdapter(json.loads(context.config_bytes))})))
+
+    config_path = tmp_path / 'config.json'
+    base = dict(record_dir=str(tmp_path / 'records'), scope=scope(), admission=dict(version=1, mode='hard'))
+    monkeypatch.setattr(e, 'registration', lambda executor: (complete, 'fixture'))
+    frozen = e.freeze(base, 'incomplete_fixture:fixture', path=config_path)
+
+    monkeypatch.setattr(e, 'registration', lambda executor: (incomplete, 'fixture'))
+    with pytest.raises(e.UnsupportedExecution, match=r'Implementation does not provide the managed execution interface.*validate_request'):
+        e.freeze(base, 'incomplete_fixture:fixture', path=config_path)
+    with pytest.raises(e.UnsupportedExecution, match=r'Implementation does not provide the managed execution interface.*validate_request'):
+        e.load(frozen, path=config_path)
+
+
+@pytest.mark.parametrize('dir_kind', ['nonexistent', 'script_outside', 'contains_records'])
+def test_local_invalid_experiment_dir_with_retiring_research_preserves_state(
+        tmp_path, execution_registry, monkeypatch, capsys, dir_kind):
+    import sys
+    from scidiscovery.research_loop import worker_research
+    from scidiscovery.research_loop.local_experiments import LocalExecution
+
+    records = tmp_path / 'records'
+    config_path = tmp_path / 'config.json'
+    config = e.freeze(dict(
+        admission=dict(version=1, mode='hard'),
+        record_dir=str(records),
+        scope=dict(
+            handoff_protocol=protocol.CURRENT,
+            step=2,
+            role='W',
+            job_ref=dict(path=str(tmp_path / 'jobs/002.json')),
+            execution_key=dict(path=str(tmp_path / 'jobs/002.json')),
+            mechanism_ref=None,
+        ),
+        run_argv=[sys.executable],
+        max_seconds=10,
+        worker_research_enabled=True,
+        worker_research_goal_id='goal-local-preflight',
+        worker_research_seed=[],
+    ), 'local_execution:command', path=config_path)
+    config_path.write_text(json.dumps(config), encoding='utf-8')
+
+    assert e.main(['--config', str(config_path), 'research-declare', '--declare', 'base', '--question', 'Base?']) == 0
+    declared = json.loads(capsys.readouterr().out)
+    assert declared['research']['revision'] == 1
+    research_path = records / 'research.json'
+    before_bytes = research_path.read_bytes()
+
+    script_dir = tmp_path / 'exp'
+    script_dir.mkdir()
+    script = script_dir / 'run.py'
+    script.write_text('print("ok")\n', encoding='utf-8')
+    research_file = tmp_path / 'retire-base.json'
+    research_file.write_text(json.dumps(dict(
+        declarations=[
+            dict(action='retire', mechanism_ref='w002.base'),
+            dict(action='declare', mechanism_ref='w002.next', question='Follow-up?'),
+        ],
+        mechanism_ref='w002.next',
+        experiment_question=dict(question='Does follow-up work?', change_criterion='Switch if improved.'),
+    )), encoding='utf-8')
+
+    if dir_kind == 'nonexistent':
+        bad_dir = tmp_path / 'missing-dir'
+    elif dir_kind == 'script_outside':
+        bad_dir = tmp_path / 'other-dir'
+        bad_dir.mkdir()
+    else:
+        bad_dir = tmp_path
+
+    launches = []
+    monkeypatch.setattr(LocalExecution, 'submit', lambda self, prepared: launches.append(prepared))
+    monkeypatch.setattr(LocalExecution, '_execute', lambda self, *args, **kwargs: launches.append(args))
+
+    code = e.main([
+        '--config', str(config_path), 'run',
+        '--script', str(script),
+        '--experiment-dir', str(bad_dir),
+        '--research', str(research_file),
+    ])
+    reply = json.loads(capsys.readouterr().out)
+    assert code == 2
+    assert reply['status'] == 'caller_error' and reply['accepted'] is False
+    assert launches == []
+    assert e.Records(config).calls() == []
+    assert research_path.read_bytes() == before_bytes
+    assert not (records / 'research/000002.json').exists()
+    state = worker_research.load(config)
+    assert state['revision'] == 1
+    assert state['mechanisms']['w002.base']['status'] == 'active'
+    assert 'w002.next' not in state['mechanisms']
+
+
+def test_harbor_invalid_experiment_dir_with_retiring_research_preserves_state(tmp_path, monkeypatch, capsys):
+    from harbor_execution.config import configure as harbor_configure
+    from harbor_execution.experiments import REGISTRATION as HARBOR_REGISTRATION
+    from scidiscovery.research_loop import worker_research
+
+    monkeypatch.setattr(e, 'registration', lambda executor: (HARBOR_REGISTRATION, 'experiment'))
+    launches = []
+
+    class NoLaunchBackend:
+        def __init__(self, cfg):
+            pass
+
+        def launch(self, *args, **kwargs):
+            launches.append((args, kwargs))
+            raise AssertionError('Invalid Harbor --experiment-dir must not launch backend')
+
+    monkeypatch.setattr('harbor_execution.experiments.DockerBackend', NoLaunchBackend)
+
+    records = tmp_path / 'records'
+    config_path = tmp_path / 'harbor-config.json'
+    config = e.freeze(dict(
+        harbor_configure(dict(container_id='a' * 64, container_root='/tmp/scid-harbor'), None, binding='experiment'),
+        record_dir=str(records),
+        scope=dict(
+            handoff_protocol=protocol.CURRENT,
+            step=2,
+            role='W',
+            job_ref=dict(path=str(tmp_path / 'jobs/002.json')),
+            execution_key=dict(path=str(tmp_path / 'jobs/002.json')),
+            mechanism_ref=None,
+        ),
+        admission=dict(version=1, mode='hard'),
+        worker_research_enabled=True,
+        worker_research_goal_id='goal-harbor-preflight',
+        worker_research_seed=[],
+    ), 'harbor_execution:experiment', path=config_path)
+    config_path.write_text(json.dumps(config), encoding='utf-8')
+
+    assert e.main(['--config', str(config_path), 'research-declare', '--declare', 'base', '--question', 'Base?']) == 0
+    capsys.readouterr()
+    research_path = records / 'research.json'
+    before_bytes = research_path.read_bytes()
+
+    script = tmp_path / 'code/run.py'
+    script.parent.mkdir()
+    script.write_text('print("ok")\n', encoding='utf-8')
+    bad_dir = tmp_path / 'experiments/x'
+    bad_dir.mkdir(parents=True)
+    research_file = tmp_path / 'retire-base.json'
+    research_file.write_text(json.dumps(dict(
+        declarations=[
+            dict(action='retire', mechanism_ref='w002.base'),
+            dict(action='declare', mechanism_ref='w002.next', question='Follow-up?'),
+        ],
+        mechanism_ref='w002.next',
+        experiment_question=dict(question='Does follow-up work?', change_criterion='Switch if improved.'),
+    )), encoding='utf-8')
+
+    code = e.main([
+        '--config', str(config_path), 'run',
+        '--script', str(script),
+        '--experiment-dir', str(bad_dir),
+        '--research', str(research_file),
+    ])
+    reply = json.loads(capsys.readouterr().out)
+    assert code == 2
+    assert reply['status'] == 'caller_error' and reply['accepted'] is False
+    assert '--experiment-dir' in reply['note']
+    assert launches == []
+    assert e.Records(config).calls() == []
+    assert research_path.read_bytes() == before_bytes
+    assert not (records / 'research/000002.json').exists()
+    state = worker_research.load(config)
+    assert state['revision'] == 1
+    assert state['mechanisms']['w002.base']['status'] == 'active'
+    assert 'w002.next' not in state['mechanisms']
+
+
+def test_adapters_reuse_preflight_without_revalidating(tmp_path, execution_registry, monkeypatch):
+    import sys
+    from docker_execution.config import configure as docker_configure
+    from docker_execution.experiments import DockerExecution
+    from scidiscovery.operations.execution import LocalFileDescriptor
+    from scidiscovery.research_loop.local_experiments import LocalExecution
+    from tcad_artifact.managed_execution import TCADManagedExecution
+
+    root = tmp_path.resolve()
+    exp_dir = root / 'exp'
+    exp_dir.mkdir()
+    script = exp_dir / 'run.py'
+    script.write_text('print("ok")\n', encoding='utf-8')
+    payload = LocalFileDescriptor(name='0001-call', local_path=str(script),
+        size_bytes=script.stat().st_size, media_type='text/x-python')
+
+    # LocalExecution standalone: acceptance_metadata reuses preflight without calling validate_request again.
+    local_cfg = e.freeze(dict(
+        admission=dict(version=1, mode='hard'),
+        record_dir=str(root / 'local-records'),
+        scope=scope(),
+        run_argv=[sys.executable],
+        max_seconds=10,
+    ), 'local_execution:command')
+    local_adapter = e.load(local_cfg)
+    local_options = dict(arguments=['--flag'], experiment_directory=str(exp_dir))
+    local_preflight = local_adapter.validate_request(command_options=local_options)
+    monkeypatch.setattr(local_adapter, 'validate_request',
+        lambda **kwargs: pytest.fail('LocalExecution.acceptance_metadata re-ran validate_request'))
+    local_meta = local_adapter.acceptance_metadata(payload, command_options=local_options, preflight=local_preflight)
+    assert local_meta['command'][-1] == '--flag'
+    assert local_meta['experiment_directory'] == str(exp_dir)
+
+    # LocalExecution frozen-code: acceptance_metadata reuses preflight while preserving source_script.
+    work = c.workspace(root, 2)
+    work.mkdir(parents=True)
+    export = root / 'export/run.py'
+    export.parent.mkdir()
+    export.write_text('print("frozen")\n', encoding='utf-8')
+    export_payload = LocalFileDescriptor(name='0002-call', local_path=str(export),
+        size_bytes=export.stat().st_size, media_type='text/x-python')
+    code_adapter = LocalExecution.__new__(LocalExecution)
+    code_adapter.config = dict(run_argv=[sys.executable], scope=dict(step=2),
+        record_dir=str(root / 'host-runtime/experiment-control/002/records'))
+    code_preflight = code_adapter.validate_request(frozen_code=True)
+    assert code_preflight == {}
+    monkeypatch.setattr(code_adapter, 'validate_request',
+        lambda **kwargs: pytest.fail('LocalExecution.acceptance_metadata re-ran validate_request for frozen code'))
+    logical_source = work / 'code/run.py'
+    facts = dict(root=root, work=work, job=dict(step=2, role='W',
+        global_materials=[], direct_refs=[], direct_materials=[], selected_inputs=[]))
+    code_meta = code_adapter.acceptance_metadata(export_payload,
+        command_options=dict(source_script=str(logical_source)),
+        _code_version=dict(version=1), client_facts=facts, preflight=code_preflight)
+    assert code_meta['source_script'] == str(logical_source)
+    assert code_meta['command'][code_meta['script_index']] == str(logical_source)
+
+    # DockerExecution (shared with HarborExecution): acceptance_metadata reuses preflight.
+    docker_cfg = dict(
+        docker_configure(dict(container_id='a' * 64, container_root='/tmp/scid-docker'), None, binding='experiment'),
+        record_dir=str(root / 'docker-records'),
+        scope=scope(),
+        admission=dict(version=1, mode='hard'),
+    )
+    docker_adapter = DockerExecution(docker_cfg, backend=object())
+    docker_options = dict(arguments=['--step', '2'], timeout_seconds=5)
+    docker_preflight = docker_adapter.validate_request(command_options=docker_options)
+    monkeypatch.setattr(docker_adapter, 'validate_request',
+        lambda **kwargs: pytest.fail('DockerExecution.acceptance_metadata re-ran validate_request'))
+    docker_meta = docker_adapter.acceptance_metadata(payload, command_options=docker_options, preflight=docker_preflight)
+    assert docker_meta['arguments'] == ['--step', '2']
+    assert docker_meta['timeout_seconds'] == 5
+
+    # TCADManagedExecution: command_options raises CommandOptionsError; preflight=True skips re-validation.
+    tcad_adapter = TCADManagedExecution.__new__(TCADManagedExecution)
+    tcad_adapter.records = e.Records(dict(record_dir=str(root / 'tcad-records'), scope=scope()))
+    with pytest.raises(e.CommandOptionsError, match='--experiment-dir or script arguments'):
+        tcad_adapter.validate_request(command_options=dict(arguments=['--x']))
+    with pytest.raises(e.UnsupportedExecution, match='candidate parent semantics'):
+        tcad_adapter.validate_request(parent='W001-C001')
+    tcad_preflight = tcad_adapter.validate_request()
+    assert tcad_preflight is True
+    monkeypatch.setattr(tcad_adapter, '_original_interface', lambda: {})
+    monkeypatch.setattr(tcad_adapter, '_preparation', lambda desc: dict(authority=dict(path='auth'), target=dict(t=1)))
+    monkeypatch.setattr(tcad_adapter, 'validate_request',
+        lambda **kwargs: pytest.fail('TCADManagedExecution.acceptance_metadata re-ran validate_request'))
+    tcad_meta = tcad_adapter.acceptance_metadata(payload, preflight=tcad_preflight)
+    assert tcad_meta['execution_authority'] == dict(path='auth')

@@ -53,6 +53,9 @@ class _Adapter:
         self.prepared.append(payload)
         return self.prepare_effect(payload) if self.prepare_effect is not None else payload
 
+    def validate_request(self,*,parent=None,new=False,change=None,command_options=None,frozen_code=False,project=None):
+        return None
+
     def acceptance_metadata(self,payload,**options):
         return dict(parent=dict(candidate_id=None),change_intent=None,**(self.metadata or {}))
 

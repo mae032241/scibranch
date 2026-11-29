@@ -172,6 +172,7 @@ def test_real_admission_refuses_new_work_but_cli_can_query_and_collect_original(
     payload=SimpleNamespace(local_path=str(source))
     operations=[]
     class OriginalProvider:
+        def validate_request(self,*args,**kwargs):return None
         def prepare(self,*args,**kwargs):pytest.fail('Direction checkpoint admitted new preparation')
         def status_details(self,identity):
             assert identity==call_id;operations.append('query')
@@ -191,10 +192,10 @@ def test_real_admission_refuses_new_work_but_cli_can_query_and_collect_original(
     monkeypatch.setattr(experiments,'original_adapter',lambda original,identity,operation:(original,adapter))
     monkeypatch.setattr(experiments,'lifecycle_capabilities',lambda provider:SimpleNamespace(
         atomic_admission=True,query=True,collect=True))
-    monkeypatch.setattr(experiments.Records,'accepted',lambda self,identity,*args,**kwargs:dict(call_id=identity))
+    monkeypatch.setattr(experiments.Records,'accepted',lambda self,identity,*args,**kwargs:dict(call_id=identity,scope=scope))
     monkeypatch.setattr(experiments.Records,'directory',lambda self,identity:tmp_path/'retained'/identity)
     monkeypatch.setattr(experiments,'record_observation',lambda *args,**kwargs:dict(status='known_success'))
-    monkeypatch.setattr(experiments,'_candidate_view',lambda config,value:value)
+    monkeypatch.setattr(experiments,'_candidate_view',lambda config,value,**kwargs:value)
     monkeypatch.setattr(protocol,'require_scope',lambda scope:None)
     monkeypatch.setattr(instance_owner,'lease_for_configuration',lambda config:nullcontext())
     monkeypatch.setattr(replay_check,'public',lambda *args:dict(status='not_applicable'))

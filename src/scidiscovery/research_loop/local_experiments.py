@@ -81,11 +81,15 @@ class LocalExecution:
         from . import execution_inputs
         return execution_inputs.local_input_sources(self.config,self.frozen_interface,payload,metadata)
 
-    def prepare_runtime_directory(self, directory, source):
+    def prepare_runtime_directory(self, directory, source, *, client_facts=None):
         """Create only a validated current-W Local runtime, after preflight."""
         from . import experiment_client
         config=dict(self.config,execution_interface=self.frozen_interface)
-        selection=experiment_client.code_selection(config,source,experiment_directory=directory)
+        selection=(experiment_client._observe_code_selection(config,source,resolved=None,
+            experiment_directory=directory,facts=client_facts)
+            if client_facts is not None and client_facts.get('root') is not None
+            and config.get('scope',{}).get('role')=='W'
+            else experiment_client.code_selection(config,source,experiment_directory=directory))
         if selection is None:
             raise e.CallerError('Choose current-W code with an explicit experiments/<name> Local runtime directory.')
         directory=Path(directory).absolute()
@@ -127,6 +131,14 @@ class LocalExecution:
                 or not isinstance(arguments, list)
                 or any(not isinstance(item, str) or '\0' in item for item in arguments)):
             raise e.CallerError('Local command arguments must be a list of strings without NUL bytes; use -- before script arguments.')
+        if options.get('experiment_directory') is not None:
+            directory = options['experiment_directory']
+            if not isinstance(directory, str) or not directory or '\0' in directory:
+                raise e.CallerError('Explicit original experiment directory must exclude execution records')
+            if not frozen_code and getattr(self, 'records', None) is not None:
+                root = Path(directory).absolute()
+                if root.resolve() != root or not root.is_dir() or self.records.root.is_relative_to(root):
+                    raise e.CallerError('Explicit original experiment directory must exclude execution records')
         if 'timeout_seconds' in options and (type(options['timeout_seconds']) is not int or options['timeout_seconds'] <= 0):
             raise e.CallerError('--timeout-seconds requires a positive integer.')
         if 'result_declaration' in options:
@@ -137,9 +149,14 @@ class LocalExecution:
             self.check_registration_runtime(options, frozen_code=frozen_code, project=project)
         return options
 
-    def acceptance_metadata(self,payload,*,parent=None,new=False,change=None,command_options=None,_code_version=None,client_facts=None):
-        options=self.validate_request(parent=parent,new=new,change=change,command_options=command_options,
-            frozen_code=_code_version is not None,project=((client_facts or {}).get('job') or {}).get('project'))
+    def acceptance_metadata(self,payload,*,parent=None,new=False,change=None,command_options=None,_code_version=None,client_facts=None,preflight=None):
+        if preflight is not None:
+            options=dict(preflight)
+            if isinstance(command_options,dict) and 'source_script' in command_options:
+                options['source_script']=command_options['source_script']
+        else:
+            options=self.validate_request(parent=parent,new=new,change=change,command_options=command_options,
+                frozen_code=_code_version is not None,project=((client_facts or {}).get('job') or {}).get('project'))
         arguments=options.get('arguments',[])
         metadata=dict(parent=dict(status='unknown',candidate_id=None,source='none'),change_intent=None,
             local_observation_version=1,

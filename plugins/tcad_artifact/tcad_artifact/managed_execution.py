@@ -280,13 +280,15 @@ class TCADManagedExecution:
 
     def validate_request(self, *, parent=None, new=False, change=None, command_options=None, frozen_code=False, project=None):
         if command_options is not None:
-            raise e.UnsupportedExecution('Selected executor does not support local command options')
+            raise e.CommandOptionsError('Selected executor does not support --experiment-dir or script arguments; read its public capabilities and use the declared invocation')
         if parent is not None or new or change is not None:
             raise e.UnsupportedExecution('TCAD opaque execution declares no candidate parent semantics')
+        return True
 
-    def acceptance_metadata(self, payload, *, parent=None, new=False, change=None):
+    def acceptance_metadata(self, payload, *, parent=None, new=False, change=None, preflight=None):
         self._original_interface()
-        self.validate_request(parent=parent, new=new, change=change)
+        if preflight is None:
+            self.validate_request(parent=parent, new=new, change=change)
         value = self._preparation(payload)
         return dict(parent=dict(candidate_id=None), change_intent=None, tcad=value,
             execution_authority=value['authority'], execution_target=value['target'],

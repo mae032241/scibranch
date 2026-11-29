@@ -23,6 +23,7 @@ class Remote:
             import jsonschema
             jsonschema.validate(json.loads(e.read(payload.local_path)),json.loads(self.capabilities()[0].content))
         return payload
+    def validate_request(self, *, parent=None, new=False, change=None, command_options=None, frozen_code=False, project=None): return None
     def acceptance_metadata(self, payload, **kwargs): return dict(parent=dict(candidate_id=None), change_intent=None)
     def dispatch_lease(self, accepted): self.accepted = accepted
     def artifact_path(self, call):

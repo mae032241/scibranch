@@ -58,7 +58,8 @@ def test_host_budget_refusal_reaches_cli_before_preparation(cli, tmp_path, monke
     monkeypatch.setattr(e, 'review_status', lambda *args: observed)
     monkeypatch.setattr(records, 'calls', lambda: [])
     monkeypatch.setattr(records, 'preflight', lambda **kwargs: records.admission_binding(None, expected_calls=[]))
-    adapter = SimpleNamespace(prepare=lambda *args, **kwargs: pytest.fail('Refused work must not prepare'))
+    adapter = SimpleNamespace(validate_request=lambda **kwargs: None,
+        prepare=lambda *args, **kwargs: pytest.fail('Refused work must not prepare'))
     payload = SimpleNamespace(local_path=str(tmp_path / 'science.py'))
 
     def dispatch(*args, **kwargs):
@@ -182,8 +183,8 @@ def test_external_preparation_before_budget_refusal_stays_unknown(tmp_path, monk
     def prepare(descriptor, **kwargs):
         prepared.append(descriptor.name)
         return descriptor
-    adapter = SimpleNamespace(prepare=prepare, acceptance_metadata=lambda *args, **kwargs: {},
-        capabilities=lambda: [])
+    adapter = SimpleNamespace(validate_request=lambda **kwargs: None, prepare=prepare,
+        acceptance_metadata=lambda *args, **kwargs: {}, capabilities=lambda: [])
     result = e._prepare_descriptor(config, payload, adapter, records, [],
         client_facts=experiment_client.load_client_facts(config))
     assert len(prepared) == 1

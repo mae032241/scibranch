@@ -31,6 +31,85 @@ def test_cov_unsupported_options_are_caller_errors_before_prepare(wrapper, monke
     assert 'call_id' not in result and wrapper.accepted() == [] and wrapper.calls() == b''
 
 
+@pytest.mark.parametrize('options', ['directory', 'arguments'])
+def test_cov_unsupported_options_with_retiring_research_preserve_state(
+        tmp_path, execution_registry, monkeypatch, capsys, options):
+    from cov_execution import lineage as cov_lineage
+    from scidiscovery.research_loop import protocol, worker_research
+    from test_cov_lineage import BACKEND
+
+    backend = tmp_path / 'backend.py'
+    backend.write_text(BACKEND, encoding='utf-8')
+    runs = tmp_path / 'runs'
+    records = tmp_path / 'work/lineage'
+    config_path = tmp_path / 'config.json'
+    config = e.freeze(dict(
+        receipt_channel='backend_file',
+        admission=dict(version=1, mode='hard'),
+        contract_version=2,
+        feedback_version=1,
+        record_dir=str(records),
+        runs_root=str(runs),
+        run_argv=[sys.executable, str(backend), '--runs-root', str(runs)],
+        scope=dict(
+            handoff_protocol=protocol.CURRENT,
+            step=2,
+            role='W',
+            job_ref=dict(path=str(tmp_path / 'jobs/002.json')),
+            execution_key=dict(path=str(tmp_path / 'jobs/002.json')),
+            mechanism_ref=None,
+        ),
+        parents=[],
+        evaluation_key='fixture-public-v1',
+        worker_research_enabled=True,
+        worker_research_goal_id='goal-cov-options',
+        worker_research_seed=[],
+    ), 'cov_execution:experiment', path=config_path)
+    config_path.write_text(json.dumps(config), encoding='utf-8')
+
+    assert e.main(['--config', str(config_path), 'research-declare', '--declare', 'base', '--question', 'Initial?']) == 0
+    capsys.readouterr()
+    research_path = records / 'research.json'
+    before_bytes = research_path.read_bytes()
+
+    script = tmp_path / 'candidate.json'
+    script.write_text(json.dumps(dict(mode='success', bound=cov_lineage.MAX_BYTES)), encoding='utf-8')
+    research_file = tmp_path / 'retire-base.json'
+    research_file.write_text(json.dumps(dict(
+        declarations=[
+            dict(action='retire', mechanism_ref='w002.base'),
+            dict(action='declare', mechanism_ref='w002.next', question='Follow-up?'),
+        ],
+        mechanism_ref='w002.next',
+        experiment_question=dict(question='Does follow-up work?', change_criterion='Switch if improved.'),
+    )), encoding='utf-8')
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('Unsupported Cov options reached executor preparation or submission')
+
+    monkeypatch.setattr(cov_experiments.CovExecution, 'prepare', forbidden)
+    monkeypatch.setattr(cov_experiments.CovExecution, 'submit', forbidden)
+    extra = ['--experiment-dir', str(tmp_path)] if options == 'directory' else ['--', '--seed', '7']
+    assert e.main([
+        '--config', str(config_path), 'run',
+        '--script', str(script),
+        '--research', str(research_file),
+        *extra,
+    ]) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert result['status'] == 'caller_error' and result['accepted'] is False
+    assert result['error'] == 'invalid_arguments'
+    assert 'call_id' not in result
+    assert e.Records(config).calls() == []
+    assert not (runs / 'backend-calls.jsonl').exists()
+    assert research_path.read_bytes() == before_bytes
+    assert not (records / 'research/000002.json').exists()
+    state = worker_research.load(config)
+    assert state['revision'] == 1
+    assert state['mechanisms']['w002.base']['status'] == 'active'
+    assert 'w002.next' not in state['mechanisms']
+
+
 def test_other_admission_errors_keep_unresolved_classification(wrapper, capsys):
     script = wrapper.script('candidate')
     assert e.main(['--config', str(wrapper.config), 'run', '--script', str(script),

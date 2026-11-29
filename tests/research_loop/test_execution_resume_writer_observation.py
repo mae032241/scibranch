@@ -135,6 +135,9 @@ def _resume_boundary(case, monkeypatch, *, prior=None, after_prepare=None):
                 after_prepare()
             return descriptor
 
+        def validate_request(self, *, parent=None, new=False, change=None, command_options=None, frozen_code=False, project=None):
+            return None
+
         def acceptance_metadata(self, *args, **kwargs):
             return {}
 

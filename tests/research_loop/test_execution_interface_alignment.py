@@ -275,9 +275,12 @@ def inherited_compiler_inputs(tmp_path):
         destination = storage/'inherited'/identity['goal_id']/relative
         c.write(destination, value)
         size = destination.stat().st_size
-        entries.append(dict(origin_identity=identity, path=relative,
+        row = dict(origin_identity=identity, path=relative,
             storage_path=destination.relative_to(storage).as_posix(), size_bytes=size,
-            visibility='host_proof'))
+            visibility='host_proof')
+        if originals.requires_host_proof_digest(row):
+            row['content_sha256'] = originals._content_digest(destination)
+        entries.append(row)
         return dict(path=relative, size_bytes=size)
 
     data = original_root/'project/nodes/001/artifacts/data.csv'
