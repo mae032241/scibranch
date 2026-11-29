@@ -230,12 +230,6 @@ def test_load_reassessment_acquires_each_missing_payload_through_its_step(
     assert handoff['reassessment']['comparison']['status'] == 'unknown'
 
 
-def test_retained_handoff_without_new_private_version_keeps_exact_old_view():
-    job, sources, members = reassessment_facts(version=None)
-    assert c._assessment_handoff(job, sources=sources, members=members, policy=None) == {
-        'current_w': 'inputs/parents/003/conclusion.json'}
-
-
 def test_reassessment_requires_frozen_direct_return_and_matching_seal():
     job, sources, members = reassessment_facts(linked=False)
     assert 'reassessment' not in c._assessment_handoff(job, sources=sources, members=members, policy=None)
@@ -436,7 +430,7 @@ def test_v3_reassessment_includes_prior_assessments_trail_and_preserves_v2():
     single = c._assessment_handoff(job_single, sources=sources_single, members=members_single, policy=None)
     assert 'prior_assessments' not in single['reassessment']
 
-    # Multi-round A2 -> W3 -> A4 -> W5 -> A6 exposes A2 in prior_assessments for v3, not v2.
+    # Multi-round A2 -> W3 -> A4 -> W5 -> A6 exposes A2 in prior_assessments.
     job_v3, sources, members = _multi_round_reassessment_facts(rounds=2, version=3)
     handoff_v3 = c._assessment_handoff(job_v3, sources=sources, members=members, policy=None)
     reassessment = handoff_v3['reassessment']
@@ -450,11 +444,6 @@ def test_v3_reassessment_includes_prior_assessments_trail_and_preserves_v2():
         summary='Round 1 summary',
     )]
     assert reassessment['prior_assessments_omitted_count'] == 0
-
-    job_v2 = dict(job_v3, assessment_handoff_version=2)
-    handoff_v2 = c._assessment_handoff(job_v2, sources=sources, members=members, policy=None)
-    assert 'prior_assessments' not in handoff_v2['reassessment']
-    assert 'prior_assessments_omitted_count' not in handoff_v2['reassessment']
 
 
 def test_v3_load_reassessment_lazily_acquires_earlier_prior_assessment_steps(tmp_path, monkeypatch):
@@ -539,11 +528,3 @@ def test_v3_prior_assessments_marks_worker_hop_cap_as_lower_bound():
     assert reassessment['prior_assessments'] == []
     assert reassessment['prior_assessments_omitted_count'] == 0
     assert reassessment['prior_assessments_omitted_count_is_lower_bound'] is True
-
-
-def test_new_delivery_review_job_stamps_assessment_handoff_version_5(tmp_path, monkeypatch):
-    root, _ = direct_instance(tmp_path)
-    stopped_seals(monkeypatch)
-    finish(root, 1, 'W', [], stage_intent='decision')
-    job = c.build_job(root, 2, 'A', [1], evidence_return=dict(kind='delivery_review', step=1, corrections_used=0))
-    assert job['assessment_handoff_version'] == 5

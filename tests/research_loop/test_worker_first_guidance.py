@@ -725,29 +725,6 @@ def test_v3_consultation_requires_the_requesting_workers_concrete_question(tmp_p
     assert c.science_payload(original,'W')['stage_intent']=='review'
 
 
-def test_only_exact_v3_delivery_correction_accepts_the_frozen_legacy_binding():
-    from scidiscovery.research_loop import delivery_review,history
-    ref='w001.initial';source=dict(path='/instance/native-evidence/001/result-identity.json')
-    origin=dict(goal_id='goal',source_step=1,source_role='W',mechanism_ref=ref)
-    proof=dict(ordinal=1,origin_ref=origin,source_goal_id='goal')
-    row=dict(mechanism_ref=ref,label='Retained direction',source_step=1,source_ref=source,source_role='W',
-        minimal_test='Resolve the assigned gap',status='pending',**proof)
-    breadth=dict(version=3,initial_calls=1,mechanisms=[row],baseline=[dict(mechanism_ref=ref,accepted_count=1)],
-        grant=None,prior_unknown=False,outside_initial_owed=0,catalog=dict(prefix=dict(version=1,cutoff=2),max_ordinal=1))
-    scope=dict(job_ref=dict(path='/instance/jobs/003.json'))
-    legacy=dict(mechanism_ref=ref,source_step=1,source_ref=source,source_role='W',
-        job_ref=scope['job_ref'],grant=None,catalog_binding=proof)
-    correction=dict(role='W',step=3,research_strategy_version=3,search=dict(breadth=breadth),
-        evidence_return=delivery_review.make('delivery_correction',2,1))
-    assert history._check_call_binding(correction,legacy,scope)==legacy
-    ordinary={key:value for key,value in correction.items() if key!='evidence_return'}
-    with pytest.raises(ValueError):history._check_call_binding(ordinary,legacy,scope)
-    with pytest.raises(ValueError):history._check_call_binding(dict(ordinary,purpose='delivery_correction'),legacy,scope)
-    with pytest.raises(ValueError):history._check_call_binding(correction,dict(legacy,research_binding={}),scope)
-    for version in (None,1,2):
-        assert history._check_call_binding(dict(ordinary,research_strategy_version=version),legacy,scope)==legacy
-
-
 def test_real_v3_final_correction_seals_without_loading_live_research(tmp_path,monkeypatch):
     from scidiscovery.research_loop import delivery_review,worker_research
     from test_delivery_review_guidance import correction_return,reviewed

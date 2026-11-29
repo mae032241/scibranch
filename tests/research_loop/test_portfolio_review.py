@@ -102,12 +102,11 @@ def test_default_portfolio_preserves_frozen_tasks_without_extra_report_field(tmp
     assert len(mechanism_rows(root, 3)[0]) == 4
 
 
-@pytest.mark.parametrize('bad', [None, 0])
-def test_portfolio_requires_model_visible_unified_layout(tmp_path, bad):
+def test_portfolio_requires_model_visible_unified_layout(tmp_path):
     public = tmp_path / 'public'; public.mkdir(); objective = public / 'objective'; objective.write_text('Original goal')
-    with pytest.raises(ValueError, match='unified lineage'):
+    with pytest.raises(ValueError, match='Unsupported lineage projection version'):
         controller.prepare(tmp_path / 'instance', objective, public, ['never-launched'], max_tokens=1000, max_seconds=60,
-            max_steps=8, model='fixture', reasoning_effort='high', lineage_projection_version=bad,
+            max_steps=8, model='fixture', reasoning_effort='high', lineage_projection_version=0,
             portfolio_policy=dict(review_after_cycles=3))
     assert not (tmp_path / 'instance').exists()
 
@@ -170,7 +169,7 @@ def test_three_w_real_calls_keep_exact_sources_and_optional_advice_without_work_
             search_choice=dict(dispositions=[dict(mechanism_ref=Q, status='waived', reason='Advice only')],
                 next_focus=dict(mechanism_ref=Q, action='improve')),
             portfolio_review=advice, final_coverage=coverage)
-        assert author['advisory_scope_version'] == 1 and author['research_strategy_version'] == 3
+        assert author['handoff_protocol'] == CURRENT and 'advisory_scope_version' not in author and 'research_strategy_version' not in author
         originals[record / 'science-output.json'] = (record / 'science-output.json').read_bytes()
         assert c.validate(c.workspace(root, step + 1))['portfolio_review'] == advice
         assert c.validate(c.workspace(root, step + 1))['final_coverage'] == coverage

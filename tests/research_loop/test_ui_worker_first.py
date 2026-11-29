@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from scidiscovery.research_loop import experiments, instance_ui, ui_components, ui_mechanisms, ui_saved_status, ui_semantics, ui_view, worker_research
+from scidiscovery.research_loop import experiments, instance_ui, protocol, ui_components, ui_mechanisms, ui_saved_status, ui_semantics, ui_view, worker_research
 from test_ui_view import FakeReader, sealed
 
 
@@ -15,9 +15,9 @@ def clean(value,limit=16384):
 
 def owner(tmp_path):
     root=tmp_path
-    job=dict(step=1,role='W',handoff_protocol=33,worker_view_version=1,
+    job=dict(step=1,role='W',handoff_protocol=protocol.CURRENT,worker_view_version=1,
         lineage_projection_version=1,research_strategy_version=3,search=dict(breadth=dict(mechanisms=[])))
-    scope=dict(step=1,role='W',handoff_protocol=33,job_ref=dict(path=str(root/'jobs/001.json')),
+    scope=dict(step=1,role='W',handoff_protocol=protocol.CURRENT,job_ref=dict(path=str(root/'jobs/001.json')),
         execution_key=dict(path=str(root/'jobs/001.json')),mechanism_ref=None)
     records=root/'host-runtime/experiment-control/001/records';records.mkdir(parents=True)
     config=dict(record_dir=str(records),scope=scope,research_strategy_version=3,
@@ -134,22 +134,6 @@ def test_inherited_investment_counts_can_overlap_without_double_counting_total()
     assert ui_saved_status._public_investment(value,{}) is None
 
 
-@pytest.mark.parametrize('strategy',[None,1,3])
-def test_terminal_selection_preserves_legacy_and_requires_real_final_a(strategy):
-    job=dict(role='A',step=3,research_strategy_version=strategy)
-    terminal=instance_ui.InstanceUI._ordinary_assessment(job)
-    conclusion=dict(step=3,ordinary=terminal,payload=dict(next_action='finish'))
-    saved=dict(result_step=None,closeout=None)
-    expected=3 if strategy in (None,1) else None
-    assert instance_ui.InstanceUI._selected_result(saved,3,conclusion)==expected
-    assert instance_ui.InstanceUI._selected_result(saved,4,conclusion) is None
-    consult=dict(job,purpose='worker_consultation')
-    assert not ui_semantics.terminal_finish(consult)
-    if strategy in (2,3):
-        final=dict(job,evidence_return=dict(kind='delivery_review',step=2,corrections_used=0))
-        assert ui_semantics.terminal_finish(final)
-
-
 def test_consultation_does_not_decide_round_and_delivery_review_has_exact_label():
     reader=FakeReader({1:sealed(1,'W',dict(summary='Observed')),
         2:sealed(2,'A',dict(summary='Advice',next_action='finish',candidate_recommendation='unavailable'),
@@ -167,7 +151,8 @@ def test_consultation_summary_and_candidate_projection_preserve_the_real_a_choic
     observation=dict(candidates=candidates,current_candidate=None,actual_submission=None,
         managed_calls=[],coverage=dict(status='partial'))
     nodes={1:sealed(1,'W',dict(summary='Observed'),observation=observation),
-        2:sealed(2,'A',dict(summary='Assess',next_action='wait',candidate_recommendation='local-a')),
+        2:sealed(2,'A',dict(summary='Assess',next_action='wait',candidate_recommendation='local-a'),
+            evidence_return=dict(kind='delivery_review',step=1,corrections_used=0)),
         3:sealed(3,'A',dict(summary='Consult',next_action='finish',candidate_recommendation=advice),
             purpose='worker_consultation',research_strategy_version=3)}
     reader=FakeReader(nodes);reader.root=tmp_path
@@ -295,7 +280,8 @@ def test_inherited_and_local_same_raw_candidate_keep_exact_materials_and_recomme
     assert inherited_observation['candidates'][0]['id']==parent_id and acquired==[source]
     inherited['observation']=inherited_observation
     local['observation']=instance_display.observation(child,2,node=local)
-    assessment=sealed(3,'A',dict(summary='Exact parent choice',next_action='wait',candidate_recommendation=parent_id))
+    assessment=sealed(3,'A',dict(summary='Exact parent choice',next_action='wait',candidate_recommendation=parent_id),
+        evidence_return=dict(kind='delivery_review',step=2,corrections_used=0))
     reader=FakeReader({1:inherited,2:local,3:assessment});reader.root=child
     projection=ui_view.candidate_projection(child,4,reader=reader,
         job=dict(step=4,role='W',history=dict(nodes=[dict(step=step) for step in (1,2,3)])))
@@ -314,7 +300,8 @@ def test_inherited_prefix_only_a_resolves_exact_alias_before_local_raw_id_collis
     prefix=dict(version=1,cutoff=1,count=1,branch=origin,
         visibility_root=dict(path='host-history/accepted-public/prefix-parent'))
     source=SimpleNamespace(original_root=str(parent),origin_identity=origin,step=2)
-    job=dict(step=2,role='A',worker_view_version=1,research_strategy_version=3,history=dict(prefix=prefix))
+    job=dict(step=2,role='A',worker_view_version=1,research_strategy_version=3,
+        evidence_return=dict(kind='delivery_review',step=1,corrections_used=0),history=dict(prefix=prefix))
     record=parent/'native-evidence/002';record.mkdir(parents=True)
     payload=dict(summary='Parent assessment',next_action='wait',candidate_recommendation='W001-C001')
     result=dict(payload,candidate_recommendation='model')

@@ -8,14 +8,12 @@ from scidiscovery.research_loop import checkpoint, contracts, controller, protoc
 
 
 def current_settings():
-    return dict(handoff_protocol=protocol.CURRENT, research_strategy_version=3,
-        advisory_scope_version=1, node_budget_mode='soft', final_a_completion_policy=dict(version=1))
+    return dict(handoff_protocol=protocol.CURRENT, node_budget_mode='soft',
+        final_a_completion_policy=dict(version=1))
 
 
 def current_job():
-    return dict(handoff_protocol=protocol.CURRENT, research_strategy_version=3,
-        advisory_scope_version=1, worker_view_version=1, lineage_projection_version=1,
-        step=1, role='W')
+    return dict(handoff_protocol=protocol.CURRENT, step=1, role='W')
 
 
 @pytest.mark.parametrize('kind,role,corrections_used', [
@@ -28,20 +26,6 @@ def test_delivery_binding_accepts_current_exact_integer_strategy(kind,role,corre
     before=copy.deepcopy(job)
     result=delivery_review.binding(job)
     assert result==value and result is not value
-    assert job==before
-
-
-@pytest.mark.parametrize('version', [2,None,True,3.0])
-@pytest.mark.parametrize('kind,role,corrections_used', [
-    ('delivery_review','A',0), ('delivery_correction','W',1),
-])
-def test_delivery_binding_rejects_obsolete_or_noninteger_strategy(version,kind,role,corrections_used):
-    from scidiscovery.research_loop import delivery_review
-    job=dict(current_job(),step=2,role=role,research_strategy_version=version,
-        evidence_return=dict(kind=kind,step=1,corrections_used=corrections_used))
-    before=copy.deepcopy(job)
-    with pytest.raises(ValueError,match='Invalid immutable delivery review scope'):
-        delivery_review.binding(job)
     assert job==before
 
 
@@ -61,13 +45,6 @@ def test_same_protocol_rejects_obsolete_behavior_without_mutation(field,value):
     assert settings==before
 
 
-@pytest.mark.parametrize('field', ['research_strategy_version','advisory_scope_version'])
-def test_retained_job_requires_explicit_current_behavior(field):
-    job=current_job();job.pop(field)
-    with pytest.raises(protocol.UnsupportedProtocol):
-        protocol.require_job_format(job)
-
-
 def test_current_optional_policies_preserve_declared_controls():
     settings=current_settings()
     assert protocol.require_settings_format(settings) is settings
@@ -76,7 +53,7 @@ def test_current_optional_policies_preserve_declared_controls():
     before=copy.deepcopy(settings)
     assert protocol.require_settings_format(settings) is settings
     assert settings==before
-    assert protocol.require_job_format(current_job())['worker_view_version']==1
+    assert protocol.require_job_format(current_job())['handoff_protocol']==protocol.CURRENT
     assert settings['final_a_completion_policy']==dict(version=1)
 
 
@@ -168,7 +145,7 @@ def test_old_original_is_refused_before_scientific_projection(tmp_path,monkeypat
 
 def test_old_frozen_prepare_is_refused_before_project_preparation(tmp_path,monkeypatch):
     from scidiscovery.research_loop import project_layout
-    settings=current_settings();settings.pop('advisory_scope_version')
+    settings=current_settings();settings['handoff_protocol']=33
     def forbidden(*args,**kwargs):
         pytest.fail('obsolete settings reached project preparation')
     monkeypatch.setattr(project_layout,'prepare',forbidden)

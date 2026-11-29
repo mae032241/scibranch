@@ -13,12 +13,16 @@ import re
 
 
 def enabled(config):
-    return type(config.get('research_strategy_version')) is int and config['research_strategy_version'] == 3
+    return (config.get('worker_research_enabled') is True
+        or (isinstance(config.get('worker_research_goal_id'), str)
+            and bool(config['worker_research_goal_id'].strip()))
+        or (type(config.get('research_strategy_version')) is int
+            and config['research_strategy_version'] == 3))
 
 
 def applicable(job):
     """Select the frozen job phase that owns live W declarations; no I/O."""
-    if not enabled(job) or job.get('role')!='W':return False
+    if job.get('role')!='W':return False
     from . import delivery_review
     return (delivery_review.scope(job) is None and not job.get('formal_review')
         and not job.get('engineering_repair') and not job.get('final_only') and not job.get('final_report')

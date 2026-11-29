@@ -3,7 +3,7 @@ import copy
 
 import pytest
 
-from scidiscovery.research_loop import contracts as c, controller, guidance, native, selection
+from scidiscovery.research_loop import contracts as c, controller, guidance, native, protocol, selection
 from test_history_handoff import finish
 from execution_fixtures import execution_registry
 
@@ -41,7 +41,8 @@ def test_actual_prepared_worker_and_a_views_deliver_current_advice_and_exact_dom
     assert c.settings(root)['role_guidance']==supplied
     assert sum(len(text.encode()) for text in supplied.values())<=guidance.MAX_BYTES
     for role,job,view in [('W',worker_job,worker_view),('A',judge_job,judge_view)]:
-        assert job['research_strategy_version']==3 and job['advisory_scope_version']==1
+        assert job['handoff_protocol']==protocol.CURRENT
+        assert 'research_strategy_version' not in job and 'advisory_scope_version' not in job
         literal=supplied[role]
         assert job['native_role_instruction']==literal
         assert 'role_guidance' not in view and 'role_instruction' not in view

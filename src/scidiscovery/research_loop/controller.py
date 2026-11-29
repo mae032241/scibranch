@@ -46,12 +46,12 @@ def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str],
             delivery_policy: dict | None = None,
             delivery_review_policy: dict | None = None,
             resume_policy: dict | None = None,
-            lineage_projection_version: int | None = 1,
+            lineage_projection_version: int | None = None,
             role_guidance: dict | None = _DEFAULT_ROLE_GUIDANCE,
-            research_strategy_version: int | None = 3,
+            research_strategy_version: int | None = None,
             selection_protocol: int | None = 1,
             node_budget_mode: str = 'soft', candidate_audit_policy: dict | None = None,
-            handoff_authority_version: int | None = 1, decision_contract_version: int | None = None,
+            handoff_authority_version: int | None = None, decision_contract_version: int | None = None,
             portfolio_policy: dict | None = None, exploration_order_version: int | None = None,
             worker_fragment_policy: dict | None = None, role_budget_policy: dict | None = None,
             selection_policy: dict | None = None, role_profiles: dict | None = None,
@@ -83,8 +83,9 @@ def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str],
     from .protocol import require_preparation_behavior, require_settings_format
     if _existing_settings is not None:
         require_settings_format(_existing_settings)
-        research_strategy_version=_existing_settings['research_strategy_version']
-    require_preparation_behavior(research_strategy_version,
+        if research_strategy_version is None:
+            research_strategy_version = _existing_settings.get('research_strategy_version', 3)
+    require_preparation_behavior(3 if research_strategy_version is None else research_strategy_version,
         supervision_policy=None if supervision_policy is _DEFAULT_SUPERVISION_POLICY else supervision_policy,
         worker_fragment_policy=worker_fragment_policy)
     from . import backends as agent_backends
@@ -107,7 +108,7 @@ def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str],
     if exploration_order_version is not None:
         raise ValueError('Author priority-table strategy is retired; current science declares intent directly')
     if portfolio_limits is not None:
-        if search_policy is None or lineage_projection_version != 1:
+        if search_policy is None:
             raise ValueError('Portfolio review requires H commitment search and unified lineage projection')
         decision_contract_version = 1
     if decision_contract_version is not None and (type(decision_contract_version) is not int or decision_contract_version != 1):
@@ -386,15 +387,9 @@ def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str],
     if frozen_skills is not None:
         settings['skills'] = frozen_skills
     settings['handoff_protocol']=CURRENT
-    settings['handoff_authority_version']=settings['lineage_projection_version']=settings['selection_protocol']=1
+    settings['selection_protocol']=1
     settings['node_budget_mode'] = node_budget_mode
     settings['final_a_completion_policy'] = dict(version=1)
-    settings['live_feedback_version'] = 1
-    settings['experiment_interface_version'] = 1
-    settings['managed_admission_version'] = 1
-    settings['worker_view_version'] = 1
-    settings['research_strategy_version'] = 3
-    settings['advisory_scope_version'] = 1
     settings['experiment_mode'] = experiment_mode
     # Omission keeps historical settings identities unchanged and means denied.
     if allow_early_receipt:
@@ -403,8 +398,6 @@ def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str],
         settings['execution_config']=frozen_execution
     if resource_policy is not None:
         settings['execution_resource_policy']=resource_policy
-    if handoff_authority_version is not None:
-        settings['handoff_authority_version'] = handoff_authority_version
     if decision_contract_version is not None:
         settings['decision_contract_version'] = decision_contract_version
     if portfolio_limits is not None:
@@ -413,12 +406,10 @@ def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str],
         settings['worker_fragment_policy'] = fragment_limits
     if candidate_audit_policy is not None:
         settings['candidate_audit_policy'] = dict(candidate_audit_policy)
-    if selection_protocol is not None and lineage_projection_version == 1:
+    if selection_protocol is not None:
         settings['selection_protocol'] = selection_protocol
     if advice is not None:
         settings['role_guidance'] = advice
-    if lineage_projection_version is not None:
-        settings['lineage_projection_version'] = lineage_projection_version
     if delivery_limits is not None:
         settings['delivery_policy'] = delivery_limits
         reserve = budget.delivery_reserve(settings)
@@ -915,7 +906,7 @@ def _launch_limit(root, settings, *, role=None, evidence_return=None, has_prior_
             observed.get('accounted_tokens',observed['observed_tokens']))):
         return "token_limit"
     correction = (evidence_return or {}).get('kind')=='delivery_correction'
-    if (settings.get('research_strategy_version')==3 and limits.get('wall_deadline_bounded') is True
+    if (limits.get('wall_deadline_bounded') is True
             and role=='W' and (correction or has_prior_work)
             and limits['seconds_remaining'] is not None
             and limits['seconds_remaining']<MIN_FRESH_WORKER_SECONDS):
@@ -1124,14 +1115,14 @@ def _route(root, step, role, result, job, current_h, current_w, *, audit_unavail
                 if result['next_action']=='resume_research':
                     return Route(role='W',parents=parents,
                         instruction=guidance.resume_research(step,result['decision_request'],instruction,
-                            include_request=not continuation.supports_delivery_advice(job),
+                            include_request=False,
                             worker_delivery_owner=job.get('worker_delivery_owner') is True),
                         current_h=current_h,current_w=current_w)
                 if bound['corrections_used']!=0:
                     raise ValueError('Delivery correction allowance is consumed')
                 return Route(role='W',parents=parents,
                     instruction=guidance.delivery_correction(step,result['decision_request'],instruction,
-                        include_request=not continuation.supports_delivery_advice(job),
+                        include_request=False,
                         worker_delivery_owner=job.get('worker_delivery_owner') is True),
                     evidence_return=delivery_review.make('delivery_correction',step,1),
                     current_h=current_h,current_w=current_w)
@@ -1198,8 +1189,7 @@ def _route(root, step, role, result, job, current_h, current_w, *, audit_unavail
                 raise ValueError('W consultation requires its explicit decision-changing information question')
             return Route(role={'revise_h':'H','review':'A','extract':'E'}[intent],parents=_parents(current_h,step),
                 instruction=guidance.worker_consultation(step,instruction,
-                    question=None if job.get('task_view_version')==contracts.TASK_VIEW_VERSION else consultation,intent=intent,
-                    same_session=continuation.supports_consultation_continuity(job)),
+                    question=None,intent=intent,same_session=True),
                 evidence_return=dict(role='W',step=step),current_h=current_h,current_w=current_w)
         if intent=='continue':
             return Route(role='A',parents=_parents(current_h,step),

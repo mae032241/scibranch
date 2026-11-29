@@ -716,7 +716,7 @@ def _accepted_input_subject(root, job, accepted, secret, *, source=None):
     number = attempt.get('number')
     if type(number) is not int or number < 0:
         raise q.IntegrityError('Managed source has no exact native attempt')
-    from . import execution_inputs
+    from . import execution_inputs, worker_research
     native_record = execution_inputs._native_record(root, job['step'], number, source=source)
     config_path = native_record / 'experiment-config.json'
     config = c.read(q._source_path(source, dict(path=str(config_path)))) if source is not None else c.read(c.regular(config_path))
@@ -743,7 +743,7 @@ def _accepted_input_subject(root, job, accepted, secret, *, source=None):
             or allocation_ref != ref_at(root / 'execution-authority/calls' / call / 'allocation.json')
             or allocation['call_id'] != call or binding['scope'] != accepted['scope']
             or binding['native_attempt'] != attempt or binding['interface'] != accepted['interface']
-            or (config.get('research_strategy_version')==3
+            or (worker_research.enabled(config)
                 and binding.get('mechanism_binding')!=accepted.get('mechanism_binding'))
             or binding['subject'] != subject or binding['review'] != request_value['review']
             or binding['payload_alias'] != alias or request_value['call_id'] != call

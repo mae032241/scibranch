@@ -72,7 +72,8 @@ def a_source(root, *, action='continue_w'):
 def test_ordinary_a_advice_does_not_replace_an_explicit_host_question(tmp_path,same_instruction):
     root=prepare(tmp_path);assessor,result=a_source(root)
     assert guidance.advisory_assessment(assessor)
-    assert assessor['research_strategy_version']==3 and assessor['advisory_scope_version']==1
+    assert assessor['handoff_protocol']==protocol.CURRENT
+    assert 'research_strategy_version' not in assessor and 'advisory_scope_version' not in assessor
     route=controller._route(root,2,'A',result,assessor,1,None)
     assert route.role=='W' and RECIPE not in route.instruction
     instruction=RECIPE if same_instruction else 'Exact host constraint: comparator C is mandatory'
@@ -114,8 +115,9 @@ def test_w_e_question_and_return_keep_the_exact_requester_original(tmp_path):
 def test_current_prepared_job_literal_stays_frozen_when_future_default_changes(tmp_path,monkeypatch):
     root=prepare(tmp_path,marker=None);a_source(root)
     job=c.build_job(root,3,'W',[1,2],instruction=RECIPE)
-    # A null compatibility argument still prepares the current marker, frozen as 1.
-    assert c.settings(root)['handoff_authority_version']==job['handoff_authority_version']==1
+    # A null compatibility argument prepares the current protocol without legacy sub-version markers.
+    assert c.settings(root)['handoff_protocol']==job['handoff_protocol']==protocol.CURRENT
+    assert 'handoff_authority_version' not in c.settings(root) and 'handoff_authority_version' not in job
     literal=job['native_role_instruction']
     question=c.science_view(job,root)['question']
     assert job['instruction']==RECIPE and question.startswith(RECIPE+'\n')
@@ -128,23 +130,6 @@ def test_current_prepared_job_literal_stays_frozen_when_future_default_changes(t
     assert c.science_view(job,root)['question']==question and 'decision_context' not in job
     assert all(path.read_bytes()==data for path,data in original.items())
     assert not (c.host_record(c.workspace(root,3))/'native-intent.json').exists()
-
-
-def test_missing_advisory_scope_refuses_rebuild_without_changing_originals(tmp_path,monkeypatch):
-    root=prepare(tmp_path);a_source(root)
-    job=c.build_job(root,3,'W',[1,2],instruction=RECIPE)
-    # The current scientific behavior gate requires the frozen advisory scope.
-    # Missing optional authority metadata is not an unsupported scientific contract.
-    job.pop('advisory_scope_version')
-    c.write(root/'jobs/003.json',job)
-    paths=[root/'jobs/003.json',c.workspace(root,3)/'science-task.json',c.host_record(c.workspace(root,3))/'science-result.schema.json']
-    original={path:path.read_bytes() for path in paths}
-    monkeypatch.setitem(guidance.DEFAULT,'W','Changed advice for future settings')
-    with pytest.raises(protocol.UnsupportedProtocol,match='Scientific job scientific behavior'):
-        c.build_job(root,3,'W',[1,2],instruction=RECIPE)
-    assert all(path.read_bytes()==data for path,data in original.items())
-    assert not (c.host_record(c.workspace(root,3))/'native-intent.json').exists()
-    assert not (root/'jobs/004.json').exists()
 
 
 def test_final_a_retains_one_bounded_correction_and_then_finish(tmp_path):

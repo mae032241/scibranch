@@ -320,8 +320,7 @@ def response_options(job, *, author_closeout=False):
         advisory_assessment=guidance.advisory_assessment(job),
         worker_consultation_wait=(job.get('purpose')=='worker_consultation' and job['role']=='H'
             and job.get('worker_consultation_action')=='wait'),
-        worker_evidence_consultation=(job.get('advisory_scope_version')==1
-            and guidance.purpose(job)=='research' and delivery_review.scope(job) is None
+        worker_evidence_consultation=(guidance.purpose(job)=='research' and delivery_review.scope(job) is None
             and not any(job.get(key) for key in ('engineering_repair','author_correction','correction_request'))),
         delivery_review=(delivery_review.binding(job) or {}).get('corrections_used') if delivery_review.scope(job)=='delivery_review' else None,
         delivery_rework_closed=delivery_review.rework_reason(job) is not None,
@@ -483,7 +482,7 @@ def response_instructions(job):
                 'scientific_result and limitations, cite open concerns with exact evidence and what would change your next step. '
                 'For scoped advice, put the concrete gap in consultation_question.' if ordinary_research else ''))
         from . import worker_research
-        if worker_research.applicable(job):
+        if worker_research.applicable(job) and type(job.get('step')) is int:
             prefix=f'w{job["step"]:03d}.'
             # The naming rule itself is role-wide: MECHANISM_NAMING_RULE.
             fields['mechanism_identity']=('New declare/merge mechanism_ref prefix: '+prefix
@@ -696,7 +695,7 @@ def _parent_view(job, ref, *, source=None, limitation_bytes=1024):
             delivery_advice=False
             from . import continuation
             latest_parent=continuation.direct_parent_step(job)
-            if (continuation.supports_delivery_advice(job) and view['role']=='A'
+            if (view['role']=='A'
                     and ref['path']==f'inputs/parents/{latest_parent:03d}/conclusion.json'):
                 prior=delivery_review.binding(source['facts']['job'])
                 current=delivery_review.binding(job)
@@ -938,7 +937,7 @@ def _relayed_materials(job, payload, selected):
     """Keep current inputs through direction, assessment and exact E returns."""
     requester = job.get('evidence_return')
     extraction_return = (job['role'] == 'E' and isinstance(requester, dict)
-        and (requester.get('role') in {'A', 'H'} or requester.get('role')=='W' and job.get('advisory_scope_version')==1) and type(requester.get('step')) is int
+        and requester.get('role') in {'A', 'H', 'W'} and type(requester.get('step')) is int
         and 0 < requester['step'] < job['step']
         and any(ref['path'] == f'inputs/parents/{requester["step"]:03d}/conclusion.json'
             for ref in job['direct_refs']))
@@ -1001,8 +1000,7 @@ def _assessment_return_requester(worker, prior):
     return None
 
 
-def _prior_delivery_review(worker, *, sources, members, seen, traversal=None, hop_limit=16,
-        allow_consultations=False, allow_gap_continuation=False):
+def _prior_delivery_review(worker, *, sources, members, seen, traversal=None, hop_limit=16):
     """Follow one frozen direct W return back to its preceding delivery-review A."""
     from . import continuation
     def source(step):
@@ -1013,12 +1011,12 @@ def _prior_delivery_review(worker, *, sources, members, seen, traversal=None, ho
 
     hops = 0
     while worker['role'] == 'W':
-        if (worker['step'] in seen or allow_consultations and worker.get('fork_source') is not None
+        if (worker['step'] in seen or worker.get('fork_source') is not None
                 or any(worker.get(key) for key in (
                 'purpose', 'formal_review', 'final_only', 'final_report',
                 'engineering_repair', 'author_correction', 'correction_request'))):
             return None
-        previous = continuation.direct_parent_step(worker) if allow_gap_continuation else worker['step'] - 1
+        previous = continuation.direct_parent_step(worker)
         if not 0 < previous < worker['step'] or not any(ref['path'] == f'inputs/parents/{previous:03d}/conclusion.json'
                 for ref in worker.get('direct_refs', [])):
             return None
@@ -1030,7 +1028,7 @@ def _prior_delivery_review(worker, *, sources, members, seen, traversal=None, ho
         hops += 1
         facts = source(previous)
         prior = facts['job']
-        if allow_consultations and (prior.get('fork_source') is not None or any(prior.get(key) for key in (
+        if (prior.get('fork_source') is not None or any(prior.get(key) for key in (
                 'formal_review', 'final_only', 'final_report', 'engineering_repair',
                 'author_correction', 'correction_request'))):
             return None
@@ -1039,7 +1037,7 @@ def _prior_delivery_review(worker, *, sources, members, seen, traversal=None, ho
             continue
         bound = delivery_review.binding(prior)
         if prior['role'] != 'A' or bound is None or bound['kind'] != 'delivery_review':
-            requester = _assessment_return_requester(worker, prior) if allow_consultations else None
+            requester = _assessment_return_requester(worker, prior)
             if requester is not None:
                 worker = source(requester)['job']
                 if traversal is not None:
@@ -1089,8 +1087,7 @@ def _prior_assessment_entry(step, prior, science, action, *, members):
     return entry
 
 
-def _assessment_reassessment(job, current, *, sources, members, include_prior_assessments=False,
-        allow_consultations=False, allow_gap_continuation=False):
+def _assessment_reassessment(job, current, *, sources, members):
     """Follow frozen direct W returns; feedback never depends on candidate matching."""
     if delivery_review.scope(job) != 'delivery_review' or current['role'] != 'W':
         return None
@@ -1104,9 +1101,7 @@ def _assessment_reassessment(job, current, *, sources, members, include_prior_as
     seen = set()
     traversal = {}
     found = _prior_delivery_review(current, sources=sources, members=members, seen=seen,
-        traversal=traversal, allow_consultations=allow_consultations,
-        allow_gap_continuation=allow_gap_continuation,
-        hop_limit=MAX_DELIVERY_REVIEW_HOPS if allow_consultations else 16)
+        traversal=traversal, hop_limit=MAX_DELIVERY_REVIEW_HOPS)
     if found is None:
         return None
     previous, prior, science, action, reviewed = found
@@ -1144,34 +1139,31 @@ def _assessment_reassessment(job, current, *, sources, members, include_prior_as
         changes = _assessment_authored_changes(reviewed, returned, members=members)
     if changes is not None:
         result['authored_changes'] = changes
-    if include_prior_assessments:
-        earlier = []
-        cursor = reviewed['job']
-        traversal = {}
-        while True:
-            # At the assessment cap, inspect only the cursor's known terminal
-            # conditions; do not acquire another original just to count it.
-            step_found = _prior_delivery_review(cursor, sources=sources, members=members, seen=seen,
-                traversal=traversal, hop_limit=0 if len(earlier) == 32 else 16,
-                allow_consultations=allow_consultations,
-                allow_gap_continuation=allow_gap_continuation)
-            if step_found is None:
+    earlier = []
+    cursor = reviewed['job']
+    traversal = {}
+    while True:
+        # At the assessment cap, inspect only the cursor's known terminal
+        # conditions; do not acquire another original just to count it.
+        step_found = _prior_delivery_review(cursor, sources=sources, members=members, seen=seen,
+            traversal=traversal, hop_limit=0 if len(earlier) == 32 else 16)
+        if step_found is None:
+            break
+        e_step, e_prior, e_science, e_action, e_reviewed = step_found
+        earlier.append(_prior_assessment_entry(e_step, e_prior, e_science, e_action, members=members))
+        cursor = e_reviewed['job']
+    if earlier or traversal.get('truncated'):
+        selected = []
+        for entry in earlier:
+            candidate = [*selected, entry]
+            if len(candidate) <= MAX_PRIOR_ASSESSMENTS and len(json.dumps(candidate, ensure_ascii=False).encode()) <= MAX_PRIOR_ASSESSMENTS_BYTES:
+                selected = candidate
+            else:
                 break
-            e_step, e_prior, e_science, e_action, e_reviewed = step_found
-            earlier.append(_prior_assessment_entry(e_step, e_prior, e_science, e_action, members=members))
-            cursor = e_reviewed['job']
-        if earlier or traversal.get('truncated'):
-            selected = []
-            for entry in earlier:
-                candidate = [*selected, entry]
-                if len(candidate) <= MAX_PRIOR_ASSESSMENTS and len(json.dumps(candidate, ensure_ascii=False).encode()) <= MAX_PRIOR_ASSESSMENTS_BYTES:
-                    selected = candidate
-                else:
-                    break
-            result['prior_assessments'] = selected
-            result['prior_assessments_omitted_count'] = len(earlier) - len(selected)
-            if traversal.get('truncated'):
-                result['prior_assessments_omitted_count_is_lower_bound'] = True
+        result['prior_assessments'] = selected
+        result['prior_assessments_omitted_count'] = len(earlier) - len(selected)
+        if traversal.get('truncated'):
+            result['prior_assessments_omitted_count_is_lower_bound'] = True
     return result
 
 
@@ -1341,15 +1333,10 @@ def _assessment_handoff(job, *, sources, members, policy):
     if (current is None or current.get('engineering_repair')
             or current.get('author_correction') or current.get('correction_request')):
         return None
-    version = job.get('assessment_handoff_version')
-    if type(version) is int and version in (2, 3, 4, 5):
-        reassessment = _assessment_reassessment(job, current, sources=sources, members=members,
-            include_prior_assessments=version >= 3,
-            allow_consultations=version >= 4,
-            allow_gap_continuation=version >= 5)
-        if reassessment is not None:
-            return dict(current_w=f'inputs/parents/{current["step"]:03d}/conclusion.json',
-                reassessment=reassessment)
+    reassessment = _assessment_reassessment(job, current, sources=sources, members=members)
+    if reassessment is not None:
+        return dict(current_w=f'inputs/parents/{current["step"]:03d}/conclusion.json',
+            reassessment=reassessment)
     view = {}
     for role in ('W', 'H'):
         refs = [ref['path'] for ref, parent in parents if parent['role'] == role]
@@ -1401,16 +1388,6 @@ def _assessment_handoff(job, *, sources, members, policy):
                 original=f'inputs/context/{step:03d}/scientific-original.json',
                 relation=relation, materials=[row['path'] for row in seal['materials']])
             view['previous_a']['implementations']='inputs/history/'+members[step]['navigation']['path']
-            # An accepted old job may have omitted these inputs under its then
-            # active byte quota. Preserve that exact historical omission; new
-            # jobs retain the complete material list without a byte cap.
-            retained = (job.get('assessment_handoff') or {}).get('previous_a')
-            if (isinstance(retained,dict) and retained.get('materials')==[]
-                    and retained.get('materials_unavailable_reason')=='input_material_bound'
-                    and {key:value for key,value in retained.items()
-                         if key not in {'materials','materials_unavailable_reason'}}
-                        == {key:value for key,value in view['previous_a'].items() if key!='materials'}):
-                view['previous_a'].update(materials=[],materials_unavailable_reason='input_material_bound')
     return view
 
 
@@ -1589,7 +1566,7 @@ def _role_lineage(job, parents=()):
         # Carry only the question, summary and next step, with exact navigation
         # and explicit omissions for every excluded semantic unit.
         view['research_preview']=_short_research_preview(preview)
-    return view if job.get('task_view_version')==TASK_VIEW_VERSION else _compact_model_view(view)
+    return view
 
 
 def _short_research_preview(preview):
@@ -1927,8 +1904,7 @@ def _validate_worker_consultation(job, requester):
             or not any(ref['path']==f'inputs/parents/{target["step"]:03d}/conclusion.json' for ref in job['direct_refs'])):
         raise ValueError('Worker consultation lost its exact authored requester')
     question=payload.get('consultation_question')
-    if (source.get('advisory_scope_version')!=1 or source.get('research_strategy_version')!=3
-            or not isinstance(question,str) or not question.strip() or job.get('consultation_question')!=question
+    if (not isinstance(question,str) or not question.strip() or job.get('consultation_question')!=question
             or any(source.get(key) or job.get(key) for key in ('final_only','final_report','formal_review',
                 'engineering_repair','author_correction','correction_request'))
             or source.get('purpose') is not None or source.get('evidence_return') is not None):
@@ -2015,7 +1991,6 @@ def _science_view(job, root, *, parent_sources, policy, qualified_materials, exe
         'role': job['role'], 'question': question,
         **(dict(consultation=consultation_view(job)) if job.get('purpose')=='worker_consultation' else {}),
         **(dict(supervision_request=supervision_binding(job['supervision_request'],step=job['step'],
-            research_strategy_version=job.get('research_strategy_version'),
             supervision_policy_version=(policy.get('supervision_policy') or {}).get('version'),
             supervision_budget_basis=policy.get('supervision_budget_basis')))
            if job.get('supervision_request') is not None else {}),
@@ -2244,7 +2219,7 @@ def accept_current_inventory(root: Path, step: int):
     if worker_research.applicable(job):
         from . import experiment_client
         from .protocol import stage_scope_for_job
-        inventory.research_state=worker_research.load(dict(research_strategy_version=3,
+        inventory.research_state=worker_research.load(dict(worker_research_enabled=True,
             worker_research_goal_id=policy['goal_id'],
             scope=stage_scope_for_job(root,job,task_ref=task_ref),
             record_dir=str(experiment_client._record_directory_from_facts(root,step,job)),
@@ -2772,8 +2747,7 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
     base = settings(root)
     require_current_base(root, base=base)
     if supervision_request is not None and evidence_return is not None and not (
-            base.get('advisory_scope_version')==1 and role=='A'
-            and isinstance(evidence_return,dict) and evidence_return.get('role')=='W'):
+            role=='A' and isinstance(evidence_return,dict) and evidence_return.get('role')=='W'):
         raise ValueError('Direction supervision requires an ordinary A assessment or its exact W consultation')
     from . import accepted_prefix
     retained_path=Path(root)/'jobs'/f'{step:03d}.json'
@@ -2782,9 +2756,6 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
         retained=read(regular(retained_path))
         from .protocol import require_job_format
         require_job_format(retained)
-        if (type(retained.get('advisory_scope_version')) is not type(base.get('advisory_scope_version'))
-                or retained.get('advisory_scope_version')!=base.get('advisory_scope_version')):
-            raise ValueError('Retained task changed its frozen advisory scope')
     accepted_prefix.reconcile(root)
     if retained is not None:
         from . import handoff_state
@@ -2832,7 +2803,6 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
     consultation=(evidence_return or {}).get('role')=='W'
     if supervision_request is not None:
         supervision_request=supervision_binding(supervision_request,step=step,
-            research_strategy_version=base.get('research_strategy_version'),
             supervision_policy_version=(base.get('supervision_policy') or {}).get('version'),
             supervision_budget_basis=base.get('supervision_budget_basis'))
         if supervision_request.get('policy_version')==4:
@@ -2961,10 +2931,9 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
     if consultation:
         requester=parent_facts[evidence_return['step']]
         _validate_worker_consultation(dict(step=step,role=role,direct_refs=refs,evidence_return=evidence_return,
-            advisory_scope_version=policy.get('advisory_scope_version'),
             consultation_question=requester['payload'].get('consultation_question')),requester)
     delivery_review.validate_parent(dict(step=step,role=role,evidence_return=evidence_return,
-        research_strategy_version=policy.get('research_strategy_version'),purpose=purpose,
+        purpose=purpose,
         author_correction=author_correction,correction_request=correction_request,engineering_repair=engineering_repair),parent_facts)
     unique = {}
     for item in [*materials, *[row['material'] for row in selected]]:
@@ -2994,9 +2963,9 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
     job = dict(step=step, role=role, goal_text=policy['objective'], public_root=policy['public_root'],
                instruction=instruction, direct_refs=refs, direct_materials=materials, direct_entry_points=entry_points, global_materials=globals_,
                evidence_return=evidence_return, **(dict(selected_inputs=selected) if selected else {}),
-               handoff_protocol=protocol, worker_view_version=1, lineage_projection_version=1)
-    if review_binding is None and (retained is None or 'task_view_version' in retained):
-        job['task_view_version']=retained['task_view_version'] if retained is not None else TASK_VIEW_VERSION
+               handoff_protocol=protocol)
+    if review_binding is None:
+        job['task_view_version']=TASK_VIEW_VERSION
     if update_texts:job['global_update_texts']=update_texts
     if retained is None or retained.get('managed_output_view')==1:
         job['managed_output_view']=1
@@ -3005,8 +2974,7 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
         if role=='H':
             # Existing jobs return above with their original wider frozen schema.
             job['worker_consultation_action']='wait'
-        if policy.get('advisory_scope_version')==1:
-            job['consultation_question']=parent_facts[evidence_return['step']]['payload']['consultation_question']
+        job['consultation_question']=parent_facts[evidence_return['step']]['payload']['consultation_question']
     if retained is not None:
         if retained.get('project') != policy.get('project'):
             raise ValueError('Frozen scientific project changed')
@@ -3056,35 +3024,17 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
     elif 'subagents' in (policy.get('role_profiles') or {}).get(role,{}):
         job['native_subagents']=policy['role_profiles'][role]['subagents']
         profiles.native_subagents(policy,job)
-    if (retained.get('live_feedback_version') if retained is not None else policy.get('live_feedback_version')) == 1:
-        job['live_feedback_version'] = 1
-    if (retained.get('experiment_interface_version') if retained is not None else policy.get('experiment_interface_version')) == 1:
-        job['experiment_interface_version'] = 1
-    if (retained.get('managed_admission_version') if retained is not None else policy.get('managed_admission_version')) == 1:
-        job['managed_admission_version'] = 1
     if policy.get('experiment_mode') is not None:
         job['experiment_mode'] = policy['experiment_mode']
     if policy.get('execution_config') is not None:
         job['execution_config_record']=policy['execution_config']
-    strategy=retained if retained is not None else policy
-    job['research_strategy_version']=strategy['research_strategy_version']
-    job['advisory_scope_version']=strategy['advisory_scope_version']
     # Old jobs keep their absent marker and exact frozen text on rebuild.
     if (retained.get('worker_delivery_owner') is True if retained is not None
             else (policy.get('delivery_review_policy') or {}).get('worker_delivery_owner') is True):
         job['worker_delivery_owner']=True
-    if retained is not None:
-        if 'worker_continuity_version' in retained:
-            job['worker_continuity_version']=retained['worker_continuity_version']
-    else:
-        latest_parent=max((int(Path(ref['path']).parts[2]) for ref in job.get('direct_refs',[])),
-            default=step-1)
-        job['worker_continuity_version']=(3 if role=='W' and job.get('normal_resume') is not None
-            and latest_parent!=step-1 else 2)
     advice = retained.get('role_guidance') if retained is not None else policy.get('role_guidance', {}).get(role)
     if advice is not None:
         job['role_guidance'] = advice
-    job['handoff_authority_version'] = 1
     from . import guidance
     job['native_role_instruction'] = (retained['native_role_instruction'] if retained is not None
                                       else advice if advice is not None else
@@ -3146,10 +3096,6 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
         for row in stopped_candidates['candidates']:
             if row['candidate_id'] in mapping or row['reference'] in mapping.values():
                 raise ValueError('Stopped candidate identity collides with accepted history')
-    if retained is None and role == 'A':
-        job['assessment_handoff_version'] = 5
-    elif retained is not None and 'assessment_handoff_version' in retained:
-        job['assessment_handoff_version'] = retained['assessment_handoff_version']
     if retained is not None:
         if 'assessment_handoff' in retained:
             job['assessment_handoff'] = retained['assessment_handoff']
@@ -3623,9 +3569,6 @@ def validate_original(source, *, _active=None, _memo=None, controls_only=False):
     require_settings_format(policy)
     job = handoff_state.material_inputs(originals.context_root(source), job,
         sources=material_sources, source=source)
-    if (type(job.get('advisory_scope_version')) is not type(policy.get('advisory_scope_version'))
-            or job.get('advisory_scope_version')!=policy.get('advisory_scope_version')):
-        raise ValueError('Scientific original changed its frozen advisory scope')
     job_path = originals.resolve_ref(source, dict(path=f'jobs/{source.step:03d}.json'))
     seal = read(originals.source_record(source, 'result-identity.json'))
     _candidate_reference_version(seal)
@@ -3868,9 +3811,6 @@ def load_validated_input_facts(root,work,job,*,base,policy,head,sources=None):
     execution_authority.validate_job(root,job,facts=authority_facts)
     if 'source_provenance' in job and job.get('source_restrictions') != qualification.status_from_facts(job,document,facts=inputs):
         raise ValueError('Frozen source restriction view changed')
-    if (type(job.get('advisory_scope_version')) is not type(policy.get('advisory_scope_version'))
-            or job.get('advisory_scope_version')!=policy.get('advisory_scope_version')):
-        raise ValueError('Scientific task changed its frozen advisory scope')
     if job.get('experiment_mode')!=policy.get('experiment_mode'):
         raise ValueError('Frozen experiment mode differs from its original settings')
     selected=policy.get('execution_config')
@@ -3884,9 +3824,8 @@ def load_validated_input_facts(root,work,job,*,base,policy,head,sources=None):
         if (job['history'].get('audit_projection_version') != 1
                 or job['history'].get('adjacent_audit') != job.get('candidate_audit')):
             raise ValueError('Frozen audit projection differs from its task boundary')
-    if job.get('handoff_authority_version') == 1:
-        if job.get('role_guidance') and job.get('native_role_instruction') != job['role_guidance']:
-            raise ValueError('Native role instruction differs from its frozen scientific guidance')
+    if job.get('role_guidance') and job.get('native_role_instruction') != job['role_guidance']:
+        raise ValueError('Native role instruction differs from its frozen scientific guidance')
     task_view=_validate_task_view(root,work,job)
     if job['global_materials'] != _global_materials(root,base=base):
         raise ValueError('Bound global context changed')

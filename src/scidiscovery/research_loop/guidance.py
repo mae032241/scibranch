@@ -136,8 +136,7 @@ def role_instruction(job):
 
 def advisory_assessment(job):
     """The frozen ordinary-advice contract excludes protected/final scopes."""
-    return (job.get('advisory_scope_version') == 1 and job.get('research_strategy_version') == 3
-        and job.get('role') == 'A' and purpose(job) in {'assessment','worker_consultation'}
+    return (job.get('role') == 'A' and purpose(job) in {'assessment','worker_consultation'}
         and not any(job.get(key) for key in ('engineering_repair','author_correction','correction_request')))
 
 

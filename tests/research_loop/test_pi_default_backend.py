@@ -22,7 +22,7 @@ import pytest
 from execution_fixtures import execution_registry
 from scidiscovery.research_loop import (backends, budget, configuration_form,
     contracts as c, controller, execution, experiments, formal_review, native,
-    pi_backend as pi, pi_namespace, native_recovery, research_config, worker_research)
+    pi_backend as pi, pi_namespace, native_recovery, protocol, research_config, worker_research)
 from test_pi_backend_v2 import (OPTIONS, adapter,
     collect_separately, configure_installed_pi_fixture, installed_pi_fixture,
     options, settings)
@@ -110,7 +110,7 @@ def test_default_pi_controller_starts_v3_w_without_an_initial_h_or_native_proces
     monkeypatch.setattr(subprocess, 'Popen', forbidden)
     monkeypatch.setattr(subprocess, 'run', forbidden)
     prepared = research_config.prepare(**value)
-    assert prepared['research_strategy_version'] == 3 and prepared['experiment_mode'] == 'local'
+    assert prepared['handoff_protocol'] == protocol.CURRENT and 'research_strategy_version' not in prepared and prepared['experiment_mode'] == 'local'
     called = []
     def stop(root, step, **kwargs):
         called.append(c.read(root/'jobs'/f'{step:03d}.json'))
@@ -119,7 +119,7 @@ def test_default_pi_controller_starts_v3_w_without_an_initial_h_or_native_proces
     controller.run(value['root'])
     assert len(called) == 1
     assert (called[0]['step'], called[0]['role'], called[0]['direct_refs']) == (1, 'W', [])
-    assert called[0]['research_strategy_version'] == 3
+    assert called[0]['handoff_protocol'] == protocol.CURRENT and 'research_strategy_version' not in called[0]
     assert not (value['root']/'jobs/002.json').exists()
     assert not (execution.origin(value['root'], 1)/'native-process.json').exists()
 
@@ -450,7 +450,7 @@ def test_installed_pi_defaults_use_actual_managed_local_and_current_collector(
         prepared = research_config.prepare(**value)
         root = value['root']; work = c.workspace(root, 1)
         assert 'research_strategy_version' not in value
-        assert prepared['research_strategy_version'] == 3 and prepared['experiment_mode'] == 'local'
+        assert prepared['handoff_protocol'] == protocol.CURRENT and 'research_strategy_version' not in prepared and prepared['experiment_mode'] == 'local'
         assert Path(prepared['native_launcher_argv'][0]).resolve() == Path(launcher)
         assert {k: prepared['resume_policy'][k] for k in pi.DEFAULT_RESUME_POLICY} == pi.DEFAULT_RESUME_POLICY
         assert 'native_home' not in prepared['resume_policy']
@@ -461,7 +461,7 @@ def test_installed_pi_defaults_use_actual_managed_local_and_current_collector(
         for key in COMMON_POLICIES:
             assert key not in prepared
         job = c.build_job(root, 1, 'W', [])
-        assert job['research_strategy_version'] == 3 and job['direct_refs'] == []
+        assert job['handoff_protocol'] == protocol.CURRENT and 'research_strategy_version' not in job and job['direct_refs'] == []
         (work/'code').mkdir(exist_ok=True)  # Empty fixture slot; native Bash writes the actual source.
         originals = {path: path.read_bytes() for path in (root/'settings.json', root/'jobs/001.json', work/'science-task.json')}
         c.write(root/'host-started.json', budget.clock_stamp()); budget.transition(root, 'advance', 'pi_default_activation_fixture')
@@ -536,7 +536,7 @@ def test_installed_pi_defaults_use_actual_managed_local_and_current_collector(
     calls = managed.calls(); assert len(calls) == 1
     call = calls[0]; accepted = managed.accepted(call.name)
     assert accepted['code_version']['logical_root'] == 'code'
-    assert config['research_strategy_version'] == 3
+    assert config['worker_research_enabled'] is True and config['scope']['handoff_protocol'] == protocol.CURRENT and 'research_strategy_version' not in config
     binding = worker_research.check_binding(accepted['mechanism_binding'], config['scope'])
     assert binding['mechanism_ref'] == DEFAULT_RESEARCH['mechanism_ref']
     assert binding['research_binding']['question'] == DEFAULT_RESEARCH['declarations'][0]['question']
@@ -575,7 +575,7 @@ def test_installed_pi_default_required_metadata_loss_never_repairs_or_replays(
         configure_installed_pi_fixture(agent, url)
         prepared = research_config.prepare(**value)
         assert 'research_strategy_version' not in value
-        assert prepared['research_strategy_version'] == 3 and prepared['experiment_mode'] == 'local'
+        assert prepared['handoff_protocol'] == protocol.CURRENT and 'research_strategy_version' not in prepared and prepared['experiment_mode'] == 'local'
         assert prepared['resume_policy']['output_repair'] is True
         assert prepared['worker_fragment_policy']['max_context_windows'] == 1
         root = value['root']; c.build_job(root, 1, 'W', [])
@@ -608,7 +608,7 @@ def test_installed_pi_default_required_metadata_loss_never_repairs_or_replays(
     assert any(row.get('type') == 'message' and row['message']['role'] == 'assistant'
         and wire_text(row['message']['content']) == final for row in rows)
     config = c.read(record/'experiment-config.json')
-    assert config['research_strategy_version'] == 3
+    assert config['worker_research_enabled'] is True and config['scope']['handoff_protocol'] == protocol.CURRENT and 'research_strategy_version' not in config
     managed = experiments.Records(config)
     calls = managed.calls(); assert len(calls) == 1
     binding = worker_research.check_binding(managed.accepted(calls[0].name)['mechanism_binding'], config['scope'])

@@ -255,9 +255,14 @@ def normalize(options, *, frozen_skill_selection=None):
     """Apply defaults; an exact fork retains its already expanded Skill names."""
     result = copy.deepcopy(options)
     from .protocol import require_preparation_behavior
-    require_preparation_behavior(result.get('research_strategy_version',3),
-        supervision_policy=result.get('supervision_policy'),
-        worker_fragment_policy=result.get('worker_fragment_policy'))
+    if result.get('research_strategy_version') is not None:
+        require_preparation_behavior(result['research_strategy_version'],
+            supervision_policy=result.get('supervision_policy'),
+            worker_fragment_policy=result.get('worker_fragment_policy'))
+    else:
+        require_preparation_behavior(
+            supervision_policy=result.get('supervision_policy'),
+            worker_fragment_policy=result.get('worker_fragment_policy'))
     if result.get('native_options') is None:
         result['native_options'] = {}
     backend_name=result.get('native_backend', backends.DEFAULT_BACKEND)
@@ -581,10 +586,7 @@ def validate_update(root, document, *, base=None):
         if key in original:
             settings[key] = copy.deepcopy(original[key])
     # Preserve historical options which have no public declaration field.
-    for key in ('node_budget_mode', 'handoff_authority_version',
-                'lineage_projection_version', 'selection_protocol', 'live_feedback_version',
-                'experiment_interface_version', 'managed_admission_version', 'worker_view_version',
-                'research_strategy_version'):
+    for key in ('node_budget_mode', 'selection_protocol'):
         if key in previous:
             settings[key] = copy.deepcopy(previous[key])
         else:

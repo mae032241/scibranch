@@ -3,15 +3,13 @@ from pathlib import Path
 
 import pytest
 
-from scidiscovery.research_loop import contracts as c, experiment_client
+from scidiscovery.research_loop import contracts as c, experiment_client, protocol
 from cov_execution import lineage as cov_lineage
 from scidiscovery.research_loop import experiments as e, instance_archive, instance_owner
 
 
-def task(root, step=2, version=1):
-    job=dict(step=step, role='W')
-    if version is not None:
-        job['worker_view_version']=version
+def task(root, step=2):
+    job=dict(step=step, role='W', handoff_protocol=protocol.CURRENT)
     path=root/'jobs'/f'{step:03d}.json'
     c.write(path,job)
     directory=experiment_client.record_directory(root,step)
@@ -19,12 +17,10 @@ def task(root, step=2, version=1):
     return path,config
 
 
-@pytest.mark.parametrize('version',[None,1])
-def test_record_namespace_preserves_exact_job_and_owner(tmp_path,version):
-    path,config=task(tmp_path,version=version)
+def test_record_namespace_preserves_exact_job_and_owner(tmp_path):
+    path,config=task(tmp_path)
     original=path.read_bytes()
-    expected=(tmp_path/'host-runtime/experiment-control/002/records'
-        if version==1 else tmp_path/'project/nodes/002/work/lineage')
+    expected=tmp_path/'host-runtime/experiment-control/002/records'
     assert Path(config['record_dir'])==expected
     assert experiment_client.root_for_configuration(config)==tmp_path
     assert instance_owner.configuration_root(config)==tmp_path
@@ -59,7 +55,7 @@ def test_standalone_commands_keep_no_managed_owner(tmp_path):
 
 
 def test_archive_includes_new_and_frozen_legacy_records_and_leases(tmp_path):
-    _,old=task(tmp_path,step=1,version=None)
+    _,old=task(tmp_path,step=1)
     _,new=task(tmp_path,step=2)
     for config in (old,new):
         records=Path(config['record_dir']);records.mkdir(parents=True)

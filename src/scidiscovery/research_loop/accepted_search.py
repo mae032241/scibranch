@@ -221,7 +221,7 @@ def _live_mechanisms(delta, job, observation, *, origin, initial_calls):
     Call publication already bound the immutable declaration. The existing
     mechanism table gains stable identities; no second scientific ledger exists.
     """
-    if job.get('research_strategy_version')!=3 or job['role']!='W':return
+    if job['role']!='W':return
     snapshots=[(call.get('mechanism_binding') or {}).get('research_binding')
         for call in (observation or {}).get('managed_calls',[])]
     research=(observation or {}).get('research_state') or {}
@@ -449,7 +449,7 @@ def prepare_node_from_facts(root, job, payload, seal, *, summary, lookup, observ
             c.guidance.advisory_assessment(job) and job.get('supervision_request') is not None),policy=policy,
         budget_fraction=budget_fraction,completion_fraction=completion_fraction,budget_facts=budget_facts,automatic_review_cost=automatic_review_cost,question_changed=question_changed,job_ref=job_ref,
         final_review_frontier=final_review_frontier,inherited_supervision_admission=inherited_supervision_admission)
-    if role=='W' and job.get('research_strategy_version')==3:
+    if role=='W':
         from . import supervision
         for row in ((observation or {}).get('research_state') or {}).get('mechanisms',{}).values():
             current['supervision']=supervision.declare_investment(current['supervision'],dict(
@@ -653,70 +653,6 @@ def _supervision(delta, job, payload, seal, observation, *, origin, bindings, va
         source_w=delta.summary.get('last_w'),inherited_admission=inherited_supervision_admission)
     fraction=request.get('budget_fraction') if isinstance(request,dict) else None
     state=supervision.observe(supervision.observe(state,fraction),budget_fraction)
-    diagnostics=[]
-    def diagnostic(index,reason):
-        diagnostics.append(dict(source_step=job['step'],pointer=f'/exploration_rounds/{index}' if index is not None else '/exploration_rounds',reason=reason))
-    if job['role']=='W' and valid and job.get('research_strategy_version')!=3:
-        declarations=c.scientific_field(job,payload,'exploration_rounds')
-        if declarations is None:
-            diagnostic(None,'no_declared_scientific_rounds')
-        elif not isinstance(declarations,list):
-            diagnostic(None,'invalid_scientific_round_declaration')
-        else:
-            calls={}
-            for call_index,call in enumerate((observation or {}).get('managed_calls',[])):
-                calls.setdefault(call.get('call_id'),[]).append((call_index,call))
-            for index,authored in enumerate(declarations):
-                if (not isinstance(authored,dict) or set(authored)!={'mechanism','question','call_ids','finding'}
-                        or any(not isinstance(authored.get(field),str) or not authored[field].strip() for field in ('mechanism','question','finding'))
-                        or not isinstance(authored.get('call_ids'),list) or not authored['call_ids']
-                        or any(not isinstance(call,str) or not call for call in authored['call_ids'])
-                        or len(set(authored['call_ids']))!=len(authored['call_ids'])):
-                    diagnostic(index,'invalid_scientific_round_declaration');continue
-                ref=authored['mechanism'];expected=bindings.get(ref)
-                if expected is None:
-                    diagnostic(index,'unbound_direction');continue
-                evidence=[];identities=[];reason=None
-                for identity in authored['call_ids']:
-                    matches=calls.get(identity,[])
-                    if len(matches)!=1:
-                        reason='ambiguous_or_missing_current_w_call';break
-                    call_index,call=matches[0];binding=call.get('mechanism_binding')
-                    proof=call.get('accepted')
-                    if call.get('status') not in {'known_success','known_failed'}:
-                        reason='original_outcome_unknown';break
-                    if (not isinstance(binding,dict) or binding.get('mechanism_ref')!=ref
-                            or any(binding.get(key)!=expected.get(key) for key in ('source_step','source_ref','source_role'))):
-                        reason='exact_direction_binding_mismatch';break
-                    if (not isinstance(proof,dict) or not isinstance(proof.get('path'),str)
-                            or type(proof.get('size_bytes')) is not int or proof['size_bytes']<0):
-                        reason='exact_call_original_unavailable';break
-                    # The source owner and original logical path identify a
-                    # call. Byte size and archive snapshot aliases do not.
-                    proof_key=json.dumps(dict(origin_identity=origin,path=proof['path']),
-                        sort_keys=True,separators=(',',':'))
-                    if proof_key in identities or delta.get('round_call',proof_key) is not None:
-                        reason='original_already_counted';break
-                    identities.append(proof_key)
-                    evidence.append(dict(call_id=identity,call_index=call_index,
-                        status=call['status'],accepted=copy.deepcopy(proof),
-                        mechanism_binding=copy.deepcopy(binding),observation_ref=copy.deepcopy(seal.get('observations'))))
-                if reason:
-                    diagnostic(index,reason);continue
-                round_id=f'w{job["step"]:03d}.r{index+1}'
-                fact=dict(round_id=round_id,source_step=job['step'],source_role='W',
-                    origin_identity=copy.deepcopy(origin),pointer=f'/exploration_rounds/{index}',
-                    scientific_original_ref=copy.deepcopy(seal.get('raw_ref')),
-                    mechanism=ref,question=authored['question'],finding=authored['finding'],
-                    call_ids=copy.deepcopy(authored['call_ids']),evidence=evidence,
-                    ordinal=state['total_rounds']+1)
-                delta.put('round',round_id,fact)
-                for identity in identities:
-                    delta.put('round_call',identity,dict(round_id=round_id,source_step=job['step']))
-                state=supervision.add_round(state,fact)
-    if diagnostics:
-        state['diagnostics']=diagnostics[:4]
-        state['diagnostics_omitted_count']=max(0,len(diagnostics)-4)
     from . import decision
     returned_advice=decision.advice_returned(job,payload)
     result=c.scientific_field(job,payload,'supervision_result') if job['role']=='A' else None

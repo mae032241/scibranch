@@ -261,10 +261,10 @@ def _require_new_execution(config, *, existing_outputs=False):
     # cannot lend its earlier full-task grant to the latest narrow repair.
     if intent.get('output_repair') is not None or intents[-1][1].get('output_repair') is not None:
         raise UnsupportedExecution('Output repair permits original results only; no new scientific execution or compilation')
-    from . import author_closeout
+    from . import author_closeout, worker_research
     if not existing_outputs and (author_closeout.author_intent(intent) or author_closeout.author_intent(intents[-1][1])):
         raise UnsupportedExecution('Author closeout permits completed originals only; no new scientific execution or compilation')
-    if config.get('research_strategy_version')==3 or existing_outputs:
+    if worker_research.enabled(config) or existing_outputs:
         if (number!=len(intents)-1 or (record/'native-outcome.json').exists()
                 or (record/'stage-end.json').exists()
                 or (c.host_record(c.workspace(root,step))/'result-identity.json').exists()):
@@ -414,7 +414,7 @@ def registration(executor):
 HOST_CONFIGURATION_FIELDS = frozenset({'scope','record_dir','native_attempt','admission','breadth',
     'engineering_repair','execution_interface','registered_implementation', 'host_execution_authority',
     'execution_host_services', 'frozen_execution_interface', 'worker_view_version', 'host_launch_implementation',
-    'storage_policy','research_strategy_version','worker_research_seed','worker_research_goal_id'})
+    'storage_policy','research_strategy_version','worker_research_enabled','worker_research_seed','worker_research_goal_id'})
 
 
 def operator_configuration(value, base=None, *, initial_research_seconds=...):
@@ -875,7 +875,7 @@ def _candidate_view(config, value, *, candidate_references=None):
     from . import candidate_refs, contracts as c,experiment_client
     root=experiment_client.root_for_configuration(config)
     job=c.read(c.regular(root/'jobs'/f'{config["scope"]["step"]:03d}.json'))
-    references=(candidate_references or {}) if job.get('worker_view_version')==1 else {}
+    references=candidate_references or {}
     def public(identity):
         return references[identity] if identity in references else candidate_refs.public_reference(root,job,identity)
     def row(item):
@@ -898,10 +898,8 @@ def _candidate_view(config, value, *, candidate_references=None):
 def _current_call_candidate_references(config, accepted, completed, *, registrations=None):
     """Map current-step local-result-v1 candidate IDs to readable scientific references."""
     if accepted is None or not isinstance(completed, dict) or instance_owner.configuration_root(config) is None:return {}
-    from . import contracts as c, experiment_client, generic_results
-    root = experiment_client.root_for_configuration(config)
-    job = c.read(c.regular(root / 'jobs' / f'{accepted["scope"]["step"]:03d}.json'))
-    if job.get('worker_view_version') != 1:return {}
+    from . import experiment_client, generic_results
+    experiment_client.root_for_configuration(config)
     if generic_results.protocol(accepted.get('interface', {})) != LOCAL_RESULT_PROTOCOL:return {}
     call_id = accepted['call_id']
     step = accepted['scope']['step']
@@ -1226,12 +1224,6 @@ def configure(root,step,executor,config,output,*,worker_options=None):
     root=Path(root).resolve()
     material_sources = {}
     job=c.read_job(root/'jobs'/f'{step:03d}.json', sources=material_sources)
-    versions=(configuration_updates.for_job(root, job).get('experiment_interface_version'),job.get('experiment_interface_version'))
-    if any(type(value) is not int or value!=VERSION for value in versions):
-        raise UnsupportedExecution('Preserved scientific instance is read-only; prepare a new registered instance')
-    versions=(configuration_updates.for_job(root, job).get('managed_admission_version'),job.get('managed_admission_version'))
-    if any(type(value) is not int or value!=ADMISSION_VERSION for value in versions):
-        raise UnsupportedExecution('Preserved scientific admission is read-only; prepare a new instance')
     c._validate_inputs(root,c.workspace(root,step),job,_sources=material_sources)
     record=execution.record(root,step)
     if c.read(c.regular(record/'native-intent.json')).get('task_ref')!=c.record_ref(root/'jobs'/f'{step:03d}.json'):
@@ -1264,26 +1256,24 @@ def configure(root,step,executor,config,output,*,worker_options=None):
     value['storage_policy'] = task_settings.get('storage_policy')
     from . import worker_research
     if worker_research.applicable(job):
-        value['research_strategy_version'] = 3
+        value['worker_research_enabled'] = True
         value['worker_research_goal_id']=task_settings['goal_id']
         value['worker_research_seed']=list((job.get('search') or {}).get('worker_research',{}).get('seed',[]))
     client = None
-    if job.get('worker_view_version') == 1:
-        from . import experiment_client
-        value['worker_view_version'] = 1
-        original=record/'experiment-config.json'
-        if original.exists():
-            retained=c.read(c.regular(original))
-            if 'host_launch_implementation' in retained:value['host_launch_implementation']=retained['host_launch_implementation']
-        if Path(output).absolute().parent==c.workspace(root,step)/'work':
-            if experiment_client.location(output) != (root, step):
-                raise IntegrityError('Execution client differs from its canonical task workspace')
-            client = experiment_client.stub(job, native_attempt['number'])
-            if Path(output).exists():
-                old=c.read(c.regular(Path(output)))
-                if (not isinstance(old,dict) or set(old)!=set(client)
-                        or old.get('step')!=step or old.get('worker_view_version')!=1):
-                    raise IntegrityError('Frozen execution client changed')
+    value['worker_view_version'] = 1
+    original=record/'experiment-config.json'
+    if original.exists():
+        retained=c.read(c.regular(original))
+        if 'host_launch_implementation' in retained:value['host_launch_implementation']=retained['host_launch_implementation']
+    if Path(output).absolute().parent==c.workspace(root,step)/'work':
+        if experiment_client.location(output) != (root, step):
+            raise IntegrityError('Execution client differs from its canonical task workspace')
+        client = experiment_client.stub(job, native_attempt['number'])
+        if Path(output).exists():
+            old=c.read(c.regular(Path(output)))
+            if (not isinstance(old,dict) or set(old)!=set(client)
+                    or old.get('step')!=step or old.get('worker_view_version')!=1):
+                raise IntegrityError('Frozen execution client changed')
     if configuration_updates.for_job(root, job).get('execution_resource_policy') is not None and job['role'] == 'W':
         from . import execution_authority
         value['host_execution_authority'] = execution_authority.contract(root, job)
@@ -1690,7 +1680,8 @@ class Records:
     @_configuration_effect
     def _accept(self, descriptor, metadata, interface, *, client_facts, expected_calls=None, mechanism=None, recovery_admission=None, recovery_binding=None, preflight_binding=None, preflight_review=None, operation_context=None, _local_preparation=False):
         """Snapshot inputs before the short accept.lock publication section."""
-        if not (self.config.get('research_strategy_version')==3 and recovery_admission is not None):
+        from . import worker_research
+        if not (worker_research.enabled(self.config) and recovery_admission is not None):
             _require_new_execution(self.config)
         from .protocol import require_scope
         require_scope(self.config['scope'])
@@ -2602,7 +2593,8 @@ def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, cl
         defer_declaration=True)
     except (ReviewRequired,breadth.OpportunityRequired) as error:_raise_admission_refusal(error)
     except ConcurrentExecution:return None
-    if binding is not None and not config.get('research_strategy_version')==3:mechanism=binding['mechanism_ref']
+    from . import worker_research
+    if binding is not None and not worker_research.enabled(config):mechanism=binding['mechanism_ref']
     if local_preparation:
         from . import worker_execution_bridge
         try:worker_execution_bridge.local_process_available()
@@ -2614,7 +2606,7 @@ def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, cl
     if config.get('host_execution_authority') is not None:
         from . import execution_authority
         try:call_id=execution_authority.host_services(config).call_identity(payload,len(expected_calls)+1,
-            binding if config.get('research_strategy_version')==3 else
+            binding if worker_research.enabled(config) else
             binding['mechanism_ref'] if binding is not None else mechanism)
         except breadth.OpportunityRequired as error:_raise_admission_refusal(error)
         if not local_preparation:
@@ -2712,7 +2704,7 @@ def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, cl
         try:
             accepted = records._accept(prepared, metadata, config['execution_interface'],client_facts=client_facts,
                 expected_calls=expected_calls,mechanism=mechanism,operation_context=operation_context,
-                preflight_binding=binding if config.get('research_strategy_version')==3 else None,
+                preflight_binding=binding if worker_research.enabled(config) else None,
                 preflight_review=preflight_review,
                 _local_preparation=local_preparation)
         except (ReviewRequired,breadth.OpportunityRequired,ConcurrentExecution) as error:
@@ -4751,8 +4743,7 @@ def _source_control_metadata(config, accepted, *, verify_signatures=False, sourc
     else:
         source=originals.at_step(source,config['scope']['step'])
         root=Path(source.original_root);job=originals.source_job(source)
-        records=(root/'host-runtime/experiment-control'/f'{job["step"]:03d}'/'records'
-            if job.get('worker_view_version')==experiment_client.VERSION else c.workspace(root,job['step'])/'work/lineage')
+        records=root/'host-runtime/experiment-control'/f'{job["step"]:03d}'/'records'
         if config.get('record_dir')!=str(records):raise IntegrityError('Scientific control record namespace changed')
     if verify_signatures and not (root/'execution-authority/host-key-source.json').exists():return None
     def entry_owner(path,reference=None):
@@ -4965,23 +4956,22 @@ def _source_control_metadata(config, accepted, *, verify_signatures=False, sourc
                     raise IntegrityError('Scientific compiler input alias or original metadata changed')
                 control_paths.update((control_address(producer_seal),
                     str(Path(producer.original_root)/relative)))
-            if type(compiler_job.get('worker_view_version')) is int and compiler_job['worker_view_version']==1:
-                output=Path(compiler['output']['path']);client_ref=item.get('client_binding')
-                if (type(compiler_config.get('worker_view_version')) is not int or compiler_config['worker_view_version']!=1
-                        or compiler_config.get('record_dir')!=str(root/'host-runtime/experiment-control'/f'{step:03d}'/'records')
-                        or output.parent.parent!=Path(compiler_config['record_dir']).parent/'implementations'
-                        or re.fullmatch(r'I[0-9]{3,}',output.parent.name) is None or output.name!='package.json'
-                        or client_ref!=control_ref(output.parent/'client.json')):
-                    raise IntegrityError('Scientific compiler client lost its sealed control binding')
-                client=read_control(client_ref)
-                control_paths.add(control_address(client_ref))
-                expected=dict(worker_implementation_version=1,implementation_ref=output.parent.name)
-                if (set(client)!={'client','public_path','package'} or client['client']!=expected
-                        or type(client['client'].get('worker_implementation_version')) is not int
-                        or client['package']!=compiler['output']
-                        or client['public_path']!=material.get('original_source',material['source'])
-                        or not Path(client['public_path']).is_relative_to(c.workspace(root,step)/'artifacts')):
-                    raise IntegrityError('Scientific compiler client differs from its sealed material')
+            output=Path(compiler['output']['path']);client_ref=item.get('client_binding')
+            if (type(compiler_config.get('worker_view_version')) is not int or compiler_config['worker_view_version']!=1
+                    or compiler_config.get('record_dir')!=str(root/'host-runtime/experiment-control'/f'{step:03d}'/'records')
+                    or output.parent.parent!=Path(compiler_config['record_dir']).parent/'implementations'
+                    or re.fullmatch(r'I[0-9]{3,}',output.parent.name) is None or output.name!='package.json'
+                    or client_ref!=control_ref(output.parent/'client.json')):
+                raise IntegrityError('Scientific compiler client lost its sealed control binding')
+            client=read_control(client_ref)
+            control_paths.add(control_address(client_ref))
+            expected=dict(worker_implementation_version=1,implementation_ref=output.parent.name)
+            if (set(client)!={'client','public_path','package'} or client['client']!=expected
+                    or type(client['client'].get('worker_implementation_version')) is not int
+                    or client['package']!=compiler['output']
+                    or client['public_path']!=material.get('original_source',material['source'])
+                    or not Path(client['public_path']).is_relative_to(c.workspace(root,step)/'artifacts')):
+                raise IntegrityError('Scientific compiler client differs from its sealed material')
         return dict(subject=subject,compiler=compiler,compiled=item,code_version=version,control_paths=control_paths)
     except (KeyError,TypeError,AttributeError) as error:
         raise IntegrityError('Scientific source control metadata is malformed') from error
@@ -5012,8 +5002,7 @@ def _code_version_binding(config, accepted, *, source=None):
         from . import originals
         source=originals.at_step(source,config['scope']['step'])
         root=Path(source.original_root);job=originals.source_job(source)
-        records=(root/'host-runtime/experiment-control'/f'{job["step"]:03d}'/'records'
-            if job.get('worker_view_version')==experiment_client.VERSION else c.workspace(root,job['step'])/'work/lineage')
+        records=root/'host-runtime/experiment-control'/f'{job["step"]:03d}'/'records'
         if (config.get('record_dir')!=str(records) or job.get('role')!='W'
                 or accepted['scope'].get('job_ref')!=dict(path=str(root/'jobs'/f'{job["step"]:03d}.json'))):
             raise IntegrityError('Accepted code version lost its original task configuration')

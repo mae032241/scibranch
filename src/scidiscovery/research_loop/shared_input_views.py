@@ -464,9 +464,7 @@ def _host_aliases(root, work, inventory, job, record, binding):
     for number in ('001','002'):
         existing(root/'host-recovery/author-context'/f'{step:03d}'/number/'author-science-context')
     if job.get('role')=='W':
-        record_directory=(root/'host-runtime/experiment-control'/f'{step:03d}'/'records'
-            if type(job.get('worker_view_version')) is int and job['worker_view_version']==1
-            else node/'work/lineage')
+        record_directory=root/'host-runtime/experiment-control'/f'{step:03d}'/'records'
         private=root/'host-runtime/experiment-control'/f'{step:03d}'
         for holder in (record_directory,private/'scientific-output-views',
                 private/'implementations',origin/'compiled-implementations'):
@@ -548,9 +546,6 @@ def _load_wake_facts(root, job, native):
     def document(path):
         if path not in documents:documents[path] = c.read(path)
         return documents[path]
-    def original(reference):
-        return resolve({key: reference[key]
-            for key in ('path', 'size_bytes', 'file_stat') if key in reference})
     # The same W may consume several batches before yielding its result. Keep
     # every selected wake's original outputs available in later turns, including
     # reentry and temporary native recovery, using the existing exact chain.
@@ -569,15 +564,8 @@ def _load_wake_facts(root, job, native):
         if accepted['scope'] != config['scope'] or accepted['interface'] != config['execution_interface']:
             raise _unsupported('a selected wake original changed its accepted owner')
         prefix = Path('work/execution-results') / accepted['call_id']
-        if job.get('worker_view_version') == 1:
-            for output in e.scientific_outputs(config, observed):
-                mappings.append((Path(output.local_path), prefix / 'outputs' / output.name))
-        else:
-            for output in observed['outputs']:
-                mappings.append((original(output), prefix / 'outputs' / output['name']))
-            for index, proof in enumerate(observed['proofs'], 1):
-                mappings.append((original(proof), prefix / 'originals' / f'{index:03d}'))
-            mappings.append((resolve(observed['completed']), prefix / 'result.json'))
+        for output in e.scientific_outputs(config, observed):
+            mappings.append((Path(output.local_path), prefix / 'outputs' / output.name))
     return mappings
 
 
@@ -591,14 +579,14 @@ def validate_task_from_facts(job, task):
     if job.get('formal_review'):return
     from . import contracts as c
     version=job.get('task_view_version')
-    if version is not None and (type(version) is not int or version not in (2,3)):
+    if type(version) is not int or version!=c.TASK_VIEW_VERSION:
         raise ValueError('Unsupported frozen scientific task view shape')
     expected_global=dict(objective='inputs/global/objective.md',
         updates=[row['path'] for row in job['global_materials'][1:]])
     parents=task.get('parents',[]) if isinstance(task,dict) else None
     if (not isinstance(task,dict) or task.get('role')!=job['role']
             or task.get('global')!=expected_global
-            or (task.get('public_root')!=job['public_root'] if version is None else 'public_root' in task)
+            or 'public_root' in task
             or not isinstance(parents,list) or any(not isinstance(row,dict) for row in parents)):
         raise ValueError('Frozen scientific task changed its input binding')
     expected={row['path'] for row in job['direct_refs']}
@@ -606,12 +594,7 @@ def validate_task_from_facts(job, task):
     if (any(not isinstance(path,str) for path in actual) or len(actual)!=len(expected) or set(actual)!=expected):
         raise ValueError('Frozen scientific task changed its exact parents')
     consultation=c.consultation_view(job)
-    actual_consultation=task.get('consultation')
-    if consultation is not None and version!=3:
-        if (not isinstance(actual_consultation,dict) or not isinstance(actual_consultation.get('scope'),str)):
-            raise ValueError('Frozen scientific task changed its exact consultation requester')
-        actual_consultation={key:value for key,value in actual_consultation.items() if key!='scope'}
-    if actual_consultation!=consultation:
+    if task.get('consultation')!=consultation:
         raise ValueError('Frozen scientific task changed its exact consultation requester')
     if 'assessment_handoff' in job and task.get('assessment_handoff')!=job['assessment_handoff']:
         raise ValueError('Frozen scientific task changed its assessment sources')

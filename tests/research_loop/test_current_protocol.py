@@ -9,7 +9,8 @@ import pytest
 
 from scidiscovery.research_loop import (
     budget, candidate_audit, checkpoint, cli, continuation, contracts as c,
-    controller, correction, delivery, experiments, history, native, protocol, runtime,
+    controller, correction, delivery, experiments, fork_runtime, fork_service,
+    fork_sources, history, native, originals, protocol, runtime,
 )
 from scidiscovery.operations.execution import LocalFileDescriptor
 from execution_fixtures import execution_registry
@@ -172,7 +173,7 @@ def test_old_instance_status_rejects_before_reading_jobs_or_rebuilding_views(
 
 
 @pytest.mark.parametrize('entry', ['status', 'prepare', 'invoke'])
-@pytest.mark.parametrize('retired_protocol', [30, 31, 32])
+@pytest.mark.parametrize('retired_protocol', [30, 31, 32, 33])
 def test_retired_hwa_protocol_rejects_before_scientific_interpretation_or_writes(
         scene, forbid_effect, monkeypatch, entry, retired_protocol):
     """Synthetic compatibility originals; not qualification of an old scientific seal."""
@@ -200,29 +201,102 @@ def test_retired_hwa_protocol_rejects_before_scientific_interpretation_or_writes
     assert tree(root) == before
 
 
-@pytest.mark.parametrize('field,value', [
-    ('worker_view_version', None), ('worker_view_version', 0), ('worker_view_version', True),
-    ('lineage_projection_version', None), ('lineage_projection_version', 0),
-])
-def test_retained_old_job_view_rejects_without_upgrade(scene, monkeypatch, field, value):
+def test_protocol_33_refuses_across_run_resume_fork_and_experiments(
+        scene, execution_registry, forbid_effect, monkeypatch, capsys):
+    """Protocol 33 instances and scopes reject cleanly with zero execution or write effects."""
     root = scene
-    job = c.build_job(root, 1, 'H', [])
-    if value is None:
-        job.pop(field)
-    else:
-        job[field] = value
-    c.write(root / 'jobs/001.json', job)
+    c.build_job(root, 1, 'H', [])
+    work = c.workspace(root, 1)
+    probe = work / 'probe.py'
+    probe.write_text('raise AssertionError("Protocol 33 work must never execute")\n')
+    digest = c.record_ref(root / 'jobs/001.json')
+    scope = dict(step=1, role='W', job_ref=digest, execution_key=digest, mechanism_ref=None,
+                 handoff_protocol=protocol.CURRENT)
+    current = experiments.freeze(dict(record_dir=str(work / 'work/lineage'), scope=scope,
+        native_attempt=dict(number=0, execution_key=digest),
+        admission=dict(version=experiments.ADMISSION_VERSION, mode='hard'),
+        run_argv=[sys.executable], cwd=str(work), max_seconds=1), 'local_execution:command')
+    old_experiment = copy.deepcopy(current)
+    old_experiment['scope']['handoff_protocol'] = 33
+    payload = LocalFileDescriptor(name='not-accepted', local_path=str(probe),
+        size_bytes=probe.stat().st_size, media_type='application/octet-stream')
+
+    settings = c.settings(root)
+    saved_job = c.read(root / 'jobs/001.json')
+    settings['handoff_protocol'] = 33
+    saved_job['handoff_protocol'] = 33
+    c.write(root / 'settings.json', settings)
+    c.write(root / 'jobs/001.json', saved_job)
     before = tree(root)
-    from scidiscovery.research_loop import accepted_prefix, handoff_state
-    def forbidden(*args, **kwargs):
-        pytest.fail('Unsupported retained view must reject before reconciliation or material expansion')
-    monkeypatch.setattr(accepted_prefix, 'reconcile', forbidden)
-    monkeypatch.setattr(handoff_state, 'material_inputs', forbidden)
-    for operation in (lambda: protocol.require_current(root, job),
-            lambda: protocol.stage_scope(root, job), lambda: c.build_job(root, 1, 'H', [])):
-        with pytest.raises(protocol.UnsupportedProtocol, match='Scientific job view'):
-            operation()
+
+    for action in (
+        lambda: controller.run(root),
+        lambda: controller.worker_resume(root, 1),
+        lambda: continuation.start(root, 1),
+    ):
+        with pytest.raises(protocol.UnsupportedProtocol) as failure:
+            action()
+        assert failure.value.code == 'unsupported_protocol'
         assert tree(root) == before
+
+    for argv in (
+        ['run', '--root', str(root)],
+        ['worker-resume', '--root', str(root), '--step', '1'],
+    ):
+        assert cli.main(argv) == 1
+        result = json.loads(capsys.readouterr().out)
+        assert result['status'] == 'error' and result['code'] == 'unsupported_protocol'
+        assert tree(root) == before
+
+    preview_target = root.parent / 'fork-preview'
+    with pytest.raises(ValueError, match=f'protocol {protocol.CURRENT}'):
+        fork_sources.inspect_source(root, 1)
+    with pytest.raises(fork_service.ForkError) as fork_failure:
+        fork_service.preview(root, 1, preview_target, budget=dict(max_tokens=100, max_seconds=60, max_steps=4))
+    assert fork_failure.value.code == 'fork_source_unsupported'
+    assert not preview_target.exists() and tree(root) == before
+
+    child = root.parent / 'fork-child'
+    store = child / originals.FORK_DIRECTORY
+    origin = dict(goal_id=settings['goal_id'], settings_ref=dict(path=str(root / 'settings.json')))
+    key = originals.identity_key(origin)
+    retained_job = store / f'inherited/{key}/jobs/001.json'
+    c.write(retained_job, saved_job)
+    entry = dict(origin_identity=origin, path='jobs/001.json',
+        size_bytes=retained_job.stat().st_size, mode=0o400,
+        storage_path=f'inherited/{key}/jobs/001.json', visibility='host_proof',
+        content_sha256=originals._content_digest(retained_job))
+    c.write(store / 'manifest.json', dict(version=2, kind='scientific_fork', host_proof_digest_version=2,
+        source=dict(origin_identity=origin, step=1),
+        origins={key: dict(identity=origin, original_root=str(root))},
+        entries=[entry], prefix_entries=[], native_records={}))
+    child_before = tree(child)
+    with pytest.raises(protocol.UnsupportedProtocol) as failure:
+        fork_runtime.build_selected_job(child, 1)
+    assert failure.value.code == 'unsupported_protocol'
+    assert tree(child) == child_before
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Protocol 33 scope must reject before loading a factory or client facts')
+    monkeypatch.setattr(experiments, '_adapter', forbidden)
+    from scidiscovery.research_loop import experiment_client
+    monkeypatch.setattr(experiment_client, 'load_client_facts', forbidden)
+    for action in (
+        lambda: experiments.load(old_experiment),
+        lambda: experiments.dispatch_descriptor(old_experiment, payload),
+    ):
+        with pytest.raises(protocol.UnsupportedProtocol) as failure:
+            action()
+        assert failure.value.code == 'unsupported_protocol'
+        assert tree(root) == before
+
+    settings['handoff_protocol'] = protocol.CURRENT
+    c.write(root / 'settings.json', settings)
+    mixed_before = tree(root)
+    with pytest.raises(protocol.UnsupportedProtocol) as failure:
+        fork_sources.inspect_source(root, 1)
+    assert failure.value.code == 'unsupported_protocol'
+    assert tree(root) == mixed_before
 
 
 def test_registered_scope_guard_precedes_factory_load_and_original_acceptance(archive, execution_registry, monkeypatch):

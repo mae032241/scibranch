@@ -2,7 +2,7 @@
 import pytest
 
 from scidiscovery.research_loop import (
-    accepted_budget, budget, contracts as c, controller, guidance, native, supervision,
+    accepted_budget, budget, contracts as c, controller, guidance, native, protocol, supervision,
 )
 from scidiscovery.research_loop.output_repair import OutputRepairRequired
 from test_history_handoff import finish, fixture_final_coverage, fixture_portfolio_review, selection_explanation
@@ -90,7 +90,8 @@ def test_actual_action_admission_rejects_marked_ordinary_a(tmp_path, monkeypatch
 def test_defaults_freeze_current_worker_and_advisory_identity(tmp_path):
     root=instance(tmp_path,strategy=DEFAULT_STRATEGY)
     selected=c.settings(root)
-    assert selected['research_strategy_version']==3 and selected['advisory_scope_version']==1
+    assert selected['handoff_protocol']==protocol.CURRENT
+    assert 'research_strategy_version' not in selected and 'advisory_scope_version' not in selected
     assert selected.get('supervision_policy') is None
     job=c.build_job(root,1,'W',[])
     before=(root/'jobs/001.json').read_bytes()
@@ -98,7 +99,7 @@ def test_defaults_freeze_current_worker_and_advisory_identity(tmp_path):
     assert (root/'jobs/001.json').read_bytes()==before
 
 
-@pytest.mark.parametrize('version',[None,0,1,2,4,True,'3'])
+@pytest.mark.parametrize('version',[0,1,2,4,True,'3'])
 def test_unsupported_strategy_has_no_preparation_effect(tmp_path,version):
     from scidiscovery.research_loop.protocol import UnsupportedProtocol
     with pytest.raises(UnsupportedProtocol):instance(tmp_path,strategy=version)

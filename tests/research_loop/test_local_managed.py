@@ -281,7 +281,7 @@ def test_stopped_deliverables_ignore_legacy_byte_quotas_and_keep_exact_sizes(tmp
     assert first.read_bytes()==b'array payload' and second.read_bytes()==b'original report'
 
 
-def test_assessment_retains_full_materials_and_accepted_legacy_omission():
+def test_assessment_retains_full_materials():
     material=dict(path='inputs/parents/002/artifacts/array.bin',size_bytes=50)
     prior=dict(step=2,role='A')
     current=dict(step=3,role='W',decision_context=dict(
@@ -294,10 +294,7 @@ def test_assessment_retains_full_materials_and_accepted_legacy_omission():
     policy=dict(max_output_item_bytes=1,max_output_total_bytes=1)
     handoff=c._assessment_handoff(job,sources=sources,members=members,policy=policy)
     assert handoff['previous_a']['materials']==[material['path']]
-    legacy=dict(handoff,previous_a=dict(handoff['previous_a'],materials=[],
-        materials_unavailable_reason='input_material_bound'))
-    job['assessment_handoff']=legacy
-    assert c._assessment_handoff(job,sources=sources,members=members,policy=policy)==legacy
+    assert 'materials_unavailable_reason' not in handoff['previous_a']
 
 
 @pytest.mark.process_e2e

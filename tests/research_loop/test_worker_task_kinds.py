@@ -1,7 +1,7 @@
 """Scientific authors choose W work; the host never guesses from predecessor role."""
 import pytest
 
-from scidiscovery.research_loop import contracts as c, controller, search
+from scidiscovery.research_loop import contracts as c, controller, protocol, search
 from scidiscovery.research_loop.output_repair import OutputRepairRequired
 from test_history_handoff import finish
 
@@ -45,7 +45,8 @@ def test_ordinary_a_advice_cannot_return_w_to_combination_screening(tmp_path):
     job=c.build_job(root,4,'W',[1,2,3])
     assert search.launch_reason(root,job) is None
     assessor=c.read(root/'jobs/003.json')
-    assert assessor['research_strategy_version']==3 and assessor['advisory_scope_version']==1
+    assert assessor['handoff_protocol']==protocol.CURRENT
+    assert 'research_strategy_version' not in assessor and 'advisory_scope_version' not in assessor
     assert c.validate(c.workspace(root,3))['decision_request'] is None
     assert job['search']['focus']==dict(mechanism_ref='h001.m1',action='improve')
     assert job['search']['coverage_obligation']==[]

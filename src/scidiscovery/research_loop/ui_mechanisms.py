@@ -82,7 +82,7 @@ def project(reader, steps, clean, *, live_executions=None, partial=False):
             # These are already sealed owner facts, never the current live pointer.
             # Call versions stay distinct from the declaration at W sealing.
             versions=set();live_refs=set()
-            for row in [*snapshots,*live_rows] if job.get('research_strategy_version')==3 else []:
+            for row in [*snapshots,*live_rows]:
                 ref=row.get('mechanism_ref');revision=row.get('revision')
                 if (not isinstance(ref,str) or type(revision) is not int or revision<1
                         or row.get('source_role')!='W'):continue
@@ -109,7 +109,7 @@ def project(reader, steps, clean, *, live_executions=None, partial=False):
             findings = {}
             declared_findings = c.scientific_field(job, payload, 'mechanism_findings')
             authored_findings=False
-            if (declared_findings is None and job.get('research_strategy_version')==3
+            if (declared_findings is None
                     and isinstance(payload.get('mechanism_findings'),list)):
                 # Explicit authored notes are a UI preview, never a contract gate.
                 declared_findings=payload['mechanism_findings'];authored_findings=True

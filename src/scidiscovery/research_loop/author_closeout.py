@@ -131,9 +131,7 @@ def _context_code(root, job, item, *, controls_only=True, experiment_config=None
     call_id = accepted['call_id']
     config = (c.read(c.regular(Path(root) / 'native-evidence' / f'{job["step"]:03d}' / 'experiment-config.json'))
         if experiment_config is None else experiment_config)
-    records = (Path(root) / 'host-runtime/experiment-control' / f'{job["step"]:03d}' / 'records'
-        if type(job.get('worker_view_version')) is int and job['worker_view_version'] == 1
-        else c.workspace(root, job['step']) / 'work/lineage')
+    records = Path(root) / 'host-runtime/experiment-control' / f'{job["step"]:03d}' / 'records'
     expected = records / 'calls' / call_id / 'accepted.json'
     if (source != expected or accepted['scope'] != config['scope']
             or accepted['interface'] != config['execution_interface']

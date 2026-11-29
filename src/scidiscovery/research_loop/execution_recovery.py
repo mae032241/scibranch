@@ -193,8 +193,7 @@ def _validate_event(root,ref,value,chains,*,originals=True,sources=None,pending=
             if source is None:records=experiment_client.record_directory(root,step)
             else:
                 logical_root=Path(source.original_root)
-                records=(logical_root/'host-runtime/experiment-control'/f'{value["scope"]["step"]:03d}'/'records'
-                    if job.get('worker_view_version')==experiment_client.VERSION else source.logical_workspace/'work/lineage')
+                records=logical_root/'host-runtime/experiment-control'/f'{value["scope"]["step"]:03d}'/'records'
             script=accepted['script']
             script_bound=(isinstance(script,dict) and set(script) in (
                     {'path','size_bytes'},{'path','size_bytes','file_stat'})

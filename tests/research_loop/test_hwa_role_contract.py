@@ -1,7 +1,7 @@
 """Purpose-specific H/W/A requests; inert fixtures grant no scientific verdict."""
 import pytest
 
-from scidiscovery.research_loop import contracts as c, guidance, native
+from scidiscovery.research_loop import contracts as c, guidance, native, protocol
 from test_history_handoff import finish
 from test_scientific_guidance import prepare
 
@@ -17,7 +17,8 @@ def test_prepared_ordinary_assessment_answers_w_without_global_planning(tmp_path
     original=(root/'jobs/003.json').read_bytes()
     contract=job['role_purpose_instruction']
     assert task['role_contract']==contract==guidance.role_contract(job)
-    assert job['research_strategy_version']==3 and job['advisory_scope_version']==1
+    assert job['handoff_protocol']==protocol.CURRENT
+    assert 'research_strategy_version' not in job and 'advisory_scope_version' not in job
     assert guidance.advisory_assessment(job)
     assert 'delivery_selection' not in task
     assert c.result_schema('A',**c.response_options(job))['properties']['next_action']['enum']==['continue_w']
@@ -49,8 +50,12 @@ def test_bare_a_modes_retain_their_distinct_scope_and_frozen_custom_literal(scop
     prompt,instruction,_=native.render_scientific_request(job,task,{},backend_name=backend_name,
         instruction_transport='prompt')
     assert guidance.purpose(job)==scope
-    assert not guidance.advisory_assessment(job)  # Bare rendering is not a prepared ordinary-A contract.
-    if scope!='protected_closeout':
+    advisory=scope in {'assessment','worker_consultation'}
+    assert guidance.advisory_assessment(job) is advisory
+    if advisory:
+        assert 'This is advice to W during the research, not a decision.' in contract
+        assert guidance.ASSESSMENT_SCOPE not in contract
+    elif scope!='protected_closeout':
         assert guidance.ASSESSMENT_SCOPE in contract
     if scope=='formal_review':
         assert contract not in instruction
@@ -184,7 +189,7 @@ def test_bare_a_exposes_required_decision_request_without_prepared_advisory_scop
     assert c.scientific_field(job,dict(decision_request=request),'decision_request')==request
 
 
-@pytest.mark.parametrize('flags', [dict(purpose='worker_consultation'), dict(formal_review=True),
+@pytest.mark.parametrize('flags', [dict(formal_review=True),
     dict(purpose='closeout'), dict(final_only=True), dict(final_report=True)])
 def test_nonordinary_a_does_not_gain_a_further_work_request_field(flags):
     assert 'decision_request' not in c.response_fields(dict(role='A',**flags),{})

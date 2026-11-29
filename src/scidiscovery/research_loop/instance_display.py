@@ -107,7 +107,6 @@ def _saved(root, step):
 def _navigation_file(root,job):
     """Derive one accepted publisher address from the frozen branch identity."""
     from . import accepted_prefix, originals
-    if job.get('research_strategy_version')!=3:return None
     prefix=(job.get('history') or {}).get('prefix')
     if not isinstance(prefix,dict) or prefix.get('version')!=1:return None
     try:

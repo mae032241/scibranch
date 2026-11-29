@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from scidiscovery.research_loop import contracts as c, controller, execution, originals
+from scidiscovery.research_loop import contracts as c, controller, execution, originals, protocol
 from test_history_handoff import finish
 from test_lineage_view import scene
 from test_native_execution_inputs import chain, _reviewed_execution
@@ -29,7 +29,8 @@ def test_new_scientific_task_keeps_machine_identities_private_and_original_scien
     source='import hashlib\nsha256 = hashlib.sha256(b"scientific input").hexdigest()\n'
     _,first,_=finish(root,1,'H',[],text=science,files={'algorithm.py':source})
     job=c.build_job(root,2,'W',[1]);work=c.workspace(root,2)
-    assert job['worker_view_version']==1 and c.settings(root)['worker_view_version']==1
+    assert job['handoff_protocol']==c.settings(root)['handoff_protocol']==protocol.CURRENT
+    assert 'worker_view_version' not in job and 'worker_view_version' not in c.settings(root)
     assert_no_control_identity(c.read(work/'science-task.json'))
     material = next(row for row in job['direct_materials'] if row['path'].endswith('/algorithm.py'))
     assert originals.material_path(root,material).read_text()==source

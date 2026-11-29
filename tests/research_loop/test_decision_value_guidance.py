@@ -88,7 +88,7 @@ def test_prepared_literal_and_current_fallback_are_not_rewritten(tmp_path, monke
     monkeypatch.setitem(guidance.DEFAULT, 'A', 'Changed future guidance must not replace a prepared literal')
     assert c.build_job(root, 2, 'A', [1]) == job
     assert c.validate(work)['next_action'] == 'continue_w'
-    assert job['handoff_authority_version'] == 1
+    assert job['handoff_protocol'] == c.HANDOFF_PROTOCOL and 'handoff_authority_version' not in job
     assert job['native_role_instruction'] == expected
     view = c.science_view(job, root)
     prompt, instruction, _ = native.render_scientific_request(job, view, {}, backend_name='codex',

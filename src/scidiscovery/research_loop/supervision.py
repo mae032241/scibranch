@@ -239,7 +239,7 @@ def worker_review(job, intent, *, summary, budget_fraction, selected_policy, bud
             or job.get('purpose') in {'closeout', 'formal_review', 'engineering_repair', 'worker_consultation'}
             or job.get('final_report') or job.get('final_only')):
         return None
-    if job.get('advisory_scope_version')==1 and job.get('worker_continuation') is not None:
+    if job.get('worker_continuation') is not None:
         # H/E advice did not assess the pending originals. Keep that frontier
         # uncovered while giving the exact resumed W an ordinary work interval.
         # These are current-task lower bounds, already owned by the publisher;
@@ -436,7 +436,7 @@ def validate_adaptive_request(value, request, *, job, budget_facts, source_w, ad
     from . import contracts
     state=_state(value)
     if request is None:return
-    contracts.supervision_binding(request,step=job['step'],research_strategy_version=3,supervision_policy_version=4)
+    contracts.supervision_binding(request,step=job['step'],supervision_policy_version=4)
     if (request['source_w']!=source_w or request['source_w']>=job['step']
             or request['cutoff']!=cutoff(state)
             or not state['investment']['covered_calls']<=request['investment_cutoff']<=state['investment']['total_calls']):

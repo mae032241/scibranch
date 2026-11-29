@@ -72,7 +72,7 @@ def _status_snapshot(root, settings, *, after, limit, live_feedback):
             from . import continuation
             stopped=continuation.technical_stop(root,job,record,outcome)
             if stopped is not None:node.update(technical_stop=stopped,stage=stopped['stage'])
-        if live_feedback and job.get('live_feedback_version') == 1 and state != 'seal_present_unverified':
+        if live_feedback and state != 'seal_present_unverified':
             live.append((node, job, feedback.live_facts(root, job, settings=settings)))
         nodes.append(node)
     page = {}

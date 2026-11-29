@@ -331,7 +331,7 @@ class Reader:
         from . import candidate_refs
         if not isinstance(value,str):return dict(resolved=None)
         key=(job.get('step'),value,json.dumps(dict(history=job.get('history'),
-            worker_view_version=job.get('worker_view_version'),fork_source=job.get('fork_source')),sort_keys=True))
+            fork_source=job.get('fork_source')),sort_keys=True))
         if key not in self._candidate_facts:
             used=[];facts=dict(resolved=value)
             try:

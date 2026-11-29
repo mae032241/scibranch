@@ -30,7 +30,7 @@ def test_all_roles_have_one_lineage_brief_and_exact_scientific_return(tmp_path):
         parents=[step-1] if step>1 else []
         job,work,record=finish(root,step,role,parents,text='Complete original scientific text '*30)
         view=c.read(work/'science-task.json')
-        assert job['lineage_projection_version']==1
+        assert job['handoff_protocol']==current_protocol.CURRENT and 'lineage_projection_version' not in job
         assert 'lineage' in view and 'history' not in view and 'search' not in view
         assert 'implementation_options' not in view
         envelope=view['lineage']

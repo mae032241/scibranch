@@ -516,46 +516,30 @@ def wake_packet(root,job,intent):
         shared_input_views.dynamic_root(root,work,'execution-results')
         accepted=c.read(c.regular(Path(observed['accepted']['path'])))
         prefix='work/execution-results/'+accepted['call_id']
-        if type(job.get('worker_view_version')) is int and job['worker_view_version'] == 1:
-            if e.proof(proof['path']) != proof:
-                raise e.IntegrityError('Execution wake observation original changed')
-            _,config=_config(root,job,accepted)
-            e.verify_observation(observed,lambda item:Path(item['path']),interface=config['execution_interface'])
-            result=e.scientific_result(config,accepted,completed,observed)
-            destination=work/prefix/'result.json'
-            if destination.exists():
-                if c.read(c.regular(destination))!=result:raise e.IntegrityError('Execution wake public result changed')
-            else:c.write(destination,result)
-            outputs=[]
-            descriptors=e.scientific_outputs(config,observed)
-            for item in descriptors:
-                inventory.entry();inventory.file(item.size_bytes)
-                target=prefix+'/outputs/'+item.name
-                outputs.append(dict(name=item.name,path=target))
-            rows.append(dict(status=observed['status'],result=prefix+'/result.json',outputs=outputs,
-                **(dict(native_state=observed['native_state']) if 'native_state' in observed else {})))
-            if remaining>=256:
-                summary=_wake_preview(root,prefix,observed['status'],result,descriptors,max_bytes=remaining-1)
-                def size(row):return len(json.dumps(row,ensure_ascii=False,separators=(',',':')).encode())+1
-                if size(summary)>remaining:summary.pop('preview',None)
-                if size(summary)>remaining:summary.pop('result',None)
-                used=size(summary)
-                if used<=remaining:inline.append(summary);remaining-=used
-            continue
+        if e.proof(proof['path']) != proof:
+            raise e.IntegrityError('Execution wake observation original changed')
         _,config=_config(root,job,accepted)
         e.verify_observation(observed,lambda item:Path(item['path']),interface=config['execution_interface'])
+        result=e.scientific_result(config,accepted,completed,observed)
+        destination=work/prefix/'result.json'
+        if destination.exists():
+            if c.read(c.regular(destination))!=result:raise e.IntegrityError('Execution wake public result changed')
+        else:c.write(destination,result)
         outputs=[]
-        for item in observed['outputs']:
-            target=prefix+'/outputs/'+item['name']
-            inventory.entry();inventory.file(item['size_bytes'])
-            outputs.append(dict(name=item['name'],path=target))
-        originals=[]
-        for index,item in enumerate(observed['proofs'],1):
-            target=prefix+f'/originals/{index:03d}'
-            inventory.entry();inventory.file(item['size_bytes'])
-            originals.append(target)
-        rows.append(dict(status=observed['status'],original=prefix+'/result.json',outputs=outputs,native_originals=originals,
+        descriptors=e.scientific_outputs(config,observed)
+        for item in descriptors:
+            inventory.entry();inventory.file(item.size_bytes)
+            target=prefix+'/outputs/'+item.name
+            outputs.append(dict(name=item.name,path=target))
+        rows.append(dict(status=observed['status'],result=prefix+'/result.json',outputs=outputs,
             **(dict(native_state=observed['native_state']) if 'native_state' in observed else {})))
+        if remaining>=256:
+            summary=_wake_preview(root,prefix,observed['status'],result,descriptors,max_bytes=remaining-1)
+            def size(row):return len(json.dumps(row,ensure_ascii=False,separators=(',',':')).encode())+1
+            if size(summary)>remaining:summary.pop('preview',None)
+            if size(summary)>remaining:summary.pop('result',None)
+            used=size(summary)
+            if used<=remaining:inline.append(summary);remaining-=used
     c.write(work/'work/execution-results.json',dict(executions=rows,
         limitation='Original execution facts only; interpret their scientific meaning and limitations. Do not resubmit these executions.'))
     return dict(executions=inline,omitted_count=len(rows)-len(inline)) if inline else None

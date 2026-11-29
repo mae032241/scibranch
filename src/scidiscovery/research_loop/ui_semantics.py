@@ -28,8 +28,7 @@ def assessment(job):
 
 def advisory_scope(job):
     """Frozen scope marker, independent of the automatic trigger policy."""
-    return (type(job.get('research_strategy_version')) is int and job['research_strategy_version'] == 3
-        and type(job.get('advisory_scope_version')) is int and job['advisory_scope_version'] == 1)
+    return True
 
 
 def diagnostic_advice(job):
@@ -38,8 +37,7 @@ def diagnostic_advice(job):
 
 def terminal_finish(job):
     """Only these sealed finishes can be a result without a closeout source."""
-    return (job.get('role') == 'A' and (kind(job) == 'delivery_review'
-        or kind(job) == 'ordinary' and job.get('research_strategy_version') not in (2, 3)))
+    return job.get('role') == 'A' and kind(job) == 'delivery_review'
 
 
 def role_label(job):
@@ -78,13 +76,11 @@ def reflection(job):
         # Validate the complete frozen scope, then project scalars explicitly.
         # The private raw budget scope is never a display value.
         if (type(value.get('policy_version')) is not int or value['policy_version'] != 4
-                or type(job.get('research_strategy_version')) is not int
-                or job['research_strategy_version'] != 3 or type(job.get('step')) is not int):
+                or type(job.get('step')) is not int):
             return None
         from . import contracts
         try:
-            contracts.supervision_binding(value, step=job['step'], research_strategy_version=3,
-                supervision_policy_version=4)
+            contracts.supervision_binding(value, step=job['step'], supervision_policy_version=4)
         except (ValueError, TypeError, OverflowError):
             return None
     reasons = []
@@ -126,8 +122,7 @@ def worker_continuation(job, outcome):
     """One public continuation observation, correlated to the frozen W tuple."""
     value = outcome.get('worker_continuation') if isinstance(outcome, dict) else None
     frozen = job.get('worker_continuation')
-    if (job.get('role') != 'W' or type(job.get('worker_continuity_version')) is not int
-            or job['worker_continuity_version'] != 1 or not isinstance(frozen,dict)
+    if (job.get('role') != 'W' or not isinstance(frozen, dict)
             or type(frozen.get('version')) is not int or frozen['version'] != 1
             or not isinstance(value, dict)
             or type(value.get('version')) is not int or value['version'] != 1
@@ -135,11 +130,18 @@ def worker_continuation(job, outcome):
             or type(job.get('step')) is not int
             or type(value.get('requester_step')) is not int
             or type(value.get('advice_step')) is not int
-            or not 0 < value['requester_step'] < value['advice_step'] == job['step'] - 1
+            or not 0 < value['requester_step'] < value['advice_step'] < job['step']
             or type(frozen.get('requester_step')) is not int or type(frozen.get('advice_step')) is not int
             or frozen['requester_step'] != value['requester_step'] or frozen['advice_step'] != value['advice_step']
-            or not isinstance(value.get('mode'),str)
+            or not isinstance(value.get('mode'), str)
             or value['mode'] not in {'same_session', 'new_context', 'resume_unconfirmed'}):
+        return None
+    from . import continuation
+    try:
+        expected_advice = continuation.direct_parent_step(job)
+    except (ValueError, TypeError, KeyError):
+        return None
+    if value['advice_step'] != expected_advice:
         return None
     reason = value.get('fallback_reason')
     if value['mode'] == 'same_session' and reason is not None:
@@ -159,7 +161,6 @@ def action(job, value, labels):
         return '咨询答复后返回原 W；本建议不决定路由'
     if diagnostic_advice(job) and value == 'continue_w':
         return '诊断建议返回 W；由 W 自主决定后续研究'
-    if (job.get('role') == 'A' and category == 'ordinary'
-            and job.get('research_strategy_version') in (2, 3) and value in {'finish', 'deliver'}):
+    if job.get('role') == 'A' and category == 'ordinary' and value in {'finish', 'deliver'}:
         return '请求提交前最终评估'
     return labels.get(value, value)

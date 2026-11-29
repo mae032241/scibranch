@@ -8,7 +8,7 @@ import pytest
 
 from scidiscovery.research_loop import accepted_budget, backends, budget_notice, contracts as c
 from scidiscovery.research_loop import decision, delivery_review, guidance, native
-from scidiscovery.research_loop import execution_facts, shared_input_views
+from scidiscovery.research_loop import execution_facts, protocol, shared_input_views
 from scidiscovery.research_loop.output_repair import OutputRepairRequired
 from test_history_handoff import finish
 from test_result_schema import rendered_contract
@@ -29,7 +29,7 @@ def test_current_task_view_binds_inputs_without_host_paths_and_diagnoses_old_ver
     job=c.build_job(root,1,role,[])
     work=c.workspace(root,1);task=c.read(work/'science-task.json')
     assert job['task_view_version']==c.TASK_VIEW_VERSION==3
-    assert job['worker_view_version']==1
+    assert 'worker_view_version' not in job
     assert job['public_root']==c.settings(root)['public_root']
     assert c._validate_task_view(root,work,job)==task
     brief=native._direct_task_brief(job,task)
@@ -47,17 +47,8 @@ def test_current_task_view_binds_inputs_without_host_paths_and_diagnoses_old_ver
         else:old['task_view_version']=version
         with pytest.raises(ValueError,match='Unsupported frozen scientific task view version'):
             c.require_task_view_version(old)
-        if version is True:
-            with pytest.raises(ValueError,match='Unsupported frozen scientific task view shape'):
-                shared_input_views.validate_task_from_facts(old,task)
-        elif version is None:
-            legacy=dict(task,public_root=job['public_root'])
-            shared_input_views.validate_task_from_facts(old,legacy)
-            with pytest.raises(ValueError,match='input binding'):
-                c._validate_task_view(root,work,old)
-        else:
+        with pytest.raises(ValueError,match='Unsupported frozen scientific task view shape'):
             shared_input_views.validate_task_from_facts(old,task)
-            assert c._validate_task_view(root,work,old)==task
     assert (work/'science-task.json').read_bytes()==frozen
     if role=='A':
         assert 'experiment_execution' not in task
@@ -164,15 +155,6 @@ def test_final_provisional_preference_is_distinct_from_finish(action):
     assert result==(None if action=='deliver' else request)
 
 
-def test_ordinary_a_finish_semantics_are_not_retroactively_expanded():
-    job=dict(role='A',step=2,research_strategy_version=3,scientific_response_fields=[])
-    assert decision.require_request(job,dict(next_action='finish',candidate_recommendation='retained-candidate',
-        scientific_result='A historical ordinary assessment.')) is None
-    # A descriptive purpose string is not the immutable delivery return binding.
-    assert decision.require_request(dict(job,purpose='delivery_review'),dict(next_action='finish',
-        candidate_recommendation='retained-candidate',scientific_result='A historical ordinary assessment.')) is None
-
-
 def reviewed(root, step, parent, used):
     return c.build_job(root,step,'A',[parent],
         evidence_return=delivery_review.make('delivery_review',parent,used))
@@ -202,7 +184,8 @@ def test_prepared_current_preserves_worker_led_roles(tmp_path,role,backend_name)
     task=c.read(c.workspace(root,1)/'science-task.json')
     prompt,instruction,schema=native.render_scientific_request(job,task,{},backend_name=backend_name,
         instruction_transport='prompt')
-    assert job['research_strategy_version']==c.settings(root)['research_strategy_version']==3
+    assert job['handoff_protocol']==c.settings(root)['handoff_protocol']==protocol.CURRENT
+    assert 'research_strategy_version' not in job and 'research_strategy_version' not in c.settings(root)
     assert job['native_role_instruction']==guidance.ADVISORY_WORKER_FIRST[role]
     assert prompt.count(guidance.ADVISORY_WORKER_FIRST[role])==1
     assert job['goal_text'] in prompt
@@ -374,7 +357,7 @@ def test_delivery_return_packet_binds_exact_request_and_current_correction(tmp_p
     originals={path:path.read_bytes() for path in (root/'jobs/003.json',
         c.workspace(root,3)/'science-task.json',c.host_record(c.workspace(root,2))/'science-output.json')}
     advice=next(row for row in task['parents'] if row['conclusion']=='inputs/parents/002/conclusion.json')
-    assert job['worker_continuity_version']==2
+    assert 'worker_continuity_version' not in job
     assert advice['relation']=='consultation_advice'
     assert advice['decision_request']==source['decision_request']
     assert advice['next_action']==source['next_action']
@@ -1172,10 +1155,6 @@ def test_v4_reassessment_retains_prior_delivery_request_across_consultation_with
         change_criterion=request['change_criterion'].encode()[:768].decode(), change_criterion_truncated=True)
     assert reassessment['comparison']['status'] == 'unknown'
     assert 'authored_changes' not in reassessment
-    # Frozen v3 jobs retain the exact old shape even with the same accepted lineage.
-    legacy = c._assessment_handoff(dict(job, assessment_handoff_version=3),
-        sources=sources, members=members, policy={})
-    assert legacy == dict(current_w='inputs/parents/005/conclusion.json')
 
 
 @pytest.mark.parametrize('broken',['worker_requester','advice_requester','request_binding','fork','prior_a_fork'])
@@ -1243,7 +1222,7 @@ def test_built_cross_consultation_reassessment_carries_bounded_prior_request_and
     task = c.read(work / 'science-task.json')
     prior = job['assessment_handoff']['reassessment']['previous_a']
     original = c.read_scientific_output(c.host_record(c.workspace(root, 2)) / 'science-output.json')
-    assert job['assessment_handoff_version'] == 5
+    assert 'assessment_handoff_version' not in job
     assert prior['step'] == 2
     assert prior['decision_request'] == original['decision_request']
     assert prior['original'].startswith('inputs/history/')

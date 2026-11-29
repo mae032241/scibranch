@@ -16,7 +16,7 @@ from execution_fixtures import execution_registry
 from scidiscovery.operations.execution import AdapterCapability, LifecycleCapabilities, LocalFileDescriptor
 from scidiscovery.research_loop import (accepted_budget, code_versions, contracts as c,
     controller, experiment_client, experiments as e, local_experiments, native,
-    replay_check, shared_input_views, worker_execution_bridge)
+    protocol, replay_check, shared_input_views, worker_execution_bridge, worker_research)
 from scidiscovery.research_loop.local_experiments import LocalExecution
 
 
@@ -444,7 +444,8 @@ def live_fragment(tmp_path,execution_registry):
     assert head['current_native']['record']==record.relative_to(root).as_posix()
     assert head['current_native']['status']=='open'
     assert c.read(record/'native-intent.json')==intent
-    assert job['research_strategy_version']==3 and job['step']==1 and job['role']=='W'
+    assert job['handoff_protocol']==protocol.CURRENT and 'research_strategy_version' not in job
+    assert job['step']==1 and job['role']=='W'
     assert head.current_job['job_ref']==intent['task_ref']
     writer=native.runtime.process_identity(os.getpid(),intent['task_ref'])
     assert native.runtime.process_matches(writer,intent['task_ref'])
@@ -464,10 +465,8 @@ def fragment(live_fragment):
 def _research(config):
     """Explicit mechanical question; no hypothesis or science is qualified."""
     # The imported archival reader intentionally freezes the v1 catalogue;
-    # supplying a v3 declaration there would invent an unauthorized choice.
-    strategy=config.get('research_strategy_version',1)  # Legacy client omits it.
-    if strategy==1:return None
-    assert strategy==3
+    # supplying a declaration there would invent an unauthorized choice.
+    if not worker_research.enabled(config):return None
     mechanism='w'+f'{config["scope"]["step"]:03d}'+'.fixture'
     return dict(declarations=[dict(mechanism_ref=mechanism,action='declare',
         question='Can the retained public original support exact collection?')],
@@ -478,7 +477,7 @@ def _research(config):
 
 def _prepare_live_code(config,source,*,directory=None,adapter=None):
     """Use the real declaration/admission writer while its native owner is live."""
-    assert config['research_strategy_version']==3
+    assert config['worker_research_enabled'] is True and 'research_strategy_version' not in config
     return _prepare(config,source,directory=directory,adapter=adapter)
 
 

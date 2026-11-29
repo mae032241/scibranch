@@ -1,4 +1,4 @@
-"""New Backend / protocol-33 Pi contracts; no real provider or installation.
+"""New Backend / current-protocol Pi contracts; no real provider or installation.
 
 Only process_e2e nodes launch processes/namespaces or the installed native Pi.
 The collector runs in a separate owner process: never inline native group cleanup
@@ -476,8 +476,9 @@ def test_required_observations_refuse_without_disabling_generic_gate(tmp_path):
 
 
 def test_same_loaded_task_is_validated_without_reopening_records(monkeypatch):
-    job = dict(role='H', public_root='/public', global_materials=[{'path': 'inputs/global/objective.md'}], direct_refs=[])
-    task = dict(role='H', public_root='/public', parents=[],
+    job = dict(role='H', task_view_version=c.TASK_VIEW_VERSION,
+        global_materials=[{'path': 'inputs/global/objective.md'}], direct_refs=[])
+    task = dict(role='H', parents=[],
         **{'global': dict(objective='inputs/global/objective.md', updates=[])})
     monkeypatch.setattr(Path, 'open', lambda *a, **k: pytest.fail('Task consumer read another original'))
     shared_input_views.validate_task_from_facts(job, task)

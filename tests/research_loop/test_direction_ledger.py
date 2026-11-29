@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from scidiscovery.research_loop import accepted_search, lineage, supervision
+from scidiscovery.research_loop import accepted_search, lineage, protocol, supervision
 from current_strategy_fixtures import budget_facts
 
 
@@ -90,7 +90,7 @@ def test_actual_a_publication_keeps_unknown_completion_separate_from_proved_trig
         @property
         def current_job(self):return self['current_job']
     for step,role in ((2,'A'),(3,'E')):
-        job=dict(step=step,role=role,handoff_protocol=33,direct_refs=[],search=None,
+        job=dict(step=step,role=role,handoff_protocol=protocol.CURRENT,direct_refs=[],search=None,
             research_strategy_version=3,advisory_scope_version=1)
         payload=dict(summary='A bounded scientific judgment',scientific_result='Retain the scientific direction with the stated gaps.',limitations=[])
         if role=='A':
@@ -145,7 +145,7 @@ def test_current_worker_cannot_reactivate_legacy_round_declarations(monkeypatch)
     monkeypatch.setattr(contracts,'read',lambda *args,**kwargs:pytest.fail('Pure consumer reread originals'))
     summary=accepted_search.empty();summary['node_count']=1
     delta=accepted_search._Delta(summary,lambda name:pytest.fail('Legacy declaration queried an index'))
-    accepted_search._supervision(delta,dict(step=2,role='W',handoff_protocol=33,
+    accepted_search._supervision(delta,dict(step=2,role='W',handoff_protocol=protocol.CURRENT,
         research_strategy_version=3,advisory_scope_version=1),
         dict(exploration_rounds=[declaration('a')]),{},dict(managed_calls=[call('a')]),
         origin=dict(goal_id='private-origin'),bindings={},valid=True,policy={})

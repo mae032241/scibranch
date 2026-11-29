@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from scidiscovery.research_loop import backends, contracts as c, continuation, controller, guidance, native
+from scidiscovery.research_loop import backends, contracts as c, continuation, controller, guidance, native, protocol
 from test_history_handoff import finish
 
 
@@ -36,7 +36,8 @@ def test_role_planning_uses_control_allowance_without_rewriting_science(tmp_path
             active_seconds_available=9,token_usage_unknown=True))
     prompt,instruction,schema=native.render_scientific_request(job,task,{},backend_name=backend_name,
         instruction_transport=transport,budget_status=status)
-    assert job['research_strategy_version']==3
+    assert job['handoff_protocol']==protocol.CURRENT
+    assert 'research_strategy_version' not in job and 'advisory_scope_version' not in job
     if role=='W':assert job['step']==1 and job['direct_refs']==[]
     assert c.settings(root)['role_guidance']==guidance.ADVISORY_WORKER_FIRST
     assert task['role_contract']==guidance.role_contract(job)
@@ -134,7 +135,8 @@ def test_work_unit_task_retains_exact_requirements_with_decision_led_improvement
     # Explicit work-unit recipes retain their scientific requirements.
     root,job,_,work=request_scene(tmp_path,'W',
         instruction='Keep five required comparisons and the exact validation split.')
-    assert job['research_strategy_version']==3 and job['advisory_scope_version']==1
+    assert job['handoff_protocol']==protocol.CURRENT
+    assert 'research_strategy_version' not in job and 'advisory_scope_version' not in job
     assert job['instruction']=='Keep five required comparisons and the exact validation split.'
     assert c.read(root/'jobs'/f"{job['step']:03d}.json")['instruction']==job['instruction']
     # Quantitative scientific requirements remain binding even when ordinary
@@ -203,7 +205,7 @@ def test_default_fixed_contract_retains_room_for_full_repair_diagnostic(role,rep
     # than measuring a small no-search task. Goal/data, concrete command and
     # budget observations are variable inputs outside this fixed contract.
     instruction=guidance.ADVISORY_WORKER_FIRST[role]
-    job=dict(role=role,step=1,handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,advisory_scope_version=1,
+    job=dict(role=role,step=1,handoff_protocol=c.HANDOFF_PROTOCOL,
         native_role_instruction=instruction,formal_review_version=1,
         scientific_response_fields=['portfolio_review','final_coverage'] if role=='A' else [])
     if role in 'HA':job['search']={}

@@ -925,8 +925,7 @@ def binding(root, job, result):
     from . import candidate_refs
     # Public callers may supply the unmodified scientific return; c.validate
     # supplies the already resolved host envelope. Normalize only public refs.
-    if job.get('worker_view_version')==1:
-        result=candidate_refs.control_payload(job,result,root=root)
+    result=candidate_refs.control_payload(job,result,root=root)
     begin = budget.closeout_state(root)['begin']
     ordinary = begin is not None and begin.get('authorization_step') == job['step']
     if job['role'] != 'A' or not (job.get('purpose') == 'closeout' or ordinary):

@@ -103,15 +103,6 @@ def test_v2_delivery_return_selects_exact_reviewed_worker_not_newer_parent(tmp_p
     assert binding['requester_native']==dict(path=str(tmp_path/'native-evidence/001/native-intent.json'))
 
 
-@pytest.mark.parametrize('version',[None,1])
-@pytest.mark.parametrize('action',['resume_research','continue_w'])
-def test_historical_delivery_returns_keep_no_consultation_binding(tmp_path,version,action):
-    job,parents=_review_parents(tmp_path,action=action)
-    if version is None:job.pop('worker_continuity_version')
-    else:job['worker_continuity_version']=version
-    assert continuation.consultation_binding(tmp_path,job,parents=parents) is None
-
-
 def test_v2_preserves_ordinary_advice_requester_selection_and_receipt(tmp_path):
     job,parents=_review_parents(tmp_path)
     parents[4]['job'].pop('evidence_return')
@@ -128,31 +119,6 @@ def test_v2_research_return_does_not_inherit_an_unrelated_return_scope(tmp_path)
     job,parents=_review_parents(tmp_path)
     job['evidence_return']=dict(role='W',step=1)
     assert continuation.consultation_binding(tmp_path,job,parents=parents) is None
-
-
-@pytest.mark.parametrize('version',[None,1,2])
-@pytest.mark.parametrize('action',['resume_research','continue_w'])
-def test_delivery_route_inlines_request_only_for_historical_a(tmp_path,monkeypatch,version,action):
-    from scidiscovery.research_loop import controller,guidance
-    _,parents=_review_parents(tmp_path,action=action)
-    advisor=parents[4]['job']
-    if version is not None:advisor['worker_continuity_version']=version
-    request=dict(decision='candidate',question='exact-question',change_criterion='exact-criterion')
-    result=dict(next_action=action,decision_request=request,route_reason='exact-route')
-    calls=[]
-    function='resume_research' if action=='resume_research' else 'delivery_correction'
-    original=getattr(guidance,function)
-    def record(step,selected,instruction,*,include_request=True,worker_delivery_owner=False):
-        assert worker_delivery_owner is False
-        calls.append((step,selected,instruction,include_request))
-        return original(step,selected,instruction,include_request=include_request,
-            worker_delivery_owner=worker_delivery_owner)
-    monkeypatch.setattr(guidance,function,record)
-    route=controller._route(tmp_path,4,'A',result,advisor,None,3)
-    assert route.role=='W'
-    assert calls==[(4,request,'exact-route',version!=2)]
-    assert route.evidence_return==(dict(kind='delivery_correction',step=4,corrections_used=1)
-        if action=='continue_w' else None)
 
 
 @pytest.mark.parametrize('action',['resume_research','continue_w'])
@@ -627,19 +593,20 @@ def test_unknown_advice_and_missing_usage_still_return_to_w_without_replay(tmp_p
 
 @pytest.mark.parametrize('purpose,role,action,expected',[
     ('worker_consultation','H','wait',True),('worker_consultation','A','wait',True),
+    ('worker_consultation','E',None,True),
     (None,'A','continue_w',True),(None,'A','finish',False),('closeout','A','continue_w',False)])
 def test_only_ordinary_advice_binds_the_exact_requester(tmp_path,purpose,role,action,expected):
     root,job,settings,session,state=original(tmp_path)
     consultant=dict(step=2,role=role,purpose=purpose,
         direct_refs=[dict(path='inputs/parents/001/conclusion.json')])
     if purpose=='worker_consultation':consultant['evidence_return']=dict(role='W',step=1)
+    payload={} if action is None else dict(next_action=action)
     facts={1:dict(job=dict(step=1,role='W'),seal=c.read(root/'native-evidence/001/result-identity.json')),
-        2:dict(job=consultant,payload=dict(next_action=action),
+        2:dict(job=consultant,payload=payload,
             seal=c.read(root/'native-evidence/002/result-identity.json'))}
     bound=continuation.consultation_binding(root,job,parents=facts)
     assert (bound is not None)==expected
     if expected:assert bound==job['worker_continuation']
-    assert continuation.consultation_binding(root,dict(job,worker_continuity_version=None),parents=facts) is None
 
 
 def delta_worker(step, *, statements=(), correction=False, options=()):
@@ -1704,7 +1671,7 @@ def test_new_self_contained_delivery_correction_uses_fresh_context_and_exact_pub
 @pytest.mark.parametrize('change',[
     'research_return','ordinary_consultation','missing_question','missing_criterion','noncandidate',
     'missing_summary','no_declaration','multiple_candidates','prose_candidate','missing_material',
-    'unbound_material','changed_size','consumed_correction','historical_version','extra_request_field',
+    'unbound_material','changed_size','consumed_correction','extra_request_field',
     'conflicting_nomination','same_name_candidate_reference','malformed_nominations','recommendation_conflict',
 ])
 def test_selective_delivery_context_requires_exact_self_contained_facts(tmp_path,change):
@@ -1726,7 +1693,6 @@ def test_selective_delivery_context_requires_exact_self_contained_facts(tmp_path
     if change=='unbound_material':job['direct_materials']=[]
     if change=='changed_size':job['direct_materials']=[dict(subject,size_bytes=999)]
     if change=='consumed_correction':parents[2]['job']['evidence_return']['corrections_used']=1
-    if change=='historical_version':job['worker_continuity_version']=1
     if change in {'conflicting_nomination','same_name_candidate_reference'}:
         candidate='W001-C013/artifacts/other.tar' if change=='conflicting_nomination' else 'W001-C013/artifacts/submission.tar'
         parents[1]['payload']['candidate_nominations']=dict(

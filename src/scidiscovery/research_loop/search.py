@@ -542,8 +542,7 @@ def _interpret_from_facts(root,job,payload,*,policy,state,selected_inputs):
     state=copy.deepcopy(state)
     if job.get('purpose')=='formal_review' or job.get('formal_review') or job.get('engineering_repair'):
         return dict(state=state,focus=None,allocation=None,diagnostics=[])
-    if (job['role']=='E' and job.get('advisory_scope_version')==1
-            and job.get('purpose')=='worker_consultation'):
+    if job['role']=='E' and job.get('purpose')=='worker_consultation':
         # Evidence answers its exact requester. It cannot select a mechanism
         # or acquire a search_review requirement from the W's pending state.
         return dict(state=state,focus=state['focus'],allocation=state['order']['allocation'],diagnostics=[])
@@ -893,8 +892,7 @@ def _breadth(root,state,limits,focus,*,restricted=False):
 def _correction_combination(job,parent_jobs,state):
     """Freeze only identities available to the exact requesting W subject."""
     from . import delivery_review
-    if (job.get('research_strategy_version')!=3 or job.get('role')!='W'
-            or delivery_review.scope(job)!='delivery_correction'):
+    if job.get('role')!='W' or delivery_review.scope(job)!='delivery_correction':
         return None
     if parent_jobs is None:raise ValueError('Bounded correction requires its owner-loaded parent jobs')
     requester=parent_jobs.get(job['evidence_return']['step'])
@@ -972,7 +970,7 @@ def bind(root,step,role,protocol=None,*,write_pages=True,state=None,unified=True
     return dict(**(dict(bounded_correction=bounded) if bounded is not None else {}),
         **(dict(worker_research=dict(version=1, exploration=focus is None,
         seed=copy.deepcopy(state.get('worker_research_mechanisms',[]))))
-        if role=='W' and settings.get('research_strategy_version')==3 else {}),
+        if role=='W' else {}),
         coverage_obligation=obligation,focus=focus,allocation=copy.deepcopy(state['order']['allocation']),unfinished_plan=copy.deepcopy(state['order']['remaining']),
         breadth=bound_breadth,admission_advice=advice,intent_diagnostics=state['order']['diagnostics'],repair_root=repair_root,repair_binding=repair_binding,repair_source=repair_source,repair_authorization=repair_authorization,limits=policy(limits),files=[])
 
@@ -986,7 +984,7 @@ def launch_reason(root,job):
     if bound['intent_diagnostics']:return bound['intent_diagnostics'][0]['code']
     if focus is None:
         from . import delivery_review
-        if job.get('research_strategy_version')==3 and delivery_review.scope(job)=='delivery_correction':
+        if delivery_review.scope(job)=='delivery_correction':
             bounded=bound.get('bounded_correction');combination=bound.get('breadth')
             if (isinstance(bounded,dict) and bounded.get('version')==1
                     and combination is not None and combination.get('restricted_combination') is True
@@ -994,13 +992,11 @@ def launch_reason(root,job):
                 return None
             return 'science_plan_empty'
         bootstrap=bound.get('worker_research')
-        if (c.settings(root,job).get('research_strategy_version')==3
-                and isinstance(bootstrap,dict) and bootstrap.get('version')==1 and bootstrap.get('exploration') is True
+        if (isinstance(bootstrap,dict) and bootstrap.get('version')==1 and bootstrap.get('exploration') is True
                 and set(bootstrap) in ({'version','exploration'},{'version','exploration','seed'})
                 and not job.get('formal_review') and not job.get('engineering_repair')
                 and not job.get('delivery_review') and not job.get('final_only') and not job.get('final_report')
                 and job.get('purpose') not in {'closeout','formal_review','engineering_repair','worker_consultation'}):
-            from . import delivery_review
             if delivery_review.scope(job) is not None:return 'science_plan_empty'
             return None
         return 'science_plan_empty'

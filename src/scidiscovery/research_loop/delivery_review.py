@@ -71,15 +71,10 @@ def freeze_state(job, *, sources, selected, limits):
         and scope(source['job']) == 'delivery_review'
         and source['payload'].get('next_action') in {'resume_research', 'continue_w'}
         and 'window' in source['job'].get('delivery_review_state', {}))
-    # v1 froze numeric adjacency, including an unknown lineage across a skipped
-    # FINAL slot. Replay those originals without upgrading their state or view.
-    gap_resumed = continuation.is_gap_resumed(job)
     gap_parent = (job['role'] == 'W' and source is not None
         and latest_parent != job['step'] - 1
-        and (rework_parent or gap_resumed))
-    version = (2 if gap_parent
-        and (job.get('delivery_review_state') or {}).get('version') != 1 else 1)
-    state = dict(version=version, **_lineage(job, sources, gap_rework=version == 2),
+        and (rework_parent or continuation.is_gap_resumed(job)))
+    state = dict(version=1, **_lineage(job, sources, gap_rework=gap_parent),
         max_resume_research=selected['max_resume_research'])
     if scope(job) == 'delivery_review':
         total = limits['max_seconds']
@@ -100,8 +95,7 @@ def validate_state(job):
     required = {'version', 'lineage_known', 'resume_research_used', 'max_resume_research'}
     if (not isinstance(state, dict) or not required <= set(state)
             or set(state) - required - {'window', 'rework_window_seconds'}
-            or type(state['version']) is not int or state['version'] not in (1, 2)
-            or state['version'] == 2 and job['role'] != 'W'
+            or type(state['version']) is not int or state['version'] != 1
             or type(state['lineage_known']) is not bool
             or any(type(state[key]) is not int or state[key] < 0
                 for key in ('resume_research_used', 'max_resume_research'))):
@@ -160,8 +154,7 @@ def binding(job):
     value = job.get('evidence_return')
     if not isinstance(value, dict) or value.get('kind') not in KINDS:
         return None
-    version = job.get('research_strategy_version')
-    if (type(version) is not int or version != 3 or set(value) != {'kind', 'step', 'corrections_used'}
+    if (set(value) != {'kind', 'step', 'corrections_used'}
             or type(value['step']) is not int or not 0 < value['step'] < job['step']
             or type(value['corrections_used']) is not int or value['corrections_used'] not in (0, 1)
             or job['role'] != ('A' if value['kind'] == 'delivery_review' else 'W')
@@ -193,8 +186,6 @@ def validate_parent(job, facts):
         raise ValueError('Delivery review requires its exact direct source')
     parent, payload = source['job'], source['payload']
     prior = binding(parent)
-    if parent.get('research_strategy_version') != job.get('research_strategy_version'):
-        raise ValueError('Delivery review cannot upgrade an original scientific task')
     if value['kind'] == 'delivery_review':
         valid = (parent['role'] == 'W' and (
             value['corrections_used'] == 0 and prior is None and payload.get('stage_intent') == 'decision'

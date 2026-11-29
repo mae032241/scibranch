@@ -544,7 +544,7 @@ def _merge_memo_delta(previous, result):
 def retain(prior, job, payload, *, source, facts, memo_delta=False):
     """Carry W's selected memory through consultations and new contexts."""
     previous=expand(prior.get('candidate_memory'))
-    if job.get('research_strategy_version') != 3 or job['role'] != 'W' or payload.get('research_memory') is None:
+    if job['role'] != 'W' or payload.get('research_memory') is None:
         return previous
     if facts is None:
         result=previous if previous is not None else dict(source=None,candidates=[])

@@ -90,7 +90,7 @@ def _direct_task_brief(job, task):
                     if notes.get(key) is not None and notes.get(key)==facts.get(key):
                         notes.pop(key)
         brief['research_notes']=notes
-    if isinstance(brief.get('lineage'),dict) and job.get('task_view_version')==c.TASK_VIEW_VERSION:
+    if isinstance(brief.get('lineage'),dict):
         # First-turn navigation is already linked in the structured fields.
         # Keep every assigned source in the frozen task and all evidence in reach.
         brief.pop('reading_order',None)
@@ -289,12 +289,16 @@ def _legacy_thread_instruction(text, role, rules, delta, schema):
     if body not in (full,delta):return False
     # Older menus grouped text fields with slashes. Match every field, type
     # and action against the current schema before reusing those exact bytes.
+    menu_lines=menu.splitlines()
+    if not menu_lines:return False
+    expected_lines=backends.Codex.response_guidance(schema).splitlines()
+    if len(expected_lines)<2 or menu_lines[1:]!=expected_lines[2:]:return False
     expanded=[]
-    for field in menu.split('; '):
+    for field in menu_lines[0].split('; '):
         names,colon,shape=field.partition(':')
         if not colon:return False
         expanded.extend(name+':'+shape for name in names.split('/'))
-    required=backends.Codex.response_guidance(schema).splitlines()[1].removeprefix('Required: ')
+    required=expected_lines[1].removeprefix('Required: ')
     return sorted(expanded)==sorted(required.split('; '))
 
 
@@ -469,7 +473,7 @@ def _delivered_execution_binding_unchanged(job, requester, outcome, session, dig
         and outcome.get('request_execution_binding_sha256')==digest
         and outcome.get('thread_id')==session['thread_id']
         and all(requester.get(key)==job.get(key) for key in
-            ('configuration_revision','experiment_mode','worker_view_version','native_subagents',
+            ('configuration_revision','experiment_mode','native_subagents',
              'managed_execution_wait','native_role_instruction')))
 
 
@@ -1251,7 +1255,7 @@ def _latest_started_thread_launch(root, step, attempt, session, *, prior_record,
 def _output_repair_tool(job, session, tool, outcome, *, legacy_argv=None):
     """Keep only the managed tool that this exact retained thread received."""
     if (session is None or tool is None or job.get('role') != 'W'
-            or job.get('experiment_mode') != 'local' or job.get('worker_view_version') != 1):
+            or job.get('experiment_mode') != 'local'):
         return None
     if (outcome.get('native_started') is not True or outcome.get('native_backend') != 'codex'
             or outcome.get('thread_id') != session.get('thread_id')):
@@ -1488,26 +1492,24 @@ def run_native(root: Path, step: int, attempt=0):
             interface=dict(interface,worker_run_max_seconds=worker_options['max_seconds'])
         if 'default_timeout_seconds' in worker_options:
             interface=dict(interface,worker_run_default_timeout_seconds=worker_options['default_timeout_seconds'])
-        if job.get('worker_view_version')==1:
-            from . import experiment_client
-            from .worker_execution_bridge import SUBMISSION_DIRECTORY
-            command=[sys.executable,'-m','scidiscovery.research_loop.worker_execution_bridge','--submission-directory',str(work/SUBMISSION_DIRECTORY)]
-            # Local helper waiting does not grant adapter host-handoff support.
-            command.append('--same-turn-wait')
-            if settings.get('allow_early_receipt') is True:
-                command.append('--allow-early-receipt')
-            # Scientific arguments follow this private launcher prefix. They
-            # cannot reinterpret the host-bound submission path or permissions.
-            rpc_timeout = experiment_client.rpc_timeout_seconds(settings)
-            if rpc_timeout > experiment_client.DEFAULT_RPC_TIMEOUT_SECONDS:
-                command.append(f'--rpc-timeout-seconds={rpc_timeout}')
-            command.append('--')
-            if job['role']=='W' and not is_author:
-                managed_launcher=shared_input_views.prepare_experiment_launcher(work,command)
-                native_facts=dict(native_facts,experiment_launcher=managed_launcher)
-                command=['exp']
-                managed_tool=backend.experiment_tool()
-        else:command=[sys.executable,'-m','scidiscovery.research_loop.experiments','--config','work/experiment-config.json']
+        from . import experiment_client
+        from .worker_execution_bridge import SUBMISSION_DIRECTORY
+        command=[sys.executable,'-m','scidiscovery.research_loop.worker_execution_bridge','--submission-directory',str(work/SUBMISSION_DIRECTORY)]
+        # Local helper waiting does not grant adapter host-handoff support.
+        command.append('--same-turn-wait')
+        if settings.get('allow_early_receipt') is True:
+            command.append('--allow-early-receipt')
+        # Scientific arguments follow this private launcher prefix. They
+        # cannot reinterpret the host-bound submission path or permissions.
+        rpc_timeout = experiment_client.rpc_timeout_seconds(settings)
+        if rpc_timeout > experiment_client.DEFAULT_RPC_TIMEOUT_SECONDS:
+            command.append(f'--rpc-timeout-seconds={rpc_timeout}')
+        command.append('--')
+        if job['role']=='W' and not is_author:
+            managed_launcher=shared_input_views.prepare_experiment_launcher(work,command)
+            native_facts=dict(native_facts,experiment_launcher=managed_launcher)
+            command=['exp']
+            managed_tool=backend.experiment_tool()
     wake_results=None
     if intent.get('execution_wake'):
         from . import managed_wait,continuation
@@ -1547,8 +1549,7 @@ def run_native(root: Path, step: int, attempt=0):
         status['exploration']=dict(observed_tokens_remaining_upper_bound=available['tokens'],
             active_seconds_available=available['seconds'],token_usage_unknown=bool(budget.get('unknown_steps')))
     from . import turn_input
-    allow_early_receipt=(settings.get('allow_early_receipt') is True
-        and job.get('worker_view_version')==1)
+    allow_early_receipt=settings.get('allow_early_receipt') is True
     request_execution_binding_sha256=turn_input.digest(_execution_request_binding(job,intent,interface,
         command,managed_launcher,managed_tool,author=is_author,final_return=final_return is not None,
         allow_early_receipt=allow_early_receipt))
@@ -1695,7 +1696,7 @@ def run_native(root: Path, step: int, attempt=0):
             cut['final_wall_seconds_remaining']=(max(0.,final_deadline['at_boottime']-stamp['at_boottime'])
                 if final_deadline['boot_id']==stamp['boot_id'] else 0.)
         research_investment=None
-        if job['role']=='W' and not is_author and job.get('research_strategy_version')==3 and experiment_config is not None:
+        if job['role']=='W' and not is_author and experiment_config is not None:
             from . import experiment_client, worker_research
             research_investment=worker_research.load_investment(dict(
                 record_dir=str(experiment_client._record_directory_from_facts(root,step,job)),scope=hint_scope))
@@ -1797,7 +1798,7 @@ def run_native(root: Path, step: int, attempt=0):
                 input_policy=author_context_facts['input_policy'] if author_context_facts is not None else None)
             selected_code=shared_input_views.materialize_selected_code(root,
                 shared_input_views.selected_code_from_facts(view_sources),context=view_context,exports=code_exports)
-            if experiment_config is not None and job.get('worker_view_version') == 1 and not is_author:
+            if experiment_config is not None and not is_author:
                 from . import worker_execution_bridge
                 args,launch=backend.prepare_execution(root,step,record,work,meter_home,args,
                     resume_position=resume_position,job=job,intent=intent,settings=settings,

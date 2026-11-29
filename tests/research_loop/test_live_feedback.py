@@ -381,7 +381,7 @@ def test_no_observer_is_explicitly_unavailable_not_zero_progress(tmp_path):
     controller.prepare(root, objective, public, ['never-launched'], max_tokens=1000, max_seconds=60,
                        max_steps=4, model='fixture', reasoning_effort='high')
     job = c.build_job(root, 1, 'H', [])
-    assert c.settings(root)['live_feedback_version'] == job['live_feedback_version'] == 1
+    assert 'live_feedback_version' not in c.settings(root) and 'live_feedback_version' not in job
     value = feedback.live(root, job)
     assert value['status'] == value['coverage'] == 'unavailable' and value['counts'] is None
     assert value['budget']['inflight_usage_unknown'] is True

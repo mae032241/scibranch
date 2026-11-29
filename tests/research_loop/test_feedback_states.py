@@ -47,21 +47,30 @@ def consumer(tmp_path, monkeypatch, execution_registry):
     c.write(record/'native-intent.json',intent)
     accepted_budget.accept_native(root,1,record,intent)
     experiments.configure(root, 1, 'local_execution:command', dict(run_argv=[sys.executable]), tmp_path / 'config.json')
-    original_paths=(root/'settings.json',root/'jobs/001.json',record/'native-intent.json',
-        record/'experiment-config.json',tmp_path/'config.json',c.workspace(root,1)/'science-task.json')
+    experiment_config = record / 'experiment-config.json'
+    base_paths = (root/'settings.json', root/'jobs/001.json', record/'native-intent.json',
+        tmp_path/'config.json', c.workspace(root,1)/'science-task.json')
 
     def observe(value, *, registered=True):
-        # The legacy branch is a read-only consumer projection: no frozen job is
-        # rewritten, no old write protocol is revived and no role is dispatched.
-        observer_job = dict(job)
-        if not registered:
-            observer_job.pop('experiment_interface_version')
-        original = {path: path.read_bytes() for path in original_paths}
-        monkeypatch.setattr(experiments, 'progress', lambda config: copy.deepcopy(value))
-        monkeypatch.setattr(history, 'read_adapter', lambda config, request: dict(copy.deepcopy(value), scope=request['scope']))
-        result = feedback.live(root, observer_job)
-        assert original == {path: path.read_bytes() for path in original_paths}
-        return result
+        # The history_observer v2 branch is a read-only consumer projection used
+        # when no registered experiment-config.json exists for the step.
+        stashed = tmp_path / 'experiment-config.stashed.json'
+        moved = False
+        if not registered and experiment_config.exists():
+            experiment_config.rename(stashed)
+            moved = True
+        try:
+            watched = (*base_paths, experiment_config) if registered else base_paths
+            original = {path: path.read_bytes() for path in watched}
+            monkeypatch.setattr(experiments, 'progress', lambda config: copy.deepcopy(value))
+            monkeypatch.setattr(history, 'read_adapter', lambda config, request: dict(copy.deepcopy(value), scope=request['scope']))
+            result = feedback.live(root, dict(job))
+            assert original == {path: path.read_bytes() for path in watched}
+            assert registered or not experiment_config.exists()
+            return result
+        finally:
+            if moved:
+                stashed.rename(experiment_config)
 
     return SimpleNamespace(observe=observe, root=root, job=job, record=record)
 

@@ -956,8 +956,7 @@ def validate_local_input_sources(root, job, accepted, *, source=None, controls_o
         return contributions if complete else None
     directory = Path(accepted['experiment_directory']); authoring = _local_authoring(work, directory)
     if source is not None:
-        records = (root / 'host-runtime/experiment-control' / f'{accepted["scope"]["step"]:03d}' / 'records'
-            if type(job.get('worker_view_version')) is int and job['worker_view_version'] == 1 else work / 'work/lineage')
+        records = root / 'host-runtime/experiment-control' / f'{accepted["scope"]["step"]:03d}' / 'records'
     else:
         records = experiment_client.record_directory(root, job['step'])
     snapshot = records / 'calls' / accepted['call_id']

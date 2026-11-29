@@ -137,10 +137,7 @@ def record_directory(root, step):
 
 
 def _record_directory_from_facts(root,step,job):
-    from . import contracts as c
-    if type(job.get('worker_view_version')) is int and job['worker_view_version'] == VERSION:
-        return root / 'host-runtime/experiment-control' / f'{step:03d}' / 'records'
-    return c.workspace(root, step) / 'work/lineage'
+    return root / 'host-runtime/experiment-control' / f'{step:03d}' / 'records'
 
 
 def root_for_configuration(config, *, allow_standalone=False):
@@ -202,8 +199,7 @@ def resolve(path, value):
     from .protocol import stage_scope
     root, step = location(path)
     job = c.read(c.regular(root / 'jobs' / f'{step:03d}.json'))
-    if (type(job.get('worker_view_version')) is not int or job['worker_view_version'] != VERSION
-            or not isinstance(value, dict) or set(value) != {'worker_view_version', 'step', 'attempt'}
+    if (not isinstance(value, dict) or set(value) != {'worker_view_version', 'step', 'attempt'}
             or type(value.get('worker_view_version')) is not int or value['worker_view_version'] != VERSION
             or type(value.get('step')) is not int or value['step'] != step
             or type(value.get('attempt')) is not int or not 0 <= value['attempt'] < 10000):

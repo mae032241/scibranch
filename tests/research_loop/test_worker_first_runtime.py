@@ -1,19 +1,20 @@
 """W-first launch and final-review boundaries, using deterministic originals."""
 import pytest
 
-from scidiscovery.research_loop import contracts as c, controller, guidance, search, supervision
+from scidiscovery.research_loop import contracts as c, controller, guidance, protocol, search, supervision
 from test_worker_led_strategy import instance, DEFAULT_STRATEGY
 
 
 def test_new_prepare_uses_current_guidance_and_rejects_retired_strategy_without_writes(tmp_path):
     root=instance(tmp_path/'new',strategy=DEFAULT_STRATEGY)
     selected=c.settings(root)
-    assert selected['research_strategy_version']==3 and selected['advisory_scope_version']==1
+    assert selected['handoff_protocol']==protocol.CURRENT
+    assert 'research_strategy_version' not in selected and 'advisory_scope_version' not in selected
     assert selected['role_guidance']==guidance.ADVISORY_WORKER_FIRST
     public=tmp_path/'public';public.mkdir()
     objective=public/'objective.md';objective.write_text('Keep the original objective.')
     frozen={path:path.read_bytes() for path in (root/'settings.json',root/'settings-identity.json')}
-    for version in (None,1,2):
+    for version in (1,2):
         for existing in (None,dict(selected,research_strategy_version=version)):
             target=tmp_path/f'rejected-{version}-{existing is not None}'
             with pytest.raises(ValueError):
@@ -63,10 +64,11 @@ def test_v3_w_decision_routes_to_independent_delivery_review(tmp_path):
 
 
 def test_v3_ordinary_a_cannot_authorize_final_delivery_directly(tmp_path):
-    job=dict(role='A',research_strategy_version=3)
-    assert controller._worker_led_final_required(job)
-    route=controller._route(tmp_path,2,'A',dict(next_action='deliver'),job,None,1)
-    assert route.role=='A' and route.evidence_return['kind']=='delivery_review'
+    job=dict(role='A',handoff_protocol=protocol.CURRENT)
+    assert guidance.advisory_assessment(job)
+    for action in ('deliver','finish'):
+        with pytest.raises(ValueError,match='Ordinary advisory A cannot dispatch scientific work or finalize'):
+            controller._route(tmp_path,2,'A',dict(next_action=action),job,None,1)
 
 
 def test_bounded_correction_combination_uses_source_w_not_global_catalog():
@@ -113,20 +115,20 @@ def test_bounded_correction_from_ordinary_a_uses_its_exact_loaded_w_subjects(tmp
         search._correction_combination(correction,{1:dict(worker,role='H'),2:ordinary,3:final},state)
 
 
-def test_ordinary_a_to_final_to_correction_preserves_multiple_explicit_w_subjects(tmp_path):
-    worker=lambda number:dict(step=number,role='W',research_strategy_version=3,search=dict(
+def test_delivery_review_to_correction_preserves_multiple_explicit_w_subjects(tmp_path):
+    from scidiscovery.research_loop import delivery_review
+    worker=lambda number:dict(step=number,role='W',handoff_protocol=protocol.CURRENT,search=dict(
         worker_research=dict(version=1,exploration=True,seed=[dict(mechanism_ref=f'w{number:03d}.held',status='active')])))
     first,second=worker(1),worker(2)
-    ordinary=dict(step=3,role='A',research_strategy_version=3,
+    ordinary=dict(step=3,role='A',handoff_protocol=protocol.CURRENT,
         direct_refs=[dict(path=f'inputs/parents/{number:03d}/conclusion.json') for number in (1,2)])
-    readiness=controller._route(tmp_path,3,'A',dict(next_action='finish'),ordinary,None,2)
-    assert set(readiness.parents)=={1,2,3}
-    final=dict(step=4,role='A',research_strategy_version=3,evidence_return=readiness.evidence_return,
-        direct_refs=[dict(path=f'inputs/parents/{number:03d}/conclusion.json') for number in readiness.parents])
+    final=dict(step=4,role='A',handoff_protocol=protocol.CURRENT,
+        evidence_return=delivery_review.make('delivery_review',3,0),
+        direct_refs=[dict(path=f'inputs/parents/{number:03d}/conclusion.json') for number in (1,2,3)])
     gap=controller._route(tmp_path,4,'A',dict(next_action='continue_w',
         decision_request=dict(question='Exact combined evidence gap',change_criterion='Retained evidence changes the judgment')),final,None,2)
     assert set(gap.parents)=={1,2,3,4}
-    correction=dict(step=5,role='W',research_strategy_version=3,evidence_return=gap.evidence_return)
+    correction=dict(step=5,role='W',handoff_protocol=protocol.CURRENT,evidence_return=gap.evidence_return)
     state=dict(mechanisms={f'w{number:03d}.held':dict(source_step=number,status='pending',research_binding=dict(status='active'))
         for number in (1,2,99)})
     bound=search._correction_combination(correction,{1:first,2:second,3:ordinary,4:final},state)

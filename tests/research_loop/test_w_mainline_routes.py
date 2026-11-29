@@ -80,11 +80,11 @@ def test_consultation_refuses_a_different_authored_request(routing,monkeypatch):
         direct_refs=[dict(path='inputs/parents/002/conclusion.json')])
     monkeypatch.setattr(controller.handoff_state,'read_sealed',lambda *args:dict(role='W',stage_intent='decision'))
     with pytest.raises(ValueError,match='authored route'):
-        controller._route(routing.parent,3,'A',{},job,1,2)
+        controller._route(routing.parent,3,'A',dict(next_action='continue_w'),job,1,2)
 
 
 def test_current_schema_retains_same_job_continue_and_all_explicit_routes():
-    assert protocol.CURRENT==33
+    assert protocol.CURRENT==34
     assert c.result_schema('W',worker_evidence_consultation=True)['properties']['stage_intent']['enum']==[
         'continue','handoff','revise_h','review','extract','decision']
     assert checkpoint.disposition(dict(stage_intent='continue'))=='continue'

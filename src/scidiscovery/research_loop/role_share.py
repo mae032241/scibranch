@@ -41,8 +41,7 @@ def usage(root, through_step):
 
 def _required(root, step, job, result, role, correction_request, evidence_return=None):
     from . import delivery_review
-    if delivery_review.scope(dict(step=step+1,role=role,evidence_return=evidence_return,
-            research_strategy_version=job.get('research_strategy_version'))) == 'delivery_review':
+    if delivery_review.scope(dict(step=step+1,role=role,evidence_return=evidence_return)) == 'delivery_review':
         return True
     if correction_request is not None or job['role'] == 'W' and role == 'A' and result.get('stage_intent')=='decision':
         return True

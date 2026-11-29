@@ -132,9 +132,6 @@ def live_facts(root, job, *, settings):
         coverage='unavailable', observed_at=None, budget=advisory,
         limitation='Budget notification capability is reported separately; advice is also available on explicit query. Unmanaged work is not covered.')
     config = settings.get('history_observer')
-    registered=job.get('experiment_interface_version')==1
-    if job.get('live_feedback_version') != VERSION or (not registered and (config is None or config.get('contract_version') != 2)):
-        return result, None
     chains = execution.records(root, job['step'])
     intent_path = chains[-1] / 'native-intent.json'
     if not intent_path.exists():
@@ -151,12 +148,13 @@ def live_facts(root, job, *, settings):
     keys = [execution.identity_from_chain(root, job['step'], chains, attempt) for attempt in range(len(chains))]
     scope = dict(step=job['step'], role=job['role'], job_ref=task,
         execution_keys=keys, mechanism_ref=None if (job.get('search') or {}).get('breadth') else ((job.get('search') or {}).get('focus') or {}).get('mechanism_ref'))
+    path = chains[-1] / 'experiment-config.json'
+    registered = path.exists() or config is None or config.get('contract_version') != 2
     request = dict(progress_version=VERSION, root=str(root), step=job['step'], scope=scope,
         config=config['config'] if not registered else None)
     frozen = None
     if registered:
         try:
-            path=chains[-1]/'experiment-config.json'
             if not path.exists():return result, None
             frozen=c.read(c.regular(path))
             bound=frozen['scope']

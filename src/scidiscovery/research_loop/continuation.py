@@ -24,51 +24,35 @@ RESUME_RESEARCH_MAX_CONTEXT_RATIO_PERCENT = 50
 RESUME_RESEARCH_MAX_CONTEXT_TOKENS = 100_000
 
 
-CONTINUITY_VERSIONS = (1, 2, 3)
-
-
-def continuity_version(job):
-    """Return the exact integer continuity version if valid, else None."""
-    version = job.get('worker_continuity_version')
-    return version if type(version) is int and version in CONTINUITY_VERSIONS else None
-
-
-def valid_continuity_version(job):
-    """Check an optional frozen continuity version without coercing bool/float."""
-    return 'worker_continuity_version' not in job or continuity_version(job) is not None
-
-
-def supports_consultation_continuity(job):
-    return continuity_version(job) in (1, 2, 3)
-
-
-def supports_delivery_advice(job):
-    return continuity_version(job) in (2, 3)
+def direct_parent_step(job):
+    """Resolve a W job's logical immediate parent step from its frozen return route."""
+    previous = job['step'] - 1
+    if job.get('role') != 'W':
+        return previous
+    direct_steps = [int(Path(ref['path']).parts[2]) for ref in job.get('direct_refs', [])]
+    latest = max(direct_steps, default=previous)
+    if job.get('normal_resume') is not None:
+        return latest
+    binding = job.get('worker_continuation')
+    if (isinstance(binding, dict) and type(binding.get('advice_step')) is int
+            and previous not in direct_steps and binding['advice_step'] == latest
+            and 0 < latest < job['step']):
+        return latest
+    return previous
 
 
 def is_gap_resumed(job):
-    return job.get('normal_resume') is not None or continuity_version(job) == 3
-
-
-def direct_parent_step(job, *, for_continuation=False):
-    """Resolve a W job's logical immediate parent step across an optional skipped FINAL slot."""
-    previous = job['step'] - 1
-    state = job.get('delivery_review_state')
-    v2_state = isinstance(state, dict) and type(state.get('version')) is int and state['version'] == 2
-    v3_gap = continuity_version(job) == 3 and (state is None or v2_state)
-    allow_gap = v3_gap if for_continuation else (v2_state or v3_gap)
-    if not allow_gap:
-        return previous
-    return max((int(Path(ref['path']).parts[2]) for ref in job.get('direct_refs', [])), default=previous)
+    return (job.get('normal_resume') is not None
+        or (job.get('role') == 'W' and direct_parent_step(job) != job['step'] - 1))
 
 
 def advice_parent_step(job):
-    return direct_parent_step(job, for_continuation=True)
+    return direct_parent_step(job)
 
 
 def is_first_delivery_correction(job, *, same_context, continuation_active):
     from . import delivery_review
-    return (supports_delivery_advice(job) and job.get('role') == 'W'
+    return (job.get('role') == 'W'
         and delivery_review.scope(job) == 'delivery_correction'
         and (not same_context or bool(continuation_active)))
 
@@ -80,7 +64,7 @@ def delivery_context_from_facts(job, *, parents):
     It grants no candidate acceptance, scientific qualification or permission.
     """
     from . import delivery_review
-    if not supports_delivery_advice(job) or delivery_review.scope(job) != 'delivery_correction':
+    if delivery_review.scope(job) != 'delivery_correction':
         return None
     current=delivery_review.binding(job)
     advice=parents.get(current['step'])
@@ -163,29 +147,27 @@ def _consultation_context_exceeds_resume_bound(job, advice_job, outcome):
 def consultation_binding(root, job, *, parents):
     """Bind advice to its exact W from the producer's loaded parent facts."""
     advice_step=advice_parent_step(job)
-    if (not supports_consultation_continuity(job) or job.get('role')!='W'
+    if (job.get('role')!='W'
             or any(job.get(key) for key in ('purpose','formal_review','final_only','final_report',
                 'engineering_repair','author_correction','correction_request'))
-            or not supports_delivery_advice(job) and job.get('evidence_return')
             or advice_step not in parents):
         return None
     advice=parents[advice_step]
     consultant=advice['job']
-    if (consultant.get('role') not in ({'H','A','E'} if job.get('advisory_scope_version')==1 else {'H','A'}) or consultant.get('formal_review')
+    if (consultant.get('role') not in {'H','A','E'} or consultant.get('formal_review')
             or any(consultant.get(key) for key in ('final_only','final_report',
                 'engineering_repair','author_correction','correction_request'))
             or consultant.get('purpose') not in {None,'worker_consultation'}):
         return None
     from . import delivery_review
-    reviewed=delivery_review.binding(consultant) if supports_delivery_advice(job) else None
+    reviewed=delivery_review.binding(consultant)
     if reviewed is not None:
         requester=_delivery_review_requester(job,advice,parents=parents,bound=reviewed)
     else:
         if (job.get('evidence_return')
                 or (consultant.get('evidence_return') or {}).get('kind') is not None):
             return None
-        if consultant.get('role')=='E' and (consultant.get('advisory_scope_version')!=1
-                or consultant.get('purpose')!='worker_consultation'
+        if consultant.get('role')=='E' and (consultant.get('purpose')!='worker_consultation'
                 or (consultant.get('evidence_return') or {}).get('role')!='W'):
             return None
         requester=(consultant.get('evidence_return') or {}).get('step')
@@ -247,7 +229,7 @@ def consultation_launch(root, job, *, settings, backend, profile):
     binding=job.get('worker_continuation')
     if binding is None:return {}
     source,advice=binding.get('requester_step'),binding.get('advice_step')
-    if (not supports_consultation_continuity(job) or job.get('role')!='W'
+    if (job.get('role')!='W'
             or type(source) is not int or type(advice) is not int or not 0<source<advice<job['step']
             or advice!=advice_parent_step(job) or binding.get('version')!=1
             or any(not any(ref['path']==f'inputs/parents/{step:03d}/conclusion.json'
@@ -257,8 +239,7 @@ def consultation_launch(root, job, *, settings, backend, profile):
     if delivery_context is not None:
         from . import delivery_review
         subject=delivery_context.get('subject') if isinstance(delivery_context,dict) else None
-        if (not supports_delivery_advice(job)
-                or delivery_review.scope(job)!='delivery_correction'
+        if (delivery_review.scope(job)!='delivery_correction'
                 or not isinstance(delivery_context,dict) or set(delivery_context)!={'version','subject'}
                 or type(delivery_context.get('version')) is not int or delivery_context['version']!=1
                 or not isinstance(subject,dict) or set(subject)!={'path','size_bytes'}
@@ -349,7 +330,7 @@ def consultation_intent(job, intent, *, settings, backend):
     binding=job.get('worker_continuation')
     public=intent.get('worker_continuation')
     if (not isinstance(binding,dict) or not isinstance(public,dict)
-            or not supports_consultation_continuity(job) or job.get('role')!='W'
+            or job.get('role')!='W'
             or public.get('version')!=1
             or any(public.get(key)!=binding.get(key) for key in ('requester_step','advice_step'))):
         raise ValueError('Accepted worker consultation plan changed')

@@ -140,8 +140,7 @@ def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, t
     elif job.get('purpose')=='worker_consultation':
         text=(risk+' Return bounded advice for the exact W request now; retain evidence gaps. '
             'No verdict/new work/grant; original permissions and shared budgets hold; unknown usage != 0.')
-    elif (job.get('research_strategy_version') in {2,3}
-            and (job.get('evidence_return') or {}).get('kind') in {'delivery_review','delivery_correction'}):
+    elif (job.get('evidence_return') or {}).get('kind') in {'delivery_review','delivery_correction'}:
         # This module is also a stdlib-only staged executable. The producer
         # supplies the already-validated frozen task binding, never a new grant.
         binding=job['evidence_return']
@@ -163,8 +162,7 @@ def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, t
         else:
             text=(risk+' A: deliver, reject all with finish, resume_research, or continue_w for one concrete correction in remaining budgets. '
                 'No grant; permissions hold; unknown usage != 0.')
-    elif (job['role']=='A' and job.get('advisory_scope_version')==1
-            and job.get('research_strategy_version')==3 and not any(job.get(key) for key in
+    elif (job['role']=='A' and not any(job.get(key) for key in
                 ('purpose','final_report','final_only','engineering_repair','author_correction','correction_request'))):
         text=(risk+' A: return advice with continue_w and decision_request=null. W judges it; no direct work or finalization. '
             'Shared limits and original permissions hold; unknown usage != 0.')
@@ -173,12 +171,8 @@ def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, t
             cause = 'shared'
             timing = ('Shared time expired.' if shared_expired else
                 f'Shared {dimension} budget reached.' if shared_reached else risk+' Shared budget exhausted.')
-            if job.get('research_strategy_version') in {1,2,3}:
-                text=(timing+' A: conclude now; deliver/finish requests protected Final A. '
-                    'No new H/W/E; permissions hold; unknown usage != 0.')
-            else:
-                text = (timing+' A: conclude now; deliver an eligible existing candidate or finish with gaps. '
-                    'No H/W/E/extra FINAL; permissions hold; unknown usage != 0.')
+            text=(timing+' A: conclude now; deliver/finish requests protected Final A. '
+                'No new H/W/E; permissions hold; unknown usage != 0.')
         else:
             text = (risk+' A: end this assessment; retain unmet goals. '
                 'Choose normal next_action by evidence/shared balance. '

@@ -13,8 +13,7 @@ class BuilderReached(Exception):
 @pytest.fixture
 def compiler(tmp_path, monkeypatch):
     root = tmp_path / 'instance'
-    job = dict(step=2, role='W', handoff_protocol=protocol.CURRENT,
-        research_strategy_version=3, advisory_scope_version=1, worker_view_version=1, lineage_projection_version=1, direct_materials=[], selected_inputs=[])
+    job = dict(step=2, role='W', handoff_protocol=protocol.CURRENT, direct_materials=[], selected_inputs=[])
     (root / 'jobs').mkdir(parents=True)
     (root / 'jobs/002.json').write_text(json.dumps(job))
     work = c.workspace(root, 2)
@@ -95,13 +94,3 @@ def test_future_compile_cannot_retarget_configuration_record_directory(compiler,
     host.config['record_dir'] = str(tmp_path / 'forged/records')
     with pytest.raises(ValueError, match='host-owned output namespace'):
         compile(tmp_path / 'forged/implementations/I001/package.json')
-
-
-def test_old_job_cannot_publish_a_public_compile_package(compiler, tmp_path):
-    host, work, compile = compiler
-    host.job.pop('worker_view_version')
-    host.config.pop('worker_view_version')
-    with pytest.raises(protocol.UnsupportedProtocol, match='Scientific job view'):
-        compile(work / 'artifacts/package.json')
-    with pytest.raises(protocol.UnsupportedProtocol, match='Scientific job view'):
-        compile(tmp_path / 'implementations/I001/package.json')

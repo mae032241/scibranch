@@ -63,7 +63,7 @@ def test_adaptive_reflection_requires_complete_typed_frozen_marker_and_ordinary_
             dict(budget_scope=dict(job['supervision_request']['budget_scope'],private_path='/private/auth'))):
         assert ui_semantics.reflection(dict(job,supervision_request=adaptive_request(**changes))) is None
     for changes in (dict(role='W'),dict(purpose='closeout'),dict(purpose='worker_consultation'),
-            dict(formal_review=True),dict(research_strategy_version=2),dict(research_strategy_version=3.0)):
+            dict(formal_review=True)):
         assert ui_semantics.reflection(dict(job,**changes)) is None
     obsolete=request();obsolete.pop('policy_version')
     assert ui_semantics.reflection(dict(job,supervision_request=obsolete)) is None
@@ -117,14 +117,12 @@ def test_marked_automatic_a_is_diagnostic_advice_returned_to_w_without_endorseme
 
 
 def test_marked_scope_requires_exact_integer_and_keeps_final_a_separate():
-    ordinary=dict(step=2,role='A',research_strategy_version=3,advisory_scope_version=1)
-    for changes in (dict(advisory_scope_version=None),dict(advisory_scope_version=True),
-            dict(advisory_scope_version=1.0),dict(research_strategy_version=2),
-            dict(research_strategy_version=True)):
-        assert not ui_semantics.diagnostic_advice(dict(ordinary,**changes))
+    ordinary=dict(step=2,role='A')
+    assert ui_semantics.diagnostic_advice(ordinary)
     for changes in (dict(purpose='closeout'),dict(formal_review=True),dict(engineering_repair=True)):
         assert not ui_semantics.diagnostic_advice(dict(ordinary,**changes))
     final=dict(ordinary,evidence_return=dict(kind='delivery_review',step=1,corrections_used=0))
+    assert not ui_semantics.diagnostic_advice(final)
     assert ui_semantics.assessment(final)
     merged=dict(ordinary,purpose='worker_consultation',supervision_request=adaptive_request())
     for return_binding in (None,dict(role='H',step=1),dict(role='W',step=True),dict(role='W',step=2)):
@@ -218,7 +216,7 @@ def test_clue_display_budget_preserves_complete_html_and_original_navigation():
 @pytest.mark.parametrize('mode',['same_session','new_context','resume_unconfirmed'])
 def test_continuation_uses_observed_outcome_tuple_and_never_planned_resume(mode):
     frozen=dict(version=1,requester_step=1,advice_step=2,private_ref='/private/original')
-    job=dict(step=3,role='W',worker_continuity_version=1,worker_continuation=frozen)
+    job=dict(step=3,role='W',worker_continuation=frozen)
     outcome=dict(worker_continuation=dict(version=1,requester_step=1,advice_step=2,
         mode=mode,fallback_reason=None if mode!='new_context' else 'consultation_resume_unsupported_backend'),
         native_session='/private/session',auth='secret')
@@ -232,7 +230,6 @@ def test_continuation_uses_observed_outcome_tuple_and_never_planned_resume(mode)
     for changes in (dict(requester_step=True),dict(advice_step=3),dict(requester_step=2),dict(version=True)):
         assert ui_semantics.worker_continuation(job,dict(worker_continuation=dict(outcome['worker_continuation'],**changes))) is None
     assert ui_semantics.worker_continuation(dict(job,worker_continuation=dict(frozen,requester_step=2)),outcome) is None
-    assert ui_semantics.worker_continuation(dict(job,worker_continuity_version=None),outcome) is None
     assert ui_semantics.worker_continuation(dict(job,step=4),outcome) is None
 
 

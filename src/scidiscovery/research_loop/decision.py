@@ -92,7 +92,7 @@ def require_request(job,payload):
         return None
     supervision=validate_supervision(job,payload)
     ordinary=(job['role']=='A' and not job.get('formal_review') and c.guidance.purpose(job)=='assessment')
-    if ordinary and job.get('research_strategy_version') in (1,2,3):
+    if ordinary:
         science=payload.get('scientific_result')
         if not isinstance(science,str) or not science.strip():
             from .output_repair import OutputRepairRequired
@@ -115,7 +115,7 @@ def require_request(job,payload):
 
 
 def _continue_existing(job,payload):
-    return (job.get('research_strategy_version') in (1,2,3) and job['role']=='A'
+    return (job['role']=='A'
         and not job.get('formal_review') and c.guidance.purpose(job)=='assessment'
         and payload.get('next_action')=='continue_w' and 'decision_request' in payload
         and payload['decision_request'] is None)
@@ -187,7 +187,7 @@ def _completed(job, payload, sources):
 
 def assess(root, job, payload, *, focus=None):
     policy=c.settings(root,job)
-    if (policy.get('decision_contract_version')!=1 and job.get('research_strategy_version') not in (1,2,3)) or job['role']!='A' or job.get('purpose') in {'closeout','formal_review','worker_consultation'}:
+    if job['role']!='A' or job.get('purpose') in {'closeout','formal_review','worker_consultation'}:
         return []
     if delivery_review.scope(job) is not None:return []
     if payload['next_action'] not in ACTIONS:return []
@@ -199,7 +199,7 @@ def _assess_from_facts(root, job, payload, *, policy, interpretation, head):
     """Consume this attempt's interpretation and accepted comparison head."""
     if policy is None or interpretation is None or head is None:
         raise ValueError('Decision assessment requires its produced policy, interpretation and accepted head')
-    if (policy.get('decision_contract_version')!=1 and job.get('research_strategy_version') not in (1,2,3)) or job['role']!='A' or job.get('purpose') in {'closeout','formal_review','worker_consultation'}:
+    if job['role']!='A' or job.get('purpose') in {'closeout','formal_review','worker_consultation'}:
         return []
     if job.get('supervision_request') is not None and c.scientific_field(job,payload,'supervision_result')=='continue_existing':return []
     if _continue_existing(job,payload):return []

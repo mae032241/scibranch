@@ -312,14 +312,13 @@ def research_navigation(prior, job, payload, *, node_path, memory_facts=None,
         candidates='inputs/history/'+node_path+'/index.json',
         previous=prior.get('current_author'),
         scope=research_memory.NAVIGATION_SCOPE)
-    if job.get('research_strategy_version')==3 or prior.get('candidate_memory') is not None:
-        memory=(retained_research_memory(prior,job,payload,node_path=node_path,memory_facts=memory_facts)
-            if retained_memory is _MEMORY_UNPRODUCED else retained_memory)
-        if memory is not None:
-            memory=research_memory.expand(memory)
-            if memory==research_memory.expand(prior.get('candidate_memory')) and prior.get('candidate_memory_ref') is not None:
-                result['candidate_memory_ref']=copy.deepcopy(prior['candidate_memory_ref'])
-            else:result['candidate_memory']=research_memory.compact(memory)
+    memory=(retained_research_memory(prior,job,payload,node_path=node_path,memory_facts=memory_facts)
+        if retained_memory is _MEMORY_UNPRODUCED else retained_memory)
+    if memory is not None:
+        memory=research_memory.expand(memory)
+        if memory==research_memory.expand(prior.get('candidate_memory')) and prior.get('candidate_memory_ref') is not None:
+            result['candidate_memory_ref']=copy.deepcopy(prior['candidate_memory_ref'])
+        else:result['candidate_memory']=research_memory.compact(memory)
     return result
 
 
@@ -578,7 +577,6 @@ def render_audit_binding(root, step, role, protocol, *, source_cutoff=None, extr
         previous=None
         for prior in previous_jobs:
             binding=prior.get('history',{})
-            if prior.get('worker_view_version')!=1:continue
             if any(references.get(key)!=value for key,value in binding.get('candidate_references',{}).items()):continue
             body=[row for row in binding.get('files',[]) if row['path'].startswith(prefix)
                 and Path(row['path']).parent.as_posix()==prefix[:-1]

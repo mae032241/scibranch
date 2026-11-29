@@ -671,7 +671,7 @@ def maintain(root, step, call_id, *, action, max_seconds, authorization_note):
 
 def resume(root,step,call_id,*,max_seconds,authorization_note,request_valid_seconds=None):
     """Explicit host entry. Caller must hold the existing controller writer."""
-    from . import history,experiments as e,execution_recovery as recovery,budget,execution_authority as authority
+    from . import history,experiments as e,execution_recovery as recovery,budget,execution_authority as authority,worker_research
     from scidiscovery.operations.execution import execution_status
     root=Path(root).resolve();job,_,seal,sha=history._source(root,step)
     if job['role']!='W' or not e.ID.fullmatch(call_id):raise ValueError('Exact sealed W and original call required')
@@ -742,7 +742,7 @@ def resume(root,step,call_id,*,max_seconds,authorization_note,request_valid_seco
         binding=original['binding'].get('mechanism_binding')
         accepted=records.accept(prepared,metadata,config['execution_interface'],expected_calls=[p.name for p in records.calls()],
             mechanism=binding['mechanism_ref'] if binding else None,recovery_admission=operation.check,
-            recovery_binding=binding if config.get('research_strategy_version')==3 else None,operation_context=operation.context)
+            recovery_binding=binding if worker_research.enabled(config) else None,operation_context=operation.context)
         row=c.accept_recovery_call(root,job,call_id,context=operation.context)
         _publish(root,job,operation.base,adapter,row=row,query=False,context=operation.context)
         operation.check()

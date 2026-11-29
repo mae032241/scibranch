@@ -221,10 +221,9 @@ def test_unknown_lineage_retains_known_counter_lower_bound_without_inventing_exh
 
 
 @pytest.mark.parametrize('action',['resume_research','continue_w'])
-@pytest.mark.parametrize('legacy',[False,True],ids=['new-gap-state','frozen-v1-state'])
 def test_final_budget_resume_keeps_exact_a_advice_and_rework_lineage_across_skipped_step(
-        tmp_path,monkeypatch,action,legacy):
-    from scidiscovery.research_loop import accepted_prefix, execution
+        tmp_path,action):
+    from scidiscovery.research_loop import execution
     root=gated_instance(tmp_path)
     finish(root,1,'W',[],stage_intent='decision')
     assessor=review(root,step=2,source=1,parents=[1])
@@ -237,40 +236,14 @@ def test_final_budget_resume_keeps_exact_a_advice_and_rework_lineage_across_skip
     budget.amend(root,max_seconds=7200,authorization_note='Restore the exact retained research return.')
     assert controller._resume_final(root,begin)
     assert budget.normal_resume(root)['first_step']==4
-    freeze=delivery_review.freeze_state
-    def frozen_v1(job,**kwargs):
-        state=freeze(job,**kwargs)
-        state.update(version=1,lineage_known=False)
-        return state
-    with monkeypatch.context() as old_producer:
-        if legacy:old_producer.setattr(delivery_review,'freeze_state',frozen_v1)
-        worker=c.build_job(root,4,'W',list(route.parents),instruction=route.instruction,
-            evidence_return=route.evidence_return)
+    worker=c.build_job(root,4,'W',list(route.parents),instruction=route.instruction,
+        evidence_return=route.evidence_return)
     state=worker['delivery_review_state']
-    assert state['version']==(1 if legacy else 2)
-    assert state['lineage_known'] is not legacy
+    assert state['version']==1
+    assert state['lineage_known'] is True
     assert state['resume_research_used']==int(action=='resume_research')
     assert state['rework_window_seconds']==900.
     task=c.read(c.workspace(root,4)/'science-task.json')
-    if legacy:
-        assert 'worker_continuation' not in worker and 'delivery_context' not in worker
-        paths=[root/'jobs/004.json',c.workspace(root,4)/'science-task.json']
-        originals={path:path.read_bytes() for path in paths}
-        with monkeypatch.context() as readonly:
-            readonly.setattr(c,'write',lambda *a,**kw:pytest.fail('Frozen v1 validation wrote an original'))
-            readonly.setattr(budget,'_snapshot',lambda *a,**kw:pytest.fail('Frozen v1 validation resampled time'))
-            facts=c.load_validated_input_facts(root,c.workspace(root,4),worker,base=c.settings(root),
-                policy=c.settings(root,worker),head=accepted_budget.read(root))
-            ref=next(row for row in worker['direct_refs'] if row['path']=='inputs/parents/002/conclusion.json')
-            _,public=c._parent_public(worker,ref,source=facts['sources'][2])
-            view=c._parent_view(worker,ref,source=dict(facts=facts['sources'][2],public=public,
-                member=accepted_prefix.member(root,worker['history']['prefix'],2)))
-            assert view==next(row for row in task['parents'] if row['conclusion']==ref['path'])
-            assert 'relation' not in view and 'decision_request' not in view
-        assert c.build_job(root,4,'W',list(route.parents),instruction=route.instruction,
-            evidence_return=route.evidence_return)==worker
-        assert all(path.read_bytes()==value for path,value in originals.items())
-        return
     assert worker['worker_continuation']['requester_step']==1
     assert worker['worker_continuation']['advice_step']==2
     advice=next(row for row in task['parents'] if row.get('relation')=='consultation_advice')
@@ -413,54 +386,6 @@ def legacy_finish_original(tmp_path,monkeypatch):
         return value
     monkeypatch.setattr(experiments,'proof',fixture_proof)
     return root,originals.node(root,3),manifest
-
-
-def test_pre_rule_finish_original_validates_and_survives_real_sealed_and_fork_consumers(tmp_path,monkeypatch):
-    from scidiscovery.research_loop import accepted_prefix, decision, fork_sources, originals, instance_science
-    root,source,manifest=legacy_finish_original(tmp_path,monkeypatch)
-    before={name:originals.source_record(source,name).read_bytes() for name in
-        ('science-output.json','result.json','result-identity.json')}
-    with monkeypatch.context() as immutable:
-        immutable.setattr(accepted_prefix,'current',lambda *args,**kwargs:
-            pytest.fail('Immutable legacy validation reopened the receiver accepted prefix'))
-        original=c.validate_original(source)
-    assert original['next_action']=='finish' and original['candidate_recommendation']=='retained-invalid'
-    monkeypatch.setattr(decision,'require_request',lambda *args:pytest.fail('Existing science must not renew fresh output admission'))
-    assert handoff_state.read_sealed(root,3)==original
-    with instance_science.science(root,3) as stream:
-        assert stream.stream.read()==before['science-output.json']
-    closure=fork_sources._Closure()
-    closure.sealed(source,dict(path='native-evidence/003/result-identity.json'))
-    assert any(row['path']=='native-evidence/003/science-output.json' for row in closure.entries.values())
-    plan=dict(manifest,source_root=str(root),entries=list(closure.entries.values()),
-        source_paths=closure.paths,blocked_reasons=[])
-    copied=fork_sources.copy_source(plan,tmp_path/'copied-controls')
-    assert [{key:value for key,value in row.items() if key!='content_sha256'} for row in copied['entries']]==plan['entries']
-    assert all('content_sha256' in row for row in copied['entries']
-        if row['visibility']=='host_proof'
-        and row['path'] not in {'settings.json','settings-identity.json'}
-        and Path(row['path']).name!='native.jsonl')
-    assert {name:originals.source_record(source,name).read_bytes() for name in before}==before
-
-
-@pytest.mark.parametrize('tamper',['bytes','reference','missing'])
-def test_pre_rule_finish_original_still_rejects_tampering(tmp_path,monkeypatch,tamper):
-    from scidiscovery.research_loop import originals
-    _,source,_=legacy_finish_original(tmp_path,monkeypatch)
-    if tamper in {'bytes','missing'}:
-        path=originals.source_record(source,'science-output.json')
-        if tamper=='missing':path.unlink()
-        else:
-            original=path.read_bytes();changed=original.replace(b'Legacy',b'Tamper',1)
-            assert changed!=original and len(changed)==len(original)
-            path.write_bytes(changed)
-    else:
-        path=originals.source_record(source,'result-identity.json');seal=c.read(path)
-        seal['job_ref']['path']=seal['job_ref']['path'].replace('/003.json','/999.json');c.write(path,seal)
-    if tamper=='missing':
-        with pytest.raises(FileNotFoundError):c.validate_original(source)
-    else:
-        with pytest.raises(ValueError,match='changed|differs'):c.validate_original(source)
 
 
 def test_legacy_fixture_never_falls_back_to_unfrozen_generator_path(tmp_path,monkeypatch):
@@ -659,7 +584,6 @@ def test_fresh_delivery_correction_requires_its_scoped_wall_start_window(tmp_pat
     assert controller._launch_limit(tmp_path,settings,role='W',evidence_return=binding) is None
     assert controller._launch_limit(tmp_path,settings,role='W',has_prior_work=True) is None
     limits['wall_deadline_bounded']=True
-    assert controller._launch_limit(tmp_path,dict(settings,research_strategy_version=2),role='W',evidence_return=binding) is None
     assert controller._launch_limit(tmp_path,settings) is None
 
 
@@ -1104,9 +1028,10 @@ def test_final_budget_resume_populates_continuation_and_delivery_context_across_
     worker=c.build_job(root,4,'W',list(route.parents),instruction=route.instruction,
         evidence_return=route.evidence_return)
     assert worker['normal_resume'] is not None
+    assert 'worker_continuity_version' not in worker
     if rework_enabled:
         state=worker['delivery_review_state']
-        assert state['version']==2 and state['lineage_known'] is True
+        assert state['version']==1 and state['lineage_known'] is True
         assert state['resume_research_used']==int(action=='resume_research')
         assert state['rework_window_seconds']==assessor['delivery_review_state']['window']['rework_seconds']
     else:
@@ -1157,8 +1082,9 @@ def test_final_budget_resume_preserves_consultation_continuation_and_lineage_acr
     assert budget.normal_resume(root)['first_step']==4
     worker=c.build_job(root,4,'W',list(route.parents),instruction=route.instruction,
         evidence_return=route.evidence_return)
+    assert 'worker_continuity_version' not in worker
     state=worker['delivery_review_state']
-    assert state['version']==2 and state['lineage_known'] is True
+    assert state['version']==1 and state['lineage_known'] is True
     assert 'rework_window_seconds' not in state
     assert worker['worker_continuation']['requester_step']==1
     assert worker['worker_continuation']['advice_step']==2
@@ -1175,44 +1101,6 @@ def test_final_budget_resume_preserves_consultation_continuation_and_lineage_acr
     assert launch['context_mode']=='new_context'
     assert launch['worker_continuation']['requester_step']==1
     assert launch['worker_continuation']['advice_step']==2
-
-
-def test_pre_patch_frozen_normal_resume_without_rework_policy_replays_cleanly(tmp_path):
-    from scidiscovery.research_loop import accepted_prefix, execution
-    root=instance(tmp_path,strategy=3,delivery_review_policy=dict(rework_enabled=False))
-    finish(root,1,'W',[],stage_intent='decision')
-    assessor=review(root,step=2,source=1,parents=[1])
-    publish(root,assessor,action='continue_w',request=copy.deepcopy(REQUEST))
-    route=controller._route(root,2,'A',handoff_state.read_sealed(root,2),assessor,None,1)
-    cursor=controller._route_payload(route)
-    cursor['source_refs']=[dict(step=number,seal_ref=c.record_ref(execution.origin(root,number)/'result-identity.json'))
-        for number in (1,2)]
-    begin=budget.begin_closeout(root,2,3,'wall_limit',final_only=True,resume_cursor=cursor)
-    budget.amend(root,max_seconds=7200,authorization_note='Restore exact retained research return.')
-    assert controller._resume_final(root,begin)
-    worker=c.build_job(root,4,'W',list(route.parents),instruction=route.instruction,
-        evidence_return=route.evidence_return)
-    assert worker['worker_continuity_version']==3
-    # Simulate an already-frozen pre-patch v2 original with no worker_continuation/delivery_context.
-    legacy=copy.deepcopy(worker)
-    legacy['worker_continuity_version']=2
-    legacy.pop('worker_continuation',None)
-    legacy.pop('delivery_context',None)
-    facts=c.load_validated_input_facts(root,c.workspace(root,4),worker,base=c.settings(root),
-        policy=c.settings(root,worker),head=accepted_budget.read(root))
-    task_path=c.workspace(root,4)/'science-task.json'
-    task=c.read(task_path)
-    ref=next(row for row in legacy['direct_refs'] if row['path']=='inputs/parents/002/conclusion.json')
-    _,public=c._parent_public(legacy,ref,source=facts['sources'][2])
-    legacy_view=c._parent_view(legacy,ref,source=dict(facts=facts['sources'][2],public=public,
-        member=accepted_prefix.member(root,legacy['history']['prefix'],2)))
-    assert 'relation' not in legacy_view and 'decision_request' not in legacy_view
-    task['parents']=[legacy_view if row['conclusion']==ref['path'] else row for row in task['parents']]
-    c.write(root/'jobs/004.json',c.job_record(legacy))
-    c.write(task_path,task)
-    c._validate_inputs(root,c.workspace(root,4),legacy)
-    assert c.job_record(c.build_job(root,4,'W',list(route.parents),instruction=route.instruction,
-        evidence_return=route.evidence_return))==c.job_record(legacy)
 
 
 def test_fork_selected_post_normal_resume_consultation_retains_v2_state_and_continuation(tmp_path):
@@ -1244,8 +1132,8 @@ def test_fork_selected_post_normal_resume_consultation_retains_v2_state_and_cont
         expected_preview_id=preview['preview_id'],operation_id='fork-normal-resume-gap')
     admitted=fork_runtime.build_selected_job(child,4)
     assert 'normal_resume' not in admitted
-    assert admitted['worker_continuity_version']==3
-    assert admitted['delivery_review_state']['version']==2 and admitted['delivery_review_state']['lineage_known'] is True
+    assert 'worker_continuity_version' not in admitted
+    assert admitted['delivery_review_state']['version']==1 and admitted['delivery_review_state']['lineage_known'] is True
     assert admitted['worker_continuation']['requester_step']==1 and admitted['worker_continuation']['advice_step']==2
     class _Backend:
         name='fixture'
@@ -1272,7 +1160,7 @@ def test_resumed_gap_delivery_correction_renders_retained_evidence_only_for_cold
     assert controller._resume_final(root,begin)
     worker=c.build_job(root,4,'W',list(route.parents),instruction=route.instruction,
         evidence_return=route.evidence_return)
-    assert worker['worker_continuity_version']==3
+    assert 'worker_continuity_version' not in worker
     assert delivery_review.scope(worker)=='delivery_correction'
     assert not ((worker.get('search') or {}).get('breadth') or {}).get('mechanisms',[])
     task=c.read(c.workspace(root,4)/'science-task.json')
@@ -1299,48 +1187,6 @@ def test_resumed_gap_delivery_correction_renders_retained_evidence_only_for_cold
     assert 'using the frozen number' not in resumed_prompt
 
 
-@pytest.mark.parametrize('action',['continue_w','resume_research'])
-def test_pre_patch_5152427e_v2_gap_state_without_continuation_replays_cleanly(tmp_path,action):
-    from scidiscovery.research_loop import accepted_prefix, execution
-    root=gated_instance(tmp_path)
-    finish(root,1,'W',[],stage_intent='decision')
-    assessor=review(root,step=2,source=1,parents=[1])
-    publish(root,assessor,action=action,request=copy.deepcopy(REQUEST))
-    route=controller._route(root,2,'A',handoff_state.read_sealed(root,2),assessor,None,1)
-    cursor=controller._route_payload(route)
-    cursor['source_refs']=[dict(step=number,seal_ref=c.record_ref(execution.origin(root,number)/'result-identity.json'))
-        for number in (1,2)]
-    begin=budget.begin_closeout(root,2,3,'delivery_review_rework_window',final_only=True,resume_cursor=cursor)
-    budget.amend(root,max_seconds=7200,authorization_note='Restore the exact retained research return.')
-    assert controller._resume_final(root,begin)
-    worker=c.build_job(root,4,'W',list(route.parents),instruction=route.instruction,
-        evidence_return=route.evidence_return)
-    assert worker['worker_continuity_version']==3
-    assert worker['delivery_review_state']['version']==2
-    # Simulate an already-frozen pre-patch 5152427e original: v2 delivery_review_state,
-    # worker_continuity_version==2, no worker_continuation, with consultation_advice in science-task.json.
-    legacy=copy.deepcopy(worker)
-    legacy['worker_continuity_version']=2
-    legacy.pop('worker_continuation',None)
-    legacy.pop('delivery_context',None)
-    c.write(root/'jobs/004.json',c.job_record(legacy))
-    task=c.read(c.workspace(root,4)/'science-task.json')
-    advice=next(row for row in task['parents'] if row.get('relation')=='consultation_advice')
-    assert advice['conclusion']=='inputs/parents/002/conclusion.json'
-    assert advice['decision_request']==REQUEST and advice['next_action']==action
-    facts=c.load_validated_input_facts(root,c.workspace(root,4),legacy,base=c.settings(root),
-        policy=c.settings(root,legacy),head=accepted_budget.read(root))
-    ref=next(row for row in legacy['direct_refs'] if row['path']=='inputs/parents/002/conclusion.json')
-    _,public=c._parent_public(legacy,ref,source=facts['sources'][2])
-    view=c._parent_view(legacy,ref,source=dict(facts=facts['sources'][2],public=public,
-        member=accepted_prefix.member(root,legacy['history']['prefix'],2)),
-        limitation_bytes=1024//max(1,len(legacy['direct_refs'])))
-    assert view==advice
-    c._validate_inputs(root,c.workspace(root,4),legacy)
-    assert c.job_record(c.build_job(root,4,'W',list(route.parents),instruction=route.instruction,
-        evidence_return=route.evidence_return))==c.job_record(legacy)
-
-
 @pytest.mark.parametrize('rework_enabled',[True,False],ids=['rework-enabled','rework-disabled'])
 @pytest.mark.parametrize('action',['resume_research','continue_w'])
 def test_next_delivery_review_after_post_normal_resume_w_keeps_reassessment_and_phase(
@@ -1362,13 +1208,13 @@ def test_next_delivery_review_after_post_normal_resume_w_keeps_reassessment_and_
     assert controller._resume_final(root,begin)
     worker=c.build_job(root,4,'W',list(route.parents),instruction=route.instruction,
         evidence_return=route.evidence_return)
-    assert worker['worker_continuity_version']==3
+    assert 'worker_continuity_version' not in worker
     finish(root,4,'W',list(route.parents),stage_intent='decision',
         text='Addressed the requested verification check against the original criterion.')
     following=controller._route(root,4,'W',handoff_state.read_sealed(root,4),worker,None,1)
     final=c.build_job(root,5,'A',list(following.parents),instruction=following.instruction,
         evidence_return=following.evidence_return)
-    assert final['assessment_handoff_version']==5
+    assert 'assessment_handoff_version' not in final
     reassessment=final['assessment_handoff']['reassessment']
     assert reassessment['previous_a']['step']==2
     assert reassessment['previous_a']['next_action']==action
@@ -1386,242 +1232,80 @@ def test_next_delivery_review_after_post_normal_resume_w_keeps_reassessment_and_
         policy=c.settings(root,final),head=accepted_budget.read(root))
 
 
-@pytest.mark.parametrize('mode',['5152427e','94fbd341_gated','94fbd341_ungated'])
-@pytest.mark.parametrize('action',['resume_research','continue_w'])
-def test_frozen_v4_assessment_handoff_replays_cleanly_across_skipped_final_gap(tmp_path,mode,action):
-    from scidiscovery.research_loop import execution
-    rework_enabled=(mode!='94fbd341_ungated')
-    root=instance(tmp_path,strategy=3,delivery_review_policy=dict(rework_enabled=rework_enabled))
-    finish(root,1,'W',[],stage_intent='decision')
-    assessor=review(root,step=2,source=1,parents=[1])
-    publish(root,assessor,action=action,request=copy.deepcopy(REQUEST),
-        science='Material gap needs targeted verification before delivery.')
-    route=controller._route(root,2,'A',handoff_state.read_sealed(root,2),assessor,None,1)
-    cursor=controller._route_payload(route)
-    cursor['source_refs']=[dict(step=number,seal_ref=c.record_ref(execution.origin(root,number)/'result-identity.json'))
-        for number in (1,2)]
-    begin=budget.begin_closeout(root,2,3,
-        'delivery_review_rework_window' if rework_enabled else 'wall_limit',
-        final_only=True,resume_cursor=cursor)
-    budget.amend(root,max_seconds=7200,authorization_note='Restore the exact retained research return.')
-    assert controller._resume_final(root,begin)
-    worker=c.build_job(root,4,'W',list(route.parents),instruction=route.instruction,
-        evidence_return=route.evidence_return)
-    assert worker['worker_continuity_version']==3
-    if mode=='5152427e':
-        assert worker['delivery_review_state']['version']==2
-        legacy_w4=copy.deepcopy(worker)
-        legacy_w4['worker_continuity_version']=2
-        legacy_w4.pop('worker_continuation',None)
-        legacy_w4.pop('delivery_context',None)
-        c.write(root/'jobs/004.json',c.job_record(legacy_w4))
-        worker=legacy_w4
-    finish(root,4,'W',list(route.parents),stage_intent='decision',
-        text='Addressed the requested verification check against the original criterion.')
-    sealed_w4=c.read_job(root/'jobs/004.json')
-    if mode=='5152427e':
-        assert sealed_w4['worker_continuity_version']==2
-        assert sealed_w4['delivery_review_state']['version']==2
-        assert 'worker_continuation' not in sealed_w4
-    else:
-        assert sealed_w4['worker_continuity_version']==3
-
-    # Newly built v5 A5 traverses the skipped FINAL3 gap and validates cleanly.
-    route5=controller._route(root,4,'W',handoff_state.read_sealed(root,4),sealed_w4,None,1)
-    a5_v5=c.build_job(root,5,'A',list(route5.parents),instruction=route5.instruction,
-        evidence_return=route5.evidence_return)
-    base=c.settings(root)
-    head5=accepted_budget.read(root)
-    assert a5_v5['assessment_handoff_version']==5
-    assert a5_v5['assessment_handoff']['reassessment']['previous_a']['step']==2
-    assert a5_v5['assessment_handoff']['reassessment']['previous_a']['next_action']==action
-    c.load_validated_input_facts(root,c.workspace(root,5),a5_v5,base=base,
-        policy=c.settings(root,a5_v5),head=head5)
-
-    # Frozen v4 A5 recorded before v5 has no reassessment across the gap and must replay cleanly.
-    frozen_v4_a5=copy.deepcopy(a5_v5)
-    frozen_v4_a5['assessment_handoff_version']=4
-    frozen_v4_a5['assessment_handoff']=dict(current_w='inputs/parents/004/conclusion.json')
-    task5_path=c.workspace(root,5)/'science-task.json'
-    task5=c.read(task5_path)
-    task5['assessment_handoff']=copy.deepcopy(frozen_v4_a5['assessment_handoff'])
-    c.write(root/'jobs/005.json',c.job_record(frozen_v4_a5))
-    c.write(task5_path,task5)
-    c.load_validated_input_facts(root,c.workspace(root,5),frozen_v4_a5,base=base,
-        policy=c.settings(root,frozen_v4_a5),head=head5)
-    c._validate_inputs(root,c.workspace(root,5),frozen_v4_a5)
-    assert c.job_record(c.build_job(root,5,'A',list(route5.parents),instruction=route5.instruction,
-        evidence_return=route5.evidence_return))==c.job_record(frozen_v4_a5)
-    with pytest.raises(ValueError,match='W/H decision lineage'):
-        c.load_validated_input_facts(root,c.workspace(root,5),dict(frozen_v4_a5,assessment_handoff_version=5),
-            base=base,policy=c.settings(root,frozen_v4_a5),head=head5)
-
-    # Multi-round continuation: A5 -> resume_research -> W6 -> A7.
-    publish(root,frozen_v4_a5,action='resume_research',request=copy.deepcopy(REQUEST),
-        science='Second-round check needs follow-up verification before delivery.')
-    route6=controller._route(root,5,'A',handoff_state.read_sealed(root,5),frozen_v4_a5,None,4)
-    w6=c.build_job(root,6,'W',list(route6.parents),instruction=route6.instruction,
-        evidence_return=route6.evidence_return)
-    finish(root,6,'W',list(route6.parents),stage_intent='decision',
-        text='Completed second-round verification check against the original criterion.')
-    route7=controller._route(root,6,'W',handoff_state.read_sealed(root,6),w6,None,4)
-    a7_v5=c.build_job(root,7,'A',list(route7.parents),instruction=route7.instruction,
-        evidence_return=route7.evidence_return)
-    head7=accepted_budget.read(root)
-    assert a7_v5['assessment_handoff_version']==5
-    reassessment7=a7_v5['assessment_handoff']['reassessment']
-    assert reassessment7['previous_a']['step']==5
-    assert [row['step'] for row in reassessment7['prior_assessments']]==[2]
-    assert reassessment7['prior_assessments_omitted_count']==0
-    c.load_validated_input_facts(root,c.workspace(root,7),a7_v5,base=base,
-        policy=c.settings(root,a7_v5),head=head7)
-
-    # Frozen v4 A7 omits A2 from prior_assessments across the skipped FINAL3 gap and replays cleanly.
-    frozen_v4_a7=copy.deepcopy(a7_v5)
-    frozen_v4_a7['assessment_handoff_version']=4
-    frozen_v4_a7['assessment_handoff']['reassessment'].pop('prior_assessments')
-    frozen_v4_a7['assessment_handoff']['reassessment'].pop('prior_assessments_omitted_count')
-    task7_path=c.workspace(root,7)/'science-task.json'
-    task7=c.read(task7_path)
-    task7['assessment_handoff']=copy.deepcopy(frozen_v4_a7['assessment_handoff'])
-    c.write(root/'jobs/007.json',c.job_record(frozen_v4_a7))
-    c.write(task7_path,task7)
-    c.load_validated_input_facts(root,c.workspace(root,7),frozen_v4_a7,base=base,
-        policy=c.settings(root,frozen_v4_a7),head=head7)
-    c._validate_inputs(root,c.workspace(root,7),frozen_v4_a7)
-    assert c.job_record(c.build_job(root,7,'A',list(route7.parents),instruction=route7.instruction,
-        evidence_return=route7.evidence_return))==c.job_record(frozen_v4_a7)
-    with pytest.raises(ValueError,match='W/H decision lineage'):
-        c.load_validated_input_facts(root,c.workspace(root,7),dict(frozen_v4_a7,assessment_handoff_version=5),
-            base=base,policy=c.settings(root,frozen_v4_a7),head=head7)
-
-
-@pytest.mark.parametrize('invalid',[True,False,0,3.0,4,'3',None])
-def test_require_job_format_validates_worker_continuity_version_strictly(invalid):
-    from scidiscovery.research_loop import continuation, protocol
-    base=dict(handoff_protocol=protocol.CURRENT,research_strategy_version=3,
-        advisory_scope_version=1,worker_view_version=1,lineage_projection_version=1)
-    assert protocol.require_job_format(base)==base
-    for valid in (1,2,3):
-        job=dict(base,worker_continuity_version=valid)
-        assert protocol.require_job_format(job)==job
-    with pytest.raises(protocol.UnsupportedProtocol,match='continuity version'):
-        protocol.require_job_format(dict(base,worker_continuity_version=invalid))
-    gap_job=dict(step=4,role='W',worker_continuity_version=invalid,
-        direct_refs=[dict(path='inputs/parents/001/conclusion.json')])
-    assert continuation.advice_parent_step(gap_job)==3
-    if invalid in (True,3.0,'3'):
-        selected=delivery_review.policy(dict(rework_enabled=True))
-        source_h=dict(step=1,role='H',research_strategy_version=3,direct_refs=[])
-        source_h['delivery_review_state']=delivery_review.freeze_state(
-            source_h,sources={},selected=selected,limits=None)
-        state=delivery_review.freeze_state(gap_job,
-            sources={1:dict(job=source_h,payload=dict(next_action='wait'))},
-            selected=selected,limits=None)
-        assert state['version']==1 and state['lineage_known'] is False
-
-
 def test_continuity_predicates_single_source_of_truth():
     from scidiscovery.research_loop import continuation
-    gap_refs=[dict(path='inputs/parents/001/conclusion.json'),dict(path='inputs/parents/002/conclusion.json')]
+    refs_12=[dict(path='inputs/parents/001/conclusion.json'),dict(path='inputs/parents/002/conclusion.json')]
     correction=delivery_review.make('delivery_correction',2,1)
-    def w_job(**extra):
-        return dict(step=4,role='W',research_strategy_version=3,direct_refs=gap_refs,**extra)
+    def w_job(step=4,refs=refs_12,**extra):
+        return dict(step=step,role='W',direct_refs=refs,**extra)
 
-    omitted=w_job()
-    assert continuation.continuity_version(omitted) is None
-    assert continuation.valid_continuity_version(omitted) is True
-    assert continuation.supports_consultation_continuity(omitted) is False
-    assert continuation.supports_delivery_advice(omitted) is False
-    assert continuation.is_gap_resumed(omitted) is False
-    assert continuation.is_gap_resumed(dict(omitted,normal_resume=dict(seq=1))) is True
-    assert continuation.direct_parent_step(omitted)==3
-    assert continuation.advice_parent_step(omitted)==3
-    assert continuation.is_first_delivery_correction(
-        dict(omitted,evidence_return=correction),same_context=False,continuation_active=False) is False
+    # Ordinary W3 with normal_resume=None resolves to step - 1 (2) and is not gap-resumed.
+    w3=w_job(step=3,refs=refs_12,normal_resume=None)
+    assert continuation.direct_parent_step(w3)==2
+    assert continuation.advice_parent_step(w3)==2
+    assert continuation.is_gap_resumed(w3) is False
 
-    v1=w_job(worker_continuity_version=1)
-    assert continuation.continuity_version(v1)==1
-    assert continuation.valid_continuity_version(v1) is True
-    assert continuation.supports_consultation_continuity(v1) is True
-    assert continuation.supports_delivery_advice(v1) is False
-    assert continuation.is_gap_resumed(v1) is False
-    assert continuation.is_gap_resumed(dict(v1,normal_resume=dict(seq=1))) is True
-    assert continuation.direct_parent_step(v1)==3
-    assert continuation.advice_parent_step(v1)==3
-    assert continuation.is_first_delivery_correction(
-        dict(v1,evidence_return=correction),same_context=False,continuation_active=False) is False
-    assert continuation.is_first_delivery_correction(
-        dict(v1,evidence_return=correction),same_context=True,continuation_active=True) is False
+    # Non-W roles always resolve direct/advice parent to step - 1.
+    a4=dict(step=4,role='A',direct_refs=refs_12)
+    assert continuation.direct_parent_step(a4)==3
+    assert continuation.advice_parent_step(a4)==3
+    assert continuation.is_gap_resumed(a4) is False
+    assert continuation.is_gap_resumed(dict(a4,normal_resume=dict(seq=1))) is True
 
-    v2_plain=w_job(worker_continuity_version=2)
-    assert continuation.continuity_version(v2_plain)==2
-    assert continuation.valid_continuity_version(v2_plain) is True
-    assert continuation.supports_consultation_continuity(v2_plain) is True
-    assert continuation.supports_delivery_advice(v2_plain) is True
-    assert continuation.is_gap_resumed(v2_plain) is False
-    assert continuation.is_gap_resumed(dict(v2_plain,normal_resume=dict(seq=1))) is True
-    assert continuation.direct_parent_step(v2_plain)==3
-    assert continuation.advice_parent_step(v2_plain)==3
-    assert continuation.direct_parent_step(dict(v2_plain,delivery_review_state=dict(version=1)))==3
-    assert continuation.advice_parent_step(dict(v2_plain,delivery_review_state=dict(version=1)))==3
-    v2_corr=dict(v2_plain,evidence_return=correction)
-    assert continuation.is_first_delivery_correction(v2_corr,same_context=False,continuation_active=False) is True
-    assert continuation.is_first_delivery_correction(v2_corr,same_context=True,continuation_active=True) is True
-    assert continuation.is_first_delivery_correction(v2_corr,same_context=True,continuation_active=False) is False
-    assert continuation.is_first_delivery_correction(v2_plain,same_context=False,continuation_active=False) is False
-    assert continuation.is_first_delivery_correction(
-        dict(v2_plain,role='A',evidence_return=delivery_review.make('delivery_review',2,0)),
-        same_context=False,continuation_active=False) is False
+    # Plain W4 without normal_resume or matching worker_continuation stays at step - 1 (3).
+    plain_w4=w_job()
+    assert continuation.direct_parent_step(plain_w4)==3
+    assert continuation.advice_parent_step(plain_w4)==3
+    assert continuation.is_gap_resumed(plain_w4) is False
 
-    # Pre-patch v2 job with v2 delivery_review_state resolves gap lineage/parent view
-    # without retroactively attaching worker_continuation advice.
-    v2_state_v2=w_job(worker_continuity_version=2,delivery_review_state=dict(version=2))
-    assert continuation.supports_delivery_advice(v2_state_v2) is True
-    assert continuation.is_gap_resumed(v2_state_v2) is False
-    assert continuation.direct_parent_step(v2_state_v2)==2
-    assert continuation.direct_parent_step(v2_state_v2,for_continuation=True)==3
-    assert continuation.advice_parent_step(v2_state_v2)==3
+    # Gap-resumed W4 via normal_resume resolves to latest direct parent (2).
+    resumed_w4=w_job(normal_resume=dict(seq=1))
+    assert continuation.direct_parent_step(resumed_w4)==2
+    assert continuation.advice_parent_step(resumed_w4)==2
+    assert continuation.is_gap_resumed(resumed_w4) is True
+    assert continuation.direct_parent_step(w_job(refs=[],normal_resume=dict(seq=1)))==3
+    assert continuation.advice_parent_step(w_job(refs=[],normal_resume=dict(seq=1)))==3
+    assert continuation.is_gap_resumed(w_job(refs=[],normal_resume=dict(seq=1))) is True
 
-    # Post-patch v3 gap jobs agree across absent state, v2 state, frozen v1 state, and empty refs.
-    v3_plain=w_job(worker_continuity_version=3)
-    assert continuation.continuity_version(v3_plain)==3
-    assert continuation.valid_continuity_version(v3_plain) is True
-    assert continuation.supports_consultation_continuity(v3_plain) is True
-    assert continuation.supports_delivery_advice(v3_plain) is True
-    assert continuation.is_gap_resumed(v3_plain) is True
-    assert continuation.direct_parent_step(v3_plain)==2
-    assert continuation.advice_parent_step(v3_plain)==2
-    v3_state_v2=dict(v3_plain,delivery_review_state=dict(version=2))
-    assert continuation.direct_parent_step(v3_state_v2)==2
-    assert continuation.advice_parent_step(v3_state_v2)==2
-    v3_state_v1=dict(v3_plain,delivery_review_state=dict(version=1))
-    assert continuation.direct_parent_step(v3_state_v1)==3
-    assert continuation.advice_parent_step(v3_state_v1)==3
-    assert continuation.direct_parent_step(dict(v3_plain,direct_refs=[]))==3
-    assert continuation.advice_parent_step(dict(v3_plain,direct_refs=[]))==3
-    v3_corr=dict(v3_plain,evidence_return=correction)
-    assert continuation.is_first_delivery_correction(v3_corr,same_context=False,continuation_active=False) is True
-    assert continuation.is_first_delivery_correction(v3_corr,same_context=True,continuation_active=True) is True
-    assert continuation.is_first_delivery_correction(v3_corr,same_context=True,continuation_active=False) is False
+    # Gap-resumed W4 across a skipped FINAL via worker_continuation (e.g., forked selected W4)
+    # resolves to 2 only when step - 1 is absent and advice_step matches latest direct parent.
+    bound_w4=w_job(worker_continuation=dict(version=1,requester_step=1,advice_step=2))
+    assert continuation.direct_parent_step(bound_w4)==2
+    assert continuation.advice_parent_step(bound_w4)==2
+    assert continuation.is_gap_resumed(bound_w4) is True
 
-    # Invalid non-int and out-of-range versions are strictly rejected without bool/float coercion.
-    for invalid in (True,False,0,1.0,2.0,3.0,4,'1','2','3',None):
-        bad=w_job(worker_continuity_version=invalid)
-        assert continuation.continuity_version(bad) is None
-        assert continuation.valid_continuity_version(bad) is False
-        assert continuation.supports_consultation_continuity(bad) is False
-        assert continuation.supports_delivery_advice(bad) is False
-        assert continuation.is_gap_resumed(bad) is False
-        assert continuation.is_gap_resumed(dict(bad,normal_resume=dict(seq=1))) is True
+    # Including step - 1 in direct_refs means there is no skipped-FINAL gap.
+    contiguous_w4=w_job(
+        refs=[*refs_12,dict(path='inputs/parents/003/conclusion.json')],
+        worker_continuation=dict(version=1,requester_step=1,advice_step=2))
+    assert continuation.direct_parent_step(contiguous_w4)==3
+    assert continuation.advice_parent_step(contiguous_w4)==3
+    assert continuation.is_gap_resumed(contiguous_w4) is False
+
+    # Empty direct_refs cannot satisfy advice_step == latest < step.
+    empty_bound_w4=w_job(refs=[],worker_continuation=dict(version=1,requester_step=1,advice_step=2))
+    assert continuation.direct_parent_step(empty_bound_w4)==3
+    assert continuation.advice_parent_step(empty_bound_w4)==3
+    assert continuation.is_gap_resumed(empty_bound_w4) is False
+
+    # Tampered or non-int advice_step and malformed worker_continuation are rejected.
+    for tampered_step in (1,3,4,0,-1,True,False,2.0,'2',None):
+        bad=w_job(worker_continuation=dict(version=1,requester_step=1,advice_step=tampered_step))
         assert continuation.direct_parent_step(bad)==3
         assert continuation.advice_parent_step(bad)==3
-        bad_corr=dict(bad,evidence_return=correction)
-        assert continuation.is_first_delivery_correction(bad_corr,same_context=False,continuation_active=False) is False
-        assert continuation.is_first_delivery_correction(bad_corr,same_context=True,continuation_active=True) is False
+        assert continuation.is_gap_resumed(bad) is False
+    for bad_binding in ('v1',2,[2],None):
+        bad=w_job(worker_continuation=bad_binding)
+        assert continuation.direct_parent_step(bad)==3
+        assert continuation.advice_parent_step(bad)==3
+        assert continuation.is_gap_resumed(bad) is False
 
-    # Non-dict delivery_review_state or non-int version (float/bool/str) must never enable gap traversal.
-    for bad_state in ('v2',2,[2],dict(version=2.0),dict(version='2'),dict(version=True),dict(version=None)):
-        assert continuation.direct_parent_step(w_job(worker_continuity_version=2,delivery_review_state=bad_state))==3
-        assert continuation.direct_parent_step(w_job(worker_continuity_version=3,delivery_review_state=bad_state))==3
-        assert continuation.advice_parent_step(w_job(worker_continuity_version=3,delivery_review_state=bad_state))==3
+    # Delivery correction predicate depends on role, delivery_correction scope, and context/continuation.
+    w4_corr=w_job(evidence_return=correction)
+    assert continuation.is_first_delivery_correction(w4_corr,same_context=False,continuation_active=False) is True
+    assert continuation.is_first_delivery_correction(w4_corr,same_context=True,continuation_active=True) is True
+    assert continuation.is_first_delivery_correction(w4_corr,same_context=True,continuation_active=False) is False
+    assert continuation.is_first_delivery_correction(plain_w4,same_context=False,continuation_active=False) is False
+    assert continuation.is_first_delivery_correction(
+        dict(a4,evidence_return=delivery_review.make('delivery_review',2,0)),
+        same_context=False,continuation_active=False) is False

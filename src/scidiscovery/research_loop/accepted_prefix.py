@@ -1030,7 +1030,7 @@ def prepare_node(root, job, payload, seal, *, inventory):
                 path=target.removeprefix('inputs/history/')))
     effective_payload=payload
     memo_memory=None
-    if job.get('research_strategy_version')==3 and job['role']=='W' and payload.get('research_memory') is None:
+    if job['role']=='W' and payload.get('research_memory') is None:
         from . import experiments, experiment_client
         from .protocol import stage_scope_for_job
         memo_dir=experiment_client._record_directory_from_facts(root,job['step'],job)
@@ -1039,7 +1039,7 @@ def prepare_node(root, job, payload, seal, *, inventory):
             effective_payload=dict(payload,research_memory=memo_memory)
     memory_facts=(_research_memory_facts(root,prefix,job,effective_payload,seal,observation,prior=prior_research,
         note_references=note_references)
-        if job.get('research_strategy_version')==3 and job['role']=='W' and effective_payload.get('research_memory') is not None else None)
+        if job['role']=='W' and effective_payload.get('research_memory') is not None else None)
     retained_memory=lineage.retained_research_memory(prior_research,job,effective_payload,node_path=base,memory_facts=memory_facts,
         memo_page='memo-memory.json' if memo_memory is not None else None)
     final_review_frontier=None

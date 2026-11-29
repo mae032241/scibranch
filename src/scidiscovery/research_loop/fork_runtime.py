@@ -7,14 +7,13 @@ FROZEN_TASK_SETTINGS = (
     'search_policy', 'search_policy_origin', 'role_guidance', 'node_budget_policy',
     'node_budget_policy_origin', 'role_budget_policy', 'correction_policy',
     'portfolio_policy', 'worker_fragment_policy', 'candidate_nomination_policy', 'candidate_audit_policy',
-    'selection_policy', 'decision_contract_version', 'handoff_authority_version', 'lineage_projection_version',
+    'selection_policy', 'decision_contract_version',
     'selection_protocol', 'node_budget_mode', 'experiment_mode', 'allow_early_receipt', 'execution_config', 'history_observer',
     'delivery_policy', 'delivery_review_policy', 'resume_policy', 'model', 'reasoning_effort', 'service_tier', 'role_profiles',
     'native_backend', 'native_options', 'native_launcher_argv', 'max_output_item_bytes', 'max_output_total_bytes',
-    'final_a_completion_policy', 'live_feedback_version', 'experiment_interface_version',
-    'managed_admission_version', 'worker_view_version', 'storage_policy',
+    'final_a_completion_policy', 'storage_policy',
     'skills', 'worker_profiles', 'role_profile_declarations', 'project',
-    'supervision_policy', 'supervision_budget_basis', 'research_strategy_version', 'advisory_scope_version',
+    'supervision_policy', 'supervision_budget_basis',
 )
 
 
@@ -278,30 +277,14 @@ def _selected_science_view(job, *, selected, policy, qualified):
     view = copy.deepcopy(selected['science_task'])
     shared_input_views.validate_task_from_facts(original,view)
     if not job.get('formal_review'):
-        expected=original.get('source_restrictions')
+        expected=contracts.public_source_restrictions(original,original.get('source_restrictions'))
         actual=view.get('source_restrictions')
         if (isinstance(expected,dict) and 'direct_input_count' in expected
-                and (version!=3 or contracts.public_source_restrictions(original,expected) is not None) and
-                (not isinstance(actual,dict) or type(actual.get('direct_input_count')) is not
+                and (not isinstance(actual,dict) or type(actual.get('direct_input_count')) is not
                     type(expected['direct_input_count']))):
             raise ValueError('Fork scientific original changed its source restrictions')
-        if version==3:
-            expected=contracts.public_source_restrictions(original,expected)
-            if view.get('source_restrictions')!=expected:
-                raise ValueError('Fork scientific original changed its source restrictions')
-        else:
-            actual=view.get('source_restrictions')
-            if expected is not None:
-                if (not isinstance(actual,dict) or ('scope' in expected)!=('scope' in actual)
-                        or 'scope' in expected and (not isinstance(expected['scope'],str)
-                            or not isinstance(actual['scope'],str))
-                        or {key:value for key,value in actual.items() if key!='scope'} !=
-                            {key:value for key,value in expected.items() if key!='scope'}):
-                    raise ValueError('Fork scientific original changed its source restrictions')
-            elif actual is not None:
-                raise ValueError('Fork scientific original changed its source restrictions')
-        if version is None:
-            view['public_root']=job['public_root']
+        if actual!=expected:
+            raise ValueError('Fork scientific original changed its source restrictions')
     view.pop('user_guidance', None)
     view.update(user_guidance.public(job))
     view.pop('execution_authority', None)
@@ -313,11 +296,10 @@ def _selected_science_view(job, *, selected, policy, qualified):
             instruction='Choose scientific materials through the existing selection. Control binds exact review and execution identities; ordinary pass text grants nothing. Decisions alone do not dispatch or add budget.')
     if 'source_restrictions' in job:
         view.pop('source_restrictions', None)
-        restrictions = (contracts.public_source_restrictions(job, job['source_restrictions']) if version==3
-            else copy.deepcopy(job['source_restrictions']))
+        restrictions = (copy.deepcopy(job['source_restrictions']) if job.get('formal_review')
+            else contracts.public_source_restrictions(job, job['source_restrictions']))
         if restrictions is not None:
-            # Scope prose is an original instruction, not a reconstructed one.
-            if version!=3 and 'scope' in (selected['science_task'].get('source_restrictions') or {}):
+            if job.get('formal_review') and 'scope' in (selected['science_task'].get('source_restrictions') or {}):
                 restrictions['scope']=selected['science_task']['source_restrictions']['scope']
             view['source_restrictions'] = restrictions
     return view

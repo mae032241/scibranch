@@ -6,7 +6,7 @@ is compatibility information, never permission or scientific qualification.
 from pathlib import Path
 
 
-CURRENT = 33
+CURRENT = 34
 
 
 class UnsupportedProtocol(ValueError):
@@ -24,7 +24,7 @@ def _current(value, subject):
         raise UnsupportedProtocol(subject)
 
 
-def require_preparation_behavior(research_strategy_version, *, supervision_policy=None,
+def require_preparation_behavior(research_strategy_version=3, *, supervision_policy=None,
                                  worker_fragment_policy=None):
     """Validate explicit new declarations before preparation acquires effects."""
     if type(research_strategy_version) is not int or research_strategy_version != 3:
@@ -40,14 +40,13 @@ def require_preparation_behavior(research_strategy_version, *, supervision_polic
 def require_current_behavior(value, subject='Instance'):
     """Accept the one frozen scientific behavior without defaulting its markers."""
     if (not isinstance(value, dict)
-            or type(value.get('research_strategy_version')) is not int
-            or value['research_strategy_version'] != 3
-            or type(value.get('advisory_scope_version')) is not int
-            or value['advisory_scope_version'] != 1):
+            or 'research_strategy_version' in value
+                and (type(value['research_strategy_version']) is not int or value['research_strategy_version'] != 3)
+            or 'advisory_scope_version' in value
+                and (type(value['advisory_scope_version']) is not int or value['advisory_scope_version'] != 1)):
         raise UnsupportedProtocol(subject + ' scientific behavior')
     try:
-        require_preparation_behavior(value['research_strategy_version'],
-            supervision_policy=value.get('supervision_policy'))
+        require_preparation_behavior(supervision_policy=value.get('supervision_policy'))
         selected = value.get('supervision_policy')
         if selected is not None and type(selected.get('require_fresh_input')) is not bool:
             raise ValueError('Frozen reflection requires an explicit fresh-input choice')
@@ -91,12 +90,6 @@ def require_job_format(job):
         raise UnsupportedProtocol('Scientific job')
     _current(job.get('handoff_protocol'), 'Scientific job')
     require_current_behavior(job, 'Scientific job')
-    for field in ('worker_view_version', 'lineage_projection_version'):
-        if type(job.get(field)) is not int or job[field] != 1:
-            raise UnsupportedProtocol('Scientific job view')
-    from . import continuation
-    if not continuation.valid_continuity_version(job):
-        raise UnsupportedProtocol('Scientific job continuity version')
     return job
 
 

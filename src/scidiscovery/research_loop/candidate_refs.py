@@ -227,8 +227,8 @@ def stopped_reference(job, identity):
 
 def is_available(root,job,identity):
     if stopped_reference(job,identity) is not None:return True
-    allow_short=job.get('worker_view_version')==1
-    short=short_handle(identity) if allow_short else None
+    allow_short=True
+    short=short_handle(identity)
     stopped_short=[]
     if short is not None:
         stopped_rows=(job.get('stopped_candidates') or {}).get('candidates',[])
@@ -277,7 +277,6 @@ def references(records):
 
 
 def for_job(job):
-    if job.get('worker_view_version')!=1:return {}
     return {**(job.get('history') or {}).get('candidate_references',{}),
         **(job.get('stopped_candidates') or {}).get('candidate_references',{})}
 
@@ -293,7 +292,7 @@ def public_reference(root, job, identity):
             if _MACHINE_CANDIDATE.fullmatch(identity):raise
     mapping=for_job(job)
     if identity in mapping:return mapping[identity]
-    if job.get('worker_view_version')==1 and isinstance(identity,str) and _MACHINE_CANDIDATE.fullmatch(identity):
+    if isinstance(identity,str) and _MACHINE_CANDIDATE.fullmatch(identity):
         raise ValueError('Candidate has no frozen scientific reference')
     return identity
 
@@ -369,7 +368,6 @@ def resolve_reference(root, job, identity, *, source=None, source_facts=None, ve
     if identity is not None and not isinstance(identity,str):
         raise ValueError('Candidate reference must name one exact scientific object')
     if identity is None:return None
-    if job.get('worker_view_version')!=1:return identity
     def retained_identity(*,allow_short=True):
         if source_facts is not None and 'candidate_rows' in source_facts:
             rows=source_facts['candidate_rows'].values()
@@ -465,7 +463,6 @@ def control_payload(job, payload, *, root=None, source=None, inventory=None, sou
     """Resolve only structured author choices; preserve the original return bytes."""
     if type(version) is not int or version not in (1,2):
         raise ValueError('Unsupported candidate reference version')
-    if job.get('worker_view_version')!=1:return payload
     def resolve(identity):
         try:return resolve_reference(root,job,identity,source=source,source_facts=source_facts,version=version)
         except ValueError:return identity  # Unused scientific advice cannot veto its original.

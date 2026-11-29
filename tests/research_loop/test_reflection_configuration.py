@@ -20,7 +20,7 @@ def test_new_common_prepare_freezes_reflection_without_a_codex_default(tmp_path)
     assert selected['native_backend']=='protocol'
     assert selected['supervision_policy']==supervision.DEFAULT_WORKER_FIRST_REFLECTION_POLICY
     job=c.build_job(root,1,'W',[])
-    assert job['worker_continuity_version']==2
+    assert 'worker_continuity_version' not in job
     head=accepted_budget.read(root)
     assert c.settings_for_job(root,job,base=selected,head=head)['native_backend']=='protocol'
 

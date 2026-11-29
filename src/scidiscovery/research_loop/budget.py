@@ -2832,10 +2832,9 @@ def accept_action(root, kind, operation_id, decision, binding, max_seconds):
     limits = snapshot(root)
     final_return = require_final_a_delivery_eligibility(root, decision, binding)
     if final_return is None:
-        # Admission owns this exact author read. An ordinary strategy-v1 A
-        # requests FINAL; only the protected final or closeout A can authorize
-        # the first adapter effect. Missing markers retain historical scope.
-        if (author.get('research_strategy_version') in (1,2,3) and author.get('role') == 'A'
+        # Admission owns this exact author read. An ordinary A requests FINAL;
+        # only the protected final or closeout A can authorize the first adapter effect.
+        if (author.get('role') == 'A'
                 and delivery_review.scope(author) != 'delivery_review'
                 and not author.get('formal_review') and not author.get('final_only') and not author.get('final_report')
                 and author.get('purpose') not in {'closeout', 'formal_review', 'worker_consultation'}):
@@ -3136,8 +3135,6 @@ def review_configuration(root,job):
     from . import accepted_budget,execution,experiments
     from .protocol import stage_scope
     settings=contracts.settings(Path(root), job)
-    if settings.get('managed_admission_version')!=experiments.ADMISSION_VERSION or job.get('managed_admission_version')!=experiments.ADMISSION_VERSION:
-        raise experiments.UnsupportedExecution('Preserved review contract is read-only; prepare a new instance')
     node_mode(root,settings=settings)
     directory=_review_directory(root,job);directory.mkdir(parents=True,exist_ok=True)
     if directory.resolve()!=directory:raise ValueError('Host review directory changed')
@@ -3159,7 +3156,7 @@ def review_configuration(root,job):
     facts=dict(settings=settings,head=head,shared=shared,stamp=stamp,
         task=contracts.record_ref(Path(root)/'jobs'/f'{job["step"]:03d}.json'),scope=stage_scope(root,job),
         native_attempt=dict(number=len(execution.records(root,job['step']))-1,execution_key=execution.identity(root,job['step'])))
-    if job.get('research_strategy_version')==3 and job['role']=='W':
+    if job['role']=='W':
         from . import experiment_client,worker_research
         facts['research_investment']=worker_research.load_investment(dict(
             record_dir=str(experiment_client._record_directory_from_facts(root,job['step'],job)),
@@ -3175,8 +3172,6 @@ def publish_review(root,job,intent,limits,meter,*,facts,observed,context_observa
     """Derive replaceable facts from original anchors, never an additional budget."""
     from . import author_closeout,budget_notice,checkpoint,experiments,supervision
     root=Path(root);settings=facts['settings'];head=facts['head'];shared=facts['shared']
-    if job.get('managed_admission_version')!=experiments.ADMISSION_VERSION or settings.get('managed_admission_version')!=experiments.ADMISSION_VERSION:
-        raise experiments.UnsupportedExecution('Preserved review contract is read-only; prepare a new instance')
     mode=node_mode(root,settings=settings)
     directory=_review_directory(root,job);directory.mkdir(parents=True,exist_ok=True)
     if directory.resolve()!=directory:raise ValueError('Host review directory changed')
@@ -3197,10 +3192,8 @@ def publish_review(root,job,intent,limits,meter,*,facts,observed,context_observa
         consumed=prior+meter['input_tokens']+meter['output_tokens'] if observed else prior
         reserve=delivery_reserve(settings) or dict(tokens=0,seconds=0,steps=0)
         basis=settings.get('supervision_budget_basis')
-        current_search=head['search']
-        if job.get('research_strategy_version')==3:
-            current_search=supervision.with_live_investment(current_search,
-                facts.get('research_investment'),scope=facts['scope'])
+        current_search=supervision.with_live_investment(head['search'],
+            facts.get('research_investment'),scope=facts['scope'])
         fraction=(supervision_fraction(initial_tokens=basis['max_tokens'],
                 initial_seconds=basis['max_seconds'],
                 observed_tokens=shared.get('accounted_tokens',shared['observed_tokens']),
@@ -3212,7 +3205,7 @@ def publish_review(root,job,intent,limits,meter,*,facts,observed,context_observa
             current_work=dict(tokens=consumed,seconds=duration,
                 calls=(facts.get('research_investment') or {}).get('total_calls')))
         investment=None;investment_notice=False
-        if job.get('research_strategy_version')==3 and not author:
+        if not author:
             chosen=supervision.policy(settings['supervision_policy']) if settings.get('supervision_policy') else None
             if chosen is not None and chosen['version'] in (2,3,4):
                 status=supervision.due(current_search,budget_fraction=fraction,policy=chosen,budget_facts=supervision_facts)
