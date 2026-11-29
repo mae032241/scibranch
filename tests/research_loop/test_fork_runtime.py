@@ -473,7 +473,9 @@ def test_frozen_terminal_recovery_uses_original_pending_authority_and_query(late
         proofs.control_proof(owner, seal['result_ref'])
     entries = {fork_sources._key(row['origin_identity'], row['path'], row): row
         for row in plan['entries']}
-    entries.update(proofs.entries)
+    for key, entry in proofs.entries.items():
+        if key not in entries or entries[key]['visibility'] != 'host_proof':
+            entries[key] = entry
     paths = dict(plan['source_paths'])
     paths.update(proofs.paths)
     frozen_root = tmp_path / 'frozen-recovery'
@@ -488,7 +490,9 @@ def test_frozen_terminal_recovery_uses_original_pending_authority_and_query(late
         copied = store / entry['storage_path']
         archive_io.copy_original(Path(path), copied, dict(entry, kind='file'))
         if originals.requires_host_proof_digest(entry):
-            entry['content_sha256'] = originals._content_digest(copied)
+            digest = originals._content_digest(copied)
+            assert entry.get('content_sha256', digest) == digest
+            entry['content_sha256'] = digest
     manifest = {key: value for key, value in plan.items() if key not in fork_sources.SOURCE_LOCATORS}
     manifest['entries'] = list(entries.values())
     snapshot = originals._snapshot(manifest)

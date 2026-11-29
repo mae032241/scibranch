@@ -322,6 +322,10 @@ class _Closure:
             mode=checked['mode'] if visibility == 'private_snapshot' else 0o400,
             storage_path=f'inherited/{o.identity_key(identity)}/{path}',
             visibility=visibility)
+        if source.inherited and visibility == 'host_proof':
+            originals = source._index.get((o.identity_key(identity), path), ())
+            if len(originals) == 1 and 'content_sha256' in originals[0]:
+                entry['content_sha256'] = originals[0]['content_sha256']
         previous = self.entries.get(key)
         if previous is None:
             self.total_bytes += entry['size_bytes']
@@ -728,34 +732,41 @@ class _Closure:
             return None
         return self.add(source, f'control-ledger/{boundary["seq"]:06d}.json', proof=boundary)
 
-    def task(self, source, *, job, selected=False, accepted_seal=None):
+    def task(self, source, *, selected=False):
         from . import contracts as c
         step = source.step
-        if selected:
-            from . import handoff_state
-            job = handoff_state.material_inputs(o.context_root(source), job, sources={}, source=source)
-            if job.get('stopped_candidates'):
-                # The child can rebind sealed producer nodes. This W never
-                # supplied a seal, so its local call archive is outside that cut.
-                self.blocked.append(dict(code='fork_input_missing', input='stopped_candidates',
-                    reason='stopped_call_originals_outside_fork_prefix', path=f'jobs/{step:03d}.json'))
         key = (o.identity_key(source.origin_identity), step)
         if key in self.tasks:
             return self.tasks[key]
         if key in self.task_active:
             raise ValueError('Fork source task ancestry cycle')
         self.task_active.add(key)
+        accepted, acceptance_ref, acceptance_digest = o.task_acceptance(source)
+        job = o.sealed_task_members(source, accepted)['job']
+        if selected:
+            from . import handoff_state
+            from .protocol import require_job_format
+            require_job_format(job)
+            c.require_task_view_version(job)
+            job = handoff_state.material_inputs(o.context_root(source), job, sources={}, source=source)
+            if job.get('stopped_candidates'):
+                # The child can rebind sealed producer nodes. This W never
+                # supplied a seal, so its local call archive is outside that cut.
+                self.blocked.append(dict(code='fork_input_missing', input='stopped_candidates',
+                    reason='stopped_call_originals_outside_fork_prefix', path=f'jobs/{step:03d}.json'))
         source_settings = self.settings(source, job=job)
-        job_ref = self.add(source, f'jobs/{step:03d}.json')
+        references = {}
+        for name, proof in accepted['task_seal'].items():
+            path = Path(proof['path']).relative_to(source.original_root).as_posix()
+            references[name] = self.add(source, path, proof=proof)
+            self.entry(source.origin_identity, path)['content_sha256'] = proof['content_sha256']
+        event_path = Path(acceptance_ref['path']).relative_to(source.original_root).as_posix()
+        self.add(source, event_path)
+        self.entry(source.origin_identity, event_path)['content_sha256'] = acceptance_digest
+        job_ref = references['job']
+        self.entry(source.origin_identity, job_ref['path'])['job_accept_ref'] = acceptance_ref
         self.short_alias_coverage(source,job,job_ref)
-        task_ref = self.add(source, f'project/nodes/{step:03d}/science-task.json')
-        if accepted_seal is not None:
-            for member, reference in (('job', job_ref), ('science_task', task_ref)):
-                proof = accepted_seal[member]
-                if reference['size_bytes'] != proof['size_bytes']:
-                    raise ValueError('Fork task changed after publication was verified')
-                retained = self.entry(source.origin_identity, reference['path'])
-                retained['content_sha256'] = proof['content_sha256']
+        task_ref = references['science_task']
         self._follow_control(source, job_ref, c.job_record(job))
         boundaries = [job[field] for field in ('closeout_begin', 'normal_resume') if job.get(field) is not None]
         for boundary in boundaries:
@@ -808,9 +819,16 @@ class _Closure:
                         proof=proof, visibility='scientific_input' if selected else 'historical_science')
         if job.get('fork_source') is not None:
             original_ref = job['fork_source']['job']
+            manifest_ref = self.add(source, o.MANIFEST)
+            manifest = _json(o.resolve_ref(source, manifest_ref))
+            for member in manifest['prefix_entries']:
+                event_ref = member['scientific_event']
+                event_owner = o.source_for_ref(source, event_ref)
+                self.add(event_owner, event_ref['path'], proof=event_ref)
+            self.control(source, accepted['head_updates']['current_job']['input_search_ref'])
             owner = o.source_for_ref(source, original_ref)
             o.resolve_ref(owner, original_ref)
-            self.task(owner, job=o.source_job(owner))
+            self.task(owner)
         for row in job.get('history', {}).get('nodes', []):
             if not 0 < row['step'] < step:
                 raise ValueError('Original task dependency crosses its exact input boundary')
@@ -879,7 +897,7 @@ class _Closure:
         key = (o.identity_key(source.origin_identity), source.step)
         if key in self.seals:
             return self.seals[key]
-        job, job_ref, _, _ = self.task(source, job=o.source_job(source))
+        job, job_ref, _, _ = self.task(source)
         step = source.step
         seal_path = f'native-evidence/{step:03d}/result-identity.json'
         seal_ref = self.add(source, seal_path, proof=seal_binding)
@@ -1003,18 +1021,8 @@ def inspect_source(parent_root, selected_job_ref):
     # through its original producer rather than silently selecting a different task.
     head = accepted_budget.load(root, base=initial)
     source = o.node_from_head(root, step, head=head)
-    from .protocol import require_job_format
-    accepted_seal = None
-    if source.inherited:
-        selected_job = o.source_job(source)
-    else:
-        selected_job = c.read_accepted_task(root, step, head=head)['job']
-        accepted_seal = head.row(f'job/{step:03d}')['task_seal']
-    require_job_format(selected_job)
-    c.require_task_view_version(selected_job)
     closure = _Closure()
-    job, job_ref, task_ref, selected_settings = closure.task(source, selected=True, job=selected_job,
-        accepted_seal=accepted_seal)
+    job, job_ref, task_ref, selected_settings = closure.task(source, selected=True)
     if isinstance(selected_job_ref, dict):
         if any(selected_job_ref.get(field) != job_ref[field] for field in ('origin_identity', 'path', 'size_bytes')):
             raise ValueError('Selected fork job identity changed')
@@ -1260,8 +1268,15 @@ def _validate_manifest(store, manifest, *, full=False):
     if full:
         for entry in manifest['entries']:
             if entry['visibility'] not in {'scientific_input', 'historical_science'}:
-                source = o._snapshot_source(store, snapshot, entry['origin_identity'], manifest['source']['step'])
-                o.resolve_ref(source, entry)
+                path = Path(entry['path'])
+                if (entry['visibility'] == 'host_proof' and path.parent == Path('jobs')
+                        and path.suffix == '.json' and path.stem.isascii() and path.stem.isdecimal()):
+                    source = o._snapshot_source(store, snapshot, entry['origin_identity'], int(path.stem))
+                    accepted, _, _ = o.task_acceptance(source)
+                    o.sealed_task_members(source, accepted)
+                else:
+                    source = o._snapshot_source(store, snapshot, entry['origin_identity'], manifest['source']['step'])
+                    o.resolve_ref(source, entry)
     if _json(store / 'origins.json') != manifest['origins'] or _json(store / 'bootstrap.json') != manifest['bootstrap']:
         raise ValueError('Fork private bindings changed')
     return manifest
@@ -1311,15 +1326,23 @@ def selected_task(child_root, *, full=False, material_sources=None):
     source = o.selected_source(child_root)
     from . import handoff_state, contracts as c
     material_sources = {} if material_sources is None else material_sources
-    job = handoff_state.material_inputs(child_root, o.source_job(source),
+    accepted, _, _ = o.task_acceptance(source)
+    frozen = o.sealed_task_members(source, accepted)
+    for member, name in (('job', 'job_ref'), ('science_task', 'science_task_ref')):
+        proof = accepted['task_seal'][member]
+        if manifest['source'][name] != dict(origin_identity=source.origin_identity,
+                path=Path(proof['path']).relative_to(source.original_root).as_posix(),
+                size_bytes=proof['size_bytes']):
+            raise ValueError('Selected fork reference differs from its accepted task seal')
+    job = handoff_state.material_inputs(child_root, frozen['job'],
         sources=material_sources, source=source)
     from .protocol import require_job_format
     require_job_format(job)
-    task = _json(o.resolve_ref(source, manifest['source']['science_task_ref']))
+    o.history_source(source, job)
     fields = ('global_materials', 'direct_refs', 'direct_originals', 'material_refs', 'selected_inputs', 'history')
     canonical = c.job_record(job)
     return dict(source=source, job=job, material_sources=material_sources,
-        science_task=task, settings=o.source_settings(source),
+        science_task=frozen['science_task'], settings=o.source_settings_for_job(source, job=job),
         phase_original_ref=manifest['cut'].get('phase_original_ref'),
         input_binding={field: copy.deepcopy(canonical.get(field, {} if field == 'history' else []))
             for field in fields},

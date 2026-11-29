@@ -1,5 +1,6 @@
 """Fork consumers bind exact originals; synthetic native identities grant no permission."""
 import copy
+import json
 from pathlib import Path
 import shutil
 
@@ -56,35 +57,45 @@ def test_empty_legacy_recoveries_do_not_walk_modern_history(
 @pytest.mark.parametrize('changed_history',[False,True],ids=['exact','foreign-history'])
 def test_nonempty_legacy_recoveries_keep_strict_inherited_origin(
         monkeypatch,legacy_recovery_sources,changed_history):
-    from scidiscovery.research_loop import originals
+    from scidiscovery.research_loop import accepted_prefix, originals
     parent,source=legacy_recovery_sources
     refs=[dict(path='host-control/execution-recoveries/legacy.json'),
         dict(path='host-control/execution-recoveries/explicit.json',origin_identity=source.origin_identity)]
-    history=dict(prefix=dict(count=3,owner='parent'),execution_recoveries=refs)
-    original=dict(step=4,history=copy.deepcopy(history))
-    job=dict(step=4,history=copy.deepcopy(history),fork_source=dict(job=dict(
-        origin_identity=parent.origin_identity,path='jobs/004.json')))
-    if changed_history:job['history']['prefix']['owner']='child'
-    before=copy.deepcopy(job);reads=[];retained=Path('/recovery-unit/retained-parent-job.json')
-    def resolve(owner,ref):
-        assert owner.inherited and owner.origin_identity==parent.origin_identity
-        assert owner.original_root==parent.original_root
-        assert ref==job['fork_source']['job']
-        reads.append((owner,ref))
-        return retained
-    def load(path):
-        assert path==retained
-        return copy.deepcopy(original)
-    monkeypatch.setattr(originals,'resolve_ref',resolve)
-    monkeypatch.setattr(originals,'_json',load)
+    def history(owner):
+        return dict(prefix=accepted_prefix.empty(owner.original_root, owner.origin_identity),
+            breadth_snapshot=dict(origin_identity=owner.origin_identity, path='host-history/breadth-initial.json'),
+            execution_recoveries=copy.deepcopy(refs))
+    reference = dict(origin_identity=parent.origin_identity, path='jobs/004.json')
+    original = dict(step=4, history=history(parent))
+    accepted = dict(step=4, history=history(source), fork_source=dict(job=reference))
+    job = copy.deepcopy(accepted)
     if changed_history:
-        with pytest.raises(ValueError,match='Frozen history differs from its exact original task'):
+        job['history']['prefix']['visibility_root']['path'] += '-foreign'
+    before = copy.deepcopy(job)
+    manifest = dict(version=2, kind='scientific_fork', prefix_entries=[],
+        source=dict(origin_identity=parent.origin_identity, step=4, job_ref=reference),
+        cut=dict(history=original['history']))
+    def event(owner):
+        frozen = accepted if owner is source else original
+        return dict(index_updates={'job/004': dict(current=dict(prefix=frozen['history']['prefix'],
+            input_search_ref=frozen['history']['breadth_snapshot']))}), None, None
+    def resolve(owner,ref):
+        assert owner.inherited and owner.origin_identity == ref['origin_identity']
+        assert ref['path'] == 'host-history/breadth-initial.json'
+        return Path(owner.original_root) / ref['path']
+    monkeypatch.setattr(originals, 'task_acceptance', event)
+    monkeypatch.setattr(originals, 'sealed_task_members',
+        lambda owner, _: dict(job=copy.deepcopy(accepted if owner is source else original)))
+    monkeypatch.setattr(originals, '_task_control_bytes', lambda *_: (json.dumps(manifest).encode(), None))
+    monkeypatch.setattr(originals,'resolve_ref',resolve)
+    monkeypatch.setattr(originals, '_json', lambda _: {})
+    if changed_history:
+        with pytest.raises(ValueError, match='Frozen history differs from its exact accepted task'):
             originals.recovery_refs(source,job)
     else:
         result=originals.recovery_refs(source,job)
         assert result==[dict(refs[0],origin_identity=parent.origin_identity),refs[1]]
         assert result[1]['origin_identity']==source.origin_identity
-    assert len(reads)==1
     assert job==before
 
 
@@ -215,7 +226,8 @@ def test_inherited_git_observer_uses_copied_controls_and_keeps_science_stat_chec
     assert observation['source_code_version']==row['accepted']['code_version']
     managed=history._observe_managed_calls(root,job,call_ids=[call])[0]
     source=originals.node(root,job['step']);closure=fork_sources._Closure()
-    closure.task(source,selected=True,job=saved_job);closure.call(source,managed)
+    closure.task(source, selected=True)
+    closure.call(source, managed)
     entries=[dict(item) for item in closure.entries.values()];store=tmp_path/'reader-child'/originals.FORK_DIRECTORY
     for entry in entries:
         if entry['visibility'] in {'host_proof','effect_only'}:

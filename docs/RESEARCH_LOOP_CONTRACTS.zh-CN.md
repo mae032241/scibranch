@@ -875,7 +875,10 @@ commit/tree/blob 对象，传入子实例自有私有 Git；不依赖父仓库 a
 
 必要 job、seal、accepted、compiler、authority、history 与 recovery 控制复制到 child 的
 既有私有存储；原逻辑身份保持，继承读取器使用这些声明的副本，不要求父 jobs/control 中
-已复制的文件继续存在。fork manifest v2 通过统一规则对所有复制的 `host_proof` 控制文件
+已复制的文件继续存在。每个保留任务包含精确 `job_accept` 事件及其密封的 job、科学任务视图
+和结果 schema。多代 fork 使用该跳冻结前缀中的已接受科学事件核验候选 ID 映射。分支与
+`visibility_root` 标识本地宿主投影，冻结输入和恢复引用保持原身份。正式审查保留中立历史，
+宿主投影单独核验。fork manifest v2 通过统一规则对所有复制的 `host_proof` 控制文件
 （不含 `settings.json`、`settings-identity.json` 与 `native.jsonl`）强制核对
 `content_sha256`，不设 `host_proof_digest_version` 标记，也不兼容无摘要的旧 manifest。
 `originals.py` 沿声明的 origin、路径、大小及已保存指纹，在实际消费

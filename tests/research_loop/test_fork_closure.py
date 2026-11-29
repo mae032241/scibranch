@@ -11,6 +11,7 @@ from scidiscovery.archive_io import ArchiveError
 from scidiscovery.research_loop import contracts as c, fork_service, fork_sources, originals
 from test_fork_source import completed_source
 from test_fork_declared_controls import declared_control
+from test_native_execution_inputs import chain
 
 
 def _write(root, path, raw):
@@ -755,3 +756,248 @@ def test_copied_control_rejects_symlinks(tmp_path):
     copied.symlink_to(root / 'jobs/002.json')
     with pytest.raises((OSError, ValueError, ArchiveError)):
         originals.copied_control(child, copied)
+
+
+def test_three_generation_unlaunched_fork_prepares_from_copied_control_originals(tmp_path):
+    from scidiscovery.research_loop import accepted_budget, controller, fork_runtime
+    from test_fork_execution import remove_parent_controls
+    from test_fork_runtime import high_source
+
+    parent = high_source(tmp_path)
+    limits = dict(max_tokens=100, max_seconds=20, max_steps=2)
+    for generation, name in enumerate(('child', 'grandchild'), start=1):
+        child = tmp_path / name
+        head = accepted_budget.read(parent)
+        assert head.current_job['status'] == 'prepared'
+        assert head['prepared_count'] == 1 and head['dispatch_count'] == 0
+        assert not (parent / 'native-evidence/200/native-intent.json').exists()
+        preview = fork_service.preview(parent, 200, child, budget=limits)
+        assert preview['status'] == 'fork_preview_ready', preview
+        fork_service.create(parent, 200, child, budget=limits,
+            expected_preview_id=preview['preview_id'],
+            operation_id=f'copied-unlaunched-generation-{generation}')
+        if generation == 1:
+            manifest = fork_sources.validate_manifest(child, full=True)
+            job_entry = next(row for row in manifest['entries'] if row['path'] == 'jobs/200.json')
+            event_path = Path(job_entry['job_accept_ref']['path']).relative_to(parent).as_posix()
+            event_entry = next(row for row in manifest['entries'] if row['path'] == event_path)
+            copied_event = child / originals.FORK_DIRECTORY / event_entry['storage_path']
+            saved = copied_event.read_bytes()
+            changed = saved.replace(b'"kind":"job_accept"', b'"kind":"job_change"')
+            assert changed != saved and len(changed) == len(saved)
+            copied_event.chmod(0o600)
+            copied_event.write_bytes(changed)
+            try:
+                with pytest.raises(ValueError, match='Retained control content changed'):
+                    fork_sources.selected_task(child)
+            finally:
+                copied_event.write_bytes(saved)
+                copied_event.chmod(0o400)
+            missing_schema = copy.deepcopy(manifest)
+            schema = c.task_paths(parent, 200)['result_schema'].relative_to(parent).as_posix()
+            missing_schema['entries'] = [row for row in manifest['entries'] if row['path'] != schema]
+            with pytest.raises(ValueError):
+                fork_sources._validate_manifest(child / originals.FORK_DIRECTORY, missing_schema, full=True)
+        # Remove only the exact copied host controls. Scientific originals
+        # stay at their declared direct locators through both fork hops.
+        remove_parent_controls(parent, child)
+        assert fork_runtime.bootstrap(child)['next_step'] == 200
+        job = fork_runtime.build_selected_job(child, 200)
+        assert fork_runtime.build_selected_job(child, 200) == job
+        assert job['role'] == 'H' and job['step'] == 200
+        assert accepted_budget.read(child)['prepared_count'] == 1
+        assert accepted_budget.read(child)['dispatch_count'] == 0
+        assert not (child / 'native-evidence/200/native-intent.json').exists()
+        with controller._writer(child):
+            pass
+        parent = child
+
+
+@pytest.mark.process_e2e
+def test_three_generation_nonempty_candidate_fork_preserves_direct_scientific_original(tmp_path):
+    from scidiscovery.research_loop import (
+        accepted_budget, accepted_search, candidate_refs, controller, fork_runtime)
+    from test_fork_consumer_recovery import accept_fixture_native
+    from test_fork_execution import remove_parent_controls
+    from test_submission_ledger_fault_windows import _seal_w_step
+
+    public = tmp_path / 'candidate-public'
+    public.mkdir()
+    objective = public / 'objective.md'
+    objective.write_text('Preserve exact candidate identities across fork generations.')
+    observer = tmp_path / 'candidate-observer.py'
+    observer.write_text(
+        'import json,sys\n'
+        'request=json.load(sys.stdin);step=request["step"]\n'
+        'identity="candidate-"+str(step)\n'
+        'artifact="project/nodes/"+format(step,"03d")+"/artifacts/model.bin"\n'
+        'print(json.dumps(dict(candidates=[dict(id=identity,label="Fixed candidate",\n'
+        ' implementation=None,evaluation_key=None,metric=None,direction=None,status="ok",evidence=[artifact])],\n'
+        ' current_candidate=dict(candidate_id=identity,evidence=[artifact]),\n'
+        ' actual_submission=dict(candidate_id=identity,artifact=artifact,evidence=[artifact]),\n'
+        ' coverage=dict(status="partial",note="Synthetic observation; no scientific qualification."))))\n')
+    root = tmp_path / 'candidate-parent'
+    controller.prepare(root, objective, public, ['fixture-never-launch'],
+        max_tokens=10000, max_seconds=120, max_steps=6, model='fixture', reasoning_effort='high',
+        experiment_mode='external', search_policy=None,
+        history_observer=dict(adapter=str(observer), config={}))
+    job = c.build_job(root, 1, 'W', [])
+    artifact = c.workspace(root, 1) / 'artifacts/model.bin'
+    artifact.parent.mkdir(parents=True, exist_ok=True)
+    artifact.write_bytes(b'parent-fixed-candidate')
+    accept_fixture_native(root, job, c.host_record(c.workspace(root, 1)))
+    _seal_w_step(root, 1, dict(scientific_result='Synthetic parent candidate observation.',
+        limitations=['Engineering fixture only.'], stage_intent='handoff'))
+    original = c.read(originals.source_record(originals.node(root, 1), 'breadth-snapshot.json'))
+    assert original['current_candidate']['candidate_id'] == 'candidate-1'
+    assert original['actual_submission']['candidate_id'] == 'candidate-1'
+    parent_candidate = candidate_refs.origin_candidate(originals.node(root, 1).origin_identity, 'candidate-1')
+    c.build_job(root, 2, 'W', [1])
+    assert accepted_budget.read(root).current_job['status'] == 'prepared'
+    assert not (root / 'native-evidence/002/native-intent.json').exists()
+    with controller._writer(root):
+        pass
+
+    limits = dict(max_tokens=1000, max_seconds=60, max_steps=3)
+    child = tmp_path / 'candidate-child'
+    preview = fork_service.preview(root, 2, child, budget=limits)
+    assert preview['status'] == 'fork_preview_ready', preview
+    fork_service.create(root, 2, child, budget=limits,
+        expected_preview_id=preview['preview_id'], operation_id='nonempty-parent-candidate')
+    remove_parent_controls(root, child)
+    fork_runtime.bootstrap(child)
+    selected = fork_runtime.build_selected_job(child, 2)
+    source = originals.node(child, 2)
+    reference = selected['history']['breadth_snapshot']
+    snapshot = c.read(originals.resolve_ref(originals.source_for_ref(source, reference), reference))
+    assert snapshot['current_candidate']['candidate_id'] == parent_candidate
+    assert snapshot['actual_submission']['candidate_id'] == parent_candidate
+    assert accepted_budget.read(child).row(accepted_search.key('candidate', parent_candidate))['observation']['id'] == parent_candidate
+    assert accepted_budget.read(child)['dispatch_count'] == 0
+    assert not (child / 'native-evidence/002/native-intent.json').exists()
+
+    child_artifact = c.workspace(child, 2) / 'artifacts/model.bin'
+    child_artifact.parent.mkdir(parents=True, exist_ok=True)
+    child_artifact.write_bytes(b'child-fixed-candidate')
+    accept_fixture_native(child, selected, c.host_record(c.workspace(child, 2)))
+    _seal_w_step(child, 2, dict(scientific_result='Synthetic child candidate observation.',
+        limitations=['Engineering fixture only.'], stage_intent='handoff'))
+    child_candidate = candidate_refs.origin_candidate(originals.node(child, 2).origin_identity, 'candidate-2')
+    c.build_job(child, 3, 'W', [2])
+    assert not (child / 'native-evidence/003/native-intent.json').exists()
+    with controller._writer(child):
+        pass
+
+    grandchild = tmp_path / 'candidate-grandchild'
+    preview = fork_service.preview(child, 3, grandchild, budget=limits)
+    assert preview['status'] == 'fork_preview_ready', preview
+    fork_service.create(child, 3, grandchild, budget=limits,
+        expected_preview_id=preview['preview_id'], operation_id='nonempty-child-candidate')
+    remove_parent_controls(child, grandchild)
+    fork_runtime.bootstrap(grandchild)
+    selected = fork_runtime.build_selected_job(grandchild, 3)
+    assert fork_runtime.build_selected_job(grandchild, 3) == selected
+    source = originals.node(grandchild, 3)
+    reference = selected['history']['breadth_snapshot']
+    snapshot = c.read(originals.resolve_ref(originals.source_for_ref(source, reference), reference))
+    assert snapshot['current_candidate']['candidate_id'] == child_candidate
+    assert snapshot['actual_submission']['candidate_id'] == child_candidate
+    head = accepted_budget.read(grandchild)
+    for identity in (parent_candidate, child_candidate):
+        assert head.row(accepted_search.key('candidate', identity))['observation']['id'] == identity
+    assert head['prepared_count'] == 1 and head['dispatch_count'] == 0
+    assert not (grandchild / 'native-evidence/003/native-intent.json').exists()
+
+    manifest = originals._manifest(grandchild)
+    entry = next(row for row in manifest['entries']
+        if row['path'] == 'native-evidence/001/breadth-snapshot.json'
+        and row['visibility'] == 'host_proof')
+    copied = grandchild / originals.FORK_DIRECTORY / entry['storage_path']
+    raw, mode = copied.read_bytes(), copied.stat().st_mode & 0o777
+    copied.unlink()
+    try:
+        with pytest.raises((OSError, ValueError, ArchiveError)):
+            fork_sources.validate_manifest(grandchild, full=True)
+    finally:
+        copied.write_bytes(raw)
+        copied.chmod(mode)
+    altered = raw.replace(b'candidate-1', b'candidate-X')
+    assert altered != raw and len(altered) == len(raw)
+    copied.unlink()
+    copied.write_bytes(altered)
+    copied.chmod(mode)
+    try:
+        with pytest.raises(ValueError, match='content changed'):
+            fork_sources.validate_manifest(grandchild, full=True)
+    finally:
+        copied.unlink()
+        copied.write_bytes(raw)
+        copied.chmod(mode)
+    invalid = copy.deepcopy(selected)
+    invalid['history']['prefix']['visibility_root'] = dict(path='host-history/accepted-public/foreign')
+    with pytest.raises(ValueError):
+        fork_runtime.validate_selected_job(grandchild, c.workspace(grandchild, 3), invalid)
+
+    owner = originals.node(grandchild, 2)
+    reference = dict(path='project/nodes/002/artifacts/model.bin', size_bytes=len(b'child-fixed-candidate'))
+    external = originals.resolve_ref(owner, reference)
+    assert external == child_artifact and external.read_bytes() == b'child-fixed-candidate'
+    assert not external.is_relative_to(grandchild)
+    external.unlink()
+    with pytest.raises((OSError, ValueError)):
+        originals.resolve_ref(owner, reference)
+
+
+@pytest.mark.process_e2e
+def test_three_generation_unlaunched_formal_review_keeps_neutral_history(chain, capsys, tmp_path):
+    from scidiscovery.research_loop import (
+        accepted_budget, controller, delivery_review, experiments, fork_runtime, formal_review)
+    from test_fork_execution import remove_parent_controls
+    from test_history_handoff import finish
+
+    parent, backend, _, _, config_path, author, aliases = chain
+    output = c.workspace(parent, 2) / 'artifacts/package.json'
+    assert experiments.main(['--config', str(config_path), 'compile', '--implementation', str(author),
+        '--scientific-files', str(aliases), '--output', str(output)]) == 0
+    assert capsys.readouterr().out
+    assert not backend.prepared and backend.submits == 0
+    finish(parent, 2, 'W', [1])
+    c.build_job(parent, 3, 'A', [2],
+        evidence_return=delivery_review.make('delivery_review', 2, 0))
+    assessment, _, record = finish(parent, 3, 'A', [2],
+        action='continue_w', selection=['W002-I001'])
+    role, parents, instruction, back = formal_review.request_route(
+        parent, assessment, c.read(record / 'result.json'), [3])
+    selected = c.build_job(parent, 4, role, parents, instruction, back)
+    neutral_history = copy.deepcopy(selected['history'])
+    assert selected['purpose'] == 'formal_review'
+    assert not (parent / 'native-evidence/004/native-intent.json').exists()
+    # The synthetic stopped attempts retain their original runner lock slots.
+    for step in (1, 2, 3):
+        (c.host_record(c.workspace(parent, step)) / 'runner.lock').touch(exist_ok=True)
+    with controller._writer(parent):
+        pass
+
+    limits = dict(max_tokens=2000, max_seconds=60, max_steps=3)
+    for generation, name in enumerate(('review-child', 'review-grandchild'), start=1):
+        child = tmp_path / name
+        preview = fork_service.preview(parent, 4, child, budget=limits)
+        assert preview['status'] == 'fork_preview_ready', preview['blockers']
+        fork_service.create(parent, 4, child, budget=limits,
+            expected_preview_id=preview['preview_id'],
+            operation_id=f'neutral-review-generation-{generation}')
+        remove_parent_controls(parent, child)
+        fork_runtime.bootstrap(child)
+        job = fork_runtime.build_selected_job(child, 4)
+        assert job['purpose'] == 'formal_review'
+        assert job['history'] == neutral_history
+        assert job['history']['prefix']['branch'] != accepted_budget.read(child)['prefix']['branch']
+        task = c.read(c.workspace(child, 4) / 'science-task.json')
+        assert 'review' in task and 'history' not in task and 'parents' not in task
+        assert not (c.workspace(child, 4) / 'inputs/history').exists()
+        assert accepted_budget.read(child)['dispatch_count'] == 0
+        assert not (child / 'native-evidence/004/native-intent.json').exists()
+        with controller._writer(child):
+            pass
+        parent = child
+    assert not backend.prepared and backend.submits == 0

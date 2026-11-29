@@ -1928,7 +1928,13 @@ permission. The original selected input cut still defines scientific visibility.
 Necessary job, seal, accepted, compiler, authority, history and recovery controls are
 copied into the child's existing private store. Original logical identities remain
 unchanged; inherited readers use those declared copies rather than requiring the
-parent's copied jobs/control files to survive. Fork manifest v2 enforces
+parent's copied jobs/control files to survive. Each retained task includes its
+exact `job_accept` event and the job, science-task view and result schema sealed
+by that event. Across generations, the child verifies each host history projection
+using the accepted scientific events from that hop's saved prefix. The branch and
+visibility root identify the local projection, while the frozen inputs and recovery
+references keep their original identities. Formal reviews retain their neutral
+history and verify the host projection separately. Fork manifest v2 enforces
 `content_sha256` on all copied `host_proof` controls (excluding `settings.json`,
 `settings-identity.json`, and `native.jsonl`) via one shared rule without
 `host_proof_digest_version` or legacy digest-free manifests. `originals.py` resolves scientific

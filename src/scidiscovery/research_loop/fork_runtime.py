@@ -435,7 +435,11 @@ def _load_selected_job_facts(root, work, job, *, base, policy, head, selected):
                 or c.read(c.regular(user_guidance._path(root, statement['guidance_id']))) != statement):
             raise ValueError('Fork advice differs from its exact applied user original')
     source=selected['source']
-    for ref in [*job.get('global_materials',[]),*job.get('direct_refs',[]),
+    for ref in job.get('global_materials', []):
+        # Relative globals still name the selected ancestor's declared input.
+        logical = f'project/nodes/{source.step:03d}/' + ref['path']
+        originals.resolve_ref(source, dict(path=logical, size_bytes=ref['size_bytes']))
+    for ref in [*job.get('direct_refs',[]),
             *job.get('history',{}).get('execution_recovery_materials',[])]:
         originals.resolve_ref(source,dict(ref,path=f'project/nodes/{source.step:03d}/'+ref['path']))
     handoff_state.material_paths(root, job, sources=facts['sources'])

@@ -660,7 +660,7 @@ def fork_seed(root,settings,*,search_seed,identity_root):
     accepted metadata from that same manifest's scientific events is copied;
     this does not interpret or replay the parent's scientific conclusions.
     """
-    from . import contracts as c,originals,candidate_refs,accepted_search
+    from . import contracts as c,originals,accepted_search
     import copy
     root=Path(root)
     manifest=originals._manifest(root)
@@ -749,11 +749,7 @@ def fork_seed(root,settings,*,search_seed,identity_root):
             dict(origin_identity=value['origin_identity']))
         _write_once(root/MEMBERS/_view_key(prefix)/'ordinals'/f'{value["ordinal"]:09d}.json',
             dict(origin_identity=value['origin_identity'],step=value['step']))
-    mapping={}
-    for name,row in rows.items():
-        if name.startswith('search/candidate/'):
-            raw=row['observation']['id']
-            mapping[raw]=candidate_refs.origin_candidate(row['origin_identity'],raw)
+    mapping=originals.candidate_mapping_from_rows(rows)
     inherited={}
     for name,row in rows.items():
         row=copy.deepcopy(row)

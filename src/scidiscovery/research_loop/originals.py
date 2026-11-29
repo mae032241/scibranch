@@ -368,6 +368,34 @@ def managed_material_parts(path):
     return None
 
 
+def _fork_global_input(source, job, binding, *, context=None):
+    """Follow an unchanged fork global alias to its declared scientific original."""
+    seen = set()
+    while job.get('fork_source') is not None:
+        key = (identity_key(source.origin_identity), source.step)
+        if key in seen:
+            raise ValueError('Fork global input has a cyclic task origin')
+        seen.add(key)
+        reference = job['fork_source']['job']
+        parent = source_for_ref(source, reference)
+        event, _, _ = task_acceptance(parent)
+        proof = event['task_seal']['job']
+        path = Path(reference['path'])
+        logical = Path(parent.original_root)
+        expected = Path(proof['path'])
+        if ((path if path.is_absolute() else logical/path) != expected
+                or 'size_bytes' in reference and reference['size_bytes'] != proof['size_bytes']):
+            raise ValueError('Fork global input changed its exact original task reference')
+        parent_job = sealed_task_members(parent, event, names=('job',))['job']
+        rows = [row for row in parent_job.get('global_materials', []) if row['path'] == binding['path']]
+        if len(rows) != 1 or rows[0] != binding:
+            raise ValueError('Fork global input differs from its exact original declaration')
+        source, job = parent, parent_job
+    selected = Path(binding['source'])
+    actual = selected if selected.is_absolute() else Path(source.original_root)/selected
+    return _check_identity(files.check_path(actual), binding, context=context)
+
+
 def _logical_input(root, path, *, source=None, context=None):
     """Resolve one declared task path without requiring a host-side alias."""
     parts = PurePosixPath(path).parts
@@ -403,6 +431,11 @@ def _logical_input(root, path, *, source=None, context=None):
         if any(row!=rows[0] for row in rows):raise ValueError('Logical input has conflicting originals')
         if 'source' not in rows[0]:raise ValueError('Legacy logical input original is unavailable')
         selected=Path(rows[0]['source'])
+        if (source is not None and job.get('fork_source') is not None
+                and rows[0] in job.get('global_materials', []) and not selected.is_absolute()
+                and selected.parts[:2] == ('project', 'global')):
+            relative(rows[0]['source'])
+            return _fork_global_input(source, job, rows[0], context=context)
         if root/selected==root/path:
             # Frozen generated pages name their actual original, not an alias.
             # Only exact scientific membership permits this inherited read.
@@ -736,20 +769,183 @@ def original_ref(source, path):
         size_bytes=proof['size_bytes'])
 
 
-def source_job(source):
+def _task_control_bytes(source, path):
+    """Acquire one retained host control, preserving its transported digest."""
+    path = relative(path)
+    entry = None
     if source.inherited:
-        value = _json(resolve_ref(source, dict(path=f'jobs/{source.step:03d}.json')))
+        key = identity_key(source.origin_identity)
+        matches = source._index.get((key, path), ())
+        if len(matches) != 1:
+            raise ValueError('Accepted task control has no exact retained original')
+        entry = matches[0]
+        if (entry.get('visibility') != 'host_proof'
+                or entry.get('storage_path') != f'inherited/{key}/{path}'
+                or not _valid_content_sha256(entry.get('content_sha256'))):
+            raise ValueError('Accepted task control lost its retained content identity')
+        actual = files.check_path(source.storage_root / entry['storage_path'])
     else:
-        from . import accepted_budget, contracts as c
-        # A standalone source acquisition owns its head; selected local handles
-        # carry the observation already produced by their operation owner.
+        actual = files.check_path(source.storage_root / path)
+    before = files.stat_file(actual)
+    if before['size_bytes'] > 32 * 1024 * 1024:
+        raise ValueError('Original control JSON exceeds its finite parse bound')
+    payload = actual.read_bytes()
+    digest = hashlib.sha256(payload).hexdigest()
+    if files.stat_file(actual) != before:
+        raise ValueError('Accepted task control changed during verification')
+    if entry is not None and (len(payload) != entry['size_bytes']
+            or digest != entry['content_sha256']):
+        raise ValueError('Retained control content changed: ' + str(actual))
+    return payload, digest
+
+
+def task_acceptance(source):
+    """Acquire a task's exact accepted event without reopening ancestor ledgers."""
+    from . import accepted_budget, contracts as c
+    slot = f'job/{source.step:03d}'
+    head_row = None
+    if source.inherited:
+        entries = source._index.get((identity_key(source.origin_identity),
+            f'jobs/{source.step:03d}.json'), ())
+        if len(entries) != 1:
+            raise ValueError('Accepted task has no unique retained job binding')
+        event_ref = entries[0].get('job_accept_ref')
+        logical_root = Path(source.original_root)
+        settings_ref = source.origin_identity['settings_ref']
+    else:
         head = source.accepted_head
         if head is None:
             head = accepted_budget.read(source.storage_root)
-        value = c.read_accepted_job(source.storage_root, source.step, head=head)
-    if value.get('step') != source.step:
-        raise ValueError('Original job changed its logical identity')
-    return value
+        head_row = head.row(slot)
+        event_ref = None if head_row is None else head_row.get('job_accept_ref')
+        logical_root = Path(head['logical_root'])
+        settings_ref = head['settings_ref']
+    if (not isinstance(event_ref, dict) or set(event_ref) != {'path'}
+            or not isinstance(event_ref['path'], str)):
+        raise ValueError('Accepted scientific task requires its exact job_accept reference')
+    event_path = Path(event_ref['path'])
+    if not event_path.is_absolute() or not event_path.is_relative_to(logical_root):
+        raise ValueError('Accepted task event escaped its original instance')
+    relative_path = relative(event_path.relative_to(logical_root).as_posix())
+    payload, digest = _task_control_bytes(source, relative_path)
+    event = json.loads(payload)
+    if (not isinstance(event, dict) or not isinstance(event.get('index_updates'), dict)
+            or not isinstance(event.get('head_updates'), dict)):
+        raise ValueError('Accepted task event lost its accepted checkpoint')
+    seq = event.get('seq')
+    if (type(seq) is not int or seq < 1
+            or head_row is not None and seq > head['seq']
+            or event_ref != dict(path=str(logical_root/'control-ledger'/f'{seq:06d}.json'))
+            or event.get('kind') != 'job_accept' or type(event.get('step')) is not int
+            or event['step'] != source.step
+            or event.get('settings_ref') != settings_ref
+            or settings_ref != dict(path=str(logical_root/'settings.json'))
+            or event.get('job_accept_ref') != event_ref):
+        raise ValueError('Accepted task event changed its exact identity')
+    paths = c.task_paths(logical_root, source.step)
+    seal = event.get('task_seal')
+    if not isinstance(seal, dict) or set(seal) != set(paths):
+        raise ValueError('Accepted scientific task requires its complete task seal')
+    for name, path in paths.items():
+        proof = seal[name]
+        if (not isinstance(proof, dict)
+                or set(proof) != {'path', 'size_bytes', 'content_sha256'}
+                or proof['path'] != str(path)
+                or type(proof['size_bytes']) is not int or proof['size_bytes'] < 0
+                or not _valid_content_sha256(proof['content_sha256'])):
+            raise ValueError('Accepted task seal changed its exact member')
+    change = event.get('index_updates', {}).get(slot)
+    row = change.get('current') if isinstance(change, dict) else None
+    expected_job_ref = dict(path=str(paths['job']))
+    if (not isinstance(row, dict) or type(row.get('step')) is not int
+            or row['step'] != source.step
+            or not isinstance(row.get('role'), str)
+            or row.get('job_ref') != expected_job_ref
+            or row.get('task_seal') != seal or row.get('job_accept_ref') != event_ref
+            or event.get('job_ref') != expected_job_ref
+            or event.get('head_updates', {}).get('current_job') != row):
+        raise ValueError('Accepted task event lost its exact accepted job slot')
+    if head_row is not None and any(head_row.get(name) != row.get(name)
+            for name in ('step', 'role', 'job_ref', 'task_seal', 'job_accept_ref')):
+        raise ValueError('Accepted task event differs from its accepted observation')
+    return event, dict(event_ref), digest
+
+
+def sealed_task_members(source, event, *, names=('job', 'science_task', 'result_schema')):
+    """Acquire requested members against an owner's already accepted event."""
+    from . import contracts as c
+    logical_root = Path(event['settings_ref']['path']).parent
+    paths = c.task_paths(logical_root, source.step)
+    values = {}
+    for name in names:
+        if name not in paths:
+            raise ValueError('Unknown accepted scientific task member')
+        proof = event['task_seal'][name]
+        if proof['path'] != str(paths[name]):
+            raise ValueError('Accepted task seal changed its exact member path')
+        payload, digest = _task_control_bytes(source, paths[name].relative_to(logical_root).as_posix())
+        if len(payload) != proof['size_bytes'] or digest != proof['content_sha256']:
+            raise ValueError('Accepted scientific task seal changed')
+        values[name] = json.loads(payload)
+    if 'job' in values:
+        row = event['index_updates'][f'job/{source.step:03d}']['current']
+        if (type(values['job'].get('step')) is not int
+                or values['job']['step'] != source.step or values['job'].get('role') != row['role']):
+            raise ValueError('Original job changed its logical identity')
+    return values
+
+
+def source_job(source):
+    if not source.inherited:
+        from . import accepted_budget, contracts as c
+        head = source.accepted_head
+        if head is None:
+            head = accepted_budget.read(source.storage_root)
+        return c.read_accepted_job(source.storage_root, source.step, head=head)
+    event, _, _ = task_acceptance(source)
+    return sealed_task_members(source, event, names=('job',))['job']
+
+
+def candidate_mapping_from_rows(rows):
+    """Reproduce only the accepted candidate identity projection, without IO."""
+    from . import candidate_refs
+    mapping = {}
+    for name, row in rows.items():
+        if name.startswith('search/candidate/'):
+            raw = row['observation']['id']
+            mapping[raw] = candidate_refs.origin_candidate(row['origin_identity'], raw)
+    return mapping
+
+
+def validate_history_projection(parent_history, child_history, *, mapping,
+        parent_snapshot, child_snapshot, child_identity, host_prefix, host_snapshot_ref,
+        formal_review=False):
+    """Validate one fork's complete history projection from already acquired facts."""
+    import copy
+    from . import accepted_prefix
+    identity_key(child_identity)
+    prefix = copy.deepcopy(parent_history.get('prefix'))
+    if not isinstance(prefix, dict):
+        raise ValueError('Fork history lost its accepted scientific prefix')
+    prefix['branch'] = child_identity
+    prefix['visibility_root'] = dict(path=accepted_prefix.PUBLIC+'/'+child_identity['goal_id'])
+    if host_prefix != prefix:
+        raise ValueError('Fork history changed its accepted host prefix projection')
+    expected_snapshot = copy.deepcopy(parent_snapshot)
+    if not isinstance(expected_snapshot, dict) or not isinstance(child_snapshot, dict):
+        raise ValueError('Fork history lost its exact accepted breadth snapshot')
+    for field in ('current_candidate', 'a_recommended', 'historical_a_recommendation', 'actual_submission'):
+        item = expected_snapshot.get(field)
+        if isinstance(item, dict) and item.get('candidate_id') is not None:
+            item['candidate_id'] = mapping.get(item['candidate_id'], item['candidate_id'])
+    if child_snapshot != expected_snapshot:
+        raise ValueError('Fork breadth snapshot differs from its deterministic candidate projection')
+    expected_history = copy.deepcopy(parent_history)
+    if not formal_review:
+        expected_history['prefix'] = host_prefix
+        expected_history['breadth_snapshot'] = host_snapshot_ref
+    if child_history != expected_history:
+        raise ValueError('Frozen history differs from its exact original task projection')
 
 
 def source_settings(source):
@@ -847,17 +1043,68 @@ def source_sequence(root, before_step, *, source_cutoff=None, extra_steps=()):
 
 
 def history_source(source, job):
-    """Unchanged selected-task history retains its exact original author."""
-    binding=job.get('history',{});owner=job;seen=set()
+    """Acquire each accepted hop, then validate its declared history projection."""
+    if job.get('fork_source') is None:
+        return source
+    event, _, _ = task_acceptance(source)
+    owner = sealed_task_members(source, event)['job']
+    if (owner.get('history', {}) != job.get('history', {})
+            or owner.get('fork_source') != job.get('fork_source')):
+        raise ValueError('Frozen history differs from its exact accepted task')
+    seen = {(identity_key(source.origin_identity), source.step)}
     while owner.get('fork_source') is not None:
-        ref=owner['fork_source']['job']
-        source=source_for_ref(source,ref)
-        key=(identity_key(source.origin_identity),ref['path'])
-        if key in seen:raise ValueError('Frozen history has a cyclic task origin')
+        ref = owner['fork_source']['job']
+        parent = source_for_ref(source, ref)
+        key = (identity_key(parent.origin_identity), parent.step)
+        if key in seen:
+            raise ValueError('Frozen history has a cyclic task origin')
         seen.add(key)
-        owner=_json(resolve_ref(source,ref))
-        if owner.get('history',{})!=binding:
-            raise ValueError('Frozen history differs from its exact original task')
+        parent_event, _, _ = task_acceptance(parent)
+        parent_job = sealed_task_members(parent, parent_event)['job']
+        manifest = json.loads(_task_control_bytes(source, MANIFEST)[0])
+        if (not isinstance(manifest, dict) or manifest.get('version') != 2
+                or manifest.get('kind') != 'scientific_fork'
+                or manifest.get('source', {}).get('origin_identity') != parent.origin_identity
+                or manifest['source'].get('step') != parent.step
+                or manifest['source'].get('job_ref') != ref
+                or manifest.get('cut', {}).get('history') != parent_job.get('history', {})):
+            raise ValueError('Fork history lost its exact per-hop source manifest')
+        parent_history = parent_job.get('history', {})
+        entries = manifest.get('prefix_entries')
+        prefix = parent_history.get('prefix', {})
+        if (not isinstance(entries, list) or type(prefix.get('count')) is not int
+                or len(entries) != prefix['count']):
+            raise ValueError('Fork history lost its accepted candidate mapping evidence')
+        rows = {}
+        members = set()
+        for entry in entries:
+            member_key = (identity_key(entry['origin_identity']), entry['step'])
+            if member_key in members:
+                raise ValueError('Fork history repeats an accepted scientific member')
+            members.add(member_key)
+            scientific_ref = entry['scientific_event']
+            scientific_owner = source_for_ref(source, scientific_ref)
+            scientific = _json(resolve_ref(scientific_owner, scientific_ref))
+            if (scientific.get('kind') != 'scientific_seal'
+                    or scientific.get('step') != entry['step']
+                    or not isinstance(scientific.get('index_updates'), dict)):
+                raise ValueError('Fork history lost its exact accepted scientific event')
+            for name, change in scientific['index_updates'].items():
+                if name.startswith('search/'):
+                    rows[name] = change['current']
+        row = event['index_updates'][f'job/{source.step:03d}']['current']
+        parent_snapshot_ref = parent_history.get('breadth_snapshot')
+        child_snapshot_ref = row.get('input_search_ref')
+        if not isinstance(parent_snapshot_ref, dict) or not isinstance(child_snapshot_ref, dict):
+            raise ValueError('Fork history lost its frozen breadth snapshot reference')
+        parent_snapshot = _json(resolve_ref(source_for_ref(parent, parent_snapshot_ref), parent_snapshot_ref))
+        child_snapshot = _json(resolve_ref(source_for_ref(source, child_snapshot_ref), child_snapshot_ref))
+        validate_history_projection(parent_history, owner.get('history', {}),
+            mapping=candidate_mapping_from_rows(rows), parent_snapshot=parent_snapshot,
+            child_snapshot=child_snapshot, child_identity=source.origin_identity,
+            host_prefix=row.get('prefix'), host_snapshot_ref=child_snapshot_ref,
+            formal_review=parent_job.get('formal_review') is not None)
+        source, owner, event = parent, parent_job, parent_event
     return source
 
 
