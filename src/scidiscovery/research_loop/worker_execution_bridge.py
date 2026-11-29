@@ -1020,7 +1020,12 @@ def _resolve_submission_internal(
         if kind == 'compile':
             if command != 'compile' or stored_code != 0:
                 raise e.IntegrityError('Committed compilation record differs from its command')
-            _verify_compile_ref(result_ref, stored_result)
+            if row.get('staged_file_identity') is None:
+                _verify_compile_ref(result_ref, stored_result)
+            else:
+                compiled = {key: value for key, value in stored_result.items() if key != 'feedback'}
+                if e.recover_staged_publication(config, row, read_only=True) != compiled:
+                    raise e.IntegrityError('Committed compilation original changed')
             return _finish(0, stored_result, 'completed')
         if kind == 'readonly':
             if command not in {'capabilities', 'describe', 'compile'}:
@@ -1087,7 +1092,8 @@ def _resolve_submission_internal(
                         bound['result'].setdefault(field, stored_result[field])
             return _finish(bound['code'], bound['result'], 'completed' if terminal else 'unknown',
                 is_metadata=False, complete=terminal)
-    if command in {'register', 'memo', 'research-declare'}:
+    if command in {'register', 'memo', 'research-declare'} or (
+            command == 'compile' and config.get('worker_view_version') == 1 and config['scope']['role'] == 'W'):
         recovered = e.recover_staged_publication(config, row, read_only=read_only)
         if recovered is not None:
             if not read_only:
@@ -1455,7 +1461,15 @@ def _handle(server, raw, *, retained=False):
                         if len(ctx.receipts) != 1 or ctx.receipts[0][0] != 'compile':
                             raise e.IntegrityError('Compilation operation lost its ledger receipt')
                         compile_ref = ctx.receipts[0][1]
-                        _verify_compile_ref(compile_ref, res)
+                        if config['scope']['role'] == 'W':
+                            staged = ledger.get(step, reference, read_only=True)
+                            # Live budget feedback is also present on the CLI response.
+                            compiled = {key: value for key, value in res.items() if key != 'feedback'}
+                            if (staged.get('result_ref') != compile_ref
+                                    or e.recover_staged_publication(config, staged, read_only=True) != compiled):
+                                raise e.IntegrityError('Compilation response differs from its staged original')
+                        else:
+                            _verify_compile_ref(compile_ref, res)
                     else:
                         compile_ref = dict(kind='readonly')
                     seal_state, seal_result_ref = 'completed', compile_ref

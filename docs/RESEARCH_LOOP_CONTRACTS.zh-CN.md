@@ -376,7 +376,11 @@ W 交付核准确留存观察事实，真实 missing/blocked 和宿主例外保�
 仅暂存元数据发布（`register`、`memo`、`research-declare`），而 `fetch` 将容器文件暂存在
 `<work>/work/.scid-fetch-*/file`（跨挂载点时回退到 `destination.parent/.scid-fetch-*/file`，
 以保持与目标同文件系统供 `os.link` 使用），恢复时在确认发布前核对
-`host-runtime/submission-ledger.sqlite` 中记录的暂存文件 inode 与 SHA-256。fork 闭包／
+`host-runtime/submission-ledger.sqlite` 中记录的暂存文件 inode 与 SHA-256。受管 W 的
+v1 `exp compile` 保留私有包与客户端绑定后，在目标同目录暂存公开 stub，先同步文件和目录，再将
+暂存身份写入账本。公开时链接同一 inode，目标已存在则拒绝覆盖。同步目标目录后记录发布证明。
+重试和 `resume` 按原暂存记录核验私有包、绑定与公开 stub。缺失暂存证明时结果保持 `unknown`。
+只读观察保留发布现场。fork 闭包／
 manifest 与实例归档仅按精确路径排除 `host-runtime/submission-ledger.sqlite{,-wal,-shm}`
 与 `host-runtime/.submission-staging`，绝不使用 `*.sqlite` 通配符，因此
 `artifacts/results.sqlite` 等科学 SQLite 产物仍可正常交付。

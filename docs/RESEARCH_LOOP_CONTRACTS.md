@@ -1014,7 +1014,14 @@ is refused and its source is preserved.
 `<work>/work/.scid-fetch-*/file` (or `destination.parent/.scid-fetch-*/file` on
 a cross-mount boundary to stay on the same filesystem for `os.link`) and
 recovery verifies the staged file's inode and SHA-256 recorded in
-`host-runtime/submission-ledger.sqlite` before confirming publication. Fork
+`host-runtime/submission-ledger.sqlite` before confirming publication. Managed W
+`exp compile` with worker view v1 stages its public client stub beside the
+target after retaining the private package and binding. It syncs the stub and
+directory before recording the staged identity, links the same inode without
+overwriting the target, then syncs the directory before recording publication.
+Retry and resume verify the original package, client and public stub against
+the staged identity. A missing staged proof leaves the result unknown. Read-only
+observation leaves pending publications untouched. Fork
 closures/manifests and instance archives exclude only the exact host-private
 paths `host-runtime/submission-ledger.sqlite{,-wal,-shm}` and
 `host-runtime/.submission-staging`—never a wildcard such as `*.sqlite`, so

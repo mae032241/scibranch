@@ -2970,14 +2970,50 @@ def _compile_implementation(config,adapter,source,aliases,output,*,client_facts)
     client=dict(worker_implementation_version=1,implementation_ref=reference)
     c.write(directory/'client.json',dict(client=client,public_path=str(output),package=original))
     (directory/'client.json').chmod(0o400)
-    c.write(output,client);output.chmod(0o400)
     receipt=directory/'publication.json'
-    c.write(receipt,dict(package=original,client=proof(directory/'client.json'),public=proof(output)))
-    receipt.chmod(0o400)
     public_result=dict(status='compiled',path=str(output.relative_to(work)),qualification=result.get('qualification'))
     ctx=_SUBMISSION_LEDGER_CONTEXT.get()
-    if ctx is not None:
-        ctx.record_receipt('compile',dict(kind='compile',path=str(receipt),proof=proof(receipt),response=public_result))
+    if ctx is None or root is None or config.get('scope',{}).get('role')!='W':
+        c.write(output,client);output.chmod(0o400)
+        c.write(receipt,dict(package=original,client=proof(directory/'client.json'),public=proof(output)))
+        receipt.chmod(0o400)
+        if ctx is not None:
+            ctx.record_receipt('compile',dict(kind='compile',path=str(receipt),proof=proof(receipt),response=public_result))
+        return public_result
+    from . import atomic_files
+    import tempfile
+    output.parent.mkdir(parents=True,exist_ok=True)
+    descriptor,name=tempfile.mkstemp(prefix='.scid-compile-',dir=output.parent)
+    staged=Path(name)
+    recording_intent = False
+    try:
+        raw=encoded(client)
+        with os.fdopen(descriptor,'wb') as stream:
+            stream.write(raw);stream.flush();os.fchmod(stream.fileno(),0o400);os.fsync(stream.fileno())
+        atomic_files._sync_directory(output.parent)
+        for original_path in (package,directory/'client.json'):
+            with original_path.open('rb') as stream:os.fsync(stream.fileno())
+        atomic_files._sync_directory(directory)
+        atomic_files._sync_directory(private)
+        atomic_files._sync_directory(private.parent)
+        public={**proof(staged),'path':str(output),'sha256':hashlib.sha256(raw).hexdigest()}
+        result_ref=dict(kind='compile',path=str(receipt),response=public_result,source=str(source),
+            aliases=dict(aliases),configuration_sha256=hashlib.sha256(encoded(config)).hexdigest(),
+            scope=dict(config['scope']),record_dir=config['record_dir'],
+            package=_compiled_publication_proof(package),client=_compiled_publication_proof(directory/'client.json'),
+            public=public)
+        row=dict(command='compile',state='staged',source_path=str(source),destination_path=str(output),
+            staged_path=str(staged),staged_file_identity=list(public['file_stat']),
+            expected_sha256=public['sha256'],result_ref=result_ref)
+        # An interrupted ledger call may have committed before it reported back.
+        recording_intent = True
+        ctx.record_staged_publication(**{key:row[key] for key in ('source_path','destination_path',
+            'staged_path','staged_file_identity','expected_sha256','result_ref')})
+        _recover_compiled_publication(config,row)
+        ctx.record_receipt('compile',result_ref)
+    finally:
+        if not recording_intent:
+            staged.unlink(missing_ok=True)
     return public_result
 
 
@@ -3333,6 +3369,124 @@ def _repair_research_head(config):
         worker_research.load(config, recover=True)
 
 
+def _compiled_publication_proof(path):
+    observed=proof(path)
+    digest=_file_sha256(path)
+    if proof(path)!=observed:
+        raise IntegrityError('Compiled implementation original changed during observation')
+    return dict(observed,sha256=digest)
+
+
+def _recover_compiled_publication(config,row,*,read_only=False):
+    """Own the managed compiler's frozen package and same-inode stub publication."""
+    from . import atomic_files, contracts as c, experiment_client
+    reference=row.get('result_ref');completed=row.get('state')=='completed'
+    if reference is None:
+        if completed:raise IntegrityError('Committed compilation lost its publication binding')
+        return None
+    if (config.get('worker_view_version')!=1 or config.get('scope',{}).get('role')!='W'
+            or not isinstance(reference,dict) or reference.get('kind')!='compile'
+            or reference.get('scope')!=config.get('scope')
+            or reference.get('record_dir')!=config.get('record_dir')
+            or reference.get('configuration_sha256')!=hashlib.sha256(encoded(config)).hexdigest()
+            or not isinstance(reference.get('response'),dict)
+            or not isinstance(reference.get('source'),str)
+            or not Path(reference['source']).is_absolute() or '\0' in reference['source']
+            or '..' in Path(reference['source']).parts or row.get('source_path')!=reference['source']
+            or not isinstance(reference.get('aliases'),dict)
+            or any(not isinstance(key,str) or not isinstance(value,str)
+                for key,value in reference['aliases'].items())):
+        raise IntegrityError('Compiled publication lost its frozen invocation binding')
+    root=experiment_client.root_for_configuration(config)
+    work=c.workspace(root,config['scope']['step'])
+    try:
+        public=reference['public'];package=reference['package'];client=reference['client']
+        destination=Path(public['path']);package_path=Path(package['path']);client_path=Path(client['path'])
+        marker=Path(reference['path']);identity=row['staged_file_identity'];digest=row['expected_sha256']
+        if (not destination.is_absolute() or '..' in destination.parts
+                or not destination.is_relative_to(work/'artifacts') or destination.resolve()!=destination
+                or row.get('destination_path')!=str(destination)
+                or package_path.parent.parent!=Path(config['record_dir']).parent/'implementations'
+                or re.fullmatch(r'I[0-9]{3,}',package_path.parent.name) is None
+                or package_path.name!='package.json' or client_path!=package_path.parent/'client.json'
+                or marker!=package_path.parent/'publication.json'
+                or reference['response'].get('status')!='compiled'
+                or reference['response'].get('path')!=str(destination.relative_to(work))
+                or type(identity) is not list or len(identity)!=4
+                or any(type(part) is not int for part in identity)
+                or list(public['file_stat'])!=identity or public['size_bytes']!=identity[2]
+                or not isinstance(digest,str) or re.fullmatch(r'[0-9a-f]{64}',digest) is None
+                or public['sha256']!=digest):
+            raise IntegrityError('Compiled publication escaped its original namespace')
+    except (KeyError,TypeError,ValueError,AttributeError) as error:
+        raise IntegrityError('Compiled publication binding is malformed') from error
+
+    def verify(path,expected):
+        try:
+            st=path.lstat()
+            if not stat.S_ISREG(st.st_mode) or path.resolve()!=path:
+                raise IntegrityError('Compiled publication original is not an ordinary file')
+            observed=_compiled_publication_proof(path)
+            if (observed['path']!=str(path) or list(observed['file_stat'])!=list(expected['file_stat'])
+                    or observed['size_bytes']!=expected['size_bytes'] or observed['sha256']!=expected['sha256']):
+                raise IntegrityError('Compiled publication original changed')
+            return observed
+        except (OSError,KeyError,TypeError,ValueError) as error:
+            raise IntegrityError('Compiled publication original is unavailable or changed') from error
+
+    verify(package_path,package);verify(client_path,client)
+    expected_client=dict(worker_implementation_version=1,implementation_ref=package_path.parent.name)
+    package_original={key:value for key,value in package.items() if key!='sha256'}
+    if json.loads(read(client_path))!=json.loads(encoded(dict(
+            client=expected_client,public_path=str(destination),package=package_original))):
+        raise IntegrityError('Compiled client differs from its frozen package')
+    staged=None
+    if row.get('staged_path') is not None:
+        try:staged=Path(row['staged_path'])
+        except TypeError as error:raise IntegrityError('Compiled staging path is malformed') from error
+        if (not staged.is_absolute() or '..' in staged.parts or staged.parent!=destination.parent
+                or not staged.name.startswith('.scid-compile-') or staged==destination):
+            raise IntegrityError('Compiled staging path escaped its output directory')
+    try:destination.lstat();public_exists=True
+    except FileNotFoundError:public_exists=False
+    staged_exists=False
+    if staged is not None:
+        try:staged.lstat();staged_exists=True
+        except FileNotFoundError:pass
+        if staged_exists:
+            verify(staged,{**public,'path':str(staged)})
+            if staged.stat().st_mode & 0o222:
+                raise IntegrityError('Compiled staging original is no longer read-only')
+    if not public_exists:
+        if completed:raise IntegrityError('Committed compiled stub is unavailable')
+        if read_only or not staged_exists:return None
+        os.link(staged,destination,follow_symlinks=False)
+        atomic_files._sync_directory(destination.parent)
+    verify(destination,public)
+    if destination.stat().st_mode & 0o222 or json.loads(read(destination))!=expected_client:
+        raise IntegrityError('Compiled public stub differs from its frozen client')
+    marker_doc=dict(package=package,client=client,public=public)
+    try:
+        marker_stat=marker.lstat()
+    except FileNotFoundError:
+        if completed:raise IntegrityError('Committed compiled publication marker is unavailable')
+        if read_only:return None
+        # The public link must be durable before retiring its temporary alias.
+        atomic_files._sync_directory(destination.parent)
+        if staged_exists:
+            staged.unlink();atomic_files._sync_directory(destination.parent);staged_exists=False
+        atomic_files.publish_bytes(marker,encoded(marker_doc),mode=0o400)
+    else:
+        if (not stat.S_ISREG(marker_stat.st_mode) or marker.resolve()!=marker
+                or marker_stat.st_mode & 0o222
+                or _file_sha256(marker)!=hashlib.sha256(encoded(marker_doc)).hexdigest()):
+            raise IntegrityError('Compiled publication marker changed')
+    if not read_only and staged_exists:
+        atomic_files._sync_directory(destination.parent)
+        staged.unlink();atomic_files._sync_directory(destination.parent)
+    return dict(reference['response'])
+
+
 def recover_staged_publication(config, row, *, read_only=False):
     """Verify or recover one staged metadata publication from its SQLite ledger row."""
     from . import contracts as c, worker_research
@@ -3342,6 +3496,11 @@ def recover_staged_publication(config, row, *, read_only=False):
     if not isinstance(row, dict):
         raise IntegrityError('Staged publication recovery requires a submission ledger row')
     command = row.get('command')
+    if command=='compile':
+        if read_only:
+            return _recover_compiled_publication(config,row,read_only=True)
+        with instance_owner.lease_for_configuration(config), c.record_writer(Path(config['record_dir'])):
+            return _recover_compiled_publication(config,row)
     if command not in {'register', 'memo', 'research-declare'}:
         raise IntegrityError('Unsupported staged publication command')
     completed_state = row.get('state') == 'completed'
