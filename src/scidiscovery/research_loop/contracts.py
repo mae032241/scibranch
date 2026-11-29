@@ -3433,8 +3433,9 @@ def _current_candidate_payload(root, job, authored, *, inventory):
     """Resume one exact older publication with its staged interpretation."""
     from . import accepted_prefix, candidate_refs, originals
     publication=Path(root)/accepted_prefix.PENDING
-    if (job['role']=='W' and authored.get('candidate_nominations') is not None
-            and (publication.exists() or publication.is_symlink())):
+    has_choices=(authored.get('candidate_recommendation') is not None
+        or job['role']=='W' and authored.get('candidate_nominations') is not None)
+    if has_choices and (publication.exists() or publication.is_symlink()):
         pending=read(regular(publication))
         seal=pending.get('prepared_seal')
         if isinstance(seal,dict) and 'raw_sha256' not in seal:
@@ -3442,11 +3443,11 @@ def _current_candidate_payload(root, job, authored, *, inventory):
                     or pending.get('job_ref')!=inventory.task_ref or seal.get('job_ref')!=inventory.task_ref
                     or pending.get('result_ref')!=seal.get('result_ref')):
                 raise ValueError('Prepared scientific publication changed its exact terminal owner')
-            raw=inventory.record/'science-output.json'
+            raw=(Path(inventory.record)/'science-output.json').absolute()
             if seal.get('raw_ref',{}).get('path')!=str(raw):
                 raise ValueError('Prepared scientific publication changed its author original')
             _verify_raw_binding(seal,raw)
-            result=host_record(workspace(root,job['step']))/'result.json'
+            result=(host_record(workspace(root,job['step']))/'result.json').absolute()
             if seal.get('result_ref',{}).get('path')!=str(result):
                 raise ValueError('Prepared scientific publication changed its result original')
             data=regular(result).read_bytes()
@@ -3454,8 +3455,12 @@ def _current_candidate_payload(root, job, authored, *, inventory):
             owner=originals.node_from_base(root,job['step'],base=inventory.base)
             facts=_candidate_resolution_facts(job,authored,source=owner,source_facts=dict(
                 job=job,owner=owner,observation=dict(managed_calls=inventory.managed_calls)))
+            search_delta=pending.get('search_delta')
+            snapshot=(search_delta.get('summary')
+                if job['role']=='W' and authored.get('candidate_nominations') is not None
+                and _candidate_reference_version(seal) is None and isinstance(search_delta,dict) else None)
             return _sealed_control(job,authored,seal,json.loads(data),root=root,
-                source=owner,source_facts=facts)
+                source=owner,source_facts=facts,snapshot=snapshot)
     return candidate_refs.control_payload(job,authored,root=root,inventory=inventory)
 
 

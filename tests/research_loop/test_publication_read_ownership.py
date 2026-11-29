@@ -139,9 +139,12 @@ def test_legacy_pending_reuses_complete_c001_nomination_interpretation(tmp_path,
     assert [(path.read_bytes(),path.stat().st_ino) for path in paths]==before
 
 
-def test_retry_pre_digest_pending_preserves_staged_result_inode(scene,monkeypatch):
+@pytest.mark.parametrize('generation',['pre_digest','unmarked'])
+def test_retry_pre_digest_pending_preserves_staged_result_inode(scene,monkeypatch,generation):
     facts=_publication(scene,monkeypatch)
-    facts['seal'].pop('raw_sha256')
+    stripped=('raw_sha256',) if generation=='pre_digest' else ('raw_sha256','candidate_reference_version','result_sha256')
+    for key in stripped:
+        facts['seal'].pop(key)
     pending=accepted_prefix.prepare_node(scene,facts['job'],facts['payload'],facts['seal'],
         inventory=facts['inventory'])
     result=facts['inventory'].record/'result.json'
@@ -149,7 +152,48 @@ def test_retry_pre_digest_pending_preserves_staged_result_inode(scene,monkeypatc
     c.seal_result_from_inventory(scene,1,inventory=facts['inventory'])
     assert (result.read_bytes(),result.stat().st_ino)==before
     assert accepted.read(scene).prefix==pending['prefix']
-    assert 'raw_sha256' not in c.read(scene/'native-evidence/001/result-identity.json')
+    saved_seal=c.read(scene/'native-evidence/001/result-identity.json')
+    for key in stripped:
+        assert key not in saved_seal
+    if generation=='pre_digest':
+        assert saved_seal['candidate_reference_version']==2 and isinstance(saved_seal['result_sha256'],str)
+
+
+def test_legacy_pending_reuses_recommendation_with_relative_root(tmp_path,monkeypatch):
+    from scidiscovery.research_loop import candidate_refs, experiments
+
+    root=tmp_path/'instance';root.mkdir()
+    identity=dict(goal_id='fixture',settings_ref=dict(path=str(root/'settings.json')))
+    job=dict(step=2,role='A',worker_view_version=1,direct_refs=[],
+        history=dict(prefix=dict(version=1,count=1,cutoff=1,branch=identity)))
+    authored=dict(scientific_result='Assess C001.',limitations=['None.'],next_action='continue',
+        candidate_recommendation='C001')
+    owner=SimpleNamespace(inherited=False)
+    facts=dict(job=job,owner=owner,observation=None,candidate_short_aliases=True,
+        candidate_rows={
+            'local-001-a-001':dict(first_step=1,origin_identity=identity,
+                observation=dict(id='local-001-a-001'),public_reference='W001-C001/artifacts/model.bin'),
+            'C001':dict(first_step=1,origin_identity=identity,
+                observation=dict(id='C001'),public_reference='C001'),
+        })
+    modern=candidate_refs.control_payload(job,authored,root=root,source_facts=facts,version=2)
+    assert modern['candidate_recommendation']=='C001'
+    legacy=candidate_refs.control_payload(job,authored,root=root,source_facts=facts,version=1)
+    assert legacy['candidate_recommendation']=='local-001-a-001'
+    record=root/'native-evidence/002'
+    c.write(record/'science-output.json',authored)
+    c.write(record/'result.json',c.result_projection(job,legacy))
+    task_ref=dict(path=str(root/'jobs/002.json'))
+    seal=dict(job_ref=task_ref,raw_ref=experiments.proof(record/'science-output.json'),
+        result_ref=c.file_ref(record/'result.json'))
+    pending=dict(version=1,step=2,job_ref=task_ref,result_ref=seal['result_ref'],prepared_seal=seal)
+    c.write(root/accepted_prefix.PENDING,pending)
+    monkeypatch.chdir(tmp_path)
+    relative_root=Path('instance')
+    inventory=SimpleNamespace(record=relative_root/'native-evidence/002',task_ref=task_ref,base={},managed_calls=[])
+    monkeypatch.setattr(originals,'node_from_base',lambda *args,**kwargs:owner)
+    monkeypatch.setattr(c,'_candidate_resolution_facts',lambda *args,**kwargs:facts)
+    assert c._current_candidate_payload(relative_root,job,authored,inventory=inventory)==legacy
 
 
 def test_search_publication_uses_supplied_policy_and_original_identity(tmp_path, monkeypatch):

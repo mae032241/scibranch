@@ -950,12 +950,17 @@ def prepare_node(root, job, payload, seal, *, inventory):
     if prepared.exists() or prepared.is_symlink():
         pending=c.read(c.regular(prepared))
         search_ref=pending['search_ref']
-        historical=dict(seal,breadth_snapshot=search_ref)
-        historical.pop('raw_sha256',None)
-        if ('raw_sha256' in seal and pending.get('prepared_seal')==historical):
-            # Finish the exact pre-digest publication without upgrading its
-            # frozen identity. Every previously staged field still matches.
-            seal.pop('raw_sha256')
+        staged=pending.get('prepared_seal')
+        if isinstance(staged,dict):
+            historical=dict(seal,breadth_snapshot=search_ref)
+            for optional in (('raw_sha256',),('raw_sha256','candidate_reference_version','result_sha256')):
+                candidate=dict(historical)
+                for key in optional:candidate.pop(key,None)
+                if staged==candidate:
+                    # Finish the exact pre-digest or unmarked publication without
+                    # upgrading its frozen identity. Every staged field matches.
+                    for key in optional:seal.pop(key,None)
+                    break
         _validate_prepared_owner(pending,head=state,seal=dict(seal,breadth_snapshot=search_ref))
         # Older PENDING values already bind the exact job, accepted prefix and
         # result above. Reuse their staged summary too; never resample completion
