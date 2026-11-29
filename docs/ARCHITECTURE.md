@@ -168,14 +168,15 @@ Unknown external submissions require reconciliation of that same call and are
 never automatically resubmitted. Fork and deletion use explicit identities and
 quiescence checks; neither creates new qualification or restores missing science.
 
-The supported scientific contract is strategy 3 with advisory scope 1;
-supervision is v4 or `None`, and enabled fragments use handoff v2 or may be `None`.
-Frozen v4 requires a boolean `require_fresh_input` (new default `true`, configurable
-`false`). Earlier scientific policy variants and missing required markers are
-rejected without migration. Protocol 33 and worker/lineage/final-completion format
-version 1 remain current. Automatic recovery defaults share eight attempts and
-5–300 second backoff; explicit native profiles and consumed original limits remain
-binding. Precise fields and limits belong to the configuration reference.
+Protocol 34 is the only supported runtime format; it directly subsumes strategy 3,
+advisory scope 1, and worker/lineage view 1 without separate settings/job sub-version
+markers. `final_a_completion_policy` v1, supervision v4 (or `None`, with frozen v4
+requiring a boolean `require_fresh_input`, new default `true`, configurable `false`),
+and enabled fragment handoff v2 (or `None`) remain explicit. Protocol 33 and earlier
+formats, earlier scientific policy variants, and missing required markers are rejected
+without migration. Automatic recovery defaults share eight attempts and 5–300 second
+backoff; explicit native profiles and consumed original limits remain binding. Precise
+fields and limits belong to the configuration reference.
 
 ## Implementation and reference map
 
@@ -188,6 +189,7 @@ Files below are in `src/scidiscovery/research_loop/` unless stated otherwise.
 | Native lifecycle and recovery | `backends.py`, `native.py`, `execution.py`, `continuation.py`, `native_recovery.py` |
 | Scientific contracts and guidance | `contracts.py`, `semantic.py`, `guidance.py`, `instance_science.py` |
 | Calls, code and execution authority | `experiments.py`, `local_experiments.py`, `code_versions.py`, `execution_inputs.py`, `execution_authority.py` |
+| Host-private submission ledger | `submission_ledger.py` (`host-runtime/submission-ledger.sqlite` + `host-runtime/.submission-staging`) |
 | Qualification and delivery | `qualification.py`, `formal_review.py`, `selection.py`, `delivery.py` |
 | Controls, lifecycle and UI | `control_operations.py`, `configuration_updates.py`, `user_guidance.py`, `fork_service.py`, `instance_delete.py`, `instance_ui.py`, `workspace_catalog.py` |
 

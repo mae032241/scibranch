@@ -734,7 +734,7 @@ def test_installed_pi_authors_reviews_and_retains_cold_fork_proofs(tmp_path, mon
     with finite_peer([('write', dict(path='artifacts/subject.txt', content=authored)), worker]) as (url, requests, errors):
         configure_installed_pi_fixture(agent, url)
         prepared = research_config.prepare(**value)
-        assert prepared['research_strategy_version'] == 3
+        assert prepared['handoff_protocol'] == c.CURRENT and 'research_strategy_version' not in prepared
         root = value['root']; author_job = c.build_job(root, 1, 'W', [])
         c.write(root/'host-started.json', budget.clock_stamp())
         budget.transition(root, 'advance', 'pi_authorship_mechanics_only')

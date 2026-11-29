@@ -437,3 +437,423 @@ def test_adapters_reuse_preflight_without_revalidating(tmp_path, execution_regis
         lambda **kwargs: pytest.fail('TCADManagedExecution.acceptance_metadata re-ran validate_request'))
     tcad_meta = tcad_adapter.acceptance_metadata(payload, preflight=tcad_preflight)
     assert tcad_meta['execution_authority'] == dict(path='auth')
+
+
+@pytest.mark.parametrize('adapter_kind, refusal_point', [
+    ('cov', 'metadata'),
+    ('docker', 'metadata'),
+    ('docker', 'accept'),
+    ('harbor', 'accept'),
+])
+def test_local_prepare_adapters_refusal_preserves_research_and_ledger(
+        tmp_path, execution_registry, monkeypatch, capsys, adapter_kind, refusal_point):
+    import sys
+    from cov_execution import receipt as cov_receipt
+    from cov_execution.experiments import CovExecution
+    from docker_execution.config import configure as docker_configure
+    from docker_execution.experiments import DockerExecution, REGISTRATION as DOCKER_REGISTRATION
+    from harbor_execution.config import configure as harbor_configure
+    from harbor_execution.experiments import HarborExecution, REGISTRATION as HARBOR_REGISTRATION
+    from scidiscovery.research_loop import submission_ledger, worker_research
+    from scidiscovery.research_loop.local_experiments import LocalExecution
+
+    assert LocalExecution.prepare_has_external_effects is False
+    assert CovExecution.prepare_has_external_effects is False
+    assert DockerExecution.prepare_has_external_effects is False
+    assert HarborExecution.prepare_has_external_effects is False
+
+    root = tmp_path.resolve()
+    records = root / 'records'
+    config_path = root / f'{adapter_kind}-config.json'
+    common_scope = dict(
+        handoff_protocol=protocol.CURRENT,
+        step=2,
+        role='W',
+        job_ref=dict(path=str(root / 'jobs/002.json')),
+        execution_key=dict(path=str(root / 'jobs/002.json')),
+        mechanism_ref=None,
+    )
+    launches = []
+
+    class NoLaunchBackend:
+        def __init__(self, cfg):
+            pass
+
+        def launch(self, *args, **kwargs):
+            launches.append((args, kwargs))
+            raise AssertionError('Refused dispatch must not launch backend')
+
+    if adapter_kind == 'cov':
+        runs_root = root / 'runs'
+        runs_root.mkdir()
+        op = e.operator_configuration(dict(
+            executor='cov_execution:experiment',
+            configuration=dict(
+                run_argv=[sys.executable],
+                runs_root=str(runs_root),
+                evaluation_key='public-fixture',
+                receipt_channel='backend_file',
+            ),
+        ))
+        base_cfg = dict(op['configuration'])
+        base_cfg.setdefault('max_seconds', 10)
+        executor = 'cov_execution:experiment'
+        monkeypatch.setattr(CovExecution, 'submit', lambda self, prepared: launches.append(prepared))
+        monkeypatch.setattr(CovExecution, '_execute', lambda self, *args, **kwargs: launches.append(args))
+    elif adapter_kind == 'docker':
+        monkeypatch.setattr(e, 'registration', lambda ex: (DOCKER_REGISTRATION, 'experiment'))
+        monkeypatch.setattr('docker_execution.experiments.DockerBackend', NoLaunchBackend)
+        base_cfg = docker_configure(dict(container_id='a' * 64, container_root='/tmp/scid-docker'), None, binding='experiment')
+        executor = 'docker_execution:experiment'
+    else:
+        monkeypatch.setattr(e, 'registration', lambda ex: (HARBOR_REGISTRATION, 'experiment'))
+        monkeypatch.setattr('harbor_execution.experiments.DockerBackend', NoLaunchBackend)
+        base_cfg = harbor_configure(dict(container_id='a' * 64, container_root='/tmp/scid-harbor'), None, binding='experiment')
+        executor = 'harbor_execution:experiment'
+
+    config = e.freeze(dict(
+        base_cfg,
+        record_dir=str(records),
+        scope=common_scope,
+        admission=dict(version=1, mode='hard'),
+        worker_research_enabled=True,
+        worker_research_goal_id=f'goal-{adapter_kind}-{refusal_point}',
+        worker_research_seed=[],
+    ), executor, path=config_path)
+    config_path.write_text(json.dumps(config), encoding='utf-8')
+
+    assert e.main(['--config', str(config_path), 'research-declare', '--declare', 'base', '--question', 'Base?']) == 0
+    capsys.readouterr()
+    research_path = records / 'research.json'
+    before_bytes = research_path.read_bytes()
+
+    script = root / 'code/run.py'
+    script.parent.mkdir(parents=True)
+    script.write_text('print("ok")\n', encoding='utf-8')
+    research_file = root / 'retire-base.json'
+    research_file.write_text(json.dumps(dict(
+        declarations=[
+            dict(action='retire', mechanism_ref='w002.base'),
+            dict(action='declare', mechanism_ref='w002.next', question='Follow-up?'),
+        ],
+        mechanism_ref='w002.next',
+        experiment_question=dict(question='Does follow-up work?', change_criterion='Switch if improved.'),
+    )), encoding='utf-8')
+
+    prepare_calls = []
+    if adapter_kind == 'cov':
+        orig_prepare = LocalExecution.prepare
+
+        def track_prepare(self, payload, **kwargs):
+            prepare_calls.append(payload.name)
+            return orig_prepare(self, payload, **kwargs)
+
+        monkeypatch.setattr(CovExecution, 'prepare', track_prepare)
+        monkeypatch.setattr(cov_receipt, 'profile', lambda argv, channel: (_ for _ in ()).throw(
+            ValueError('cov_receipt.profile rejected test runner')))
+    else:
+        orig_prepare = DockerExecution.prepare
+
+        def track_prepare(self, payload, **kwargs):
+            prepare_calls.append(payload.name)
+            return orig_prepare(self, payload, **kwargs)
+
+        monkeypatch.setattr(DockerExecution, 'prepare', track_prepare)
+        if refusal_point == 'metadata':
+            monkeypatch.setattr(DockerExecution, 'acceptance_metadata',
+                lambda self, *args, **kwargs: (_ for _ in ()).throw(e.CallerError('Refused during acceptance_metadata')))
+        else:
+            review_calls = []
+
+            def paused_on_accept(cfg):
+                review_calls.append(cfg['scope']['step'])
+                if len(review_calls) == 1:
+                    return dict(requested=False, reason=None, enforced=False, inflight_usage_unknown=True)
+                return dict(
+                    requested=True,
+                    reason='User pause prevents new W declarations and scientific execution',
+                    enforced=True,
+                    inflight_usage_unknown=True,
+                )
+
+            monkeypatch.setattr(e, 'review_status', paused_on_accept)
+
+    ledger = submission_ledger.SubmissionLedger(root / 'host-runtime/submission-ledger.sqlite')
+    run_args = ['run', '--script', str(script), '--research', str(research_file)]
+    if adapter_kind == 'cov':
+        run_args.append('--new-plan')
+    req_bytes = (json.dumps(dict(submission_ref='S001', arguments=run_args), sort_keys=True) + '\n').encode('utf-8')
+    created, _ = ledger.reserve(
+        2, 'S001', attempt=0, command='run',
+        request_bytes=req_bytes,
+        config_sha256=submission_ledger.canonical_sha256(config),
+    )
+    assert created is True
+    ctx = e.SubmissionLedgerContext(ledger=ledger, step=2, submission_ref='S001', attempt=0)
+
+    with e.submission_ledger_context(ctx):
+        code = e.main(['--config', str(config_path), *run_args])
+    reply = json.loads(capsys.readouterr().out)
+
+    assert len(prepare_calls) == 1
+    assert code == 2
+    if refusal_point == 'accept':
+        assert reply['status'] == 'review_required' and reply['accepted'] is False
+    elif adapter_kind == 'docker':
+        assert reply['status'] == 'caller_error' and reply['accepted'] is False
+    else:
+        assert reply['status'] == 'unresolved'
+    assert launches == []
+    assert e.Records(config).calls() == []
+    assert research_path.read_bytes() == before_bytes
+    assert not (records / 'research/000002.json').exists()
+    state = worker_research.load(config)
+    assert state['revision'] == 1
+    assert state['mechanisms']['w002.base']['status'] == 'active'
+    assert 'w002.next' not in state['mechanisms']
+    row = ledger.get(2, 'S001')
+    assert row is not None and row['call_id'] is None and row['state'] == 'pending'
+
+
+@pytest.mark.parametrize('case', ['invalid_json', 'invalid_schema', 'socket_transport'])
+def test_tcad_invalid_payload_or_socket_with_retiring_research_preserves_state_and_ledger(
+        tmp_path, monkeypatch, capsys, case):
+    from types import SimpleNamespace
+    from scidiscovery.operations.execution import ExecutionInterfaceRegistration
+    from scidiscovery.operations.runtime_plugins import RuntimePluginContribution, RuntimePluginFactory
+    from scidiscovery.research_loop import submission_ledger, worker_research
+    from tcad_artifact.managed_execution import TCADManagedExecution
+
+    root = tmp_path.resolve()
+    records = root / 'records'
+    config_path = root / 'tcad-config.json'
+    gate_calls = []
+
+    def forbidden_gate(*args, **kwargs):
+        gate_calls.append((args, kwargs))
+        raise AssertionError('TCAD P3 gate must not be called before payload validation')
+
+    fake_backend = SimpleNamespace(
+        config=SimpleNamespace(),
+        prepare=lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError('TCAD backend prepare must not be called before payload validation')),
+    )
+    monkeypatch.setattr('tcad_artifact.command_adapter.bundled_ssh_configuration', lambda cfg: None)
+
+    def build(context):
+        body = json.loads(context.config_bytes)
+        if context.frozen_execution_interface is not None:
+            body = dict(body, execution_interface=dict(context.frozen_execution_interface))
+        return RuntimePluginContribution(execution_adapters={
+            'tcad': TCADManagedExecution(body, fake_backend, gate=forbidden_gate),
+        })
+
+    registration = ExecutionInterfaceRegistration(
+        'tcad_execution', '1', RuntimePluginFactory(build),
+        scientific_outputs=TCADManagedExecution.scientific_outputs,
+        scientific_source=TCADManagedExecution.scientific_source,
+        projection_contract='tcad.public-projections.v2',
+    )
+    monkeypatch.setattr(e, 'registration', lambda executor: (registration, 'tcad'))
+
+    if case == 'socket_transport':
+        transport_cfg = dict(transport='socket', socket_path=str(root / 'tcad.sock'))
+    else:
+        cmd_cfg = root / 'cmd-config.json'
+        cmd_cfg.write_text('{}\n', encoding='utf-8')
+        transport_cfg = dict(transport='command', command_config_path=str(cmd_cfg))
+
+    config = e.freeze(dict(
+        transport_cfg,
+        record_dir=str(records),
+        scope=dict(
+            handoff_protocol=protocol.CURRENT,
+            step=2,
+            role='W',
+            job_ref=dict(path=str(root / 'jobs/002.json')),
+            execution_key=dict(path=str(root / 'jobs/002.json')),
+            mechanism_ref=None,
+        ),
+        admission=dict(version=1, mode='hard'),
+        max_seconds=10,
+        worker_research_enabled=True,
+        worker_research_goal_id=f'goal-tcad-{case}',
+        worker_research_seed=[],
+    ), 'tcad_execution:tcad', path=config_path)
+    config_path.write_text(json.dumps(config), encoding='utf-8')
+
+    assert e.main(['--config', str(config_path), 'research-declare', '--declare', 'base', '--question', 'Base?']) == 0
+    capsys.readouterr()
+    research_path = records / 'research.json'
+    before_bytes = research_path.read_bytes()
+
+    payload = root / 'package.json'
+    if case == 'invalid_json':
+        payload.write_text('{not-json', encoding='utf-8')
+    else:
+        payload.write_text(json.dumps(dict(schema_version=2)), encoding='utf-8')
+
+    research_file = root / 'retire-base.json'
+    research_file.write_text(json.dumps(dict(
+        declarations=[
+            dict(action='retire', mechanism_ref='w002.base'),
+            dict(action='declare', mechanism_ref='w002.next', question='Follow-up?'),
+        ],
+        mechanism_ref='w002.next',
+        experiment_question=dict(question='Does follow-up work?', change_criterion='Switch if improved.'),
+    )), encoding='utf-8')
+
+    ledger = submission_ledger.SubmissionLedger(root / 'host-runtime/submission-ledger.sqlite')
+    run_args = ['run', '--payload', str(payload), '--research', str(research_file)]
+    req_bytes = (json.dumps(dict(submission_ref='S001', arguments=run_args), sort_keys=True) + '\n').encode('utf-8')
+    created, _ = ledger.reserve(
+        2, 'S001', attempt=0, command='run',
+        request_bytes=req_bytes,
+        config_sha256=submission_ledger.canonical_sha256(config),
+    )
+    assert created is True
+    ctx = e.SubmissionLedgerContext(ledger=ledger, step=2, submission_ref='S001', attempt=0)
+
+    with e.submission_ledger_context(ctx):
+        code = e.main(['--config', str(config_path), *run_args])
+    reply = json.loads(capsys.readouterr().out)
+
+    assert code == 2
+    assert reply['status'] == ('unavailable' if case == 'socket_transport' else 'unresolved')
+    assert gate_calls == []
+    assert e.Records(config).calls() == []
+    assert research_path.read_bytes() == before_bytes
+    assert not (records / 'research/000002.json').exists()
+    state = worker_research.load(config)
+    assert state['revision'] == 1
+    assert state['mechanisms']['w002.base']['status'] == 'active'
+    assert 'w002.next' not in state['mechanisms']
+    row = ledger.get(2, 'S001')
+    assert row is not None and row['call_id'] is None and row['state'] == 'pending'
+
+
+@pytest.mark.parametrize('failure_kind', ['caller_error', 'unsupported_execution'])
+def test_non_local_prepare_refusal_clears_bound_call_id_and_preserves_terminal_caller_error(
+        tmp_path, remote_registry, monkeypatch, failure_kind):
+    import threading
+    from types import SimpleNamespace
+    from scidiscovery.research_loop import (
+        accepted_budget, execution, experiment_client, research_config, submission_ledger, worker_execution_bridge,
+    )
+
+    root = tmp_path.resolve() / 'instance'
+    public = tmp_path.resolve() / 'public'
+    public.mkdir()
+    objective = public / 'objective'
+    objective.write_text('Verify non-local pre-accept refusal clears ghost call_id.\n', encoding='utf-8')
+    research_config.prepare(
+        root=root,
+        objective=objective,
+        public_root=public,
+        launcher=['custom'],
+        model='no-model',
+        reasoning_effort='high',
+        search_policy=None,
+        max_tokens=1000,
+        max_seconds=60,
+        max_steps=4,
+        execution_config=dict(executor='remote_execution:fixture', configuration={}),
+    )
+    job = c.build_job(root, 1, 'W', [])
+    work = c.workspace(root, 1)
+    work.mkdir(parents=True, exist_ok=True)
+    record = execution.record(root, 1, 0)
+    task_ref = c.record_ref(root / 'jobs/001.json')
+    accepted_budget.accept_native(root, 1, record, dict(step=1, task_ref=task_ref))
+
+    record_dir = experiment_client.record_directory(root, 1)
+    config = e.freeze(dict(
+        record_dir=str(record_dir),
+        scope=protocol.stage_scope(root, job),
+        native_attempt=dict(number=0, execution_key=task_ref),
+        admission=dict(version=1, mode='hard'),
+        max_seconds=10,
+        worker_view_version=1,
+    ), 'remote_execution:fixture')
+    host_config_path = record / 'experiment-config.json'
+    c.write(host_config_path, config)
+    c.write(root / 'host-runtime/experiment-control/001/interfaces/000.json', config)
+    client = experiment_client.stub(job, 0)
+    client_path = work / 'work/experiment-config.json'
+    c.write(client_path, client)
+    c.write(experiment_client.binding_path(root, job, client_path),
+        dict(client=client, configuration=e.proof(host_config_path)))
+
+    script = work / 'code/run.py'
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text('print("non-local payload")\n', encoding='utf-8')
+
+    ledger_file = submission_ledger.ledger_path(root)
+    ledger = submission_ledger.SubmissionLedger(ledger_file)
+    bound_during_prepare = []
+
+    def fail_prepare(self, payload, *, preparation_profile, exchange_directory):
+        row = ledger.get(1, 'S001')
+        assert row is not None and row['call_id'] == payload.name
+        bound_during_prepare.append(row['call_id'])
+        if failure_kind == 'caller_error':
+            raise e.CallerError('Non-local prepare rejected caller payload')
+        raise e.UnsupportedExecution('Non-local prepare unsupported')
+
+    monkeypatch.setattr(DifferentExternalIdentity, 'prepare', fail_prepare)
+
+    sub_dir = work / worker_execution_bridge.SUBMISSION_DIRECTORY
+    sub_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    diag_dir = record_dir.parent / 'bridge-diagnostics'
+    diag_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    server = SimpleNamespace(
+        directory=sub_dir,
+        work=work,
+        config_path=client_path,
+        client=client,
+        configuration=config,
+        root=root,
+        ledger_path=ledger_file,
+        config_sha256=submission_ledger.canonical_sha256(config),
+        launch=lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError('Must not launch')),
+        environment={},
+        diagnostic_clean=lambda text, limit=None: text if limit is None else text[:limit],
+        diagnostic=diag_dir / 'latest-error.json',
+        record=record,
+        identity=execution.identity(root, 1, 0),
+        stop=threading.Event(),
+    )
+
+    request_bytes = worker_execution_bridge._encoded(
+        dict(submission_ref='S001', arguments=['run', '--payload', 'code/run.py'])
+    )
+    worker_execution_bridge._handle(server, request_bytes)
+
+    assert len(bound_during_prepare) == 1
+    assert e.Records(config).calls() == []
+    response = json.loads((sub_dir / 'response.json').read_text(encoding='utf-8'))
+    row = ledger.get(1, 'S001')
+    assert row is not None
+    assert row['call_id'] is None
+
+    if failure_kind == 'caller_error':
+        assert response['code'] == 2
+        assert response['result']['status'] == 'caller_error'
+        assert response['result']['accepted'] is False
+        assert row['state'] == 'caller_error'
+        caller_error = worker_execution_bridge.terminal_caller_error(root, job, record)
+        assert caller_error is not None
+        assert 'Non-local prepare rejected caller payload' in caller_error['diagnostic']
+        assert caller_error['arguments'] == ['run', '--payload', 'code/run.py']
+    else:
+        assert response['code'] == 2
+        assert response['result']['status'] == 'unavailable'
+        assert row['state'] == 'completed'
+        assert worker_execution_bridge.terminal_caller_error(root, job, record) is None
+
+    with pytest.raises(ValueError, match='clear_call_id'):
+        ledger.record_response(
+            1, 'S001', state='caller_error', response_code=2,
+            response_json=dict(status='caller_error', accepted=False),
+            call_id='0001-conflict', clear_call_id=True,
+        )

@@ -330,12 +330,16 @@ def legacy_finish_original(tmp_path,monkeypatch):
     # A fresh empty receiver owns its real control settings. The fixture's old
     # settings remain exact source originals inside the separate frozen map.
     root=current_instance(tmp_path/'receiver');store=root/originals.FORK_DIRECTORY
-    c.write(root/originals.MANIFEST,manifest)
     locations={}
     for item in archive['files']:
         path=store/item['path'];path.parent.mkdir(parents=True,exist_ok=True)
         path.write_bytes(base64.b64decode(item['data_b64']))
         locations[item['path']]=path
+    manifest.pop('host_proof_digest_version',None)
+    for entry in manifest['entries']:
+        if originals.requires_host_proof_digest(entry) and 'content_sha256' not in entry:
+            entry['content_sha256']=originals._content_digest(locations[entry['storage_path']])
+    c.write(root/originals.MANIFEST,manifest)
     science={}
     for number,(locator,body) in enumerate(archive['scientific_originals'].items()):
         path=root/'fixture-science'/str(number);path.parent.mkdir(parents=True,exist_ok=True)

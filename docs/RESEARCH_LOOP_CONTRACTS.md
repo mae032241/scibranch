@@ -9,37 +9,49 @@ in the [CLI guide](ROOTLESS_CLI.zh-CN.md).
 
 ## Supported contract
 
-The supported scientific behavior is `research_strategy_version=3` with
-`advisory_scope_version=1`. Automatic supervision is either absent (`None`) or
-version 4 with an explicit boolean `require_fresh_input` in frozen settings/jobs;
-new preparation defaults to `true`. Explicit `false` remains configurable.
-A fragment policy is either absent (`None`) or has `context_handoff_version=2`.
-Older strategy 1/2, unmarked scientific jobs, supervision 1/2/3 or missing v4
-freshness fields, and fragment version 1 or a missing handoff marker are rejected
-before scientific interpretation or new effects. They are not reinterpreted,
-upgraded by configuration/fork/recovery, or supported by a compatibility reader.
-Protocol 33, worker/lineage view 1 and
-`final_a_completion_policy.version=1` remain valid format markers; their numeral 1
-does not identify an older scientific policy. Custom scientific text remains an
-immutable original and cannot grant authority.
+Protocol 34 is the only supported runtime format. It directly subsumes
+strategy 3, advisory scope 1, worker/lineage view 1, assessment handoff v5, and
+worker continuity v2 without separate settings/job sub-version markers
+(`research_strategy_version`, `advisory_scope_version`, `worker_view_version`,
+`lineage_projection_version`, `assessment_handoff_version`, or
+`worker_continuity_version`). Explicit format markers remain for
+`final_a_completion_policy.version=1`, automatic supervision (either absent
+(`None`) or version 4 with an explicit boolean `require_fresh_input` in frozen
+settings/jobs, defaulting to `true` on new preparation with explicit `false`
+configurable), and fragment policy (either absent (`None`) or
+`context_handoff_version=2`). Protocol 33 and earlier (including Protocols
+29–33), earlier scientific policy variants, supervision 1/2/3 or missing v4
+freshness fields, and fragment version 1 or a missing handoff marker are
+rejected before scientific interpretation or new effects. They are not
+reinterpreted, upgraded by configuration/fork/recovery, or supported by a
+compatibility reader. Custom scientific text remains an immutable original and
+cannot grant authority.
 
 ## Originals and private bindings
 
-Control does not hash scientific data or outputs by default. Hashing is restricted
-to approval bindings, small control requests that require durable idempotency and
-host-owned Git code capture. Declared project bases use ordinary Git worktree
-checks, without control reading or hashing every base file. Approval/idempotency helpers must
-not traverse scientific files, code, logs, observations, inputs, results, Skills or
-archives. Explicit scientific tools may use their own algorithms
-on selected evidence; that is separate from control identity. Protocol 33 uses
+Control does not hash scientific data or outputs by default. Hashing is
+restricted to approval bindings, small control requests that require durable
+idempotency, copied `host_proof` controls in fork manifest v2 (excluding
+`settings.json`, `settings-identity.json`, and `native.jsonl`), staged `fetch`
+files verified on host-private submission-ledger recovery, and host-owned Git
+code capture. Declared project bases use ordinary Git worktree checks, without
+control reading or hashing every base file. Approval/idempotency helpers must
+not traverse scientific files, code, logs, observations, inputs, results, Skills
+or archives. Explicit scientific tools may use their own algorithms on selected
+evidence; that is separate from control identity. Protocol 34 uses
 `record_ref = {"path": "/absolute/original"}` and
 `file_ref = {"path": "/absolute/original", "size_bytes": N}`. Control bindings use
 `*_ref` fields; paths, producers and lifecycle identities replace content digests.
 Legacy retained object paths use UUIDs, without content deduplication or hash caches.
-Fork manifest v2 retains this reference contract. Independent archive and whole-instance
-cold checkpoint packages are retired. Only current protocol 33 instances with
-worker/lineage view 1, soft budgets and final-A policy v1 are supported. Earlier
-formats are rejected without compatibility reading, migration or owner reactivation. One-off engineering rescue commands, their historical execution exceptions and derived correction of old usage receipts are retired. Instances relying on those rescue records are unsupported; bounded `worker-closeout`, current same-session attempt metering, ordinary restart recovery and budget-amendment continuation remain supported under their own gates. Read-only Linux mounts protect selected
+Fork manifest v2 retains this scientific reference contract while enforcing
+`content_sha256` on all copied `host_proof` controls (excluding `settings.json`,
+`settings-identity.json`, and `native.jsonl`) via one shared rule without
+`host_proof_digest_version` or legacy digest-free manifests; external read-only
+scientific inputs retain frozen file-identity bindings. Independent archive and
+whole-instance cold checkpoint packages are retired. Only current Protocol 34
+instances with soft budgets and final-A policy v1 are supported; Protocol 33 and
+earlier formats are rejected without compatibility reading, migration or owner
+reactivation. One-off engineering rescue commands, their historical execution exceptions and derived correction of old usage receipts are retired. Instances relying on those rescue records are unsupported; bounded `worker-closeout`, current same-session attempt metering, ordinary restart recovery and budget-amendment continuation remain supported under their own gates. Read-only Linux mounts protect selected
 inputs in the scientific namespace; trusted same-UID code remains a soft boundary,
 without protection against deliberate same-UID rewrites or content-tamper detection.
 
@@ -135,7 +147,8 @@ H when an explanatory gap, contradiction or stalled progress warrants it. Routin
 batches, new mechanisms and context renewal do not require A. Breadth is reconsidered
 when it can change the research decision, without a mandatory full comparison cycle.
 
-New preparations freeze `research_strategy_version=3` and start with W. W can
+Protocol 34 instances start with W (subsuming strategy 3 directly without a
+separate `research_strategy_version` marker). W can
 begin discovery with no candidate or mature hypothesis. During ordinary research,
 W registers or changes a mechanism through `--research JSON_FILE` and may record
 `experiment_question={question,change_criterion}`. Repeat a run with
@@ -184,8 +197,8 @@ classification label drives the conclusion, a counterfactual ablation or synthet
 positive and negative controls may help distinguish the explanations.
 
 H offers distinct explanations, representations or decompositions with their
-evidence and uncertainty. New strategy-3 preparations additionally freeze
-`advisory_scope_version=1` in settings and jobs. Marked ordinary A diagnoses
+evidence and uncertainty. Protocol 34 subsumes advisory scope 1 directly without
+a separate `advisory_scope_version` marker on settings or jobs. Ordinary A diagnoses
 evidence-backed local lock-in, ignored counterevidence, goal drift or severe
 reasoning flaws. It states findings and possible H/E consultation suggestions in
 `scientific_result`; no material issue means no new constraint. W owns routine
@@ -271,20 +284,23 @@ replication itself could change the decision. Reassessment first applies the cri
 to the retained originals, then compares changes
 and already confirmed controls against the original objectives, focusing on
 unresolved material evidence and credible uncovered requirements within the
-review budget. Newly prepared version-5 assessment handoffs
-(`assessment_handoff_version=5`) retain the exact previous delivery assessment as
-`previous_a` across W handoffs, H/A/E consultation returns, and skipped FINAL
-normal-resume gaps. A receives the
-previous delivery assessment's question, criterion and a link to its findings.
-Direct returns can include a short list of changed authored files. Across a
-consultation, candidate correspondence is marked unknown and the file comparison
-is omitted. As in versions 3 and 4, in
-multi-round delivery-review chains, A also receives a bounded `prior_assessments`
-trail (up to 6 entries within 2048 serialized bytes, with an explicit omission
-count) linking earlier delivery-review A steps preceding `previous_a`, including
-across skipped FINAL gaps. A traversal cutoff marks the omission count as a lower bound. Earlier
-frozen v1-v4 jobs retain their exact historical handoff shape. Candidate
+review budget. Protocol 34 assessment handoffs (subsumed directly without a
+separate `assessment_handoff_version` marker) retain the exact previous delivery
+assessment as `previous_a` across W handoffs, H/A/E consultation returns, and
+skipped FINAL normal-resume gaps. A receives the previous delivery assessment's
+question, criterion and a link to its findings. Direct returns can include a short
+list of changed authored files. Across a consultation, candidate correspondence is
+marked unknown and the file comparison is omitted. In multi-round delivery-review
+chains, A also receives a bounded `prior_assessments` trail (up to 6 entries within
+2048 serialized bytes, with an explicit omission count) linking earlier
+delivery-review A steps preceding `previous_a`, including across skipped FINAL
+gaps. A traversal cutoff marks the omission count as a lower bound. Candidate
 metrics require verified identities and comparable evaluation conditions.
+
+Task handoff summaries, role contract prose (`role_purpose_instruction` and frozen
+task instructions), and `delivery_review_state` control facts
+(`resume_research_used`, `max_resume_research`, `rework_seconds`) are frozen once
+at task creation and are never recomputed on recovery.
 
 Set `policies.delivery_review.rework_enabled = true` to enable the optional rework gate. With the gate enabled, when the remaining research time falls below the larger of 900 seconds and 15% of the total research time by default, the assessor can only deliver an exact candidate or finish. The same limit on available actions applies once the research chain has used its allowance of ordinary research returns (two `resume_research` decisions by default).
 
@@ -352,14 +368,14 @@ with `worker_fragment_policy.max_context_windows=1`; TOML
 `policies.worker_context_windows` accepts 1 or 2. `stage_intent=continue` keeps the
 same logical W job and cumulative allowance. `handoff` seals the current result
 and starts a new W; `revise_h` asks H for consultation and `review` asks A for
-reflection. Marked W can use `extract` to ask E for bounded evidence help. These
+reflection. W can use `extract` to ask E for bounded evidence help. These
 consultations require the authored `consultation_question` and bind exact requester,
 evidence and materials. H/E answer that question and return directly to W, without
 ordinary A selecting the next research step. Context-rotation refusals request `handoff`; a progress-reflection refusal requests `continue` along the existing assessment route. An explicit `review` still requires W's own concrete question. W uses `review` for a scoped research question. Once a reproducible candidate is ready for a package-wide delivery assessment, W uses `decision` directly and passes the candidate, outstanding concerns and evidence to Final A. Consultation is a
 serial job with `purpose=worker_consultation` and an exact W return binding. Its
 return creates a successor W job with the exact preceding W and advice originals. Newly created H consultations freeze `worker_consultation_action=wait`: H answers W and returns without dispatching work or inventing a plan. Previously frozen tasks retain their original schema. E returns with extraction-specific guidance to check exact sources, scope, units, missing evidence and limitations.
-Current jobs freeze
-`worker_continuity_version=2`. The selected
+Protocol 34 subsumes worker continuity directly without a separate
+`worker_continuity_version` marker. The selected
 Backend may resume the original native W session after validating its original
 workspace/home and the successor invocation. This is serial, not a nested call.
 Unsupported capability, changed profile/backend, inherited sources, unavailable
@@ -372,7 +388,7 @@ explicitly use `new_context`. Same-logical-task fragment, repair and managed-exe
 wake can still append to the exact original Pi session under their own gates. Ordinary A consultation does not consume an
 assessment cycle, update main-line judgment, recommend a candidate or grant qualification.
 
-With version 2, a pre-delivery A returning `resume_research` or its one bounded
+A pre-delivery A returning `resume_research` or its one bounded
 `continue_w` can also resume the verified session of the exact reviewed W.
 For newly prepared bounded candidate corrections, a fresh W window is used when
 the accepted review supplies a question and a change criterion and the handoff
@@ -387,12 +403,11 @@ current-window usage is unavailable, the usual session checks apply. The success
 the exact request and a bounded excerpt of the accepted A advice, with links
 to the complete original and evidence. A bounded correction retains its
 current response choices and previously frozen eligible mechanisms, including
-when the original W session is reused. Earlier versions preserve their frozen routes.
+when the original W session is reused.
 
-New preparations with `max_context_windows` additionally freeze
+New preparations with `max_context_windows` explicitly freeze
 `worker_fragment_policy.context_handoff_version=2` (public declaration:
-`policies.worker_context_handoff_version=2`), independently of the advisory
-scope. One initial window plus accepted completed compactions gives windows started.
+`policies.worker_context_handoff_version=2`). One initial window plus accepted completed compactions gives windows started.
 Same-session resume preserves this count and deduplicates compaction events. In
 the final permitted complete window, fresh occupancy at or above 90% only advises
 a safe checkpoint. Compaction then allows useful work in the new window: handoff
@@ -416,10 +431,11 @@ active time, steps,
 execution consumption, permissions or unknown calls. W time and cumulative token
 targets remain advisory; actual shared and per-experiment limits remain binding.
 Explicit direct API `worker_fragment_policy=None` still disables ordinary fragments.
-Protocols 29, 30, 31 and 32 require their matching old runtime. Protocol 33 rejects
-older originals before scientific interpretation, without migration or settings
-edits. Earlier A planning authority and consultation input selection must not be
-reinterpreted under the current W-led contract. Historical trials remain unchanged.
+Protocols 29–33 require their matching old runtime. Protocol 34 rejects
+Protocol 33 and earlier originals before scientific interpretation, without
+migration or settings edits. Earlier A planning authority and consultation input
+selection must not be reinterpreted under the current W-led contract. Historical
+trials remain unchanged.
 
 ### Scientific navigation and evidence memory
 
@@ -479,7 +495,7 @@ when useful; this is advice, not a format requirement.
 
 Identical note-ID/content retries confirm the same original; conflicting reuse
 refuses only the note request. A revision uses a new ID and `--supersedes OLD`,
-retaining the same call and the old explanation. Bridge receipt recovery confirms
+retaining the same call and the old explanation. Submission-ledger recovery confirms
 an already-published claimed note without rereading a later-edited source or
 rerunning an experiment. Notes change no execution state, counters, A policy,
 permission or consumed budget.
@@ -599,8 +615,8 @@ whole-snapshot fallback rules. Diagnostics reveal no private source bindings.
 H consultations consume W's concrete question, relevant originals and candidate
 gaps, returning useful alternatives and cheap distinctions, or no useful addition.
 E consultations supply bounded evidence and limitations to that same W owner.
-Marked ordinary A returns a diagnosis or no material issue, leaving the response
-to W. Unmarked A retains its frozen contract. Final A independently assesses key
+Ordinary A returns a diagnosis or no material issue, leaving the response
+to W. Final A independently assesses key
 delivery claims, reproducibility and limitations under the existing exact authority.
 
 Ordinary H/W/A/E tasks use three reading levels. The byte-bounded `lineage`
@@ -684,7 +700,7 @@ pauses new-work admission and asks W to reconcile originals, checkpoint and retu
 original query/collect remains available. After W returns, the existing serial
 ordinary A receives the exact accepted cutoff. Call counts, elapsed time and low
 scores do not manufacture scientific rounds or stagnation judgments. This does
-not forcibly interrupt accepted work. For marked consultations, automatic A can
+not forcibly interrupt accepted work. For W's A consultations, automatic A can
 merge with W's A request while retaining `purpose=worker_consultation` and the
 exact W return binding. Its automatic cost is counted once. W-requested H/E help
 has priority; its returned W receives a useful live work interval under the
@@ -692,7 +708,7 @@ existing call/consumption thresholds before an older pending A. That interval
 does not mark the pending supervision boundary as reviewed. Exact saved routes and frozen jobs retain pending requests on recovery;
 only the accepted A covers its frozen ledger boundary. FINAL takes precedence.
 
-The UI labels marked ordinary A as diagnostic advice returned to W, preserves
+The UI labels ordinary A as diagnostic advice returned to W, preserves
 automatic trigger facts even for merged consultation, and never displays
 `continue_existing` as scientific endorsement. E evidence consultation returns
 to W; Final A remains explicitly distinct. Only allowlisted public scalars enter
@@ -718,7 +734,7 @@ evidence memory is exposed through the existing accepted research navigation,
 with its data, evaluation basis, conditional failures, open questions and limits;
 it is separate from nominations, A recommendations and qualification.
 
-UI role and action labels follow the frozen purpose, strategy and delivery-review
+UI role and action labels follow the frozen purpose, Protocol 34 contract and delivery-review
 scope. Consultation does not choose recommendations, decide an assessment round
 or complete research. The pre-delivery assessment and bounded W correction are shown separately.
 The UI consumes saved facts once and preserves source-aware memo invalidation;
@@ -733,7 +749,7 @@ original finite deadline while observing explicit recovery; cancellation cleans
 exact bound owners under the writer fence, retaining `cleanup_unknown` if proof
 is missing. A technical pause or cancellation is not a scientific conclusion.
 
-Marked A receives `supervision_request` and returns advice through meaningful
+Ordinary A receives `supervision_request` and returns advice through meaningful
 `scientific_result`, `continue_w` and `decision_request:null`. The redundant
 `supervision_result` is optional and control never fills it into the original;
 explicit conflicting markers or routes are rejected. Advice does not endorse
@@ -962,6 +978,28 @@ host services that slot for the native attempt's lifetime and writes responses
 automatically. External mode leaves service ownership with its declared launcher.
 Neither path adds an agent, daemon, UDS or FIFO.
 
+Host-private Worker submission state uses `host-runtime/submission-ledger.sqlite`
+(SQLite in WAL mode with `synchronous=FULL`, `busy_timeout`, mode `0o600`, short
+metadata-only transactions, `UNIQUE(step, submission_ref)`, and monotonic
+`submission_seq`) together with `host-runtime/.submission-staging`, owned by
+`submission_ledger.py`. This ledger replaces the removed private file receipt
+chain (`worker-submissions`/`claims/`, `outcome.json`, `recovered-outcome.json`,
+`metadata-publication.json`, `metadata-ack.json`, `note-publication.json`, and
+`fetch-ready`). Same-ref retries, `exp resume --submission-ref Snnn`, and
+read-only `terminal_caller_error` responses all share one single-track recovery
+path without re-executing or mutating state on terminal caller errors.
+`register` and `collect` facts are recorded and reconciled independently.
+`host-runtime/.submission-staging` stages metadata publications (`register`,
+`memo`, `research-declare`), whereas `fetch` stages container files under
+`<work>/work/.scid-fetch-*/file` (or `destination.parent/.scid-fetch-*/file` on
+a cross-mount boundary to stay on the same filesystem for `os.link`) and
+recovery verifies the staged file's inode and SHA-256 recorded in
+`host-runtime/submission-ledger.sqlite` before confirming publication. Fork
+closures/manifests and instance archives exclude only the exact host-private
+paths `host-runtime/submission-ledger.sqlite{,-wal,-shm}` and
+`host-runtime/.submission-staging`—never a wildcard such as `*.sqlite`, so
+scientific SQLite artifacts like `artifacts/results.sqlite` remain deliverable.
+
 Without `[project]`, new W execution code belongs in the current scientific workspace's `code/`, with
 data, logs and outputs outside that directory. Local
 `--experiment-dir experiments/<name>` selects an independent runtime working
@@ -1165,7 +1203,7 @@ an explicit, file-scoped working copy under `work/`, never a pre-copied input tr
 Source ownership is supplied by its lifecycle, not inferred from mode or link
 count. Mode 0400 alone is not hostile same-user write isolation.
 
-Protocol 33 protects shared inputs at the final native launch boundary with Linux
+Protocol 34 protects shared inputs at the final native launch boundary with Linux
 read-only mounts, including custom protocol argv. An exactly registered module
 launcher retains host preparation and submission service ownership, then applies
 the same protection at its final scientific namespace. Its provider/module identity
@@ -1255,7 +1293,7 @@ All listed files are in `src/scidiscovery/research_loop/` unless stated otherwis
 | Candidates and delivery | `selection.py`, `delivery.py`, `worker_delivery.py` |
 | Execution and original-call recovery | `experiments.py`, `managed_wait.py`, `local_experiments.py`; domain adapters |
 | Host-owned selected code and temporary exports | `code_versions.py`, `experiment_client.py`, `execution_inputs.py` |
-| Local W submission lifetime and scientific subprocess view | `native.py`, `worker_execution_bridge.py`, `native_execution.py` |
+| Local W submission lifetime, ledger and scientific subprocess view | `native.py`, `worker_execution_bridge.py`, `submission_ledger.py`, `native_execution.py` |
 | Provenance, independent review, approval | `qualification.py`, `formal_review.py`, `execution_inputs.py`, `execution_authority.py` |
 | Budget and execution resources | Original control ledger in `budget.py` |
 | Instance UI | `instance_ui.py`, `instance_render.py`; no second state authority |
@@ -1294,7 +1332,7 @@ Deterministic curve and figure algorithms are self-contained Skill scripts;
   scientific explanation; its rows, `keep`, rationale and evidence-step formatting
   do not grant or gate delivery. Actual audit and delivery actions still require
   an exact available candidate, qualification and execution permission. Null
-  does not authorize delivery. Protocol 33 rejects earlier frozen protocols without
+  does not authorize delivery. Protocol 34 rejects Protocol 33 and earlier frozen protocols without
   migrating their original bytes.
 - One advancing writer per instance; read views neither call models nor own scientific/budget state.
 - Exact immutable originals, configuration and calls; revisions inherit no prior qualification or approval.
@@ -1676,7 +1714,7 @@ Shared active time prompts a notice only when strictly less than 10% of the tota
 time limit remains. Token and time risks each receive one notice per logical node
 across resumes; a token notice does not suppress a later time notice. Ordinary W
 can also receive one independent review-window notice, separate from those two
-risk notices. Marked ordinary A closes its diagnosis and returns advice to W without
+risk notices. Ordinary A closes its diagnosis and returns advice to W without
 expanding its action set. For Final A, actual exhaustion requires a conclusion from existing originals
 without new H/W/E work. These thresholds remain advice,
 not hard quotas or new reservations.
@@ -1685,7 +1723,7 @@ exact identity checks and independent execution authorization still apply.
 Shared budget checks for new nodes remain unchanged. Author
 closeout token permits are also soft targets; their finite time limits remain
 enforced. Actual usage remains accounted without creating a new shared allowance.
-Protocol 33 accepts only soft node settings and final-A policy v1. Older protocols,
+Protocol 34 accepts only soft node settings and final-A policy v1. Protocol 33 and earlier protocols,
 hard settings and missing final-A policies are rejected without migration. A denied start
 advances the existing control journal to durable `FINAL` (`closeout_begin` mode
 `final`); it never reclassifies an ordinary A as final from the remaining balance.
@@ -1824,7 +1862,7 @@ surfaces, not arbitrary native reads or scientific correctness.
 ## Historical-task forks
 
 `fork_service.py` provides the shared CLI/UI preview and create path. A parent must
-use the supported current frozen protocol, be quiescent, and retain the exact selected
+use the supported current frozen protocol (Protocol 34), be quiescent, and retain the exact selected
 logical task N, its historical input cut and necessary control records. The latest A
 need not have returned `finish` or completed the research. Unsupported protocols,
 missing cuts and ambiguous or damaged control identities are refused. Unknown native,
@@ -1863,17 +1901,25 @@ permission. The original selected input cut still defines scientific visibility.
 Necessary job, seal, accepted, compiler, authority, history and recovery controls are
 copied into the child's existing private store. Original logical identities remain
 unchanged; inherited readers use those declared copies rather than requiring the
-parent's copied jobs/control files to survive. `originals.py` resolves scientific
+parent's copied jobs/control files to survive. Fork manifest v2 enforces
+`content_sha256` on all copied `host_proof` controls (excluding `settings.json`,
+`settings-identity.json`, and `native.jsonl`) via one shared rule without
+`host_proof_digest_version` or legacy digest-free manifests. `originals.py` resolves scientific
 entries through their declared origin, path, size and saved fingerprints at actual
 consumption. Scientific data, global/declaration inputs and node-produced outputs
-remain direct references to their actual originals; fork does not copy or hardlink
+remain direct references to their actual originals, and external read-only
+scientific inputs retain frozen file-identity bindings; fork does not copy or hardlink
 their bodies, freeze a new source cache or package inputs. Removing an original can
 make its dependent use unavailable. Manifest and selected-task metadata checks do
 not reopen unselected scientific bodies. Publication and recovery retain their
 original transaction and inode checks without retrying external execution.
 
 Native homes, credentials, model sessions, tools, solvers, licenses and the
-execution environment are not copied. Frozen model, permission and launcher declarations remain declarations;
+execution environment are not copied; fork closures/manifests and instance
+archives also exclude the exact host-private paths
+`host-runtime/submission-ledger.sqlite{,-wal,-shm}` and
+`host-runtime/.submission-staging` (never a wildcard such as `*.sqlite`, so
+scientific SQLite artifacts like `artifacts/results.sqlite` remain deliverable). Frozen model, permission and launcher declarations remain declarations;
 arbitrary unfrozen native reads are not portable. Declared external runtime/adapter
 read scopes, namespace mappings and delivery targets remain frozen; forking does
 not copy, recreate or expand them, and they must remain valid and available when
@@ -2116,7 +2162,10 @@ not introduce a durable route schema or a second journal. The controller's
 recovery cursor and step advancement consume accepted facts under the existing
 writer lock; they do not become another state authority. `guidance.py` owns
 instruction text for newly routed tasks. Retained task instructions remain
-originals and are never regenerated during recovery.
+originals and are never regenerated during recovery. Task handoff summaries,
+role contract prose, and `delivery_review_state` control facts
+(`resume_research_used`, `max_resume_research`, `rework_seconds`) are likewise
+frozen once at task creation and never recomputed on recovery.
 
 Missing billing retains known lower bounds and unknown coverage; it is not by
 itself an ordinary Worker fatal error. Optional metadata or observer failures

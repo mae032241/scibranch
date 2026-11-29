@@ -535,7 +535,7 @@ def test_native_observes_interrupt_arriving_after_bridge_shutdown_begins(tmp_pat
     c.write(root / 'host-started.json', budget.clock_stamp())
     budget.transition(root, 'advance', 'late interrupt fixture')
     job = c.build_job(root, 1, 'W', [])
-    assert job['worker_view_version'] == 1
+    assert job['handoff_protocol'] == c.CURRENT and 'worker_view_version' not in job
     anchor = budget.accept_node(root, job)
     record = execution.origin(root, 1)
     intent = dict(step=1, task_ref=c.record_ref(root / 'jobs/001.json'),

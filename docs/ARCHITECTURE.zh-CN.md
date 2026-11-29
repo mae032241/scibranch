@@ -114,11 +114,12 @@ resume 动作。原生续接、输出补填、执行唤醒与服务恢复分别�
 保留原任务、home/session、调用和消费。未知外部提交只能核对同一原调用，不能自动重发。
 fork 与删除按明确身份及静止门槛操作，不新增资格，也不恢复缺失科学正文。
 
-受支持的科学合同为 strategy 3 与 advisory scope 1；监督为 v4 或 `None`，
-启用的 fragment 使用 handoff v2，也可为 `None`。冻结 v4 必须含布尔
-`require_fresh_input`，新默认 `true`，可显式设 `false`。旧科学策略及缺必要标记的格式
-明确拒绝，不迁移。协议 33 和 worker／lineage／final-completion 的格式 version 1
-仍受支持。自动恢复新默认共用 8 次尝试、5–300 秒退避；显式原生 profile 和原任务已消费
+协议 34 是当前唯一支持的运行时格式，直接包含 strategy 3、advisory scope 1 与
+worker／lineage view 1 语义，不再在 settings／job 中单独保存这些子版本标记。
+`final_a_completion_policy` v1、监督 v4（或 `None`，冻结 v4 必须含布尔
+`require_fresh_input`，新默认 `true`，可显式设 `false`）以及启用的 fragment handoff v2
+（或 `None`）保持显式标记。协议 33 及更早版本、旧科学策略与缺必要标记的格式明确拒绝，
+不迁移。自动恢复新默认共用 8 次尝试、5–300 秒退避；显式原生 profile 和原任务已消费
 限制保持有效。准确配置字段及限制由配置参考维护。
 
 ## 实现与参考入口
@@ -132,6 +133,7 @@ fork 与删除按明确身份及静止门槛操作，不新增资格，也不恢
 | 原生生命周期与恢复 | `backends.py`、`native.py`、`execution.py`、`continuation.py`、`native_recovery.py` |
 | 科学合同与指导 | `contracts.py`、`semantic.py`、`guidance.py`、`instance_science.py` |
 | 调用、代码与执行权限 | `experiments.py`、`local_experiments.py`、`code_versions.py`、`execution_inputs.py`、`execution_authority.py` |
+| 宿主私有提交账本 | `submission_ledger.py`（`host-runtime/submission-ledger.sqlite` 与 `host-runtime/.submission-staging`） |
 | 资格与交付 | `qualification.py`、`formal_review.py`、`selection.py`、`delivery.py` |
 | 控制、生命周期及 UI | `control_operations.py`、`configuration_updates.py`、`user_guidance.py`、`fork_service.py`、`instance_delete.py`、`instance_ui.py`、`workspace_catalog.py` |
 

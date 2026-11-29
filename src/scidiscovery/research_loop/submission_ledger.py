@@ -695,6 +695,7 @@ class SubmissionLedger:
         response_code: int,
         response_json: str | dict[str, Any],
         call_id: str | None = None,
+        clear_call_id: bool = False,
         result_ref: dict[str, Any] | None = None,
         allow_recovery_transition: bool = False,
     ) -> dict[str, Any]:
@@ -714,6 +715,10 @@ class SubmissionLedger:
             response_json_str = response_json
             parsed_response = _req_json_dict(response_json_str, 'response_json')
         call_id = _validate_str(call_id, label='call_id', optional=True)
+        if type(clear_call_id) is not bool:
+            raise ValueError('clear_call_id must be a boolean')
+        if clear_call_id and call_id is not None:
+            raise ValueError('clear_call_id cannot be combined with a non-None call_id')
         result_ref_json, result_ref_obj = _serialize_result_ref(result_ref)
         if type(allow_recovery_transition) is not bool:
             raise ValueError('allow_recovery_transition must be a boolean')
@@ -729,7 +734,7 @@ class SubmissionLedger:
                     raise IntegrityError('Submission record cannot regress to dispatched')
                 if not allow_recovery_transition and state != existing_state:
                     raise IntegrityError(f'Submission record cannot transition from {existing_state} to {state}')
-            next_call_id = call_id if call_id is not None else parsed['call_id']
+            next_call_id = None if clear_call_id else (call_id if call_id is not None else parsed['call_id'])
             next_result_ref_json = result_ref_json if result_ref_json is not None else row['result_ref']
             next_result_ref = result_ref_obj if result_ref_json is not None else parsed['result_ref']
             now = time.time()

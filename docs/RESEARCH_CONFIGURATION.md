@@ -162,21 +162,25 @@ saving a configuration does not recover the clock or reset consumption.
 
 ### Current scientific policy / 当前科学策略
 
-Current instances use protocol 33, scientific strategy 3 and advisory scope 1.
-These are the only supported scientific behavior versions. Worker and lineage
-view 1, final-A completion policy 1 and selection policy 2 remain current format
-markers, not older scientific policies. Earlier protocols, strategies 1/2,
-unmarked scientific settings/jobs, supervision 1/2/3, frozen v4 missing its
-boolean freshness field, and fragment handoff 1 or a missing handoff marker are
-rejected before scientific interpretation or new effects. There is no migration,
+Current instances use protocol 34, which directly subsumes scientific strategy 3,
+advisory scope 1, and worker/lineage view 1 without separate
+`research_strategy_version`, `advisory_scope_version`, `worker_view_version`, or
+`lineage_projection_version` markers on settings or jobs. `final_a_completion_policy`
+v1 and `selection_policy` v2 remain explicit format markers (alongside supervision
+v4 and fragment handoff v2 when enabled). Protocol 33 and earlier, earlier
+scientific policy variants, supervision 1/2/3, frozen v4 missing its boolean
+freshness field, and fragment handoff 1 or a missing handoff marker are rejected
+before scientific interpretation or new effects. There is no migration,
 compatibility reader or supported manual settings-version edit. Configuration
 revisions, recovery and fork cannot upgrade retained originals.
 
-当前实例使用协议 33、科学策略 3 与 advisory scope 1，只支持这一科学行为。
-worker／lineage view 1、final-A completion policy 1 和 selection policy 2 仍是当前
-格式标记，不表示旧科学策略。旧协议、策略 1/2、缺科学职责标记的 settings/job、监督 1/2/3、
-冻结 v4 缺布尔 freshness 字段及 fragment handoff 1 或缺 handoff 标记的格式，在科学解释
-或新效果前拒绝。不兼容读取、不迁移、不手改版本；配置修订、恢复和 fork 不升级留存原件。
+当前实例使用协议 34，直接包含科学策略 3、advisory scope 1 与 worker／lineage view 1
+语义，settings 与 job 不再单独携带 `research_strategy_version`、`advisory_scope_version`、
+`worker_view_version` 或 `lineage_projection_version` 标记；`final_a_completion_policy` v1
+与 `selection_policy` v2 保持显式标记（启用时的监督 v4 与 fragment handoff v2 同样保持显式）。
+协议 33 及更早版本、旧科学策略、监督 1/2/3、冻结 v4 缺布尔 freshness 字段及 fragment handoff 1
+或缺 handoff 标记的格式，在科学解释或新效果前拒绝。不兼容读取、不迁移、不手改版本；
+配置修订、恢复和 fork 不升级留存原件。
 
 W starts research autonomously, may explore without a candidate or mature
 hypothesis, and declares exact mechanisms and batch questions through
@@ -432,7 +436,7 @@ next window. Handoff requires windows started above the maximum and fresh curren
 occupancy strictly above 70%, so max=1 allows 1 complete window plus 70% of the next,
 and max=2 allows 2 complete windows plus 70% of the next. Missing/stale occupancy
 adds no stop; compaction alone does not hand off. Only version 2 is supported; version 1 and a missing frozen marker are rejected. Handoff
-does not automatically request A. An explicit `handoff` also starts a new W; marked W's `extract` requests E evidence consultation, while `revise_h` and `review` request
+does not automatically request A. An explicit `handoff` also starts a new W; W's `extract` requests E evidence consultation, while `revise_h` and `review` request
 serial H and A consultation respectively. These H/A/E routes require a concrete
 nonblank `consultation_question` and return to a successor W job. Current jobs may retain the original native W session through the selected
 Backend capability and original/successor validation; unsupported or unavailable
@@ -459,7 +463,7 @@ occupancy guidance without additional role/breadth time or cumulative-token clos
 advice. Its finite retained values remain original-call recovery/accounting anchors;
 shared and per-experiment limits remain binding. Direct API `worker_fragment_policy=None` still disables ordinary
 fragments. Next-new-node configuration revisions preserve already accepted jobs.
-Protocol 29, 30, 31 and 32 instances require their matching old runtime; the current runtime
+Protocol 29–33 instances require their matching old runtime; the current runtime
 rejects them without migration or settings edits.
 
 新标准单命令 Codex 及受支持 Pi 默认 `policies.worker_context_windows = 1`，仅接受整数 1 或 2，
@@ -469,7 +473,7 @@ rejects them without migration or settings edits.
 达到 90% 只提醒收口，压缩后继续工作；已启动窗口数超过冻结额度且当前新鲜占用严格大于 70%
 才交新 W，不自动 A。因此 max=1 为一个完整窗加下个窗 70%，max=2 为两个完整窗加下个窗 70%。
 缺失或过期占比不新增停止条件，压缩本身不交接。仅支持版本 2；版本 1 或缺冻结标记时拒绝。显式 `handoff` 同样交新 W；`revise_h`
-和 `review` 分别请求串行 H/A 咨询，有职责标记的 W 还可用 `extract` 咨询 E，三条路线均须具体非空 `consultation_question`，结束后交后继 W 任务；当前任务可通过统一 `Backend` 校验后续接原生 W 会话，不支持或原连续性不可用时明确新上下文，未确认续接不当成功，也不重放未知提交。Pi 当前不支持 `consultation_resume`，H/A/E 咨询返回明确使用 `new_context`；同一逻辑任务 fragment／补填／唤醒仍可按各自门槛追加原 Pi session。W 用 `decision` 请求提交前 Final A。
+和 `review` 分别请求串行 H/A 咨询，W 还可用 `extract` 咨询 E，三条路线均须具体非空 `consultation_question`，结束后交后继 W 任务；当前任务可通过统一 `Backend` 校验后续接原生 W 会话，不支持或原连续性不可用时明确新上下文，未确认续接不当成功，也不重放未知提交。Pi 当前不支持 `consultation_resume`，H/A/E 咨询返回明确使用 `new_context`；同一逻辑任务 fragment／补填／唤醒仍可按各自门槛追加原 Pi session。W 用 `decision` 请求提交前 Final A。
 咨询不消费正式 A 周期，不改变主线、推荐或资格；正式独审保持精确 subject 和中性输入。
 
 `policies.worker_context` 仍选择 `same_session` 或 `new_context`。同 session 续接保留
@@ -480,7 +484,7 @@ rejects them without migration or settings edits.
 沿用既有 owner，原调用仍可 query/collect/核对。新 W 不重置全局活动时间、token、步骤、执行消费、
 权限或未知量；普通 W 只接收上下文占用提醒，不再接收 role/breadth 时间或累计 token
 收口建议。有限旧值保留为原调用恢复／计量锚点，真实共享和单实验限制继续有效。直接 API `worker_fragment_policy=None` 仍可禁用；下一新节点配置修订保留已接受
-任务。协议 29、30、31、32 实例保留匹配旧 runtime；新版拒绝读取，不迁移、不手改版本。
+任务。协议 29–33 实例保留匹配旧 runtime；新版拒绝读取，不迁移、不手改版本。
 
 Ordinary research declares or revises mechanisms through `--research JSON_FILE`
 within the current W session. Bounded delivery correction keeps only its frozen
@@ -1424,7 +1428,7 @@ remaining. Applicable logical nodes receive one token-risk and one time-risk not
 across resumes, at most two risk notices. Token advice
 does not suppress later time advice. Notices arrive
 at the next supported local tool boundary without interrupting the current request.
-For marked ordinary A, notices close only the diagnosis and return advice to W;
+For ordinary A, notices close only the diagnosis and return advice to W;
 they do not widen its action set. Final A concludes from existing originals when shared allowance is exhausted,
 with no new H/W/E research. These are advisory thresholds, not new
 quotas, reservations, authorization or defaults. Missing billing coverage alone

@@ -23,7 +23,7 @@ from scidiscovery.research_loop import experiments as e
 from scidiscovery.research_loop import contracts as c
 
 from .project_packager import (ExecutionPackage, NativeExecutionPackage, NativeResolvedProjectInput,
-    TCADRuntimeManifest, validate_execution_package_json)
+    PackagerError, TCADRuntimeManifest, validate_execution_package_json)
 from .native_implementation import TCADCompilationConfig, TCADImplementation, compile_native_implementation
 from .execution_control import SolverCapabilitySnapshot, TCADJobSpec
 from .runtime_plugin import TCADRuntimeConfig, build_adapter
@@ -209,6 +209,27 @@ class TCADManagedExecution:
             raise ValueError('Exact TCAD call identity required')
         return self.records.root / 'tcad-prepared' / call
 
+    def _validate_payload(self, payload):
+        _verify_descriptor(payload, self.operation_context)
+        if self.config.get('transport') == 'socket':
+            raise e.UnsupportedExecution('TCAD socket cannot first-write new scientific outputs into the exact Node call directory; preparation and submission are unsupported')
+        raw = Path(payload.local_path).read_bytes(); profile = _package_profile(raw)
+        reviewed = validate_execution_package_json(raw, preparation_profile=profile)
+        metadata, opener = self.input_metadata, self.open_input
+        if isinstance(reviewed, NativeExecutionPackage):
+            if self.implementation_inputs is None:
+                raise e.UnsupportedExecution('Exact native compiler/input originals are unavailable')
+            metadata, opener = self.implementation_inputs.for_payload(payload, reviewed.resolved_inputs)
+        if reviewed.resolved_inputs and (metadata is None or opener is None):
+            raise e.UnsupportedExecution('Exact frozen TCAD input originals are unavailable; no authority request or reservation created')
+        return profile, reviewed, metadata, opener
+
+    def validate_payload(self, payload):
+        try:
+            return self._validate_payload(payload)
+        except PackagerError as error:
+            raise ValueError(str(error)) from error
+
     @e.record_effect
     def prepare(self, payload, *, preparation_profile, exchange_directory):
         self._original_interface()
@@ -224,17 +245,7 @@ class TCADManagedExecution:
                 if key!='file_stat'})
             self._preparation(prepared)
             return prepared
-        if self.config.get('transport')=='socket':
-            raise e.UnsupportedExecution('TCAD socket cannot first-write new scientific outputs into the exact Node call directory; preparation and submission are unsupported')
-        raw = Path(payload.local_path).read_bytes(); profile = _package_profile(raw)
-        reviewed = validate_execution_package_json(raw, preparation_profile=profile)
-        metadata, opener = self.input_metadata, self.open_input
-        if isinstance(reviewed, NativeExecutionPackage):
-            if self.implementation_inputs is None:
-                raise e.UnsupportedExecution('Exact native compiler/input originals are unavailable')
-            metadata, opener = self.implementation_inputs.for_payload(payload, reviewed.resolved_inputs)
-        if reviewed.resolved_inputs and (metadata is None or opener is None):
-            raise e.UnsupportedExecution('Exact frozen TCAD input originals are unavailable; no authority request or reservation created')
+        profile, _reviewed, metadata, opener = self._validate_payload(payload)
         # No capability/policy RPC or transport prepare is permitted before this gate.
         permit = self._check('prepare', payload.name, payload)
         stage = _directory(self._stage(payload.name))

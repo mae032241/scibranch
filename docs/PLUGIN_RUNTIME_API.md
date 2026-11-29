@@ -69,8 +69,15 @@ turn a missing gate into permission; startup/configuration success is not admiss
 
 ## Execution and recovery
 
-`ManagedExecutionInterface` defines preparation, submission, original submission
-lookup, status, cancellation, collection and retained result projections.
+`ManagedExecutionInterface` defines request validation, preparation, submission,
+original submission lookup, status, cancellation, collection and retained result
+projections. `MANAGED_METHODS` requires
+`validate_request(*, parent=None, new=False, change=None, command_options=None, frozen_code=False, project=None)`
+alongside the other managed lifecycle methods; plugin loading enforces every
+required method and reports any missing method explicitly. Host preflight calls
+`validate_request(...)` once and passes the resulting `preflight` object directly
+to `acceptance_metadata(payload, *, parent=None, new=False, change=None, preflight=None)`
+for single-pass validation without recomputing preflight checks.
 `LifecycleCapabilities` explicitly declares query, cancel, collect, same-original
 resume, lookup and atomic-admission support. Missing declarations grant no operation.
 Unsupported lifecycle operations must fail before transport work.
@@ -153,7 +160,7 @@ Fresh accepted terminal `run`/`collect` feedback may include an optional
 a bounded UTF-8 prefix before freezing, while compact views select rows and show
 revision/coverage labels from passed values without reopening original files.
 
-Protocol 33 keeps W as the research main line. `continue` resumes the same W;
+Protocol 34 keeps W as the research main line. `continue` resumes the same W;
 `handoff` seals and starts a new W, `revise_h` and `review` request serial H/A
 consultation returning to a new W, and `decision` requests an ordinary A assessment.
 These are jobs under the existing single writer, not nested same-thread calls.
@@ -213,7 +220,7 @@ continue existing work without inventing a new decision request. The public rese
 view exposes the shared counts and due reasons. Only A decides scientific finalization
 or delivery; adapters execute its exact authorized choice and report actual outcomes.
 Formal independent review retains its neutral exact-subject contract. Protocols
-29–32 require their matching old runtime; current readers reject them without
+29–33 require their matching old runtime; current readers reject them without
 migration. No adapter capability, permission or lifecycle operation is inferred
 from consultation or context renewal.
 
@@ -231,7 +238,7 @@ Python module implementing selective native Skill loading and the final scientif
 read-only namespace. The generic loader
 resolves a unique declaration through the existing execution entry points and
 freezes provider/interface/module identity in `native_capabilities.native_launcher_contract`,
-including when no Skills are selected. Protocol 33 keeps this registered launcher
+including when no Skills are selected. Protocol 34 keeps this registered launcher
 on the host for preparation and its original submission service; its final scientific
 launch must apply the shared-input read-only mounts after all writable mappings.
 Other launcher argv retain the generic final-process protection. This declares native loading capability;

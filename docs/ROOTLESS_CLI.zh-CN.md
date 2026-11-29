@@ -63,7 +63,7 @@ scid web stop --state-dir /absolute/web-state
 每个工作区显示已登记实例，并在实例列表刷新时自动发现该工作区内的普通实例与 Harbor 实例。
 发现只检查工作区直接子目录和固定的实例布局，不递归遍历目录树、不跟随符号链接；达到发现上限时页面明确提示列表不完整。
 默认工作区初始化和实例发现均不创建科研实例、不启动模型或计算。新实例仍须明确目标、原件、权限、预算与配置。
-当前只接受协议 **33**，旧格式不支持且不迁移。
+当前只接受协议 **34**，协议 33 及更早版本不支持且不迁移。
 
 Web 与科研控制器、原生会话及计算进程分离；关闭页面或执行 `scid web stop` 后，
 独立研究 runner 仍可继续。暂停或中断研究须使用该实例的显式控制。
@@ -130,9 +130,10 @@ outputs = ["out"]
 
 可重复传入 `--user-update /path/to/statement.md`，将用户补充和原始目标一起冻结。
 运行中可通过下述 guidance 命令追加面向未来任务的用户方向；已冻结输入不改写。Codex 默认 `gpt-6.1-sol`、`high`、`default` 服务档位。
-预算示例不保证完成一轮。新准备默认冻结 `research_strategy_version=3`，从 W 开始，
+预算示例不保证完成一轮。协议 34 实例从 W 开始（直接包含 strategy 3 与 advisory scope 1 语义，
+不再在 settings/job 中单独冻结 `research_strategy_version` 或 `advisory_scope_version` 标记），
 允许在同一 session 初探、声明机制并运行批次；H/A 按具体科学问题参与咨询，提交前须 Final A。
-只支持 strategy 3 与 advisory scope 1；旧策略或缺科学职责标记的实例明确拒绝，不在继续运行时升级。
+协议 33 及更早版本与旧科学策略的实例明确拒绝，不在继续运行时升级。
 TOML 的 `[budget]` 可将 `max_tokens`、`max_seconds` 分别显式写为 `"unlimited"`，表示该全局维度没有上限；
 冻结设置和预算状态用 JSON `null` 保留此含义，配置查看和编辑仍输出 `"unlimited"`，不能省略必填字段。
 `max_steps` 仍须为有限正整数；任一全局维度无限时，须显式提供 H/W/A/E 全角色的有限 `budget.node_targets`。
@@ -405,7 +406,7 @@ exp run --script code/train.py --declare baseline --question "基线误差是多
 
 `exp memo --kind negative --text "粗网格上未收敛" --applicability "粗网格" --ref <输出路径>` 可记录阶段结论。一次调用有多个产物时可用 `--ref C001/artifacts/metrics.json` 指定其中一个。在当前 W 步，可直接复制回执中带该步号的完整候选引用来绑定准确文件。封存会逐条核对备忘的证据；引用失效时，诊断指出对应线索，其余有效线索仍进入后继节点。省略 `research_memory` 或设为 null 时，本步备忘增量更新既有记忆；显式提交的 JSON 仍按完整快照处理。若当前 Docker 执行器支持文件导入，`exp fetch --source /app/solver.py --to code/solver.py` 可把容器文件导入当前任务的 `code/` 或 `work/imports/` 下的空闲路径。同一 W 步切换 attempt 后，可用 `exp resume --submission-ref S001` 按提交号找回已确认的候选登记、备忘、导入、机制声明或编译回执。回执核对原件，恢复不会再次执行命令。已完成导入的回执记录当时的文件身份；随后编辑工作副本仍能查回这份回执。
 
-新默认研究由 W 组织问题、设计、实现并依据观察调整。H 回答 W 的具体问题，提供替代机制、表示及廉价区分办法；有职责标记的普通 A 诊断有证据的局部锁定、忽略反证、目标偏移或严重逻辑缺陷，也可说明无实质问题；诊断建议交回 W，不认可或确认当前方向。Final A 独立评价关键交付主张、复现和限制。
+新默认研究由 W 组织问题、设计、实现并依据观察调整。H 回答 W 的具体问题，提供替代机制、表示及廉价区分办法；普通 A 诊断有证据的局部锁定、忽略反证、目标偏移或严重逻辑缺陷，也可说明无实质问题；诊断建议交回 W，不认可或确认当前方向。Final A 独立评价关键交付主张、复现和限制。
 
 新准备仅在 Backend 支持时默认允许 W 的原生子代理，其他角色不默认开启；原生 Pi 不支持，不强补。角色 `[agent.roles.W] subagents = false` 可明确关闭，显式角色 bool 优先于 `[permissions] subagents`，否则沿全局显式值，再按能力决定默认。实际 job/intent 独立冻结 `native_subagents`，模型 profile 不混入 bool，导出保留角色选择，旧任务缺字段保持原权限。能力不支持的显式启用会拒绝，不伪造可用性。Pi configured 的 subagents=false 不请求 Backend 委派，但扩展自身的子调用／进程行为仍未知。支持且允许时，简单证据提取、独立小脚本优先交原生子代理；不支持或禁用时 W 自己做小任务，不额外交接；只有规模大或复杂证据才由 W 自主考虑 E。主线程可准确续接，但子代理作者和 token 未获完整覆盖；已报告用量保留下界及未知，不补零或授独审资格。
 
@@ -536,12 +537,12 @@ BOOTTIME 或 elapsed 的 Unix 时间口径本地维护共享时间截止，仍�
 原 native 存活或进程身份未核清、原受管调用 running/unknown 时不启动替代 agent；沿既有
 原调用入口核对，不重 submit 未知执行，不退款或清零预算。配置保存仍只影响后续新节点，
 不修改正在恢复任务的原策略。上述自动恢复策略本身不改变科学输出合同或通用科学预算
-时钟；协议 33 的 W 主导研究与有界 A 评估合同见下文“文件与职责”。实际平台恢复资格
+时钟；协议 34 的 W 主导研究与有界 A 评估合同见下文“文件与职责”。实际平台恢复资格
 须另有准确原生证据，不能由源码检查推断。
 
 ## 从历史任务创建分支
 
-`fork-preview` 与 `fork-create` 接受严格静止、冻结协议 33 的明确父实例，以及精确逻辑步骤 N；
+`fork-preview` 与 `fork-create` 接受严格静止、冻结协议 34 的明确父实例，以及精确逻辑步骤 N；
 不要求最近 A 已返回 `finish` 或研究已完成。新分支从 N 首次冻结科学输入在新 session 重跑，
 N 输出和后缀不作为输入继承，不能选择任意 attempt 断点。普通、FINAL、正式审查、工程修复
 及已有 continuation 的任务边界见[架构中的分支语义](RESEARCH_LOOP_CONTRACTS.zh-CN.md#历史任务分支)。
@@ -867,7 +868,7 @@ cold 包，也不从当前草稿或另一 run 猜造历史科学原件。
 
 ## 受管本地实验
 
-协议 33 的普通原生 Worker 同样需要实际可用的 Linux `bwrap` 只读挂载能力，以保护共享输入、
+协议 34 的普通原生 Worker 同样需要实际可用的 Linux `bwrap` 只读挂载能力，以保护共享输入、
 选定 Skill 与动态 collect/wake 目录。自定义 launcher 也须保护；准确注册的模块启动器
 在宿主准备后，于最终科学进程施加同一挂载。其 provider/module 身份无论是否选择 Skill
 均冻结；普通包装脚本不能据名字豁免。不能挂载时明确拒绝启动，
@@ -996,7 +997,7 @@ candidate，缺口项 mechanism_ref；reason 为可选科学说明。候选沿�
 
 H/W/A 的统一职责由[架构的责任与数据流](ARCHITECTURE.zh-CN.md#责任与数据流)维护：W 主导持续研究和候选选择；H 提供可修订的初始解释与按需机制咨询；A 只关注能改变核心科学结论、研究判断或交付判断的问题，不承担格式、文件一致性、接口和常规数值核对。
 
-`revise_h`／`review` 请求 H/A 咨询，有职责标记的 W 还可用 `extract` 咨询 E，均须具体 `consultation_question`；`decision` 请求提交前 Final A。v3 新机制可在当前 W 声明，无需 `handoff`；主动交接或上下文边界才交新 W，不自动交 A。A 的评估任务保留 W 的原问题；显式请求评估本身不等于 W 工作未完成。真实 missing/blocked/unknown 原因仍保留。
+`revise_h`／`review` 请求 H/A 咨询，W 还可用 `extract` 咨询 E，均须具体 `consultation_question`；`decision` 请求提交前 Final A。v3 新机制可在当前 W 声明，无需 `handoff`；主动交接或上下文边界才交新 W，不自动交 A。A 的评估任务保留 W 的原问题；显式请求评估本身不等于 W 工作未完成。真实 missing/blocked/unknown 原因仍保留。
 
 普通 A 只用有效 `scientific_result`、`continue_w` 与 `decision_request:null` 返回诊断建议。
 冗余 `supervision_result` 可省略，控制不补写原回答；显式冲突标记或非法路线仍走同原任务的有限补填。
@@ -1007,10 +1008,10 @@ H/W/A 的统一职责由[架构的责任与数据流](ARCHITECTURE.zh-CN.md#责�
 [研究配置](RESEARCH_CONFIGURATION.md#automatic-supervision--自动监督)，准确监督合同见
 [研究循环合同](RESEARCH_LOOP_CONTRACTS.zh-CN.md#自动诊断监督)。调用投入不等于科学轮次或停滞判决。
 
-A 不再通过 `search_review`、`portfolio_review` 或 `final_coverage` 改变 W/H 的 focus、分配、机制状态、额外机会或研究待办。这些作者原文仍可阅读，但不要求例行全盘比较、逐项覆盖或字段补齐。原候选身份、独立评审、资格、权限和交付回执检查不变。当前协议 33 拒绝早期实例解释和迁移。
+A 不再通过 `search_review`、`portfolio_review` 或 `final_coverage` 改变 W/H 的 focus、分配、机制状态、额外机会或研究待办。这些作者原文仍可阅读，但不要求例行全盘比较、逐项覆盖或字段补齐。原候选身份、独立评审、资格、权限和交付回执检查不变。当前协议 34 拒绝协议 33 及更早实例解释和迁移。
 
 广度预算依据普通探索可用量；需要核对当前余额或提醒时可读 `work/budget-status.json`；当前 protected FINAL 模式按 provider 已报告消费计算 token 余额，未知账单继续列为未知，不估算扣费，也不扣旧收口预留。旧预算内收口格式不受支持。真实执行未知仍须先按原调用核对。初始调用机会不预留实际资源，首次昂贵调用仍可能耗尽余额；使用已有执行配置 `max_seconds` 和 W 阶段时间/token 目标约束，控制不自动分配广度比例或强制科学机制数。
-初始/额外机会是历史活动与规划参考，不是后续调用的总额度。H 提供可修订假说；W 主导方向、机制、实验设计和适应性探索；有职责标记的普通 A 给出诊断供 W 自主响应。原任务约束、明确次数限制和真实执行准入继续适用。
+初始/额外机会是历史活动与规划参考，不是后续调用的总额度。H 提供可修订假说；W 主导方向、机制、实验设计和适应性探索；普通 A 给出诊断供 W 自主响应。原任务约束、明确次数限制和真实执行准入继续适用。
 H/W 只重写需要变更的 commitment；遗漏保留原承诺，A 意见保留为科学原文。修订同一 `existing_ref`
 后仍可 repair 旧 W 的精确观测：稳定机制 ref 与当前 H/W 声明与授权分开绑定，旧 W/call/accepted/
 terminal 仍以原 H/W 机制来源 seal 校验。来源须为精确直接 W，或通过已有 `implementation_selection` 选定的
@@ -1018,7 +1019,7 @@ terminal 仍以原 H/W 机制来源 seal 校验。来源须为精确直接 W，�
 归档的共用物理路径也不能证明逻辑输入身份，此类输出不能用于 repair 来源消歧。已知进程成功
 也可能需科学修复；unknown、来源模糊、原件缺失/改变及 repair 次数不足仍拒绝。结构性来源问题
 在作者回执提前诊断，Worker 仅见科学 ref、原 W/call 与当前授权步骤，不见私有控制绑定或路径。
-旧筛选资格不继承，原投入不退款。无职责标记的旧 A 可通过 `continue_w` 提出具体证据问题及改变判断的条件，按原冻结 focus 合同返回 W；有标记普通 A 只返回诊断建议，W 不受保留前一局部焦点的要求约束；无需为接续重述 H，各 stage 原消费与总额度继续累计。
+旧筛选资格不继承，原投入不退款。普通 A 只返回诊断建议，W 不受保留前一局部焦点的要求约束；无需为接续重述 H，各 stage 原消费与总额度继续累计。
 
 普通回答只必填 summary、scientific_result、limitations，H/A 另填 next_action、route_reason，
 W 另填 stage_intent。条件广度内容按上文最小合同，其他科学内容开放，额外说明不套嵌套校验。
@@ -1083,15 +1084,15 @@ W 的 null 仅保留其原先明确选择的旧输入，不表示转交所有收
 
 ## 路由与暂停
 
-新 strategy 3 准备在 settings/job 冻结 `advisory_scope_version=1`，职责标记与监督触发设置独立。W 拥有日常研究策略、方法、模型、深度、折分、bagging、搜索扩展及先后顺序。H 提供可修订解释，E 提供有界证据，W 自主决定何时以及如何咨询它们。咨询及普通换 W 不重置身份、预算、已消费调用或未知状态。
+协议 34 直接包含 strategy 3 与 advisory scope 1 语义，不再在 settings/job 单独冻结 `research_strategy_version` 或 `advisory_scope_version` 标记；诊断职责范围与监督触发设置独立。W 拥有日常研究策略、方法、模型、深度、折分、bagging、搜索扩展及先后顺序。H 提供可修订解释，E 提供有界证据，W 自主决定何时以及如何咨询它们。咨询及普通换 W 不重置身份、预算、已消费调用或未知状态。
 
-有标记的普通 A 只诊断有证据的局部锁定、忽略反证、目标偏移或严重逻辑缺陷，将具体发现、依据及可考虑的 H/E 建议写入 `scientific_result`。调用数、低分和预算点只提供检查机会，本身不能证明陷入局部。无实质问题就不增加约束；普通 A 只返回 `continue_w`、`decision_request:null`。冗余 `supervision_result` 可省略，控制不补写原回答；显式冲突标记仍拒绝。诊断建议不认可或确认当前科学方向。后继 W 的主任务不粘贴 A 的 `route_reason`，不强制保留前一局部焦点，由 W 据证据继续研究。
+普通 A 只诊断有证据的局部锁定、忽略反证、目标偏移或严重逻辑缺陷，将具体发现、依据及可考虑的 H/E 建议写入 `scientific_result`。调用数、低分和预算点只提供检查机会，本身不能证明陷入局部。无实质问题就不增加约束；普通 A 只返回 `continue_w`、`decision_request:null`。冗余 `supervision_result` 可省略，控制不补写原回答；显式冲突标记仍拒绝。诊断建议不认可或确认当前科学方向。后继 W 的主任务不粘贴 A 的 `route_reason`，不强制保留前一局部焦点，由 W 据证据继续研究。
 
 W 的 `stage_intent` 为 `continue / handoff / revise_h / review / extract / decision`：依次续接同一逻辑 W、主动交新 W、咨询 H、咨询 A、咨询 E、请求提交前 Final A。H/A/E 咨询须给出具体 `consultation_question`，按准确请求 W、证据与材料冻结串行 `purpose=worker_consultation` job；H/E 答复直接返回 W，不需 A 先选择策略。E 的 `extract` 是科学证据帮助，准确原件定位、复制、封装和交付仍由控制及适配器负责。
 
 自动反思与 W→A 咨询合并时，保留原咨询目的和 W 返回绑定，自动费用只计一次。W→H/E 咨询优先；答复后给当前 W 既有调用/消费阈值内的有用实时工作间隔，再处理旧 pending A，不把未审查范围虚报为已覆盖。网页区分“诊断建议返回 W”“E 证据咨询”和提交前 Final A，保留自动原因与已知消费，不展示私有绑定、原生会话或原始 `budget_scope`。
 
-Final A、正式独审、工程维修各自保留独立权限。W 的 `decision` 请求提交前 Final A；只有准确最终评估的显式 `deliver` 才按原资格和执行门槛授权候选交付，`finish` 不授权交付，二者都不自动声称原目标完成。节点目标和风险提醒不扩大普通 A 权限；真实共享预算耗尽时仍沿既有 protected final-only 收口，不新开 H/W/E。旧策略或缺职责标记的 settings/jobs 拒绝读取，不由恢复、配置修订或 fork 重新解释。
+Final A、正式独审、工程维修各自保留独立权限。W 的 `decision` 请求提交前 Final A；只有准确最终评估的显式 `deliver` 才按原资格和执行门槛授权候选交付，`finish` 不授权交付，二者都不自动声称原目标完成。节点目标和风险提醒不扩大普通 A 权限；真实共享预算耗尽时仍沿既有 protected final-only 收口，不新开 H/W/E。协议 33 及更早版本与旧策略的 settings/jobs 拒绝读取，不由恢复、配置修订或 fork 重新解释。
 
 复用现有报告与索引中的准确局部观察、反证、未决问题、完整流程和脚本，先读结论，再按会改变判断的缺口读取完整原件。新出现或冲突的执行事实须回到原调用核对，父报告主张不授科学资格。可复用诊断、源码和 helper 通过现有声明输出保留，受管原件直接引用；旧工作区绝对路径别名不是当前输入定位符，材料缺失须保留限制，不新增重复实验或封存门槛。
 
@@ -1193,7 +1194,7 @@ JSON 必须恰有 `H/W/A/E` 四个对象，每个对象恰有正整数 `max_obse
 和正有限数 `max_seconds`。显式文件须为每个角色给齐两项目标；标准 Codex 与受支持 Pi 的
 公共准备默认在未提供节点目标且全局预算有限时，引用原全局上限冻结四角色有限目标。
 应保留参数所依据的已观察成本或试用假设；历史最大完成事件不是下一次请求的成本保证。
-当前协议 33 的 `--node-budget-mode` 仅接受 `soft`；API prepare 同样拒绝 hard。旧协议实例不受支持，不提供兼容读取或迁移。
+当前协议 34 的 `--node-budget-mode` 仅接受 `soft`；API prepare 同样拒绝 hard。协议 33 及更早实例不受支持，不提供兼容读取或迁移。
 
 H/W/A/E 单节点 token 目标统一为软上限，W 的 token/time 目标分别取该策略与原 search policy 的较小值。
 TOML 对应 `budget.node_targets.W.max_seconds` 与 `budget.breadth.max_w_seconds`，
@@ -1203,7 +1204,7 @@ TOML 对应 `budget.node_targets.W.max_seconds` 与 `budget.breadth.max_w_second
 调整阶段目标或指导文字不延长总预算。已有实例沿下一新节点配置修订流程应用修改，
 单独编辑新建 TOML 不改变当前 W。
 启动前核对共享余额与原节点锚点，不预付整个节点 token 额度。运行中的节点达到 input+output
-目标时提示收口；采用上下文窗口策略的普通 W 不因时间或累计 token 建议目标强制转 A。新准备在配置 `max_context_windows` 时另冻结 `worker_fragment_policy.context_handoff_version=2`（公开声明 `policies.worker_context_handoff_version=2`），独立于 A 职责标记。已启动窗口数为一个初始窗口加已接受完成压缩次数。最后一个允许完整使用的窗口占用达到 90% 时只提醒收口；自动压缩后继续工作，只有已启动窗口数超过冻结额度且当前有效窗口占用严格大于 70% 时才要求交新 W，不自动 A。max=1 表示一个完整窗口加压缩后窗口的 70% 空间，max=2 表示两个完整窗口加下个压缩窗口的 70%。压缩事件或计数本身不直接交接，缺失或过期占比保持未知、不新增停止条件。仅支持 handoff 版本 2；版本 1 或缺冻结标记时拒绝。同 session 续接保留计数，已接受的压缩事件去重。原上下文准入暂停新调用；原调用的查询、收集、等待和结果消费仍允许，不重放或强杀在途工作。未启用 fragment 时不施加此窗口规则。这些机制不检测过拟合或科学停滞。原节点可以完成并封存原结果；cached input 已包含
+目标时提示收口；采用上下文窗口策略的普通 W 不因时间或累计 token 建议目标强制转 A。新准备在配置 `max_context_windows` 时显式冻结 `worker_fragment_policy.context_handoff_version=2`（公开声明 `policies.worker_context_handoff_version=2`）。已启动窗口数为一个初始窗口加已接受完成压缩次数。最后一个允许完整使用的窗口占用达到 90% 时只提醒收口；自动压缩后继续工作，只有已启动窗口数超过冻结额度且当前有效窗口占用严格大于 70% 时才要求交新 W，不自动 A。max=1 表示一个完整窗口加压缩后窗口的 70% 空间，max=2 表示两个完整窗口加下个压缩窗口的 70%。压缩事件或计数本身不直接交接，缺失或过期占比保持未知、不新增停止条件。仅支持 handoff 版本 2；版本 1 或缺冻结标记时拒绝。同 session 续接保留计数，已接受的压缩事件去重。原上下文准入暂停新调用；原调用的查询、收集、等待和结果消费仍允许，不重放或强杀在途工作。未启用 fragment 时不施加此窗口规则。这些机制不检测过拟合或科学停滞。原节点可以完成并封存原结果；cached input 已包含
 在 input 内，不重复累加。实际消费完整记账，不增加或退还共享额度。单次真实执行、FINAL A
 和 author closeout 的有限时长、清理及权限限制仍有效。
 
@@ -1336,7 +1337,7 @@ W `decision` 请求提交前 Final A，普通 A 不授权提交。Final A 可接
 A 区分任务请求的当前估计、材料完整性与经验证的科学达标；交付不保证质量目标已经达成，
 原任务显式硬要求和资格准入仍有效，剩余预算不强制继续研究。
 耗尽时只从留存原件作 protected final-only 报告，不新开普通研究或补正。
-仅支持 strategy 3／advisory scope 1，配置更新、续接或 fork 不使旧策略或缺标记格式可用。
+仅支持协议 34（直接包含 strategy 3／advisory scope 1 语义），配置更新、续接或 fork 不使旧协议或旧策略格式可用。
 
 候选选择、原件和资格按各自冻结目录核对；失败或缺少资格保留未决状态，不自动改选或冒充授权。预算阻断先保留原待执行路线，显式增额并通过准入后可恢复。角色份额按当前账本有效总 token 授权计算；增额不抹去此前消费。当前格式要求最终 A 完成策略 v1，不预扣旧式收口预留。
 
@@ -1346,7 +1347,7 @@ A 区分任务请求的当前估计、材料完整性与经验证的科学达标
 收口先冻结完整候选目录，`science-task.json` 给出目录文件；启用分类提名时默认只预览 W 提名并注明其余数量，完整目录保留全部精确候选 ID 和来源节点，不按紧凑摘要容量截断。控制层仅为 A 明确选择的操作解析并冻结原件；候选目录本身不启动 smoke、审计或自动排除候选。可用性与审计资格分别展示；精确原件的审计结果、工件匹配和适用范围沿历史传递，不额外制造未知泄漏待办。A 选择不等于审计通过。原生 `exp submit` 保留公共命令，但只使用 run 声明的路径，不解析历史跨节点原件；受管 wrapper 的 submit/help 会提示历史交付使用 A `deliver`，不会阻断或改写命令。
 显式 `selection_policy` 版本 2 仅含 `{"version":2}`，冻结全部候选事实目录，由精确 Final/closeout A 按其权限负责比较。真实 audit/deliver 的 `candidate_recommendation` 必须命名目录中的精确可用候选（或绑定到同一已登记成果的实现引用）；普通科学建议的坏引用保留原文并诊断，不能成为执行选择。`candidate_comparison` 是可选科学说明，不以 `keep`、非空 `rationale`、`key_risk` 或 `evidence_steps` 格式决定提交准入；A 在 `scientific_result` 说明选择与证据。null 不授权交付。旧 `shortlist_k`、`evaluation_key`、`smoke_seconds` 配置拒绝接受。交付策略要求的公开审计必须完整通过才能更新实际提交；失败、跳过或未知不能冒充审计通过。未提供可选 audit/smoke 能力保持中性，不绕过已冻结的必需审计策略。普通研究中的审计、作者补填与精确工程修复按当前冻结策略及准入执行。FINAL 只接受一个最终 A，并消费其明确的现有候选选择，不追加科学角色或实验。A 必须逐项对照原目标和授权范围，区分直接测量、推断与假设、目标指标与代理及敏感性检查；按同一目标准则解释相关候选、冲突证据、不确定性和缺失输入。预算耗尽、finish、审计资格与交付均不证明未测量的目标已经完成。正常审计往返及提交前完整审计明确拒绝后的改选只消耗原总预算，不消耗错误补正次数。完整审计拒绝的同一候选工件不能再次提交；工程故障、未运行和未分类回执不冒充科学拒绝。未知操作绝不改选或重放。
 未知提交始终只核对同一原操作，绝不重复提交；FINAL 的一次同操作确认不受共享余额否决。
-Final A 在 scientific_result 说明候选准则、修订、证据及代价，selection_explanation 可选；有标记普通 A 的该可选原文不建立准则修订，UI 不把它显示为“准则已修订”。
+Final A 在 scientific_result 说明候选准则、修订、证据及代价，selection_explanation 可选；普通 A 的该可选原文不建立准则修订，UI 不把它显示为“准则已修订”。
 不再有独立嵌套补填门槛。准确候选身份、原件、审计资格与交付权限仍必须核对。
 缺真正必填内容时，输出补正保留同一任务、累计用量和 FINAL 完成保护。
 
@@ -1366,7 +1367,7 @@ scid-research closeout --root /绝对路径/实例 --export-only
 `exported_unsubmitted`、`closeout_unresolved`、`delivery_failed`、`delivery_unknown` 分别保留未提交、
 未决、失败和未知，不等同科研任务完成。FINAL 不以共享余额不足拒绝最终 A，实际未提交仍给明确原因，不伪装成操作者 export_only。暂时来源准备失败返回 `closeout_preparation_unavailable`，保留失败原件，重复 `run/closeout` 可在原预算内重试准备并复用已封存 A；它不固化为操作者 `export_only`。清理未知继续阻止任何新执行。`status` 由相同原件重建状态和最新收口 A 推荐；此前实际提交观察与当前确认结果仍分开。真实科学效果须另行验收。
 
-当前协议为 **33**，要求 worker/lineage view 1、soft 节点设置及最终 A 策略 v1。旧格式在解释任务前拒绝，不提供兼容读取、续接或迁移；新实例须重新 `prepare`。现存目录不由升级自动修改或删除。
+当前协议为 **34**（直接包含 worker/lineage view 1 语义，不再在 settings/job 单独保存子版本标记），要求 soft 节点设置及最终 A 策略 v1。协议 33 及更早格式在解释任务前拒绝，不提供兼容读取、续接或迁移；新实例须重新 `prepare`。现存目录不由升级自动修改或删除。
 
 代码审阅、工程检查及交付按当前准确代码或科学 packet 绑定消费原件；缺少声明输入、所需能力或资格时明确不可用，不推断未声明依赖，也不将工程检查视为科学审计通过。
 
@@ -1420,9 +1421,9 @@ scid-research closeout --root /绝对路径/实例 --export-only
 
 ## 可选的 Worker 原线程续接
 
-标准单命令 `codex` 及受支持 Pi 的新 `prepare` 默认启用同 session 普通 fragment，冻结 `worker_fragment_policy.max_context_windows=1`；TOML `policies.worker_context_windows` 仅接受整数 1 或 2。`stage_intent=continue` 续接同一 W，`handoff` 封存并交新 W；`revise_h` 请求 H 咨询，`review` 请求 A 咨询，有职责标记的 W 还可用 `extract` 请求 E 证据咨询，均须给出具体 `consultation_question`。W 的 `decision` 请求提交前 Final A。咨询是单 writer 下的串行 `purpose=worker_consultation` job，绑定原 W，返回后用准确原件新建逻辑 W 任务。当前任务通过统一 `Backend` 能力与原会话／目标调用校验，支持时续接原生 W 会话；能力不支持、backend/profile 改变、继承来源、home/session 不可用或上下文需轮换时明确新上下文。只有已验证 outcome 可标记原会话续接成功，失败或未确认续接不自动重放。Pi 当前不支持 `consultation_resume`，H/A/E 咨询返回明确使用 `new_context`；同一逻辑任务 fragment／补填／唤醒的准确原 session 追加能力独立保留。这不是同 thread 嵌套调用。普通 A 咨询不消费正式周期，不改变主线、候选推荐或资格。
+标准单命令 `codex` 及受支持 Pi 的新 `prepare` 默认启用同 session 普通 fragment，冻结 `worker_fragment_policy.max_context_windows=1`；TOML `policies.worker_context_windows` 仅接受整数 1 或 2。`stage_intent=continue` 续接同一 W，`handoff` 封存并交新 W；`revise_h` 请求 H 咨询，`review` 请求 A 咨询，W 还可用 `extract` 请求 E 证据咨询，均须给出具体 `consultation_question`。W 的 `decision` 请求提交前 Final A。咨询是单 writer 下的串行 `purpose=worker_consultation` job，绑定原 W，返回后用准确原件新建逻辑 W 任务。当前任务通过统一 `Backend` 能力与原会话／目标调用校验，支持时续接原生 W 会话；能力不支持、backend/profile 改变、继承来源、home/session 不可用或上下文需轮换时明确新上下文。只有已验证 outcome 可标记原会话续接成功，失败或未确认续接不自动重放。Pi 当前不支持 `consultation_resume`，H/A/E 咨询返回明确使用 `new_context`；同一逻辑任务 fragment／补填／唤醒的准确原 session 追加能力独立保留。这不是同 thread 嵌套调用。普通 A 咨询不消费正式周期，不改变主线、候选推荐或资格。
 
-新准备同时冻结 `policies.worker_context_handoff_version=2`，对应内部 `worker_fragment_policy.context_handoff_version=2`，与 A 职责标记独立。最后可完整使用的窗口达到 90% 时只提醒收口；压缩后在新窗口继续工作，只有已启动窗口数超过 `max_context_windows` 且当前有效占用严格大于 70% 才要求交新 W，不自动 A。max=1 允许一个完整窗口加压缩后窗口的 70% 空间，max=2 允许两个完整窗口加下个压缩窗口的 70%。压缩事件或计数本身不触发交接，缺失或过期占比保持未知、不新增停止条件。仅支持 handoff 版本 2；版本 1 或缺冻结标记时拒绝。`policies.worker_context` 仍选择 `same_session` 或 `new_context`；同 session 续接保留计数，已接受的完成压缩事件去重。标准 Codex 的既有 native helper 通过必需的 `PostCompact`/`PostModelRequest` hooks 接收小型控制事实，native stdout 只含这些事实及有界助手文字；不观察工具/输入/输出正文，不扫描私有 rollout。Pi 使用上述合格持久化边界 observer 而非 Codex hooks。缺少必需 hooks 时启动前明确 unsupported，不能在未知覆盖下反复新建 W；此能力仅适用于受支持启动路径，不保证任意后端。时间和原调用状态沿用既有 owner，原调用仍可 query/collect/核对，不重放或强杀在途工作。新 W 不重置全局活动时间、token、步骤、执行消费、权限或 unknown；实际共享和单实验限制继续有效，W 时间和累计 token 目标为建议。下一新节点修订保留已接受任务；直接 API `worker_fragment_policy=None` 仍可禁用普通 fragment。协议 29、30、31、32 实例需保留匹配旧 runtime，新版拒绝读取，不迁移或手改版本。
+新准备同时显式冻结 `policies.worker_context_handoff_version=2`，对应内部 `worker_fragment_policy.context_handoff_version=2`。最后可完整使用的窗口达到 90% 时只提醒收口；压缩后在新窗口继续工作，只有已启动窗口数超过 `max_context_windows` 且当前有效占用严格大于 70% 才要求交新 W，不自动 A。max=1 允许一个完整窗口加压缩后窗口的 70% 空间，max=2 允许两个完整窗口加下个压缩窗口的 70%。压缩事件或计数本身不触发交接，缺失或过期占比保持未知、不新增停止条件。仅支持 handoff 版本 2；版本 1 或缺冻结标记时拒绝。`policies.worker_context` 仍选择 `same_session` 或 `new_context`；同 session 续接保留计数，已接受的完成压缩事件去重。标准 Codex 的既有 native helper 通过必需的 `PostCompact`/`PostModelRequest` hooks 接收小型控制事实，native stdout 只含这些事实及有界助手文字；不观察工具/输入/输出正文，不扫描私有 rollout。Pi 使用上述合格持久化边界 observer 而非 Codex hooks。缺少必需 hooks 时启动前明确 unsupported，不能在未知覆盖下反复新建 W；此能力仅适用于受支持启动路径，不保证任意后端。时间和原调用状态沿用既有 owner，原调用仍可 query/collect/核对，不重放或强杀在途工作。新 W 不重置全局活动时间、token、步骤、执行消费、权限或 unknown；实际共享和单实验限制继续有效，W 时间和累计 token 目标为建议。下一新节点修订保留已接受任务；直接 API `worker_fragment_policy=None` 仍可禁用普通 fragment。协议 29–33 实例需保留匹配旧 runtime，协议 34 拒绝读取协议 33 及更早版本，不迁移或手改版本。
 
 共享研究视图沿用 accepted prefix、封存科学原件、history/lineage 与候选目录。任务中的 `lineage` 保持紧凑导航，`lineage.indexes.research` 按需给出最近 W 理解、最近 H 竞争解释、普通 A 正式评估和单列 A 咨询入口；未决问题直接读作者 scientific_result 与 limitations。已有候选与判别工作沿用既有目录，`direction_supervision` 提供有界轮次、准确作者入口、连续计数、覆盖边界与待监督原因。摘录显式标出文字截断和省略的限制，候选入口沿既有节点索引覆盖未提名候选；完整原文保持可读，不新增可改 ledger 库、通用必填科学字段、控制层科学总结或排名。候选可用不等于资格，预算、私有路径、cursor、token 不进入科学页。正式独审只保留既有中性精确 subject 输入。
 

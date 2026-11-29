@@ -394,7 +394,7 @@ def test_reconciled_waiting_wake_retains_successor_guard_above_initial_step_ceil
     step = config['scope']['step'];assert step == 1
     record = execution.origin(root, step);job = c.read(root / 'jobs' / f'{step:03d}.json')
     work = c.workspace(root, step)
-    assert job['role'] == 'W' and job['direct_refs'] == [] and job['research_strategy_version'] == 3
+    assert job['role'] == 'W' and job['direct_refs'] == [] and job['handoff_protocol'] == c.CURRENT and 'research_strategy_version' not in job
     source = originals(root)
     usage = native.usage(root)
     assert budget.snapshot(root)['clock_phase'] == 'waiting'

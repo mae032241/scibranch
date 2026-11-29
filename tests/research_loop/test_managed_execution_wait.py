@@ -384,7 +384,7 @@ def standard_instance(tmp_path,monkeypatch,*,wake='default',adaptive_batches=2,s
         capture_output=True,text=True,timeout=15)
     assert prepared.returncode==0,(prepared.stdout,prepared.stderr)
     c.write(root/'fixture-options.json',options)
-    assert c.settings(root)['research_strategy_version']==3
+    assert c.settings(root)['handoff_protocol'] == c.CURRENT and 'research_strategy_version' not in c.settings(root)
     assert not (root/'jobs/001.json').exists()  # The real run must select W first.
     return root,home
 

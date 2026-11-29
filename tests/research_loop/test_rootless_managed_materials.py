@@ -40,7 +40,7 @@ def test_frozen_managed_outputs_mount_with_exact_descriptor_and_no_backend_reloa
         if flag=='--ro-bind']
     before={path:path.read_bytes() for path in root.rglob('*') if path.is_file()}
     # Validate the existing current scientific view against exact originals.
-    assert job['worker_view_version']==1
+    assert job['handoff_protocol'] == c.CURRENT and 'worker_view_version' not in job
     c._validate_inputs(root,work,job)
     assert len({row['path'] for row in expected})==2
     for row in expected:

@@ -2597,8 +2597,12 @@ def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, cl
     from .local_experiments import LocalExecution
     local_preparation=(type(adapter) is LocalExecution
         and config['execution_interface']['executor']=='local_execution:command')
+    local_prepare_only=local_preparation or getattr(adapter,'prepare_has_external_effects',None) is False
     preflight=adapter.validate_request(parent=parent,new=new,change=change,command_options=command_options,
         frozen_code=selection is not None,project=(client_facts.get('job') or {}).get('project'))
+    validate_payload=getattr(adapter,'validate_payload',None)
+    if callable(validate_payload):
+        validate_payload(payload)
     preflight_review={}
     try:binding=records.preflight(expected_calls=expected_calls,mechanism=mechanism,review_facts=preflight_review,
         defer_declaration=True)
@@ -2620,7 +2624,7 @@ def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, cl
             binding if worker_research.enabled(config) else
             binding['mechanism_ref'] if binding is not None else mechanism)
         except breadth.OpportunityRequired as error:_raise_admission_refusal(error)
-        if not local_preparation:
+        if not local_prepare_only:
             records.commit_pending_declaration(context=operation_context)
     descriptor = payload.model_copy(update={'name':call_id})
     options = dict(command_options=command_options) if command_options is not None else {}
@@ -2650,7 +2654,7 @@ def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, cl
                 local_metadata=_local_metadata(adapter,descriptor,parent=parent,new=new,change=change,
                     command_options=dict(command_options or {},source_script=str(logical)),
                     _code_version=dict(code_version),client_facts=client_facts,preflight=preflight)
-        if not local_preparation:
+        if not local_prepare_only:
             records.commit_pending_declaration(context=operation_context)
             ctx=_SUBMISSION_LEDGER_CONTEXT.get()
             if ctx is not None:
@@ -2713,9 +2717,9 @@ def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, cl
                 expected_calls=expected_calls,mechanism=mechanism,operation_context=operation_context,
                 preflight_binding=binding if worker_research.enabled(config) else None,
                 preflight_review=preflight_review,
-                _local_preparation=local_preparation)
+                _local_preparation=local_prepare_only)
         except (ReviewRequired,breadth.OpportunityRequired,ConcurrentExecution) as error:
-            if local_preparation:
+            if local_prepare_only:
                 if isinstance(error,ConcurrentExecution):return None
                 _raise_admission_refusal(error)
             # prepare may already have affected an external implementation. Local
@@ -2731,7 +2735,7 @@ def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, cl
         published=True
         return prepared,accepted
     finally:
-        if code_version is not None and not published and (not preparation_started or local_preparation):
+        if code_version is not None and not published and (not preparation_started or local_prepare_only):
             try:code_versions.cleanup_export(instance,step=config['scope']['step'],call_id=call_id,
                 context=storage.Deadline(65))
             except (OSError,ValueError) as error:
@@ -2868,19 +2872,6 @@ def progress(config):
             **(dict(returncode=details['returncode'],result=_run_view(details['result'])) if details.get('result') is not None else {})))
     return dict(version=1, calls=rows[-16:], counts=counts, omitted_count=max(0, len(rows)-16),
         coverage='partial' if counts['unknown'] else 'complete', observed_at=time.time())
-
-
-def preserved_progress(config):
-    records=Records(config);rows=[];counts=dict.fromkeys(('accepted','running','known_success','known_failed','unknown'),0)
-    for directory in records.calls():
-        records.accepted(directory.name)
-        path=directory/'completed.json'
-        value=json.loads(read(path)) if path.exists() else {}
-        status=value.get('status','unknown')
-        if status not in counts:status='unknown'
-        counts[status]+=1
-        rows.append(dict(call_id=directory.name,status=status,qualification='Preserved receipt; no current scientific interpretation'))
-    return dict(calls=rows[-16:],counts=counts,omitted_count=max(0,len(rows)-16),coverage='preserved_originals_only')
 
 
 def compile_implementation(config, adapter, source, aliases, output):
@@ -4283,7 +4274,7 @@ def cli_help(command=None):
 
 def main(argv=None):
     # -m runs this file as __main__; registered factories import its canonical name.
-    from . import breadth, feedback, experiments as common
+    from . import breadth, feedback, protocol, experiments as common
     parser,_=_cli_parser()
     try:args=parser.parse_args(argv)
     except CallerError as error:
@@ -4306,14 +4297,8 @@ def main(argv=None):
             from . import experiment_client
             config=experiment_client.resolve(args.config,config)
         feedback_config=config
-        from . import protocol
-        scope=config.get('scope',{})
-        if args.command=='lineage-status' and (type(scope.get('handoff_protocol')) is not int or scope['handoff_protocol']!=protocol.CURRENT):
-            print(json.dumps(preserved_progress(config),allow_nan=False));return 0
+        protocol.require_scope(config.get('scope'))
         owner_lease.enter_context(instance_owner.lease_for_configuration(config))
-        if args.command in {'run','compile','research-declare','note','register','fetch','memo','lookup','collect','cancel','reconcile','retire'}:
-            from .protocol import require_scope
-            require_scope(config.get('scope'))
         if args.command=='register':
             result=publish_registration(config,call_id=args.call_id,artifact=args.artifact,
                 label=args.label,metric=args.metric)
@@ -4731,6 +4716,9 @@ def main(argv=None):
         _report_diagnostic(error)
         result=_accepted_failure(feedback_config,accepted_call_id,error,args.command,operation_started=original_operation_started) if accepted_call_id is not None else caller_feedback(error)
         code=2
+    except protocol.UnsupportedProtocol as error:
+        result=dict(status='error',code=error.code,error=error.code,note=str(error))
+        code=2
     except ValueError as error:
         _report_diagnostic(error)
         result=(_accepted_failure(feedback_config,accepted_call_id,error,args.command,operation_started=original_operation_started) if accepted_call_id is not None else
@@ -4746,12 +4734,13 @@ def main(argv=None):
     if (result.get('status') in {'unknown','unresolved','unavailable','integrity_error'}
             and result.get('public_error') is None and isinstance(result.get('note'),str)):
         result=dict(result,public_error=dict(code='execution_evidence_unresolved',diagnostic=result['note']))
-    if (args.command in {'run','query','lookup','collect','cancel','reconcile'}
-            or args.command in {'compile','research-declare'} and result.get('status')=='caller_error'
-            and result.get('accepted') is False):
+    if (result.get('code')!='unsupported_protocol'
+            and (args.command in {'run','query','lookup','collect','cancel','reconcile'}
+                or args.command in {'compile','research-declare'} and result.get('status')=='caller_error'
+                and result.get('accepted') is False)):
         from . import managed_wait
         result['handoff']=managed_wait.handoff(feedback_config,result,args.command,getattr(args,'call_id',None))
-    if args.command in {'run','query','collect'}:
+    if result.get('code')!='unsupported_protocol' and args.command in {'run','query','collect'}:
         try:
             result=_execution_feedback(result,accepted=accepted,observed=observed,
                 command=args.command,operation_started=original_operation_started,work=feedback_work)

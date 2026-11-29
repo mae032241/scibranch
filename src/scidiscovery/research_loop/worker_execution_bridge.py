@@ -1307,6 +1307,7 @@ def _handle(server, raw, *, retained=False):
                 code = response['code']
                 status = res.get('status') if isinstance(res, dict) else None
                 seal_call_id = None
+                clear_call_id = False
                 seal_result_ref = None
                 if resume_meta is not None:
                     seal_state, seal_result_ref = 'completed', resume_meta
@@ -1314,6 +1315,7 @@ def _handle(server, raw, *, retained=False):
                     if {path.name for path in e.Records(config).calls()} - before:
                         raise e.IntegrityError('Rejected submission unexpectedly created an accepted call')
                     seal_state = 'caller_error'
+                    clear_call_id = True
                 elif retained:
                     seal_state = 'unknown'
                 elif status in {'integrity_error', 'unknown'} or code == 3:
@@ -1362,11 +1364,13 @@ def _handle(server, raw, *, retained=False):
                     complete = _verify_calls(config, calls, arguments=request['arguments'], response=response)
                     seal_state = 'dispatched' if (calls and not complete) else 'completed'
                     seal_call_id = _single_call_id(res, calls)
+                    if seal_state == 'completed' and not calls and seal_call_id is None:
+                        clear_call_id = True
                     seal_result_ref = dict(kind='calls', calls=calls)
                 ledger.record_response(
                     step, reference, state=seal_state, response_code=code,
                     response_json=submission_ledger._dumps_json(res),
-                    call_id=seal_call_id, result_ref=seal_result_ref,
+                    call_id=seal_call_id, clear_call_id=clear_call_id, result_ref=seal_result_ref,
                 )
             response = dict(response, submission_ref=reference, request=request)
     except e.CallerError as error:

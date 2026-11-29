@@ -593,7 +593,7 @@ def test_accepted_runner_managed_local_projection_captured_code_current_collecto
         if path.is_file():diagnostics.append(path.name+': '+path.read_text(errors='replace')[-4000:])
     assert result.returncode==0,result.stderr.decode(errors='replace')+'\n'+'\n'.join(diagnostics)
     config=c.read(record/'experiment-config.json');records=e.Records(config)
-    assert config['research_strategy_version']==3
+    assert config['worker_research_enabled'] is True and 'research_strategy_version' not in config
     calls=records.calls();assert len(calls)==1
     call=calls[0];accepted=records.accepted(call.name)
     assert accepted['code_version']['logical_root']==('project' if project_mode else 'code')

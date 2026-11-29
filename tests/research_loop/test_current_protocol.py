@@ -266,7 +266,7 @@ def test_protocol_33_refuses_across_run_resume_fork_and_experiments(
         size_bytes=retained_job.stat().st_size, mode=0o400,
         storage_path=f'inherited/{key}/jobs/001.json', visibility='host_proof',
         content_sha256=originals._content_digest(retained_job))
-    c.write(store / 'manifest.json', dict(version=2, kind='scientific_fork', host_proof_digest_version=2,
+    c.write(store / 'manifest.json', dict(version=2, kind='scientific_fork',
         source=dict(origin_identity=origin, step=1),
         origins={key: dict(identity=origin, original_root=str(root))},
         entries=[entry], prefix_entries=[], native_records={}))
@@ -289,6 +289,23 @@ def test_protocol_33_refuses_across_run_resume_fork_and_experiments(
             action()
         assert failure.value.code == 'unsupported_protocol'
         assert tree(root) == before
+
+    old_config = root.parent.resolve() / 'old-experiment-config.json'
+    c.write(old_config, old_experiment)
+    describe_output = root.parent.resolve() / 'old-describe-output.json'
+    for argv in (
+        ['--config', str(old_config), 'run', '--script', str(probe)],
+        ['--config', str(old_config), 'query', '--call-id', 'C001'],
+        ['--config', str(old_config), 'lineage-status'],
+        ['--config', str(old_config), 'capabilities'],
+        ['--config', str(old_config), 'describe', '--key', 'local_command', '--output', str(describe_output)],
+        ['--config', str(old_config), 'register', '--call-id', 'C001', '--artifact', 'artifacts/out.txt'],
+    ):
+        assert experiments.main(argv) == 2
+        result = json.loads(capsys.readouterr().out)
+        assert result['status'] == 'error' and result['code'] == 'unsupported_protocol'
+        assert tree(root) == before
+    assert not describe_output.exists()
 
     settings['handoff_protocol'] = protocol.CURRENT
     c.write(root / 'settings.json', settings)

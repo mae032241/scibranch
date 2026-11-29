@@ -7,30 +7,37 @@
 
 ## 支持合同
 
-唯一受支持的科学行为为 `research_strategy_version=3` 与 `advisory_scope_version=1`。
-自动监督可为 `None`；启用时仅接受 version 4，冻结 settings/job 必须显式包含布尔
-`require_fresh_input`，新准备默认为 `true`，仍可显式配置 `false`。
-fragment 策略可为 `None`；启用时仅接受 `context_handoff_version=2`。
-策略 1/2、缺科学职责标记的任务、监督 1/2/3、缺 freshness 字段的 v4，及 fragment 1
-或缺 handoff 标记的格式，在科学解释或新效果前拒绝。配置修订、fork 和恢复不重新解释或升级旧原件，
-也不提供兼容读取。协议 33、worker／lineage view 1 与
-`final_a_completion_policy.version=1` 仍是有效格式标记，数字 1 不表示旧科学策略。
-自定义科学原文保持不可变，也不能授予权限。
+协议 34 是当前唯一支持的运行时格式，直接包含 strategy 3、advisory scope 1、
+worker／lineage view 1、评议交接 v5 与原会话连续性 v2 语义，不再在 settings／job 中
+单独保存这些子版本标记（`research_strategy_version`、`advisory_scope_version`、
+`worker_view_version`、`lineage_projection_version`、`assessment_handoff_version` 或
+`worker_continuity_version`）。`final_a_completion_policy.version=1`、自动监督（可为
+`None`；启用时仅接受 version 4，且冻结 settings/job 必须显式包含布尔
+`require_fresh_input`，新准备默认为 `true`，仍可显式配置 `false`）及 fragment 策略
+（可为 `None`；启用时仅接受 `context_handoff_version=2`）继续保持显式标记。协议 33
+及更早版本（含协议 29–33）、旧科学策略、监督 1/2/3、缺 freshness 字段的 v4，以及
+fragment 1 或缺 handoff 标记的格式，在科学解释或新效果前拒绝。配置修订、fork 和恢复
+不重新解释或升级旧原件，也不提供兼容读取。自定义科学原文保持不可变，也不能授予权限。
 
 ## 原件与私有绑定
 
-控制层默认不计算科学数据或输出哈希。哈希仅限审批绑定、确实需要持久幂等的小型控制请求，
+控制层默认不计算科学数据或输出哈希。哈希仅限审批绑定、确实需要持久幂等的小型控制请求、
+fork manifest v2 中复制的 `host_proof` 控制文件（不含 `settings.json`、
+`settings-identity.json` 与 `native.jsonl`）、提交账本 `fetch` 恢复时对暂存文件的核对，
 以及宿主拥有的 Git 代码捕获。声明工程基础采用普通 Git 工作树检查，控制层不逐个读取
 或 hash 基础文件。
 审批/幂等入口不得遍历科学文件、代码、日志、观察、输入、
 结果、Skill 或归档内容。显式科学工具
-可以按自己的算法处理选定证据，这不属于控制身份计算。协议 33 使用
+可以按自己的算法处理选定证据，这不属于控制身份计算。协议 34 使用
 `record_ref = {"path": "/absolute/original"}` 与
 `file_ref = {"path": "/absolute/original", "size_bytes": N}`，控制绑定采用 `*_ref` 字段，
 以路径、producer 和生命周期身份取代内容摘要。旧留存对象采用 UUID 路径，不按内容去重，
-也不保留哈希缓存。fork manifest v2 沿用此引用合同。独立归档与整实例 cold checkpoint 包
-已退役。仅支持协议 33、worker/lineage view 1、soft 预算及最终 A 策略 v1 的当前实例；
-旧格式明确拒绝，不提供兼容读取、迁移、恢复或 owner 重新激活。
+也不保留哈希缓存。fork manifest v2 沿用此科学引用合同，同时通过统一规则对所有复制的
+`host_proof` 控制文件（不含 `settings.json`、`settings-identity.json` 与 `native.jsonl`）
+强制核对 `content_sha256`，不再使用 `host_proof_digest_version` 标记或兼容无摘要旧
+manifest；外部只读科学输入保留冻结文件身份绑定。独立归档与整实例 cold checkpoint 包
+已退役。仅支持协议 34、soft 预算及最终 A 策略 v1 的当前实例；协议 33 及更早格式明确拒绝，
+不提供兼容读取、迁移、恢复或 owner 重新激活。
 一次性工程救援命令、历史执行豁免及旧用量回执的派生修正已退役；依赖这些救援记录的实例不再受支持。有界 `worker-closeout`、当前同 session 增量计量、普通重启恢复和增额后的续接仍按各自门槛支持。
 Linux 只读挂载保护科学命名空间中的
 选定输入；可信同 UID 进程仍是软边界，不承诺防止主动改写或检测内容篡改。
@@ -81,7 +88,7 @@ CLI 是应用核心，网页复用相同公共控制和读取逻辑。`control_o
 
 W 主导持续研究，拥有方向、机制、实验设计、实现、适应性调整与候选选择。新准备仅在所选 Backend 支持时默认允许 W 原生子代理；有效 bool 独立于模型 profile，以 `native_subagents` 在 job/intent 冻结并由实际 Backend 应用。显式角色 `subagents` 优先于显式全局值，否则由能力决定新 W 默认；其他角色不随之开启，旧无角色字段的 job 保持原权限。不支持的后端（包括原生 Pi）不补造子代理。支持且允许时，简单证据提取或脚本优先交原生子代理；不支持或禁用时由 W 自己做小任务，不额外交接。只有大规模或复杂证据工作，才由 W 自主考虑咨询 E。主 W 线程续接独立于完整作者证明；开启子代理时完整参与者覆盖仍不支持，主线程已观测 token 是下界，子代理用量保持未知，不授正式独审资格或原调用重放权限。H 提供有证据依据、可检验且可修订的初始解释和判别实验；W 可否定或修改这些解释，在矛盾、停滞或解释缺口影响下一步时咨询 H。一批实验、新机制或上下文更新不自动要求 A；扩大比较应能改变研究判断，不要求每轮全面比较。
 
-新准备实例冻结 `research_strategy_version=3`，由 W 开始研究。初探可尚无候选或成熟假设。W 通过 `--research JSON_FILE` 登记或修改机制，可记录 `experiment_question={question,change_criterion}`。后续实验用 `--mechanism <mechanism_ref>` 复用准确的活跃声明。已接收的调用保留当时的机制版本及已有判据。发现新结构、探索表示及诊断实现或优化器失败都是有效目的。W 可在同一 session 声明、修订、合并、退役或恢复准确身份。控制核对结构和身份，科学判断由 Worker 负责。
+协议 34 实例由 W 开始研究（直接包含 strategy 3 语义，不再单独冻结 `research_strategy_version` 标记）。初探可尚无候选或成熟假设。W 通过 `--research JSON_FILE` 登记或修改机制，可记录 `experiment_question={question,change_criterion}`。后续实验用 `--mechanism <mechanism_ref>` 复用准确的活跃声明。已接收的调用保留当时的机制版本及已有判据。发现新结构、探索表示及诊断实现或优化器失败都是有效目的。W 可在同一 session 声明、修订、合并、退役或恢复准确身份。控制核对结构和身份，科学判断由 Worker 负责。
 
 研究预检在既有 writer lease 内，先核对当前 attempt，并通过暂停、宿主评估及剩余预算门槛，再一次性发布不可变声明。预检不启动外部执行，不新增调用投入，也不授执行权限；后续实际调用接受幂等复用准确冻结的声明绑定。
 
@@ -91,7 +98,7 @@ W 主导研究，H 打开选择，普通 A 反思搜索，Final A 判断交付�
 
 当不确定性可能改变下一步判断时，W 可考虑数值结果一致的变体是否共享尚未检验的结构或离散假设。若分类标签决定结论，反事实消融或合成的正、负对照可能帮助区分解释。
 
-H 基于目标、证据和缺口提出不同解释、表示或问题分解，明确推测和不确定性。新 strategy 3 准备另在 settings 与 job 冻结 `advisory_scope_version=1`。有标记的普通 A 只诊断有证据的局部锁定、忽略反证、目标偏移或严重推理缺陷，将发现及可考虑的 H/E 咨询建议写入 `scientific_result`；没有实质问题就不新增约束。模型、深度、折分、bagging、搜索扩展与先后顺序等常规策略由 W 自主选择，是否咨询 H/E 也由 W 判断。调用数、低分、预算点本身不能证明局部锁定。普通 A 返回有效 `scientific_result`、`continue_w` 与 `decision_request:null`；控制据此识别建议已返回，不要求冗余 `supervision_result` 代码，也不把缺值补写进原回答。显式冲突代码或非法路线仍须补正，返回建议不认可或确认当前科学方向。后继 W 主任务不嵌入 A 的 `route_reason`，也不要求保留前一局部焦点。职责标记独立于监督触发设置。
+H 基于目标、证据和缺口提出不同解释、表示或问题分解，明确推测和不确定性。协议 34 直接包含 advisory scope 1 语义，不再在 settings 与 job 中单独冻结 `advisory_scope_version` 标记。普通 A 只诊断有证据的局部锁定、忽略反证、目标偏移或严重推理缺陷，将发现及可考虑的 H/E 咨询建议写入 `scientific_result`；没有实质问题就不新增约束。模型、深度、折分、bagging、搜索扩展与先后顺序等常规策略由 W 自主选择，是否咨询 H/E 也由 W 判断。调用数、低分、预算点本身不能证明局部锁定。普通 A 返回有效 `scientific_result`、`continue_w` 与 `decision_request:null`；控制据此识别建议已返回，不要求冗余 `supervision_result` 代码，也不把缺值补写进原回答。显式冲突代码或非法路线仍须补正，返回建议不认可或确认当前科学方向。后继 W 主任务不嵌入 A 的 `route_reason`，也不要求保留前一局部焦点。诊断职责范围独立于监督触发设置。
 
 普通 A 的方向诊断也覆盖有限负证据可能促使 W 请求终审、停止研究的情形。A 复核证据及其对照在原范围内实际排除了什么，仅当结果可能改变决定时，至多建议一项有界判别观察。
 
@@ -105,7 +112,9 @@ W 已提名完整候选且主动请求整包咨询时，普通 A 在回答点名
 
 可独立设置 `policies.delivery_review.worker_delivery_owner = true` 试用 W 交付负责人引导。W 可主动请求咨询；其 `decision` 提交应给出自包含、已登记的候选和可复核的原件。独立 A 继续决定交付、退回或结束，只能使用该次评审准入的动作。
 
-新准备的第 5 版评议交接（`assessment_handoff_version=5`）跨 W 交接、H/A/E 咨询返回及跳过 FINAL 的正常续跑缺口保留上一次交付评议 `previous_a`。A 会收到当时的问题、验收判据和评议原件入口。直接返回时，可列出两轮 W 自产文件中可证实的变化。跨咨询返回时，候选对应关系标为未知，省略文件对比。与第 3/4 版一样，多轮交付复审链还会附带有界的 `prior_assessments` 轨迹（最多 6 条、序列化不超过 2048 字节；到达遍历上限时显式标记省略数为下界），并可跨跳过 FINAL 的缺口链接早于 `previous_a` 的历史交付评议 A。旧冻结的 v1-v4 任务保留其准确历史交接结构。对比候选指标还需要核实候选身份和评估条件。
+协议 34 的评议交接（直接包含该语义，不再单独保存 `assessment_handoff_version` 标记）跨 W 交接、H/A/E 咨询返回及跳过 FINAL 的正常续跑缺口保留上一次交付评议 `previous_a`。A 会收到当时的问题、验收判据和评议原件入口。直接返回时，可列出两轮 W 自产文件中可证实的变化。跨咨询返回时，候选对应关系标为未知，省略文件对比。多轮交付复审链还会附带有界的 `prior_assessments` 轨迹（最多 6 条、序列化不超过 2048 字节；到达遍历上限时显式标记省略数为下界），并可跨跳过 FINAL 的缺口链接早于 `previous_a` 的历史交付评议 A。对比候选指标还需要核实候选身份和评估条件。
+
+任务交接摘要、角色合同正文（含 `role_purpose_instruction` 与冻结任务说明）以及 `delivery_review_state` 控制事实（`resume_research_used`、`max_resume_research`、`rework_seconds`）均在任务创建时一次冻结，恢复时绝不重新计算。
 
 A 区分任务请求的当前科学估计、交付材料完整性，以及经验证的科学达标或资格。原任务请求估计时，可以交付有依据并说明不确定性的当前估计；交付不保证质量目标已经达成。原任务显式硬要求、资格和执行准入仍有效。候选可用不强制交付，剩余预算也不强制继续研究；A 按证据自主选择 `deliver`、`finish`、`resume_research` 或可用时的 `continue_w`，只有显式 `deliver` 授权准确候选。正常未交付本身不是失败指标；工程路由测试不证明科学收益。缺少隐藏分数、唯一生成机制的证明或完美确定性，不能成为无限期否决的理由。取消或传输失败仍是操作性停止，不是科学结论。正式独立审查仍是单独目的。
 
@@ -117,13 +126,13 @@ A 区分任务请求的当前科学估计、交付材料完整性，以及经验
 
 ### 咨询、片段与上下文
 
-新标准单命令 Codex 及受支持 Pi 准备默认冻结同 session 的普通 W fragment，`worker_fragment_policy.max_context_windows=1`；TOML 的 `policies.worker_context_windows` 仅接受 1 或 2。`stage_intent=continue` 续接同一 W 任务；`handoff` 封存当前结果并转新 W，`revise_h` 请求 H 咨询，`review` 请求普通 A 反思。有职责标记的 W 还可用 `extract` 请求 E 的有界证据帮助；H/A/E 咨询均须具体 `consultation_question`，绑定准确请求 W、证据和材料，H/E 答复直接返回 W，由 W 判断后续研究。W 用 `decision` 请求提交前 Final A。咨询仍是单 writer 下串行 job，使用 `purpose=worker_consultation` 和精确 W 返回绑定；咨询结束后，以原 W 与咨询原件为输入新建逻辑 W 任务。当前任务冻结 `worker_continuity_version=2`，通过统一 `Backend` 能力与会话校验，在支持时续接原生 W 会话；原 workspace/home 与新调用分别验证。这是串行续接，不是同 thread 嵌套调用。不支持、profile/backend 改变、继承来源、共享 home/session 不可用或上下文需轮换时明确使用新上下文；失败或未确认的续接不自动重放。只有验证后的 outcome 可报告 `same_session`，请求状态不当成功。Pi 当前不支持 `consultation_resume`，H/A/E 咨询返回明确使用 `new_context`；同一逻辑任务的 fragment、补填及受管执行唤醒仍可按各自门槛追加到准确原 Pi session。普通 A 咨询不计正式评估周期，不更新主线、候选推荐或资格。
+新标准单命令 Codex 及受支持 Pi 准备默认冻结同 session 的普通 W fragment，`worker_fragment_policy.max_context_windows=1`；TOML 的 `policies.worker_context_windows` 仅接受 1 或 2。`stage_intent=continue` 续接同一 W 任务；`handoff` 封存当前结果并转新 W，`revise_h` 请求 H 咨询，`review` 请求普通 A 反思。W 还可用 `extract` 请求 E 的有界证据帮助；H/A/E 咨询均须具体 `consultation_question`，绑定准确请求 W、证据和材料，H/E 答复直接返回 W，由 W 判断后续研究。W 用 `decision` 请求提交前 Final A。咨询仍是单 writer 下串行 job，使用 `purpose=worker_consultation` 和精确 W 返回绑定；咨询结束后，以原 W 与咨询原件为输入新建逻辑 W 任务。协议 34 直接包含原会话连续性合同（不再单独冻结 `worker_continuity_version` 标记），通过统一 `Backend` 能力与会话校验，在支持时续接原生 W 会话；原 workspace/home 与新调用分别验证。这是串行续接，不是同 thread 嵌套调用。不支持、profile/backend 改变、继承来源、共享 home/session 不可用或上下文需轮换时明确使用新上下文；失败或未确认的续接不自动重放。只有验证后的 outcome 可报告 `same_session`，请求状态不当成功。Pi 当前不支持 `consultation_resume`，H/A/E 咨询返回明确使用 `new_context`；同一逻辑任务的 fragment、补填及受管执行唤醒仍可按各自门槛追加到准确原 Pi session。普通 A 咨询不计正式评估周期，不更新主线、候选推荐或资格。
 
 新 H 咨询任务冻结 `worker_consultation_action=wait`，回答后直接交回 W，无须编造计划或派发工作；旧冻结任务保留原 Schema。E 返回时提示 W 核对准确来源、范围、数值单位、缺失与限制。上下文轮换拒绝反馈指向 `stage_intent=handoff`；方向反思反馈指向 `continue` 的既有评估路线，主动 `review` 仍由 W 提供具体咨询问题。
 
-版本 2 也允许提交前 A 的 `resume_research` 和一次有界的 `continue_w` 续接准确受审 W 的原生会话。新准备的候选补验中，若 A 已给出问题和判断标准，且交接能定位受审 W 唯一声明并已留存的候选产物，后继 W 开新窗口，直接收到产物入口和评议。有单独的代表候选或额外提名时，补验按原有会话条件判断。原会话无法确定或无法续接时开启新上下文。提交前 A 返回 `resume_research` 时，若受审 W 的当前窗口最近报告的占用量达到 100,000 token 或窗口容量的 50%，后继 W 开启新上下文，启动记录注明 `consultation_resume_context_size_exceeded`。缺少有效的当前窗口数据时，按原有会话条件判断是否续接。后继 W 收到准确请求、A 已接受意见的有界摘录及完整原件和证据入口。续用原会话时，补正仍限于当前回答选项和已冻结的可用机制。Pi 的提交前返回也走新上下文，旧版本沿用原冻结路由。
+提交前 A 的 `resume_research` 和一次有界的 `continue_w` 同样可续接准确受审 W 的原生会话。新准备的候选补验中，若 A 已给出问题和判断标准，且交接能定位受审 W 唯一声明并已留存的候选产物，后继 W 开新窗口，直接收到产物入口和评议。有单独的代表候选或额外提名时，补验按原有会话条件判断。原会话无法确定或无法续接时开启新上下文。提交前 A 返回 `resume_research` 时，若受审 W 的当前窗口最近报告的占用量达到 100,000 token 或窗口容量的 50%，后继 W 开启新上下文，启动记录注明 `consultation_resume_context_size_exceeded`。缺少有效的当前窗口数据时，按原有会话条件判断是否续接。后继 W 收到准确请求、A 已接受意见的有界摘录及完整原件和证据入口。续用原会话时，补正仍限于当前回答选项和已冻结的可用机制。Pi 的提交前返回也走新上下文。
 
-新准备在配置了 `max_context_windows` 时另冻结 `worker_fragment_policy.context_handoff_version=2`（公开声明为 `policies.worker_context_handoff_version=2`），独立于 A 职责标记。已启动窗口数为一个初始窗口加已接受的完成压缩次数；同 session 续接保留计数并去重压缩事件。最后一个允许完整使用的窗口占用达到 90% 时只提示准备安全 checkpoint。压缩后继续在新窗口工作，只有已启动窗口数超过 `max_context_windows` 且当前有效窗口占用严格大于 70% 时才要求交新 W。因此 max=1 可用一个完整窗口及压缩后窗口的 70% 空间，max=2 可用两个完整窗口及下个压缩窗口的 70%；压缩事件或计数本身不直接触发交接。缺失或过期占比保持未知，不新增停止条件。实际交接在下一受支持可观察边界封存 W 部分结果，不自动 A；新调用暂停，原调用仍可查询、收集和核对。仅支持版本 2；旧版本或缺失 handoff 标记的冻结策略明确拒绝。标准 Codex 的既有原生 helper 通过必需的 `PostCompact`、`PostModelRequest` hooks 接收小型控制事实，native stdout 只提供这些事实与有界助手文字，不观察工具、输入或输出正文，也不扫描私有 rollout。Pi 由前述受控 observer 提供持久化边界元数据。缺少必需 hooks 时在启动前明确 unsupported，不能在未知覆盖下反复新建 W；这是受支持启动路径的能力，不保证任意后端均具备。时间和原调用状态沿用既有 owner。新 W 不重置共享 token、活动时间、步骤、执行消费、权限或 unknown 原调用。W 时间和累计 token 目标仍为建议，真实共享和单实验限制继续有效。直接 API 显式 `worker_fragment_policy=None` 可禁用普通 fragment。协议 29、30、31、32 实例保留匹配旧 runtime；协议 33 在科学解释前拒绝旧原件，不迁移或修改旧设置。旧 A 规划权限和咨询输入选择不能按当前 W 主导合同重新解释，历史试验保持不变。
+新准备在配置了 `max_context_windows` 时显式冻结 `worker_fragment_policy.context_handoff_version=2`（公开声明为 `policies.worker_context_handoff_version=2`）。已启动窗口数为一个初始窗口加已接受的完成压缩次数；同 session 续接保留计数并去重压缩事件。最后一个允许完整使用的窗口占用达到 90% 时只提示准备安全 checkpoint。压缩后继续在新窗口工作，只有已启动窗口数超过 `max_context_windows` 且当前有效窗口占用严格大于 70% 时才要求交新 W。因此 max=1 可用一个完整窗口及压缩后窗口的 70% 空间，max=2 可用两个完整窗口及下个压缩窗口的 70%；压缩事件或计数本身不直接触发交接。缺失或过期占比保持未知，不新增停止条件。实际交接在下一受支持可观察边界封存 W 部分结果，不自动 A；新调用暂停，原调用仍可查询、收集和核对。仅支持版本 2；旧版本或缺失 handoff 标记的冻结策略明确拒绝。标准 Codex 的既有原生 helper 通过必需的 `PostCompact`、`PostModelRequest` hooks 接收小型控制事实，native stdout 只提供这些事实与有界助手文字，不观察工具、输入或输出正文，也不扫描私有 rollout。Pi 由前述受控 observer 提供持久化边界元数据。缺少必需 hooks 时在启动前明确 unsupported，不能在未知覆盖下反复新建 W；这是受支持启动路径的能力，不保证任意后端均具备。时间和原调用状态沿用既有 owner。新 W 不重置共享 token、活动时间、步骤、执行消费、权限或 unknown 原调用。W 时间和累计 token 目标仍为建议，真实共享和单实验限制继续有效。直接 API 显式 `worker_fragment_policy=None` 可禁用普通 fragment。协议 29–33 实例保留匹配旧 runtime；协议 34 在科学解释前拒绝协议 33 及更早原件，不迁移或修改旧设置。旧 A 规划权限和咨询输入选择不能按当前 W 主导合同重新解释，历史试验保持不变。
 
 ### 科学导航与证据记忆
 
@@ -162,7 +171,7 @@ W 读完 `run` 或 `collect` 结果后，可用
 与执行事实和科学资格分列。同 ID、同内容重试只确认同一原件；冲突只拒绝本次笔记。
 新的 `run`／`collect` 回执在已有已接受终态结果时提供简短的可选记录提示，包含有用的失败
 诊断；在途、unknown 和仅查询回执不提示。建议把要点写在第一行，不作格式校验。
-修订使用新 ID 加 `--supersedes OLD`，保留同一原调用及旧解释。bridge 恢复确认已经发布的
+修订使用新 ID 加 `--supersedes OLD`，保留同一原调用及旧解释。提交账本恢复确认已经发布的
 准确请求，不依赖随后修改的输入文件，也不重跑实验或改变计数、A 策略、权限及已耗预算。
 
 当前笔记入口为 `work/execution-results/research-notes/index.json`，复用既有宿主持有的只读
@@ -213,13 +222,13 @@ H 咨询围绕 W 的具体问题、相关原件和候选缺口，给出替代机
 
 宿主追加不可变轮次事实，维护稳定方向的连续计数和 A 已覆盖的准确边界。沿用 `existing_ref` 可跨 W 保持机制身份；控制层不根据相似名字推断机制等价。公开研究索引提供有界轮次摘录、证据入口、计数、监督覆盖位置及待监督原因。Agent 的科学文字不能直接修改宿主计数或把监督标为已完成。
 
-新 W-first 准备默认冻结监督 policy 4，并显式 `require_fresh_input=true`：`review` 模式、4 个原调用作为一个触发条件、首次及间隔至少 10% 消费、无固定预算检查点、默认无次数帽；各有限共享预算维度以 25% 为自动 A 累计消费的软准入帽。A 根据作者问题、线索和准确证据按冻结职责诊断，A 消费计入原累计预算；触发不构成停滞判决。可选的原调用投入提醒与强制评估仍分别配置，每个已接受原调用在续接、恢复后只计一次，投入不等于科学轮次或停滞。预算基准在准备时冻结，缺失用量保持未知。连续 W 运行期间，既有 producer 根据同一 accepted head 和已持有的实时用量检查冻结策略；只有满足自动准入条件才发布方向暂停，原调用 query／collect 仍可用，已接受工作不被强杀。普通换 W 和咨询不重置投入。有标记的 W→A 咨询可合并自动请求，保留 `purpose=worker_consultation` 和准确 W 返回绑定，自动费用只计一次。W 请求的 H/E 咨询优先，返回的 W 按既有调用/消费阈值获得有用的实时工作间隔，再处理旧 pending A；该间隔不把未审查边界标为已覆盖。仅已接受的 A 覆盖其冻结边界；FINAL 优先。
+新 W-first 准备默认冻结监督 policy 4，并显式 `require_fresh_input=true`：`review` 模式、4 个原调用作为一个触发条件、首次及间隔至少 10% 消费、无固定预算检查点、默认无次数帽；各有限共享预算维度以 25% 为自动 A 累计消费的软准入帽。A 根据作者问题、线索和准确证据按冻结职责诊断，A 消费计入原累计预算；触发不构成停滞判决。可选的原调用投入提醒与强制评估仍分别配置，每个已接受原调用在续接、恢复后只计一次，投入不等于科学轮次或停滞。预算基准在准备时冻结，缺失用量保持未知。连续 W 运行期间，既有 producer 根据同一 accepted head 和已持有的实时用量检查冻结策略；只有满足自动准入条件才发布方向暂停，原调用 query／collect 仍可用，已接受工作不被强杀。普通换 W 和咨询不重置投入。W→A 咨询可合并自动请求，保留 `purpose=worker_consultation` 和准确 W 返回绑定，自动费用只计一次。W 请求的 H/E 咨询优先，返回的 W 按既有调用/消费阈值获得有用的实时工作间隔，再处理旧 pending A；该间隔不把未审查边界标为已覆盖。仅已接受的 A 覆盖其冻结边界；FINAL 优先。
 
 UI 只读调用收据 owner 发布的可替换紧凑执行视图，使当前 W 在科学封存前也能显示 accepted、submitted、已观察运行及终态。覆盖与省略显式标注，不改封存科学统计。GET／SSE 复用既有 TTL，不 query、collect 或 accept 实验。上下文显示使用最近一次当前窗口 token 与原生容量，独立于累计计费和完成压缩次数。
 
 v3 执行视图从每次调用准确接受的 research binding 提取机制、声明版本、批次问题和改变判断的条件，后续修订不重写旧调用的目的。同一 owner 在尚无调用时也发布紧凑声明；原调用投入与封存科学历史分列，缺失或部分观测保持未知或下界，不能解释为零工作。封存机制过程使用保留声明及调用快照，包括尚无调用的方向和作者明确发现。W 所选候选证据记忆通过既有已接受研究导航展示，保留数据、评价口径、条件性失败、未解问题和限制，与提名、A 推荐和资格分别记录。
 
-UI 根据冻结 purpose、职责标记、策略和 delivery-review scope 区分角色及动作。有标记的普通 A 显示为诊断建议返回 W，自动触发及合并咨询仍显示允许的原因与标量，不将 `continue_existing` 显示为方向认可；E 证据咨询显示答复返回 W，Final A 单独标示。咨询不更新推荐、不决定正式评估轮次、不使研究完成；提交前评估与有界 W 修正单独标示。UI 一次消费保存事实并按准确来源失效 memo，不扫描调用目录或原生流重建证据；旧记录保留原义，可选视图缺失时明确说明。
+UI 根据冻结 purpose、协议 34 职责合同和 delivery-review scope 区分角色及动作。普通 A 显示为诊断建议返回 W，自动触发及合并咨询仍显示允许的原因与标量，不将 `continue_existing` 显示为方向认可；E 证据咨询显示答复返回 W，Final A 单独标示。咨询不更新推荐、不决定正式评估轮次、不使研究完成；提交前评估与有界 W 修正单独标示。UI 一次消费保存事实并按准确来源失效 memo，不扫描调用目录或原生流重建证据；旧记录保留原义，可选视图缺失时明确说明。
 
 有正面证据证明尚未提交的启动失败会投影为可处理的技术暂停。显式恢复绑定同一 job 和 expected attempt，重新核对原生能力，保留原预算与收据；未知提交不能使用此路径。Harbor 仅在原有限时内保留原容器并观察显式恢复；取消时在 writer fence 下清理准确绑定的 owner，证据不足保持 `cleanup_unknown`。技术暂停或取消不构成科学结论。
 
@@ -232,7 +241,7 @@ V4 比较已接受的作者问题与准确原调用收据边界；输入变化�
 
 自动普通 A 的累计费用来自每个准确 A 原任务全部尝试的独立实际 token／活动秒计量，与科学结论是否有效无关；各有限共享预算维度分别比较，不能相减归一化最大占比代替费用。无上限维度不限制准入。缺测或覆盖不完整保留未知及已知下界，只抑制额外自动 A，先核对原用量；不锁住 W，也不阻断原调用 query／collect。到达自动 A 预算帽或紧急次数帽同样只抑制额外自动 A。预算帽是软准入上限，在途 A 可超出，不新增强杀。Final A、正式独审及 W 主动咨询保留各自目的和预算边界。
 
-有职责标记的 A 收到 `supervision_request` 后，以有效 `scientific_result`、`continue_w` 和 `decision_request:null` 将诊断建议返回 W；无需填写冗余 `supervision_result`，控制也不补写原回答。显式冲突标记或非法路线仍拒绝，建议本身不认可或确认当前方向。触发只表示检查机会，不证明方向失败；W 决定是否以及如何调整方法或咨询 H/E。其余必要监督字段错误仍沿同一原调用作有限补填。
+普通 A 收到 `supervision_request` 后，以有效 `scientific_result`、`continue_w` 和 `decision_request:null` 将诊断建议返回 W；无需填写冗余 `supervision_result`，控制也不补写原回答。显式冲突标记或非法路线仍拒绝，建议本身不认可或确认当前方向。触发只表示检查机会，不证明方向失败；W 决定是否以及如何调整方法或咨询 H/E。其余必要监督字段错误仍沿同一原调用作有限补填。
 
 ### 材料与候选身份
 
@@ -342,6 +351,23 @@ W 交付核准确留存观察事实，真实 missing/blocked 和宿主例外保�
 不用 job 内容哈希命名。`exp` 是使用普通 `submit.json`/response 单槽的薄提交与等待工具。local 模式 W 的科学
 视图由既有原生宿主在本次 native attempt 生命周期内处理提交并自动写回响应；external
 模式仍由声明的 launcher 负责。两条路径均不引入额外 Agent、daemon、UDS 或 FIFO。
+
+宿主私有的 Worker 提交状态由 `submission_ledger.py` 维护，采用
+`host-runtime/submission-ledger.sqlite`（WAL 模式、`synchronous=FULL`、`busy_timeout`、
+`0o600` 权限、短元数据事务、`UNIQUE(step, submission_ref)` 及单调递增 `submission_seq`）
+与 `host-runtime/.submission-staging`，取代已移除的私有文件回执链
+（`worker-submissions`/`claims/`、`outcome.json`、`recovered-outcome.json`、
+`metadata-publication.json`、`metadata-ack.json`、`note-publication.json` 与
+`fetch-ready`）。同 `submission_ref` 重试、`exp resume --submission-ref Snnn` 以及
+只读 `terminal_caller_error` 共用同一条单轨恢复路径，终态调用方错误只读返回、不重跑
+也不修改状态。`register` 与 `collect` 事实分别独立记录和对账。`host-runtime/.submission-staging`
+仅暂存元数据发布（`register`、`memo`、`research-declare`），而 `fetch` 将容器文件暂存在
+`<work>/work/.scid-fetch-*/file`（跨挂载点时回退到 `destination.parent/.scid-fetch-*/file`，
+以保持与目标同文件系统供 `os.link` 使用），恢复时在确认发布前核对
+`host-runtime/submission-ledger.sqlite` 中记录的暂存文件 inode 与 SHA-256。fork 闭包／
+manifest 与实例归档仅按精确路径排除 `host-runtime/submission-ledger.sqlite{,-wal,-shm}`
+与 `host-runtime/.submission-staging`，绝不使用 `*.sqlite` 通配符，因此
+`artifacts/results.sqlite` 等科学 SQLite 产物仍可正常交付。
 
 未声明 `[project]` 时，W 新编写的执行代码须放在当前科学工作区的 `code/`，数据、日志和输出放在该目录之外。
 Local 的 `--experiment-dir experiments/<name>` 只选独立运行工作目录，并固定整个 `code/`
@@ -457,7 +483,7 @@ scratch/output 可写目标。原生 Worker 保留冻结的 provider 策略，�
 另存 `work/`，不预复制整棵输入树。是否为受管不可变来源由生命周期证明，不按0400或链接数猜测；
 0400 本身不构成防同用户主动 chmod 的写隔离。
 
-协议 33 在最终原生启动处用 Linux 只读挂载保护共享输入，包括自定义 protocol argv。
+协议 34 在最终原生启动处用 Linux 只读挂载保护共享输入，包括自定义 protocol argv。
 准确注册的模块启动器保留宿主准备与提交服务，在最终科学进程命名空间施加同一保护；
 其 provider/module 身份即使没有选定 Skill 也冻结，普通包装脚本不能据名字豁免。
 先建立 workspace/work 挂载点，再覆盖输入、Skill 和动态结果目录；普通工作文件和输出仍可写。
@@ -512,7 +538,7 @@ workspace 与框架已知路径的元数据。同用户外部宿主进程、既�
 | 候选比较与交付 | `selection.py`、`delivery.py`、`worker_delivery.py` |
 | 执行注册与原调用恢复 | `experiments.py`、`managed_wait.py`、`local_experiments.py`；领域插件提供 adapter |
 | 宿主选定代码与临时导出 | `code_versions.py`、`experiment_client.py`、`execution_inputs.py` |
-| 本地 W 提交生命周期与科学子进程视图 | `native.py`、`worker_execution_bridge.py`、`native_execution.py` |
+| 本地 W 提交生命周期、账本与科学子进程视图 | `native.py`、`worker_execution_bridge.py`、`submission_ledger.py`、`native_execution.py` |
 | 来源、正式独审和执行批准 | `qualification.py`、`formal_review.py`、`execution_inputs.py`、`execution_authority.py` |
 | 预算与累计资源 | `budget.py` 的原 control ledger |
 | 实例 UI | `instance_ui.py`、`instance_render.py`；不建立第二份状态 |
@@ -538,7 +564,7 @@ workspace 与框架已知路径的元数据。同用户外部宿主进程、既�
   `{"version":2}`，目录不启动领域调用。A 交付须明确命名目录成员，在 `scientific_result`
   说明选择依据。`candidate_comparison` 是可选科学说明，其行、`keep`、理由和证据步骤格式
   不授予或阻挡交付；真实 audit/deliver 仍要求精确可用候选、资格与执行权限。
-  null 不授权交付。协议 33 拒绝旧冻结协议，不迁移或改写其原件。
+  null 不授权交付。协议 34 拒绝协议 33 及更早的冻结协议，不迁移或改写其原件。
 - 一个实例只有一个推进写者；只读页面不调模型，不重建第二份预算或科研状态。
 - 科学原文、成果、配置和原调用均按精确身份冻结；修订不能继承旧对象的批准或资格。
 - 来源未知保持 unknown；正式独审排除精确对象的全部已知作者与参与者，普通 A 不自动成为正式审查。
@@ -754,7 +780,7 @@ Final A 使用既有完成策略，不新增探索周期；缺原件或权限如
 
 预算修订后重建历史时，已准入的普通后继保持准确科学路线；当前角色份额只约束新准入，包括已准备但尚无 native acceptance 的后继。
 
-新 `prepare` 冻结 `final_a_completion_policy` version 1。普通状态检查剩余共享额度能否启动下一动作；该模式不为 protected FINAL 预扣共享 token、时间或步数，也不在启动时预付整个节点 token 目标。已报告 token 余额为正即通过普通 token 启动检查，仍须满足原有限时间、步数、完整性与执行门槛。H/W/A/E 单节点 token 目标统一为 soft，达线提示收口，不仅因达线拒绝新受管实验或强制转 A，原节点可以完成原结果；author closeout 的 token permit 同样为软目标，有限时间仍强制执行。协议 33 仅接受 soft 节点设置及最终 A 策略 v1；旧协议、hard 设置和缺少最终策略的旧格式均明确拒绝，不迁移。不能启动便在现有控制账本进入持久 FINAL。每个 FINAL 周期通过 `final_a_return` 只接受一个精确原始 A，基于已有已接受 W 给结论、明确选择，并说明未满足目标与缺失输入。共享 token、总时间或步数预算不足、为零或超额均不否决这次 A；有原件与交付权限时由 host 执行其原授权提交和同操作确认，输出真实结果。若研究墙钟在 W 返回最终结论前到期，已成功收集的受管实验仍可向 Final A 提供 W 在实验结果中明确声明的候选。交接绑定原 W 任务、调用、候选声明及留存产物，并标明缺失 W 最终结论。A 可选择候选或放弃交付；提交仍须满足原交付权限、资格和确认条件。缺少可用证据、权限或原执行未核对时，明确记录未提交原因。分叉前缀仅包含已封存的生产节点；对依赖已停止 W 实验的终审任务创建分叉时，会报告缺少原调用归档绑定。未配置可选节点预算时，原冻结全局 token/时间设置提供最终调用的参考目标与有限单次时长。
+新 `prepare` 冻结 `final_a_completion_policy` version 1。普通状态检查剩余共享额度能否启动下一动作；该模式不为 protected FINAL 预扣共享 token、时间或步数，也不在启动时预付整个节点 token 目标。已报告 token 余额为正即通过普通 token 启动检查，仍须满足原有限时间、步数、完整性与执行门槛。H/W/A/E 单节点 token 目标统一为 soft，达线提示收口，不仅因达线拒绝新受管实验或强制转 A，原节点可以完成原结果；author closeout 的 token permit 同样为软目标，有限时间仍强制执行。协议 34 仅接受 soft 节点设置及最终 A 策略 v1；协议 33 及更早协议、hard 设置和缺少最终策略的旧格式均明确拒绝，不迁移。不能启动便在现有控制账本进入持久 FINAL。每个 FINAL 周期通过 `final_a_return` 只接受一个精确原始 A，基于已有已接受 W 给结论、明确选择，并说明未满足目标与缺失输入。共享 token、总时间或步数预算不足、为零或超额均不否决这次 A；有原件与交付权限时由 host 执行其原授权提交和同操作确认，输出真实结果。若研究墙钟在 W 返回最终结论前到期，已成功收集的受管实验仍可向 Final A 提供 W 在实验结果中明确声明的候选。交接绑定原 W 任务、调用、候选声明及留存产物，并标明缺失 W 最终结论。A 可选择候选或放弃交付；提交仍须满足原交付权限、资格和确认条件。缺少可用证据、权限或原执行未核对时，明确记录未提交原因。分叉前缀仅包含已封存的生产节点；对依赖已停止 W 实验的终审任务创建分叉时，会报告缺少原调用归档绑定。未配置可选节点预算时，原冻结全局 token/时间设置提供最终调用的参考目标与有限单次时长。
 
 W 的上下文窗口复核门禁或旧冻结时间节奏另行保留。账单缺失或计量覆盖未知本身不阻断普通推进：已报告消费保留下界，缺口继续标为未知，
 不补零、不退款、不授重放；真实执行、提交或清理未知仍须按各自原调用核对，
@@ -808,7 +834,7 @@ producer，编译 V3 输入保持原 compiler 链。明确不完整的声明不�
 
 ## 历史任务分支
 
-`fork_service.py` 为 CLI 与 UI 提供共同的预览和创建路径。父实例须冻结协议 33、严格静止，
+`fork_service.py` 为 CLI 与 UI 提供共同的预览和创建路径。父实例须冻结协议 34、严格静止，
 并保留所选精确逻辑任务 N、原输入 cut 和必要控制记录；不要求最近 A 已返回 `finish` 或整个
 研究已完成。不支持的协议、缺失 cut、歧义或损坏的控制身份均明确拒绝。未知 native、受管
 执行、准备或交付效果须先按原调用对账；分支不自动重提。科学原件由实际依赖它的消费入口校验。
@@ -833,13 +859,21 @@ commit/tree/blob 对象，传入子实例自有私有 Git；不依赖父仓库 a
 
 必要 job、seal、accepted、compiler、authority、history 与 recovery 控制复制到 child 的
 既有私有存储；原逻辑身份保持，继承读取器使用这些声明的副本，不要求父 jobs/control 中
-已复制的文件继续存在。`originals.py` 沿声明的 origin、路径、大小及已保存指纹，在实际消费
-时解析并核对科学原件。科学数据、global/declaration 输入及节点产物直接引用其实际原件；
+已复制的文件继续存在。fork manifest v2 通过统一规则对所有复制的 `host_proof` 控制文件
+（不含 `settings.json`、`settings-identity.json` 与 `native.jsonl`）强制核对
+`content_sha256`，不设 `host_proof_digest_version` 标记，也不兼容无摘要的旧 manifest。
+`originals.py` 沿声明的 origin、路径、大小及已保存指纹，在实际消费
+时解析并核对科学原件。科学数据、global/declaration 输入及节点产物直接引用其实际原件，
+外部只读科学输入保留冻结文件身份绑定；
 fork 不复制或硬链接其正文，不新建源冻结缓存，也不打包输入。原件删除后，对应消费可以
 不可用；manifest 与所选任务元数据检查不重开未选科学正文。发布与恢复仍核对原事务及
 inode，不重试外部执行。
 
-native home、认证、模型 session、工具、solver、许可证及执行环境不复制。
+native home、认证、模型 session、工具、solver、许可证及执行环境不复制；fork 闭包、
+manifest 及实例归档同时按精确路径排除宿主私有的
+`host-runtime/submission-ledger.sqlite{,-wal,-shm}` 与
+`host-runtime/.submission-staging`（绝不使用 `*.sqlite` 通配符，因此
+`artifacts/results.sqlite` 等科学 SQLite 产物保持可交付）。
 冻结的模型、权限和 launcher 声明仍只是声明；任意未冻结 native 外读不保证可移植。声明的外部
 runtime/adapter 读取范围、命名空间映射和交付目标保持冻结；分支不复制、重建或扩大它们，
 子实例继续时仍须合法可用。当前闭包上限为 65,536 项、复制控制/草稿 4 GiB、16 层祖先，
@@ -1007,6 +1041,8 @@ snapshot token。取得源实例、控制器及准确 records 写者锁后，要
 路由计算返回内部不可变的具名 `Route` 值，不新增持久 route schema 或第二份 journal。
 控制器的恢复 cursor 与单步推进在原写锁下消费已接受事实，不成为另一状态权威。
 `guidance.py` 拥有新路由任务的指导文字；留存任务说明始终是原件，恢复时不重新生成。
+任务交接摘要、角色合同正文及 `delivery_review_state` 控制事实（`resume_research_used`、
+`max_resume_research`、`rework_seconds`）同样在任务创建时一次冻结，恢复时绝不重新计算。
 
 账单缺失保留已知下界及未知覆盖，本身不使普通 Worker 致命失败。可选元数据或 observer
 失败降级该可选视图；必要身份、原调用及显式必需的元数据／准入门槛在证据缺失时仍拒绝。

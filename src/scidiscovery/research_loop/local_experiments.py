@@ -47,6 +47,7 @@ class LocalExecution:
     terminal_evidence_kind = 'local_process'
     result_protocol = e.LOCAL_RESULT_PROTOCOL
     supports_execution_timeout = True
+    prepare_has_external_effects = False
 
     def __init__(self, config, *, frozen_interface=None):
         if 'default_timeout_seconds' in config and (type(config['default_timeout_seconds']) is not int

@@ -156,7 +156,7 @@ def test_public_run_rejects_sealed_w_config_before_provider_or_reservation(tmp_p
         c.workspace(root, 1)/'work/experiment-config.json')
     finish(root, 1, 'W', [], files={'model.txt': 'Exact sealed fixture model'},
         preserve_native_intent=True)
-    assert job['role'] == 'W' and job['research_strategy_version'] == 3
+    assert job['role'] == 'W' and job['handoff_protocol'] == c.CURRENT and 'research_strategy_version' not in job
     assert config['scope']['job_ref'] == c.record_ref(root / 'jobs/001.json')
     assert config['native_attempt'] == dict(number=0, execution_key=execution.identity(root, 1, 0))
     assert (record / 'result-identity.json').is_file()

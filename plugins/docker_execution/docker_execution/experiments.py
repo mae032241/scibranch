@@ -55,6 +55,7 @@ class DockerExecution:
     terminal_evidence_kind = "adapter_result"
     result_protocol = e.LOCAL_RESULT_PROTOCOL
     supports_execution_timeout = True
+    prepare_has_external_effects = False
 
     def __init__(self, config, *, frozen_interface=None, backend=None):
         self.config = self._validate_config(config, host=True)
