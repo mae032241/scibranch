@@ -10,6 +10,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 import copy
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -122,6 +123,91 @@ def read_job(path, *, sources=None, base=None, source=None):
     root = originals.context_root(source) if source is not None else path.parent.parent
     return handoff_state.material_inputs(root, read(regular(path)),
         sources={} if sources is None else sources, base=base, source=source)
+
+
+def task_paths(root, step):
+    root = Path(root)
+    work = workspace(root, step)
+    return dict(job=root/'jobs'/f'{step:03d}.json',
+        science_task=work/'science-task.json',
+        result_schema=host_record(work)/'science-result.schema.json')
+
+
+def task_seal(root, step):
+    """Freeze the three completed task originals at their publication boundary."""
+    seal = {}
+    for name, path in task_paths(root, step).items():
+        payload = regular(path).read_bytes()
+        seal[name] = dict(path=record_path(path), size_bytes=len(payload),
+            content_sha256=hashlib.sha256(payload).hexdigest())
+    return seal
+
+
+def read_accepted_task(root, step, *, head,
+        members=('job', 'science_task', 'result_schema')):
+    """Acquire only the requested sealed members from one accepted observation."""
+    row = head.row(f'job/{step:03d}')
+    seal = None if row is None else row.get('task_seal')
+    paths = task_paths(Path(root), step)
+    logical = task_paths(Path(head['logical_root']), step)
+    if (not isinstance(seal, dict) or set(seal) != set(paths)
+            or row.get('job_accept_ref') is None):
+        raise ValueError('Accepted scientific task requires its task seal and job_accept reference')
+    if row['job_ref'] != dict(path=str(logical['job'])):
+        raise ValueError('Accepted scientific task changed its exact job path')
+    values = {}
+    for name in members:
+        if name not in paths:
+            raise ValueError('Unknown scientific task seal member')
+        expected = seal[name]
+        if (not isinstance(expected, dict)
+                or set(expected) != {'path', 'size_bytes', 'content_sha256'}
+                or expected['path'] != str(logical[name])
+                or type(expected['size_bytes']) is not int or expected['size_bytes'] < 0):
+            raise ValueError('Accepted scientific task seal changed its exact member')
+        payload = regular(paths[name]).read_bytes()
+        if (len(payload) != expected['size_bytes']
+                or hashlib.sha256(payload).hexdigest() != expected['content_sha256']):
+            raise ValueError('Accepted scientific task seal changed')
+        values[name] = json.loads(payload)
+    if 'job' in values and (values['job'].get('step') != step
+            or type(values['job'].get('step')) is not int
+            or values['job'].get('role') != row.get('role')
+            or row.get('step') != step):
+        raise ValueError('Accepted scientific task changed its exact step or role')
+    return values
+
+
+def read_accepted_job(root, step, *, head):
+    return read_accepted_task(root, step, head=head, members=('job',))['job']
+
+
+def publish_task(root, job, *, science_task, result_schema, facts, guidance_current,
+        schema_publisher=None):
+    """Publish drafts in dependency order, then accept once under the held writer."""
+    from . import accepted_budget
+    step = job['step']
+    values = dict(science_task=science_task, result_schema=result_schema, job=job_record(job))
+    paths = task_paths(root, step)
+    if facts['prior'] is not None:
+        frozen = read_accepted_task(root, step, head=facts['state'])
+        if frozen['job'] != values['job']:
+            raise ValueError('Frozen scientific task changed')
+    else:
+        for name, value in values.items():
+            path = paths[name]
+            if path.exists():
+                if read(regular(path)) == value:
+                    continue
+                # An unpublished draft has no authority and may be rebuilt.
+                path.unlink()
+            if name == 'result_schema' and schema_publisher is not None:
+                schema_publisher(path, value)
+            else:
+                write(path, value)
+    return accepted_budget.accept_job_from_facts(root, step, job, facts=facts,
+        guidance_current=guidance_current,
+        seal=(None if facts['prior'] is not None else task_seal(root, step)))
 
 
 def native_outcome(record, *, original_record=None, output_path=None):
@@ -2145,19 +2231,19 @@ def _repair_source_facts(intents,receipts):
 
 def accept_current_inventory(root: Path, step: int):
     """The sole current-node observation/acceptance owner after writers stop."""
-    from . import execution, worker_delivery, history, checkpoint
+    from . import execution, worker_delivery, history, checkpoint, handoff_state, accepted_budget
     from .output_repair import OutputRepairRequired
     root=Path(root)
     material_sources = {}
-    job=read_job(root/'jobs'/f'{step:03d}.json', sources=material_sources)
-    if (root/'native-evidence'/f'{step:03d}'/'result-identity.json').exists():
-        raise ValueError('Sealed scientific facts must be read from their accepted result')
-    from . import accepted_budget
     base=settings(root)
     head=accepted_budget.load(root,base=base)
+    retained=read_accepted_task(root,step,head=head,members=('job','result_schema'))['job']
+    job=handoff_state.material_inputs(root,retained,sources=material_sources,base=base,source=None)
+    if (root/'native-evidence'/f'{step:03d}'/'result-identity.json').exists():
+        raise ValueError('Sealed scientific facts must be read from their accepted result')
     policy=settings_for_job(root,job,base=base,head=head)
     from .protocol import require_current_job
-    require_current_job(root,base=base,job=job,retained=job,policy=policy)
+    require_current_job(root,base=base,job=job,retained=retained,policy=policy)
     task_ref=record_ref(root/'jobs'/f'{step:03d}.json')
     accepted=list(execution.accepted_intents_from_facts(root,step,job=job,base=base,
         policy=policy,head=head,task_ref=task_ref))
@@ -2749,16 +2835,20 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
     if supervision_request is not None and evidence_return is not None and not (
             role=='A' and isinstance(evidence_return,dict) and evidence_return.get('role')=='W'):
         raise ValueError('Direction supervision requires an ordinary A assessment or its exact W consultation')
-    from . import accepted_prefix
-    retained_path=Path(root)/'jobs'/f'{step:03d}.json'
-    retained=None
-    if retained_path.exists():
-        retained=read(regular(retained_path))
-        from .protocol import require_job_format
-        require_job_format(retained)
+    from . import accepted_prefix, accepted_budget, budget, user_guidance
     accepted_prefix.reconcile(root)
+    with budget._ledger_writer_from_base(root, base=base):
+        acceptance = accepted_budget.job_acceptance_facts(root, step, base=base)
+        retained = (read_accepted_task(root, step, head=acceptance['state'])['job']
+            if acceptance['prior'] is not None else None)
+        if retained is not None:
+            current = user_guidance.load_binding_facts(root, retained=retained)[0]
+            accepted_budget.accept_job_from_facts(root,step,retained,facts=acceptance,
+                guidance_current=current)
     if retained is not None:
         from . import handoff_state
+        from .protocol import require_job_format
+        require_job_format(retained)
         retained=handoff_state.material_inputs(Path(root),retained,sources={},base=base,source=None)
         requested=dict(role=role,instruction=instruction,evidence_return=evidence_return,
             correction_request=correction_request,author_correction=author_correction)
@@ -2768,12 +2858,11 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
                 or [int(Path(ref['path']).parts[2]) for ref in retained['direct_refs']]!=parents
                 or retained.get('purpose')!=expected_purpose or retained.get('source_cutoff')!=source_cutoff
                 or retained.get('delivery_sources')!=delivery_sources
+                or engineering_repair is not None and retained.get('engineering_repair')!=engineering_repair
                 or supervision_request is not None and retained.get('supervision_request')!=supervision_request
                 or retained.get('final_report')!=final_report
                 or retained.get('stopped_candidates')!=stopped_candidates):
             raise ValueError('Frozen scientific task changed')
-        from . import accepted_budget
-        accepted_budget.accept_job_from_base(root,step,retained,base=base)
         return retained
     from . import handoff_state
     handoff_state.begin_job(root,step)
@@ -2843,8 +2932,6 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
     if engineering_repair is not None:
         if role!='W':raise ValueError('Engineering repair requires a new exact Worker task')
         engineering.admit(root,engineering_repair,step)
-    job_path=root/'jobs'/f'{step:03d}.json'
-    retained=read_job(job_path, base=base) if job_path.exists() else None
     from . import configuration_updates
     revision, policy, head = configuration_updates.bind_new_job_facts(root, step, base=base)
     from .protocol import require_settings_format
@@ -2967,46 +3054,32 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
     if review_binding is None:
         job['task_view_version']=TASK_VIEW_VERSION
     if update_texts:job['global_update_texts']=update_texts
-    if retained is None or retained.get('managed_output_view')==1:
-        job['managed_output_view']=1
+    job['managed_output_view']=1
     if consultation:
         job['purpose']='worker_consultation'
         if role=='H':
             # Existing jobs return above with their original wider frozen schema.
             job['worker_consultation_action']='wait'
         job['consultation_question']=parent_facts[evidence_return['step']]['payload']['consultation_question']
-    if retained is not None:
-        if retained.get('project') != policy.get('project'):
-            raise ValueError('Frozen scientific project changed')
-        if retained.get('project') is not None:job['project'] = retained['project']
-    elif policy.get('project') is not None:
+    if policy.get('project') is not None:
         job['project'] = json.loads(json.dumps(policy['project']))
     if role=='W' and job.get('project') is not None:
-        if retained is None:
-            job['project_code_seed']=_seed_project_code(root,job,work,context=input_inventory.context)
-        elif 'project_code_seed' in retained:
-            job['project_code_seed']=retained['project_code_seed']
+        job['project_code_seed']=_seed_project_code(root,job,work,context=input_inventory.context)
     if revision is not None:
         job['configuration_revision'] = revision
-    if retained is None:
-        from . import delivery
-        job['configured_delivery'] = delivery.public_configuration(policy.get('delivery_policy'))
-    elif 'configured_delivery' in retained:
-        job['configured_delivery'] = retained['configured_delivery']
+    from . import delivery
+    job['configured_delivery'] = delivery.public_configuration(policy.get('delivery_policy'))
     if stopped_candidates is not None:
         job['stopped_candidates']=stopped_candidates
     if final_report is not None:
         job['final_report'] = final_report
-        if retained is None and phase is not None:
+        if phase is not None:
             job['closeout_begin'] = dict(seq=phase['seq'],
                 record=record_ref(root / 'control-ledger' / f'{phase["seq"]:06d}.json'))
-        elif retained is not None and 'closeout_begin' in retained:
-            job['closeout_begin'] = retained['closeout_begin']
     resumed = budget.normal_resume(root,step,events=events)
     if resumed is not None and purpose is None and final_report is None:
         job['normal_resume'] = budget._event_ref(root,resumed)
-    if (retained is None and ((purpose == 'closeout' and begin['mode'] == 'final') or final_report is not None)
-            or retained is not None and retained.get('final_only')):
+    if (purpose == 'closeout' and begin['mode'] == 'final' or final_report is not None):
         job['final_only'] = True
     if policy.get('formal_review_policy') is not None:
         from . import formal_review
@@ -3018,26 +3091,20 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
         job['skill_binding'] = skill_binding
     if policy.get('role_profiles') is not None:
         job['native_profile'] = profiles.selected(policy, role)
-    if retained is not None:
-        if 'native_subagents' in retained:job['native_subagents']=retained['native_subagents']
-        profiles.for_job(policy, retained)
-    elif 'subagents' in (policy.get('role_profiles') or {}).get(role,{}):
+    if 'subagents' in (policy.get('role_profiles') or {}).get(role,{}):
         job['native_subagents']=policy['role_profiles'][role]['subagents']
         profiles.native_subagents(policy,job)
     if policy.get('experiment_mode') is not None:
         job['experiment_mode'] = policy['experiment_mode']
     if policy.get('execution_config') is not None:
         job['execution_config_record']=policy['execution_config']
-    # Old jobs keep their absent marker and exact frozen text on rebuild.
-    if (retained.get('worker_delivery_owner') is True if retained is not None
-            else (policy.get('delivery_review_policy') or {}).get('worker_delivery_owner') is True):
+    if ((policy.get('delivery_review_policy') or {}).get('worker_delivery_owner') is True):
         job['worker_delivery_owner']=True
-    advice = retained.get('role_guidance') if retained is not None else policy.get('role_guidance', {}).get(role)
+    advice = policy.get('role_guidance', {}).get(role)
     if advice is not None:
         job['role_guidance'] = advice
     from . import guidance
-    job['native_role_instruction'] = (retained['native_role_instruction'] if retained is not None
-                                      else advice if advice is not None else
+    job['native_role_instruction'] = (advice if advice is not None else
                                       guidance.role_instruction(job))
     if audit_projection_version == 1:
         job['audit_projection_version'] = 1
@@ -3073,11 +3140,7 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
         None if purpose=='closeout' else source_cutoff)
     extra_steps = [parent for parent in parents if history_cutoff is not None and parent > history_cutoff]
     from . import lineage
-    if retained is not None:
-        job['history']=retained['history']
-        history.validate(root,work,job['history'])
-        options=retained.get('implementation_options',[])
-    elif review_binding is not None:
+    if review_binding is not None:
         job['history']=review_binding['history'];options=[]
     else:
         job['history'],state=lineage.bind_from_facts(root,step,role,protocol,base=base,head=head,policy=policy,
@@ -3096,10 +3159,7 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
         for row in stopped_candidates['candidates']:
             if row['candidate_id'] in mapping or row['reference'] in mapping.values():
                 raise ValueError('Stopped candidate identity collides with accepted history')
-    if retained is not None:
-        if 'assessment_handoff' in retained:
-            job['assessment_handoff'] = retained['assessment_handoff']
-    elif correction_request is None:
+    if correction_request is None:
         handoff = _load_assessment_handoff(root,job,base=base,head=head,sources=parent_facts,
             members=parent_members,policy=policy)
         if handoff is not None:
@@ -3128,7 +3188,7 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
             if not bound:
                 input_inventory.entry(); input_inventory.file(material['size_bytes'])
                 job['direct_materials'].append(material)
-    if review_binding is None and retained is None:
+    if review_binding is None:
         options = _material_options(job['direct_materials'], sources=parent_facts)
     from . import candidate_refs
     job['direct_originals']=refs
@@ -3151,26 +3211,22 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
         if source.stat().st_size!=original['size_bytes']:raise ValueError('Direct producer original changed')
         job['direct_refs'].append(dict(path=original['path'],
             size_bytes=target.stat().st_size if target.exists() else original['size_bytes']))
-        if retained is None:
-            parent_views[parent]=dict(facts=facts,member=parent_members[parent],public=public)
+        parent_views[parent]=dict(facts=facts,member=parent_members[parent],public=public)
     job['implementation_options'] = options[:16]
-    job['implementation_options_omitted_count'] = retained.get('implementation_options_omitted_count',0) if retained is not None else max(0, len(options) - 16)
-    if review_binding is None and retained is None:
+    job['implementation_options_omitted_count'] = max(0, len(options) - 16)
+    if review_binding is None:
         job['history']['view']['implementation_options'] = [dict(id=row['id'],
             label=row['label'].encode()[:80].decode('utf-8',errors='ignore'), path=row['path']) for row in options[:2]]
         job['history']['view']['implementation_options_omitted_count'] = max(0,len(options)-2)
         lineage.bounded_brief(job['history']['view'])
-    if retained is not None:
-        for field in ('search','portfolio_context','final_coverage_mechanisms','selection','candidate_nomination_policy','candidate_nomination_mechanisms','supervision_request'):
-            if field in retained:job[field]=retained[field]
-    elif (purpose is None or consultation and role=='H') and not job.get('formal_review') and final_report is None and engineering_repair is None and policy.get('search_policy') is not None:
+    if (purpose is None or consultation and role=='H') and not job.get('formal_review') and final_report is None and engineering_repair is None and policy.get('search_policy') is not None:
         from . import search
         job['search'] = search.bind(root, step, role, protocol, state=state, unified=True,
             job=job,parent_jobs={number:facts['job'] for number,facts in parent_facts.items()})
-    if retained is None and role=='A' and purpose is None and review_binding is None and final_report is None and policy.get('selection_policy') is not None:
+    if role == 'A' and purpose is None and (review_binding is None) and (final_report is None) and (policy.get('selection_policy') is not None):
         from . import shortlist
         job['selection']=shortlist.bind_normal(root,job)
-    if retained is None and role=='W' and job.get('search') is not None and policy.get('candidate_nomination_policy') is not None:
+    if role == 'W' and job.get('search') is not None and (policy.get('candidate_nomination_policy') is not None):
         job['candidate_nomination_policy']=policy['candidate_nomination_policy']
         if (job['search'].get('focus') or {}).get('action')=='screen':
             job['candidate_nomination_mechanisms']=[dict(mechanism_ref=ref,status=item['status'])
@@ -3178,14 +3234,9 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
         else:
             job['candidate_nomination_mechanisms']=[dict(mechanism_ref=row['mechanism_ref'],status=row['status'])
                 for row in (job['search'].get('breadth') or {}).get('mechanisms',[])]
-    if retained is None:
-        if supervision_request is not None:job['supervision_request']=supervision_request
-        job['scientific_response_fields']=response_fields(job,policy)
-    elif 'scientific_response_fields' in retained:
-        job['scientific_response_fields']=retained['scientific_response_fields']
-    if retained is not None:
-        if 'scientific_work_unit' in retained:job['scientific_work_unit']=retained['scientific_work_unit']
-    elif role=='W':
+    if supervision_request is not None:job['supervision_request']=supervision_request
+    job['scientific_response_fields']=response_fields(job,policy)
+    if role=='W':
         from . import guidance
         action='validate' if delivery_review.scope(job)=='delivery_correction' else ((job.get('search') or {}).get('focus') or {}).get('action')
         if action in guidance.WORK_UNITS:job['scientific_work_unit']=guidance.WORK_UNITS[action]
@@ -3193,25 +3244,17 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
         job['correction_request'] = correction_request
         from . import correction
         correction.validate_job(root, job)
-    if retained is not None and 'delivery_review_state' in retained:
-        job['delivery_review_state']=retained['delivery_review_state']
-    elif retained is None and (policy.get('delivery_review_policy') or {}).get('rework_enabled') is True:
+    if (policy.get('delivery_review_policy') or {}).get('rework_enabled') is True:
         job['delivery_review_state']=delivery_review.freeze_state(job,sources=parent_facts,
             selected=policy['delivery_review_policy'],
             limits=budget._snapshot(root,base,events) if delivery_review.scope(job)=='delivery_review' else None)
-    if retained is not None:
-        if 'worker_continuation' in retained:
-            job['worker_continuation']=retained['worker_continuation']
-        if 'delivery_context' in retained:
-            job['delivery_context']=retained['delivery_context']
-    else:
-        from . import continuation
-        worker_continuation=continuation.consultation_binding(root,job,parents=parent_facts)
-        if worker_continuation is not None:
-            job['worker_continuation']=worker_continuation
-            delivery_context=continuation.delivery_context_from_facts(job,parents=parent_facts)
-            if delivery_context is not None:
-                job['delivery_context']=delivery_context
+    from . import continuation
+    worker_continuation=continuation.consultation_binding(root,job,parents=parent_facts)
+    if worker_continuation is not None:
+        job['worker_continuation']=worker_continuation
+        delivery_context=continuation.delivery_context_from_facts(job,parents=parent_facts)
+        if delivery_context is not None:
+            job['delivery_context']=delivery_context
     if purpose == 'closeout' and delivery_sources.get('catalogue'):
         catalogue_path = work / 'inputs/delivery-candidates.json'
         catalogue = dict(items=delivery_sources['items'], omitted_count=delivery_sources['omitted_count'])
@@ -3223,10 +3266,10 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
         else:
             write(catalogue_path, catalogue)
             catalogue_path.chmod(0o400)
-    if role=='A' and purpose!='worker_consultation' and job.get('formal_review_version')==1 and not job.get('formal_review') and (retained is None or 'formal_review_choices' in retained):
+    if role == 'A' and purpose != 'worker_consultation' and (job.get('formal_review_version') == 1) and (not job.get('formal_review')):
         from . import formal_review
         job['formal_review_choices']=formal_review.choice_constraints(root,job,
-            retained['formal_review_choices']['unavailable'] if retained is not None else None)
+            None)
     from . import material_references
     scientific = review_binding.get('compiler_scientific_materials', []) if review_binding is not None else []
     job['material_refs'] = material_references.references(
@@ -3235,60 +3278,45 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
         job['direct_materials'] = material_references.materials(job['material_refs'], sources=parent_facts)
     if 'selected_inputs' in job:
         job['selected_inputs'] = material_references.bind_selected(job['selected_inputs'], sources=parent_facts)
-    # Retained legacy jobs keep their exact identity and remain unqualified.
-    if retained is None or 'source_provenance' in retained:
-        from . import qualification
-        inputs=qualification.input_facts(root,job,base=base,head=head,sources=parent_facts,
-            material_paths=material_paths,review_binding=review_binding)
-        job['source_provenance'],document=qualification.bind_inputs_from_facts(root,job,facts=inputs)
-        job['source_restrictions']=qualification.status_from_facts(job,document,facts=inputs)
+    from . import qualification
+    inputs=qualification.input_facts(root,job,base=base,head=head,sources=parent_facts,
+        material_paths=material_paths,review_binding=review_binding)
+    job['source_provenance'],document=qualification.bind_inputs_from_facts(root,job,facts=inputs)
+    job['source_restrictions']=qualification.status_from_facts(job,document,facts=inputs)
     from . import execution_authority
     authority_facts=execution_authority.job_facts(root,job,base=base,policy=policy,sources=parent_facts)
     execution_authority.bind_job(root,job,facts=authority_facts)
-    if retained is None and policy.get('correction_policy') is not None:
+    if policy.get('correction_policy') is not None:
         from . import correction
         job['control_cut'] = dict(correction_events=correction.freeze_prefix(root))
-    elif retained is not None and 'control_cut' in retained:
-        job['control_cut'] = retained['control_cut']
-    if retained is not None and 'managed_execution_wait' in retained:
-        job['managed_execution_wait'] = retained['managed_execution_wait']
-    elif retained is None and role=='W' and 'experiment_mode' in job:
+    if role == 'W' and 'experiment_mode' in job:
         from . import managed_wait
         job['managed_execution_wait'] = managed_wait.capability(root,job)
     from . import user_guidance
-    # Keep the exact schema of previously frozen W jobs, including their repair attempts.
-    if role=='W' and (retained.get('optional_worker_summary') is True if retained is not None
-            else response_options(job)['worker_evidence_consultation']):
+    if role=='W' and (response_options(job)['worker_evidence_consultation']):
         job['optional_worker_summary']=True
-    if retained is None:
-        review_phase = (_load_delivery_review_phase(root, job, base=base,
-            sources=dict(parent_facts), members=dict(parent_members))
-            if delivery_review.scope(job) == 'delivery_review' else None)
-        job['role_purpose_instruction']=guidance.role_contract(job, review_phase=review_phase)
-    elif 'role_purpose_instruction' in retained:
-        job['role_purpose_instruction']=retained['role_purpose_instruction']
+    review_phase = (_load_delivery_review_phase(root, job, base=base,
+        sources=dict(parent_facts), members=dict(parent_members))
+        if delivery_review.scope(job) == 'delivery_review' else None)
+    job['role_purpose_instruction']=guidance.role_contract(job, review_phase=review_phase)
     from .protocol import require_job_format
     require_job_format(job)
-    with user_guidance.binding_from_base(root,step,role,retained,base=base) as (statements,guidance_current):
+    with user_guidance.binding_facts_from_base(root,step,role,None,base=base) as (statements,guidance_current,binding_head):
         if statements:
             job['user_guidance'] = statements
-        for path, value in ((root / 'jobs' / f'{step:03d}.json', job_record(job)),
-                            (work / 'science-task.json', _validate_task_view(root, work, job) if retained is not None else _science_view(job,root,parent_sources=parent_views,policy=policy,qualified_materials=authority_facts['qualified_materials'],execution_fact_view=job['history'].get('execution_facts'))),
-                            (host_record(work) / 'science-result.schema.json', read(regular(host_record(work) / 'science-result.schema.json')) if retained is not None else result_schema(role, protocol, 'selection' in job,**response_options(job)))):
-            if path.exists():
-                if read(regular(path)) != value:
-                    raise ValueError('Frozen scientific task changed')
-            elif path.name == 'science-result.schema.json':
-                from . import shared_originals
-                payload=(json.dumps(value,ensure_ascii=False,indent=2,allow_nan=False)+'\n').encode('utf-8')
-                original=shared_originals.publish_bytes(root,payload,policy=policy.get('storage_policy'),context=input_inventory.context)
-                shared_originals.link(original,path,size_bytes=len(payload),root=root,
-                    policy=policy.get('storage_policy'),context=input_inventory.context)
-            else:
-                write(path, value)
-        acceptance=accepted_budget.job_acceptance_facts(root,step,base=base)
-        head=accepted_budget.accept_job_from_facts(root,step,job,facts=acceptance,
-            guidance_current=guidance_current)
+        acceptance=accepted_budget.job_acceptance_from_head(step,head=binding_head)
+        def publish_schema(path, value):
+            from . import shared_originals
+            payload=(json.dumps(value,ensure_ascii=False,indent=2,allow_nan=False)+'\n').encode('utf-8')
+            original=shared_originals.publish_bytes(root,payload,policy=policy.get('storage_policy'),context=input_inventory.context)
+            shared_originals.link(original,path,size_bytes=len(payload),root=root,
+                policy=policy.get('storage_policy'),context=input_inventory.context)
+        head=publish_task(root,job,
+            science_task=_science_view(job,root,parent_sources=parent_views,policy=policy,
+                qualified_materials=authority_facts['qualified_materials'],
+                execution_fact_view=job['history'].get('execution_facts')),
+            result_schema=result_schema(role,protocol,'selection' in job,**response_options(job)),
+            facts=acceptance,guidance_current=guidance_current,schema_publisher=publish_schema)
     skill_supply.project(root, policy, job)
     return job
 
@@ -3409,7 +3437,7 @@ def _current_candidate_payload(root, job, authored, *, inventory):
                 raise ValueError('Prepared scientific publication changed its result original')
             data=regular(result).read_bytes()
             _verify_result_binding(seal,data)
-            owner=originals.node_from_base(root,job['step'],base=inventory.base)
+            owner=originals.node_from_head(root,job['step'],head=inventory.head)
             facts=_candidate_resolution_facts(job,authored,source=owner,source_facts=dict(
                 job=job,owner=owner,observation=dict(managed_calls=inventory.managed_calls)))
             search_delta=pending.get('search_delta')
@@ -3729,9 +3757,8 @@ def validate(work: Path):
     return saved
 
 
-def _validate_task_view(root, work, job):
+def _validate_task_view(root, work, job, *, view):
     """Check frozen scientific input bindings, not a later prompt generator."""
-    view=read(regular(work/'science-task.json'))
     if job.get('formal_review'):
         from . import formal_review, user_guidance
         expected_guidance=user_guidance.public(job)
@@ -3786,6 +3813,14 @@ def _validate_assessment_handoff(root, job, *, base, head, sources, members):
             raise ValueError('Assessment sources changed their exact W/H decision lineage')
     from . import accepted_prefix
     prefix = accepted_prefix.for_job(job)
+    for key, role in (('current_w', 'W'), ('current_h', 'H')):
+        if key in handoff:
+            step = int(Path(handoff[key]).parts[2])
+            if step not in members:
+                members[step] = accepted_prefix.member(root, prefix, step)
+            _load_parent_source(root,step,base=base,head=head,sources=sources,members=members,prefix=prefix)
+            if sources[step]['job']['role'] != role:
+                raise ValueError('Assessment sources changed their exact W/H decision lineage')
     if 'previous_a' in handoff:
         prior = handoff['previous_a']
         if not isinstance(prior, dict) or type(prior.get('step')) is not int or not 0 < prior['step'] < job['step']:
@@ -3839,11 +3874,11 @@ def _validate_assessment_handoff(root, job, *, base, head, sources, members):
 
 
 def _validate_inputs(root, work, job, *, _policy=None, _sources=None):
-    if read(regular(Path(root)/'jobs'/f'{job["step"]:03d}.json'))!=job_record(job):
-        raise ValueError('Scientific inputs differ from their accepted canonical job')
     from . import accepted_budget
     base=settings(root)
     head=accepted_budget.load(root,base=base)
+    if read_accepted_job(root,job['step'],head=head)!=job_record(job):
+        raise ValueError('Scientific inputs differ from their accepted canonical job')
     policy=settings_for_job(root,job,base=base,head=head) if _policy is None else _policy
     return load_validated_input_facts(root,work,job,base=base,policy=policy,head=head,
         sources=_sources)['document']
@@ -3861,6 +3896,8 @@ def load_validated_input_facts(root,work,job,*,base,policy,head,sources=None):
     require_job_format(job)
     require_settings_format(base)
     require_settings_format(policy)
+    task_view=read_accepted_task(root,job['step'],head=head,
+        members=('science_task',))['science_task']
     sources = {} if sources is None else sources
     if job.get('fork_source') is not None:
         from . import fork_runtime, fork_sources, formal_review, engineering
@@ -3870,8 +3907,6 @@ def load_validated_input_facts(root,work,job,*,base,policy,head,sources=None):
         document=facts['inputs']['document']
         review_binding=formal_review.validate_job(root, job, sources=facts['sources'])
         engineering.validate_job(root, job)
-        task_view=fork_runtime._selected_science_view(job,selected=selected,policy=policy,
-            qualified=facts['authority']['qualified_materials'])
         return dict(document=document, sources=facts['sources'], inputs=facts['inputs'],task_view=task_view,
             review_binding=review_binding,
             inherited_supervision_admission=facts.get('inherited_supervision_admission',False))
@@ -3925,7 +3960,7 @@ def load_validated_input_facts(root,work,job,*,base,policy,head,sources=None):
             raise ValueError('Frozen audit projection differs from its task boundary')
     if job.get('role_guidance') and job.get('native_role_instruction') != job['role_guidance']:
         raise ValueError('Native role instruction differs from its frozen scientific guidance')
-    task_view=_validate_task_view(root,work,job)
+    task_view=_validate_task_view(root,work,job,view=task_view)
     if job['global_materials'] != _global_materials(root,base=base):
         raise ValueError('Bound global context changed')
     if job.get('purpose')=='worker_consultation':

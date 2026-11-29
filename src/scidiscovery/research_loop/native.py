@@ -993,19 +993,27 @@ def _usage_event(event):
     return dict(input_tokens=value['input_tokens'], cached_input_tokens=cached, output_tokens=value['output_tokens'])
 
 
+def _load_published_native_task(root, step, *, material_sources):
+    from . import accepted_budget, handoff_state
+    from . import contracts as _contracts
+    from .protocol import require_current, require_job_format, require_settings_format
+
+    base = require_current(root)
+    head = accepted_budget.load(root, base=base)
+    frozen = _contracts.read_accepted_task(root, step, head=head)
+    retained = require_job_format(frozen['job'])
+    job = handoff_state.material_inputs(root, retained, sources=material_sources, base=base)
+    policy = configuration_updates.policy_for_job(root, job, base=base, head=head)
+    _contracts.require_task_view_version(job)
+    return job, require_settings_format(policy), frozen['science_task']
+
+
 def execute_native(root: Path, step: int, *, final_report=None):
     """Submit once, then wait for the same durable local runner."""
-    from .protocol import require_current
-    require_current(root)
-    from . import contracts as _contracts
-    require_current(root,_contracts.read(_contracts.regular(Path(root)/'jobs'/f'{step:03d}.json')))
-    settings = configuration_updates.for_step(root, step)
+    job, settings, _ = _load_published_native_task(root, step, material_sources={})
     record = execution.record(root, step)
     record.mkdir(parents=True, exist_ok=True)
     job_path = root / "jobs" / f"{step:03d}.json"
-    producer_sources={}
-    job = _contracts.read_job(job_path,sources=producer_sources)
-    _contracts.require_task_view_version(job)
     profile_binding = profiles.binding(settings, job)
     initial_backend=backends.selected(settings).for_job(job)
     initial_backend.project_skills(root,settings,job)
@@ -1262,16 +1270,11 @@ def _output_repair_tool(job, session, tool, outcome, *, legacy_argv=None):
 
 
 def run_native(root: Path, step: int, attempt=0):
-    from .protocol import require_current
-    require_current(root)
     from . import contracts as _contracts, native_execution
     work = workspace(root, step)
     job_path = root / 'jobs' / f'{step:03d}.json'
     producer_sources={}
-    job = _contracts.read_job(job_path,sources=producer_sources)
-    require_current(root,job)
-    _contracts.require_task_view_version(job)
-    settings = configuration_updates.for_job(root,job)
+    job, settings, task = _load_published_native_task(root, step, material_sources=producer_sources)
     record = execution.record(root, step, attempt)
     record.mkdir(parents=True, exist_ok=True)
     native_facts=native_execution.load_native_facts(record,task_ref=record_ref(job_path))
@@ -1442,7 +1445,6 @@ def run_native(root: Path, step: int, attempt=0):
     (work / 'work').mkdir(exist_ok=True)
     budget = usage(root)
     limits = control_budget.snapshot(root, settings)
-    task=read(_contracts.regular(work/'science-task.json'))
     from . import shared_input_views
     shared_input_views.validate_task_from_facts(job,task)
     if job.get('formal_review'):

@@ -22,6 +22,7 @@ fragment 1 或缺 handoff 标记的格式，在科学解释或新效果前拒绝
 ## 原件与私有绑定
 
 控制层默认不计算科学数据或输出哈希。哈希仅限审批绑定、确实需要持久幂等的小型控制请求、
+准备任务的三个记录、
 fork manifest v2 中复制的 `host_proof` 控制文件（不含 `settings.json`、
 `settings-identity.json` 与 `native.jsonl`）、提交账本 `fetch` 恢复时对暂存文件的核对，
 以及宿主拥有的 Git 代码捕获。声明工程基础采用普通 Git 工作树检查，控制层不逐个读取
@@ -41,6 +42,13 @@ manifest；外部只读科学输入保留冻结文件身份绑定。独立归档
 一次性工程救援命令、历史执行豁免及旧用量回执的派生修正已退役；依赖这些救援记录的实例不再受支持。有界 `worker-closeout`、当前同 session 增量计量、普通重启恢复和增额后的续接仍按各自门槛支持。
 Linux 只读挂载保护科学命名空间中的
 选定输入；可信同 UID 进程仍是软边界，不承诺防止主动改写或检测内容篡改。
+
+普通任务和 fork 选中任务都以持久 `job_accept` 事件为发布完成点。该事件绑定 job、
+`science-task.json` 视图和结果 schema 的精确路径、字节数及 SHA-256。已接受任务索引
+投影此绑定，`job_ref` 和 `task_ref` 继续采用纯路径格式。事件前留下的文件属于草稿，
+不占用已准备步数。只需判断准备状态的读取方使用已接受事实，打开冻结任务的负责方
+核验相应原件。事件落盘后即使 head 更新中断也可重开。恢复保留原视图，并在接受后
+幂等结算已绑定的用户指导。
 
 新实例由 `scid-research` 管理，实验工具为 `scid-experiment`。没有 LLM Root、MCP 调度服务或后台 Root daemon。
 核心提供薄 CLI 与实例 UI；旧 CLI/MCP/UI、Root 宿主、平台配置生成与 legacy systemd 部署已退役。

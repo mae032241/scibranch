@@ -17,7 +17,7 @@ import uuid
 from . import budget, contracts, history, native, runtime, search, correction, semantic, execution, continuation, guidance, checkpoint, role_share, shortlist, engineering, worker_delivery
 from .output_repair import OutputRepairRequired
 from .routing import Route
-from . import managed_wait, configuration_updates, handoff_state, budget_limits, supervision, delivery_review
+from . import accepted_budget, managed_wait, configuration_updates, handoff_state, budget_limits, supervision, delivery_review
 
 _DEFAULT_ROLE_GUIDANCE = object()
 _DEFAULT_SUPERVISION_POLICY = object()
@@ -919,7 +919,9 @@ def _finish(root, settings, status, completed, last, *, reason=None, next_role=N
     result = dict(status=status, goal_id=settings["goal_id"], completed_steps=completed,
         last_step=completed or None, usage=native.usage(root),
         goal_completion="not_asserted", unmet_goal=settings["objective"])
-    state = budget.closeout_state(root)
+    head = accepted_budget.read(root)
+    events, _ = budget._events_from_state(head)
+    state = budget.closeout_state(root, events=events)
     actions = state['actions']
     confirmed = [row['outcome']['result'] for row in actions if row['outcome'] is not None
         and row['intent']['action_kind'] == 'confirm' and row['outcome']['result']['status'] == 'confirmed']
@@ -933,7 +935,7 @@ def _finish(root, settings, status, completed, last, *, reason=None, next_role=N
             route_reason=last.get("route_reason", ""), summary=contracts.result_summary(last),
             limitations=last["limitations"],
             scientific_output_path=str(execution.raw(root, completed)))
-        if (Path(root) / 'jobs' / f'{completed:03d}.json').exists():
+        if head.row(f'job/{completed:03d}') is not None:
             control = contracts.read(_record(root, completed) / 'result-identity.json').get('control_outcome')
             if control is not None:
                 result['control_outcome'] = control
@@ -1054,16 +1056,16 @@ def _unavailable_consultation_route(root, settings, completed, last, *, job, rec
 
 
 def _check_job(root, settings, step, role, parents, instruction, evidence_return, correction_request=None,
-        author_correction=None, supervision_request=None):
+        author_correction=None, supervision_request=None, *, head, raw):
     """A retained node must be the exact job selected by its sealed predecessor."""
-    job = contracts.read_job(root / "jobs" / f"{step:03d}.json", base=settings)
-    if job.get('fork_source'):
+    if raw.get('fork_source'):
         from . import fork_runtime
-        fork_runtime.validate_selected_job(root, contracts.workspace(root, step), job)
+        job = fork_runtime.build_selected_job(root, step)
         if (job['role'], job['instruction'], job.get('evidence_return'), job.get('correction_request'), job.get('author_correction'), job.get('supervision_request')) != (
                 role, instruction, evidence_return, correction_request, author_correction, supervision_request):
             raise ValueError('Fork task differs from its exact bootstrap route')
         return job
+    job = handoff_state.material_inputs(root, raw, sources={}, base=head.base, source=None)
     expected_refs = [dict(path=f"inputs/parents/{parent:03d}/conclusion.json",size_bytes=execution.raw(root,parent).stat().st_size)
         for parent in parents]
     if (evidence_return or {}).get('kind')=='formal_review':
@@ -1264,7 +1266,8 @@ def _step_numbers(root, first_step):
     from . import control_operations
     step = first_step
     while True:
-        if (not (root / 'jobs' / f'{step:03d}.json').exists()
+        head = accepted_budget.read(root)
+        if (head.row(f'job/{step:03d}') is None
                 and not (root / 'pause.request').exists() and not budget.execution_blocked(root)):
             control_operations.apply_pending_budget(root)
             configuration_updates.bind_new_job(root, step)
@@ -1277,11 +1280,11 @@ def _step_numbers(root, first_step):
 
 def _wait_continuation_target(root):
     """Capture the last exact wait while the caller owns the controller writer."""
-    paths = list((root / 'jobs').glob('[0-9]*.json'))
-    if not paths:
+    head = accepted_budget.read(root)
+    steps = head.job_steps()
+    if not steps:
         return None
-    path = max(paths, key=lambda path: int(path.stem))
-    job = contracts.read(contracts.regular(path))
+    job = contracts.read_accepted_job(root, max(steps), head=head)
     step = job['step']
     record = _record(root, step)
     identity = record / 'result-identity.json'
@@ -1305,7 +1308,8 @@ def _continue_wait(root, step, job, result, next_role, target):
         if contracts.read(contracts.regular(path)) != expected:
             raise ValueError('Wait continuation differs from its exact sealed source')
         return True
-    if target != expected or (root / 'jobs' / f'{step + 1:03d}.json').exists():
+    head = accepted_budget.read(root)
+    if target != expected or head.row(f'job/{step + 1:03d}') is not None:
         return False
     contracts.write(path, expected)
     return True
@@ -1492,7 +1496,7 @@ def _recover_cursor(root, *, fork, resumed, head, events):
     if saved is None:
         slot=head['current_job']
         if slot is not None and slot['step']>=first_step:
-            job=contracts.read(contracts.regular(root/'jobs'/f'{slot["step"]:03d}.json'))
+            job=contracts.read_accepted_job(root, slot['step'], head=head)
             route=Route(role=job['role'],
                 parents=[int(Path(ref['path']).parts[2]) for ref in job['direct_refs']],
                 instruction=job.get('instruction',''),evidence_return=job.get('evidence_return'),
@@ -1648,17 +1652,23 @@ def _run(root, *, continue_wait=None):
         return _start_budget_closeout(root,cutoff,step,blocked_role,reason,resume_cursor=cursor,sources=sources)
     for step in _step_numbers(root, first_step):
         # Reserve pending edits once at a new-node boundary, before admission.
-        settings = configuration_updates.for_new_job(root, step)
+        head = accepted_budget.read(root)
+        prepared_job = (contracts.read_accepted_job(root, step, head=head)
+            if head.row(f'job/{step:03d}') is not None else None)
+        settings = (configuration_updates.policy_for_job(root, prepared_job, base=head.base, head=head)
+            if prepared_job is not None else
+            configuration_updates.policy_for_new_job(root, step, base=head.base, head=head))
         record = _record(root, step)
         work = contracts.workspace(root, step)
         identity = record / "result-identity.json"
-        successor_path=root/'jobs'/f'{step+1:03d}.json'
-        if identity.exists() and successor_path.exists():
+        if identity.exists() and head.row(f'job/{step+1:03d}') is not None:
             # The frozen successor records the routing decision already made
             # for this seal, including correction/refusal outcomes. Recover that
             # saved fact without replaying the author's historical gates.
-            job=contracts.read(root/'jobs'/f'{step:03d}.json')
-            successor=contracts.read(contracts.regular(successor_path))
+            job=prepared_job
+            if job is None:
+                raise ValueError('Sealed scientific node has no accepted task')
+            successor=contracts.read_accepted_job(root, step+1, head=head)
             if job['role']=='H':current_h=step
             if job['role']=='W':current_w=step
             completed=step;last=handoff_state.read_sealed(root,step)
@@ -1680,11 +1690,10 @@ def _run(root, *, continue_wait=None):
                 record / "native-outcome.json", record / "science-output.json", record / "result.json"))
             if retained:
                 budget.transition(root, 'advance', 'recover_original')
-                job_path = root / 'jobs' / f'{step:03d}.json'
-                if not job_path.exists():
+                if head.row(f'job/{step:03d}') is None:
                     return _finish(root, settings, "native_outcome_unsealed", completed, last,
                         reason="The original scientific job is missing; retained work is preserved without replay", next_role=role)
-                retained_job = contracts.read(job_path)
+                retained_job = prepared_job
                 if (runtime.node_state(root, step) in {"running","waiting","terminal","interrupted","unstarted"} or checkpoint.enabled(root, retained_job)
                         or worker_delivery.applicable(retained_job)):
                     try:
@@ -1730,8 +1739,8 @@ def _run(root, *, continue_wait=None):
                         reason="Retain the original native work; its terminal scientific output is unverified",
                         next_role=role)
                 try:
-                    _check_job(root, settings, step, role, parents, instruction, evidence_return, correction_request,
-                        author_correction, supervision_request)
+                    retained_job = _check_job(root, settings, step, role, parents, instruction, evidence_return, correction_request,
+                        author_correction, supervision_request, head=head, raw=retained_job)
                     if not (execution.origin(root,step)/'result-identity.json').exists():
                         continuation.seal_or_repair(root,step,inventory=contracts.accept_current_inventory(root,step))
                 except managed_wait.ExecutionWaiting as error:
@@ -1781,16 +1790,18 @@ def _run(root, *, continue_wait=None):
                 if _budget_denied(node_limit):
                     return start_final(completed, step, role, node_limit)
                 return _finish(root, settings, node_limit, completed, last, next_role=role)
-            if (root / 'jobs' / f'{step:03d}.json').exists():
+            checked_job = None
+            if head.row(f'job/{step:03d}') is not None:
                 try:
-                    _check_job(root, settings, step, role, parents, instruction, evidence_return,
-                               correction_request, author_correction, supervision_request)
+                    checked_job = _check_job(root, settings, step, role, parents, instruction, evidence_return,
+                               correction_request, author_correction, supervision_request, head=head, raw=prepared_job)
                 except ValueError:
                     return _finish(root, settings, 'retained_job_conflict', completed, last,
                         reason='A prepared task differs from the exact retained scientific route', next_role=role)
             try:
                 if fork is not None and step == fork['next_step']:
-                    job = fork_runtime.build_selected_job(root, step)
+                    job = (checked_job if checked_job is not None and checked_job.get('fork_source')
+                        else fork_runtime.build_selected_job(root, step))
                 else:
                     job = contracts.build_job(root, step, role, list(parents), instruction=instruction,
                         evidence_return=evidence_return, correction_request=correction_request,
@@ -1944,7 +1955,9 @@ def _closeout_accepted_slots(root, step):
 
 
 def _closeout_result(root, status, *, reason=None, step=None, read_only=False, diagnostic=None):
-    state = budget.closeout_state(root)
+    head = accepted_budget.read(root)
+    events, _ = budget._events_from_state(head)
+    state = budget.closeout_state(root, events=events)
     query_limits = budget.status_snapshot(root) if read_only else None
     begin = state['begin']
     all_actions = state['actions']
@@ -1953,14 +1966,11 @@ def _closeout_result(root, status, *, reason=None, step=None, read_only=False, d
     closed, pending = [], []
     last_science = None
     if begin is not None:
-        from . import accepted_budget
-        head = accepted_budget.read(root)
         # The phase owns this known closeout range. Earlier nodes already
         # belong to its cutoff; status never discovers the research history.
         for number in range(begin['first_step'], head['max_local_step'] + 1):
-            path = root / 'jobs' / f'{number:03d}.json'
-            if not path.exists():continue
-            job = contracts.read(contracts.regular(path))
+            if head.row(f'job/{number:03d}') is None:continue
+            job = contracts.read_accepted_job(root, number, head=head)
             if job.get('purpose') != 'closeout' and not job.get('final_only'):continue
             if (_record(root, number) / 'result-identity.json').exists():
                 last_science = handoff_state.read_sealed(root, number)
@@ -2068,7 +2078,7 @@ def _closeout_result(root, status, *, reason=None, step=None, read_only=False, d
         previous_submission_observation=previous['actual_submission'], existing_A_recommendation=latest_recommendation,
         last_confirmed=confirmed[-1] if confirmed else None,
         current_actual='unknown' if state['unresolved_operations'] or pending_confirmation else (confirmed[-1] if confirmed else None))
-    if last is not None and (root / 'jobs' / f'{last:03d}.json').exists():
+    if last is not None and head.row(f'job/{last:03d}') is not None:
         # Inherited science supplies evidence, not a child completion/overrun.
         completion = contracts.read(execution.record(root, last) / 'native-outcome.json').get('final_a_completion')
         if completion is not None:
@@ -2136,14 +2146,15 @@ def _closeout_native_call(root, step, *, begin, repair, launch=False):
 
 
 def _closeout_funds(root, *, preparation_seconds=0., step=None, author_required=True, limits=None):
-    settings = configuration_updates.current(root)
+    head = accepted_budget.read(root)
+    settings = configuration_updates.current_policy(root, base=head.base, head=head)
     policy = settings.get('delivery_policy')
     if policy is None:
         return False
     meter = native.usage(root)
     limits = budget.snapshot(root) if limits is None else limits
     floor = budget.closeout_floor(settings, preparation_seconds=preparation_seconds)
-    additional = int(author_required and not (step is not None and (root / 'jobs' / f'{step:03d}.json').exists()))
+    additional = int(author_required and not (step is not None and head.row(f'job/{step:03d}') is not None))
     author = policy['closeout_a'] if author_required else dict(max_observed_tokens=0,max_seconds=0)
     return (not budget_limits.reached(budget_limits.remaining(limits['max_tokens'],
             meter.get('accounted_tokens',meter['observed_tokens'])))
@@ -2244,8 +2255,8 @@ def _start_budget_closeout(root, cutoff, step, blocked_role, reason, *, resume_c
     if budget.final_a_barrier(root) is not None:
         return _collect_final_a(root, budget.final_a_barrier(root))
     stopped = None
-    path = root / 'jobs' / f'{step:03d}.json'
-    if path.exists():
+    head = accepted_budget.read(root)
+    if head.row(f'job/{step:03d}') is not None:
         # Preserve every prepared or cleaned stopped original, including an A.
         # A FINAL assignment is explicit and never relabels its original job.
         try:
@@ -2272,12 +2283,12 @@ def _run_final(root, begin, *, sources=None):
         return _closeout_result(root, 'exported_unsubmitted', reason='original_pause_requires_release')
     step = begin['first_step']
     from . import fork_runtime
-    path = root / 'jobs' / f'{step:03d}.json'
     fork = fork_runtime.bootstrap(root)
     if fork is not None and step == fork['next_step'] and fork['intent_kind']=='final':
         fork_runtime.build_selected_job(root, step)
-    if path.exists():
-        job = contracts.read(path)
+    head = accepted_budget.read(root)
+    if head.row(f'job/{step:03d}') is not None:
+        job = contracts.read_accepted_job(root, step, head=head)
         if not job.get('final_only'):
             return _closeout_result(root, 'retained_job_conflict', reason='final_assignment_changed', step=step)
     else:
@@ -2302,7 +2313,7 @@ def _run_final(root, begin, *, sources=None):
         if sources is not None:
             members = ((job['step'],job['role'],seal_ref) for job,_,_,seal_ref in sources)
         else:
-            from . import accepted_budget, accepted_search
+            from . import accepted_search
             head = accepted_budget.read(root)
             def known_members():
                 for reference in cursor['source_refs']:
@@ -2386,7 +2397,8 @@ def _collect_final_a(root, accepted):
     """Restore only the accepted original, bypassing earlier routing decisions."""
     step = accepted['step']
     record = _record(root, step)
-    job = contracts.read(contracts.regular(root / 'jobs' / f'{step:03d}.json'))
+    head = accepted_budget.read(root)
+    job = contracts.read_accepted_job(root, step, head=head)
     if not (record / 'result-identity.json').exists():
         try:
             if (record / 'native-intent.json').exists():
@@ -2412,7 +2424,8 @@ def _start_closeout(root, cutoff, first_step, reason, *, export_only=False, auth
         return _run_closeout(root)
     if not export_only and authorization_step is None:
         return _start_budget_closeout(root, cutoff, first_step, 'A', reason)
-    if (root / 'jobs' / f'{first_step:03d}.json').exists():
+    head = accepted_budget.read(root)
+    if head.row(f'job/{first_step:03d}') is not None:
         return _closeout_result(root, 'retained_job_conflict', reason='Closeout cannot replace a prepared scientific task', step=first_step)
     if (root / 'pause.request').exists() or correction.gate(root, cutoff) is not None:
         return _closeout_result(root, 'closeout_blocked', reason='Original pause requires its existing release or exact ack')
@@ -2452,7 +2465,9 @@ def _run_delivery_actions(root, job, result):
     from . import delivery
     if _worker_led_final_required(job):
         return _start_budget_closeout(root, job['step'], job['step'] + 1, 'A', 'final_author_required')
-    state = budget.closeout_state(root)
+    head = accepted_budget.read(root)
+    events, _ = budget._events_from_state(head)
+    state = budget.closeout_state(root, events=events)
     policy = contracts.settings(root, job)['delivery_policy']
     if policy['adapter'] is None:
         return _closeout_result(root, 'exported_unsubmitted', reason='No external delivery adapter was configured')
@@ -2476,11 +2491,11 @@ def _run_delivery_actions(root, job, result):
                 diagnostic=getattr(error,'diagnostic',None))
         kind = 'submit'
     direct = budget.direct_delivery_scope(state['begin'], binding['decision'], binding)
-    successor = root / 'jobs' / f'{job["step"]+1:03d}.json'
-    if (not actions and budget.final_a_barrier(root) is None
-            and successor.exists() and contracts.read(successor).get('role') == 'A'
-            and contracts.read(successor).get('purpose') == 'closeout'):
-        return _closeout_result(root, 'closeout_budget_unavailable', reason='final_author_required')
+    if not actions and budget.final_a_barrier(root) is None:
+        successor = (contracts.read_accepted_job(root, job['step']+1, head=head)
+            if head.row(f'job/{job["step"]+1:03d}') is not None else None)
+        if successor is not None and successor.get('role') == 'A' and successor.get('purpose') == 'closeout':
+            return _closeout_result(root, 'closeout_budget_unavailable', reason='final_author_required')
     while True:
         try:
             intent = budget.accept_action(root, kind, binding['operation_id'], binding['decision'], binding,
@@ -2527,7 +2542,9 @@ def _run_direct_delivery(root, begin):
     """Consume only the ordinary A's exact choice; failure grants no new science."""
     from . import delivery
     step=begin['authorization_step']
-    job=contracts.read_job(root/'jobs'/f'{step:03d}.json')
+    head = accepted_budget.read(root)
+    raw = contracts.read_accepted_job(root, step, head=head)
+    job = handoff_state.material_inputs(root, raw, sources={}, base=head.base, source=None)
     result=handoff_state.read_sealed(root, step)
     if job['role']!='A' or job.get('purpose') is not None or result['next_action']!='deliver' or step!=begin['source_cutoff']:
         raise ValueError('Original direct delivery authorization changed')
@@ -2564,15 +2581,20 @@ def _run_closeout(root):
     if begin.get('authorization_step') is not None:
         return _run_direct_delivery(root, begin)
     initial_repair=None
-    first_job=root/'jobs'/f'{begin["first_step"]:03d}.json'
     from . import fork_runtime
     fork = fork_runtime.bootstrap(root)
     selected_closeout = fork is not None and fork['next_step'] == begin['first_step']
     if selected_closeout:
         fork_runtime.build_selected_job(root, begin['first_step'])
-    if first_job.exists():initial_repair=contracts.read(first_job).get('engineering_repair')
-    closeout_settings = configuration_updates.for_new_job(root, begin['first_step'])
-    if closeout_settings.get('selection_policy') and not first_job.exists():
+    head = accepted_budget.read(root)
+    first_prepared = head.row(f'job/{begin["first_step"]:03d}') is not None
+    if first_prepared:
+        first_job = contracts.read_accepted_job(root, begin['first_step'], head=head)
+        initial_repair = first_job.get('engineering_repair')
+        closeout_settings = configuration_updates.policy_for_job(root, first_job, base=head.base, head=head)
+    else:
+        closeout_settings = configuration_updates.policy_for_new_job(root, begin['first_step'], base=head.base, head=head)
+    if closeout_settings.get('selection_policy') and not first_prepared:
         try:
             stopped = shortlist.screen(root, begin)  # Freeze candidate facts before the first closeout A.
         except delivery.DeliveryUnresolved as error:
@@ -2616,14 +2638,19 @@ def _run_closeout(root):
         # labels cannot determine how many new closeout actions fit.
         last_step = max(last_step, begin['first_step'] + budget.effective_max_steps(root) + 1)
     for step in range(begin['first_step'], last_step + 1):
-        if not (root / 'jobs' / f'{step:03d}.json').exists():
+        head = accepted_budget.read(root)
+        if head.row(f'job/{step:03d}') is None:
             configuration_updates.bind_new_job(root, step)
-        closeout_settings = configuration_updates.for_new_job(root, step)
-        if not (root / 'jobs' / f'{step:03d}.json').exists():
+            head = accepted_budget.read(root)
+        prepared_job = (contracts.read_accepted_job(root, step, head=head)
+            if head.row(f'job/{step:03d}') is not None else None)
+        closeout_settings = (configuration_updates.policy_for_job(root, prepared_job, base=head.base, head=head)
+            if prepared_job is not None else
+            configuration_updates.policy_for_new_job(root, step, base=head.base, head=head))
+        if head.row(f'job/{step:03d}') is None:
             from . import control_operations
             control_operations.apply_pending_budget(root)
         record = _record(root, step)
-        path = root / 'jobs' / f'{step:03d}.json'
         if not (record / 'result-identity.json').exists():
             if (root / 'pause.request').exists() or correction.gate(root, begin['source_cutoff']) is not None:
                 return _closeout_result(root, 'closeout_blocked', reason='Original pause remains effective', step=step)
@@ -2635,10 +2662,11 @@ def _run_closeout(root):
                     return closed_early
             else:
                 if repair is not None:
-                    successor = root / 'jobs' / f'{step+1:03d}.json'
-                    prepared_author = (successor.exists() and contracts.read(successor).get('role') == 'A'
-                        and contracts.read(successor).get('purpose') == 'closeout'
-                        and contracts.read(successor).get('source_cutoff') == begin['source_cutoff'])
+                    successor = (contracts.read_accepted_job(root, step+1, head=head)
+                        if head.row(f'job/{step+1:03d}') is not None else None)
+                    prepared_author = (successor is not None and successor.get('role') == 'A'
+                        and successor.get('purpose') == 'closeout'
+                        and successor.get('source_cutoff') == begin['source_cutoff'])
                     if not _repair_funds(root) or prepared_author:
                         return _start_budget_closeout(root, begin['source_cutoff'], step, 'W', 'engineering_repair_budget_unavailable')
 
@@ -2647,8 +2675,8 @@ def _run_closeout(root):
                 if repair is None and not _closeout_funds(root, preparation_seconds=begin['preparation_seconds'], step=step):
                     return _start_budget_closeout(root, begin['source_cutoff'], step, 'W' if repair else 'A', 'closeout_budget_unavailable')
                 budget.transition(root, 'advance', 'closeout_engineering_repair_admission' if repair else 'closeout_author_admission')
-                if path.exists():
-                    prior = contracts.read(path)
+                if prepared_job is not None:
+                    prior = prepared_job
                     if prior.get('purpose') != 'closeout' or prior.get('source_cutoff') != begin['source_cutoff'] or prior.get('direct_originals',prior['direct_refs']) != [dict(path=f'inputs/parents/{parent:03d}/conclusion.json',size_bytes=execution.raw(root,parent).stat().st_size) for parent in parents]:
                         return _closeout_result(root, 'retained_job_conflict', step=step)
                 if repair is None and closeout_settings.get('selection_policy') is not None:
@@ -2656,9 +2684,9 @@ def _run_closeout(root):
                     if stopped is not None:return _closeout_result(root,stopped,step=step)
                 try:
                     if selected_closeout and step == fork['next_step']:
-                        fork_runtime.build_selected_job(root, step)
+                        prepared_job = fork_runtime.build_selected_job(root, step)
                     else:
-                        contracts.build_job(root, step, 'W' if repair else 'A', parents,
+                        prepared_job = contracts.build_job(root, step, 'W' if repair else 'A', parents,
                             instruction=engineering.public(repair)['scope'] if repair else instruction, purpose='closeout',
                             source_cutoff=begin['source_cutoff'], delivery_sources=engineering.sources(root,step),
                             author_correction=author_request if repair is None else None, engineering_repair=repair)
@@ -2667,7 +2695,7 @@ def _run_closeout(root):
                 closed_early = _closeout_native_call(root, step, begin=begin, repair=repair, launch=True)
                 if closed_early is not None:
                     return closed_early
-        job = contracts.read(path)
+        job = prepared_job
         result = handoff_state.read_sealed(root, step)
         final = _final_a_result(root, job, result)
         if final is not None:
@@ -2763,9 +2791,9 @@ def closeout(root, *, export_only=False):
         if fork is None:
             cutoff = 0
             steps = range(1, budget.historical_step_limit(root) + 1)
-            first = max((int(path.stem) for path in (root / 'jobs').glob('*.json')), default=0) + 1
+            first = max(head.job_steps(), default=0) + 1
         else:
-            steps = fork_runtime.local_steps(root)
+            steps = head.job_steps()
             # The frozen selection remains reserved even if operator closeout
             # precedes its first preparation. A new FINAL cannot replace it.
             first = max([fork['next_step'], *steps]) + 1

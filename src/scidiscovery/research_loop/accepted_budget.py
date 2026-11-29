@@ -178,6 +178,19 @@ class AcceptedState(dict):
             return copy.deepcopy(value['previous'])
         raise RuntimeError('Accepted control observation advanced; read a fresh head')
 
+    def job_steps(self):
+        """Enumerate accepted rows, including a durable not-yet-installed tail."""
+        directory = self.root / DIRECTORY / 'rows/c-job/_'
+        keys = set()
+        for path in directory.iterdir() if directory.exists() else ():
+            if path.name.startswith('c-') and path.name[2:].isascii() and path.name[2:].isdecimal():
+                step = int(path.name[2:])
+                if step > 0:
+                    keys.add(f'job/{step:03d}')
+        if self.pending is not None:
+            keys.update(key for key in self.pending['index_updates'] if key.startswith('job/'))
+        return sorted(int(key.split('/')[1]) for key in keys if self.row(key) is not None)
+
     def event(self, reference):
         if reference is None:
             return None
@@ -745,9 +758,15 @@ def accept_job_from_base(root, step, job, *, base):
     root = Path(root)
     with budget._ledger_writer_from_base(root, base=base):
         facts = job_acceptance_facts(root, step, base=base)
-        current = (user_guidance.load_binding_facts(root, retained=job)[0]
-            if facts['prior'] is None else {})
-        return accept_job_from_facts(root, step, job, facts=facts, guidance_current=current)
+        if facts['prior'] is not None:
+            frozen = c.read_accepted_task(root, step, head=facts['state'])
+            if frozen['job'] != c.job_record(job):
+                raise ValueError('Frozen scientific task changed')
+        elif c.read(c.regular(root/'jobs'/f'{step:03d}.json')) != c.job_record(job):
+            raise ValueError('Scientific task differs from its published job')
+        current = user_guidance.load_binding_facts(root, retained=job)[0]
+        return accept_job_from_facts(root, step, job, facts=facts, guidance_current=current,
+            seal=None if facts['prior'] is not None else c.task_seal(root, step))
 
 
 def job_acceptance_facts(root, step, *, base):
@@ -755,13 +774,19 @@ def job_acceptance_facts(root, step, *, base):
     from . import budget
     root = Path(root)
     state = recover(root, load(root, base=base))
+    return job_acceptance_from_head(step, head=state)
+
+
+def job_acceptance_from_head(step, *, head):
+    from . import budget
+    state = head
     prior = state.row(f'job/{step:03d}')
     return dict(state=state, prior=prior,
-        reference=c.record_ref(root/'jobs'/f'{step:03d}.json'),
+        reference=dict(path=str(Path(state['logical_root'])/'jobs'/f'{step:03d}.json')),
         stamp=budget.clock_stamp() if prior is None else None)
 
 
-def accept_job_from_facts(root, step, job, *, facts, guidance_current):
+def accept_job_from_facts(root, step, job, *, facts, guidance_current, seal=None):
     """Consume the writer's admission facts without reopening any originals."""
     from . import user_guidance
     state, prior, reference = facts['state'], facts['prior'], facts['reference']
@@ -769,6 +794,7 @@ def accept_job_from_facts(root, step, job, *, facts, guidance_current):
         if prior['job_ref'] != reference:
             raise ValueError('Prepared job changed its accepted identity')
         _authority_calls_from_job(state, prior, step=step)
+        user_guidance.apply_job(root, job, current=guidance_current)
         return state
     current = state.current_job
     if current is not None and current['status'] != 'sealed':
@@ -781,16 +807,20 @@ def accept_job_from_facts(root, step, job, *, facts, guidance_current):
         if not unavailable and (not job.get('final_only') or begin is None or begin['mode'] != 'final'
                 or begin['first_step'] != step):
             raise ValueError('Another accepted scientific job remains open')
+    if seal is None:
+        raise ValueError('New scientific task requires its completed task seal')
+    accept_ref = dict(path=str(Path(state['logical_root'])/'control-ledger'/f'{state["seq"]+1:06d}.json'))
     row = dict(step=step, role=job['role'], job_ref=reference, status='prepared',
+        task_seal=copy.deepcopy(seal), job_accept_ref=accept_ref,
         native_record=None, authority_calls={},
         prefix=copy.deepcopy(state.prefix), purpose=job.get('purpose'), unknown_count=0,
         reported_tokens=0, complete=True, input_search_ref=copy.deepcopy(state['search_ref']))
-    user_guidance.apply_job(root, job, current=guidance_current)
     _, state = _append_prepared(root, state, kind='job_accept', stamp=facts['stamp'],
-        fields=dict(step=step, job_ref=reference),
+        fields=dict(step=step, job_ref=reference, task_seal=seal, job_accept_ref=accept_ref),
         updates=dict(current_job=row, prepared_count=state['prepared_count']+1,
             max_local_step=max(state['max_local_step'], step)),
         index_updates={f'job/{step:03d}': dict(previous_seq=state['seq'], previous=prior, current=row)})
+    user_guidance.apply_job(root, job, current=guidance_current)
     return state
 
 

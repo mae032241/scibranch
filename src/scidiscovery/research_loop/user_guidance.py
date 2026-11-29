@@ -59,16 +59,13 @@ def _pending(root, guidance_id, expected_revision):
         raise ValueError('Applied or revoked guidance is immutable')
     if value.get('turn_input'):
         raise ValueError('Guidance is already bound to an exact running native turn')
-    # A task written immediately before a controller interruption is already bound.
-    for path in (Path(root) / 'jobs').glob('*.json'):
-        if any(row['guidance_id'] == guidance_id for row in contracts.read(contracts.regular(path)).get('user_guidance', [])):
-            raise ValueError('Guidance is already bound to an immutable scientific task')
     return value
 
 
 def edit(root, guidance_id, text, *, expected_revision):
     root = Path(root).resolve()
-    with budget._ledger_writer(root):
+    with budget._ledger_writer(root) as base:
+        _settle_accepted(root, base=base, current={})
         value = _pending(root, guidance_id, expected_revision)
         _validate(text, value['target'], value['kind'], value['effective_step'], value['scope'])
         value.update(text=text.strip(), revision=value['revision'] + 1)
@@ -78,7 +75,8 @@ def edit(root, guidance_id, text, *, expected_revision):
 
 def revoke(root, guidance_id, *, expected_revision):
     root = Path(root).resolve()
-    with budget._ledger_writer(root):
+    with budget._ledger_writer(root) as base:
+        head, _ = _settle_accepted(root, base=base, current={})
         value = contracts.read(contracts.regular(_path(root, guidance_id)))
         if type(expected_revision) is not int or value['revision'] != expected_revision:
             raise ValueError('Guidance revision changed')
@@ -88,7 +86,7 @@ def revoke(root, guidance_id, *, expected_revision):
                 return contracts.read(contracts.regular(path))
             receipt = dict(guidance_id=guidance_id, revision=expected_revision, status='revoked',
                            revocation_id=uuid.uuid4().hex,
-                           effective_step=1 + max((int(path.stem) for path in (root / 'jobs').glob('*.json')), default=0))
+                           effective_step=1 + head['max_local_step'])
             contracts.write(path, receipt)
             return receipt
         value = _pending(root, guidance_id, expected_revision)
@@ -108,10 +106,12 @@ def binding(root, step, role, retained):
 def load_binding_facts(root, *, retained):
     """Produce current originals once while the binding owner holds its lock."""
     root = Path(root)
+    inherited = _inherited_binding(root, retained) if retained is not None else {}
     paths = (sorted((root / 'host-control' / 'guidance').glob('*.json'))
         if retained is None else [_path(root, identity) for identity in
-            dict.fromkeys(row['guidance_id'] for row in retained.get('user_guidance', []))])
-    current, revocations = {}, {}
+            dict.fromkeys(row['guidance_id'] for row in retained.get('user_guidance', []))
+            if identity not in inherited])
+    current, revocations = dict(inherited), {}
     for path in paths:
         value = contracts.read(contracts.regular(path))
         identity = value['guidance_id']
@@ -120,6 +120,19 @@ def load_binding_facts(root, *, retained):
         if revoked.exists():
             revocations[identity] = contracts.read(contracts.regular(revoked))
     return current, revocations
+
+
+def _inherited_binding(root, job):
+    if not job.get('fork_source'):
+        return {}
+    from . import fork_sources
+    selected = fork_sources.selected_task(root)
+    identity = dict(job=selected['source_job_ref'], task=selected['source_task_ref'])
+    values = selected['job'].get('user_guidance', [])
+    if (job['fork_source'] != identity
+            or job.get('user_guidance', [])[:len(values)] != values):
+        raise ValueError('Fork advice changed its exact inherited original')
+    return {value['guidance_id']: value for value in values}
 
 
 def select_binding(step, role, retained, *, current, revocations):
@@ -147,11 +160,39 @@ def select_binding(step, role, retained, *, current, revocations):
 
 @contextmanager
 def binding_from_base(root, step, role, retained, *, base):
+    with binding_facts_from_base(root,step,role,retained,base=base) as (values,current,_):
+        yield values,current
+
+
+@contextmanager
+def binding_facts_from_base(root, step, role, retained, *, base):
     """Keep current facts under the original lock through publication and accept."""
     with budget._ledger_writer_from_base(root, base=base):
         current, revocations = load_binding_facts(root, retained=retained)
+        head, current = _settle_accepted(root, base=base, current=current)
         yield select_binding(step, role, retained,
-            current=current, revocations=revocations), current
+            current=current, revocations=revocations), current, head
+
+
+def _settle_accepted(root, *, base, current):
+    """Finish accepted bindings under the existing writer before future mutation."""
+    from . import accepted_budget
+    head = accepted_budget.recover(root, accepted_budget.load(root, base=base))
+    accepted = head.current_job
+    if accepted is not None:
+        job = contracts.read_accepted_job(root, accepted['step'], head=head)
+        values = job.get('user_guidance', [])
+        inherited = _inherited_binding(root, job)
+        for value in values:
+            identity = value['guidance_id']
+            if identity in inherited:
+                continue
+            if identity not in current:
+                current[identity] = contracts.read(contracts.regular(_path(root, identity)))
+        settled = apply_job(root, job, current=dict(current, **inherited))
+        current = {identity: value for identity, value in settled.items()
+            if identity not in inherited or identity in current}
+    return head, current
 
 
 def _application_updates(job, *, current):
@@ -164,7 +205,14 @@ def _application_updates(job, *, current):
         if original['revision'] != value['revision']:
             raise ValueError('Frozen guidance revision changed')
         if original['status'] == 'pending':
+            pending = dict(value, status='pending')
+            pending.pop('applied_step', None)
+            pending.pop('applied_role', None)
+            if original != pending:
+                raise ValueError('Frozen guidance differs from its exact pending original')
             updates[identity] = value
+        elif original != value:
+            raise ValueError('Frozen guidance differs from its exact applied original')
     return updates
 
 

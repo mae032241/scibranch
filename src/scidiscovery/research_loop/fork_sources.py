@@ -333,13 +333,12 @@ class _Closure:
             identity=source.origin_identity, original_root=source.original_root)
         return dict(origin_identity=source.origin_identity, path=path, size_bytes=proof['size_bytes'])
 
-    def snapshot(self, source):
+    def snapshot(self, source, *, job):
         """Keep only this node's declared code directory and existing output draft."""
         from . import code_versions, contracts as c, execution, project_layout, storage_policy as storage
         if source.inherited:
             return
         root = source.storage_root
-        job=o.source_job(source)
         layout=project_layout.code_roots(job.get('project'),c.workspace(root,source.step))
         code = files.check_path(layout['root'])
         context = storage.Deadline(65)
@@ -392,8 +391,12 @@ class _Closure:
             source,_ = o.material_owner(source,dict(source=str(raw)))
         path = o.relative(raw.relative_to(source.original_root).as_posix() if raw.is_absolute() else raw.as_posix())
         binding = self.add(source, path, proof=ref)
-        key = _key(source.origin_identity, path, binding)
         value = _json(o.resolve_ref(source, binding)) if path.endswith('.json') else {}
+        return self._follow_control(source, binding, value)
+
+    def _follow_control(self, source, binding, value):
+        path = binding['path']
+        key = _key(source.origin_identity, path, binding)
         if key in self.control_done or key in self.control_active:
             return value
         self.control_active.add(key)
@@ -639,17 +642,16 @@ class _Closure:
         for proof in row.get('outputs', []):
             self.science_ref(source,proof)
 
-    def settings(self, source):
+    def settings(self, source, *, job):
         self.add(source, 'settings.json')
         self.add(source, 'settings-identity.json')
-        job = o.source_job(source)
         revision = job.get('configuration_revision')
         if revision is not None:
             for number in range(1, revision['revision'] + 1):
                 self.add(source, f'host-control/configuration/revisions/{number:06d}.json')
                 self.add(source, f'host-control/configuration/identities/{number:06d}.json')
             self.add(source, f'host-control/configuration/bindings/{source.step:06d}.json')
-        settings = o.source_settings(source)
+        settings = o.source_settings_for_job(source, job=job)
         if settings.get('source_provenance') is not None:
             self.control(source, settings['source_provenance'])
         for name in ('formal_review_policy', 'execution_authority_policy'):
@@ -690,7 +692,7 @@ class _Closure:
             return None
         return self.add(source, f'control-ledger/{boundary["seq"]:06d}.json', proof=boundary)
 
-    def task(self, source, *, job, selected=False):
+    def task(self, source, *, job, selected=False, accepted_seal=None):
         from . import contracts as c
         step = source.step
         if selected:
@@ -707,11 +709,18 @@ class _Closure:
         if key in self.task_active:
             raise ValueError('Fork source task ancestry cycle')
         self.task_active.add(key)
-        self.settings(source)
+        source_settings = self.settings(source, job=job)
         job_ref = self.add(source, f'jobs/{step:03d}.json')
         self.short_alias_coverage(source,job,job_ref)
         task_ref = self.add(source, f'project/nodes/{step:03d}/science-task.json')
-        self.control(source, job_ref)
+        if accepted_seal is not None:
+            for member, reference in (('job', job_ref), ('science_task', task_ref)):
+                proof = accepted_seal[member]
+                if reference['size_bytes'] != proof['size_bytes']:
+                    raise ValueError('Fork task changed after publication was verified')
+                retained = self.entry(source.origin_identity, reference['path'])
+                retained['content_sha256'] = proof['content_sha256']
+        self._follow_control(source, job_ref, c.job_record(job))
         boundaries = [job[field] for field in ('closeout_begin', 'normal_resume') if job.get(field) is not None]
         for boundary in boundaries:
             for number in range(1, boundary['seq'] + 1):
@@ -742,7 +751,7 @@ class _Closure:
             screen_ref = self.add(owner, directory + '/screen.json', proof=marker)
             screen = _json(o.resolve_ref(owner, screen_ref))
             self.add(owner, directory + '/shortlist.json', proof=screen['shortlist_ref'])
-        if (o.source_settings(source).get('correction_policy') is not None or job.get('correction_request')) and 'control_cut' not in job:
+        if (source_settings.get('correction_policy') is not None or job.get('correction_request')) and 'control_cut' not in job:
             self.blocked.append(dict(code='fork_input_missing', input='control_cut.correction_events',
                 reason='historical_correction_cut_unverifiable', path=f'jobs/{step:03d}.json'))
         # Only this task's declared input locators travel. Ancestor inputs do
@@ -796,7 +805,7 @@ class _Closure:
                 # is not a child seal or a selected scientific output.
                 self.control(source,dict(path=seal))
         self.task_active.remove(key)
-        self.tasks[key] = (job, job_ref, task_ref)
+        self.tasks[key] = (job, job_ref, task_ref, source_settings)
         return self.tasks[key]
 
     def short_alias_coverage(self, source, job, job_ref):
@@ -834,7 +843,7 @@ class _Closure:
         key = (o.identity_key(source.origin_identity), source.step)
         if key in self.seals:
             return self.seals[key]
-        job, job_ref, _ = self.task(source, job=o.source_job(source))
+        job, job_ref, _, _ = self.task(source, job=o.source_job(source))
         step = source.step
         seal_path = f'native-evidence/{step:03d}/result-identity.json'
         seal_ref = self.add(source, seal_path, proof=seal_binding)
@@ -939,7 +948,7 @@ class _Closure:
 
 def inspect_source(parent_root, selected_job_ref):
     """Inspect an exact step or an exact {origin_identity,path,size_bytes} job ref."""
-    from . import contracts as c
+    from . import accepted_budget, contracts as c
     root = files.check_path(Path(parent_root).absolute())
     initial = c.settings(root)
     from .protocol import CURRENT
@@ -956,14 +965,21 @@ def inspect_source(parent_root, selected_job_ref):
         raise ValueError('Explicit scientific step or job original required')
     # Source N must belong to the selected parent; nested prefix N must be forked
     # through its original producer rather than silently selecting a different task.
-    source = o.node(root, step)
+    head = accepted_budget.load(root, base=initial)
+    source = o.node_from_head(root, step, head=head)
     from .protocol import require_job_format
-    selected_job = o.source_job(source)
+    accepted_seal = None
+    if source.inherited:
+        selected_job = o.source_job(source)
+    else:
+        selected_job = c.read_accepted_task(root, step, head=head)['job']
+        accepted_seal = head.row(f'job/{step:03d}')['task_seal']
     require_job_format(selected_job)
     c.require_task_view_version(selected_job)
     closure = _Closure()
     closure.blocked.extend(_parent_state(root))
-    job, job_ref, task_ref = closure.task(source, selected=True, job=selected_job)
+    job, job_ref, task_ref, selected_settings = closure.task(source, selected=True, job=selected_job,
+        accepted_seal=accepted_seal)
     if isinstance(selected_job_ref, dict):
         if any(selected_job_ref.get(field) != job_ref[field] for field in ('origin_identity', 'path', 'size_bytes')):
             raise ValueError('Selected fork job identity changed')
@@ -1049,9 +1065,8 @@ def inspect_source(parent_root, selected_job_ref):
     if len({row['step'] for row in prefix}) != len(prefix):
         raise ValueError('Selected task history is ambiguous')
     native_intent = closure.attempts(source, selected=True)
-    closure.snapshot(source)
+    closure.snapshot(source, job=job)
     phase_ref = closure.phase(source, job)
-    selected_settings = o.source_settings(source)
     public_snapshots = []
     declarations = dict(declarations=[], globals=[])
     declaration_ref = selected_settings.get('source_provenance')
@@ -1158,7 +1173,10 @@ def copy_source(plan, target_store):
         # settings pairs (which carry their own semantic identity check) and
         # native.jsonl (raw native stream, never bound via delivery).
         if o.requires_host_proof_digest(entry):
-            entry['content_sha256'] = o._content_digest(target, context=context)
+            digest = o._content_digest(target, context=context)
+            if 'content_sha256' in entry and entry['content_sha256'] != digest:
+                raise ValueError('Fork source task differs from its accepted publication')
+            entry['content_sha256'] = digest
     for entry in entries:
         if entry['visibility'] in {'scientific_input', 'historical_science'}:
             continue

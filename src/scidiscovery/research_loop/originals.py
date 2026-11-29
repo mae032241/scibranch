@@ -132,6 +132,7 @@ class NodeSource:
     entries: tuple[dict, ...] | None = None
     native_record: str | None = None
     snapshot: SourceSnapshot | None = field(default=None, repr=False, compare=False)
+    accepted_head: object | None = field(default=None, repr=False, compare=False)
     _index: dict = field(default_factory=dict, init=False, repr=False, compare=False)
 
     def __post_init__(self):
@@ -207,6 +208,12 @@ def node(root, step):
 
 def node_from_base(root, step, *, base):
     """Select a source using the operation owner's already accepted local identity."""
+    from . import accepted_budget
+    return node_from_head(root, step, head=accepted_budget.load(root, base=base))
+
+
+def node_from_head(root, step, *, head):
+    """Select a source from an already observed accepted local namespace."""
     from . import handoff_state
     root = files.check_path(Path(root).absolute())
     state = handoff_state.current(root)
@@ -214,28 +221,24 @@ def node_from_base(root, step, *, base):
         return state.handles[step]
     if type(step) is not int or step < 1:
         raise ValueError('Exact positive logical step required')
-    if (root / 'jobs' / f'{step:03d}.json').exists():
-        source = NodeSource(dict(goal_id=base['goal_id'],
-            settings_ref=dict(path=str(root / 'settings.json'))), step, str(root), root)
+    if head.row(f'job/{step:03d}') is not None:
+        source = NodeSource(dict(goal_id=head.base['goal_id'],
+            settings_ref=dict(path=str(root / 'settings.json'))), step, str(root), root,
+            accepted_head=head)
     else:
-        source = _node(root, step)
+        manifest = _manifest(root)
+        matches = _prefix_rows(root, manifest, step)
+        if len(matches) != 1:
+            raise ValueError('Scientific node has no unique visible original')
+        source = _source(root, manifest, matches[0]['origin_identity'], step)
     if state is not None:
         state.handles[step] = source
     return source
 
 
 def _node(root, step):
-    if type(step) is not int or step < 1:
-        raise ValueError('Exact positive logical step required')
-    root = files.check_path(Path(root).absolute())
-    local = root / 'jobs' / f'{step:03d}.json'
-    if local.exists():
-        return NodeSource(local_identity(root), step, str(root), root)
-    manifest = _manifest(root)
-    matches = _prefix_rows(root,manifest,step)
-    if len(matches) != 1:
-        raise ValueError('Scientific node has no unique visible original')
-    return _source(root, manifest, matches[0]['origin_identity'], step)
+    from . import accepted_budget
+    return node_from_head(root, step, head=accepted_budget.read(root))
 
 
 def selected_source(root):
@@ -261,9 +264,11 @@ def inherited(root, step):
     state=handoff_state.current(root)
     if state is not None and step in state.handles:
         return state.handles[step].inherited
+    from . import accepted_budget
+    head = accepted_budget.read(root)
     manifest = _manifest(root)
     return (bool(_prefix_rows(root,manifest,step))
-        and not (Path(root) / 'jobs' / f'{step:03d}.json').exists())
+        and head.row(f'job/{step:03d}') is None)
 
 
 def dependency(source, step, *, seal_ref=None):
@@ -305,7 +310,8 @@ def source_for_ref(source, ref):
 def at_step(source, step):
     if source.inherited:
         return _snapshot_source(source.storage_root, source.snapshot, source.origin_identity, step)
-    return NodeSource(source.origin_identity, step, source.original_root, source.storage_root)
+    return NodeSource(source.origin_identity, step, source.original_root, source.storage_root,
+        accepted_head=source.accepted_head)
 
 
 def _content_digest(path, *, context=None):
@@ -370,9 +376,10 @@ def _logical_input(root, path, *, source=None, context=None):
         return None
     step=int(parts[2]);root=Path(root)
     if source is None:
-        job_path=root/'jobs'/f'{step:03d}.json'
-        if not job_path.exists():return None
-        job=_json(job_path)
+        from . import accepted_budget, contracts as c
+        head = accepted_budget.read(root)
+        if head.row(f'job/{step:03d}') is None:return None
+        job=c.read_accepted_job(root, step, head=head)
     else:
         source=at_step(source,step)
         job=source_job(source)
@@ -730,17 +737,34 @@ def original_ref(source, path):
 
 
 def source_job(source):
-    value = _json(resolve_ref(source, dict(path=f'jobs/{source.step:03d}.json')))
+    if source.inherited:
+        value = _json(resolve_ref(source, dict(path=f'jobs/{source.step:03d}.json')))
+    else:
+        from . import accepted_budget, contracts as c
+        # A standalone source acquisition owns its head; selected local handles
+        # carry the observation already produced by their operation owner.
+        head = source.accepted_head
+        if head is None:
+            head = accepted_budget.read(source.storage_root)
+        value = c.read_accepted_job(source.storage_root, source.step, head=head)
     if value.get('step') != source.step:
         raise ValueError('Original job changed its logical identity')
     return value
 
 
 def source_settings(source):
-    from . import contracts as c
     job = source_job(source)
+    return source_settings_for_job(source, job=job)
+
+
+def source_settings_for_job(source, *, job):
+    """Consume the source owner's already acquired frozen task."""
+    from . import accepted_budget, configuration_updates
     if source.entries is None:
-        return c.settings(source.storage_root, job)
+        head = source.accepted_head
+        if head is None:
+            head = accepted_budget.read(source.storage_root)
+        return configuration_updates.policy_for_job(source.storage_root, job, base=head.base, head=head)
     initial = _json(resolve_ref(source, dict(path='settings.json')))
     if initial.get('goal_id') != source.origin_identity['goal_id']:
         raise ValueError('Original settings lost its instance identity')
@@ -786,12 +810,14 @@ def source_sequence(root, before_step, *, source_cutoff=None, extra_steps=()):
     if type(before_step) is not int or before_step < 1:
         raise ValueError('Exact history boundary required')
     root = files.check_path(Path(root).absolute())
+    from . import accepted_budget
+    head = accepted_budget.read(root)
     manifest = _manifest(root)
     inherited = [] if manifest is None else manifest['prefix_entries']
     steps = {row['step'] for row in inherited if row['step'] < before_step}
-    for path in (root / 'jobs').glob('*.json'):
-        if path.stem.isdecimal() and int(path.stem) < before_step:
-            step = int(path.stem)
+    local_steps = set(head.job_steps())
+    for step in local_steps:
+        if step < before_step:
             if (root / 'native-evidence' / f'{step:03d}' / 'result-identity.json').exists():
                 steps.add(step)
     if source_cutoff is not None:
@@ -807,10 +833,11 @@ def source_sequence(root, before_step, *, source_cutoff=None, extra_steps=()):
     identity = None
     result = []
     for step in sorted(steps):
-        if (root / 'jobs' / f'{step:03d}.json').exists():
+        if step in local_steps:
             if identity is None:
-                identity = local_identity(root)
-            result.append(NodeSource(identity, step, str(root), root))
+                identity = dict(goal_id=head.base['goal_id'],
+                    settings_ref=dict(path=str(root / 'settings.json')))
+            result.append(NodeSource(identity, step, str(root), root, accepted_head=head))
         else:
             row = inherited_by_step.get(step)
             if row is None:
@@ -844,11 +871,14 @@ def recovery_refs(source, job):
 
 
 def frozen_recovery_refs(root, before_step):
+    from . import accepted_budget
+    head = accepted_budget.read(root)
     manifest = _manifest(root)
     rows = [] if manifest is None else list(manifest['cut'].get('execution_recoveries', []))
-    for path in sorted((Path(root) / 'jobs').glob('*.json')):
-        if path.stem.isdecimal() and int(path.stem) < before_step:
-            for value in recovery_refs(node(root,int(path.stem)),_json(path)):
+    for step in head.job_steps():
+        if step < before_step:
+            source = node_from_head(root, step, head=head)
+            for value in recovery_refs(source, source_job(source)):
                 if value not in rows:
                     rows.append(value)
     return rows

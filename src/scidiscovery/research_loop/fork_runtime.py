@@ -27,20 +27,19 @@ def _validate_selected_settings(selected, settings):
         raise ValueError('Fork selected task configuration changed: ' + ', '.join(changed))
 
 
-def preflight_selected_settings(root, settings, *, step=None):
+def preflight_selected_settings(root, settings, *, head, step=None):
     """Check a proposed snapshot only while the selected task is unbound."""
     if not is_fork(root):
         return
-    from . import accepted_budget, configuration_updates, fork_sources, originals
+    from . import configuration_updates, fork_sources, originals
     manifest = originals._manifest(root)
     if manifest is None:
         raise ValueError('Fork manifest identity changed')
     selected_step = manifest['source']['step']
     if step is not None and step != selected_step:
         return
-    if (Path(root) / 'jobs' / f'{selected_step:03d}.json').exists():
+    if head.row(f'job/{selected_step:03d}') is not None:
         return
-    head = accepted_budget.read(root)
     reserved = configuration_updates._reservation(root, selected_step, head=head)
     if reserved is not None:
         configuration_updates.policy_for_job(root, reserved, base=head.base, head=head)
@@ -55,9 +54,14 @@ def is_fork(root):
 
 
 def local_steps(root, *, include_native=False):
+    from . import accepted_budget
+    return local_steps_from_head(root, head=accepted_budget.read(root), include_native=include_native)
+
+
+def local_steps_from_head(root, *, head, include_native=False):
     """Enumerate local jobs, optionally retaining orphan native originals too."""
     from . import contracts as c
-    steps = set()
+    steps = set(head.job_steps())
     directory = Path(root) / 'jobs'
     for path in directory.iterdir() if directory.exists() else ():
         if path.suffix != '.json':
@@ -66,7 +70,6 @@ def local_steps(root, *, include_native=False):
                 or path.name != f'{int(path.stem):03d}.json' or int(path.stem) <= 0):
             raise ValueError('Scientific job namespace changed')
         c.regular(path)
-        steps.add(int(path.stem))
     if include_native:
         # Only this instance's physical records count. Fork inherited objects
         # live under host-runtime/fork and never enter local consumption/guards.
@@ -331,15 +334,21 @@ def build_selected_job(root, step):
     c.require_task_view_version(selected['job'])
     base=c.settings(root)
     _, frozen, head=configuration_updates.bind_new_job_facts(root,step,base=base)
-    path = root / 'jobs' / f'{step:03d}.json'
-    if path.exists():
-        job = c.read_job(path, sources=selected['material_sources'], base=base)
-        _load_selected_job_facts(root,c.workspace(root,step),job,
-            base=base,policy=frozen,head=head,selected=selected)
-        with user_guidance.binding_from_base(root,step,job['role'],job,base=base) as (_,guidance_current):
-            acceptance=accepted_budget.job_acceptance_facts(root,step,base=base)
+    from . import budget, handoff_state
+    with budget._ledger_writer_from_base(root,base=base):
+        acceptance=accepted_budget.job_acceptance_facts(root,step,base=base)
+        if acceptance['prior'] is not None:
+            head=acceptance['state']
+            job=c.read_accepted_task(root,step,head=head)['job']
+            guidance_current=user_guidance.load_binding_facts(root,retained=job)[0]
             accepted_budget.accept_job_from_facts(root,step,job,facts=acceptance,
                 guidance_current=guidance_current)
+        else:
+            job=None
+    if job is not None:
+        job=handoff_state.material_inputs(root,job,sources=selected['material_sources'],base=base,source=None)
+        _load_selected_job_facts(root,c.workspace(root,step),job,
+            base=base,policy=frozen,head=head,selected=selected)
         from . import skill_supply
         skill_supply.project(root,frozen,job)
         return job
@@ -360,6 +369,10 @@ def build_selected_job(root, step):
     inventory=storage.Inventory(frozen.get('storage_policy'),context=context)
     for relative, source, entry in _selected_files(root, selected):
         inventory.entry();inventory.file(entry['size_bytes'])
+        destination=root/relative
+        if destination.exists():
+            c.regular(destination)
+            continue
         files.copy_original(source,root/relative,dict(entry,kind='file'),context=context)
     job, facts = _load_selected_base_facts(root,selected,base=base,policy=frozen,head=head,bind_inputs=True)
     # Review inputs remain neutral; general advice waits for the next legal task.
@@ -367,35 +380,32 @@ def build_selected_job(root, step):
         statements = selected['job'].get('user_guidance', [])
         if statements:
             job['user_guidance'] = copy.deepcopy(statements)
-    with user_guidance.binding_from_base(root,step,job['role'],job if job.get('formal_review') else None,
-            base=base) as (statements,guidance_current):
+    with user_guidance.binding_facts_from_base(root,step,job['role'],job if job.get('formal_review') else None,
+            base=base) as (statements,guidance_current,binding_head):
         if not job.get('formal_review'):
             previous = copy.deepcopy(selected['job'].get('user_guidance', []))
             combined = previous + [row for row in statements
                 if row['guidance_id'] not in {item['guidance_id'] for item in previous}]
             if combined:
                 job['user_guidance'] = combined
-        _publish_selected(root,work,job,selected=selected,policy=frozen,facts=facts)
-        acceptance=accepted_budget.job_acceptance_facts(root,step,base=base)
-        accepted_budget.accept_job_from_facts(root,step,job,facts=acceptance,
-            guidance_current=guidance_current)
+            guidance_current = dict(guidance_current,
+                **{row['guidance_id']: row for row in previous})
+        acceptance=accepted_budget.job_acceptance_from_head(step,head=binding_head)
+        _publish_selected(root,work,job,selected=selected,policy=frozen,facts=facts,
+            acceptance=acceptance,guidance_current=guidance_current)
     from . import skill_supply
     skill_supply.project(root, frozen, job)
     return job
 
 
-def _publish_selected(root, work, job, *, selected, policy, facts):
+def _publish_selected(root, work, job, *, selected, policy, facts, acceptance, guidance_current):
     from . import contracts as c
-    for path, value in ((Path(root) / 'jobs' / f'{job["step"]:03d}.json', c.job_record(job)),
-            (work / 'science-task.json', _selected_science_view(job,selected=selected,policy=policy,
-                qualified=facts['authority']['qualified_materials'])),
-            (c.host_record(work) / 'science-result.schema.json', c.result_schema(job['role'],
-                job['handoff_protocol'], 'selection' in job, **c.response_options(job)))):
-        if path.exists():
-            if c.read(c.regular(path)) != value:
-                raise ValueError('Fork scientific task changed during preparation')
-        else:
-            c.write(path, value)
+    return c.publish_task(root,job,
+        science_task=_selected_science_view(job,selected=selected,policy=policy,
+            qualified=facts['authority']['qualified_materials']),
+        result_schema=c.result_schema(job['role'],job['handoff_protocol'],
+            'selection' in job,**c.response_options(job)),
+        facts=acceptance,guidance_current=guidance_current)
 
 
 def validate_selected_job(root, work, job):
@@ -424,9 +434,6 @@ def _load_selected_job_facts(root, work, job, *, base, policy, head, selected):
         if (statement.get('applied_step') != job['step'] or statement.get('applied_role') != job['role']
                 or c.read(c.regular(user_guidance._path(root, statement['guidance_id']))) != statement):
             raise ValueError('Fork advice differs from its exact applied user original')
-    if c.read(c.regular(Path(work) / 'science-task.json')) != _selected_science_view(job,
-            selected=selected,policy=policy,qualified=facts['authority']['qualified_materials']):
-        raise ValueError('Fork scientific task projection changed')
     source=selected['source']
     for ref in [*job.get('global_materials',[]),*job.get('direct_refs',[]),
             *job.get('history',{}).get('execution_recovery_materials',[])]:

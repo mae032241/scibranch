@@ -70,6 +70,248 @@ def high_source(tmp_path):
     return root
 
 
+def _assert_job_write_interruption_recovers(root, step, build, monkeypatch):
+    """Interrupt the real publisher after its job write, regardless of ordering."""
+    job_path = root / 'jobs' / f'{step:03d}.json'
+    work = c.workspace(root, step)
+    members = (job_path, work / 'science-task.json',
+        c.host_record(work) / 'science-result.schema.json')
+    write = c.write
+    interrupted = []
+
+    class PublicationInterrupted(BaseException):
+        pass
+
+    def after_job_write(path, value, *args, **kwargs):
+        result = write(path, value, *args, **kwargs)
+        if Path(path) == job_path:
+            # Keep the actual published bytes; do not emulate a saved job or
+            # assume whether the task view/schema precede this write.
+            interrupted.append(job_path.read_bytes())
+            raise PublicationInterrupted()
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(c, 'write', after_job_write)
+        with pytest.raises(PublicationInterrupted):
+            build()
+    assert len(interrupted) == 1
+    assert job_path.read_bytes() == interrupted[0]
+    assert accepted_budget.read(root)['prepared_count'] == 0
+
+    # File existence alone cannot make an unaccepted draft a prepared task.
+    # This is a fresh root retry through the same real preparation entry.
+    job = build()
+    assert all(path.is_file() for path in members)
+    assert c.read(job_path) == c.job_record(job)
+    head = accepted_budget.read(root)
+    assert head['prepared_count'] == 1
+    assert head.current_job['job_ref'] == c.record_ref(job_path)
+    frozen = {path: path.read_bytes() for path in members}
+    assert build() == job
+    assert {path: path.read_bytes() for path in members} == frozen
+    assert accepted_budget.read(root)['prepared_count'] == 1
+
+
+def test_ordinary_job_recovers_after_job_file_publication_interruption(tmp_path, monkeypatch):
+    root = prepared(tmp_path)
+    _assert_job_write_interruption_recovers(root, 1,
+        lambda: c.build_job(root, 1, 'H', []), monkeypatch)
+
+
+def test_fork_job_recovers_after_job_file_publication_interruption(tmp_path, monkeypatch):
+    parent = high_source(tmp_path)
+    root = tmp_path / 'child'
+    allowance = dict(max_tokens=100, max_seconds=20, max_steps=2)
+    preview = fork_service.preview(parent, 200, root, budget=allowance)
+    fork_service.create(parent, 200, root, budget=allowance,
+        expected_preview_id=preview['preview_id'], operation_id='interrupted-job-publication')
+    _assert_job_write_interruption_recovers(root, 200,
+        lambda: fork_runtime.build_selected_job(root, 200), monkeypatch)
+
+
+def _publication_target(tmp_path, kind):
+    if kind == 'ordinary':
+        root = prepared(tmp_path)
+        return root, 1, lambda: c.build_job(root, 1, 'H', [])
+    parent = high_source(tmp_path)
+    root = tmp_path / 'child'
+    allowance = dict(max_tokens=100, max_seconds=20, max_steps=2)
+    preview = fork_service.preview(parent, 200, root, budget=allowance)
+    fork_service.create(parent, 200, root, budget=allowance,
+        expected_preview_id=preview['preview_id'], operation_id='accepted-publication-check')
+    return root, 200, lambda: fork_runtime.build_selected_job(root, 200)
+
+
+@pytest.mark.parametrize('kind', ['ordinary', 'fork'])
+@pytest.mark.parametrize('member', ['job', 'view', 'schema'])
+def test_accepted_job_reopen_rejects_same_size_member_tamper(tmp_path, kind, member):
+    root, step, build = _publication_target(tmp_path, kind)
+    build()
+    work = c.workspace(root, step)
+    members = dict(job=root / 'jobs' / f'{step:03d}.json',
+        view=work / 'science-task.json',
+        schema=c.host_record(work) / 'science-result.schema.json')
+    path = members[member]
+    original = path.read_bytes()
+    # A valid JSON whitespace substitution leaves the parsed task identical.
+    # Only the exact accepted bytes, rather than a rebuilt view, can reject it.
+    assert original.endswith(b'\n')
+    altered = original[:-1] + b' '
+    assert len(altered) == len(original) and altered != original
+    assert json.loads(altered) == json.loads(original)
+    # Detach a possible shared-original hardlink before corrupting this member.
+    path.unlink()
+    path.write_bytes(altered)
+    with pytest.raises(ValueError):
+        build()
+    assert accepted_budget.read(root)['prepared_count'] == 1
+    assert not (c.host_record(work) / 'native-intent.json').exists()
+
+
+def test_fork_reopen_reuses_accepted_view_without_display_reconstruction(tmp_path, monkeypatch):
+    root, step, build = _publication_target(tmp_path, 'fork')
+    job = build()
+    work = c.workspace(root, step)
+    members = (root / 'jobs' / f'{step:03d}.json', work / 'science-task.json',
+        c.host_record(work) / 'science-result.schema.json')
+    frozen = {path: path.read_bytes() for path in members}
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('Reopening an accepted task rebuilt its frozen display')
+
+    monkeypatch.setattr(fork_runtime, '_selected_science_view', forbidden)
+    assert build() == job
+    assert {path: path.read_bytes() for path in members} == frozen
+    assert accepted_budget.read(root)['prepared_count'] == 1
+    assert budget.used_steps(root) == 1
+
+
+@pytest.mark.parametrize('kind', ['ordinary', 'fork'])
+def test_job_accept_durable_before_head_recovers_exactly_once(tmp_path, monkeypatch, kind):
+    root, step, build = _publication_target(tmp_path, kind)
+    install = accepted_budget._install_indexes
+    interrupted = []
+
+    class HeadPublicationInterrupted(BaseException):
+        pass
+
+    def after_indexes(path, event):
+        result = install(path, event)
+        if event['kind'] == 'job_accept':
+            # The existing publisher has durably saved this event and its
+            # indexes, but has not yet installed the new accepted head.
+            original = root / 'control-ledger' / f'{event["seq"]:06d}.json'
+            assert c.read(original)['kind'] == 'job_accept'
+            assert c.read(root / accepted_budget.HEAD)['prepared_count'] == 0
+            interrupted.append(original)
+            raise HeadPublicationInterrupted()
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(accepted_budget, '_install_indexes', after_indexes)
+        with pytest.raises(HeadPublicationInterrupted):
+            build()
+    assert len(interrupted) == 1
+    original_event = interrupted[0].read_bytes()
+    job = build()
+    assert build() == job
+    assert interrupted[0].read_bytes() == original_event
+    head = accepted_budget.read(root)
+    assert head['prepared_count'] == 1
+    assert head.current_job['job_ref'] == c.record_ref(root / 'jobs' / f'{step:03d}.json')
+    assert budget.used_steps(root) == 1
+
+
+def test_fork_guidance_recovers_after_accept_before_apply(tmp_path, monkeypatch):
+    from scidiscovery.research_loop import user_guidance
+    root, step, build = _publication_target(tmp_path, 'fork')
+    guidance = user_guidance.submit(root, 'Keep this next-task advice exactly once.',
+        target='H', scope='next')
+    identity = guidance['guidance_id']
+    guidance_path = user_guidance._path(root, identity)
+    apply = user_guidance.apply_job
+    interrupted = []
+
+    class GuidanceApplicationInterrupted(BaseException):
+        pass
+
+    def before_apply(actual_root, job, *, current):
+        if Path(actual_root) == root and job['step'] == step and any(
+                row['guidance_id'] == identity for row in job.get('user_guidance', [])):
+            head = accepted_budget.read(root)
+            assert head['prepared_count'] == 1
+            assert head.current_job['step'] == step
+            assert c.read(guidance_path)['status'] == 'pending'
+            interrupted.append(head.current_job['job_ref'])
+            raise GuidanceApplicationInterrupted()
+        return apply(actual_root, job, current=current)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(user_guidance, 'apply_job', before_apply)
+        with pytest.raises(GuidanceApplicationInterrupted):
+            build()
+    assert len(interrupted) == 1
+    assert c.read(guidance_path)['status'] == 'pending'
+    assert accepted_budget.read(root)['prepared_count'] == 1
+    assert budget.used_steps(root) == 1
+    write = c.write
+    applications = []
+
+    def record_application(path, value, *args, **kwargs):
+        if Path(path) == guidance_path:
+            applications.append(copy.deepcopy(value))
+        return write(path, value, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(c, 'write', record_application)
+        route = fork_runtime.bootstrap(root)['route']
+        head = accepted_budget.read(root)
+        raw = c.read_accepted_job(root, step, head=head)
+        job = controller._check_job(root, head.base, step, route['role'], route['parents'],
+            route.get('instruction', ''), route.get('evidence_return'),
+            route.get('correction_request'), route.get('author_correction'),
+            route.get('supervision_request'), head=head, raw=raw)
+        assert build() == job
+    applied = c.read(guidance_path)
+    assert applied['status'] == 'applied'
+    assert applied['applied_step'] == step and applied['applied_role'] == 'H'
+    assert applications == [applied]
+    assert [row for row in job['user_guidance'] if row['guidance_id'] == identity] == [applied]
+    assert accepted_budget.read(root)['prepared_count'] == 1
+    assert budget.used_steps(root) == 1
+
+
+@pytest.mark.parametrize('member', ['job', 'view', 'schema'])
+def test_native_gate_rejects_tampered_accepted_task_before_intent(tmp_path, monkeypatch, member):
+    root, step, build = _publication_target(tmp_path, 'ordinary')
+    build()
+    work = c.workspace(root, step)
+    members = dict(job=root / 'jobs' / f'{step:03d}.json',
+        view=work / 'science-task.json',
+        schema=c.host_record(work) / 'science-result.schema.json')
+    path = members[member]
+    original = path.read_bytes()
+    assert original.endswith(b'\n')
+    altered = original[:-1] + b' '
+    assert len(altered) == len(original) and json.loads(altered) == json.loads(original)
+    path.unlink()
+    path.write_bytes(altered)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('Tampered accepted task reached the native runtime launcher')
+
+    monkeypatch.setattr(native.runtime, 'start', forbidden)
+    with pytest.raises(ValueError):
+        native.execute_native(root, step)
+    if member in {'job', 'schema'}:
+        with pytest.raises(ValueError):
+            c.accept_current_inventory(root, step)
+    assert not (c.host_record(work) / 'native-intent.json').exists()
+    head = accepted_budget.read(root)
+    assert head['prepared_count'] == 1 and head['dispatch_count'] == 0
+
+
 def test_high_logical_labels_do_not_consume_child_action_allowance(tmp_path, monkeypatch):
     parent = high_source(tmp_path)
     root = tmp_path / 'child'
@@ -243,7 +485,10 @@ def test_frozen_terminal_recovery_uses_original_pending_authority_and_query(late
             fork_sources.copy_source(plan, store)
     for key, path in paths.items():
         entry = entries[key]
-        archive_io.copy_original(Path(path), store / entry['storage_path'], dict(entry, kind='file'))
+        copied = store / entry['storage_path']
+        archive_io.copy_original(Path(path), copied, dict(entry, kind='file'))
+        if originals.requires_host_proof_digest(entry):
+            entry['content_sha256'] = originals._content_digest(copied)
     manifest = {key: value for key, value in plan.items() if key not in fork_sources.SOURCE_LOCATORS}
     manifest['entries'] = list(entries.values())
     snapshot = originals._snapshot(manifest)

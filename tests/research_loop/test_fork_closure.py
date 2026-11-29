@@ -227,6 +227,7 @@ def test_candidate_registration_control_survives_fork_and_parent_removal(tmp_pat
 def _managed_delivery_copy(tmp_path, monkeypatch, *, registered=False):
     """Transport real control proofs; keep the selected artifact a direct original."""
     from scidiscovery.research_loop import budget, delivery, experiments, generic_results, history, protocol
+    from test_fork_runtime import prepared
     root = completed_source(tmp_path)
     declaration = dict(artifact='artifacts/model.bin', label='Exact selected model')
     result = dict(status='available', candidates=[] if registered else [declaration],
@@ -254,6 +255,9 @@ def _managed_delivery_copy(tmp_path, monkeypatch, *, registered=False):
         closure.control_proof(source, proof)
     closure.science_ref(source, row['outputs'][0])
     child = tmp_path / 'child'
+    preparation = tmp_path / 'delivery-preparation'
+    preparation.mkdir()
+    prepared(preparation, storage=child)
     inherited = _copy_closure(root, closure, child)
     reference = dict(path='source.json', size_bytes=1)
     seal = dict(raw_ref=reference, observations={})

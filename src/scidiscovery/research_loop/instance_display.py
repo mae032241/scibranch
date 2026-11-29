@@ -78,9 +78,11 @@ def settings(root):
 
 
 def _inherited(root, step):
-    from . import fork_runtime, originals
-    if fork_runtime.is_fork(root) and not (Path(root) / 'jobs' / f'{step:03d}.json').exists():
-        return originals.node(root, step)
+    from . import accepted_budget, fork_runtime, originals
+    if fork_runtime.is_fork(root):
+        head = accepted_budget.read(root)
+        if head.row(f'job/{step:03d}') is None:
+            return originals.node_from_head(root, step, head=head)
     return None
 
 

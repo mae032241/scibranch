@@ -2492,7 +2492,7 @@ def node_admission(root, job, *, ignore_step=None, intent=None, final_report=Non
     if intent is None and final_admission is not None:
         return None
     if settings.get('resume_policy') is not None:
-        additional = 0 if (root / 'jobs' / f'{job["step"]:03d}.json').exists() else 1
+        additional = int(events.state.row(f'job/{job["step"]:03d}') is None)
         if used_steps(root, events=events) + additional > limits['max_steps']:
             return 'step_limit'
     if intent is not None:
@@ -2507,7 +2507,7 @@ def node_admission(root, job, *, ignore_step=None, intent=None, final_report=Non
         if begin is None or begin['mode'] not in {'model', 'final'} or begin['source_cutoff'] != job['source_cutoff']:
             raise ValueError('Closeout node has no exact model boundary')
         floor = closeout_floor(settings, preparation_seconds=begin['preparation_seconds'])
-        additional = 0 if (root / 'jobs' / f'{job["step"]:03d}.json').exists() else 1
+        additional = int(events.state.row(f'job/{job["step"]:03d}') is None)
         seconds_unavailable = budget_limits.reached(limits['seconds_remaining'], floor['seconds'])
         tokens_unavailable = budget_limits.reached(budget_limits.remaining(
             limits['max_tokens'], meter.get('accounted_tokens', meter['observed_tokens'])), floor['tokens'])
@@ -2787,7 +2787,9 @@ def exploration_admission(root, job, *, ignore_step=None, intent=None,
         _node_duration(root, job, intent, limits)
     if budget_limits.reached(limits['seconds_remaining'], reserve['seconds']):
         return 'closeout_reserve_seconds'
-    additional = 0 if (root / 'jobs' / f'{job["step"]:03d}.json').exists() else 1
+    if events is None:
+        events, _ = _events(root)
+    additional = int(events.state.row(f'job/{job["step"]:03d}') is None)
     if limits['max_steps'] - used_steps(root, events=events) < additional + reserve['steps']:
         return 'closeout_reserve_steps'
     return None

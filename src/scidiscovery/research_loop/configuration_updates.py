@@ -129,8 +129,11 @@ def policy_for_job(root, job, *, base, head):
 
 
 def for_step(root, step):
+    from . import accepted_budget
     root = Path(root).resolve()
-    return for_job(root, c.read(c.regular(root / 'jobs' / f'{step:03d}.json')))
+    head = accepted_budget.read(root)
+    job = c.read_accepted_job(root, step, head=head)
+    return policy_for_job(root, job, base=head.base, head=head)
 
 
 def _reservation(root, step, *, head):
@@ -149,20 +152,16 @@ def _reservation(root, step, *, head):
 
 def for_new_job(root, step):
     root = Path(root).resolve()
-    path = root / 'jobs' / f'{step:03d}.json'
-    if path.exists():
-        return for_job(root, c.read(c.regular(path)))
     from . import accepted_budget
-    head=accepted_budget.read(root)
+    head = accepted_budget.read(root)
     return policy_for_new_job(root, step, base=head.base, head=head)
 
 
 def policy_for_new_job(root, step, *, base, head):
     """Select a new-node policy from facts produced by its current owner."""
     root = Path(root).resolve()
-    path = root / 'jobs' / f'{step:03d}.json'
-    if path.exists():
-        return policy_for_job(root, c.read(c.regular(path)), base=base, head=head)
+    if head.row(f'job/{step:03d}') is not None:
+        return policy_for_job(root, c.read_accepted_job(root, step, head=head), base=base, head=head)
     reserved = _reservation(root, step, head=head)
     return (policy_for_job(root, reserved, base=base, head=head) if reserved is not None
         else current_policy(root, base=base, head=head))
@@ -224,11 +223,10 @@ def status(root):
     head = accepted_budget.read(root)
     active_ref = None
     steps = set(int(path.stem) for path in (_directory(root) / 'bindings').glob('*.json'))
-    steps.update(int(path.stem) for path in (root / 'jobs').glob('*.json'))
+    steps.update(head.job_steps())
     for step in sorted(steps):
-        path = root / 'jobs' / f'{step:03d}.json'
-        if path.exists():
-            job = c.read(c.regular(path))
+        if head.row(f'job/{step:03d}') is not None:
+            job = c.read_accepted_job(root, step, head=head)
             active_ref = job.get('configuration_revision')
         else:
             reserved = _reservation(root, step, head=head)
@@ -276,7 +274,7 @@ def _budget_amendment_arguments(changed):
 def submit(root, configuration, *, base=None, expected_revision=None,
            authorization_note=None):
     """Validate and queue a complete declaration using optimistic concurrency."""
-    from . import research_config, budget, formal_review, execution_authority, fork_runtime
+    from . import accepted_budget, research_config, budget, formal_review, execution_authority, fork_runtime
     root = Path(root).resolve()
     if not isinstance(configuration, dict):
         raise ValueError('Research configuration must be an object')
@@ -288,7 +286,8 @@ def submit(root, configuration, *, base=None, expected_revision=None,
         if expected_revision is not None and (type(expected_revision) is not int or expected_revision != len(values)):
             raise ValueError('Configuration revision changed; reload the configuration before saving')
         settings = research_config.validate_update(root, configuration, base=base)
-        fork_runtime.preflight_selected_settings(root, settings)
+        head = accepted_budget.read(root)
+        fork_runtime.preflight_selected_settings(root, settings, head=head)
         document = research_config.to_document(root, settings)
         previous = editable(root)
         state = status(root)
@@ -372,9 +371,8 @@ def bind_new_job_facts(root, step, *, base):
     with budget._operator_writer_from_base(root, base=base), _writer_from_base(root, base=base):
         from . import accepted_budget
         head = accepted_budget.recover(root, accepted_budget.load(root, base=base))
-        path = root / 'jobs' / f'{step:03d}.json'
-        if path.exists():
-            job = c.read(c.regular(path))
+        if head.row(f'job/{step:03d}') is not None:
+            job = c.read_accepted_job(root, step, head=head)
             return job.get('configuration_revision'), c.settings_for_job(root, job, base=base, head=head), head
         reserved = _reservation(root, step, head=head)
         if reserved is not None:
@@ -382,7 +380,7 @@ def bind_new_job_facts(root, step, *, base):
         current = _current_revision(root, head=head)
         values = [] if current is None else [current]
         settings = copy.deepcopy(current['settings']) if current is not None else base
-        fork_runtime.preflight_selected_settings(root, settings, step=step)
+        fork_runtime.preflight_selected_settings(root, settings, step=step, head=head)
         ref = _reference(root, values[-1]) if values else None
         if values and values[-1]['revision'] > head['applied_configuration']:
             row = values[-1]

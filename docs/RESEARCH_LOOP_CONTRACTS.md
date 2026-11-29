@@ -31,7 +31,7 @@ cannot grant authority.
 
 Control does not hash scientific data or outputs by default. Hashing is
 restricted to approval bindings, small control requests that require durable
-idempotency, copied `host_proof` controls in fork manifest v2 (excluding
+idempotency, the three prepared task records, copied `host_proof` controls in fork manifest v2 (excluding
 `settings.json`, `settings-identity.json`, and `native.jsonl`), staged `fetch`
 files verified on host-private submission-ledger recovery, and host-owned Git
 code capture. Declared project bases use ordinary Git worktree checks, without
@@ -54,6 +54,16 @@ earlier formats are rejected without compatibility reading, migration or owner
 reactivation. One-off engineering rescue commands, their historical execution exceptions and derived correction of old usage receipts are retired. Instances relying on those rescue records are unsupported; bounded `worker-closeout`, current same-session attempt metering, ordinary restart recovery and budget-amendment continuation remain supported under their own gates. Read-only Linux mounts protect selected
 inputs in the scientific namespace; trusted same-UID code remains a soft boundary,
 without protection against deliberate same-UID rewrites or content-tamper detection.
+
+For both ordinary and fork-selected tasks, the durable `job_accept` event is the
+task publication point. It binds the exact path, size and SHA-256 of the job,
+its `science-task.json` view and its result schema. The accepted job index
+projects this binding while `job_ref` and `task_ref` retain their path-only
+format. Files left before the event are drafts and consume no prepared step.
+Readers that only need preparation status use the accepted state. The owner
+opening a frozen task verifies the relevant originals. An accepted task can
+reopen after an interrupted head update. Recovery retains the original view and
+settles its bound user guidance idempotently after acceptance.
 
 `scid-research` owns explicit research instances; `scid-experiment` records managed experiments.
 There is no LLM Root, MCP scheduling service or background Root daemon.
