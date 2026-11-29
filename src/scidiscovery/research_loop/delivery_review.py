@@ -26,11 +26,13 @@ def policy(value=None):
     return selected
 
 
-def _lineage(job, sources):
+def _lineage(job, sources, *, gap_rework=False):
     """Retain verifiable bounds from exact direct sources produced by the owner."""
     if job['step'] == 1:
         return dict(lineage_known=True, resume_research_used=0)
     previous = job['step'] - 1
+    latest_parent = max((int(ref['path'].split('/')[2])
+        for ref in job.get('direct_refs', [])), default=previous)
     known, complete = [], False
     for ref in job.get('direct_refs', []):
         number = int(ref['path'].split('/')[2])
@@ -45,7 +47,10 @@ def _lineage(job, sources):
             used += 1
         if observed is not None or returned:
             known.append(used)
-            if observed is not None and number == previous:
+            rework_parent = (gap_rework and job['role'] == 'W' and number == latest_parent
+                and scope(original) == 'delivery_review'
+                and facts['payload'].get('next_action') in {'resume_research', 'continue_w'})
+            if observed is not None and (number == previous or rework_parent):
                 complete = observed['lineage_known']
     # Preserve verifiable lower bounds even across forks or pre-policy ancestry;
     # unknown history is neither proof of failure nor a fresh allowance.
@@ -55,7 +60,18 @@ def _lineage(job, sources):
 def freeze_state(job, *, sources, selected, limits):
     """Freeze counter lineage and the research balance, excluding FINAL time."""
     selected = policy(selected)
-    state = dict(version=1, **_lineage(job, sources),
+    parent_steps = [int(ref['path'].split('/')[2]) for ref in job.get('direct_refs', [])]
+    latest_parent = max(parent_steps, default=job['step'] - 1)
+    source = sources.get(latest_parent)
+    rework_parent = (job['role'] == 'W' and source is not None
+        and scope(source['job']) == 'delivery_review'
+        and source['payload'].get('next_action') in {'resume_research', 'continue_w'}
+        and 'window' in source['job'].get('delivery_review_state', {}))
+    # v1 froze numeric adjacency, including an unknown lineage across a skipped
+    # FINAL slot. Replay those originals without upgrading their state or view.
+    version = (2 if rework_parent and latest_parent != job['step'] - 1
+        and (job.get('delivery_review_state') or {}).get('version') != 1 else 1)
+    state = dict(version=version, **_lineage(job, sources, gap_rework=version == 2),
         max_resume_research=selected['max_resume_research'])
     if scope(job) == 'delivery_review':
         total = limits['max_seconds']
@@ -64,12 +80,7 @@ def freeze_state(job, *, sources, selected, limits):
                 0. if total is None else selected['rework_fraction'] * total))
     # Only the immediate W return is a fresh rework admission. Its handoffs and
     # accepted native originals retain existing admission/recovery semantics.
-    parent_steps = [int(ref['path'].split('/')[2]) for ref in job.get('direct_refs', [])]
-    latest_parent = max(parent_steps, default=job['step'] - 1)
-    source = sources.get(latest_parent)
-    if (job['role'] == 'W' and source is not None and scope(source['job']) == 'delivery_review'
-            and source['payload'].get('next_action') in {'resume_research', 'continue_w'}
-            and 'window' in source['job'].get('delivery_review_state', {})):
+    if rework_parent:
         state['rework_window_seconds'] = source['job']['delivery_review_state']['window']['rework_seconds']
     return state
 
@@ -81,7 +92,8 @@ def validate_state(job):
     required = {'version', 'lineage_known', 'resume_research_used', 'max_resume_research'}
     if (not isinstance(state, dict) or not required <= set(state)
             or set(state) - required - {'window', 'rework_window_seconds'}
-            or type(state['version']) is not int or state['version'] != 1
+            or type(state['version']) is not int or state['version'] not in (1, 2)
+            or state['version'] == 2 and job['role'] != 'W'
             or type(state['lineage_known']) is not bool
             or any(type(state[key]) is not int or state[key] < 0
                 for key in ('resume_research_used', 'max_resume_research'))):

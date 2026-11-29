@@ -208,6 +208,46 @@ def test_one_line_run_declares_mechanism_and_registers_candidate_without_json_fi
     assert payload2['result'].get('candidates', []) == []
 
 
+@pytest.mark.parametrize('declaration', [
+    ['--declare','new'], ['--revise','w001.base'], ['--merge','new','--from','w001.base','--from','w001.alternative'],
+])
+def test_invalid_local_registration_preserves_declared_research(tmp_path,capsys,execution_registry,trusted_local_launch,declaration):
+    work,config,path=_w_config(tmp_path)
+    script=work/'code/baseline.py'
+    script.write_text('print("baseline")')
+    def command(*args):
+        code=e.main(['--config',str(path),*args])
+        return code,json.loads(capsys.readouterr().out)
+    assert command('research-declare','--declare','base','--question','Baseline?')[0]==0
+    assert command('research-declare','--declare','alternative','--question','Alternative?')[0]==0
+    directory=Path(config['record_dir'])
+    before=(directory/'research.json').read_bytes()
+    code,value=command('run','--script',str(script),*declaration,'--question','New?',
+        '--register','artifacts/model.bin')
+    assert code==2 and value['accepted'] is False and value['status']=='caller_error'
+    assert '--experiment-dir' in value['note']
+    assert (directory/'research.json').read_bytes()==before
+    assert not (directory/'research/000003.json').exists()
+    assert e.Records(config).calls()==[]
+
+
+def test_cli_metric_sources_are_required_and_static_values_cannot_supply_candidate_measurement():
+    declared=dict(version=1,outputs=[],metrics=[dict(name='loss',value=1)])
+    with pytest.raises(ValueError,match='metric sources'):
+        e.validate_result_declaration(declared)
+    cli=e._build_cli_result_declaration(registers=[],retains=[],metrics=['loss=1'],label=None)
+    file_value=dict(version=1,metrics=[],outputs=[dict(path='artifacts/model.bin')],
+        candidates=[dict(artifact='artifacts/model.bin',metric='loss')])
+    merged,errors=LocalExecution.merge_result_declarations(file_value,cli)
+    assert not errors
+    parsed=LocalExecution.parse_result(merged,[dict(name='model.bin')])
+    assert parsed['diagnostics']==[dict(field='candidates[0].metric',code='candidate_metric_mapping_unknown')]
+    assert parsed['metric_sources']==[dict(name='loss',source='cli_declared')]
+    e.validate_result_declaration(declared,retained=True)
+    legacy,_=LocalExecution.merge_result_declarations(file_value,declared)
+    assert legacy['metric_sources']==parsed['metric_sources']
+
+
 def test_one_line_run_without_criterion_and_missing_registered_file_fails_closed(
         tmp_path, capsys, execution_registry, trusted_local_launch):
     work, config, config_path = _w_config(tmp_path, step=2)
@@ -223,12 +263,136 @@ def test_one_line_run_without_criterion_and_missing_registered_file_fails_closed
         '--question', 'Quick probe without criterion',
         '--register', 'artifacts/missing.tar',
     ])
-    assert code == 0
+    assert code == 1
     payload = json.loads(capsys.readouterr().out)
     assert payload['status'] == 'known_success'
+    assert payload['execution_status'] == 'known_success'
+    assert payload['returncode'] == 0
+    assert payload['registration'] == dict(status='incomplete',
+        requested_count=1,registered_count=0,terminal_data='available',missing_artifacts=['artifacts/missing.tar'])
     assert payload.get('candidate_ids', []) == []
     assert payload['result']['candidates'] == []
     assert payload['result']['diagnostics']
+    for operation in ('query','collect','reconcile'):
+        assert e.main(['--config',str(config_path),operation,'--call-id',payload['call_id']])==0
+        view=json.loads(capsys.readouterr().out)
+        assert view['registration']==payload['registration']
+        assert view['execution_status']=='known_success'
+
+
+def test_first_registration_binds_observed_metric_and_preserves_original(
+        tmp_path, capsys, execution_registry, trusted_local_launch):
+    work, config, config_path = _w_config(tmp_path)
+    script = work / 'code/train.py'
+    script.write_text('from pathlib import Path\nimport json\n'
+        'd=Path("artifacts"); d.mkdir(exist_ok=True)\n'
+        '(d/"model.bin").write_bytes(b"model")\n'
+        '(d/"result.json").write_text(json.dumps({"version":1,"metrics":'
+        '[{"name":"loss","value":0.25,"direction":"min"}],"outputs":[]}))\n', encoding='utf-8')
+    assert e.main(['--config', str(config_path), 'run', '--experiment-dir', str(script.parent),
+        '--script', str(script), '--declare', 'base', '--question', 'Measure loss',
+        '--register', 'artifacts/model.bin', '--candidate-metric', 'loss']) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload['result']['candidates'] == [dict(artifact='artifacts/model.bin', metric='loss')]
+    assert payload['registration']['status'] == 'complete'
+    directory = Path(config['record_dir']) / 'calls' / payload['call_id']
+    original = (directory / 'completed.json').read_bytes()
+    completed = json.loads(original)
+    row = dict(call_id=payload['call_id'], scope=config['scope'], status='known_success',
+        result_protocol=e.LOCAL_RESULT_PROTOCOL, execution=dict(result=completed['result']),
+        outputs=completed['outputs'], completed={})
+    assert generic_results.candidates([row])[0]['metric'] == 0.25
+    assert generic_results.candidates([row])[0]['direction'] == 'min'
+    assert e.main(['--config', str(config_path), 'register', '--call-id', 'C001',
+        '--artifact', 'artifacts/model.bin', '--metric', 'loss']) == 0
+    assert json.loads(capsys.readouterr().out)['already_registered'] is True
+    assert e.main(['--config', str(config_path), 'register', '--call-id', 'C001',
+        '--artifact', 'artifacts/model.bin', '--metric', 'other']) == 2
+    capsys.readouterr()
+    assert (directory / 'completed.json').read_bytes() == original
+    assert not (directory / 'registrations').exists()
+
+
+@pytest.mark.parametrize('candidate_metric,metrics,registers', [
+    ('score', ['score=1'], ['artifacts/a.bin']),
+    ('', [], ['artifacts/a.bin']),
+    ('score', [], []),
+    ('score', [], ['artifacts/a.bin', 'artifacts/b.bin']),
+])
+def test_first_registration_metric_requires_one_candidate_and_observed_value(candidate_metric, metrics, registers):
+    with pytest.raises(e.CallerError):
+        e._build_cli_result_declaration(registers=registers, retains=[], metrics=metrics,
+            label=None, candidate_metric=candidate_metric)
+
+
+@pytest.mark.parametrize('file_metrics,sources,script_metric', [
+    ([], [], None),
+    ([dict(name='loss', value=1), dict(name='loss', value=2)], [], None),
+    ([dict(name='loss', value=float('inf'))], [], None),
+    ([dict(name='loss', value=1)], [dict(name='loss', source='cli_declared')], None),
+    ([dict(name='loss', value=1), dict(name='other', value=3)], [], 'other'),
+    ([], [], 'loss'),
+    ([dict(name='loss', value=1)], [dict(name='loss', source='cli_declared')], 'loss'),
+])
+def test_first_registration_rejects_unresolved_static_or_conflicting_metric(file_metrics, sources, script_metric):
+    cli = e._build_cli_result_declaration(registers=['artifacts/model.bin'], retains=[],
+        metrics=[], label=None, candidate_metric='loss')
+    value = dict(version=1, metrics=file_metrics, metric_sources=sources, outputs=[])
+    if script_metric is not None:
+        value['candidates'] = [dict(artifact='artifacts/model.bin', metric=script_metric)]
+    merged, diagnostics = local_experiments.LocalExecution.merge_result_declarations(value, cli)
+    parsed = local_experiments.LocalExecution.parse_result(merged, [dict(name='model.bin')])
+    assert parsed['candidates'] == ([] if script_metric is None else
+        [dict(artifact='artifacts/model.bin', metric=script_metric)])
+    assert diagnostics[0]['code'] in {'cli_candidate_metric_unavailable', 'cli_candidate_metric_conflict'}
+    accepted = dict(call_id='0001-a', scope=dict(step=1),
+        interface=dict(result_protocol=e.LOCAL_RESULT_PROTOCOL), result_declaration=cli)
+    completed = dict(result=parsed, outputs=[dict(name='model.bin')])
+    registration = e._requested_registration(accepted, completed, status='known_success')
+    assert registration['status'] == 'incomplete'
+    if script_metric == 'other':
+        row = dict(call_id='0001-a', scope=dict(step=1), result_protocol=e.LOCAL_RESULT_PROTOCOL,
+            execution=dict(result=parsed), status='known_success', outputs=completed['outputs'], completed={})
+        assert generic_results.candidates([row])[0]['metric'] == 3
+
+
+@pytest.mark.parametrize('command', ['query', 'collect'])
+def test_lookup_reports_missing_registration_without_replaying_run(
+        tmp_path, capsys, execution_registry, trusted_local_launch, command):
+    work, config, config_path = _w_config(tmp_path)
+    script = work / 'code/run.py'
+    script.write_text('from pathlib import Path\n'
+        'd=Path("artifacts"); d.mkdir(exist_ok=True)\n'
+        '(d/"model.bin").write_bytes(b"model")\n', encoding='utf-8')
+    assert e.main(['--config', str(config_path), 'run', '--experiment-dir', str(script.parent),
+        '--script', str(script), '--declare', 'base', '--question', 'Build two models',
+        '--register', 'artifacts/model.bin', '--register', 'artifacts/missing.bin']) == 1
+    first = json.loads(capsys.readouterr().out)
+    directory = Path(config['record_dir']) / 'calls' / first['call_id']
+    original = (directory / 'completed.json').read_bytes()
+    assert e.main(['--config', str(config_path), command, '--call-id', 'C001']) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload['registration']['missing_artifacts'] == ['artifacts/missing.bin']
+    assert payload['execution_status'] == 'known_success'
+    assert payload['returncode'] == 0
+    assert len(e.Records(config).calls()) == 1
+    assert (directory / 'completed.json').read_bytes() == original
+
+
+def test_registration_request_is_not_a_failure_before_terminal():
+    accepted = dict(result_declaration=dict(candidates=[dict(artifact='artifacts/model.bin')]))
+    for status in ('running', 'submitted', 'unknown', 'authorization_required'):
+        assert e._requested_registration(accepted, {}, status=status) is None
+
+
+def test_terminal_registration_receipt_is_bounded_and_missing_completion_is_incomplete():
+    accepted = dict(call_id='0001-a', scope=dict(step=1),
+        interface=dict(result_protocol=e.LOCAL_RESULT_PROTOCOL),
+        result_declaration=dict(candidates=[dict(artifact=f'artifacts/{index}.bin') for index in range(12)]))
+    result = e._requested_registration(accepted, None, status='known_success')
+    assert result == dict(status='incomplete', requested_count=12, registered_count=0,
+        terminal_data='unavailable', missing_artifacts=[f'artifacts/{index}.bin' for index in range(8)],
+        missing_artifacts_omitted_count=4)
 
 
 def test_one_line_register_merges_with_script_result_json(tmp_path, capsys, execution_registry, trusted_local_launch):
@@ -856,6 +1020,18 @@ def test_memo_call_output_handle_rejects_missing_ambiguous_or_escaping_output(tm
     with pytest.raises(e.CallerError):
         e.publish_memo(config, kind='finding', text='Do not save an unresolved handle', refs=[reference])
     assert e.load_memos(config['record_dir'], scope=config['scope']) == []
+
+
+def test_memo_log_before_observation_names_the_collection_command(tmp_path):
+    _,config,_=_w_config(tmp_path)
+    call=Path(config['record_dir'])/'calls/0001-probe'
+    call.mkdir(parents=True)
+    (call/'completed.json').write_text(json.dumps(dict(outputs=[])))
+    (call/'stderr.raw').write_text('private raw stream')
+    for reference in ('C001','C001/execution-logs/stderr.txt'):
+        with pytest.raises(e.CallerError,match='exp collect --call-id C001'):
+            e.publish_memo(config,kind='finding',text='Check logs',refs=[reference])
+    assert e.load_memos(config['record_dir'],scope=config['scope'])==[]
 
 
 def test_memo_resolves_stdout_probe_log_and_rejects_candidate_or_unrecognized_refs(tmp_path):

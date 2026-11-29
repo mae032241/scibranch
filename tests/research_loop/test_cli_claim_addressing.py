@@ -140,3 +140,28 @@ def test_collect_short_handle_verification_freezes_canonical_call_id(live_fragme
     # Must verify against the frozen canonical call_id without raising IntegrityError
     # even though C001 would now point to '000-earlier-sorted-call'.
     bridge._verify_calls(config, calls, arguments=['collect', '--call-id', 'C001'], response=response)
+
+
+def test_pending_run_later_terminal_does_not_hide_latest_caller_error(live_fragment,live_terminal_code,monkeypatch):
+    root,job,record=live_fragment
+    terminal=live_terminal_code();config=terminal['config'];call=terminal['accepted']['call_id']
+    server=_claim_server(_server(root,job,record,config))
+    server.claims=Path(config['record_dir']).parent/'worker-submissions'
+    server.claims.mkdir(parents=True,exist_ok=True)
+    assert (record/'experiment-config.json').exists()
+    execute=bridge._execute
+    monkeypatch.setattr(bridge,'_execute',lambda *args,**kwargs:dict(code=2,
+        result=dict(status='unknown',accepted=True,call_id=call)))
+    bridge._handle(server,bridge._encoded(dict(submission_ref='S001',arguments=[
+        'run','--script',terminal['accepted']['source_script']])))
+    assert c.read(server.directory/'response.json')['result']['status']=='unknown'
+    outcome=c.read(server.claims/'S001/outcome.json')
+    assert len(outcome['calls'])==1 and outcome['calls'][0]['observation'] is None
+    monkeypatch.setattr(bridge,'_execute',execute)
+    bridge._handle(server,bridge._encoded(dict(submission_ref='S002',arguments=['compile'])))
+    assert c.read(server.directory/'response.json')['result']['status']=='caller_error'
+    assert bridge.terminal_caller_error(root,job,record) is None
+    collected=bridge._execute(server,['collect','--call-id',call])
+    assert collected['code']==0 and (terminal['directory']/'execution-observation.json').exists()
+    result=bridge.terminal_caller_error(root,job,record)
+    assert result is not None and result['arguments']==['compile']

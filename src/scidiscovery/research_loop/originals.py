@@ -6,6 +6,7 @@ budget, recovery, or native-session continuation.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
 import json
 from pathlib import Path, PurePosixPath
 
@@ -280,6 +281,18 @@ def at_step(source, step):
     return NodeSource(source.origin_identity, step, source.original_root, source.storage_root)
 
 
+def _content_digest(path, *, context=None):
+    """Read one explicitly selected retained control within its IO deadline."""
+    digest = hashlib.sha256()
+    with Path(path).open('rb') as stream:
+        while True:
+            if context is not None:context.remaining_seconds()
+            chunk = stream.read(1024 * 1024)
+            if not chunk:break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _check_identity(path, ref, *, context=None, observed=None):
     """Compare a saved ordinary identity without upgrading legacy references."""
     saved = ref.get('file_stat')
@@ -296,6 +309,16 @@ def _check_identity(path, ref, *, context=None, observed=None):
         # Retain the saved schema while checking its inode, size and mtime.
         if saved[1:] != [inode, actual['size_bytes'], modified]:
             raise ValueError('Original file identity changed: ' + str(path))
+    digest = ref.get('content_sha256')
+    if digest is not None:
+        if (not isinstance(digest, str) or len(digest) != 64
+                or any(character not in '0123456789abcdef' for character in digest)):
+            raise ValueError('Retained control content identity is malformed')
+        if _content_digest(path, context=context) != digest:
+            raise ValueError('Retained control content changed: ' + str(path))
+        after = files.stat_file(path, context=context)
+        if after != actual:
+            raise ValueError('Retained control changed during verification: ' + str(path))
     if observed is not None:observed[path]=tuple(actual['source_stat'][:2])
     return path
 
@@ -631,6 +654,24 @@ def resolve_ref(source, ref, *, context=None):
     if expected is not ref and 'file_stat' in ref and entry.get('visibility') in {'scientific_input','historical_science'}:
         _check_identity(actual, ref, context=context)
     return actual
+
+def copied_control(root, path, *, context=None):
+    """Recover the origin of a previously resolved host control in this fork."""
+    base = Path(root) / FORK_DIRECTORY / 'inherited'
+    if not path.is_relative_to(base):
+        return None
+    parts = path.relative_to(base).parts
+    manifest = _manifest(root)
+    if len(parts) < 2 or manifest is None or parts[0] not in manifest['origins']:
+        raise ValueError('Copied control has no exact fork origin')
+    key, logical = parts[0], Path(*parts[1:]).as_posix()
+    source = _source(root, manifest, manifest['origins'][key]['identity'], 1)
+    entries = source._index.get((key, logical), ())
+    if (len(entries) != 1 or entries[0]['visibility'] != 'host_proof'
+            or resolve_ref(source, dict(path=logical), context=context) != path):
+        raise ValueError('Copied control lost its original storage binding')
+    return source, Path(source.original_root) / logical
+
 
 def sealed_path(source, ref):
     """Locate an accepted sealed binding without reopening its verification."""

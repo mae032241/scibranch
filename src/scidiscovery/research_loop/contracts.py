@@ -694,8 +694,11 @@ def _parent_view(job, ref, *, source=None, limitation_bytes=1024):
         elif job['role']=='W' and view['role'] in {'H','A','E'}:
             advice_step=(job.get('worker_continuation') or {}).get('advice_step')
             delivery_advice=False
+            latest_parent=(max((int(row['path'].split('/')[2]) for row in job.get('direct_refs',[])),
+                default=job['step']-1) if (job.get('delivery_review_state') or {}).get('version')==2
+                else job['step']-1)
             if (job.get('worker_continuity_version')==2 and view['role']=='A'
-                    and ref['path']==f'inputs/parents/{job["step"]-1:03d}/conclusion.json'):
+                    and ref['path']==f'inputs/parents/{latest_parent:03d}/conclusion.json'):
                 prior=delivery_review.binding(source['facts']['job'])
                 current=delivery_review.binding(job)
                 action=payload.get('next_action')
@@ -704,7 +707,7 @@ def _parent_view(job, ref, *, source=None, limitation_bytes=1024):
                 delivery_advice=(prior is not None and prior['kind']=='delivery_review' and ordinary
                     and (action=='resume_research' and job.get('evidence_return') is None
                         or action=='continue_w' and prior['corrections_used']==0 and current is not None
-                            and current['kind']=='delivery_correction' and current['step']==job['step']-1))
+                            and current['kind']=='delivery_correction' and current['step']==latest_parent))
             if (delivery_advice or type(advice_step) is int
                     and ref['path']==f'inputs/parents/{advice_step:03d}/conclusion.json'):
                 view['relation']='consultation_advice'
@@ -3797,6 +3800,13 @@ def _validate_inputs(root, work, job, *, _policy=None, _sources=None):
         sources=_sources)['document']
 
 
+def validate_worker_delivery_owner(job, policy):
+    owner_enabled=(policy.get('delivery_review_policy') or {}).get('worker_delivery_owner') is True
+    if (('worker_delivery_owner' in job) != owner_enabled
+            or owner_enabled and job['worker_delivery_owner'] is not True):
+        raise ValueError('Worker delivery owner differs from its frozen configuration policy')
+
+
 def load_validated_input_facts(root,work,job,*,base,policy,head,sources=None):
     from .protocol import require_job_format, require_settings_format
     require_job_format(job)
@@ -3842,10 +3852,7 @@ def load_validated_input_facts(root,work,job,*,base,policy,head,sources=None):
             prefix=accepted_prefix.for_job(job))
     delivery_review.validate_parent(job,sources)
     delivery_review.validate_state_parent(job,sources=sources,selected=policy.get('delivery_review_policy'))
-    owner_enabled=(policy.get('delivery_review_policy') or {}).get('worker_delivery_owner') is True
-    if (('worker_delivery_owner' in job) != owner_enabled
-            or owner_enabled and job['worker_delivery_owner'] is not True):
-        raise ValueError('Worker delivery owner differs from its frozen configuration policy')
+    validate_worker_delivery_owner(job,policy)
     inputs=qualification.input_facts(root,job,base=base,head=head,sources=sources,
         review_binding=review_binding)
     document=qualification.validate_inputs_from_facts(root,job,facts=inputs)

@@ -521,9 +521,10 @@ def _merge_memo_delta(previous, result):
             non_negatives.append(copy.deepcopy(row))
     prior_omitted=previous.get('omitted_clues',0)
     prior_omitted=prior_omitted if type(prior_omitted) is int and prior_omitted>=0 else 0
-    overflow=max(0,len(non_negatives)-MAX_MERGED_CLUES)
-    if overflow:
-        non_negatives=non_negatives[-MAX_MERGED_CLUES:]
+    overflow=max(0,len(non_negatives)+len(negatives)-MAX_MERGED_CLUES)
+    negatives=negatives[-MAX_MERGED_CLUES:]
+    remaining=MAX_MERGED_CLUES-len(negatives)
+    non_negatives=non_negatives[-remaining:] if remaining else []
     total_omitted=prior_omitted+overflow
     if total_omitted:
         result['omitted_clues']=total_omitted
@@ -551,14 +552,15 @@ def retain(prior, job, payload, *, source, facts, memo_delta=False):
         return result
     result=project(payload['research_memory'],candidates=facts['candidates'],references=facts['references'],source=source)
     _bind_corrections(previous,result)
-    # Preserve legacy partial candidate updates. Once clues participate, an
-    # invalid optional update must not silently discard usable clue context.
+    # Incremental memos keep each independently projected clue, including when
+    # a sibling is invalid. Complete authored snapshots keep their fallback
+    # semantics so an invalid replacement cannot discard usable clue context.
     # An unavailable candidate stays row-local when complete new clues were
     # independently projected; any other diagnostic keeps the fallback below.
     candidate_lookup_only=bool(result.get('clues')) and all(
         row['reason']=='candidate_original_unavailable' for row in result['diagnostics'])
     clues_selected='clues' in payload['research_memory'] if isinstance(payload['research_memory'],dict) else False
-    if result['diagnostics'] and not candidate_lookup_only and (not (result['candidates'] or result.get('clues'))
+    if not memo_delta and result['diagnostics'] and not candidate_lookup_only and (not (result['candidates'] or result.get('clues'))
             or clues_selected or previous is not None and previous.get('clues')):
         # A failed or unprojected empty state with no authored navigation cannot
         # supply fallback content when this projection has complete rows. Clean
@@ -572,8 +574,6 @@ def retain(prior, job, payload, *, source, facts, memo_delta=False):
             previous['update_diagnostics']=result['diagnostics']
             previous['update_source']=copy.deepcopy(source)
             return previous
-    if memo_delta:
-        _merge_memo_delta(previous,result)
     intentional_clear=(not memo_delta and not result['diagnostics'] and not result['candidates'] and not result['clues']
         and not _text(result.get('question')) and not _next_step(result.get('next_step')))
     if not intentional_clear:
@@ -582,5 +582,7 @@ def retain(prior, job, payload, *, source, facts, memo_delta=False):
             result['retained_negatives'] = carried
             if omitted != 0:
                 result['omitted_retained_negatives'] = omitted
+    if memo_delta:
+        _merge_memo_delta(previous,result)
     result['scope']='W-selected scientific claims and exact originals; applicability and limited negatives remain authored claims, never global rejection, ranking, execution permission or qualification.'
     return result

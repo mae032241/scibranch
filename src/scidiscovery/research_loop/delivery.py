@@ -416,8 +416,18 @@ def freeze_sources(root, source_nodes, *, candidate_id=None, job=None):
     def freeze_bound(proof, *, source):
         inventory.entry(); inventory.file(proof['size_bytes'])
         owner=originals.source_for_ref(source,proof)
-        return freeze(_proof_path(root, proof, source=owner, context=io_context), source_kind='managed_frozen',
-            proof=proof, admitted=True)
+        path = _proof_path(root, proof, source=owner, context=io_context)
+        expected = proof
+        if owner.inherited:
+            logical = Path(proof['path'])
+            if logical.is_absolute() and logical.is_relative_to(owner.original_root):
+                logical = logical.relative_to(owner.original_root)
+            entries = owner._index.get((originals.identity_key(owner.origin_identity), logical.as_posix()), ())
+            if len(entries) == 1 and entries[0].get('visibility') == 'host_proof':
+                # resolve_ref checked this exact transported control's binding
+                # and content. The saved parent inode cannot identify its copy.
+                expected = dict(size_bytes=proof['size_bytes'])
+        return freeze(path, source_kind='managed_frozen', proof=expected, admitted=True)
     def original_reference(source, proof):
         owner=originals.source_for_ref(source,proof)
         return dict(path=str(_proof_path(root,dict(path=proof.get('snapshot',proof['path']),
@@ -704,26 +714,50 @@ def _selected_code(root, context_value, *, context=None, materialize=False):
     accepted_ref=context_value.get('accepted')
     if not isinstance(accepted_ref,dict):raise ValueError('Selected code has no original accepted control')
     accepted_path=_proof_path(root,accepted_ref,context=context)
+    copied = originals.copied_control(root,accepted_path,context=context)
+    inherited_owner = copied[0] if copied else None
     accepted=c.read(accepted_path)
     directory=Path(accepted['interface']['config_record']['record_dir'])/'calls'/accepted['call_id']
-    if accepted_path!=directory/'accepted.json' or not directory.is_relative_to(Path(root)):
-        raise ValueError('Selected code escaped its exact original call')
-    observation=c.read(c.regular(directory/'execution-observation.json'))
+    if inherited_owner is None:
+        if accepted_path!=directory/'accepted.json' or not directory.is_relative_to(Path(root)):
+            raise ValueError('Selected code escaped its exact original call')
+        observation_path = c.regular(directory/'execution-observation.json')
+    else:
+        if (copied[1] != directory/'accepted.json'
+                or not directory.is_relative_to(inherited_owner.original_root)):
+            raise ValueError('Selected code escaped its exact original call')
+        inherited_owner = originals.at_step(inherited_owner, accepted['scope']['step'])
+        observation_path = originals.resolve_ref(inherited_owner,
+            dict(path=str(directory/'execution-observation.json')), context=context)
+    observation=c.read(observation_path)
     config=dict(accepted['interface']['config_record'],execution_interface=accepted['interface'])
-    e.verify_observation(observation,lambda proof:Path(proof['path']),interface=accepted['interface'],
-        context=context,verify_files=False)
+    def original(proof):
+        if inherited_owner is None:return Path(proof['path'])
+        owner = originals.source_for_ref(inherited_owner, proof)
+        reference = {key:proof[key] for key in ('path','size_bytes','file_stat','origin_identity') if key in proof}
+        path = originals.resolve_ref(owner, reference, context=context)
+        # The resolver checks the transported entry; parent inode fingerprints
+        # cannot be compared with a copied control's inode by the verifier.
+        data = e.read(path, proof['size_bytes'])
+        if context is not None:context.remaining_seconds()
+        return data
+    e.verify_observation(observation,original,interface=accepted['interface'],
+        context=context,verify_files=False,source=inherited_owner)
     if observation.get('source_code_version')!=version:
         raise ValueError('Selected code differs from its saved original version')
     if 'code_version' in accepted:
-        e._code_version_binding(config,accepted)
+        e._code_version_binding(config,accepted,source=inherited_owner)
         if accepted['code_version']!=version:raise ValueError('Selected code changed its accepted call')
         step=accepted['scope']['step'];call=accepted['call_id']
     else:
-        metadata=e._source_control_metadata(config,accepted)
+        metadata=e._source_control_metadata(config,accepted,source=inherited_owner)
         if metadata is None or metadata['code_version']!=version:
             raise ValueError('Selected code lost its exact compiler binding')
         step=metadata['subject']['producer_step']
-        call=execution_inputs._compiler_call_id(root,step,metadata['compiled']['compiler'])
+        compiler = metadata['compiled']['compiler']
+        compiler_root = (Path(originals.source_for_ref(inherited_owner, compiler).original_root)
+            if inherited_owner is not None else root)
+        call=execution_inputs._compiler_call_id(compiler_root,step,compiler)
     code_versions.verify(root,step=step,call_id=call,code_version=version,context=context)
     result=dict(root=Path(root),step=step,call_id=call,code_version=version)
     if materialize:
@@ -752,6 +786,35 @@ def _verify_selected_originals(root, item, source_nodes, *, spec, context=None, 
         if fact is None:continue
         candidate=next((row for row in fact['candidates'] if row['id']==item['candidate_id']),None)
         if candidate is None:continue
+        owner=originals.node(root,receipt['step'])
+        if owner.inherited:
+            from . import generic_results
+            selected = generic_results.sources(root, fact, item['candidate_id'], source=owner)
+            if selected is not None:
+                def selected_ref(proof):
+                    source = originals.source_for_ref(owner, proof)
+                    actual = _proof_path(root, proof, source=source, context=context)
+                    return dict(path=str(actual), size_bytes=proof['size_bytes'])
+                expected_objects = {label:selected_ref(proof) for label,proof in selected['objects'].items()}
+                for proof in spec['inputs']:
+                    if proof['label'] == 'runtime-python':continue
+                    if proof['label'] in expected_objects:
+                        raise ValueError('Provider input collides with candidate original')
+                    expected_objects[proof['label']] = dict(path=proof['path'],size_bytes=proof['size_bytes'])
+                expected_context = dict(selected['context'])
+                if expected_context.get('source_code_version') is not None:
+                    call = next(row for row in fact['managed_calls']
+                        if row['call_id'] == expected_context['call_id'])
+                    accepted = call['accepted']
+                    expected_context['accepted'] = selected_ref(dict(path=accepted['snapshot'],
+                        size_bytes=accepted['size_bytes'],
+                        **{key:accepted[key] for key in ('file_stat',) if key in accepted}))
+                if (item['objects'] != expected_objects or item['ledger'] != selected_ref(selected['ledger'])
+                        or item.get('registration') != (selected_ref(selected['registration'])
+                            if 'registration' in selected else None)
+                        or item['artifact_origin'] != expected_objects['artifact']
+                        or item['context'] != expected_context):
+                    raise ValueError('Selected delivery source differs from its exact inherited candidate')
         proofs=list(candidate.get('evidence',[]))
         for execution_context in fact.get('contexts',[]):
             if execution_context.get('candidate_id')==item['candidate_id']:
@@ -768,7 +831,6 @@ def _verify_selected_originals(root, item, source_nodes, *, spec, context=None, 
                             source=originals.node(root,receipt['step']),context=context)
                         if item.get('registration') != dict(path=str(actual),size_bytes=proof['size_bytes']):
                             raise ValueError('Selected candidate registration differs from original')
-        owner=originals.node(root,receipt['step'])
         for proof in proofs:
             if proof.get('retention')!='archived':continue
             path=Path(proof['snapshot'])

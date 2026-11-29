@@ -64,6 +64,23 @@ def _prepare_w_instance(tmp_path, *, max_seconds=3600, delivery_review_policy=No
     return root
 
 
+@pytest.mark.parametrize('args', [
+    ['register','--call-id','C001','--artifact','artifacts/model.tar'],
+    ['memo','--kind','finding','--text','A clue','--ref','artifacts/notes.txt'],
+    ['fetch','--source','/app/source.py','--to','code/source.py'],
+    ['research-declare','--declare','base','--question','A question?'],
+])
+def test_paused_metadata_command_reports_pre_admission_refusal(tmp_path,capsys,execution_registry,args):
+    root=_prepare_w_instance(tmp_path)
+    job=c.build_job(root,1,'W',[])
+    _,config,config_path=_bind_local_config(root,1,job)
+    (root/'pause.request').touch()
+    assert e.main(['--config',str(config_path),*args])==2
+    response=json.loads(capsys.readouterr().out)
+    assert response['status']=='review_required' and response['accepted'] is False
+    assert not (Path(config['record_dir'])/'research.json').exists()
+
+
 def _bind_local_config(root, step, job):
     work = c.workspace(root, step)
     record = c.host_record(work)
@@ -436,6 +453,105 @@ def test_memo_bare_handle_prefers_nonempty_stderr_when_stdout_is_empty(tmp_path)
     assert recorded['refs'] == ['work/retained-experiments/0001-fail/outputs/execution-logs/stderr.txt']
 
 
+@pytest.mark.parametrize('flat_available', [False, True])
+def test_memo_qualified_output_reference_binds_one_artifacts_envelope(tmp_path, flat_available):
+    from test_cli_one_line_registration import _w_config
+    _, config, _ = _w_config(tmp_path)
+    call = Path(config['record_dir']) / 'calls/0001-output'
+    call.mkdir(parents=True)
+    names = ['artifacts/a.json'] + (['a.json'] if flat_available else [])
+    (call / 'execution-observation.json').write_text(json.dumps(dict(
+        scientific_outputs=[dict(name=name, size_bytes=4) for name in names])))
+    arguments = dict(kind='finding', text='Flat output observed', refs=['W001-C001/artifacts/a.json'])
+    if not flat_available:
+        with pytest.raises(e.CallerError, match='exact output path from exp collect'):
+            e.publish_memo(config, **arguments)
+    else:
+        recorded = e.publish_memo(config, **arguments)
+        assert recorded['refs'] == ['work/retained-experiments/0001-output/outputs/a.json']
+
+    # Bare shorthand retains its existing aliases and ambiguity behavior.
+    shorthand = dict(kind='finding', text='Legacy shorthand', refs=['C001/artifacts/a.json'])
+    if flat_available:
+        with pytest.raises(e.CallerError, match='multiple retained outputs') as error:
+            e.publish_memo(config, **shorthand)
+        assert all('W001-C001/artifacts/'+name in str(error.value) for name in names)
+    else:
+        recorded = e.publish_memo(config, **shorthand)
+        assert recorded['refs'] == ['work/retained-experiments/0001-output/outputs/artifacts/a.json']
+
+
+@pytest.mark.parametrize('with_prior', [False, True])
+def test_memo_delta_keeps_valid_siblings_and_prior_when_one_reference_is_missing(
+        tmp_path, capsys, execution_registry, with_prior):
+    root = _prepare_w_instance(tmp_path)
+    prior_memory = None
+    current_step = 2 if with_prior else 1
+    for step in range(1, current_step + 1):
+        job = c.build_job(root, step, 'W', [step - 1] if step > 1 else [])
+        work, _, config_path = _bind_local_config(root, step, job)
+        (work / 'artifacts').mkdir(exist_ok=True)
+        (work / 'artifacts/observed.txt').write_text(f'Observed datum at step {step}')
+        memos = [['--kind', 'finding', '--text', f'valid-{step}', '--ref', 'artifacts/observed.txt']]
+        if step == current_step:
+            memos.append(['--kind', 'finding', '--text', 'unsupported statement', '--ref', 'artifacts/missing.txt'])
+        else:
+            memos.extend([
+                ['--kind', 'negative', '--text', 'Prior limited negative', '--applicability', 'coarse grid',
+                    '--ref', 'artifacts/observed.txt'],
+                ['--kind', 'next', '--text', 'Collect finer evidence', '--action', 'refine'],
+            ])
+            memos[0].extend(['--question', 'Does refinement help?'])
+        for arguments in memos:
+            assert e.main(['--config', str(config_path), 'memo', *arguments]) == 0
+            assert json.loads(capsys.readouterr().out)['status'] == 'memo_recorded'
+        _seal_w_step(root, step, dict(scientific_result='Observed fixture evidence.', limitations=[], stage_intent='handoff'))
+        memory = accepted_prefix.navigation(root, accepted_prefix.current(root))['research']['candidate_memory']
+        if step != current_step:
+            prior_memory = deepcopy(memory)
+
+    assert any(row.get('observed_fact') == f'valid-{current_step}' for row in memory['clues'])
+    assert all(row.get('observed_fact') != 'unsupported statement' for row in memory['clues'])
+    assert memory['diagnostics'] == [dict(pointer='/research_memory/clues/1', reason='evidence_original_unavailable')]
+    assert not memory.get('update_diagnostics')
+    assert memory['source']['source_step'] == current_step
+    assert memory['source']['original'].endswith(f'/{current_step:03d}/memo-memory.json')
+    if with_prior:
+        assert prior_memory['clues'][0] in memory['clues']
+        assert prior_memory['clues'][1] in memory['retained_negatives']
+        assert memory['question'] == prior_memory['question']
+        assert memory['next_step'] == prior_memory['next_step']
+        assert memory['question_source']['source_step'] == 1
+        assert memory['next_step_source']['source_step'] == 1
+    else:
+        assert len(memory['clues']) == 1
+
+    memo_original = (accepted_prefix.visibility(root, accepted_prefix.current(root))
+        / memory['source']['original'].removeprefix('inputs/history/'))
+    authored = c.read(memo_original)['research_memory']
+    assert authored['clues'][1]['observed_fact'] == 'unsupported statement'
+
+
+def test_invalid_authored_snapshot_keeps_prior_memory_instead_of_becoming_a_delta():
+    prior_source = dict(source_step=1, source_role='W', science='prior-science', original='prior-original')
+    previous = dict(source=prior_source, question='Prior question', candidates=[], clues=[dict(
+        observed_fact='Prior fact', evidence=[dict(ref='prior-evidence', relation='supports', note='prior')],
+        source=dict(prior_source, pointer='/research_memory/clues/0'))])
+    source = dict(source_step=2, source_role='W', science='new-science', original='new-original')
+    payload = dict(research_memory=dict(question='Replacement question', clues=[
+        dict(observed_fact='New fact', evidence=[dict(ref='available', relation='supports', note='new')]),
+        dict(observed_fact='Unsupported fact', evidence=[dict(ref='missing', relation='supports', note='bad')]),
+    ]))
+    retained = research_memory.retain(dict(candidate_memory=previous),
+        dict(role='W', research_strategy_version=3), payload, source=source,
+        facts=dict(candidates={}, references={'available': 'public-evidence'}))
+    assert retained['source'] == prior_source
+    assert retained['question'] == previous['question']
+    assert retained['clues'] == previous['clues']
+    assert retained['update_source'] == source
+    assert retained['update_diagnostics'] == [dict(pointer='/research_memory/clues/1', reason='evidence_original_unavailable')]
+
+
 def test_memo_delta_preserves_current_step_negative_and_records_omitted_clues():
     prior_clues = [
         dict(observed_fact=f'fact-{i}', evidence=[dict(ref='inputs/history/nodes/g/001/artifacts/a.txt',
@@ -457,9 +573,10 @@ def test_memo_delta_preserves_current_step_negative_and_records_omitted_clues():
     research_memory._merge_memo_delta(previous, result)
     # Current-step limited_negative MUST survive even when non-negative clues exceed MAX_MERGED_CLUES!
     assert any(row.get('limited_negative') == 'Diverged on coarse grid' for row in result['clues'])
-    assert result['omitted_clues'] == 5
+    assert len(result['clues']) == research_memory.MAX_MERGED_CLUES
+    assert result['omitted_clues'] == 6
     preview = research_memory.preview(dict(scientific_result='ok', limitations=[]), memory=result, source=dict(path='s'))
-    assert preview['omitted_clues'] == 5
+    assert preview['omitted_clues'] == 6
 
 
 def test_exact_alias_beats_short_handle_on_legacy_prefix_without_version_marker(tmp_path, monkeypatch):

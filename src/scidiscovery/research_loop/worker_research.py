@@ -86,12 +86,14 @@ def validate_state(value, scope):
     return value
 
 
-def load(config):
+def load(config, *, recover=False):
     """Owner-only acquisition; consumers receive this already loaded value."""
     from . import contracts as c
     path=Path(config['record_dir'])/'research.json'
     try:path.lstat()
-    except FileNotFoundError:return initial(config)
+    except FileNotFoundError:
+        value=initial(config)
+        return _recover_head(config,value) if recover else value
     pointer=c.read(c.regular(path))
     if (not isinstance(pointer,dict) or set(pointer)!={'version','scope','revision','original_ref'}
             or pointer['version']!=1 or pointer['scope']!=config['scope']
@@ -103,7 +105,21 @@ def load(config):
     value=validate_state(c.read(c.regular(original)),config['scope'])
     if value['revision']!=pointer['revision']:raise ValueError('Current W declaration revision changed')
     if value['goal_id']!=config.get('worker_research_goal_id'):raise ValueError('Current W declaration goal identity changed')
-    return value
+    return _recover_head(config,value) if recover else value
+
+
+def _recover_head(config, value):
+    """Writer reconciles exact successive originals left before pointer publication."""
+    from . import contracts as c
+    while True:
+        path=Path(config['record_dir'])/'research'/f'{value["revision"]+1:06d}.json'
+        try:path.lstat()
+        except FileNotFoundError:return value
+        current=validate_state(c.read(c.regular(path)),config['scope'])
+        if current['revision']!=value['revision']+1 or current['goal_id']!=value['goal_id']:
+            raise ValueError('Pending W declaration revision changed its original owner')
+        _publish_head(config,current,path)
+        value=current
 
 
 def request(value, *, batch=True):
@@ -300,10 +316,16 @@ def publish(config,previous,current):
     if path.exists():
         if c.read(c.regular(path))!=current:raise ValueError('Immutable W declaration revision changed')
     else:c.write(path,current)
+    _publish_head(config,current,path)
+    return current
+
+
+def _publish_head(config,current,path):
+    """Publish navigation for an original already acquired by its writer."""
+    from . import contracts as c
     path.chmod(0o400)
     c.write(Path(config['record_dir'])/'research.json',dict(version=1,scope=current['scope'],
         revision=current['revision'],original_ref=dict(path=str(path))))
-    return current
 
 
 def check_binding(binding,scope):

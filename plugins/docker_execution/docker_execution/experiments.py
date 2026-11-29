@@ -128,7 +128,7 @@ class DockerExecution:
             raise e.IntegrityError("Original requested execution timeout changed")
         if "result_declaration" in accepted:
             try:
-                e.validate_result_declaration(accepted["result_declaration"])
+                e.validate_result_declaration(accepted["result_declaration"], retained=True)
             except ValueError as error:
                 raise e.IntegrityError("Original requested result declaration changed") from error
         bound = accepted.get("execution_research_deadline")
@@ -510,7 +510,9 @@ class DockerExecution:
                 retained, context, inventory, total_deadline)
         except FileMissing:
             if cli_declaration is not None:
-                value = copy.deepcopy(cli_declaration)
+                value, merge_diagnostics = LocalExecution.merge_result_declarations(
+                    dict(version=1, metrics=[], outputs=[]), cli_declaration)
+                author_diagnostics.extend(merge_diagnostics)
             else:
                 result = dict(status="missing", metrics=[], outputs=[],
                     detail="Pass --register/--retain on exp run or write artifacts/result.json with version=1, metrics and outputs to declare scientific results.")

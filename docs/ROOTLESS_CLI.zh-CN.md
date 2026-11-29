@@ -401,9 +401,9 @@ Final A 要求的有限补正沿用任务冻结的 `--mechanism N`，只可使�
 exp run --script code/train.py --declare baseline --question "基线误差是多少？" --retain artifacts/metrics.json --register artifacts/model.tar
 ```
 
-回执返回准确的机制 ID，后续使用 `--mechanism <ID>`。Local 使用独立运行目录收集时加 `--experiment-dir experiments/<name>`。脚本应将实测指标写入 `artifacts/result.json`；运行前的 `--metric name=value` 只记录调用方声明。已完成的成功调用可以用 `exp register --call-id C001 --artifact artifacts/model.tar` 将该调用已留存的文件补登为候选。Worker 首次或重复登记都能从回执的 `reference` 取得同一公开候选引用；修改原声明会报冲突。
+回执返回准确的机制 ID，后续使用 `--mechanism <ID>`。Local 使用独立运行目录收集时加 `--experiment-dir experiments/<name>`。脚本将实测指标写入 `artifacts/result.json` 的 `metrics`。例如脚本报告 `{"name":"loss","value":0.25}` 时，在上面的命令末尾加 `--candidate-metric loss` 即可把该观测绑定到这一个候选。运行前的 `--metric name=value` 只记录调用方声明。显式要求登记的任一文件或指标绑定未完成时，终态回执列出缺项，发起运行的命令返回非零，脚本自身的执行状态单独保留。显式调用 `query`、`collect`、`reconcile` 成功取得状态时返回零，回执保留登记结果。已完成的成功调用可以用 `exp register --call-id C001 --artifact artifacts/model.tar` 将该调用已留存的文件补登为候选。Worker 首次或重复登记都能从回执的 `reference` 取得同一公开候选引用；修改原声明会报冲突。
 
-`exp memo --kind negative --text "粗网格上未收敛" --applicability "粗网格" --ref <输出路径>` 可记录阶段结论。一次调用有多个产物时可用 `--ref C001/artifacts/metrics.json` 指定其中一个。省略 `research_memory` 或设为 null 时，本步备忘增量更新既有记忆；显式提交的 JSON 仍按完整快照处理。若当前 Docker 执行器支持文件导入，`exp fetch --source /app/solver.py --to code/solver.py` 可把容器文件导入当前任务的 `code/` 或 `work/imports/` 下的空闲路径。
+`exp memo --kind negative --text "粗网格上未收敛" --applicability "粗网格" --ref <输出路径>` 可记录阶段结论。一次调用有多个产物时可用 `--ref C001/artifacts/metrics.json` 指定其中一个。在当前 W 步，可直接复制回执中带该步号的完整候选引用来绑定准确文件。封存会逐条核对备忘的证据；引用失效时，诊断指出对应线索，其余有效线索仍进入后继节点。省略 `research_memory` 或设为 null 时，本步备忘增量更新既有记忆；显式提交的 JSON 仍按完整快照处理。若当前 Docker 执行器支持文件导入，`exp fetch --source /app/solver.py --to code/solver.py` 可把容器文件导入当前任务的 `code/` 或 `work/imports/` 下的空闲路径。同一 W 步切换 attempt 后，可用 `exp resume --submission-ref S001` 按提交号找回已确认的候选登记、备忘、导入、机制声明或编译回执。回执核对原件，恢复不会再次执行命令。已完成导入的回执记录当时的文件身份；随后编辑工作副本仍能查回这份回执。
 
 新默认研究由 W 组织问题、设计、实现并依据观察调整。H 回答 W 的具体问题，提供替代机制、表示及廉价区分办法；有职责标记的普通 A 诊断有证据的局部锁定、忽略反证、目标偏移或严重逻辑缺陷，也可说明无实质问题；诊断建议交回 W，不认可或确认当前方向。Final A 独立评价关键交付主张、复现和限制。
 

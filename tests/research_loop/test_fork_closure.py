@@ -1,4 +1,6 @@
 """Owner snapshots preserve opaque bytes without widening scientific task cuts."""
+import copy
+from pathlib import Path
 import shutil
 
 import pytest
@@ -20,7 +22,9 @@ def _write(root, path, raw):
 def _copy(root, child):
     plan = fork_sources.inspect_source(root, 2)
     assert plan['blocked_reasons'] == []
+    before = copy.deepcopy(plan['entries'])
     fork_sources.copy_source(plan, child / originals.FORK_DIRECTORY)
+    assert plan['entries'] == before
     return plan, originals.selected_source(child)
 
 
@@ -34,7 +38,9 @@ def _copy_closure(root, closure, child):
     plan['source_paths'].update(closure.paths)
     plan['origins'].update(closure.origins)
     plan['native_records'].update(closure.records)
+    before = copy.deepcopy(plan['entries'])
     fork_sources.copy_source(plan, child / originals.FORK_DIRECTORY)
+    assert plan['entries'] == before
     fork_sources.validate_manifest(child, full=True)
     return originals.selected_source(child)
 
@@ -215,3 +221,138 @@ def test_candidate_registration_control_survives_fork_and_parent_removal(tmp_pat
     retained=originals.resolve_ref(source,proof)
     assert c.read(retained)==document
     generic_results.validate_registration(c.read(retained),row,row['candidate_registrations'][0])
+
+
+def _managed_delivery_copy(tmp_path, monkeypatch, *, registered=False):
+    """Transport real control proofs; keep the selected artifact a direct original."""
+    from scidiscovery.research_loop import budget, delivery, experiments, generic_results, history, protocol
+    root = completed_source(tmp_path)
+    declaration = dict(artifact='artifacts/model.bin', label='Exact selected model')
+    result = dict(status='available', candidates=[] if registered else [declaration],
+        outputs=[dict(path=declaration['artifact'])], metrics=[])
+    row = dict(call_id='managed-call', scope=dict(step=1), status='known_success',
+        result_protocol=experiments.LOCAL_RESULT_PROTOCOL, execution=dict(result=result), originals=[])
+    def control(name, value):
+        path = root / ('host-recovery/custom/managed-call/' + name + '.json')
+        c.write(path, value);path.chmod(0o400)
+        return history._managed_proof(root, path, experiments.proof(path))
+    row['accepted'] = control('accepted', dict(entry='main.py', cwd=str(root), snapshot_files=[]))
+    row['completed'] = control('completed', dict(result=result))
+    artifact = root / 'host-history/objects/managed-model.bin'
+    artifact.parent.mkdir(parents=True, exist_ok=True)
+    artifact.write_bytes(b'exact selected model bytes');artifact.chmod(0o400)
+    row['outputs'] = [dict(history._managed_proof(root, artifact, experiments.proof(artifact)), name='model.bin')]
+    if registered:
+        document = dict(version=1, sequence=1, call_id=row['call_id'], scope=row['scope'], declaration=declaration)
+        row['candidate_registrations'] = [dict(sequence=1, declaration=declaration,
+            proof=control('registrations/000001', document))]
+    closure = fork_sources._Closure()
+    source = originals.node(root, 2)
+    for proof in [row['accepted'], row['completed'],
+            *[item['proof'] for item in row.get('candidate_registrations', [])]]:
+        closure.control_proof(source, proof)
+    closure.science_ref(source, row['outputs'][0])
+    child = tmp_path / 'child'
+    inherited = _copy_closure(root, closure, child)
+    reference = dict(path='source.json', size_bytes=1)
+    seal = dict(raw_ref=reference, observations={})
+    fact = dict(binding=dict(source_ref=reference), contexts=[], managed_calls=[row],
+        candidates=generic_results.candidates([row]))
+    candidate_id = fact['candidates'][0]['id']
+    spec = dict(inputs=[], source_roots=[], config={}, target={}, capabilities=[])
+    monkeypatch.setattr(protocol, 'require_current', lambda _: None)
+    monkeypatch.setattr(budget, 'snapshot', lambda _: dict(seconds_remaining=100))
+    monkeypatch.setattr(budget, 'closeout_state', lambda _: dict(begin=None))
+    monkeypatch.setattr(budget, 'final_a_barrier', lambda _: None)
+    monkeypatch.setattr(delivery, '_settings', lambda *args: dict(delivery_policy=dict(cleanup_seconds=5),
+        history_observer=dict(contract_version=2), storage_policy=None))
+    monkeypatch.setattr(delivery, '_adapter', lambda *args, **kwargs: spec)
+    monkeypatch.setattr(history, '_source', lambda *args: ({}, None, seal, 'exact-seal'))
+    monkeypatch.setattr(history, 'read_observation', lambda *args: fact)
+    receipts = [dict(step=1, seal_ref='exact-seal')]
+    return child, root, inherited, row, candidate_id, receipts
+
+
+@pytest.mark.parametrize('registered', [False, True])
+def test_inherited_managed_candidate_freezes_exact_copied_controls(tmp_path, monkeypatch, registered):
+    from scidiscovery.research_loop import delivery
+    child, root, inherited, row, candidate_id, receipts = _managed_delivery_copy(
+        tmp_path, monkeypatch, registered=registered)
+    completed = originals.resolve_ref(inherited, dict(path=row['completed']['snapshot'],
+        size_bytes=row['completed']['size_bytes'], file_stat=row['completed']['file_stat']))
+    assert completed.stat().st_ino != row['completed']['file_stat'][1]
+    # The controls remain usable after their parent originals disappear.
+    for proof in [row['accepted'], row['completed'],
+            *[item['proof'] for item in row.get('candidate_registrations', [])]]:
+        (root / proof['snapshot']).unlink()
+    freeze = getattr(delivery.freeze_sources, '__wrapped__', delivery.freeze_sources)
+    refs = freeze(child, receipts, candidate_id=candidate_id)
+    item = refs['items'][0]
+    assert item['status'] == 'audit_pending' and item['ledger']['path'] == str(completed)
+    assert (item.get('registration') is not None) is registered
+    assert item['objects']['artifact']['path'] == str(root / row['outputs'][0]['snapshot'])
+    assert delivery.validate_sources(child, refs) == refs
+    # Another equal-sized object cannot replace the selected candidate's slot.
+    changed = copy.deepcopy(refs)
+    other = child / 'different-model.bin'
+    other.write_bytes(b'x' * item['objects']['artifact']['size_bytes'])
+    changed['items'][0]['objects']['artifact']['path'] = str(other)
+    with pytest.raises(ValueError, match='exact inherited candidate'):
+        delivery.validate_sources(child, changed)
+
+
+@pytest.mark.parametrize('which', ['accepted', 'completed', 'registration', 'artifact'])
+def test_inherited_managed_selected_original_tampering_fails_closed(tmp_path, monkeypatch, which):
+    from scidiscovery.research_loop import delivery
+    child, _, inherited, row, candidate_id, receipts = _managed_delivery_copy(
+        tmp_path, monkeypatch, registered=True)
+    proof = (row['candidate_registrations'][0]['proof'] if which == 'registration'
+        else row['outputs'][0] if which == 'artifact' else row[which])
+    selected = originals.resolve_ref(inherited, dict(path=proof['snapshot'],
+        size_bytes=proof['size_bytes'], file_stat=proof['file_stat']))
+    raw = selected.read_bytes()
+    selected.chmod(0o600)
+    selected.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
+    freeze = getattr(delivery.freeze_sources, '__wrapped__', delivery.freeze_sources)
+    with pytest.raises(ValueError, match='content changed|identity changed'):
+        freeze(child, receipts, candidate_id=candidate_id)
+
+
+@pytest.mark.process_e2e
+def test_inherited_managed_code_uses_child_git_after_parent_controls_and_git_removal(
+        tmp_path, capsys, monkeypatch, execution_registry):
+    from scidiscovery.research_loop import candidate_refs, code_versions, controller, delivery, history
+    from test_cli_end_to_end_continuity import _registered_nomination_original
+    from test_fork_execution import remove_parent_controls
+    from test_history_handoff import finish
+    root, work, _, canonical = _registered_nomination_original(
+        tmp_path, capsys, monkeypatch, generation='current', reference='exact')
+    original_code = (work / 'code/baseline.py').read_bytes()
+    finish(root, 2, 'A', [1], action='continue_w')
+    with controller._writer(root):pass
+    child = tmp_path / 'child'
+    limits = dict(max_tokens=1000, max_seconds=30, max_steps=2)
+    preview = fork_service.preview(root, 2, child, budget=limits)
+    fork_service.create(root, 2, child, budget=limits, expected_preview_id=preview['preview_id'],
+        operation_id='inherited-managed-code')
+    owner = originals.node(child, 1)
+    candidate_id = candidate_refs.origin_candidate(owner.origin_identity, canonical)
+    receipts = [dict(step=1, seal_ref=history.source_seal_ref(owner))]
+    settings = c.settings(child)
+    monkeypatch.setattr(delivery, '_settings', lambda *args: dict(settings,
+        delivery_policy=dict(cleanup_seconds=5)))
+    monkeypatch.setattr(delivery, '_adapter', lambda *args, **kwargs:
+        dict(inputs=[], source_roots=[], config={}, target={}, capabilities=[]))
+    remove_parent_controls(root, child)
+    shutil.rmtree(root / 'host-runtime/code-versions/repository.git')
+    (work / 'code/baseline.py').write_bytes(b'changed parent draft')
+    refs = delivery.freeze_sources(child, receipts, candidate_id=candidate_id)
+    assert len(refs['items']) == 1 and refs['items'][0]['status'] == 'audit_pending'
+    assert delivery.validate_sources(child, refs) == refs
+    selected = delivery._selected_code(child, refs['items'][0]['context'], materialize=True)
+    try:
+        assert selected['root'] == child
+        assert selected['source']['path'].startswith(str(child / 'host-runtime/code-versions/exports'))
+        assert Path(selected['source']['path']).read_bytes() == original_code
+    finally:
+        code_versions.cleanup_export(child, step=selected['step'], call_id=selected['call_id'])

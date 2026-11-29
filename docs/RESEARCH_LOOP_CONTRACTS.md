@@ -790,6 +790,8 @@ that cannot enter strict JSON receive local diagnostics while other valid result
 and artifact-bound candidates survive. Original `result.json` bytes remain unchanged;
 compact previews and omitted-field diagnostics refer back to that retained file.
 
+On an explicit `exp run --register`, the terminal CLI exit status includes the outcome of each requested registration. A successful script can therefore have a zero process return code and a nonzero CLI exit status when a requested artifact is missing. With exactly one registered artifact, `--candidate-metric NAME` binds a finite measurement reported by that run in `artifacts/result.json`. A pending receipt leaves the registration outcome open. Explicit query, collect and reconcile commands report their own lookup or collection status and include the registration outcome when available.
+
 For successful calls with declared outputs under the local result protocol, new receipts show up to eight registered `candidate_ids` and a count of any additional IDs. An empty array means that the call registered zero candidates. When a pre-delivery review has a confirmed empty catalogue, A can check the retained package and request a packaging-only call within the remaining budget. W can reuse its exact bytes and declare the artifact in both `outputs` and `candidates`.
 
 With H search commitments, `prepare --candidate-extra-slots N` freezes optional

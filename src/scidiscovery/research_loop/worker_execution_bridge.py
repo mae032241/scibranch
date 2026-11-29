@@ -39,7 +39,7 @@ COMMANDS = frozenset({'capabilities','describe','compile','run','lineage-status'
 PATH_OPTIONS = frozenset({'--script','--payload','--experiment-dir','--implementation',
     '--scientific-files','--output','--research','--note-file','--to'})
 VALUE_OPTIONS = PATH_OPTIONS | {'--start','--key','--parent-plan','--change-intent','--mechanism','--call-id',
-    '--note-id','--supersedes','--timeout-seconds','--register','--retain','--candidate-label','--metric',
+    '--note-id','--supersedes','--timeout-seconds','--register','--retain','--candidate-label','--candidate-metric','--metric',
     '--declare','--revise','--merge','--from','--retire','--resume','--question','--criterion',
     '--artifact','--label','--source','--kind','--text','--ref','--applicability','--action'}
 FLAG_OPTIONS = frozenset({'--metadata','--new-plan','--exploration'})
@@ -366,7 +366,7 @@ def _with_diagnostic(server,response,error,submission_ref):
     return response
 
 
-def _note_claim_binding(binding,original,submission_ref):
+def _operation_claim_binding(binding,original,submission_ref):
     """Bind the owner-loaded original claim, independently of today's attempt."""
     return dict(step=binding['step'],attempt=binding['attempt'],
         submission_ref=submission_ref,original=original)
@@ -458,7 +458,11 @@ def _execute(server, arguments, *, submission_ref=None, claim_binding=None):
             claim_binding,
             lambda result:_save_note_ack(server,submission_ref,arguments,result,binding=claim_binding))
             if submission_ref is not None and arguments[:1]==['note'] else nullcontext())
-        with _environment(server.environment),redirect_stdout(out),redirect_stderr(err),reporting,note_publication,e.operation_receipt_reporter(retain_receipt):
+        fetch_request=(e.fetch_claim(claim_binding)
+            if claim_binding is not None and arguments[:1]==['fetch'] else nullcontext())
+        metadata_request=(e.metadata_claim(claim_binding)
+            if claim_binding is not None and arguments[0] in {'memo','register','research-declare'} else nullcontext())
+        with _environment(server.environment),redirect_stdout(out),redirect_stderr(err),reporting,note_publication,fetch_request,metadata_request,e.operation_receipt_reporter(retain_receipt):
             try:code=e.main(['--config',str(server.config_path),*arguments])
             except SystemExit:raise ValueError('Scientific execution command options are invalid') from None
     finally:_LOCAL_LAUNCH.reset(token)
@@ -525,7 +529,7 @@ def _verify_note_evidence(config,notes,*,purpose,result):
         if value[key]!=e.proof(path):raise e.IntegrityError('Cached authored note original changed')
 
 
-def _verify_calls(config, calls, *, arguments=None, response=None, notes=(), receipts=None, external_bindings=None):
+def _verify_calls(config, calls, *, arguments=None, response=None, notes=(), receipts=None, external_bindings=None, receipt_version=2):
     """Pure original-byte verification; no factory, backend query or replay."""
     from . import experiments as e
     result=response.get('result',{}) if isinstance(response,dict) else {}
@@ -561,9 +565,13 @@ def _verify_calls(config, calls, *, arguments=None, response=None, notes=(), rec
             raise e.IntegrityError('Cached submission original is unavailable') from error
         if any(current.get(key)!=saved for key,saved in reference.items()):
             raise e.IntegrityError('Cached submission original changed')
+    metadata_receipt=False
     if receipts is not None:
         command=arguments[0] if isinstance(arguments,list) and arguments else None
         succeeded={'register':'registered','memo':'memo_recorded','fetch':'fetched'}
+        if receipt_version>=2:
+            succeeded['research-declare']='research_declared'
+            if config.get('worker_view_version')==1:succeeded['compile']='compiled'
         if command=='resume':
             command=next((key for key,value in succeeded.items() if result.get('status')==value),None)
         expected=command in succeeded and result.get('status')==succeeded[command]
@@ -575,6 +583,13 @@ def _verify_calls(config, calls, *, arguments=None, response=None, notes=(), rec
                     or set(receipt['original'])!={'path','size_bytes','file_stat'}):
                 raise e.IntegrityError('Cached submission operation receipt binding changed')
             bound(receipt['original'])
+            if command=='compile':
+                compiled=json.loads(e.read(receipt['original']['path']))
+                if (not isinstance(compiled,dict) or set(compiled)!={'package','client','public'}
+                        or any(not isinstance(value,dict) for value in compiled.values())):
+                    raise e.IntegrityError('Cached compilation lost its immutable package')
+                for original in compiled.values():bound(original)
+        metadata_receipt=expected
     complete=True
     for call in calls:
         records=e.Records(config);directory=records.directory(call['call_id'])
@@ -668,16 +683,27 @@ def _verify_calls(config, calls, *, arguments=None, response=None, notes=(), rec
             _verify_note_evidence(config,notes,purpose=purpose,result=result)
         # A note-only response never inherits the referenced call's wait state.
         return True
-    return complete
+    # A proven metadata publication is complete independently of the state of
+    # any experiment it references. It conveys no execution observation.
+    return complete or metadata_receipt
 
 
 def _claim_receipts(binding,outcome):
     """Old frozen claims keep their shape; versioned claims cannot drop proofs."""
     from . import experiments as e
     if 'proof_version' not in binding:return None
-    if type(binding['proof_version']) is not int or binding['proof_version']!=1 or not isinstance(outcome.get('receipts'),list):
+    if type(binding['proof_version']) is not int or binding['proof_version'] not in {1,2} or not isinstance(outcome.get('receipts'),list):
         raise e.IntegrityError('Submission original operation receipts are missing')
     return outcome['receipts']
+
+
+def _claim_receipt_version(binding,outcome):
+    """A resumed legacy result retains its original proof requirements."""
+    from . import experiments as e
+    version=outcome.get('receipt_version',binding.get('proof_version',1))
+    if type(version) is not int or version not in {1,2} or version>binding.get('proof_version',1):
+        raise e.IntegrityError('Submission original receipt version changed')
+    return version
 
 
 def _recover_submission(server,arguments):
@@ -712,11 +738,53 @@ def _recover_submission(server,arguments):
             or binding['configuration'].get('native_attempt',{}).get('number')!=binding['attempt']
             or any(e.proof(claim/'submit.json').get(key)!=value for key,value in binding['submission'].items())):
         raise e.IntegrityError('Recovered submission differs from its original task and attempt')
+    same_attempt=(binding['attempt']==server.client['attempt']
+        and binding['configuration']==server.configuration)
+    def recover_metadata():
+        if (not isinstance(request['arguments'],list) or not request['arguments']
+                or request['arguments'][0] not in {'memo','register','research-declare'}
+                or binding.get('proof_version') not in {1,2}):return None
+        command=request['arguments'][0]
+        original_claim=_operation_claim_binding(binding,e.proof(binding_path),reference)
+        recovered=e.recover_metadata_publication(server.configuration,binding=original_claim,command=command,
+            allow_repair=same_attempt)
+        if recovered is None:return None
+        result,path=recovered
+        return dict(code=0,result=dict(result,submission_ref=reference,recovery=dict(
+            submission_ref=reference,attempt=binding['attempt'],current_attempt_match=same_attempt,
+            original_call_bound=False,same_turn_wait=False)),
+            operation_receipts=[dict(command=command,original=e.proof(path))],
+            operation_receipt_version=binding['proof_version'])
+
+    def recover_fetch():
+        # A completed transfer may have a durable import proof before the
+        # bridge can seal its reply. Recover only that exact claim.
+        if (not isinstance(request['arguments'],list) or request['arguments'][:1]!=['fetch']
+                or binding.get('proof_version') not in {1,2}):
+            return None
+        try:purpose=_request_consumption(request['arguments'])
+        except e.CallerError:return None
+        original_claim=_operation_claim_binding(binding,e.proof(binding_path),reference)
+        recovered=e.recover_container_fetch(server.configuration,purpose.source,purpose.to,
+            binding=original_claim,allow_publish=same_attempt)
+        if recovered is None:return None
+        result,path=recovered
+        return dict(code=0,result=dict(result,submission_ref=reference,recovery=dict(
+            submission_ref=reference,attempt=binding['attempt'],current_attempt_match=same_attempt,
+            original_call_bound=False,same_turn_wait=False)),
+            operation_receipts=[dict(command='fetch',original=e.proof(path))],
+            operation_receipt_version=binding['proof_version'])
+
     response_path=claim/'response.json';outcome=claim/'outcome.json'
-    if not response_path.exists() or not outcome.exists():
+    if not outcome.exists():
+        if outcome.is_symlink():raise e.IntegrityError('Recovered outcome must be an ordinary original')
+        return recover_metadata() or recover_fetch() or incomplete()
+    if not response_path.exists():
+        if isinstance(request['arguments'],list) and request['arguments'][:1]==['fetch']:
+            raise e.IntegrityError('Sealed fetch outcome lost its original response')
         return incomplete()
     expected=c.read(c.regular(outcome));response=json.loads(_read_file(response_path))
-    if (not isinstance(expected,dict) or set(expected)-{'notes','receipts'}!={'submission','response','calls'}
+    if (not isinstance(expected,dict) or set(expected)-{'notes','receipts','receipt_version'}!={'submission','response','calls'}
             or any(e.proof(claim/'binding.json').get(key)!=value for key,value in expected['submission'].items())
             or any(e.proof(response_path).get(key)!=value for key,value in expected['response'].items())
             or not isinstance(expected['calls'],list)
@@ -724,20 +792,41 @@ def _recover_submission(server,arguments):
             or response['submission_ref']!=reference or response['request']!=request):
         raise e.IntegrityError('Recovered submission original acknowledgement changed')
     external_bindings={}
+    verified_receipts=_claim_receipts(binding,expected)
     complete=_verify_calls(server.configuration,expected['calls'],arguments=request['arguments'],
-        response=response,notes=expected.get('notes',()),receipts=_claim_receipts(binding,expected),external_bindings=external_bindings)
-    same_attempt=(binding['attempt']==server.client['attempt']
-        and binding['configuration']==server.configuration)
-    if not complete or not same_attempt:response=_pending_cache(response,expected['calls'])
+        response=response,notes=expected.get('notes',()),receipts=verified_receipts,external_bindings=external_bindings,
+        receipt_version=_claim_receipt_version(binding,expected))
+    if response['result'].get('status')=='unknown':
+        recovered=recover_metadata() or recover_fetch()
+        if recovered is not None:return recovered
+    # A sealed memo or file import is a historical fact without a pending
+    # experiment. Across attempts keep the result and the originating attempt.
+    metadata_receipt=(bool(verified_receipts) and complete
+        and verified_receipts[0]['command'] in {'memo','fetch','register','research-declare','compile'})
+    original_attempt=binding['attempt']
+    if request['arguments'][:1]==['resume']:
+        prior=response['result'].get('recovery')
+        if prior is None and not metadata_receipt:
+            # An unanswered or rejected lookup has no original attempt to lend.
+            same_attempt=False
+        else:
+            if (not isinstance(prior,dict) or type(prior.get('attempt')) is not int
+                    or not 0<=prior['attempt']<=original_attempt or type(prior.get('current_attempt_match')) is not bool):
+                raise e.IntegrityError('Resumed submission lost its originating attempt')
+            original_attempt=prior['attempt']
+            same_attempt=same_attempt and prior['current_attempt_match'] and original_attempt==server.client['attempt']
+    if not complete or (not same_attempt and not metadata_receipt):
+        response=_pending_cache(response,expected['calls'])
     call_id=response['result'].get('call_id')
-    original_bound=(isinstance(call_id,str)
+    original_bound=(not metadata_receipt and isinstance(call_id,str)
         and external_bindings.get(call_id) is not None)
     same_turn=(same_attempt and original_bound
         and experiment_client.supports_same_turn_wait(binding['configuration']['execution_interface']))
     result=dict(response['result'],submission_ref=reference,
-        recovery=dict(submission_ref=reference,attempt=binding['attempt'],
+        recovery=dict(submission_ref=reference,attempt=original_attempt,
             current_attempt_match=same_attempt,
             original_call_bound=original_bound,same_turn_wait=same_turn))
+    if metadata_receipt:result.pop('handoff',None)
     queryable=(same_attempt and original_bound
         and binding['configuration']['execution_interface'].get('capabilities',{}).get('query') is True)
     if queryable and not complete:
@@ -745,12 +834,13 @@ def _recover_submission(server,arguments):
             call_id=call_id,**(dict(same_turn_wait=True) if same_turn else {}),
             instruction='This cached receipt does not establish the current execution state. '
                 'Query only this verified same-attempt original call to obtain a current observation; never resubmit.')
-    if not same_attempt:
+    if not same_attempt and not metadata_receipt:
         result['handoff']=dict(action='reconcile_or_stop',reason='original_attempt_reconciliation_required',
             instruction='This receipt belongs to another original native attempt. Use explicit reconcile for its exact call_id under the current task permissions before further operations; this receipt grants no current execution authority. Never repeat the submission.',
             **(dict(call_id=result['call_id']) if isinstance(result.get('call_id'),str) else {}))
-    receipts=expected.get('receipts',[]) if result.get('status') in {'registered','memo_recorded','fetched'} else []
-    return dict(code=response['code'],result=result,**(dict(operation_receipts=receipts) if receipts else {}))
+    receipts=expected.get('receipts',[]) if result.get('status') in {'registered','memo_recorded','fetched','research_declared','compiled'} else []
+    return dict(code=response['code'],result=result,operation_receipt_version=_claim_receipt_version(binding,expected),
+        **(dict(operation_receipts=receipts) if receipts else {}))
 
 
 def _pending_cache(response,calls):
@@ -846,7 +936,7 @@ def _handle(server, raw, *, retained=False):
             response_path=claim/'response.json';outcome=claim/'outcome.json'
             if response_path.exists() and outcome.exists():
                 expected=c.read(c.regular(outcome))
-                if (not isinstance(expected,dict) or set(expected)-{'notes','receipts'}!={'submission','response','calls'}
+                if (not isinstance(expected,dict) or set(expected)-{'notes','receipts','receipt_version'}!={'submission','response','calls'}
                         or any(e.proof(claim/'binding.json').get(key)!=item for key,item in expected['submission'].items())
                         or any(e.proof(response_path).get(key)!=item for key,item in expected['response'].items())
                         or not isinstance(expected['calls'],list)):
@@ -854,11 +944,18 @@ def _handle(server, raw, *, retained=False):
                 response=json.loads(_read_file(response_path))
                 if not _verify_calls(server.configuration,expected['calls'],
                         arguments=request['arguments'],response=response,notes=expected.get('notes',()),
-                        receipts=_claim_receipts(binding,expected)):response=_pending_cache(response,expected['calls'])
+                        receipts=_claim_receipts(binding,expected),receipt_version=_claim_receipt_version(binding,expected)):response=_pending_cache(response,expected['calls'])
+                if (binding.get('proof_version') in {1,2} and response['result'].get('status')=='unknown' and isinstance(request['arguments'],list)
+                        and request['arguments'] and request['arguments'][0] in {'memo','register','research-declare'}):
+                    recovered=_recover_submission(server,['resume','--submission-ref',reference])
+                    if recovered['result'].get('status')!='unknown':
+                        recovered.pop('operation_receipts',None)
+                        recovered.pop('operation_receipt_version',None)
+                        response=recovered
             elif isinstance(request['arguments'],list) and request['arguments'][:1]==['note']:
                 # Note publication is independently idempotent, including a crash
                 # after immutable publication but before the response is sealed.
-                original_claim=_note_claim_binding(binding,e.proof(claim/'binding.json'),reference)
+                original_claim=_operation_claim_binding(binding,e.proof(claim/'binding.json'),reference)
                 response=_recover_note_ack(server,reference,request['arguments'],binding=original_claim)
                 if response is None:response=_execute(server,request['arguments'],submission_ref=reference,claim_binding=original_claim)
                 receipts=response.pop('operation_receipts',[])
@@ -869,12 +966,18 @@ def _handle(server, raw, *, retained=False):
                 _publish(response_path,_encoded(response))
                 c.write(outcome,dict(submission=e.proof(claim/'binding.json'),response=e.proof(response_path),calls=calls,receipts=receipts,
                     **(dict(notes=note_proofs) if note_proofs else {})))
+            elif (isinstance(request['arguments'],list) and request['arguments']
+                    and (request['arguments'][0]=='fetch' or binding.get('proof_version') in {1,2}
+                        and request['arguments'][0] in {'memo','register','research-declare'})):
+                response=_recover_submission(server,['resume','--submission-ref',reference])
+                response.pop('operation_receipts',None)
+                response.pop('operation_receipt_version',None)
             else:response=_unknown(note='The submission reference was already claimed, but its original response and '
                 'verified outcome acknowledgement are incomplete. Inspect the original claim and reconcile the same call; do not replay.')
         else:
             _publish(claim/'submit.json',raw)
             binding=dict(step=server.client['step'],attempt=server.client['attempt'],
-                configuration=server.configuration,retained_at_start=retained,submission=e.proof(claim/'submit.json'),proof_version=1)
+                configuration=server.configuration,retained_at_start=retained,submission=e.proof(claim/'submit.json'),proof_version=2)
             c.write(claim/'binding.json',binding)
             before={path.name for path in e.Records(server.configuration).calls()}
             try:
@@ -895,21 +998,25 @@ def _handle(server, raw, *, retained=False):
                             'Do not resubmit the earlier experiment.',error='call_outside_current_task')
                 if retained:response=_unknown(note='This submission was present when the bridge started, without a verified '
                     'original response acknowledgement. Preserve its exact reference and reconcile the original call; do not replay.')
-                elif isinstance(request['arguments'],list) and request['arguments'][:1]==['note']:
-                    original_claim=_note_claim_binding(binding,e.proof(claim/'binding.json'),reference)
+                elif (isinstance(request['arguments'],list) and request['arguments']
+                        and request['arguments'][0] in {'note','fetch','memo','register','research-declare'}):
+                    original_claim=_operation_claim_binding(binding,e.proof(claim/'binding.json'),reference)
                     response=_execute(server,request['arguments'],submission_ref=reference,claim_binding=original_claim)
                 else:response=_execute(server,request['arguments'],submission_ref=reference)
             except e.CallerError as error:
                 response=_with_diagnostic(server,dict(code=2,result=e.caller_feedback(error)),error,reference)
             receipts=response.pop('operation_receipts',[])
+            receipt_version=response.pop('operation_receipt_version',binding['proof_version'])
             calls=[] if retained else _response_calls(server,request,response,before)
             note_proofs=_note_evidence(server.configuration,request['arguments'],response)
-            _verify_calls(server.configuration,calls,arguments=request['arguments'],response=response,notes=note_proofs,receipts=receipts)
+            _verify_calls(server.configuration,calls,arguments=request['arguments'],response=response,notes=note_proofs,receipts=receipts,
+                receipt_version=receipt_version)
             # A fresh e.main return owns its verified pending state and handle.
             # Only reuse of an older pending response is qualified as unknown.
             response=dict(response,submission_ref=reference,request=request)
             _publish(claim/'response.json',_encoded(response))
             c.write(claim/'outcome.json',dict(submission=e.proof(claim/'binding.json'),response=e.proof(claim/'response.json'),calls=calls,receipts=receipts,
+                **(dict(receipt_version=receipt_version) if receipt_version!=binding['proof_version'] else {}),
                 **(dict(notes=note_proofs) if note_proofs else {})))
         response=dict(response,submission_ref=reference,request=request)
     except e.CallerError as error:
@@ -981,23 +1088,47 @@ def terminal_caller_error(root,job,record):
         effect=command not in readonly
         outcome_path=claim/'outcome.json';response_path=claim/'response.json'
         if not outcome_path.exists() or not response_path.exists():
-            if effect:return None
+            if effect:
+                if binding.get('proof_version') not in {1,2} or command not in {'memo','register','research-declare'}:
+                    return None
+                original_claim=_operation_claim_binding(binding,e.proof(binding_path),claim.name)
+                recovered=e.recover_metadata_publication(config,binding=original_claim,command=command,
+                    allow_repair=False,read_only=True)
+                if recovered is None:return None
+                result,original=recovered
+                # Publication is bounded above by the committed inode's ctime
+                # and the exact claim acknowledgement, when one was retained.
+                stamp=max(original.stat().st_ctime_ns,(claim/'metadata-publication.json').stat().st_mtime_ns)
+                ack=claim/'metadata-ack.json'
+                if ack.exists():stamp=max(stamp,ack.stat().st_mtime_ns)
+                response=dict(code=0,result=result,submission_ref=claim.name,request=request)
+                outcome=dict(calls=[])
+                if latest_stamp is None or stamp>latest_stamp:
+                    latest=[(request,response,outcome)];latest_stamp=stamp
+                elif stamp==latest_stamp:latest.append((request,response,outcome))
             continue
         outcome=c.read(c.regular(outcome_path))
         response=json.loads(_read_file(response_path))
-        if (set(outcome)-{'notes','receipts'}!={'submission','response','calls'}
+        if (set(outcome)-{'notes','receipts','receipt_version'}!={'submission','response','calls'}
                 or any(e.proof(binding_path).get(key)!=value for key,value in outcome['submission'].items())
                 or any(e.proof(response_path).get(key)!=value for key,value in outcome['response'].items())
                 or set(response)!={'code','result','submission_ref','request'}
                 or response['submission_ref']!=claim.name or request['submission_ref']!=claim.name
                 or response['request']!=request or not isinstance(outcome['calls'],list)):
             raise e.IntegrityError('Caller-error original response changed')
+        receipt_evidence=_claim_receipts(binding,outcome)
         _verify_calls(config,outcome['calls'],arguments=request['arguments'],response=response,notes=outcome.get('notes',()),
-            receipts=_claim_receipts(binding,outcome))
-        terminal=True
-        for call in outcome['calls']:
-            current=_call_evidence(config,call['call_id'])
-            if current['observation'] is None and current['retirement'] is None:terminal=False
+            receipts=receipt_evidence,receipt_version=_claim_receipt_version(binding,outcome))
+        # Execution outcomes may acquire a current observation after their
+        # original pending response. Metadata completeness is independent of
+        # that wait state; ordinary calls still use their current originals.
+        terminal=bool(receipt_evidence)
+        if not terminal:
+            terminal=True
+            for call in outcome['calls']:
+                current=_call_evidence(config,call['call_id'])
+                if current['observation'] is None and current['retirement'] is None:
+                    terminal=False;break
         if not terminal:return None
         if not effect:continue
         if response['result'].get('status') in {'unknown','integrity_error'} and not outcome['calls']:return None
@@ -1461,7 +1592,7 @@ def client(directory, arguments, *, wait_seconds=None, same_turn_wait=False,
                 or operation=='query' and response['code']!=0
                 or result.get('call_id',call_id)!=call_id or handoff.get('call_id',call_id)!=call_id):break
         state=_handoff_state(result.get('state',result.get('status')))
-        if (operation in {'run','query'} and response['code'] in ({0,1} if operation=='run' else {0})
+        if (operation in {'run','query'} and response['code'] in (0,1)
                 and state in {'known_success','known_failed'}
                 and _handoff_state(result.get('status',state))==state
                 and handoff.get('action')=='reconcile_or_stop'
@@ -1520,6 +1651,13 @@ def client(directory, arguments, *, wait_seconds=None, same_turn_wait=False,
             **({} if 'call_id' in response['result'] else dict(call_id=call_id)),
             **(dict(original_submission_ref=original_ref) if isinstance(original_ref,str) else {}))
         recovering=False
+        final=response['result']
+        if (arguments[0]=='run' and response['code']==0
+                and final.get('handoff',{}).get('action')=='consume_terminal'):
+            execution_state=_handoff_state(final.get('execution_status') or final.get('state') or final.get('status'))
+            if (execution_state=='known_failed' or operation=='collect' and state=='known_failed'
+                    or (final.get('registration') or {}).get('status')=='incomplete'):
+                response=dict(response,code=1)
         if operation=='collect':
             if response['result'].get('handoff',{}).get('action')!='consume_terminal':
                 response['result']['last_observed_terminal']=dict(call_id=call_id,state=state,

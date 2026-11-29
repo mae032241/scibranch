@@ -891,3 +891,39 @@ def test_compact_result_declaration_bound_keeps_complete_original_and_known_exec
     assert Path(retained["path"]).read_bytes() == original
     assert len(adapter.collect_original(prepared.name)) == 3
     assert len(backend.launches) == 1
+
+
+@pytest.mark.parametrize("measured", [True, False])
+def test_terminal_registration_waits_for_container_measurements_and_keeps_script_status(
+        tmp_path, registered, monkeypatch, capsys, measured):
+    declaration = e._build_cli_result_declaration(registers=["artifacts/regressor.py"],
+        retains=[], metrics=[], label=None, candidate_metric="loss")
+    config, adapter, backend, prepared, accepted = case(tmp_path, registered,
+        command_options=dict(result_declaration=declaration))
+    dispatch(adapter, prepared, accepted)
+    config_path = tmp_path / "cli-config.json"
+    config_path.write_text(json.dumps(config))
+    monkeypatch.setattr("harbor_execution.experiments.DockerBackend", lambda config: backend)
+
+    def call(command):
+        code = e.main(["--config", str(config_path), command, "--call-id", prepared.name])
+        return code, json.loads(capsys.readouterr().out)
+
+    code, pending = call("query")
+    assert code == 0 and "registration" not in pending
+    scientific_files(backend)
+    backend.files["work/artifacts/result.json"] = e.encoded(dict(version=1, outputs=[],
+        metrics=[dict(name="loss", value=0.25)] if measured else []))
+    backend.terminal(prepared.name)
+    code, queried = call("query")
+    assert code == 0 and queried["registration"]["terminal_data"] == "unavailable"
+    assert not backend.reads
+    code, outcome = call("collect")
+    assert outcome["execution_status"] == "known_success"
+    assert code == 0
+    assert outcome["registration"]["status"] == ("complete" if measured else "incomplete")
+    assert len(outcome["candidate_ids"]) == int(measured)
+    completed = adapter.result(prepared.name)
+    if measured:
+        assert completed["result"]["candidates"][0]["metric"] == "loss"
+    assert len(backend.launches) == 1

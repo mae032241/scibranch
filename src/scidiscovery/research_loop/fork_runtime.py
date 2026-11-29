@@ -230,15 +230,20 @@ def _load_selected_base_facts(root, selected, *, base, policy, head, bind_inputs
     sources = dict(selected['material_sources'])
     from . import delivery_review, handoff_state
     scoped=delivery_review.binding(job)
-    if scoped is not None:
-        step=scoped['step']
+    review_policy=selected['settings'].get('delivery_review_policy')
+    review_steps=([int(Path(ref['path']).parts[2]) for ref in job.get('direct_refs', [])]
+        if job.get('delivery_review_state') is not None or (review_policy or {}).get('rework_enabled') is True
+        else [scoped['step']] if scoped is not None else [])
+    for step in review_steps:
         known=sources.get(step)
         owner=(known or {}).get('owner') or producers.get(step)
         if owner is None:
             owner=originals.dependency(source,step)
         facts=handoff_state.sealed_facts(root,step,base=base,owner=owner,known=known)
         sources[step]=handoff_state.source_facts_from_sealed(root,facts,head=head,resolve_choices=False)
-        delivery_review.validate_parent(job,sources)
+    delivery_review.validate_parent(job,sources)
+    delivery_review.validate_state_parent(job,sources=sources,selected=review_policy)
+    c.validate_worker_delivery_owner(job,selected['settings'])
     if policy.get('execution_authority_policy') is not None:
         for reference in job['direct_refs']:
             step = int(Path(reference['path']).parts[2])

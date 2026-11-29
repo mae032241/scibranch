@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import os
 from pathlib import Path
 import threading
 from types import SimpleNamespace
@@ -64,7 +65,7 @@ def test_fetch_rejects_existing_file_and_symlink_parent(import_workspace, tmp_pa
     outside.mkdir()
     (work / 'code/linked').symlink_to(outside, target_is_directory=True)
     adapter = _fetch_adapter(_reader)
-    for destination in (existing, work / 'code/linked/new.py'):
+    for destination in (existing, existing / 'child.py', existing / 'sub/child.py', work / 'code/linked/new.py'):
         with pytest.raises(e.CallerError):
             e.fetch_container_file(config, adapter, '/app/source.py', destination)
     assert existing.read_bytes() == b'original'
@@ -197,3 +198,185 @@ def test_fetch_maps_container_errors_to_actionable_caller_errors(import_workspac
         e.fetch_container_file(config, _fetch_adapter(missing), '/app/missing.py', 'code/missing.py')
     with pytest.raises(e.CallerError, match='ordinary regular file'):
         e.fetch_container_file(config, _fetch_adapter(invalid), '/app/dir', 'code/dir_copy')
+
+
+def _claim(reference='S001'):
+    return dict(step=1, attempt=0, submission_ref=reference,
+        original=dict(path=f'/original/{reference}/binding.json', size_bytes=10, file_stat=[1, 2, 10, 3]))
+
+
+def _fail_final_receipt(monkeypatch):
+    from scidiscovery.research_loop import atomic_files
+    original = atomic_files.publish_bytes
+    def publish(path, *args, **kwargs):
+        if Path(path).parent.name == 'fetches':
+            raise OSError(28, 'injected receipt write failure')
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(atomic_files, 'publish_bytes', publish)
+    return original
+
+
+def test_standalone_receipt_failure_rolls_back_only_its_own_import(import_workspace, monkeypatch):
+    from scidiscovery.research_loop import atomic_files
+    work, config = import_workspace
+    original = _fail_final_receipt(monkeypatch)
+    with pytest.raises(OSError, match='injected receipt'):
+        e.fetch_container_file(config, _fetch_adapter(_reader), '/app/source.py', 'code/source.py')
+    assert not (work / 'code/source.py').exists()
+    assert list((work / 'work').iterdir()) == []
+    assert not (Path(config['record_dir']) / 'fetches').exists()
+    monkeypatch.setattr(atomic_files, 'publish_bytes', original)
+    assert e.fetch_container_file(config, _fetch_adapter(_reader), '/app/source.py',
+        'code/source.py')['status'] == 'fetched'
+
+
+def test_exact_claim_recovers_import_without_refetch_and_other_claim_cannot_adopt(import_workspace, monkeypatch):
+    from scidiscovery.research_loop import atomic_files
+    work, config = import_workspace
+    transferred = []
+    def reader(source, destination, *, timeout_seconds):
+        transferred.append(source)
+        _reader(source, destination, timeout_seconds=timeout_seconds)
+    original = _fail_final_receipt(monkeypatch)
+    with e.fetch_claim(_claim()), pytest.raises(OSError, match='injected receipt'):
+        e.fetch_container_file(config, _fetch_adapter(reader), '/app/source.py', 'code/source.py')
+    destination = work / 'code/source.py'
+    assert destination.read_bytes() == b'complete import'
+    assert e.recover_container_fetch(config, '/app/source.py', destination, binding=_claim('S002')) is None
+    with e.fetch_claim(_claim('S002')), pytest.raises(e.CallerError, match='new ordinary file'):
+        e.fetch_container_file(config, _fetch_adapter(reader), '/app/source.py', destination)
+    monkeypatch.setattr(atomic_files, 'publish_bytes', original)
+    recovered, receipt = e.recover_container_fetch(config, '/app/source.py', destination,
+        binding=_claim(), allow_publish=False)
+    assert recovered['path'] == 'code/source.py'
+    assert recovered['sha256'] == hashlib.sha256(b'complete import').hexdigest()
+    assert json.loads(receipt.read_bytes())['path'] == str(destination)
+    assert transferred == ['/app/source.py']
+    assert list((work / 'work').iterdir()) == []
+
+
+def test_ready_import_requires_publish_permission_and_keeps_original_sequence(import_workspace, monkeypatch):
+    work, config = import_workspace
+    complete = e._complete_container_fetch
+    def crash(*args, **kwargs):
+        raise OSError('crash after ready original')
+    monkeypatch.setattr(e, '_complete_container_fetch', crash)
+    with e.fetch_claim(_claim()), pytest.raises(OSError, match='crash after ready'):
+        e.fetch_container_file(config, _fetch_adapter(_reader), '/app/source.py', 'code/source.py')
+    monkeypatch.setattr(e, '_complete_container_fetch', complete)
+    assert not (work / 'code/source.py').exists()
+    assert e.recover_container_fetch(config, '/app/source.py', 'code/source.py',
+        binding=_claim(), allow_publish=False) is None
+    # An unrelated import can finish while the first claim remains prepared.
+    with e.fetch_claim(_claim('S002')):
+        e.fetch_container_file(config, _fetch_adapter(_reader), '/app/other.py', 'code/other.py')
+    recovered, receipt = e.recover_container_fetch(config, '/app/source.py', 'code/source.py', binding=_claim())
+    assert recovered['status'] == 'fetched'
+    assert receipt.name == '0002.json'
+    assert json.loads(receipt.with_name('0001.json').read_bytes())['source'] == '/app/other.py'
+    assert list((work / 'work').iterdir()) == []
+
+
+@pytest.mark.parametrize('replacement', [b'changed bytes', b'complete import'])
+def test_pending_import_never_adopts_a_replaced_destination(import_workspace, monkeypatch, replacement):
+    from scidiscovery.research_loop import atomic_files
+    work, config = import_workspace
+    original = _fail_final_receipt(monkeypatch)
+    with e.fetch_claim(_claim()), pytest.raises(OSError):
+        e.fetch_container_file(config, _fetch_adapter(_reader), '/app/source.py', 'code/source.py')
+    destination = work / 'code/source.py'
+    destination.unlink()
+    destination.write_bytes(replacement)
+    generation = destination.stat().st_ino
+    monkeypatch.setattr(atomic_files, 'publish_bytes', original)
+    with pytest.raises(e.IntegrityError, match='changed'):
+        e.recover_container_fetch(config, '/app/source.py', destination, binding=_claim())
+    assert destination.read_bytes() == replacement
+    assert destination.stat().st_ino == generation
+    assert not (Path(config['record_dir']) / 'fetches').exists()
+
+
+def test_completed_fetch_recovery_preserves_history_after_author_edits_or_removal(import_workspace):
+    work, config = import_workspace
+    with e.fetch_claim(_claim()):
+        expected = e.fetch_container_file(config, _fetch_adapter(_reader), '/app/source.py', 'code/source.py')
+    destination = work / 'code/source.py'
+    destination.write_bytes(b'author changes')
+    recovered, receipt = e.recover_container_fetch(config, '/app/source.py', destination, binding=_claim())
+    assert recovered == expected
+    assert destination.read_bytes() == b'author changes'
+    destination.unlink()
+    again, original_receipt = e.recover_container_fetch(config, '/app/source.py', destination,
+        binding=_claim(), allow_publish=False)
+    assert again == expected
+    assert original_receipt == receipt
+    assert not destination.exists()
+
+
+def _hard_stopped_standalone_import(work, config):
+    """Build the exact persisted state after link, without Python rollback."""
+    from scidiscovery.research_loop import atomic_files
+    staged = work / 'work/.scid-fetch-hard-stop/file'
+    staged.parent.mkdir()
+    staged.write_bytes(b'complete import')
+    destination = work / 'code/source.py'
+    ready = dict(version=1, scope=config['scope'], claim=None, staged_path=str(staged),
+        source='/app/source.py', path=str(destination), size_bytes=15,
+        sha256=hashlib.sha256(b'complete import').hexdigest(), file_stat=e.proof(staged)['file_stat'])
+    ready_path = e._fetch_ready_path(e.Records(config), None)
+    atomic_files.publish_bytes(ready_path, e.encoded(ready), mode=0o400)
+    os.link(staged, destination)
+    return staged, destination
+
+
+def test_standalone_hard_stop_reconciles_only_installed_original_without_container_io(import_workspace):
+    work, config = import_workspace
+    staged, destination = _hard_stopped_standalone_import(work, config)
+    generation = destination.stat().st_ino
+    def no_transfer(*args, **kwargs):
+        raise AssertionError('hard-stop recovery must not contact the container')
+    adapter = SimpleNamespace(fetch_file=no_transfer)
+    result = e.fetch_container_file(config, adapter, '/app/source.py', destination)
+    assert result['status'] == 'fetched'
+    assert result['sha256'] == hashlib.sha256(b'complete import').hexdigest()
+    assert destination.stat().st_ino == generation
+    assert destination.read_bytes() == b'complete import'
+    assert not staged.parent.exists()
+    receipt = Path(config['record_dir']) / 'fetches/0001.json'
+    assert json.loads(receipt.read_bytes())['path'] == str(destination)
+    # Sealed imports keep the ordinary repeat refusal, even with equal bytes.
+    with pytest.raises(e.CallerError, match='new ordinary file'):
+        e.fetch_container_file(config, adapter, '/app/source.py', destination)
+
+
+@pytest.mark.parametrize('change', ['edited', 'replaced', 'same_generation_bytes', 'different_source', 'bridge_claim'])
+def test_standalone_hard_stop_recovery_never_adopts_changed_or_different_original(import_workspace, change):
+    work, config = import_workspace
+    _, destination = _hard_stopped_standalone_import(work, config)
+    if change == 'edited':
+        destination.write_bytes(b'author changes')
+    elif change == 'replaced':
+        destination.unlink()
+        destination.write_bytes(b'complete import')
+    elif change == 'same_generation_bytes':
+        before = destination.stat()
+        destination.write_bytes(b'altered import!')
+        os.utime(destination, ns=(before.st_atime_ns, before.st_mtime_ns))
+    expected = destination.read_bytes()
+    generation = destination.stat().st_ino
+    source = '/app/other.py' if change == 'different_source' else '/app/source.py'
+    def no_transfer(*args, **kwargs):
+        raise AssertionError('an existing destination must not trigger a new transfer')
+    adapter = SimpleNamespace(fetch_file=no_transfer)
+    if change == 'bridge_claim':
+        with e.fetch_claim(_claim()), pytest.raises(e.CallerError, match='new ordinary file'):
+            e.fetch_container_file(config, adapter, source, destination)
+    elif change == 'same_generation_bytes':
+        with pytest.raises(e.IntegrityError, match='changed'):
+            e.fetch_container_file(config, adapter, source, destination)
+    else:
+        with pytest.raises(e.CallerError, match='new ordinary file'):
+            e.fetch_container_file(config, adapter, source, destination)
+    assert destination.read_bytes() == expected
+    assert destination.stat().st_ino == generation
+    assert not (Path(config['record_dir']) / 'fetches').exists()

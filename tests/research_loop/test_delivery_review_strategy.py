@@ -220,6 +220,68 @@ def test_unknown_lineage_retains_known_counter_lower_bound_without_inventing_exh
         delivery_review.validate_state_parent(job,sources=sources,selected=selected)
 
 
+@pytest.mark.parametrize('action',['resume_research','continue_w'])
+@pytest.mark.parametrize('legacy',[False,True],ids=['new-gap-state','frozen-v1-state'])
+def test_final_budget_resume_keeps_exact_a_advice_and_rework_lineage_across_skipped_step(
+        tmp_path,monkeypatch,action,legacy):
+    from scidiscovery.research_loop import accepted_prefix, execution
+    root=gated_instance(tmp_path)
+    finish(root,1,'W',[],stage_intent='decision')
+    assessor=review(root,step=2,source=1,parents=[1])
+    publish(root,assessor,action=action,request=copy.deepcopy(REQUEST))
+    route=controller._route(root,2,'A',handoff_state.read_sealed(root,2),assessor,None,1)
+    cursor=controller._route_payload(route)
+    cursor['source_refs']=[dict(step=number,seal_ref=c.record_ref(execution.origin(root,number)/'result-identity.json'))
+        for number in (1,2)]
+    begin=budget.begin_closeout(root,2,3,'delivery_review_rework_window',final_only=True,resume_cursor=cursor)
+    budget.amend(root,max_seconds=7200,authorization_note='Restore the exact retained research return.')
+    assert controller._resume_final(root,begin)
+    assert budget.normal_resume(root)['first_step']==4
+    freeze=delivery_review.freeze_state
+    def frozen_v1(job,**kwargs):
+        state=freeze(job,**kwargs)
+        state.update(version=1,lineage_known=False)
+        return state
+    with monkeypatch.context() as old_producer:
+        if legacy:old_producer.setattr(delivery_review,'freeze_state',frozen_v1)
+        worker=c.build_job(root,4,'W',list(route.parents),instruction=route.instruction,
+            evidence_return=route.evidence_return)
+    state=worker['delivery_review_state']
+    assert state['version']==(1 if legacy else 2)
+    assert state['lineage_known'] is not legacy
+    assert state['resume_research_used']==int(action=='resume_research')
+    assert state['rework_window_seconds']==900.
+    task=c.read(c.workspace(root,4)/'science-task.json')
+    if legacy:
+        paths=[root/'jobs/004.json',c.workspace(root,4)/'science-task.json']
+        originals={path:path.read_bytes() for path in paths}
+        with monkeypatch.context() as readonly:
+            readonly.setattr(c,'write',lambda *a,**kw:pytest.fail('Frozen v1 validation wrote an original'))
+            readonly.setattr(budget,'_snapshot',lambda *a,**kw:pytest.fail('Frozen v1 validation resampled time'))
+            facts=c.load_validated_input_facts(root,c.workspace(root,4),worker,base=c.settings(root),
+                policy=c.settings(root,worker),head=accepted_budget.read(root))
+            ref=next(row for row in worker['direct_refs'] if row['path']=='inputs/parents/002/conclusion.json')
+            _,public=c._parent_public(worker,ref,source=facts['sources'][2])
+            view=c._parent_view(worker,ref,source=dict(facts=facts['sources'][2],public=public,
+                member=accepted_prefix.member(root,worker['history']['prefix'],2)))
+            assert view==next(row for row in task['parents'] if row['conclusion']==ref['path'])
+            assert 'relation' not in view and 'decision_request' not in view
+        assert c.build_job(root,4,'W',list(route.parents),instruction=route.instruction,
+            evidence_return=route.evidence_return)==worker
+        assert all(path.read_bytes()==value for path,value in originals.items())
+        return
+    advice=next(row for row in task['parents'] if row.get('relation')=='consultation_advice')
+    assert advice['conclusion']=='inputs/parents/002/conclusion.json'
+    assert advice['decision_request']==REQUEST and advice['next_action']==action
+    c._validate_inputs(root,c.workspace(root,4),worker)
+    finish(root,4,'W',list(route.parents),stage_intent='decision')
+    following=controller._route(root,4,'W',handoff_state.read_sealed(root,4),worker,None,1)
+    final=c.build_job(root,5,'A',list(following.parents),instruction=following.instruction,
+        evidence_return=following.evidence_return)
+    assert final['delivery_review_state']['lineage_known']
+    assert final['delivery_review_state']['resume_research_used']==int(action=='resume_research')
+
+
 def test_rework_admission_is_rechecked_only_for_fresh_w_not_accepted_work_or_handoff(tmp_path,monkeypatch):
     root=gated_instance(tmp_path);chain(root)
     assessor=review(root);publish(root,assessor,action='resume_research',request=copy.deepcopy(REQUEST))
@@ -910,3 +972,79 @@ def test_no_artifact_selected_fork_preserves_consumed_correction_and_validates_p
     with pytest.raises(ValueError,match='exact|scope|allowance'):
         c.load_validated_input_facts(child,c.workspace(child,5),changed,base=base,policy=base,head=head)
     assert not (child/'native-evidence/005/native-intent.json').exists()
+
+
+@pytest.mark.parametrize('action',['continue_w','resume_research'])
+def test_selected_rework_fork_below_window_creates_only_protected_final(tmp_path,monkeypatch,action):
+    from scidiscovery.research_loop import fork_service
+    parent=gated_instance(tmp_path/'source')
+    finish(parent,1,'W',[],stage_intent='decision')
+    assessor=review(parent,step=2,source=1,parents=[1])
+    publish(parent,assessor,action=action,request=copy.deepcopy(REQUEST))
+    route=controller._route(parent,2,'A',handoff_state.read_sealed(parent,2),assessor,None,1)
+    c.build_job(parent,3,'W',list(route.parents),instruction=route.instruction,evidence_return=route.evidence_return)
+    with controller._writer(parent):
+        pass
+    child=tmp_path/'child';allowance=dict(max_tokens=1000,max_seconds=60,max_steps=3)
+    preview=fork_service.preview(parent,3,child,budget=allowance)
+    assert preview['status']=='fork_preview_ready',preview
+    fork_service.create(parent,3,child,budget=allowance,
+        expected_preview_id=preview['preview_id'],operation_id='rework-window-final-'+action)
+    calls=[]
+    def conclude(root,step,**kwargs):
+        job=c.read_job(root/'jobs'/f'{step:03d}.json')
+        assert step==3 and job['role']=='A' and job['final_only']
+        assert not job.get('fork_source')
+        calls.append(step);publish(root,job,action='finish')
+    monkeypatch.setattr(controller,'_native_call',conclude)
+    (child/'pause.request').unlink()
+    result=controller.run(child)
+    assert result['reason']=='scientific_delivery_declined',result
+    assert calls==[3] and accepted_budget.read(child)['prepared_count']==1
+    assert budget.closeout_state(child)['begin']['stop_reason']=='delivery_review_rework_window'
+    assert not (child/'jobs/004.json').exists()
+
+
+@pytest.mark.parametrize('changed',['missing_state','count','lineage','limit','window','missing_owner','false_owner'])
+def test_selected_fork_rechecks_delivery_state_and_owner_against_original_policy(tmp_path,changed):
+    from scidiscovery.research_loop import fork_runtime, fork_service, fork_sources
+    parent=instance(tmp_path/'source',strategy=3,
+        delivery_review_policy=dict(rework_enabled=True,worker_delivery_owner=True))
+    chain(parent);review(parent)
+    with controller._writer(parent):
+        pass
+    child=tmp_path/'child';allowance=dict(max_tokens=1000,max_seconds=60,max_steps=3)
+    preview=fork_service.preview(parent,3,child,budget=allowance)
+    assert preview['status']=='fork_preview_ready',preview
+    fork_service.create(parent,3,child,budget=allowance,
+        expected_preview_id=preview['preview_id'],operation_id='delivery-semantic-'+changed)
+    admitted=fork_runtime.build_selected_job(child,3)
+    selected=fork_sources.selected_task(child)
+    original=selected['job']=copy.deepcopy(selected['job'])
+    if changed=='missing_state':original.pop('delivery_review_state')
+    elif changed=='count':original['delivery_review_state']['resume_research_used']+=1
+    elif changed=='lineage':original['delivery_review_state']['lineage_known']=False
+    elif changed=='limit':original['delivery_review_state']['max_resume_research']+=1
+    elif changed=='window':original['delivery_review_state']['window']['rework_seconds']+=1
+    elif changed=='missing_owner':original.pop('worker_delivery_owner')
+    else:original['worker_delivery_owner']=False
+    base=c.settings(child);head=accepted_budget.read(child)
+    policy=c.settings_for_job(child,admitted,base=base,head=head)
+    with pytest.raises(ValueError,match='immutable state|parent lineage|delivery owner'):
+        fork_runtime._load_selected_base_facts(child,selected,base=base,policy=policy,head=head)
+
+
+def test_unavailable_consultation_cursor_uses_inherited_completed_job(tmp_path,monkeypatch):
+    from scidiscovery.research_loop import fork_runtime
+    source=dict(step=2,role='W')
+    payload=dict(role='W',stage_intent='extract')
+    saved=dict(completed=2,current_h=None,current_w=2,next_step=4,
+        route=dict(role='W',parents=[2],instruction='Retain the exact unavailable-advice return.',
+            evidence_return=None,correction_request=None,author_correction=None))
+    monkeypatch.setattr(accepted_budget,'unavailable_consultation',lambda *args,**kwargs:dict(route=saved))
+    monkeypatch.setattr(fork_runtime,'source_job',lambda root,step:source if step==2 else pytest.fail('Wrong inherited step'))
+    monkeypatch.setattr(handoff_state,'read_sealed',lambda root,step:payload)
+    cursor=controller._recover_cursor(tmp_path,fork=None,resumed=None,head={},events=[])
+    assert cursor.source_job is source and cursor.last is payload
+    assert cursor.completed==2 and cursor.first_step==4 and list(cursor.route.parents)==[2]
+    assert not (tmp_path/'jobs/002.json').exists()

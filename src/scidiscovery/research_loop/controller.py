@@ -1511,11 +1511,14 @@ def _recover_cursor(root, *, fork, resumed, head, events):
             completed=head['prefix']['tip']['step'] if head['prefix']['tip'] is not None else 0
             last=handoff_state.read_sealed(root,completed) if completed else None
             first_step=slot['step']
+        if fork is not None and completed and resumed_source is None:
+            resumed_source=fork_runtime.source_job(root,completed)
+            if last is None:last=handoff_state.read_sealed(root,completed)
         return _RunCursor(route,completed,first_step,last,supervision_request,resumed_source)
     completed=saved['completed']
     route=_route_from_payload(saved['route'],current_h=saved['current_h'],current_w=saved['current_w'])
     last=handoff_state.read_sealed(root,completed)
-    job=contracts.read(root/'jobs'/f'{completed:03d}.json')
+    job=fork_runtime.source_job(root,completed)
     return _RunCursor(route,completed,saved.get('next_step',completed+1),last,
         saved.get('supervision_request'),job)
 
@@ -2280,7 +2283,7 @@ def _run_final(root, begin, *, sources=None):
     from . import fork_runtime
     path = root / 'jobs' / f'{step:03d}.json'
     fork = fork_runtime.bootstrap(root)
-    if fork is not None and step == fork['next_step']:
+    if fork is not None and step == fork['next_step'] and fork['intent_kind']=='final':
         fork_runtime.build_selected_job(root, step)
     if path.exists():
         job = contracts.read(path)

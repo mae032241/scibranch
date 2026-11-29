@@ -1129,7 +1129,8 @@ def copy_source(plan, target_store):
     policy = storage.for_root(source_root)
     inventory = storage.Inventory(policy, context=context)
     generations = {}
-    for entry in plan['entries']:
+    entries = copy.deepcopy(plan['entries'])
+    for entry in entries:
         if entry['visibility'] in {'scientific_input', 'historical_science'}:
             continue
         inventory.entry(); inventory.file(entry['size_bytes'])
@@ -1141,7 +1142,14 @@ def copy_source(plan, target_store):
         generations[key] = proof
         target = target_store / entry['storage_path']
         files.copy_original(source, target, dict(entry, kind='file'), context=context)
-    for entry in plan['entries']:
+        # Transport changes the inode. Bind the exact managed candidate
+        # controls; their owners already enforce the control JSON parse bound.
+        path = Path(entry['path'])
+        candidate_control = (path.name in {'accepted.json', 'completed.json'}
+            or path.parent.name == 'registrations' and path.suffix == '.json' and path.stem.isdecimal())
+        if entry['visibility'] == 'host_proof' and candidate_control:
+            entry['content_sha256'] = o._content_digest(target, context=context)
+    for entry in entries:
         if entry['visibility'] in {'scientific_input', 'historical_science'}:
             continue
         key = _key(entry['origin_identity'], entry['path'], entry)
@@ -1150,7 +1158,9 @@ def copy_source(plan, target_store):
         if (after['size_bytes'] != before['size_bytes'] or after['mode'] != before['mode']
                 or after['source_stat'][:3] != before['source_stat'][:3]):
             raise ValueError('Fork source changed during retention; preview is stale')
-    manifest = {key: copy.deepcopy(value) for key, value in plan.items() if key not in SOURCE_LOCATORS}
+    manifest = {key: copy.deepcopy(value) for key, value in plan.items()
+        if key not in SOURCE_LOCATORS and key != 'entries'}
+    manifest['entries'] = entries
     files.durable_json(target_store / 'origins.json', manifest['origins'])
     files.durable_json(target_store / 'bootstrap.json', manifest['bootstrap'])
     files.durable_json(target_store / 'manifest.json', manifest)

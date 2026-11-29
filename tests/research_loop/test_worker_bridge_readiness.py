@@ -1800,3 +1800,24 @@ def test_stdout_only_preview_uses_full_preview_budget_without_400b_truncation(tm
     assert preview['name']=='execution-logs/stdout.txt'
     assert preview['text']==stdout_text and preview['truncated'] is False
     assert len(bridge._encoded(shown['output_preview']))<=bridge.OUTPUT_PREVIEW_BYTES
+
+
+@pytest.mark.parametrize('operation', ['run', 'query'])
+@pytest.mark.parametrize('state,incomplete', [('known_success', False), ('known_success', True), ('known_failed', False)])
+def test_blocking_collection_preserves_initiating_command_exit_code(monkeypatch,tmp_path,operation,state,incomplete):
+    first=dict(code=int(operation=='run'),result=dict(state=state,call_id='call-A',
+        registration=dict(status='incomplete',terminal_data='unavailable'),
+        handoff=dict(action='reconcile_or_stop',reason='original_terminal_unverified')))
+    final=dict(code=0,result=dict(status='collected',call_id='call-A',
+        registration=dict(status='incomplete' if incomplete else 'complete',terminal_data='available'),
+        handoff=dict(action='consume_terminal',reason='original_terminal_verified')))
+    calls=[]
+    def rpc(directory,arguments,*,deadline=None):
+        calls.append(arguments)
+        return [first,final][len(calls)-1]
+    monkeypatch.setattr(bridge,'_client_rpc',rpc)
+    arguments=['run','--script','test.py'] if operation=='run' else ['query','--call-id','call-A']
+    result=bridge.client(tmp_path,arguments,same_turn_wait=True)
+    assert calls==[arguments,['collect','--call-id','call-A']]
+    assert result['code']==int(operation=='run' and (incomplete or state=='known_failed'))
+    assert result['result']['registration']==final['result']['registration']

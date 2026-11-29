@@ -54,6 +54,67 @@ INPUT_SOURCES_CONTRACT = dict(version=1, view='exact_snapshot_sources',
     scope='framework_declared_inputs_only')
 _DIAGNOSTIC_REPORTER = ContextVar('execution_diagnostic_reporter',default=None)
 _OPERATION_RECEIPT_REPORTER = ContextVar('execution_operation_receipt_reporter',default=None)
+_FETCH_CLAIM = ContextVar('execution_fetch_claim', default=None)
+_METADATA_CLAIM = ContextVar('execution_metadata_claim', default=None)
+
+
+@contextmanager
+def metadata_claim(binding):
+    """Retain metadata publication intent under one exact bridge claim."""
+    if not isinstance(binding,dict):raise IntegrityError('Metadata publication requires its exact original claim')
+    token=_METADATA_CLAIM.set(json.loads(encoded(binding)))
+    try:yield
+    finally:_METADATA_CLAIM.reset(token)
+
+
+def _metadata_prepare(command,path,value,result,*,existing=False):
+    """Persist the intended original before its publisher can commit it."""
+    from . import atomic_files,contracts as c
+    binding=_METADATA_CLAIM.get()
+    if binding is None:return False
+    directory=Path(binding['original']['path']).parent
+    path=Path(path)
+    if existing:
+        original=proof(path)
+    else:
+        staged=directory/'metadata-original.json'
+        if staged.exists():
+            if c.read(c.regular(staged))!=value:raise IntegrityError('Prepared metadata original changed')
+        else:
+            c.write(staged,value);staged.chmod(0o400)
+        original=proof(staged)
+    intent=dict(binding=binding,command=command,path=str(path),value=value,result=result,original=original)
+    destination=directory/'metadata-publication.json'
+    if destination.exists():
+        if c.read(c.regular(destination))!=intent:raise IntegrityError('Original metadata publication changed')
+    else:c.write(destination,intent)
+    if not existing:
+        path.parent.mkdir(parents=True,exist_ok=True)
+        os.link(staged,path,follow_symlinks=False)
+        atomic_files._sync_directory(path.parent)
+    return True
+
+
+def _metadata_published(command,path,result):
+    from . import contracts as c
+    binding=_METADATA_CLAIM.get()
+    if binding is not None:
+        directory=Path(binding['original']['path']).parent
+        c.write(directory/'metadata-ack.json',dict(binding=binding,command=command,
+            original=proof(path),result=result))
+    _operation_receipt(command,path)
+
+
+@contextmanager
+def fetch_claim(binding):
+    """Bind import recovery to one immutable original submission identity."""
+    if not isinstance(binding, dict):
+        raise IntegrityError('Container fetch requires its exact original claim')
+    token = _FETCH_CLAIM.set(json.loads(encoded(binding)))
+    try:
+        yield
+    finally:
+        _FETCH_CLAIM.reset(token)
 
 
 @contextmanager
@@ -204,7 +265,7 @@ def _require_new_execution(config, *, existing_outputs=False):
                 or (c.host_record(c.workspace(root,step))/'result-identity.json').exists()):
             raise UnsupportedExecution('Live W declarations require the exact active original attempt; ended work uses original-call recovery')
         if (root/'pause.request').exists():
-            raise ReviewRequired('User pause prevents new W declarations and scientific execution')
+            raise _AdmissionReviewRequired('User pause prevents new W declarations and scientific execution')
 
 
 def _review_observation(value, stamp, *, research_wall_deadline=None):
@@ -585,6 +646,35 @@ def _frozen_registered_candidate_view(observation):
     if generic_results.protocol(observation.get('interface',{}))!=LOCAL_RESULT_PROTOCOL:return {}
     public=observation.get('public_result',{})
     return {key:public[key] for key in ('candidate_ids','candidate_ids_omitted_count') if key in public}
+
+
+def _requested_registration(accepted, completed, *, status):
+    """Assess explicit CLI registration from full owner-loaded terminal originals."""
+    from . import generic_results
+    requested=(accepted.get('result_declaration') or {}).get('candidates', [])
+    if not requested or status not in {'known_success','known_failed'}:
+        return None
+    terminal_available=completed is not None
+    completed=completed or {}
+    declared=completed.get('result') or {}
+    row=dict(call_id=accepted['call_id'],scope=accepted['scope'],status=status,
+        result_protocol=generic_results.protocol(accepted['interface']),execution=dict(result=declared),
+        outputs=completed.get('outputs', []),completed={})
+    projected={item['id']:item for item in generic_results.candidates([row])}
+    declarations=declared.get('candidates', []) if isinstance(declared,dict) else []
+    if not isinstance(declarations,list):declarations=[]
+    missing=[]
+    for request in requested:
+        matches=[item for item in declarations if isinstance(item,dict)
+            and item.get('artifact')==request['artifact']
+            and ('metric' not in request or item.get('metric')==request['metric'])]
+        candidate=projected.get(generic_results.identity(row,matches[0])) if len(matches)==1 else None
+        if candidate is None or 'metric' in request and candidate['metric'] is None:
+            missing.append(request['artifact'])
+    return dict(status='incomplete' if missing else 'complete',requested_count=len(requested),
+        registered_count=len(requested)-len(missing),terminal_data='available' if terminal_available else 'unavailable',
+        missing_artifacts=missing[:8],
+        **(dict(missing_artifacts_omitted_count=len(missing)-8) if len(missing)>8 else {}))
 
 
 def _execution_feedback(result, *, accepted, observed, command, operation_started, work):
@@ -1320,6 +1410,7 @@ class Records:
         self._preparation_node_held = False
         self._research_prior_calls = None
         self._research_state = None
+        self._pending_declaration = None
         if self.root.resolve() != self.root:
             raise IntegrityError('Execution record namespace changed')
 
@@ -1495,7 +1586,9 @@ class Records:
         with self.lease():
             self._preparation_node_held = True
             try:yield
-            finally:self._preparation_node_held = False
+            finally:
+                self._pending_declaration = None
+                self._preparation_node_held = False
 
     @contextmanager
     def admission_lease(self, *, context=None):
@@ -1536,7 +1629,7 @@ class Records:
                 return worker_research.check_binding(recovery_binding,self.config['scope'])
             if preflight_binding is not None:
                 # The dispatch still owns node.lock and the same Records
-                # instance as preflight. Consume its published snapshot once;
+                # instance as preflight. Consume its prepared snapshot once;
                 # replaying dependent merge/revise actions can create a new
                 # revision after external preparation has already happened.
                 if not self._preparation_node_held or self._research_state is None:
@@ -1547,10 +1640,13 @@ class Records:
                 if state['mechanisms'].get(binding['mechanism_ref'])!=row:
                     raise ValueError('Prepared execution changed its accepted worker declaration')
                 return binding
-            state=worker_research.load(self.config)
+            state=worker_research.load(self.config,recover=True)
             updated,binding=worker_research.prepare(self.config,state,mechanism)
             self._research_state=updated
-            if _research_publish:worker_research.publish(self.config,state,updated)
+            if _research_publish:
+                worker_research.publish(self.config,state,updated)
+            elif self._preparation_node_held and updated != state:
+                self._pending_declaration = (state,updated)
             return binding
         from . import breadth
         opportunities=breadth.validate(self.config.get('breadth'))
@@ -1559,15 +1655,14 @@ class Records:
             [self.accepted(path.name,_validated_breadth=True,_breadth_rows=rows) for path in calls])
 
     @_configuration_effect
-    def preflight(self, *, expected_calls, mechanism=None, review_facts=None):
+    def preflight(self, *, expected_calls, mechanism=None, review_facts=None, defer_declaration=False):
         from . import storage_policy as storage
         from . import worker_research
         if worker_research.enabled(self.config):_require_new_execution(self.config)
         with self.admission_lease(context=storage.Deadline(self.config['max_seconds'])):
-            # The real owner retains declaration originals before any adapter
-            # preparation or allocation can acquire an external effect. Pure
-            # request/state validators remain free of filesystem operations.
-            return self.admission_binding(mechanism,expected_calls=expected_calls,_research_publish=True,
+            # External preparation can acquire effects. For an in-process Local
+            # preparation the same node writer can defer publication to acceptance.
+            return self.admission_binding(mechanism,expected_calls=expected_calls,_research_publish=not defer_declaration,
                 review_facts=review_facts)
 
     def accept(self, descriptor, metadata, interface, *, expected_calls=None, mechanism=None, recovery_admission=None, recovery_binding=None, operation_context=None, _local_preparation=False):
@@ -1588,6 +1683,8 @@ class Records:
         operation_context = storage.Deadline(self.config['max_seconds'],operation_context)
         instance=client_facts['root']
         inventory = storage.Inventory(self.config.get('storage_policy'),context=operation_context)
+        if 'result_declaration' in metadata:
+            validate_result_declaration(metadata['result_declaration'])
         original=proof(descriptor.local_path,context=operation_context)
         if original['size_bytes']!=descriptor.size_bytes:
             raise IntegrityError('Prepared execution input changed')
@@ -1687,6 +1784,9 @@ class Records:
                     verify_scientific_inputs(accepted,config=self.config,context=operation_context)
                     if proof(descriptor.local_path,context=operation_context)!=accepted['script']:
                         raise IntegrityError('Accepted code export changed during preparation')
+                if self._pending_declaration is not None:
+                    worker_research.publish(self.config,*self._pending_declaration)
+                    self._pending_declaration = None
                 write(directory/'accepted.json',accepted,root=self.storage_root(),
                     policy=self.config.get('storage_policy'),context=operation_context)
                 destination.parent.mkdir(exist_ok=True)
@@ -2468,11 +2568,24 @@ def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, cl
             and not experiment_client.supports_frozen_code_directory(config['execution_interface'])):
         raise UnsupportedExecution('Selected executor does not declare frozen code directory inputs; select a supported executor or a self-contained input.')
     _require_new_execution(config)
+    from .local_experiments import LocalExecution
+    local_preparation=(type(adapter) is LocalExecution
+        and config['execution_interface']['executor']=='local_execution:command')
     preflight_review={}
-    try:binding=records.preflight(expected_calls=expected_calls,mechanism=mechanism,review_facts=preflight_review)
+    try:binding=records.preflight(expected_calls=expected_calls,mechanism=mechanism,review_facts=preflight_review,
+        defer_declaration=local_preparation)
     except (ReviewRequired,breadth.OpportunityRequired) as error:_raise_admission_refusal(error)
     except ConcurrentExecution:return None
     if binding is not None and not config.get('research_strategy_version')==3:mechanism=binding['mechanism_ref']
+    if local_preparation:
+        from . import worker_execution_bridge
+        try:worker_execution_bridge.local_process_available()
+        except (UnsupportedExecution,common.UnsupportedExecution) as error:
+            return dict(status='known_not_started',accepted=False,error='unsupported_execution',
+                note=_diagnostic(error,'Managed Local launch is unsupported',config=config,detail=True))
+        if config.get('host_execution_authority') is not None:
+            adapter.check_registration_runtime(command_options or {},frozen_code=selection is not None,
+                project=(client_facts.get('job') or {}).get('project'))
     call_id = f'{len(expected_calls)+1:04d}-{uuid.uuid4().hex}'
     if config.get('host_execution_authority') is not None:
         from . import execution_authority
@@ -2482,15 +2595,6 @@ def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, cl
         except breadth.OpportunityRequired as error:_raise_admission_refusal(error)
     descriptor = payload.model_copy(update={'name':call_id})
     options = dict(command_options=command_options) if command_options is not None else {}
-    from .local_experiments import LocalExecution
-    local_preparation=(type(adapter) is LocalExecution
-        and config['execution_interface']['executor']=='local_execution:command')
-    if local_preparation:
-        from . import worker_execution_bridge
-        try:worker_execution_bridge.local_process_available()
-        except (UnsupportedExecution,common.UnsupportedExecution) as error:
-            return dict(status='known_not_started',accepted=False,error='unsupported_execution',
-                note=_diagnostic(error,'Managed Local launch is unsupported',config=config,detail=True))
     operation_context=storage.Deadline(config['max_seconds'])
     # Legacy direct Local input selection is host-owned and effect-free. New W
     # code reaches every adapter through its exact Git export first.
@@ -2789,7 +2893,12 @@ def _compile_implementation(config,adapter,source,aliases,output,*,client_facts)
     original=proof(package)
     client=dict(worker_implementation_version=1,implementation_ref=reference)
     c.write(directory/'client.json',dict(client=client,public_path=str(output),package=original))
+    (directory/'client.json').chmod(0o400)
     c.write(output,client);output.chmod(0o400)
+    receipt=directory/'publication.json'
+    c.write(receipt,dict(package=original,client=proof(directory/'client.json'),public=proof(output)))
+    receipt.chmod(0o400)
+    _operation_receipt('compile',receipt)
     return dict(status='compiled',path=str(output.relative_to(work)),qualification=result.get('qualification'))
 
 
@@ -2875,7 +2984,7 @@ def _check_artifact_declaration_path(name, *, option='--register'):
     return name
 
 
-def validate_result_declaration(value):
+def validate_result_declaration(value, *, retained=False):
     if (not isinstance(value,dict) or set(value)-{'version','metrics','metric_sources','outputs','candidates'}
             or type(value.get('version')) is not int or value['version']!=1
             or not isinstance(value.get('metrics'),list) or not isinstance(value.get('outputs'),list)):
@@ -2888,11 +2997,12 @@ def validate_result_declaration(value):
                 or type(item.get('value')) not in (int,float) or not math.isfinite(item['value'])):
             raise ValueError('CLI result declaration metrics require unique nonempty names and finite numeric values.')
         metric_names.add(item['name'])
-    if 'metric_sources' in value:
-        sources=value['metric_sources']
+    if (metric_names and not retained) or 'metric_sources' in value:
+        sources=value.get('metric_sources')
         if (not isinstance(sources,list) or len(sources)!=len(metric_names)
                 or any(not isinstance(item,dict) or set(item)!={'name','source'}
-                    or item.get('name') not in metric_names or item.get('source')!='cli_declared' for item in sources)
+                    or not isinstance(item.get('name'),str) or item['name'] not in metric_names
+                    or item.get('source')!='cli_declared' for item in sources)
                 or len({item['name'] for item in sources})!=len(sources)):
             raise ValueError('CLI metric sources must identify each static declared metric exactly once.')
     output_paths=[]
@@ -2910,9 +3020,12 @@ def validate_result_declaration(value):
             raise ValueError('CLI result declaration candidates must be a list.')
         cand_set=set()
         for item in value['candidates']:
-            if (not isinstance(item,dict) or set(item)-{'artifact','label'} or 'artifact' not in item
-                    or ('label' in item and (not isinstance(item['label'],str) or not item['label'].strip()))):
-                raise ValueError('CLI result declaration candidates require artifact paths and optional nonempty labels.')
+            if (not isinstance(item,dict) or set(item)-{'artifact','label','metric'} or 'artifact' not in item
+                    or any(key in item and (not isinstance(item[key],str) or not item[key].strip())
+                        for key in ('label','metric'))):
+                raise ValueError('CLI result declaration candidates require artifact paths and optional nonempty labels or metric names.')
+            if item.get('metric') in metric_names:
+                raise ValueError('Candidate metric must select an observed result metric, never a static CLI --metric declaration.')
             artifact=_check_artifact_declaration_path(item['artifact'],option='--register')
             if artifact in cand_set or artifact not in output_set:
                 raise ValueError('CLI result declaration candidates must uniquely reference declared outputs.')
@@ -2936,7 +3049,7 @@ def _parse_cli_metric(raw):
     return dict(name=name,value=parsed)
 
 
-def _build_cli_result_declaration(*, registers, retains, metrics, label):
+def _build_cli_result_declaration(*, registers, retains, metrics, label, candidate_metric=None):
     registers=list(registers or [])
     retains=list(retains or [])
     raw_metrics=list(metrics or [])
@@ -2945,6 +3058,12 @@ def _build_cli_result_declaration(*, registers, retains, metrics, label):
             raise CallerError('--candidate-label requires a nonempty description.')
         if len(registers)!=1:
             raise CallerError('--candidate-label requires exactly one --register artifact.')
+    if candidate_metric is not None:
+        if not isinstance(candidate_metric,str) or not candidate_metric.strip():
+            raise CallerError('--candidate-metric requires a nonempty observed metric name.')
+        if len(registers)!=1:
+            raise CallerError('--candidate-metric requires exactly one --register artifact; use result.json for multiple candidate metric bindings.')
+        candidate_metric=candidate_metric.strip()
     if not (registers or retains or raw_metrics):
         return None
     parsed_metrics=[]
@@ -2972,6 +3091,7 @@ def _build_cli_result_declaration(*, registers, retains, metrics, label):
         seen_candidates.add(raw_path)
         entry=dict(artifact=raw_path)
         if label is not None:entry['label']=label.strip()
+        if candidate_metric is not None:entry['metric']=candidate_metric
         candidates.append(entry)
     declaration=dict(version=1,metrics=parsed_metrics,outputs=outputs)
     if parsed_metrics:
@@ -3128,6 +3248,45 @@ def call_registrations(call_dir, *, call_id, scope):
 
 
 @_configuration_effect
+def recover_metadata_publication(config, *, binding, command, allow_repair=True, read_only=False):
+    """Recover a committed exact metadata original without redispatching it."""
+    from . import contracts as c,worker_research
+    directory=Path(binding['original']['path']).parent
+    path=directory/'metadata-publication.json'
+    try:path.lstat()
+    except FileNotFoundError:return None
+    intent=c.read(c.regular(path))
+    if (not isinstance(intent,dict) or set(intent)!={'binding','command','path','value','result','original'}
+            or intent['binding']!=binding or intent['command']!=command):
+        raise IntegrityError('Metadata publication lost its original claim')
+    original=Path(intent['path'])
+    if (not original.is_absolute() or original.resolve()!=original
+            or not (original.is_relative_to(Path(config['record_dir']))
+                or command=='research-declare' and original==directory/'metadata-result.json')):
+        raise IntegrityError('Metadata publication escaped its original record namespace')
+    ack=directory/'metadata-ack.json'
+    try:original.lstat()
+    except FileNotFoundError:
+        if ack.exists():raise IntegrityError('Acknowledged metadata original is unavailable') from None
+        return None
+    if c.read(c.regular(original))!=intent['value']:
+        raise IntegrityError('Metadata publication original changed')
+    reference=proof(original)
+    if (not isinstance(intent['original'],dict)
+            or intent['original'].get('size_bytes')!=reference['size_bytes']
+            or intent['original'].get('file_stat')!=reference['file_stat']):
+        raise IntegrityError('Metadata publication belongs to a different original operation')
+    expected=dict(binding=binding,command=command,original=reference,result=intent['result'])
+    if ack.exists():
+        if c.read(c.regular(ack))!=expected:raise IntegrityError('Metadata publication acknowledgement changed')
+    elif not read_only:c.write(ack,expected)
+    if not read_only and allow_repair and command=='research-declare' and original.parent==Path(config['record_dir'])/'research':
+        with Records(config).admission_lease():
+            worker_research.load(config,recover=True)
+    return intent['result'],original
+
+
+@_configuration_effect
 def publish_registration(config, *, call_id, artifact, label=None, metric=None):
     """Append one immutable post-hoc candidate registration for an already completed call."""
     from . import atomic_files, generic_results
@@ -3199,8 +3358,10 @@ def publish_registration(config, *, call_id, artifact, label=None, metric=None):
             if ((label is not None and item.get('label')!=label.strip())
                     or (metric is not None and item.get('metric')!=metric.strip())):
                 raise CallerError('This artifact is already registered with a different label or metric; preserve its original declaration.')
-            _operation_receipt('register',receipt)
-            return registration_response(item,index,already_registered=True)
+            response=registration_response(item,index,already_registered=True)
+            _metadata_prepare('register',receipt,json.loads(read(receipt)),response,existing=True)
+            _metadata_published('register',receipt,response)
+            return response
         for idx, item in enumerate(base_candidates, 1):
             if isinstance(item, dict) and item.get('artifact') == checked_artifact:
                 return existing_response(item,idx,completed_path)
@@ -3227,9 +3388,11 @@ def publish_registration(config, *, call_id, artifact, label=None, metric=None):
         reg_dir.mkdir(parents=True, exist_ok=True)
         reg_path = reg_dir / f'{sequence:04d}.json'
         record = dict(version=1, sequence=sequence, call_id=resolved_id, scope=config['scope'], declaration=declaration)
-        atomic_files.publish_bytes(reg_path, encoded(record), mode=0o400)
-        _operation_receipt('register',reg_path)
-        return registration_response(declaration,len(base_candidates)+sequence,already_registered=False)
+        response=registration_response(declaration,len(base_candidates)+sequence,already_registered=False)
+        if not _metadata_prepare('register',reg_path,record,response):
+            atomic_files.publish_bytes(reg_path, encoded(record), mode=0o400)
+        _metadata_published('register',reg_path,response)
+        return response
 
 
 _MEMO_KINDS = frozenset({'finding', 'negative', 'open', 'next'})
@@ -3285,10 +3448,12 @@ def _resolve_memo_ref(records, raw_ref, *, scope=None):
     if not value:
         raise CallerError('--ref requires a nonempty evidence reference or short call handle such as C001.')
     scoped_value = value
+    qualified = False
     if isinstance(scope, dict) and isinstance(scope.get('role'), str) and type(scope.get('step')) is int:
         prefix = f'{scope["role"]}{scope["step"]:03d}-'
         if value.startswith(prefix) and re.fullmatch(r'C\d{1,6}(?:/(.+))?', value[len(prefix):]) is not None:
             scoped_value = value[len(prefix):]
+            qualified = True
     match = re.fullmatch(r'(C\d{1,6})(?:/(.+))?', scoped_value)
     if match is not None:
         handle, requested = match.groups()
@@ -3300,12 +3465,19 @@ def _resolve_memo_ref(records, raw_ref, *, scope=None):
             raise CallerError(f'{value} has no completed evidence yet.')
         names, sizes = info
         if requested is not None:
-            aliases = {requested, requested.removeprefix('artifacts/')}
+            # Returned step-qualified references have exactly one artifacts/
+            # envelope. Only unqualified shorthand accepts both legacy aliases.
+            aliases = ({requested.removeprefix('artifacts/')} if qualified
+                else {requested, requested.removeprefix('artifacts/')})
             choices = [name for name in names if name in aliases]
-            if len(choices) != 1:
-                raise CallerError(
-                    f'{value} does not identify one retained output. '
-                    f'Use {handle}/artifacts/<name> or {handle}/execution-logs/stdout.txt.')
+            if len(choices) > 1:
+                root = (f'{scope["role"]}{scope["step"]:03d}-{handle}/artifacts/' if scope
+                    else f'work/retained-experiments/{call_id}/outputs/')
+                raise CallerError(f'{value} matches multiple retained outputs. Use ' + ' or '.join(root + name for name in choices))
+            if not choices:
+                if requested.removeprefix('artifacts/') in {'execution-logs/stdout.txt','execution-logs/stderr.txt'}:
+                    raise CallerError(f'{value} is absent from the retained output list. Check exp collect --call-id {handle} for published logs.')
+                raise CallerError(f'{value} does not identify a retained output. Use the exact output path from exp collect --call-id {handle}.')
             return f'work/retained-experiments/{call_id}/outputs/{choices[0]}'
         data = [name for name in names if name != 'result.json' and not name.startswith('execution-logs/')]
         if data:
@@ -3323,6 +3495,8 @@ def _resolve_memo_ref(records, raw_ref, *, scope=None):
                 choices = ['execution-logs/stdout.txt']
         else:
             choices = names
+        if not choices:
+            raise CallerError(f'{value} has no retained outputs. Check exp collect --call-id {handle} for published logs.')
         if len(choices) != 1:
             raise CallerError(
                 f'{value} does not identify one retained output. '
@@ -3410,9 +3584,12 @@ def publish_memo(config, *, kind, text, refs=(), applicability=None, action=None
         body = encoded(doc)
         if len(body) > MAX_BYTES:
             raise CallerError('Memo exceeds the accepted record size.')
-        atomic_files.publish_bytes(memo_dir / f'{memo_id}.json', body, mode=0o400)
-        _operation_receipt('memo',memo_dir / f'{memo_id}.json')
-        return dict(status='memo_recorded', memo_id=memo_id, kind=kind, refs=resolved_refs)
+        result=dict(status='memo_recorded', memo_id=memo_id, kind=kind, refs=resolved_refs)
+        path=memo_dir / f'{memo_id}.json'
+        if not _metadata_prepare('memo',path,doc,result):
+            atomic_files.publish_bytes(path, body, mode=0o400)
+        _metadata_published('memo',path,result)
+        return result
 
 
 def compile_memo_memory(record_dir, *, scope):
@@ -3450,26 +3627,214 @@ def compile_memo_memory(record_dir, *, scope):
     return result
 
 
-def _observe_fetch_destination(work, destination):
-    """Acquire the new ordinary import path at this operation's writer boundary."""
+def _observe_fetch_destination(work, destination, *, allow_existing=False):
+    """Acquire the ordinary import path at this operation's writer boundary."""
     message = '--to must name a new ordinary file inside the assigned workspace code/ or work/imports/.'
     work = Path(work).absolute()
     destination = Path(destination)
     if not destination.is_absolute():
         destination = work / destination
     if (work.resolve() != work or not work.is_dir() or destination.resolve() != destination
-            or destination.exists() or destination.is_symlink()):
+            or destination.is_symlink() or destination.exists()
+            and (not allow_existing or not destination.is_file())):
         raise CallerError(message)
     roots = (work / 'code', work / 'work' / 'imports')
     if not any(destination != root and destination.is_relative_to(root) for root in roots):
         raise CallerError(message)
+    for parent in destination.parents:
+        if parent == work:
+            break
+        if parent.exists() and not parent.is_dir():
+            raise CallerError(message)
     return destination
+
+
+def _fetch_receipts(records):
+    directory = records.root / 'fetches'
+    if directory.is_symlink() or directory.exists() and not directory.is_dir():
+        raise IntegrityError('Fetch receipt directory must be an ordinary directory')
+    receipts = []
+    for index, path in enumerate(sorted(directory.iterdir()) if directory.exists() else [], 1):
+        if path.is_symlink() or not path.is_file() or path.name != f'{index:04d}.json':
+            raise IntegrityError('Unexpected entry in immutable fetch receipt directory')
+        value = json.loads(read(path, MAX_BYTES))
+        if (not isinstance(value, dict) or value.get('version') not in (1, 2)
+                or value.get('sequence') != index or value.get('scope') != records.config['scope']):
+            raise IntegrityError('Fetch receipt changed its original task binding')
+        receipts.append((path, value))
+    return receipts
+
+
+def _fetch_ready_path(records, binding):
+    name = uuid.uuid4().hex if binding is None else hashlib.sha256(encoded(binding)).hexdigest()
+    directory = records.root / 'fetch-ready'
+    if directory.resolve() != directory or directory.exists() and not directory.is_dir():
+        raise IntegrityError('Fetch transaction namespace changed')
+    return directory / (name + '.json')
+
+
+def _fetch_file_matches(path, original, *, context):
+    """Observe both generation and bytes; equal content never adopts a replacement."""
+    observed = proof(path, context=context)
+    if any(observed[key] != original[key] for key in ('size_bytes', 'file_stat')):
+        raise IntegrityError('Prepared container import file changed')
+    digest = hashlib.sha256()
+    with Path(path).open('rb') as stream:
+        while True:
+            context.remaining_seconds()
+            block = stream.read(65536)
+            if not block:
+                break
+            digest.update(block)
+    if digest.hexdigest() != original['sha256'] or proof(path, context=context) != observed:
+        raise IntegrityError('Prepared container import file changed')
+    return observed
+
+
+def _fetch_stage_cleanup(staged):
+    staged.unlink(missing_ok=True)
+    try:
+        staged.parent.rmdir()
+    except FileNotFoundError:
+        pass
+
+
+def _fetch_operation_seconds(config):
+    # Direct Python imports historically need no managed execution timeout;
+    # retain the adapter's finite default while honoring configured collection.
+    return config.get('collection_seconds', config.get('max_seconds', 60))
+
+
+def _complete_container_fetch(records, ready_path, ready, destination, receipts, *, allow_publish, recovery):
+    from . import atomic_files, storage_policy as storage
+    context = storage.Deadline(_fetch_operation_seconds(records.config))
+    staged = Path(ready['staged_path'])
+    reference = proof(ready_path, context=context)
+    matches = [(path, value) for path, value in receipts
+        if value.get('ready_original', {}).get('path') == str(ready_path)]
+    if len(matches) > 1:
+        raise IntegrityError('Container import has multiple original receipts')
+    fetched = {key: ready[key] for key in ('source', 'path', 'size_bytes', 'sha256')}
+    if matches:
+        receipt_path, receipt = matches[0]
+        if receipt != dict(version=2, sequence=receipt['sequence'], scope=records.config['scope'],
+                **fetched, ready_original=reference):
+            raise IntegrityError('Container import receipt changed its prepared original')
+        # The sealed receipt describes a completed historical import. Its new
+        # writable code can subsequently change or disappear without replay.
+    else:
+        if destination.exists():
+            _fetch_file_matches(destination, ready, context=context)
+        else:
+            if not allow_publish:
+                return None
+            if recovery:
+                _fetch_file_matches(staged, ready, context=context)
+            elif proof(staged, context=context)['file_stat'] != ready['file_stat']:
+                raise IntegrityError('Prepared container import file changed')
+            os.link(staged, destination, follow_symlinks=False)
+            if proof(destination, context=context)['file_stat'] != ready['file_stat']:
+                raise IntegrityError('Prepared container import file changed')
+        # Recovery may observe a link installed immediately before a crash;
+        # that existing name still needs its directory durability boundary.
+        atomic_files._sync_directory(destination.parent)
+        receipt_path = records.root / 'fetches' / f'{len(receipts) + 1:04d}.json'
+        receipt = dict(version=2, sequence=len(receipts) + 1, scope=records.config['scope'],
+            **fetched, ready_original=reference)
+        atomic_files.publish_bytes(receipt_path, encoded(receipt), mode=0o400)
+    if staged.exists() or staged.is_symlink():
+        # The mutable workspace link never becomes an immutable payload proof.
+        # Only the small, sealed ready/receipt records remain after completion.
+        observed = proof(staged, context=context)['file_stat']
+        if observed[:2] != ready['file_stat'][:2] or not matches and observed != ready['file_stat']:
+            raise IntegrityError('Prepared container import staging file changed')
+        _fetch_stage_cleanup(staged)
+    return fetched, receipt_path
+
+
+def _recover_anonymous_container_fetch(records, work, source, destination, receipts):
+    """Reconcile an installed standalone original without adopting it for a claim."""
+    directory = records.root / 'fetch-ready'
+    if directory.resolve() != directory or directory.exists() and not directory.is_dir():
+        raise IntegrityError('Fetch transaction namespace changed')
+    if not directory.exists():
+        return None
+    completed = {value.get('ready_original', {}).get('path') for _, value in receipts}
+    observed = proof(destination)
+    matches = []
+    for path in sorted(directory.iterdir()):
+        # Anonymous transactions use random 32-digit identities. Exact bridge
+        # claims use 64-digit binding hashes and can only recover by that claim.
+        if re.fullmatch(r'[0-9a-f]{32}\.json', path.name) is None or str(path) in completed:
+            continue
+        ready = json.loads(read(path, MAX_BYTES))
+        if (not isinstance(ready, dict) or ready.get('claim') is not None
+                or ready.get('scope') != records.config['scope'] or ready.get('source') != source
+                or ready.get('path') != str(destination)
+                or ready.get('size_bytes') != observed['size_bytes']
+                or ready.get('file_stat') != observed['file_stat']):
+            continue
+        if (set(ready) != {'version', 'scope', 'claim', 'staged_path', 'source', 'path',
+                'size_bytes', 'sha256', 'file_stat'} or ready['version'] != 1):
+            raise IntegrityError('Standalone container fetch original changed')
+        staged = Path(ready['staged_path'])
+        if (staged.name != 'file' or not staged.parent.name.startswith('.scid-fetch-')
+                or staged.resolve() != staged or not staged.is_relative_to(work)):
+            raise IntegrityError('Container fetch staging namespace changed')
+        matches.append((path, ready))
+    if len(matches) > 1:
+        raise IntegrityError('Standalone container import has multiple prepared originals')
+    if not matches:
+        return None
+    ready_path, ready = matches[0]
+    # This route never installs a missing path and never consults the adapter.
+    return _complete_container_fetch(records, ready_path, ready, destination, receipts,
+        allow_publish=False, recovery=True)
+
+
+@_configuration_effect
+def recover_container_fetch(config, source, destination, *, binding, allow_publish=True):
+    """Finish only the exact prepared original; never contact an executor."""
+    from . import experiment_client
+    if not isinstance(binding, dict):
+        raise IntegrityError('Container fetch recovery requires its exact original claim')
+    facts = experiment_client.load_client_facts(config)
+    if facts['work'] is None:
+        raise CallerError('Container file fetch requires an assigned task workspace.')
+    records = Records(config)
+    with records.lease():
+        destination = Path(destination)
+        if not destination.is_absolute():
+            destination = facts['work'] / destination
+        ready_path = _fetch_ready_path(records, binding)
+        if not ready_path.exists() and not ready_path.is_symlink():
+            return None
+        ready = json.loads(read(ready_path, MAX_BYTES))
+        if (not isinstance(ready, dict) or set(ready) != {'version', 'scope', 'claim', 'staged_path',
+                'source', 'path', 'size_bytes', 'sha256', 'file_stat'}
+                or ready['version'] != 1 or ready['scope'] != config['scope'] or ready['claim'] != binding
+                or ready['source'] != source or ready['path'] != str(destination)):
+            raise IntegrityError('Container fetch recovery differs from its original claim')
+        staged = Path(ready['staged_path'])
+        if (staged.name != 'file' or not staged.parent.name.startswith('.scid-fetch-')
+                or staged.resolve() != staged or not staged.is_relative_to(facts['work'])):
+            raise IntegrityError('Container fetch staging namespace changed')
+        receipts = _fetch_receipts(records)
+        if not any(value.get('ready_original', {}).get('path') == str(ready_path) for _, value in receipts):
+            destination = _observe_fetch_destination(facts['work'], destination, allow_existing=True)
+        completed = _complete_container_fetch(records, ready_path, ready, destination,
+            receipts, allow_publish=allow_publish, recovery=True)
+        if completed is None:
+            return None
+        fetched, receipt_path = completed
+        return dict(fetched, status='fetched', path=destination.relative_to(facts['work']).as_posix()), receipt_path
 
 
 @_configuration_effect
 def fetch_container_file(config, adapter, source, destination):
-    """Retain import provenance only for a successful new task-workspace file."""
+    """Prepare durable provenance before exposing a new writable workspace file."""
     from . import atomic_files, experiment_client
+    import tempfile
     _require_new_execution(config)
     fetcher = getattr(adapter, 'fetch_file', None)
     if not callable(fetcher):
@@ -3478,47 +3843,83 @@ def fetch_container_file(config, adapter, source, destination):
     if facts['work'] is None:
         raise CallerError('Container file fetch requires an assigned task workspace.')
     records = Records(config)
+    binding = _FETCH_CLAIM.get()
     with records.lease():
-        destination = _observe_fetch_destination(facts['work'], destination)
-        fetch_dir = records.root / 'fetches'
-        if fetch_dir.is_symlink() or fetch_dir.exists() and not fetch_dir.is_dir():
-            raise IntegrityError('Fetch receipt directory must be an ordinary directory')
-        existing = sorted(fetch_dir.iterdir()) if fetch_dir.exists() else []
-        for index, path in enumerate(existing, 1):
-            if path.is_symlink() or not path.is_file() or path.name != f'{index:04d}.json':
-                raise IntegrityError('Unexpected entry in immutable fetch receipt directory')
-            previous = json.loads(read(path, MAX_BYTES))
-            if (not isinstance(previous, dict) or previous.get('version') != 1
-                    or previous.get('sequence') != index or previous.get('scope') != config['scope']):
-                raise IntegrityError('Fetch receipt changed its original task binding')
+        destination = _observe_fetch_destination(facts['work'], destination, allow_existing=binding is None)
+        receipts = _fetch_receipts(records)
+        if binding is None and destination.exists():
+            recovered = _recover_anonymous_container_fetch(records, facts['work'], source, destination, receipts)
+            if recovered is None:
+                raise CallerError('--to must name a new ordinary file inside the assigned workspace code/ or work/imports/.')
+            fetched, receipt_path = recovered
+            _operation_receipt('fetch', receipt_path)
+            return dict(fetched, status='fetched', path=destination.relative_to(facts['work']).as_posix())
+        ready_path = _fetch_ready_path(records, binding)
+        if ready_path.exists() or ready_path.is_symlink():
+            raise IntegrityError('Container fetch claim already has a prepared original; recover that exact claim')
         try:
-            fetched = fetcher(source, destination)
-        except (ValueError, OSError) as error:
-            raise CallerError(str(error)) from error
-        except Exception as error:
-            kind = type(error).__name__
-            if kind == 'FileMissing':
-                raise CallerError('Container source file does not exist; no import receipt was recorded.') from error
-            if kind == 'FileInvalid':
-                raise CallerError('Container source must be an ordinary regular file (not a directory or symlink); no import receipt was recorded.') from error
-            if kind == 'FileChanged':
-                raise CallerError('Container source changed during transfer; no import receipt was recorded.') from error
-            if kind == 'StorageQuotaExceeded':
+            destination.parent.mkdir(parents=True, exist_ok=True)
+        except (FileExistsError, NotADirectoryError):
+            _observe_fetch_destination(facts['work'], destination)
+            raise
+        stage_root = Path(facts['work']) / 'work'
+        if (stage_root.resolve() != stage_root or not stage_root.is_dir()
+                or stage_root.stat().st_dev != destination.parent.stat().st_dev):
+            stage_root = destination.parent
+        staged = Path(tempfile.mkdtemp(prefix='.scid-fetch-', dir=stage_root)) / 'file'
+        ready = None
+        receipt_path = None
+        try:
+            try:
+                fetched = fetcher(source, staged)
+            except (ValueError, OSError) as error:
                 raise CallerError(str(error)) from error
-            if kind == 'BackendError':
-                raise CallerError('Bound container is unavailable for file fetch; no import receipt was recorded.') from error
-            raise CallerError('Container file fetch failed; no import receipt was recorded.') from error
-        if (not isinstance(fetched, dict) or set(fetched) != {'source', 'path', 'size_bytes', 'sha256'}
-                or fetched['source'] != source or fetched['path'] != str(destination)
-                or type(fetched['size_bytes']) is not int or fetched['size_bytes'] < 0
-                or not isinstance(fetched['sha256'], str)
-                or re.fullmatch(r'[0-9a-f]{64}', fetched['sha256']) is None):
-            raise IntegrityError('Fetched file lost its exact import provenance')
-        sequence = len(existing) + 1
-        receipt = dict(version=1, sequence=sequence, scope=config['scope'], **fetched)
-        fetch_dir.mkdir(parents=True, exist_ok=True)
-        atomic_files.publish_bytes(fetch_dir / f'{sequence:04d}.json', encoded(receipt), mode=0o400)
-        _operation_receipt('fetch',fetch_dir / f'{sequence:04d}.json')
+            except Exception as error:
+                kind = type(error).__name__
+                if kind == 'FileMissing':
+                    raise CallerError('Container source file does not exist; no import receipt was recorded.') from error
+                if kind == 'FileInvalid':
+                    raise CallerError('Container source must be an ordinary regular file (not a directory or symlink); no import receipt was recorded.') from error
+                if kind == 'FileChanged':
+                    raise CallerError('Container source changed during transfer; no import receipt was recorded.') from error
+                if kind == 'StorageQuotaExceeded':
+                    raise CallerError(str(error)) from error
+                if kind == 'BackendError':
+                    raise CallerError('Bound container is unavailable for file fetch; no import receipt was recorded.') from error
+                raise CallerError('Container file fetch failed; no import receipt was recorded.') from error
+            if (not isinstance(fetched, dict) or set(fetched) != {'source', 'path', 'size_bytes', 'sha256'}
+                    or fetched['source'] != source or fetched['path'] != str(staged)
+                    or type(fetched['size_bytes']) is not int or fetched['size_bytes'] < 0
+                    or not isinstance(fetched['sha256'], str)
+                    or re.fullmatch(r'[0-9a-f]{64}', fetched['sha256']) is None):
+                raise IntegrityError('Fetched file lost its exact import provenance')
+            original = proof(staged)
+            if original['size_bytes'] != fetched['size_bytes']:
+                raise IntegrityError('Fetched file lost its exact import provenance')
+            with staged.open('rb') as stream:
+                os.fsync(stream.fileno())
+            atomic_files._sync_directory(staged.parent)
+            atomic_files._sync_directory(stage_root)
+            fetched = dict(fetched, path=str(destination))
+            ready = dict(version=1, scope=config['scope'], claim=binding, staged_path=str(staged),
+                **fetched, file_stat=original['file_stat'])
+            atomic_files.publish_bytes(ready_path, encoded(ready), mode=0o400)
+            fetched, receipt_path = _complete_container_fetch(records, ready_path, ready, destination,
+                receipts, allow_publish=True, recovery=False)
+            _operation_receipt('fetch', receipt_path)
+        except BaseException:
+            # Anonymous standalone callers have no immutable submission reference
+            # through which to recover a prepared import. Undo only our exact,
+            # unchanged generation when final receipt publication did not finish.
+            final = records.root / 'fetches' / f'{len(receipts) + 1:04d}.json'
+            if binding is None and not final.exists() and ready is not None and destination.exists():
+                from . import storage_policy as storage
+                _fetch_file_matches(destination, ready, context=storage.Deadline(_fetch_operation_seconds(config)))
+                destination.unlink()
+                atomic_files._sync_directory(destination.parent)
+            if not ready_path.exists() or binding is None and not final.exists():
+                _fetch_stage_cleanup(staged)
+            raise
     return dict(fetched, status='fetched', path=destination.relative_to(facts['work']).as_posix())
 
 
@@ -3536,6 +3937,7 @@ def _cli_parser(*,configuration=True):
     run.add_argument('--register',action='append',default=[],help='Retain and register artifacts/<path> as candidate')
     run.add_argument('--retain',action='append',default=[],help='Retain artifacts/<path> output only')
     run.add_argument('--candidate-label',help='Label for one --register candidate')
+    run.add_argument('--candidate-metric',help='Exact observed result.json metric NAME for exactly one --register candidate; cannot select a static --metric value. Multiple candidate bindings require result.json')
     run.add_argument('--metric',action='append',default=[],help='NAME=VALUE static caller declaration, recorded as cli_declared; execution results must supply observed measurements')
     research_choice=run.add_mutually_exclusive_group()
     research_choice.add_argument('--mechanism',help='Existing mechanism_ref or frozen catalog number')
@@ -3718,17 +4120,33 @@ def main(argv=None):
             records=Records(config)
             with records.admission_lease(context=storage.Deadline(config['max_seconds'])):
                 review=review_status(config)
-                if review['requested'] and review['enforced']:raise ReviewRequired(review['reason'])
-                previous=worker_research.load(config)
+                if review['requested'] and review['enforced']:raise _AdmissionReviewRequired(review['reason'])
+                previous=worker_research.load(config,recover=True)
                 current=worker_research.declare(config,previous,declared)
-                worker_research.publish(config,previous,current)
+                result=dict(status='research_declared',accepted=False,research=worker_research.project(current))
+                selected=declared.get('mechanism_ref')
+                if selected is None and len(declared.get('declarations',[]))==1:
+                    selected=declared['declarations'][0]['mechanism_ref']
+                if selected in current['mechanisms'] and current['mechanisms'][selected]['status']=='active':
+                    result['mechanism_ref']=selected
+                receipt=Path(config['record_dir'])/'research'/f'{current["revision"]:06d}.json'
+                private_receipt=current==previous and not receipt.exists()
+                if private_receipt:
+                    binding=_METADATA_CLAIM.get()
+                    receipt=(Path(binding['original']['path']).parent/'metadata-result.json'
+                        if binding is not None else None)
+                if receipt is not None:
+                    prepared=_metadata_prepare('research-declare',receipt,current,result,existing=current==previous and receipt.exists())
+                else:prepared=False
+                if prepared and current!=previous:
+                    worker_research._publish_head(config,current,receipt)
+                else:worker_research.publish(config,previous,current)
+                if receipt is not None:
+                    if private_receipt and not receipt.exists():
+                        from . import contracts as c
+                        c.write(receipt,current);receipt.chmod(0o400)
+                    _metadata_published('research-declare',receipt,result)
                 records.research_status(current)
-            result=dict(status='research_declared',accepted=False,research=worker_research.project(current))
-            selected=declared.get('mechanism_ref')
-            if selected is None and len(declared.get('declarations',[]))==1:
-                selected=declared['declarations'][0]['mechanism_ref']
-            if selected in current['mechanisms'] and current['mechanisms'][selected]['status']=='active':
-                result['mechanism_ref']=selected
             print(json.dumps(result,allow_nan=False,separators=(',',':')))
             return 0
         adapter=load(config,path=args.config)
@@ -3801,7 +4219,7 @@ def main(argv=None):
                     merge=args.merge,predecessors=args.predecessors,resume=args.resume,mechanism=args.mechanism,
                     question=args.question,criterion=args.criterion,exploration=args.exploration,batch=True)
             result_declaration=_build_cli_result_declaration(registers=args.register,retains=args.retain,
-                metrics=args.metric,label=args.candidate_label)
+                metrics=args.metric,label=args.candidate_label,candidate_metric=args.candidate_metric)
             arguments=args.arguments[1:] if args.arguments[:1]==['--'] else args.arguments
             options=dict(arguments=arguments)
             if args.experiment_dir is not None:options['experiment_directory']=str(args.experiment_dir.absolute())
@@ -3948,16 +4366,23 @@ def main(argv=None):
             if args.command in {'query','lookup'}:result=_status_view(result)
             code=2 if args.command=='reconcile' and result['status'] not in {'known_success','known_failed'} else 0
         current_candidate_refs={}
-        if observed is not None and accepted is not None:
+        terminal_status=(observed['status'] if observed is not None else execution_status(result.get('state',result.get('status'))))
+        requested=(accepted.get('result_declaration') or {}).get('candidates', []) if accepted is not None else []
+        if accepted is not None and (observed is not None or requested and terminal_status in {'known_success','known_failed'}):
             directory=Records(config).directory(accepted['call_id'])
             registrations=call_registrations(directory,call_id=accepted['call_id'],scope=accepted['scope'])
             completed_path=directory/'completed.json'
             completed=json.loads(read(completed_path)) if completed_path.exists() else None
             current_candidate_refs=_current_call_candidate_references(config,accepted,completed,registrations=registrations)
-            if registrations and completed is not None:
+            if observed is not None and registrations and completed is not None:
                 registered_view=_registered_candidate_view(accepted,completed,
                     observed.get('scientific_outputs',observed.get('outputs',[])),
                     status=observed['status'],registrations=registrations)
+            registration=_requested_registration(accepted,completed,status=terminal_status)
+            if registration is not None:
+                result=dict(result,registration=registration,execution_status=terminal_status)
+                if completed is not None and 'returncode' in completed:result.setdefault('returncode',completed['returncode'])
+                if args.command=='run' and registration['status']=='incomplete':code=1
         result=_candidate_view(config,result,candidate_references=current_candidate_refs)
         call_id = result.get('call_id', getattr(args, 'call_id', None))
         if call_id is not None and 'engineering_check' not in result:
