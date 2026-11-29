@@ -837,15 +837,25 @@ def test_resume_absent_claim_is_caller_error(server):
 
 @pytest.mark.parametrize('partial_state', ['pending', 'dispatched'])
 def test_resume_partial_original_claim_remains_unknown(server, partial_state):
+    # This Local claim has neither accepted evidence nor the admission locks
+    # needed to prove non-publication, so a bound ID must remain unknown.
+    server.configuration['execution_interface'] = dict(executor='local_execution:command')
     seed(server, known=False, arguments=['run', '--script', 'inert.py'])
+    ledger = submission_ledger.SubmissionLedger(server.ledger_path)
     if partial_state == 'dispatched':
-        submission_ledger.SubmissionLedger(server.ledger_path).bind_call(1, 'S001', 'original-call')
+        ledger.bind_call(1, 'S001', 'original-call')
+    original_row = ledger.get(1, 'S001')
     response = bridge._recover_submission(server, ['resume', '--submission-ref', 'S001'])
+    assert response['code'] == 2
     assert response['result']['status'] == 'unknown'
     assert response['result']['submission_ref'] == 'S001'
-    assert 'recovery' not in response['result']
     if partial_state == 'dispatched':
         assert response['result']['call_id'] == 'original-call'
+        assert response['result']['recovery'] == dict(submission_ref='S001', attempt=1,
+            current_attempt_match=True, original_call_bound=False, same_turn_wait=False)
+    else:
+        assert 'recovery' not in response['result']
+    assert ledger.get(1, 'S001') == original_row
 
 
 def test_resume_changed_original_binding_remains_integrity_error(server):

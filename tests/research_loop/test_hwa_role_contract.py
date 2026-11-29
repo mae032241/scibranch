@@ -164,17 +164,29 @@ def test_implementation_navigation_bounds_public_preview_without_inventing_an_in
     assert 'lineage.indexes' not in navigation
 
 
-def test_frozen_legacy_worker_navigation_remains_readable(tmp_path):
+def test_frozen_worker_navigation_remains_readable_and_rejects_changes(tmp_path):
+    from scidiscovery.research_loop import accepted_budget
+
     root=prepare(tmp_path)
-    job=c.build_job(root,1,'W',[])
-    work=c.workspace(root,1)
+    finish(root,1,'W',[],files={'candidate.txt':'Retained implementation.'},stage_intent='handoff')
+    job=c.build_job(root,2,'W',[1])
+    work=c.workspace(root,2)
     path=work/'science-task.json'
     task=c.read(path)
-    task['implementation_navigation']=('ID preview: . More: lineage.implementation_options / lineage.indexes; '
-        'follow index/next_page (preview may omit IDs).')
-    c.write(path,task)
+    assert task['implementation_navigation']==c.implementation_navigation(job)
     original=path.read_bytes()
-    assert c._validate_task_view(root,work,job)==task
+    base=c.settings(root)
+    head=accepted_budget.read(root)
+    policy=c.settings_for_job(root,job,base=base,head=head)
+    facts=c.load_validated_input_facts(root,work,job,base=base,policy=policy,head=head)
+    assert facts['task_view']==task
+    assert path.read_bytes()==original
+
+    task['implementation_navigation']+=' Changed navigation.'
+    c.write(path,task)
+    with pytest.raises(ValueError,match='Accepted scientific task seal changed'):
+        c.load_validated_input_facts(root,work,job,base=base,policy=policy,head=head)
+    path.write_bytes(original)
     assert path.read_bytes()==original
 
 

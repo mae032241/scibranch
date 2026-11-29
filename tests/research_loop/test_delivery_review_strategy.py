@@ -1397,15 +1397,11 @@ def test_frozen_task_recovery_never_regenerates_summaries_or_role_contract(tmp_p
         assert json.dumps(w3_corr['role_purpose_instruction'], ensure_ascii=False) in (prompt + '\n' + instruction)
         assert 'stage_intent' in schema['properties']
 
-    # Mutating a frozen prose excerpt in reassessment.previous_a (with matching science-task.json)
-    # still passes load_validated_input_facts without regenerating summaries.
-    mutated_a4 = copy.deepcopy(a4)
-    mutated_task4 = copy.deepcopy(task4)
-    mutated_a4['assessment_handoff']['reassessment']['previous_a']['summary'] = 'Edited frozen summary excerpt.'
-    mutated_task4['assessment_handoff']['reassessment']['previous_a']['summary'] = 'Edited frozen summary excerpt.'
-    c.write(work4 / 'science-task.json', mutated_task4)
-    c.load_validated_input_facts(reassess_root, work4, mutated_a4,
-        base=reassess_base, policy=reassess_policy, head=reassess_head)
+    # Recovery preserves the authentic sealed prose rather than regenerating it.
+    frozen = c.read_accepted_task(reassess_root, 4, head=reassess_head)
+    assert frozen['science_task'] == task4
+    assert frozen['job']['assessment_handoff'] == a4['assessment_handoff']
+    assert frozen['job']['role_purpose_instruction'] == a4['role_purpose_instruction']
 
 
 def test_frozen_delivery_review_state_gates_ui_routing_and_admission_consistently(tmp_path, monkeypatch):
@@ -1486,13 +1482,14 @@ def test_frozen_task_recovery_negative_controls_still_fail_closed(tmp_path, monk
     orig_task4 = c.read(task4_path)
     c.load_validated_input_facts(root, work4, a4, base=base, policy=policy, head=head)
 
-    # (b) Foreign/non-prefix step or wrong instance in direct_refs or assessment_handoff fails closed.
+    # (b) Edited frozen bindings fail at the accepted-task seal even when the
+    # in-memory job and task carry matching foreign steps, origins or roles.
     bad_step = copy.deepcopy(a4)
     bad_step_task = copy.deepcopy(orig_task4)
     bad_step['assessment_handoff']['reassessment']['previous_a']['step'] = 99
     bad_step_task['assessment_handoff']['reassessment']['previous_a']['step'] = 99
     c.write(task4_path, bad_step_task)
-    with pytest.raises(ValueError, match='Assessment sources changed'):
+    with pytest.raises(ValueError, match='Accepted scientific task seal changed'):
         c.load_validated_input_facts(root, work4, bad_step, base=base, policy=policy, head=head)
 
     bad_origin = copy.deepcopy(a4)
@@ -1502,7 +1499,7 @@ def test_frozen_task_recovery_negative_controls_still_fail_closed(tmp_path, monk
     bad_origin_task['assessment_handoff']['reassessment']['previous_a']['original'] = (
         'inputs/history/nodes/foreign-instance/002/science.json')
     c.write(task4_path, bad_origin_task)
-    with pytest.raises(ValueError, match='Assessment sources changed'):
+    with pytest.raises(ValueError, match='Accepted scientific task seal changed'):
         c.load_validated_input_facts(root, work4, bad_origin, base=base, policy=policy, head=head)
 
     bad_role = copy.deepcopy(a4)
@@ -1513,7 +1510,7 @@ def test_frozen_task_recovery_negative_controls_still_fail_closed(tmp_path, monk
     bad_role_task['assessment_handoff']['reassessment']['previous_a']['step'] = 1
     bad_role_task['assessment_handoff']['reassessment']['previous_a']['original'] = w1_original
     c.write(task4_path, bad_role_task)
-    with pytest.raises(ValueError, match='Assessment sources changed'):
+    with pytest.raises(ValueError, match='Accepted scientific task seal changed'):
         c.load_validated_input_facts(root, work4, bad_role, base=base, policy=policy, head=head)
 
     bad_parent = copy.deepcopy(a4)
@@ -1521,7 +1518,7 @@ def test_frozen_task_recovery_negative_controls_still_fail_closed(tmp_path, monk
     bad_parent['direct_refs'] = [dict(path='inputs/parents/099/conclusion.json', size_bytes=1)]
     bad_parent_task['parents'][0]['conclusion'] = 'inputs/parents/099/conclusion.json'
     c.write(task4_path, bad_parent_task)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match='Accepted scientific task seal changed'):
         c.load_validated_input_facts(root, work4, bad_parent, base=base, policy=policy, head=head)
 
     c.write(task4_path, orig_task4)

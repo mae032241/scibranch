@@ -3,9 +3,10 @@ from pathlib import Path
 
 import pytest
 
-from scidiscovery.research_loop import contracts as c, experiment_client, protocol
+from scidiscovery.research_loop import accepted_budget, contracts as c, experiment_client, protocol
 from cov_execution import lineage as cov_lineage
 from scidiscovery.research_loop import experiments as e, instance_archive, instance_owner
+from test_fork_source import completed_source
 
 
 def task(root, step=2):
@@ -54,20 +55,24 @@ def test_standalone_commands_keep_no_managed_owner(tmp_path):
         experiment_client.root_for_configuration(config)
 
 
-def test_archive_includes_new_and_frozen_legacy_records_and_leases(tmp_path):
-    _,old=task(tmp_path,step=1)
-    _,new=task(tmp_path,step=2)
-    for config in (old,new):
-        records=Path(config['record_dir']);records.mkdir(parents=True)
+@pytest.mark.parametrize('orphan',['003','f'*64])
+def test_archive_includes_accepted_records_and_leases_and_rejects_orphans(tmp_path,orphan):
+    root=completed_source(tmp_path)
+    head=accepted_budget.read(root)
+    expected={root/'host-runtime/experiment-control'/f'{step:03d}'/'records' for step in (1,2)}
+    for records in expected:
+        records.mkdir(parents=True,exist_ok=True)
         c.write(records/'calls/original/accepted.json',{})
         for name in ('node.lock','tcad-submission-original.lock'):
-            parts=(records/name).relative_to(tmp_path).parts
-            assert instance_archive._excluded(tmp_path,parts)=='managed_records_lease'
-    assert set(instance_archive._managed_roots(tmp_path))=={Path(old['record_dir']),Path(new['record_dir'])}
-    unknown=tmp_path/'host-runtime/experiment-control'/('f'*64)/'records'
+            parts=(records/name).relative_to(root).parts
+            assert instance_archive._excluded(root,parts)=='managed_records_lease'
+    assert set(instance_archive._managed_roots(root,head=head))==expected
+    (root/'jobs/003.json').write_bytes(b'{unaccepted job draft')
+    assert set(instance_archive._managed_roots(root,head=head))==expected
+    unknown=root/'host-runtime/experiment-control'/orphan/'records'
     unknown.mkdir(parents=True)
     with pytest.raises(instance_archive.files.ArchiveError,match='Unknown managed records'):
-        list(instance_archive._managed_roots(tmp_path))
+        list(instance_archive._managed_roots(root,head=head))
 
 
 def test_live_progress_uses_the_exact_job_selected_control_namespace(tmp_path,monkeypatch):

@@ -8,7 +8,7 @@ import pytest
 from execution_fixtures import execution_registry, remote_registry
 
 from scidiscovery.archive_io import ArchiveError
-from scidiscovery.research_loop import contracts as c, fork_service, fork_sources, originals
+from scidiscovery.research_loop import accepted_budget, contracts as c, fork_service, fork_sources, originals
 from test_fork_source import completed_source
 from test_fork_declared_controls import declared_control
 from test_native_execution_inputs import chain
@@ -114,7 +114,7 @@ def test_unknown_owner_is_explicit_gap_and_native_home_is_excluded(tmp_path):
     outcome = root / 'native-evidence/002/native-outcome.json'
     value = c.read(outcome)
     c.write(outcome, dict(value, native_started=True, returncode=None, cleanup='unknown'))
-    reasons = fork_sources._parent_state(root)
+    reasons = fork_sources._parent_state(root, head=accepted_budget.read(root))
     assert any(row['code'] == 'unknown_native_effect' for row in reasons)
     with pytest.raises(ValueError, match='unresolved original effects'):
         fork_sources.copy_source(dict(plan, blocked_reasons=reasons), tmp_path / 'blocked-child')

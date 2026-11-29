@@ -31,7 +31,7 @@ def test_current_task_view_binds_inputs_without_host_paths_and_diagnoses_old_ver
     assert job['task_view_version']==c.TASK_VIEW_VERSION==3
     assert 'worker_view_version' not in job
     assert job['public_root']==c.settings(root)['public_root']
-    assert c._validate_task_view(root,work,job)==task
+    assert c._validate_task_view(root,work,job,view=task)==task
     brief=native._direct_task_brief(job,task)
     prompt,instruction,_=native.render_scientific_request(job,task,{},backend_name='codex',
         instruction_transport='developer')
