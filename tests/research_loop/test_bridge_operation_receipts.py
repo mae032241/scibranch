@@ -1079,3 +1079,1056 @@ def test_recover_metadata_remount_and_existing_replacement_and_sealed_pub_symlin
     pub.symlink_to(tmp_path / 'outside.json')
     with pytest.raises(e.IntegrityError, match='ordinary original'):
         bridge.terminal_caller_error(tmp_path, dict(step=1), server.record)
+
+
+def test_real_cli_fetch_receipt_oserror_recovers_and_preserves_original_error(
+        tmp_path, monkeypatch, execution_registry):
+    from scidiscovery.research_loop import atomic_files
+
+    def run_initial_failure(case_root, *, crash_before_outcome=False):
+        server = _server(case_root, monkeypatch)
+        server.config_path.write_text(json.dumps(server.configuration))
+        monkeypatch.setattr(experiment_client, 'load_client_facts', lambda _: dict(work=server.work))
+        transfers = []
+
+        def transfer(source, target):
+            transfers.append(source)
+            target.write_bytes(b'original')
+            return dict(source=source, path=str(target), size_bytes=8,
+                sha256=hashlib.sha256(b'original').hexdigest())
+
+        adapter = SimpleNamespace(fetch_file=transfer)
+        monkeypatch.setattr(e, 'load', lambda config, **kw: adapter)
+        publish = atomic_files.publish_bytes
+
+        def fail_receipt(path, *a, **kw):
+            if path.parent.name == 'fetches':
+                raise OSError('simulated receipt write failure')
+            return publish(path, *a, **kw)
+
+        args = ['fetch', '--source', '/app/model.py', '--to', 'code/model.py']
+        raw = bridge._encoded(dict(submission_ref='S001', arguments=args))
+        monkeypatch.setattr(atomic_files, 'publish_bytes', fail_receipt)
+
+        class Crash(BaseException):
+            pass
+
+        orig_write = c.write
+        if crash_before_outcome:
+            def crash_outcome(path, value):
+                if Path(path) == server.claims / 'S001/outcome.json':
+                    raise Crash()
+                return orig_write(path, value)
+            monkeypatch.setattr(c, 'write', crash_outcome)
+            with pytest.raises(Crash):
+                bridge._handle(server, raw)
+            monkeypatch.setattr(c, 'write', orig_write)
+        else:
+            bridge._handle(server, raw)
+        monkeypatch.setattr(atomic_files, 'publish_bytes', publish)
+        return server, raw, transfers
+
+    # 1. Sealed real-CLI integrity_error recovers consistently on same-ref retry and explicit resume.
+    server, raw, transfers = run_initial_failure(tmp_path / 'sealed')
+    claim = server.claims / 'S001'
+    first_reply = c.read(server.directory / 'response.json')
+    assert first_reply['code'] == 3 and first_reply['result']['status'] == 'integrity_error'
+    assert (claim / 'response.json').exists() and (claim / 'outcome.json').exists()
+    first_response_bytes = (claim / 'response.json').read_bytes()
+    first_outcome_bytes = (claim / 'outcome.json').read_bytes()
+    assert not (Path(server.configuration['record_dir']) / 'fetches/0001.json').exists()
+    assert (server.work / 'code/model.py').read_bytes() == b'original'
+
+    monkeypatch.setattr(e, 'load', lambda *a, **kw: pytest.fail('Fetch recovery must not re-load adapter'))
+    bridge._handle(server, raw)
+    retry_reply = c.read(server.directory / 'response.json')
+    assert retry_reply['code'] == 0 and retry_reply['result']['status'] == 'fetched'
+    assert retry_reply['result']['path'] == 'code/model.py'
+    assert retry_reply['result']['sha256'] == hashlib.sha256(b'original').hexdigest()
+    assert transfers == ['/app/model.py']
+    assert (Path(server.configuration['record_dir']) / 'fetches/0001.json').exists()
+    assert (claim / 'response.json').read_bytes() == first_response_bytes
+    assert (claim / 'outcome.json').read_bytes() == first_outcome_bytes
+    recovered_outcome = c.read(claim / 'recovered-outcome.json')
+    assert recovered_outcome['code'] == 0 and recovered_outcome['result']['status'] == 'fetched'
+    assert recovered_outcome['original_response'] == e.proof(claim / 'response.json')
+    assert len(recovered_outcome['receipts']) == 1 and recovered_outcome['receipts'][0]['command'] == 'fetch'
+
+    resume_raw = bridge._encoded(dict(submission_ref='S002', arguments=['resume', '--submission-ref', 'S001']))
+    bridge._handle(server, resume_raw)
+    resume_reply = c.read(server.directory / 'response.json')
+    assert resume_reply['code'] == 0 and resume_reply['result'] == retry_reply['result']
+    assert transfers == ['/app/model.py']
+    assert (claim / 'response.json').read_bytes() == first_response_bytes
+    assert (claim / 'outcome.json').read_bytes() == first_outcome_bytes
+    assert c.read(claim / 'recovered-outcome.json') == recovered_outcome
+
+    # 2. Real digest/byte mismatch before recovery still fails closed with integrity_error.
+    server2, raw2, transfers2 = run_initial_failure(tmp_path / 'tampered')
+    claim2 = server2.claims / 'S001'
+    assert c.read(server2.directory / 'response.json')['result']['status'] == 'integrity_error'
+    (server2.work / 'code/model.py').write_bytes(b'tampered')
+    monkeypatch.setattr(e, 'load', lambda *a, **kw: pytest.fail('Tampered fetch must fail closed without re-load'))
+    bridge._handle(server2, raw2)
+    tampered_retry = c.read(server2.directory / 'response.json')
+    assert tampered_retry['code'] == 3 and tampered_retry['result']['status'] == 'integrity_error'
+    bridge._handle(server2, bridge._encoded(dict(submission_ref='S002',
+        arguments=['resume', '--submission-ref', 'S001'])))
+    tampered_resume = c.read(server2.directory / 'response.json')
+    assert tampered_resume['code'] == 3 and tampered_resume['result']['status'] == 'integrity_error'
+    assert not (Path(server2.configuration['record_dir']) / 'fetches/0001.json').exists()
+    assert not (claim2 / 'recovered-outcome.json').exists()
+    assert transfers2 == ['/app/model.py']
+
+    # 3. Crash after writing error response.json before outcome.json preserves error response,
+    #    seals outcome.json matching the original error, records recovered-outcome.json, and recovers.
+    server3, raw3, transfers3 = run_initial_failure(tmp_path / 'crash-window', crash_before_outcome=True)
+    claim3 = server3.claims / 'S001'
+    assert (claim3 / 'response.json').exists() and not (claim3 / 'outcome.json').exists()
+    first_error_bytes = (claim3 / 'response.json').read_bytes()
+    assert json.loads(first_error_bytes)['result']['status'] == 'integrity_error'
+    monkeypatch.setattr(e, 'load', lambda *a, **kw: pytest.fail('Crash-window recovery must not re-load adapter'))
+    bridge._handle(server3, raw3)
+    crash_retry = c.read(server3.directory / 'response.json')
+    assert crash_retry['code'] == 0 and crash_retry['result']['status'] == 'fetched'
+    assert crash_retry['result']['path'] == 'code/model.py'
+    assert (claim3 / 'response.json').read_bytes() == first_error_bytes
+    outcome3 = c.read(claim3 / 'outcome.json')
+    assert outcome3['response'] == e.proof(claim3 / 'response.json')
+    assert outcome3['calls'] == [] and outcome3['receipts'] == []
+    recovered3 = c.read(claim3 / 'recovered-outcome.json')
+    assert recovered3['code'] == 0 and recovered3['result']['status'] == 'fetched'
+    assert recovered3['original_response'] == e.proof(claim3 / 'response.json')
+    assert (Path(server3.configuration['record_dir']) / 'fetches/0001.json').exists()
+    assert transfers3 == ['/app/model.py']
+    bridge._handle(server3, bridge._encoded(dict(submission_ref='S002',
+        arguments=['resume', '--submission-ref', 'S001'])))
+    crash_resume = c.read(server3.directory / 'response.json')
+    assert crash_resume['code'] == 0 and crash_resume['result'] == crash_retry['result']
+
+
+def test_sealed_v1_research_declare_late_seal_ordering_and_cross_attempt_resume(
+        tmp_path, monkeypatch, execution_registry):
+    import time
+    from scidiscovery.research_loop import execution, public_output, worker_research
+    server = _server(tmp_path, monkeypatch)
+    claims = tmp_path / 'worker-submissions'
+    server.claims.rename(claims)
+    server.claims = claims
+    server.configuration['research_strategy_version'] = 3
+    server.configuration['worker_research_goal_id'] = 'goal-test'
+    c.write(server.record / 'experiment-config.json', server.configuration)
+    monkeypatch.setattr(execution, 'record', lambda *args: server.record)
+    monkeypatch.setattr(c, 'settings', lambda *args: {})
+    monkeypatch.setattr(public_output, 'cleaner', lambda *args: lambda value, limit: value[:limit])
+
+    # T1: Unsealed proof_version=1 research-declare commits metadata-publication.json and research/000001.json.
+    claim = claims / 'S001'
+    claim.mkdir()
+    s1_raw = bridge._encoded(dict(submission_ref='S001',
+        arguments=['research-declare', '--declare', 'm1', '--question', 'Why?']))
+    bridge._publish(claim / 'submit.json', s1_raw)
+    binding = dict(step=1, attempt=0, configuration=server.configuration,
+        retained_at_start=False, submission=e.proof(claim / 'submit.json'), proof_version=1)
+    c.write(claim / 'binding.json', binding)
+    original_claim = bridge._operation_claim_binding(binding, e.proof(claim / 'binding.json'), 'S001')
+    previous = worker_research.load(server.configuration, recover=True)
+    current = worker_research.declare(server.configuration, previous,
+        dict(declarations=[dict(action='declare', mechanism_ref='w001.m1', question='Why?')]))
+    result = dict(status='research_declared', accepted=False,
+        research=worker_research.project(current), mechanism_ref='w001.m1')
+    receipt = Path(server.configuration['record_dir']) / 'research/000001.json'
+    with e.metadata_claim(original_claim):
+        assert e._metadata_prepare('research-declare', receipt, current, result)
+        worker_research._publish_head(server.configuration, current, receipt)
+
+    # T2 > T1: Later compile command fails with CallerError.
+    time.sleep(0.02)
+    def rejected(argv):
+        print(json.dumps(e.caller_feedback(e.CallerError('Fix implementation slot'))))
+        return 2
+    monkeypatch.setattr(e, 'main', rejected)
+    bridge._handle(server, bridge._encoded(dict(submission_ref='S002', arguments=['compile'])))
+    assert c.read(server.directory / 'response.json')['result']['status'] == 'caller_error'
+
+    # T3 > T2: Late-seal S001 (proof_version=1 -> receipts=[]), then verify T3 outcome does not outrank S002.
+    time.sleep(0.02)
+    monkeypatch.setattr(e, 'main', lambda *a: pytest.fail('Sealed v1 research-declare must not redispatch'))
+    bridge._handle(server, s1_raw)
+    assert c.read(server.directory / 'response.json')['result']['status'] == 'research_declared'
+    assert c.read(claim / 'outcome.json')['receipts'] == []
+    assert (claim / 'outcome.json').stat().st_mtime_ns > (claims / 'S002/outcome.json').stat().st_mtime_ns
+
+    def forbidden(*a, **kw):
+        raise AssertionError('terminal_caller_error must remain strictly read-only')
+    with monkeypatch.context() as readonly:
+        readonly.setattr(e.instance_owner, 'lease_for_configuration', forbidden)
+        readonly.setattr(c, 'record_writer', forbidden)
+        readonly.setattr(e.Records, 'lease', forbidden)
+        readonly.setattr(c, 'write', forbidden)
+        observed = bridge.terminal_caller_error(tmp_path, dict(step=1), server.record)
+    assert observed == dict(diagnostic='Fix implementation slot', arguments=['compile'])
+
+    # Cross-attempt exp resume on sealed v1 research-declare keeps status='research_declared'.
+    server.client['attempt'] = 1
+    server.configuration['native_attempt']['number'] = 1
+    bridge._handle(server, bridge._encoded(dict(submission_ref='S003',
+        arguments=['resume', '--submission-ref', 'S001'])))
+    resumed = c.read(server.directory / 'response.json')
+    assert resumed['code'] == 0 and resumed['result']['status'] == 'research_declared'
+    assert resumed['result']['mechanism_ref'] == 'w001.m1'
+    assert resumed['result']['recovery']['attempt'] == 0
+    assert resumed['result']['recovery']['current_attempt_match'] is False
+    assert 'handoff' not in resumed['result']
+
+    # Chained resume also retains verified research_declared across attempts.
+    bridge._handle(server, bridge._encoded(dict(submission_ref='S004',
+        arguments=['resume', '--submission-ref', 'S003'])))
+    chained = c.read(server.directory / 'response.json')
+    assert chained['code'] == 0 and chained['result']['status'] == 'research_declared'
+    assert chained['result']['recovery']['attempt'] == 0
+
+    # Deleting the original fails closed with IntegrityError.
+    receipt.unlink()
+    with pytest.raises(e.IntegrityError):
+        bridge._recover_submission(server, ['resume', '--submission-ref', 'S001'])
+
+
+@pytest.mark.parametrize('initial_status', ['unknown', 'integrity_error'])
+def test_sealed_recoverable_fetch_error_preserves_later_caller_error(
+        tmp_path, monkeypatch, execution_registry, initial_status):
+    import time
+    from scidiscovery.research_loop import atomic_files, execution, public_output
+    server = _server(tmp_path, monkeypatch)
+    claims = tmp_path / 'worker-submissions'
+    server.claims.rename(claims)
+    server.claims = claims
+    server.config_path.write_text(json.dumps(server.configuration))
+    c.write(server.record / 'experiment-config.json', server.configuration)
+    monkeypatch.setattr(execution, 'record', lambda *args: server.record)
+    monkeypatch.setattr(c, 'settings', lambda *args: {})
+    monkeypatch.setattr(public_output, 'cleaner', lambda *args: lambda value, limit: value[:limit])
+    monkeypatch.setattr(experiment_client, 'load_client_facts', lambda _: dict(work=server.work))
+
+    def transfer(source, target):
+        target.write_bytes(b'original')
+        return dict(source=source, path=str(target), size_bytes=8,
+            sha256=hashlib.sha256(b'original').hexdigest())
+
+    adapter = SimpleNamespace(fetch_file=transfer)
+    publish = atomic_files.publish_bytes
+
+    def fail_receipt(path, *a, **kw):
+        if path.parent.name == 'fetches':
+            raise OSError('simulated receipt write failure')
+        return publish(path, *a, **kw)
+
+    s1_raw = bridge._encoded(dict(submission_ref='S001',
+        arguments=['fetch', '--source', '/app/model.py', '--to', 'code/model.py']))
+    monkeypatch.setattr(atomic_files, 'publish_bytes', fail_receipt)
+    if initial_status == 'integrity_error':
+        monkeypatch.setattr(e, 'load', lambda config, **kw: adapter)
+        bridge._handle(server, s1_raw)
+    else:
+        def unknown_main(argv):
+            purpose = bridge._request_consumption(argv[2:])
+            try:
+                result = e.fetch_container_file(server.configuration, adapter, purpose.source, purpose.to)
+            except OSError:
+                print(json.dumps(dict(status='unknown')))
+                return 3
+            print(json.dumps(result))
+            return 0
+        monkeypatch.setattr(e, 'main', unknown_main)
+        bridge._handle(server, s1_raw)
+    monkeypatch.setattr(atomic_files, 'publish_bytes', publish)
+    assert c.read(claims / 'S001/response.json')['result']['status'] == initial_status
+    assert (claims / 'S001/outcome.json').exists()
+
+    # T2 > T1: Later compile command fails with CallerError.
+    time.sleep(0.02)
+    def rejected(argv):
+        print(json.dumps(e.caller_feedback(e.CallerError('Correct the selected implementation'))))
+        return 2
+    monkeypatch.setattr(e, 'main', rejected)
+    bridge._handle(server, bridge._encoded(dict(submission_ref='S002', arguments=['compile'])))
+    assert c.read(server.directory / 'response.json')['result']['status'] == 'caller_error'
+
+    # Strictly read-only terminal_caller_error preserves S002 before S001 recovers.
+    def forbidden(*a, **kw):
+        raise AssertionError('terminal_caller_error must remain strictly read-only')
+    with monkeypatch.context() as readonly:
+        readonly.setattr(e.instance_owner, 'lease_for_configuration', forbidden)
+        readonly.setattr(c, 'record_writer', forbidden)
+        readonly.setattr(e.Records, 'lease', forbidden)
+        readonly.setattr(c, 'write', forbidden)
+        before_recovery = bridge.terminal_caller_error(tmp_path, dict(step=1), server.record)
+    assert before_recovery == dict(diagnostic='Correct the selected implementation', arguments=['compile'])
+    assert not (Path(server.configuration['record_dir']) / 'fetches/0001.json').exists()
+    assert not (claims / 'S001/recovered-outcome.json').exists()
+
+    # T3 > T2: Recover S001, then confirm terminal_caller_error still preserves S002.
+    time.sleep(0.02)
+    monkeypatch.setattr(e, 'main', lambda *a: pytest.fail('Fetch recovery must not redispatch'))
+    bridge._handle(server, s1_raw)
+    assert c.read(server.directory / 'response.json')['result']['status'] == 'fetched'
+    assert (claims / 'S001/recovered-outcome.json').exists()
+    assert (claims / 'S001/recovered-outcome.json').stat().st_mtime_ns > (claims / 'S002/outcome.json').stat().st_mtime_ns
+    with monkeypatch.context() as readonly:
+        readonly.setattr(e.instance_owner, 'lease_for_configuration', forbidden)
+        readonly.setattr(c, 'record_writer', forbidden)
+        readonly.setattr(e.Records, 'lease', forbidden)
+        readonly.setattr(c, 'write', forbidden)
+        after_recovery = bridge.terminal_caller_error(tmp_path, dict(step=1), server.record)
+    assert after_recovery == dict(diagnostic='Correct the selected implementation', arguments=['compile'])
+
+    # Symlinked recovered-outcome.json fails closed in terminal_caller_error.
+    (claims / 'S001/recovered-outcome.json').unlink()
+    (claims / 'S001/recovered-outcome.json').symlink_to(tmp_path / 'outside.json')
+    with pytest.raises(e.IntegrityError, match='recovery outcome'):
+        bridge.terminal_caller_error(tmp_path, dict(step=1), server.record)
+
+
+def test_remount_st_dev_change_succeeds_for_acked_metadata_and_receipted_fetch(
+        tmp_path, monkeypatch, execution_registry):
+    # 1. Already-acknowledged metadata-ack.json tolerates st_dev change, rejects inode change.
+    meta_server = _server(tmp_path / 'meta', monkeypatch)
+    bridge._handle(meta_server, bridge._encoded(dict(submission_ref='S001',
+        arguments=['memo', '--kind', 'next', '--text', 'Acknowledged remount'])))
+    assert c.read(meta_server.directory / 'response.json')['code'] == 0
+    claim = meta_server.claims / 'S001'
+    pub = claim / 'metadata-publication.json'
+    ack = claim / 'metadata-ack.json'
+    intent = c.read(pub)
+    intent['original']['file_stat'][0] += 77
+    c.write(pub, intent)
+    ack_value = c.read(ack)
+    ack_value['original']['file_stat'][0] += 77
+    c.write(ack, ack_value)
+    binding = c.read(claim / 'binding.json')
+    original_claim = bridge._operation_claim_binding(binding, e.proof(claim / 'binding.json'), 'S001')
+    for read_only in (True, False):
+        recovered = e.recover_metadata_publication(meta_server.configuration, binding=original_claim,
+            command='memo', allow_repair=False, read_only=read_only)
+        assert recovered is not None and recovered[0]['memo_id'] == 'M001'
+    ack_value['original']['file_stat'][1] += 1
+    c.write(ack, ack_value)
+    with pytest.raises(e.IntegrityError, match='acknowledgement changed'):
+        e.recover_metadata_publication(meta_server.configuration, binding=original_claim,
+            command='memo', allow_repair=False, read_only=True)
+
+    # 2. Already-receipted fetches/0001.json and pre-receipt fetch-ready tolerate st_dev change,
+    #    while inode mismatch still fails closed.
+    fetch_server = _server(tmp_path / 'fetch', monkeypatch)
+    monkeypatch.setattr(experiment_client, 'load_client_facts', lambda _: dict(work=fetch_server.work))
+    fetch_claim = fetch_server.claims / 'S001'
+    fetch_claim.mkdir()
+    binding_path = fetch_claim / 'binding.json'
+    c.write(binding_path, dict(step=1, attempt=0))
+    fetch_binding = dict(step=1, attempt=0, submission_ref='S001', original=e.proof(binding_path))
+
+    def transfer(source, target):
+        target.write_bytes(b'remounted')
+        return dict(source=source, path=str(target), size_bytes=9,
+            sha256=hashlib.sha256(b'remounted').hexdigest())
+
+    adapter = SimpleNamespace(fetch_file=transfer)
+    with e.fetch_claim(fetch_binding):
+        fetched = e.fetch_container_file(fetch_server.configuration, adapter, '/app/remount.py',
+            fetch_server.work / 'code/remount.py')
+    assert fetched['status'] == 'fetched'
+    records = e.Records(fetch_server.configuration)
+    ready_path = e._fetch_ready_path(records, fetch_binding)
+    receipt_path = records.root / 'fetches/0001.json'
+    receipt = c.read(receipt_path)
+    receipt['ready_original']['file_stat'][0] += 77
+    receipt_path.chmod(0o600)
+    receipt_path.write_bytes(e.encoded(receipt))
+    receipt_path.chmod(0o400)
+    for read_only in (True, False):
+        recovered = e.recover_container_fetch(fetch_server.configuration, '/app/remount.py', 'code/remount.py',
+            binding=fetch_binding, allow_publish=False, read_only=read_only)
+        assert recovered is not None and recovered[0]['status'] == 'fetched' and recovered[1] == receipt_path
+    receipt['ready_original']['file_stat'][1] += 1
+    receipt_path.chmod(0o600)
+    receipt_path.write_bytes(e.encoded(receipt))
+    receipt_path.chmod(0o400)
+    for read_only in (True, False):
+        with pytest.raises(e.IntegrityError, match='prepared original'):
+            e.recover_container_fetch(fetch_server.configuration, '/app/remount.py', 'code/remount.py',
+                binding=fetch_binding, allow_publish=False, read_only=read_only)
+
+    # Pre-receipt remount (st_dev change in fetch-ready/<hash>.json before fetches/0001.json exists).
+    receipt_path.unlink()
+    ready = c.read(ready_path)
+    ready['file_stat'][0] += 77
+    ready_path.chmod(0o600)
+    ready_path.write_bytes(e.encoded(ready))
+    ready_path.chmod(0o400)
+    ro = e.recover_container_fetch(fetch_server.configuration, '/app/remount.py', 'code/remount.py',
+        binding=fetch_binding, allow_publish=False, read_only=True)
+    assert ro is not None and ro[0]['status'] == 'fetched' and ro[1] == ready_path
+    rw = e.recover_container_fetch(fetch_server.configuration, '/app/remount.py', 'code/remount.py',
+        binding=fetch_binding, allow_publish=False, read_only=False)
+    assert rw is not None and rw[0]['status'] == 'fetched' and rw[1] == receipt_path
+
+
+def test_read_only_fetch_oserror_returns_none_and_corrupt_receipt_raises_integrity_error(
+        tmp_path, monkeypatch, execution_registry):
+    import os
+    from scidiscovery.research_loop import atomic_files, execution
+
+    def setup_unsealed_fetch(case_root, relative_to, *, link_destination=False):
+        server = _server(case_root, monkeypatch)
+        claims = case_root / 'worker-submissions'
+        server.claims.rename(claims)
+        server.claims = claims
+        c.write(server.record / 'experiment-config.json', server.configuration)
+        monkeypatch.setattr(execution, 'record', lambda *args: server.record)
+        monkeypatch.setattr(experiment_client, 'load_client_facts', lambda _: dict(work=server.work))
+        work = server.work
+        (work / 'code').mkdir(parents=True, exist_ok=True)
+        (work / 'work').mkdir(parents=True, exist_ok=True)
+        claim = claims / 'S001'
+        claim.mkdir()
+        request = dict(submission_ref='S001', arguments=['fetch', '--source', '/app/a.py', '--to', relative_to])
+        bridge._publish(claim / 'submit.json', bridge._encoded(request))
+        binding = dict(step=1, attempt=0, configuration=server.configuration,
+            retained_at_start=False, submission=e.proof(claim / 'submit.json'), proof_version=2)
+        c.write(claim / 'binding.json', binding)
+        original_claim = bridge._operation_claim_binding(binding, e.proof(claim / 'binding.json'), 'S001')
+        staged_dir = work / 'work/.scid-fetch-case'
+        staged_dir.mkdir(parents=True)
+        staged = staged_dir / 'file'
+        staged.write_bytes(b'from s001')
+        destination = work / relative_to
+        if link_destination:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            os.link(staged, destination, follow_symlinks=False)
+        ready_path = e._fetch_ready_path(e.Records(server.configuration), original_claim)
+        ready = dict(version=1, scope=server.configuration['scope'], claim=original_claim,
+            staged_path=str(staged), source='/app/a.py', path=str(destination), size_bytes=9,
+            sha256=hashlib.sha256(b'from s001').hexdigest(), file_stat=e.proof(staged)['file_stat'])
+        atomic_files.publish_bytes(ready_path, e.encoded(ready), mode=0o400)
+        return server, original_claim, destination
+
+    # 1. NotADirectoryError: parent directory replaced by an ordinary file returns None cleanly.
+    case1 = tmp_path / 'notdir'
+    server1, claim1, _ = setup_unsealed_fetch(case1, 'code/sub/a.py')
+    (server1.work / 'code/sub').write_text('ordinary file instead of directory')
+    assert e.recover_container_fetch(server1.configuration, '/app/a.py', 'code/sub/a.py',
+        binding=claim1, allow_publish=False, read_only=True) is None
+    assert bridge.terminal_caller_error(case1, dict(step=1), server1.record) is None
+
+    # 2. PermissionError: chmod 000 on linked destination file returns None cleanly (restore mode in finally).
+    case2 = tmp_path / 'perm'
+    server2, claim2, destination2 = setup_unsealed_fetch(case2, 'code/a.py', link_destination=True)
+    destination2.chmod(0o000)
+    try:
+        if os.geteuid() != 0:
+            assert e.recover_container_fetch(server2.configuration, '/app/a.py', 'code/a.py',
+                binding=claim2, allow_publish=False, read_only=True) is None
+            assert bridge.terminal_caller_error(case2, dict(step=1), server2.record) is None
+    finally:
+        destination2.chmod(0o600)
+
+    # 3. Corrupt fetches/0001.json (invalid JSON and "ready_original": null) fails closed with IntegrityError.
+    case3 = tmp_path / 'corrupt'
+    server3, claim3, destination3 = setup_unsealed_fetch(case3, 'code/a.py', link_destination=True)
+    fetches = Path(server3.configuration['record_dir']) / 'fetches'
+    fetches.mkdir(parents=True)
+    receipt = fetches / '0001.json'
+    receipt.write_bytes(b'{not valid json')
+    with pytest.raises(e.IntegrityError, match='unreadable'):
+        e.recover_container_fetch(server3.configuration, '/app/a.py', 'code/a.py',
+            binding=claim3, allow_publish=False, read_only=True)
+    with pytest.raises(e.IntegrityError, match='unreadable'):
+        bridge.terminal_caller_error(case3, dict(step=1), server3.record)
+
+    c.write(receipt, dict(version=2, sequence=1, scope=server3.configuration['scope'],
+        source='/app/a.py', path=str(destination3), size_bytes=9,
+        sha256=hashlib.sha256(b'from s001').hexdigest(), ready_original=None))
+    with pytest.raises(e.IntegrityError):
+        e.recover_container_fetch(server3.configuration, '/app/a.py', 'code/a.py',
+            binding=claim3, allow_publish=False, read_only=True)
+    with pytest.raises(e.IntegrityError):
+        bridge.terminal_caller_error(case3, dict(step=1), server3.record)
+
+
+def test_terminal_caller_error_uses_monotonic_submission_seq_despite_future_mtime(
+        tmp_path, monkeypatch, execution_registry):
+    import os
+    import time
+    from scidiscovery.research_loop import execution, public_output
+    server = _server(tmp_path, monkeypatch)
+    claims = tmp_path / 'worker-submissions'
+    server.claims.rename(claims)
+    server.claims = claims
+    c.write(server.record / 'experiment-config.json', server.configuration)
+    monkeypatch.setattr(execution, 'record', lambda *args: server.record)
+    monkeypatch.setattr(c, 'settings', lambda *args: {})
+    monkeypatch.setattr(public_output, 'cleaner', lambda *args: lambda value, limit: value[:limit])
+
+    bridge._handle(server, bridge._encoded(dict(submission_ref='S001',
+        arguments=['memo', '--kind', 'next', '--text', 'Earlier memo'])))
+    assert c.read(server.directory / 'response.json')['code'] == 0
+    assert c.read(claims / 'S001/binding.json')['submission_seq'] == 1
+
+    def rejected(argv):
+        print(json.dumps(e.caller_feedback(e.CallerError('Fix compilation inputs'))))
+        return 2
+
+    monkeypatch.setattr(e, 'main', rejected)
+    bridge._handle(server, bridge._encoded(dict(submission_ref='S002', arguments=['compile'])))
+    assert c.read(server.directory / 'response.json')['result']['status'] == 'caller_error'
+    assert c.read(claims / 'S002/binding.json')['submission_seq'] == 2
+
+    # Push S001's binding.json, metadata-publication.json and outcome.json mtimes far into the future.
+    future = time.time_ns() + 10_000_000_000
+    s1_binding = claims / 'S001/binding.json'
+    s1_outcome = claims / 'S001/outcome.json'
+    s1_pub = claims / 'S001/metadata-publication.json'
+    os.utime(s1_binding, ns=(future, future))
+    outcome = c.read(s1_outcome)
+    outcome['submission'] = e.proof(s1_binding)
+    c.write(s1_outcome, outcome)
+    os.utime(s1_outcome, ns=(future, future))
+    os.utime(s1_pub, ns=(future, future))
+    s2_mtime = (claims / 'S002/outcome.json').stat().st_mtime_ns
+    assert s1_binding.stat().st_mtime_ns > s2_mtime
+    assert s1_outcome.stat().st_mtime_ns > s2_mtime
+    assert s1_pub.stat().st_mtime_ns > s2_mtime
+
+    assert bridge.terminal_caller_error(tmp_path, dict(step=1), server.record) == dict(
+        diagnostic='Fix compilation inputs', arguments=['compile'])
+
+    # Re-initializing the sequence state on a restarted bridge continues monotonically from existing claims.
+    del server._submission_seq_state
+    monkeypatch.setattr(e, 'main', lambda argv: (print(json.dumps(dict(status='described'))), 0)[1])
+    bridge._handle(server, bridge._encoded(dict(submission_ref='S003', arguments=['describe'])))
+    assert c.read(claims / 'S003/binding.json')['submission_seq'] == 3
+    assert bridge.terminal_caller_error(tmp_path, dict(step=1), server.record) == dict(
+        diagnostic='Fix compilation inputs', arguments=['compile'])
+
+
+def test_duplicate_and_invalid_submission_seq_raises_integrity_error(
+        tmp_path, monkeypatch, execution_registry):
+    from scidiscovery.research_loop import execution, public_output
+    server = _server(tmp_path, monkeypatch)
+    claims = tmp_path / 'worker-submissions'
+    server.claims.rename(claims)
+    server.claims = claims
+    c.write(server.record / 'experiment-config.json', server.configuration)
+    monkeypatch.setattr(execution, 'record', lambda *args: server.record)
+    monkeypatch.setattr(c, 'settings', lambda *args: {})
+    monkeypatch.setattr(public_output, 'cleaner', lambda *args: lambda value, limit: value[:limit])
+
+    bridge._handle(server, bridge._encoded(dict(submission_ref='S001',
+        arguments=['memo', '--kind', 'next', '--text', 'First claim'])))
+    monkeypatch.setattr(e, 'main',
+        lambda argv: (print(json.dumps(e.caller_feedback(e.CallerError('Fix implementation')))), 2)[1])
+    bridge._handle(server, bridge._encoded(dict(submission_ref='S002', arguments=['compile'])))
+    assert c.read(claims / 'S001/binding.json')['submission_seq'] == 1
+    assert c.read(claims / 'S002/binding.json')['submission_seq'] == 2
+
+    def rewrite_seq(seq_value):
+        binding_path = claims / 'S002/binding.json'
+        outcome_path = claims / 'S002/outcome.json'
+        binding = c.read(binding_path)
+        binding['submission_seq'] = seq_value
+        c.write(binding_path, binding)
+        outcome = c.read(outcome_path)
+        outcome['submission'] = e.proof(binding_path)
+        c.write(outcome_path, outcome)
+
+    rewrite_seq(1)
+    with pytest.raises(e.IntegrityError, match='Submission sequence identity collided'):
+        bridge.terminal_caller_error(tmp_path, dict(step=1), server.record)
+
+    for invalid in (0, -1, True, '1'):
+        rewrite_seq(invalid)
+        with pytest.raises(e.IntegrityError, match='binding changed'):
+            bridge.terminal_caller_error(tmp_path, dict(step=1), server.record)
+
+
+def test_real_local_register_recovery_survives_subsequent_collect_without_stubbing_response_calls(
+        tmp_path, monkeypatch, execution_registry):
+    real_response_calls = bridge._response_calls
+    server = _server(tmp_path, monkeypatch)
+    monkeypatch.setattr(bridge, '_response_calls', real_response_calls)
+    server.launch = lambda config, accepted, command, cwd: (command, cwd, None)
+    original = {key: value for key, value in server.configuration.items() if key != 'execution_interface'}
+    server.configuration.update(e.freeze(original, 'local_execution:command', path=server.config_path))
+    server.config_path.write_text(json.dumps(server.configuration))
+    script = server.work / 'code/train.py'
+    script.write_text(
+        "from pathlib import Path\nimport json\nd=Path('artifacts'); d.mkdir(exist_ok=True)\n"
+        "(d/'result.json').write_text(json.dumps(dict(version=1, outputs=[], metrics=[dict(name='loss',value=0.25)])))\n"
+        "(d/'model.bin').write_bytes(b'model')\n")
+
+    # 1. Run a real completed Local call without writing execution-observation.json yet.
+    with monkeypatch.context() as no_obs:
+        no_obs.setattr(e, 'record_observation', lambda *a, **kw: None)
+        bridge._handle(server, bridge._encoded(dict(submission_ref='S001', arguments=[
+            'run', '--experiment-dir', 'code', '--script', 'code/train.py',
+            '--declare', 'base', '--question', 'Check measured model',
+            '--retain', 'artifacts/model.bin'])))
+    run_reply = c.read(server.directory / 'response.json')
+    assert run_reply['code'] == 0, run_reply
+    assert run_reply['result']['status'] == 'known_success'
+    call_id = run_reply['result']['call_id']
+    call_dir = Path(server.configuration['record_dir']) / 'calls' / call_id
+    assert (call_dir / 'completed.json').exists()
+    assert not (call_dir / 'execution-observation.json').exists()
+
+    # 2. First register commits registrations/0001.json then fails with OSError on receipt ack -> integrity_error.
+    reg_args = ['register', '--call-id', call_id, '--artifact', 'artifacts/model.bin']
+    reg_raw = bridge._encoded(dict(submission_ref='S002', arguments=reg_args))
+    orig_write = c.write
+
+    def fail_ack(path, value):
+        if Path(path).name == 'metadata-ack.json':
+            raise OSError('simulated registration receipt ack failure')
+        return orig_write(path, value)
+
+    monkeypatch.setattr(c, 'write', fail_ack)
+    bridge._handle(server, reg_raw)
+    monkeypatch.setattr(c, 'write', orig_write)
+    first_reg = c.read(server.directory / 'response.json')
+    assert first_reg['code'] == 3 and first_reg['result']['status'] == 'integrity_error'
+    reg_path = call_dir / 'registrations/0001.json'
+    assert reg_path.exists()
+    assert (server.claims / 'S002/outcome.json').exists()
+
+    # 3. Retry same-ref recovers 'registered' and records recovered-outcome.json with calls[0]['observation'] is None.
+    monkeypatch.setattr(e, 'publish_registration',
+        lambda *a, **kw: pytest.fail('register retry must recover without re-execution'))
+    bridge._handle(server, reg_raw)
+    recovered_reply = c.read(server.directory / 'response.json')
+    assert recovered_reply['code'] == 0 and recovered_reply['result']['status'] == 'registered'
+    assert recovered_reply['result']['call_id'] == call_id
+    recovered_outcome = c.read(server.claims / 'S002/recovered-outcome.json')
+    assert len(recovered_outcome['calls']) == 1
+    assert recovered_outcome['calls'][0]['call_id'] == call_id
+    assert recovered_outcome['calls'][0]['observation'] is None
+    assert len(recovered_outcome['receipts']) == 1 and recovered_outcome['receipts'][0]['command'] == 'register'
+
+    # 4. Real exp collect writes execution-observation.json.
+    bridge._handle(server, bridge._encoded(dict(submission_ref='S003',
+        arguments=['collect', '--call-id', call_id])))
+    collect_reply = c.read(server.directory / 'response.json')
+    assert collect_reply['code'] == 0, collect_reply
+    assert collect_reply['result']['status'] == 'collected'
+    assert (call_dir / 'execution-observation.json').exists()
+
+    # 5. Subsequent same-ref retry AND exp resume --submission-ref BOTH return 'registered' cleanly.
+    bridge._handle(server, reg_raw)
+    retry_after_collect = c.read(server.directory / 'response.json')
+    assert retry_after_collect['code'] == 0 and retry_after_collect['result']['status'] == 'registered'
+    assert retry_after_collect['result']['call_id'] == call_id
+    assert c.read(server.claims / 'S002/recovered-outcome.json') == recovered_outcome
+
+    bridge._handle(server, bridge._encoded(dict(submission_ref='S004',
+        arguments=['resume', '--submission-ref', 'S002'])))
+    resume_after_collect = c.read(server.directory / 'response.json')
+    assert resume_after_collect['code'] == 0 and resume_after_collect['result']['status'] == 'registered'
+    assert resume_after_collect['result']['call_id'] == call_id
+    assert bridge._recover_submission(server, ['resume', '--submission-ref', 'S002'])['result']['status'] == 'registered'
+
+    # 6. Tampering registrations/0001.json still fails closed with IntegrityError.
+    tampered = c.read(reg_path)
+    tampered['declaration']['label'] = 'tampered'
+    reg_path.unlink()
+    c.write(reg_path, tampered)
+    reg_path.chmod(0o400)
+    with pytest.raises(e.IntegrityError):
+        bridge._recover_submission(server, ['resume', '--submission-ref', 'S002'])
+    bridge._handle(server, reg_raw)
+    assert c.read(server.directory / 'response.json')['result']['status'] == 'integrity_error'
+
+
+def test_terminal_caller_error_rejects_tampered_and_orphaned_recovered_outcome(
+        tmp_path, monkeypatch, execution_registry):
+    import time
+    from scidiscovery.research_loop import atomic_files, execution, public_output
+
+    def setup_server(case_root, mp):
+        server = _server(case_root, mp)
+        claims = case_root / 'worker-submissions'
+        server.claims.rename(claims)
+        server.claims = claims
+        server.config_path.write_text(json.dumps(server.configuration))
+        c.write(server.record / 'experiment-config.json', server.configuration)
+        mp.setattr(execution, 'record', lambda *args: server.record)
+        mp.setattr(c, 'settings', lambda *args: {})
+        mp.setattr(public_output, 'cleaner', lambda *args: lambda value, limit: value[:limit])
+        mp.setattr(experiment_client, 'load_client_facts', lambda _: dict(work=server.work))
+        return server, claims
+
+    # 1. Recovered fetch followed by compile CallerError: verify tamper cases in recovered-outcome.json
+    #    and deleting fetches/0001.json after recovery all raise IntegrityError.
+    with monkeypatch.context() as mp:
+        case1 = tmp_path / 'tampered'
+        server, claims = setup_server(case1, mp)
+
+        def transfer(source, target):
+            target.write_bytes(b'original')
+            return dict(source=source, path=str(target), size_bytes=8,
+                sha256=hashlib.sha256(b'original').hexdigest())
+
+        adapter = SimpleNamespace(fetch_file=transfer)
+        mp.setattr(e, 'load', lambda config, **kw: adapter)
+        publish = atomic_files.publish_bytes
+
+        def fail_receipt(path, *a, **kw):
+            if path.parent.name == 'fetches':
+                raise OSError('simulated receipt write failure')
+            return publish(path, *a, **kw)
+
+        s1_raw = bridge._encoded(dict(submission_ref='S001',
+            arguments=['fetch', '--source', '/app/model.py', '--to', 'code/model.py']))
+        mp.setattr(atomic_files, 'publish_bytes', fail_receipt)
+        bridge._handle(server, s1_raw)
+        mp.setattr(atomic_files, 'publish_bytes', publish)
+        assert c.read(claims / 'S001/response.json')['result']['status'] == 'integrity_error'
+
+        time.sleep(0.02)
+        mp.setattr(e, 'main',
+            lambda argv: (print(json.dumps(e.caller_feedback(e.CallerError('Fix compile')))), 2)[1])
+        bridge._handle(server, bridge._encoded(dict(submission_ref='S002', arguments=['compile'])))
+        mp.setattr(e, 'main', lambda *a: pytest.fail('Fetch recovery must not redispatch'))
+        bridge._handle(server, s1_raw)
+        assert c.read(server.directory / 'response.json')['result']['status'] == 'fetched'
+        rec_path = claims / 'S001/recovered-outcome.json'
+        orig_rec = c.read(rec_path)
+        assert bridge.terminal_caller_error(case1, dict(step=1), server.record) == dict(
+            diagnostic='Fix compile', arguments=['compile'])
+
+        decoy = case1 / 'decoy.json'
+        decoy.write_text('{"decoy": true}')
+        tamper_variants = [
+            dict(orig_rec, result=dict(orig_rec['result'], path='code/other.py')),
+            dict(orig_rec, receipts=[]),
+            dict(orig_rec, receipts=[dict(command='fetch', original=e.proof(decoy))]),
+            dict(orig_rec, receipt_version=1),
+            dict(orig_rec, receipt_version=2),
+            dict(orig_rec, receipt_version=True),
+            dict(orig_rec, receipt_version=99),
+        ]
+        for mutated in tamper_variants:
+            c.write(rec_path, mutated)
+            with pytest.raises(e.IntegrityError):
+                bridge.terminal_caller_error(case1, dict(step=1), server.record)
+        c.write(rec_path, orig_rec)
+        assert bridge.terminal_caller_error(case1, dict(step=1), server.record) == dict(
+            diagnostic='Fix compile', arguments=['compile'])
+
+        # Deleting fetches/0001.json after recovery raises IntegrityError.
+        (Path(server.configuration['record_dir']) / 'fetches/0001.json').unlink()
+        with pytest.raises(e.IntegrityError):
+            bridge.terminal_caller_error(case1, dict(step=1), server.record)
+
+    # 2. Orphaned recovered-outcome.json on an ordinary claim or an incomplete claim raises IntegrityError.
+    with monkeypatch.context() as mp:
+        case2 = tmp_path / 'orphan'
+        server2, claims2 = setup_server(case2, mp)
+        bridge._handle(server2, bridge._encoded(dict(submission_ref='S001',
+            arguments=['memo', '--kind', 'next', '--text', 'Ordinary memo'])))
+        assert c.read(server2.directory / 'response.json')['code'] == 0
+        orphan_payload = dict(
+            submission=e.proof(claims2 / 'S001/binding.json'),
+            original_response=e.proof(claims2 / 'S001/response.json'),
+            code=0, result=c.read(claims2 / 'S001/response.json')['result'], calls=[], receipts=[])
+        c.write(claims2 / 'S001/recovered-outcome.json', orphan_payload)
+        with pytest.raises(e.IntegrityError, match='recovery outcome'):
+            bridge.terminal_caller_error(case2, dict(step=1), server2.record)
+        (claims2 / 'S001/recovered-outcome.json').unlink()
+
+        # Incomplete claim (missing outcome.json and response.json) with orphaned recovered-outcome.json.
+        incomplete_claim = claims2 / 'S002'
+        incomplete_claim.mkdir()
+        inc_req = dict(submission_ref='S002', arguments=['memo', '--kind', 'next', '--text', 'Incomplete'])
+        bridge._publish(incomplete_claim / 'submit.json', bridge._encoded(inc_req))
+        c.write(incomplete_claim / 'binding.json', dict(step=1, attempt=0, configuration=server2.configuration,
+            retained_at_start=False, submission=e.proof(incomplete_claim / 'submit.json'), proof_version=2,
+            submission_seq=2))
+        c.write(incomplete_claim / 'recovered-outcome.json', dict(orphan_payload))
+        with pytest.raises(e.IntegrityError, match='recovery outcome'):
+            bridge.terminal_caller_error(case2, dict(step=1), server2.record)
+
+
+def test_cross_attempt_handle_retained_does_not_mutate_prior_attempt_claim(
+        tmp_path, monkeypatch, execution_registry):
+    from scidiscovery.research_loop import atomic_files
+
+    class Crash(BaseException):
+        pass
+
+    # 1. Missing both response.json and outcome.json on Attempt 0's memo claim.
+    with monkeypatch.context() as mp:
+        server = _server(tmp_path / 'memo', mp)
+        raw = bridge._encoded(dict(submission_ref='S001',
+            arguments=['memo', '--kind', 'next', '--text', 'Cross-attempt immutability']))
+        orig_publish = bridge._publish
+
+        def crash_response(path, data):
+            if Path(path) == server.claims / 'S001/response.json':
+                raise Crash()
+            return orig_publish(path, data)
+
+        mp.setattr(bridge, '_publish', crash_response)
+        with pytest.raises(Crash):
+            bridge._handle(server, raw)
+        mp.setattr(bridge, '_publish', orig_publish)
+        claim = server.claims / 'S001'
+        assert not (claim / 'response.json').exists() and not (claim / 'outcome.json').exists()
+        before_files = {p.name: p.read_bytes() for p in claim.iterdir()}
+
+        server.client['attempt'] = 1
+        server.configuration['native_attempt']['number'] = 1
+        mp.setattr(e, 'main', lambda *a: pytest.fail('Cross-attempt retained retry must not redispatch'))
+        bridge._handle(server, raw, retained=True)
+        reply = c.read(server.directory / 'response.json')
+        assert reply['code'] == 0 and reply['result']['status'] == 'memo_recorded'
+        assert reply['result']['memo_id'] == 'M001'
+        assert reply['result']['recovery']['attempt'] == 0
+        assert reply['result']['recovery']['current_attempt_match'] is False
+        assert not (claim / 'response.json').exists()
+        assert not (claim / 'outcome.json').exists()
+        assert {p.name: p.read_bytes() for p in claim.iterdir()} == before_files
+
+    # 2. Existing integrity_error response.json without outcome.json on Attempt 0's fetch claim.
+    with monkeypatch.context() as mp:
+        server2 = _server(tmp_path / 'fetch', mp)
+        server2.config_path.write_text(json.dumps(server2.configuration))
+        mp.setattr(experiment_client, 'load_client_facts', lambda _: dict(work=server2.work))
+
+        def transfer(source, target):
+            target.write_bytes(b'original')
+            return dict(source=source, path=str(target), size_bytes=8,
+                sha256=hashlib.sha256(b'original').hexdigest())
+
+        adapter = SimpleNamespace(fetch_file=transfer)
+        mp.setattr(e, 'load', lambda config, **kw: adapter)
+        publish = atomic_files.publish_bytes
+
+        def fail_receipt(path, *a, **kw):
+            if path.parent.name == 'fetches':
+                raise OSError('simulated receipt write failure')
+            return publish(path, *a, **kw)
+
+        orig_write = c.write
+
+        def crash_outcome(path, value):
+            if Path(path) == server2.claims / 'S001/outcome.json':
+                raise Crash()
+            return orig_write(path, value)
+
+        raw2 = bridge._encoded(dict(submission_ref='S001',
+            arguments=['fetch', '--source', '/app/model.py', '--to', 'code/model.py']))
+        mp.setattr(atomic_files, 'publish_bytes', fail_receipt)
+        mp.setattr(c, 'write', crash_outcome)
+        with pytest.raises(Crash):
+            bridge._handle(server2, raw2)
+        mp.setattr(c, 'write', orig_write)
+        mp.setattr(atomic_files, 'publish_bytes', publish)
+        claim2 = server2.claims / 'S001'
+        assert (claim2 / 'response.json').exists() and not (claim2 / 'outcome.json').exists()
+        first_error_bytes = (claim2 / 'response.json').read_bytes()
+
+        server2.client['attempt'] = 1
+        server2.configuration['native_attempt']['number'] = 1
+        mp.setattr(e, 'load', lambda *a, **kw: pytest.fail('Cross-attempt fetch must not re-load adapter'))
+        bridge._handle(server2, raw2, retained=True)
+        reply2 = c.read(server2.directory / 'response.json')
+        assert reply2['code'] == 0 and reply2['result']['status'] == 'fetched'
+        assert reply2['result']['recovery']['attempt'] == 0
+        assert reply2['result']['recovery']['current_attempt_match'] is False
+        assert (claim2 / 'response.json').read_bytes() == first_error_bytes
+        assert not (claim2 / 'outcome.json').exists()
+        assert not (claim2 / 'recovered-outcome.json').exists()
+
+
+def test_sealed_v1_research_declare_parity_across_handle_and_recover_submission(
+        tmp_path, monkeypatch, execution_registry):
+    from scidiscovery.research_loop import execution, worker_research
+
+    # 1. Tracked sealed v1 research-declare (metadata-publication.json present):
+    #    deleting research original OR symlinking metadata-publication.json fails in BOTH
+    #    _recover_submission and same-ref _handle (and terminal_caller_error).
+    case1 = tmp_path / 'tracked'
+    server = _server(case1, monkeypatch)
+    claims = case1 / 'worker-submissions'
+    server.claims.rename(claims)
+    server.claims = claims
+    server.configuration['research_strategy_version'] = 3
+    server.configuration['worker_research_goal_id'] = 'goal-test'
+    c.write(server.record / 'experiment-config.json', server.configuration)
+    monkeypatch.setattr(execution, 'record', lambda *args: server.record)
+
+    claim = claims / 'S001'
+    claim.mkdir()
+    s1_raw = bridge._encoded(dict(submission_ref='S001',
+        arguments=['research-declare', '--declare', 'm1', '--question', 'Why?']))
+    bridge._publish(claim / 'submit.json', s1_raw)
+    binding = dict(step=1, attempt=0, configuration=server.configuration,
+        retained_at_start=False, submission=e.proof(claim / 'submit.json'), proof_version=1)
+    c.write(claim / 'binding.json', binding)
+    original_claim = bridge._operation_claim_binding(binding, e.proof(claim / 'binding.json'), 'S001')
+    previous = worker_research.load(server.configuration, recover=True)
+    current = worker_research.declare(server.configuration, previous,
+        dict(declarations=[dict(action='declare', mechanism_ref='w001.m1', question='Why?')]))
+    result = dict(status='research_declared', accepted=False,
+        research=worker_research.project(current), mechanism_ref='w001.m1')
+    receipt = Path(server.configuration['record_dir']) / 'research/000001.json'
+    with e.metadata_claim(original_claim):
+        assert e._metadata_prepare('research-declare', receipt, current, result)
+        worker_research._publish_head(server.configuration, current, receipt)
+
+    monkeypatch.setattr(e, 'main', lambda *a: pytest.fail('v1 research-declare must not redispatch'))
+    bridge._handle(server, s1_raw)
+    assert c.read(server.directory / 'response.json')['result']['status'] == 'research_declared'
+    assert (claim / 'outcome.json').exists() and (claim / 'response.json').exists()
+    assert bridge._recover_submission(server, ['resume', '--submission-ref', 'S001'])['result']['status'] == 'research_declared'
+    bridge._handle(server, s1_raw)
+    assert c.read(server.directory / 'response.json')['result']['status'] == 'research_declared'
+
+    # (a) Symlinking metadata-publication.json fails closed in both exp resume and same-ref _handle.
+    pub_path = claim / 'metadata-publication.json'
+    pub_bytes = pub_path.read_bytes()
+    outside = case1 / 'outside-pub.json'
+    outside.write_bytes(pub_bytes)
+    pub_path.unlink()
+    pub_path.symlink_to(outside)
+    with pytest.raises(e.IntegrityError, match='ordinary original'):
+        bridge._recover_submission(server, ['resume', '--submission-ref', 'S001'])
+    bridge._handle(server, s1_raw)
+    reply_symlink = c.read(server.directory / 'response.json')
+    assert reply_symlink['code'] == 3 and reply_symlink['result']['status'] == 'integrity_error'
+    with pytest.raises(e.IntegrityError, match='ordinary original'):
+        bridge.terminal_caller_error(case1, dict(step=1), server.record)
+
+    # Restore real metadata-publication.json and confirm both paths succeed again.
+    pub_path.unlink()
+    pub_path.write_bytes(pub_bytes)
+    assert bridge._recover_submission(server, ['resume', '--submission-ref', 'S001'])['result']['status'] == 'research_declared'
+    bridge._handle(server, s1_raw)
+    assert c.read(server.directory / 'response.json')['result']['status'] == 'research_declared'
+
+    # (b) Deleting the research original fails closed in both exp resume and same-ref _handle.
+    receipt.unlink()
+    with pytest.raises(e.IntegrityError):
+        bridge._recover_submission(server, ['resume', '--submission-ref', 'S001'])
+    bridge._handle(server, s1_raw)
+    reply_deleted = c.read(server.directory / 'response.json')
+    assert reply_deleted['code'] == 3 and reply_deleted['result']['status'] == 'integrity_error'
+    with pytest.raises(e.IntegrityError):
+        bridge.terminal_caller_error(case1, dict(step=1), server.record)
+
+    # 2. Historical v1 research-declare without metadata-publication.json succeeds in BOTH paths.
+    case2 = tmp_path / 'historical'
+    server2 = _server(case2, monkeypatch)
+    claim2 = server2.claims / 'S001'
+    claim2.mkdir()
+    req2 = dict(submission_ref='S001', arguments=['research-declare', '--declare', 'm1', '--question', 'Why?'])
+    raw2 = bridge._encoded(req2)
+    bridge._publish(claim2 / 'submit.json', raw2)
+    c.write(claim2 / 'binding.json', dict(step=1, attempt=0, configuration=server2.configuration,
+        retained_at_start=False, submission=e.proof(claim2 / 'submit.json'), proof_version=1))
+    resp2 = dict(code=0, result=dict(status='research_declared', mechanism_ref='w001.m1'),
+        submission_ref='S001', request=req2)
+    bridge._publish(claim2 / 'response.json', bridge._encoded(resp2))
+    c.write(claim2 / 'outcome.json', dict(submission=e.proof(claim2 / 'binding.json'),
+        response=e.proof(claim2 / 'response.json'), calls=[], receipts=[]))
+    assert not (claim2 / 'metadata-publication.json').exists()
+    assert bridge._recover_submission(server2, ['resume', '--submission-ref', 'S001'])['result']['status'] == 'research_declared'
+    bridge._handle(server2, raw2)
+    hist_reply = c.read(server2.directory / 'response.json')
+    assert hist_reply['code'] == 0 and hist_reply['result']['status'] == 'research_declared'
+
+
+def test_legacy_without_submission_seq_sealed_recoverable_fetch_preserves_later_caller_error(
+        tmp_path, monkeypatch, execution_registry):
+    import time
+    from scidiscovery.research_loop import atomic_files, execution, public_output
+    server = _server(tmp_path, monkeypatch)
+    claims = tmp_path / 'worker-submissions'
+    server.claims.rename(claims)
+    server.claims = claims
+    server.config_path.write_text(json.dumps(server.configuration))
+    c.write(server.record / 'experiment-config.json', server.configuration)
+    monkeypatch.setattr(execution, 'record', lambda *args: server.record)
+    monkeypatch.setattr(c, 'settings', lambda *args: {})
+    monkeypatch.setattr(public_output, 'cleaner', lambda *args: lambda value, limit: value[:limit])
+    monkeypatch.setattr(experiment_client, 'load_client_facts', lambda _: dict(work=server.work))
+
+    def transfer(source, target):
+        target.write_bytes(b'original')
+        return dict(source=source, path=str(target), size_bytes=8,
+            sha256=hashlib.sha256(b'original').hexdigest())
+
+    adapter = SimpleNamespace(fetch_file=transfer)
+    monkeypatch.setattr(e, 'load', lambda config, **kw: adapter)
+    publish = atomic_files.publish_bytes
+
+    def fail_receipt(path, *a, **kw):
+        if path.parent.name == 'fetches':
+            raise OSError('simulated receipt write failure')
+        return publish(path, *a, **kw)
+
+    # T1: Sealed recoverable fetch without submission_seq.
+    s1_raw = bridge._encoded(dict(submission_ref='S001',
+        arguments=['fetch', '--source', '/app/model.py', '--to', 'code/model.py']))
+    monkeypatch.setattr(atomic_files, 'publish_bytes', fail_receipt)
+    bridge._handle(server, s1_raw)
+    monkeypatch.setattr(atomic_files, 'publish_bytes', publish)
+    assert c.read(claims / 'S001/response.json')['result']['status'] == 'integrity_error'
+
+    s1_binding_path = claims / 'S001/binding.json'
+    s1_binding = c.read(s1_binding_path)
+    old_claim = bridge._operation_claim_binding(s1_binding, e.proof(s1_binding_path), 'S001')
+    old_ready_path = e._fetch_ready_path(e.Records(server.configuration), old_claim)
+    ready = c.read(old_ready_path)
+    s1_binding.pop('submission_seq')
+    c.write(s1_binding_path, s1_binding)
+    s1_outcome = c.read(claims / 'S001/outcome.json')
+    s1_outcome['submission'] = e.proof(s1_binding_path)
+    c.write(claims / 'S001/outcome.json', s1_outcome)
+    new_claim = bridge._operation_claim_binding(s1_binding, e.proof(s1_binding_path), 'S001')
+    new_ready_path = e._fetch_ready_path(e.Records(server.configuration), new_claim)
+    old_ready_path.unlink()
+    ready['claim'] = new_claim
+    atomic_files.publish_bytes(new_ready_path, e.encoded(ready), mode=0o400)
+    assert 'submission_seq' not in c.read(s1_binding_path)
+
+    # T2 > T1: Later compile CallerError without submission_seq.
+    time.sleep(0.02)
+    monkeypatch.setattr(e, 'main',
+        lambda argv: (print(json.dumps(e.caller_feedback(e.CallerError('Fix legacy compile')))), 2)[1])
+    bridge._handle(server, bridge._encoded(dict(submission_ref='S002', arguments=['compile'])))
+    s2_binding_path = claims / 'S002/binding.json'
+    s2_binding = c.read(s2_binding_path)
+    s2_binding.pop('submission_seq')
+    c.write(s2_binding_path, s2_binding)
+    s2_outcome = c.read(claims / 'S002/outcome.json')
+    s2_outcome['submission'] = e.proof(s2_binding_path)
+    c.write(claims / 'S002/outcome.json', s2_outcome)
+    assert 'submission_seq' not in c.read(s2_binding_path)
+    assert max(s1_binding_path.stat().st_mtime_ns, new_ready_path.stat().st_mtime_ns) < (claims / 'S002/outcome.json').stat().st_mtime_ns
+
+    # Before recovery: terminal_caller_error preserves S002 under use_seq=False.
+    assert bridge.terminal_caller_error(tmp_path, dict(step=1), server.record) == dict(
+        diagnostic='Fix legacy compile', arguments=['compile'])
+
+    # T3 > T2: Recover S001 so recovered-outcome.json has a newer mtime than S002/outcome.json.
+    time.sleep(0.02)
+    monkeypatch.setattr(e, 'main', lambda *a: pytest.fail('Legacy fetch recovery must not redispatch'))
+    monkeypatch.setattr(e, 'load', lambda *a, **kw: pytest.fail('Legacy fetch recovery must not re-load adapter'))
+    bridge._handle(server, s1_raw)
+    assert c.read(server.directory / 'response.json')['result']['status'] == 'fetched'
+    assert (claims / 'S001/recovered-outcome.json').exists()
+    assert (claims / 'S001/recovered-outcome.json').stat().st_mtime_ns > (claims / 'S002/outcome.json').stat().st_mtime_ns
+
+    # After recovery: terminal_caller_error still preserves S002 under use_seq=False.
+    assert bridge.terminal_caller_error(tmp_path, dict(step=1), server.record) == dict(
+        diagnostic='Fix legacy compile', arguments=['compile'])

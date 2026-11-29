@@ -473,20 +473,49 @@ def test_inherited_execution_observation_tampering_fails_closed(
 
 def test_inherited_host_proof_without_content_sha256_does_not_bypass_file_stat(tmp_path, monkeypatch):
     from scidiscovery.research_loop import delivery
-    child, _, _, row, candidate_id, receipts = _managed_delivery_copy(
+    child, _, inherited, row, candidate_id, receipts = _managed_delivery_copy(
         tmp_path, monkeypatch, registered=False)
+    freeze = getattr(delivery.freeze_sources, '__wrapped__', delivery.freeze_sources)
+    refs = freeze(child, receipts, candidate_id=candidate_id)
+    assert delivery.validate_sources(child, refs) == refs
     manifest_path = child / originals.MANIFEST
     manifest = c.read(manifest_path)
+    assert manifest['host_proof_digest_version'] == 2
     removed = False
     for entry in manifest['entries']:
         if entry['path'] == row['completed']['snapshot']:
+            assert originals.requires_host_proof_digest(entry)
             assert 'content_sha256' in entry
             entry.pop('content_sha256')
             removed = True
     assert removed
     manifest_path.chmod(0o600)
     c.write(manifest_path, manifest)
-    freeze = getattr(delivery.freeze_sources, '__wrapped__', delivery.freeze_sources)
+    with pytest.raises(ValueError, match='lost its content digest'):
+        originals._snapshot(manifest)
+    with pytest.raises(ValueError, match='lost its content digest'):
+        fork_sources.validate_manifest(child, full=False)
+    with pytest.raises(ValueError, match='lost its content digest'):
+        fork_sources.validate_manifest(child, full=True)
+    with pytest.raises(ValueError, match='lost its content digest'):
+        delivery.validate_sources(child, refs)
+    with pytest.raises(ValueError, match='lost its content digest'):
+        freeze(child, receipts, candidate_id=candidate_id)
+    for bad_digest in (None, '', 'not-a-digest', 'A' * 64, 'a' * 63):
+        bad_manifest = copy.deepcopy(manifest)
+        for entry in bad_manifest['entries']:
+            if entry['path'] == row['completed']['snapshot']:
+                entry['content_sha256'] = bad_digest
+        with pytest.raises(ValueError, match='lost its content digest'):
+            originals._snapshot(bad_manifest)
+        with pytest.raises(ValueError, match='lost its content digest'):
+            fork_sources._validate_manifest(child / originals.FORK_DIRECTORY, bad_manifest, full=False)
+    # Defense-in-depth in delivery: even a snapshotless inherited handle fails closed without a digest.
+    snapshotless = originals.NodeSource(
+        inherited.origin_identity, 1, inherited.original_root, inherited.storage_root,
+        entries=tuple(item for item in manifest['entries'] if item.get('visibility') != 'private_snapshot'),
+        native_record=inherited.native_record, snapshot=None)
+    monkeypatch.setattr(originals, 'node', lambda _root, _step: snapshotless)
     with pytest.raises(ValueError, match='changed before freezing'):
         freeze(child, receipts, candidate_id=candidate_id)
 
@@ -516,3 +545,139 @@ def test_fork_pause_before_first_local_step_seals_returns_inherited_summary(tmp_
     assert result['limitations'] == expected['limitations']
     assert result['scientific_output_path'] == str(execution.raw(child, 1))
     assert 'control_outcome' not in result and 'final_overrun' not in result
+
+
+def test_pre_patch_fork_manifest_without_host_proof_digest_version_delivers_cleanly(tmp_path, monkeypatch):
+    from scidiscovery.research_loop import delivery
+    child, root, _, row, candidate_id, receipts = _managed_delivery_copy(
+        tmp_path, monkeypatch, registered=True)
+    manifest_path = child / originals.MANIFEST
+    manifest = c.read(manifest_path)
+    assert manifest.pop('host_proof_digest_version') == 2
+    stripped = 0
+    for entry in manifest['entries']:
+        if entry.get('visibility') == 'host_proof' and 'content_sha256' in entry:
+            entry.pop('content_sha256')
+            stripped += 1
+    assert stripped >= 3
+    manifest_path.chmod(0o600)
+    c.write(manifest_path, manifest)
+    fork_sources.validate_manifest(child, full=True)
+    for proof in [row['accepted'], row['completed'],
+            *[item['proof'] for item in row.get('candidate_registrations', [])]]:
+        (root / proof['snapshot']).unlink()
+    freeze = getattr(delivery.freeze_sources, '__wrapped__', delivery.freeze_sources)
+    refs = freeze(child, receipts, candidate_id=candidate_id)
+    item = refs['items'][0]
+    assert item['status'] == 'audit_pending'
+    assert item['registration'] is not None
+    assert item['objects']['artifact']['path'] == str(root / row['outputs'][0]['snapshot'])
+    assert delivery.validate_sources(child, refs) == refs
+    for bad_version in (1, 3, True, 2.0, '2', None):
+        bad_manifest = dict(manifest, host_proof_digest_version=bad_version)
+        with pytest.raises(ValueError, match='Fork manifest identity changed'):
+            fork_sources._validate_manifest(child / originals.FORK_DIRECTORY, bad_manifest)
+        with pytest.raises(ValueError, match='Unsupported fork source manifest'):
+            originals._snapshot(bad_manifest)
+
+
+def test_v1_fork_manifest_rejects_mixed_host_proof_content_sha256_presence(tmp_path, monkeypatch):
+    from scidiscovery.research_loop import delivery
+    child, root, _, row, candidate_id, receipts = _managed_delivery_copy(
+        tmp_path, monkeypatch, registered=True)
+    freeze = getattr(delivery.freeze_sources, '__wrapped__', delivery.freeze_sources)
+    refs = freeze(child, receipts, candidate_id=candidate_id)
+    assert delivery.validate_sources(child, refs) == refs
+    manifest_path = child / originals.MANIFEST
+    manifest = c.read(manifest_path)
+    assert manifest.pop('host_proof_digest_version') == 2
+    # All required entries present in a v1 manifest yields requires_host_proof_digests=True.
+    full_v1_snapshot = originals._snapshot(manifest)
+    assert full_v1_snapshot.host_proof_digest_version == 1
+    assert full_v1_snapshot.requires_host_proof_digests is True
+    # Malformed digest on any entry in a v1 manifest fails closed.
+    bad_v1 = copy.deepcopy(manifest)
+    for entry in bad_v1['entries']:
+        if entry['path'] == row['completed']['snapshot']:
+            entry['content_sha256'] = 'not-a-hex-digest'
+    with pytest.raises(ValueError, match='malformed'):
+        originals._snapshot(bad_v1)
+    # Mixed presence in a v1 manifest (one required entry stripped, others keep digests) fails closed.
+    required = [entry for entry in manifest['entries'] if originals.requires_host_proof_digest(entry)]
+    assert len(required) >= 3
+    removed = False
+    for entry in manifest['entries']:
+        if entry['path'] == row['completed']['snapshot']:
+            entry.pop('content_sha256')
+            removed = True
+    assert removed
+    manifest_path.chmod(0o600)
+    c.write(manifest_path, manifest)
+    with pytest.raises(ValueError, match='lost its content digest'):
+        originals._snapshot(manifest)
+    with pytest.raises(ValueError, match='lost its content digest'):
+        fork_sources.validate_manifest(child, full=False)
+    with pytest.raises(ValueError, match='lost its content digest'):
+        fork_sources.validate_manifest(child, full=True)
+    with pytest.raises(ValueError, match='lost its content digest'):
+        delivery.validate_sources(child, refs)
+    with pytest.raises(ValueError, match='lost its content digest'):
+        freeze(child, receipts, candidate_id=candidate_id)
+    # Stripping all required host_proof digests restores pure pre-patch v1 compatibility.
+    for entry in manifest['entries']:
+        if originals.requires_host_proof_digest(entry):
+            entry.pop('content_sha256', None)
+    manifest_path.chmod(0o600)
+    c.write(manifest_path, manifest)
+    pure_v1_snapshot = originals._snapshot(manifest)
+    assert pure_v1_snapshot.host_proof_digest_version == 1
+    assert pure_v1_snapshot.requires_host_proof_digests is False
+    fork_sources.validate_manifest(child, full=False)
+    fork_sources.validate_manifest(child, full=True)
+    for proof in [row['accepted'], row['completed'],
+            *[item['proof'] for item in row.get('candidate_registrations', [])]]:
+        (root / proof['snapshot']).unlink()
+    rebuilt = freeze(child, receipts, candidate_id=candidate_id)
+    assert rebuilt == refs
+    assert delivery.validate_sources(child, rebuilt) == rebuilt
+
+
+def test_originals_manifest_rejects_invalid_host_proof_digest_version_before_caching(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from scidiscovery.research_loop import handoff_state
+    root = completed_source(tmp_path)
+    child = tmp_path / 'child'
+    _copy(root, child)
+    manifest_path = child / originals.MANIFEST
+    valid = c.read(manifest_path)
+    assert valid['host_proof_digest_version'] == 2
+    for bad_version in (1, 3, True, 2.0, '2', None):
+        manifest_path.chmod(0o600)
+        c.write(manifest_path, dict(valid, host_proof_digest_version=bad_version))
+        state = SimpleNamespace(fork_manifest=None, fork_prefix={})
+        monkeypatch.setattr(handoff_state, 'current', lambda _root, _state=state: _state)
+        with pytest.raises(ValueError, match='Unsupported fork source manifest'):
+            originals._manifest(child)
+        assert state.fork_manifest is None
+        assert state.fork_prefix == {}
+    manifest_path.chmod(0o600)
+    c.write(manifest_path, valid)
+    state = SimpleNamespace(fork_manifest=None, fork_prefix={})
+    monkeypatch.setattr(handoff_state, 'current', lambda _root, _state=state: _state)
+    loaded = originals._manifest(child)
+    assert loaded == valid and state.fork_manifest == valid
+
+
+def test_copied_control_rejects_parent_traversal(tmp_path):
+    root = completed_source(tmp_path)
+    child = tmp_path / 'child'
+    _copy(root, child)
+    base = child / originals.FORK_DIRECTORY / 'inherited'
+    assert originals.copied_control(child, child / 'settings.json') is None
+    for bad in (
+        base / '..' / 'manifest.json',
+        base / 'origin' / '..' / 'settings.json',
+        Path('host-runtime/fork/inherited/../manifest.json'),
+    ):
+        with pytest.raises(ValueError, match='parent traversal'):
+            originals.copied_control(child, bad)

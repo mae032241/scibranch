@@ -93,7 +93,7 @@ class DockerExecution:
             raise e.IntegrityError("Prepared code export changed")
         return payload
 
-    def validate_command_options(self, command_options=None):
+    def validate_request(self, *, parent=None, new=False, change=None, command_options=None, frozen_code=False, project=None):
         options = {} if command_options is None else command_options
         if not isinstance(options, dict) or set(options) - {"arguments", "timeout_seconds", "result_declaration"}:
             raise e.CallerError(self._acceptance_options_error)
@@ -111,7 +111,7 @@ class DockerExecution:
         return options
 
     def acceptance_metadata(self, payload, *, parent=None, new=False, change=None, command_options=None):
-        options = self.validate_command_options(command_options)
+        options = self.validate_request(parent=parent, new=new, change=change, command_options=command_options)
         arguments = options.get("arguments", [])
         metadata = dict(parent=dict(status="unknown", candidate_id=None, source="none"),
             change_intent=None, arguments=list(arguments), config_record=self.config,

@@ -118,17 +118,29 @@ class LocalExecution:
         if project is None:
             raise e.CallerError('Local result registration for this code input requires --experiment-dir experiments/<name> as its output runtime.')
 
-    def acceptance_metadata(self,payload,*,parent=None,new=False,change=None,command_options=None,_code_version=None,client_facts=None):
-        options=command_options or {}; arguments=options.get('arguments',[])
-        if (set(options)-{'arguments','experiment_directory','source_script','timeout_seconds','result_declaration'} or not isinstance(arguments,list)
-                or any(not isinstance(item,str) or '\0' in item for item in arguments)):
-            raise ValueError('Local command arguments must be a list of strings without NUL bytes; use -- before script arguments.')
-        if 'timeout_seconds' in options and (type(options['timeout_seconds']) is not int or options['timeout_seconds']<=0):
-            raise ValueError('--timeout-seconds requires a positive integer.')
+    def validate_request(self, *, parent=None, new=False, change=None, command_options=None, frozen_code=False, project=None):
+        options = {} if command_options is None else command_options
+        if not isinstance(options, dict):
+            raise e.CallerError('Local command arguments must be a list of strings without NUL bytes; use -- before script arguments.')
+        arguments = options.get('arguments', [])
+        if (set(options) - {'arguments', 'experiment_directory', 'source_script', 'timeout_seconds', 'result_declaration'}
+                or not isinstance(arguments, list)
+                or any(not isinstance(item, str) or '\0' in item for item in arguments)):
+            raise e.CallerError('Local command arguments must be a list of strings without NUL bytes; use -- before script arguments.')
+        if 'timeout_seconds' in options and (type(options['timeout_seconds']) is not int or options['timeout_seconds'] <= 0):
+            raise e.CallerError('--timeout-seconds requires a positive integer.')
         if 'result_declaration' in options:
-            e.validate_result_declaration(options['result_declaration'])
-            self.check_registration_runtime(options,frozen_code=_code_version is not None,
-                project=((client_facts or {}).get('job') or {}).get('project'))
+            try:
+                e.validate_result_declaration(options['result_declaration'])
+            except ValueError as error:
+                raise e.CallerError(str(error)) from error
+            self.check_registration_runtime(options, frozen_code=frozen_code, project=project)
+        return options
+
+    def acceptance_metadata(self,payload,*,parent=None,new=False,change=None,command_options=None,_code_version=None,client_facts=None):
+        options=self.validate_request(parent=parent,new=new,change=change,command_options=command_options,
+            frozen_code=_code_version is not None,project=((client_facts or {}).get('job') or {}).get('project'))
+        arguments=options.get('arguments',[])
         metadata=dict(parent=dict(status='unknown',candidate_id=None,source='none'),change_intent=None,
             local_observation_version=1,
             command=[*self.config['run_argv'],payload.local_path,*arguments],script_index=len(self.config['run_argv']),cwd=self.config.get('cwd'),

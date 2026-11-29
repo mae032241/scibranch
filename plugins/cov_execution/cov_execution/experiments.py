@@ -79,13 +79,19 @@ class CovExecution(LocalExecution):
         except (OSError,ValueError):pass
         return [], runtime
 
-    def acceptance_metadata(self,payload,*,parent=None,new=False,change=None):
+    def validate_request(self,*,parent=None,new=False,change=None,command_options=None,frozen_code=False,project=None):
+        if command_options is not None:
+            raise e.UnsupportedExecution('Selected executor does not support local command options')
         channel=self.config.get('receipt_channel')
         if self.config.get('worker_view_version')==1 and channel!='public_runner_main':
             raise e.UnsupportedExecution('Retained receipt channel has no qualified scientific execution namespace')
         if channel not in {'public_runner_main','backend_file'}:
             raise e.UnsupportedExecution('Cov execution needs an explicit independent receipt channel; preserved calls remain read-only')
-        selected,binding=cov._parent(self.config,parent,new)
+        return cov._parent(self.config,parent,new)
+
+    def acceptance_metadata(self,payload,*,parent=None,new=False,change=None,preflight=None):
+        selected,binding=preflight if preflight is not None else self.validate_request(parent=parent,new=new,change=change)
+        channel=self.config.get('receipt_channel')
         transport = cov_receipt.profile(self.config['run_argv'],channel)
         metadata = dict(parent=selected,parent_binding=binding,change_intent=change,runs_root=self.config['runs_root'],
             evaluation_key=self.config['evaluation_key'],source_script=payload.local_path,

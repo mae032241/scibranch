@@ -94,6 +94,9 @@ def require_job_format(job):
     for field in ('worker_view_version', 'lineage_projection_version'):
         if type(job.get(field)) is not int or job[field] != 1:
             raise UnsupportedProtocol('Scientific job view')
+    from . import continuation
+    if not continuation.valid_continuity_version(job):
+        raise UnsupportedProtocol('Scientific job continuity version')
     return job
 
 

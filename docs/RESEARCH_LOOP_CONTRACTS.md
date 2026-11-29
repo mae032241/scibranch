@@ -271,17 +271,19 @@ replication itself could change the decision. Reassessment first applies the cri
 to the retained originals, then compares changes
 and already confirmed controls against the original objectives, focusing on
 unresolved material evidence and credible uncovered requirements within the
-review budget. Newly prepared version-4 assessment handoffs
-(`assessment_handoff_version=4`) retain the exact previous delivery assessment as
-`previous_a` across W handoffs and H/A/E consultation returns. A receives the
+review budget. Newly prepared version-5 assessment handoffs
+(`assessment_handoff_version=5`) retain the exact previous delivery assessment as
+`previous_a` across W handoffs, H/A/E consultation returns, and skipped FINAL
+normal-resume gaps. A receives the
 previous delivery assessment's question, criterion and a link to its findings.
 Direct returns can include a short list of changed authored files. Across a
 consultation, candidate correspondence is marked unknown and the file comparison
-is omitted. As in version 3, in
+is omitted. As in versions 3 and 4, in
 multi-round delivery-review chains, A also receives a bounded `prior_assessments`
 trail (up to 6 entries within 2048 serialized bytes, with an explicit omission
-count) linking earlier delivery-review A steps preceding `previous_a`. A traversal cutoff marks the omission count as a lower bound. Earlier
-frozen v1/v2/v3 jobs retain their exact handoff shape. Candidate
+count) linking earlier delivery-review A steps preceding `previous_a`, including
+across skipped FINAL gaps. A traversal cutoff marks the omission count as a lower bound. Earlier
+frozen v1-v4 jobs retain their exact historical handoff shape. Candidate
 metrics require verified identities and comparable evaluation conditions.
 
 Set `policies.delivery_review.rework_enabled = true` to enable the optional rework gate. With the gate enabled, when the remaining research time falls below the larger of 900 seconds and 15% of the total research time by default, the assessor can only deliver an exact candidate or finish. The same limit on available actions applies once the research chain has used its allowance of ordinary research returns (two `resume_research` decisions by default).

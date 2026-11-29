@@ -568,7 +568,7 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
     instruction channel once; the user turn carries only task facts and changes.
     """
     if response_delivery is not None:response_delivery.clear()
-    from . import budget_notice, contracts as c, delivery_review
+    from . import budget_notice, continuation as worker_continuation, contracts as c, delivery_review
     ordinary_w=budget_notice.ordinary_worker(job,intent,author=bool(author),final_return=final_return)
     formal=bool(job.get('formal_review'))
     output_repair=intent.get('output_repair') is not None
@@ -587,9 +587,8 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
     same_schema=(prior is not None and delivery_review.scope(prior)==delivery_review.scope(job)
         and schema_for_job(prior)==schema_for_job(job)
         and ordinary_w and not repairs and response_rules_delivered)
-    first_delivery_correction=(job.get('worker_continuity_version')==2 and job['role']=='W'
-        and delivery_review.scope(job)=='delivery_correction'
-        and (not same_context or continuation))
+    first_delivery_correction=worker_continuation.is_first_delivery_correction(
+        job,same_context=same_context,continuation_active=continuation)
     brief=None if author or same_context else _direct_task_brief(job,task)
     if brief is not None and not repairs and not final_return and isinstance(brief.get('parents'),list):
         brief=dict(brief,parents=[_delivery_return_advice(job,row) for row in brief['parents']])

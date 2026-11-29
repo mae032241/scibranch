@@ -290,3 +290,98 @@ def test_cov_interrupted_transport_preserves_failure_and_reconciles_original(cov
     assert experiments.verify_observation(observed,lambda proof:Path(proof['path']),verify_files=False)=='known_failed'
     assert all((directory/name).read_bytes()==original for name,original in originals.items())
     assert row['completed']['model'] is None and row['completed']['candidate_id'] is None
+
+
+def test_cov_invalid_parent_plan_does_not_commit_deferred_research_revision(tmp_path, execution_registry, capsys):
+    backend = tmp_path / 'backend.py'
+    backend.write_text(BACKEND)
+    runs = tmp_path / 'runs'
+    records = tmp_path / 'work/lineage'
+    config = tmp_path / 'config.json'
+    value = dict(
+        receipt_channel='backend_file',
+        admission=dict(version=1, mode='hard'),
+        contract_version=2,
+        feedback_version=1,
+        record_dir=str(records),
+        runs_root=str(runs),
+        run_argv=[sys.executable, str(backend), '--runs-root', str(runs)],
+        scope=dict(
+            handoff_protocol=CURRENT,
+            step=2,
+            role='W',
+            job_ref=dict(path=str(tmp_path / 'jobs/002.json')),
+            execution_key=dict(path=str(tmp_path / 'jobs/002.json')),
+            mechanism_ref='h001.m1',
+        ),
+        parents=[],
+        evaluation_key='fixture-public-v1',
+        research_strategy_version=3,
+        worker_research_goal_id='goal-cov',
+        worker_research_seed=[],
+    )
+    config.write_text(json.dumps(experiments.freeze(value, 'cov_execution:experiment', path=config)))
+    rc = experiments.main(['--config', str(config), 'research-declare', '--declare', 'base', '--question', 'Initial?'])
+    assert rc == 0
+    declared = json.loads(capsys.readouterr().out)
+    assert declared['status'] == 'research_declared'
+    assert declared['mechanism_ref'] == 'w002.base'
+    assert declared['research']['revision'] == 1
+    research_path = records / 'research.json'
+    before_bytes = research_path.read_bytes()
+    assert json.loads(before_bytes)['revision'] == 1
+    assert not (records / 'research/000002.json').exists()
+
+    script = tmp_path / 'candidate.json'
+    script.write_text(json.dumps(dict(mode='success', bound=cov_lineage.MAX_BYTES)))
+    rc = experiments.main([
+        '--config', str(config),
+        'run',
+        '--revise', 'w002.base',
+        '--question', 'Changed?',
+        '--script', str(script),
+        '--parent-plan', 'absent-candidate',
+    ])
+    assert rc == 2
+    reply = json.loads(capsys.readouterr().out)
+    assert reply['status'] == 'unresolved'
+    assert 'parent_plan_unresolved' in reply['note']
+    assert research_path.read_bytes() == before_bytes
+    assert json.loads(research_path.read_bytes())['revision'] == 1
+    assert not (records / 'research/000002.json').exists()
+    assert sorted(records.glob('calls/*/accepted.json')) == []
+    assert not (runs / 'backend-calls.jsonl').exists()
+
+
+def test_cov_valid_parent_plan_reads_parent_lineage_once(wrapper, monkeypatch, capsys):
+    from scidiscovery.research_loop import worker_execution_bridge as bridge
+    token = bridge._LOCAL_LAUNCH.set(lambda config, accepted, command, cwd: (command, cwd, None))
+    try:
+        rc = experiments.main([
+            '--config', str(wrapper.config),
+            'run', '--script', str(wrapper.script('root-plan')), '--new-plan',
+        ])
+        assert rc == 0
+        parent = json.loads(capsys.readouterr().out)
+        assert parent['status'] == 'known_success' and parent['candidate_id']
+
+        calls = []
+        original_parent = cov_lineage._parent
+
+        def counted_parent(*args, **kwargs):
+            calls.append((args, kwargs))
+            return original_parent(*args, **kwargs)
+
+        monkeypatch.setattr(cov_lineage, '_parent', counted_parent)
+        rc = experiments.main([
+            '--config', str(wrapper.config),
+            'run', '--script', str(wrapper.script('child-plan')),
+            '--parent-plan', parent['candidate_id'],
+        ])
+        assert rc == 0
+        child = json.loads(capsys.readouterr().out)
+        assert child['status'] == 'known_success'
+        assert child['parent']['candidate_id'] == parent['candidate_id']
+        assert len(calls) == 1
+    finally:
+        bridge._LOCAL_LAUNCH.reset(token)

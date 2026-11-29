@@ -1145,10 +1145,7 @@ def copy_source(plan, target_store):
         # Transport changes the inode. Bind copied host control proofs, excluding
         # settings pairs (which carry their own semantic identity check) and
         # native.jsonl (raw native stream, never bound via delivery).
-        path = Path(entry['path'])
-        if (entry['visibility'] == 'host_proof'
-                and entry['path'] not in {'settings.json', 'settings-identity.json'}
-                and path.name != 'native.jsonl'):
+        if o.requires_host_proof_digest(entry):
             entry['content_sha256'] = o._content_digest(target, context=context)
     for entry in entries:
         if entry['visibility'] in {'scientific_input', 'historical_science'}:
@@ -1162,6 +1159,7 @@ def copy_source(plan, target_store):
     manifest = {key: copy.deepcopy(value) for key, value in plan.items()
         if key not in SOURCE_LOCATORS and key != 'entries'}
     manifest['entries'] = entries
+    manifest['host_proof_digest_version'] = 2
     files.durable_json(target_store / 'origins.json', manifest['origins'])
     files.durable_json(target_store / 'bootstrap.json', manifest['bootstrap'])
     files.durable_json(target_store / 'manifest.json', manifest)
@@ -1174,21 +1172,27 @@ def validate_manifest(child_root, *, full=False):
 
 
 def _validate_manifest(store, manifest, *, full=False):
-    if manifest is None or manifest.get('version') != 2 or manifest.get('kind') != 'scientific_fork':
+    if not isinstance(manifest, dict) or manifest.get('version') != 2 or manifest.get('kind') != 'scientific_fork':
         raise ValueError('Fork manifest identity changed')
+    try:
+        o._validate_host_proof_digest_version(manifest)
+    except ValueError as error:
+        raise ValueError('Fork manifest identity changed') from error
     if len(manifest['entries']) > MAX_ENTRIES or sum(row['size_bytes'] for row in manifest['entries']
             if row['visibility'] not in {'scientific_input', 'historical_science'}) > MAX_BYTES:
         raise ValueError('Fork source closure exceeds its finite bounds')
     seen = set()
-    snapshot = o._snapshot(manifest) if full else None
     for entry in manifest['entries']:
         key = _key(entry['origin_identity'], entry['path'], entry)
         if key in seen:
             raise ValueError('Fork manifest repeats an original identity')
         seen.add(key)
-        if full and entry['visibility'] not in {'scientific_input', 'historical_science'}:
-            source = o._snapshot_source(store, snapshot, entry['origin_identity'], manifest['source']['step'])
-            o.resolve_ref(source, entry)
+    snapshot = o._snapshot(manifest)
+    if full:
+        for entry in manifest['entries']:
+            if entry['visibility'] not in {'scientific_input', 'historical_science'}:
+                source = o._snapshot_source(store, snapshot, entry['origin_identity'], manifest['source']['step'])
+                o.resolve_ref(source, entry)
     if _json(store / 'origins.json') != manifest['origins'] or _json(store / 'bootstrap.json') != manifest['bootstrap']:
         raise ValueError('Fork private bindings changed')
     return manifest

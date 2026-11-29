@@ -1243,7 +1243,7 @@ def test_built_cross_consultation_reassessment_carries_bounded_prior_request_and
     task = c.read(work / 'science-task.json')
     prior = job['assessment_handoff']['reassessment']['previous_a']
     original = c.read_scientific_output(c.host_record(c.workspace(root, 2)) / 'science-output.json')
-    assert job['assessment_handoff_version'] == 4
+    assert job['assessment_handoff_version'] == 5
     assert prior['step'] == 2
     assert prior['decision_request'] == original['decision_request']
     assert prior['original'].startswith('inputs/history/')

@@ -30,9 +30,11 @@ def _lineage(job, sources, *, gap_rework=False):
     """Retain verifiable bounds from exact direct sources produced by the owner."""
     if job['step'] == 1:
         return dict(lineage_known=True, resume_research_used=0)
+    from . import continuation
     previous = job['step'] - 1
     latest_parent = max((int(ref['path'].split('/')[2])
         for ref in job.get('direct_refs', [])), default=previous)
+    gap_resumed = continuation.is_gap_resumed(job)
     known, complete = [], False
     for ref in job.get('direct_refs', []):
         number = int(ref['path'].split('/')[2])
@@ -47,7 +49,6 @@ def _lineage(job, sources, *, gap_rework=False):
             used += 1
         if observed is not None or returned:
             known.append(used)
-            gap_resumed = job.get('normal_resume') is not None or job.get('worker_continuity_version') == 3
             gap_parent = (gap_rework and job['role'] == 'W' and number == latest_parent
                 and (gap_resumed
                     or scope(original) == 'delivery_review'
@@ -61,6 +62,7 @@ def _lineage(job, sources, *, gap_rework=False):
 
 def freeze_state(job, *, sources, selected, limits):
     """Freeze counter lineage and the research balance, excluding FINAL time."""
+    from . import continuation
     selected = policy(selected)
     parent_steps = [int(ref['path'].split('/')[2]) for ref in job.get('direct_refs', [])]
     latest_parent = max(parent_steps, default=job['step'] - 1)
@@ -71,7 +73,7 @@ def freeze_state(job, *, sources, selected, limits):
         and 'window' in source['job'].get('delivery_review_state', {}))
     # v1 froze numeric adjacency, including an unknown lineage across a skipped
     # FINAL slot. Replay those originals without upgrading their state or view.
-    gap_resumed = job.get('normal_resume') is not None or job.get('worker_continuity_version') == 3
+    gap_resumed = continuation.is_gap_resumed(job)
     gap_parent = (job['role'] == 'W' and source is not None
         and latest_parent != job['step'] - 1
         and (rework_parent or gap_resumed))

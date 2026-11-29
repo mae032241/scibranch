@@ -2587,15 +2587,16 @@ def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, cl
     from .local_experiments import LocalExecution
     local_preparation=(type(adapter) is LocalExecution
         and config['execution_interface']['executor']=='local_execution:command')
-    if command_options is not None:
-        validate=getattr(adapter,'validate_command_options',None)
-        if callable(validate):
-            validate(command_options)
-        if not local_preparation:
-            parameters=inspect.signature(adapter.acceptance_metadata).parameters
-            if ('command_options' not in parameters
-                    and not any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values())):
-                raise UnsupportedExecution('Selected executor does not support local command options')
+    validate_request=getattr(adapter,'validate_request',None)
+    preflight=None
+    if callable(validate_request):
+        preflight=validate_request(parent=parent,new=new,change=change,command_options=command_options,
+            frozen_code=selection is not None,project=(client_facts.get('job') or {}).get('project'))
+    elif command_options is not None and not local_preparation:
+        parameters=inspect.signature(adapter.acceptance_metadata).parameters
+        if ('command_options' not in parameters
+                and not any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values())):
+            raise UnsupportedExecution('Selected executor does not support local command options')
     preflight_review={}
     try:binding=records.preflight(expected_calls=expected_calls,mechanism=mechanism,review_facts=preflight_review,
         defer_declaration=True)
@@ -2608,8 +2609,6 @@ def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, cl
         except (UnsupportedExecution,common.UnsupportedExecution) as error:
             return dict(status='known_not_started',accepted=False,error='unsupported_execution',
                 note=_diagnostic(error,'Managed Local launch is unsupported',config=config,detail=True))
-        adapter.check_registration_runtime(command_options or {},frozen_code=selection is not None,
-            project=(client_facts.get('job') or {}).get('project'))
     call_id = f'{len(expected_calls)+1:04d}-{uuid.uuid4().hex}'
     operation_context=storage.Deadline(config['max_seconds'])
     if config.get('host_execution_authority') is not None:
@@ -2653,8 +2652,13 @@ def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, cl
         preparation_started=True
         prepared = adapter.prepare(descriptor, preparation_profile='research_loop.v1', exchange_directory=records.root)
         try:
-            metadata=(local_metadata if local_preparation else
-                adapter.acceptance_metadata(prepared,parent=parent,new=new,change=change,**options))
+            if local_preparation:
+                metadata=local_metadata
+            else:
+                metadata_options=dict(options)
+                if 'preflight' in inspect.signature(adapter.acceptance_metadata).parameters:
+                    metadata_options['preflight']=preflight
+                metadata=adapter.acceptance_metadata(prepared,parent=parent,new=new,change=change,**metadata_options)
         except TypeError as error:
             if options:raise UnsupportedExecution('Selected executor does not support local command options') from error
             raise
@@ -3342,7 +3346,14 @@ def _recover_metadata_publication(config, *, binding, command, allow_repair=True
         try:ack_value=c.read(c.regular(ack))
         except (OSError,ValueError) as error:
             raise IntegrityError('Metadata publication acknowledgement changed') from error
-        if ack_value!=expected:raise IntegrityError('Metadata publication acknowledgement changed')
+        if (not isinstance(ack_value,dict) or set(ack_value)!={'binding','command','original','result'}
+                or ack_value['binding']!=binding or ack_value['command']!=command
+                or ack_value['result']!=intent['result']
+                or not isinstance(ack_value['original'],dict)
+                or set(ack_value['original'])!={'path','size_bytes','file_stat'}
+                or ack_value['original'].get('path')!=str(original)
+                or not _matches_retained_file(reference,ack_value['original'])):
+            raise IntegrityError('Metadata publication acknowledgement changed')
     elif not read_only:c.write(ack,expected)
     if not read_only and allow_repair and command=='research-declare' and original.parent==Path(config['record_dir'])/'research':
         with Records(config).admission_lease():
@@ -3739,10 +3750,24 @@ def _fetch_receipts(records):
     for index, path in enumerate(sorted(directory.iterdir()) if directory.exists() else [], 1):
         if path.is_symlink() or not path.is_file() or path.name != f'{index:04d}.json':
             raise IntegrityError('Unexpected entry in immutable fetch receipt directory')
-        value = json.loads(read(path, MAX_BYTES))
-        if (not isinstance(value, dict) or value.get('version') not in (1, 2)
-                or value.get('sequence') != index or value.get('scope') != records.config['scope']):
+        try:
+            value = json.loads(read(path, MAX_BYTES))
+        except (OSError, ValueError) as error:
+            raise IntegrityError('Fetch receipt is unreadable') from error
+        if (not isinstance(value, dict)
+                or type(value.get('version')) is not int or value['version'] not in (1, 2)
+                or type(value.get('sequence')) is not int or value['sequence'] != index
+                or value.get('scope') != records.config['scope']):
             raise IntegrityError('Fetch receipt changed its original task binding')
+        if 'ready_original' in value or value['version'] == 2:
+            ready_original = value.get('ready_original')
+            if (not isinstance(ready_original, dict)
+                    or set(ready_original) != {'path', 'size_bytes', 'file_stat'}
+                    or not isinstance(ready_original.get('path'), str)
+                    or type(ready_original.get('size_bytes')) is not int or ready_original['size_bytes'] < 0
+                    or type(ready_original.get('file_stat')) is not list or len(ready_original['file_stat']) != 4
+                    or any(type(item) is not int for item in ready_original['file_stat'])):
+                raise IntegrityError('Fetch receipt changed its original task binding')
         receipts.append((path, value))
     return receipts
 
@@ -3758,7 +3783,7 @@ def _fetch_ready_path(records, binding):
 def _fetch_file_matches(path, original, *, context):
     """Observe both generation and bytes; equal content never adopts a replacement."""
     observed = proof(path, context=context)
-    if any(observed[key] != original[key] for key in ('size_bytes', 'file_stat')):
+    if not _matches_retained_file(observed, original):
         raise IntegrityError('Prepared container import file changed')
     digest = hashlib.sha256()
     with Path(path).open('rb') as stream:
@@ -3771,6 +3796,19 @@ def _fetch_file_matches(path, original, *, context):
     if digest.hexdigest() != original['sha256'] or proof(path, context=context) != observed:
         raise IntegrityError('Prepared container import file changed')
     return observed
+
+
+def _fetch_receipt_matches(receipt, ready_path, fetched, scope, reference):
+    expected_keys = {'version', 'sequence', 'scope', 'source', 'path', 'size_bytes', 'sha256', 'ready_original'}
+    ready_original = receipt.get('ready_original') if isinstance(receipt, dict) else None
+    return (isinstance(receipt, dict) and set(receipt) == expected_keys
+        and receipt['version'] == 2 and type(receipt['sequence']) is int and receipt['sequence'] >= 1
+        and receipt['scope'] == scope
+        and all(receipt[key] == fetched[key] for key in ('source', 'path', 'size_bytes', 'sha256'))
+        and isinstance(ready_original, dict)
+        and set(ready_original) == {'path', 'size_bytes', 'file_stat'}
+        and ready_original['path'] == str(ready_path)
+        and _matches_retained_file(reference, ready_original))
 
 
 def _fetch_stage_cleanup(staged):
@@ -3796,14 +3834,13 @@ def _complete_container_fetch(records, ready_path, ready, destination, receipts,
     staged = Path(ready['staged_path'])
     reference = proof(ready_path, context=context)
     matches = [(path, value) for path, value in receipts
-        if value.get('ready_original', {}).get('path') == str(ready_path)]
+        if isinstance(value.get('ready_original'), dict) and value['ready_original'].get('path') == str(ready_path)]
     if len(matches) > 1:
         raise IntegrityError('Container import has multiple original receipts')
     fetched = {key: ready[key] for key in ('source', 'path', 'size_bytes', 'sha256')}
     if matches:
         receipt_path, receipt = matches[0]
-        if receipt != dict(version=2, sequence=receipt['sequence'], scope=records.config['scope'],
-                **fetched, ready_original=reference):
+        if not _fetch_receipt_matches(receipt, ready_path, fetched, records.config['scope'], reference):
             raise IntegrityError('Container import receipt changed its prepared original')
         # The sealed receipt describes a completed historical import. Its new
         # writable code can subsequently change or disappear without replay.
@@ -3818,7 +3855,7 @@ def _complete_container_fetch(records, ready_path, ready, destination, receipts,
             elif proof(staged, context=context)['file_stat'] != ready['file_stat']:
                 raise IntegrityError('Prepared container import file changed')
             os.link(staged, destination, follow_symlinks=False)
-            if proof(destination, context=context)['file_stat'] != ready['file_stat']:
+            if not _matches_retained_file(proof(destination, context=context), ready):
                 raise IntegrityError('Prepared container import file changed')
         # Recovery may observe a link installed immediately before a crash;
         # that existing name still needs its directory durability boundary.
@@ -3830,8 +3867,8 @@ def _complete_container_fetch(records, ready_path, ready, destination, receipts,
     if staged.exists() or staged.is_symlink():
         # The mutable workspace link never becomes an immutable payload proof.
         # Only the small, sealed ready/receipt records remain after completion.
-        observed = proof(staged, context=context)['file_stat']
-        if observed[:2] != ready['file_stat'][:2] or not matches and observed != ready['file_stat']:
+        observed = proof(staged, context=context)
+        if observed['file_stat'][1] != ready['file_stat'][1] or not matches and not _matches_retained_file(observed, ready):
             raise IntegrityError('Prepared container import staging file changed')
         _fetch_stage_cleanup(staged)
     return fetched, receipt_path
@@ -3844,7 +3881,8 @@ def _recover_anonymous_container_fetch(records, work, source, destination, recei
         raise IntegrityError('Fetch transaction namespace changed')
     if not directory.exists():
         return None
-    completed = {value.get('ready_original', {}).get('path') for _, value in receipts}
+    completed = {value['ready_original'].get('path') for _, value in receipts
+        if isinstance(value.get('ready_original'), dict)}
     observed = proof(destination)
     matches = []
     for path in sorted(directory.iterdir()):
@@ -3857,7 +3895,7 @@ def _recover_anonymous_container_fetch(records, work, source, destination, recei
                 or ready.get('scope') != records.config['scope'] or ready.get('source') != source
                 or ready.get('path') != str(destination)
                 or ready.get('size_bytes') != observed['size_bytes']
-                or ready.get('file_stat') != observed['file_stat']):
+                or not _matches_retained_file(observed, ready)):
             continue
         if (set(ready) != {'version', 'scope', 'claim', 'staged_path', 'source', 'path',
                 'size_bytes', 'sha256', 'file_stat'} or ready['version'] != 1):
@@ -3923,26 +3961,29 @@ def _recover_container_fetch_read_only(config, source, destination, *, binding):
     context = storage.Deadline(_fetch_operation_seconds(config))
     reference = proof(ready_path, context=context)
     matches = [(path, value) for path, value in receipts
-        if value.get('ready_original', {}).get('path') == str(ready_path)]
+        if isinstance(value.get('ready_original'), dict) and value['ready_original'].get('path') == str(ready_path)]
     if len(matches) > 1:
         raise IntegrityError('Container import has multiple original receipts')
     fetched = {key: ready[key] for key in ('source', 'path', 'size_bytes', 'sha256')}
     if matches:
         receipt_path, receipt = matches[0]
-        if receipt != dict(version=2, sequence=receipt['sequence'], scope=config['scope'],
-                **fetched, ready_original=reference):
+        if not _fetch_receipt_matches(receipt, ready_path, fetched, config['scope'], reference):
             raise IntegrityError('Container import receipt changed its prepared original')
         return dict(fetched, status='fetched', path=destination.relative_to(facts['work']).as_posix()), receipt_path
     try:
         st = destination.lstat()
-    except FileNotFoundError:
+    except TimeoutError:
+        raise
+    except OSError:
         return None
     if not stat.S_ISREG(st.st_mode) or st.st_ino != ready['file_stat'][1]:
         return None
     try:
         destination = _observe_fetch_destination(facts['work'], destination, allow_existing=True)
         _fetch_file_matches(destination, ready, context=context)
-    except (CallerError, IntegrityError):
+    except TimeoutError:
+        raise
+    except (CallerError, IntegrityError, OSError):
         return None
     return dict(fetched, status='fetched', path=destination.relative_to(facts['work']).as_posix()), ready_path
 
@@ -3962,7 +4003,7 @@ def _recover_container_fetch_write(config, source, destination, *, binding, allo
         if loaded is None:
             return None
         destination, ready_path, ready, receipts = loaded
-        if not any(value.get('ready_original', {}).get('path') == str(ready_path) for _, value in receipts):
+        if not any(isinstance(value.get('ready_original'), dict) and value['ready_original'].get('path') == str(ready_path) for _, value in receipts):
             destination = _observe_fetch_destination(facts['work'], destination, allow_existing=True)
         completed = _complete_container_fetch(records, ready_path, ready, destination,
             receipts, allow_publish=allow_publish, recovery=True)

@@ -423,8 +423,9 @@ def freeze_sources(root, source_nodes, *, candidate_id=None, job=None):
             if logical.is_absolute() and logical.is_relative_to(owner.original_root):
                 logical = logical.relative_to(owner.original_root)
             entries = owner._index.get((originals.identity_key(owner.origin_identity), logical.as_posix()), ())
+            require_digest = (owner.snapshot is None or owner.snapshot.requires_host_proof_digests)
             if (len(entries) == 1 and entries[0].get('visibility') == 'host_proof'
-                    and entries[0].get('content_sha256') is not None):
+                    and (not require_digest or entries[0].get('content_sha256') is not None)):
                 # resolve_ref checked this exact transported control's binding
                 # and content. The saved parent inode cannot identify its copy.
                 expected = dict(size_bytes=proof['size_bytes'])
