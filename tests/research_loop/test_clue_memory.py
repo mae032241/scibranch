@@ -330,15 +330,16 @@ def test_valid_snapshot_still_replaces_failed_empty_navigation(update):
     assert retained['source']==source and retained['diagnostics']==[]
 
 
-@pytest.mark.parametrize('job,payload',[
-    (dict(role='W',research_strategy_version=3),{}),
-    (dict(role='W',research_strategy_version=3),dict(research_memory=None)),
-    (dict(role='H',research_strategy_version=3),dict(research_memory=mixed_clue_memory())),
-    (dict(role='A',research_strategy_version=3),dict(research_memory=mixed_clue_memory())),
-    (dict(role='W',research_strategy_version=2),dict(research_memory=mixed_clue_memory())),
+@pytest.mark.parametrize('role,payload',[
+    ('W',{}),
+    ('W',dict(research_memory=None)),
+    ('H',dict(research_memory=mixed_clue_memory())),
+    ('A',dict(research_memory=mixed_clue_memory())),
+    ('E',dict(research_memory=mixed_clue_memory())),
 ])
-def test_no_worker_snapshot_update_preserves_failed_empty_navigation(job,payload):
-    previous=research_memory.retain({},dict(role='W',research_strategy_version=3),
+def test_no_worker_snapshot_update_preserves_failed_empty_navigation(role,payload):
+    job=dict(role=role)
+    previous=research_memory.retain({},dict(role='W'),
         dict(research_memory=dict(clue_memory('missing.json'),question='')),
         source=dict(original='W1.json'),facts=memory_facts())
     retained=research_memory.retain(dict(candidate_memory=previous),job,payload,source=dict(original='W2.json'),facts=None)

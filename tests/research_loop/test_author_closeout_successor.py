@@ -4,6 +4,7 @@ import pytest
 
 from execution_fixtures import execution_registry
 from scidiscovery.research_loop import author_closeout as author,budget,contracts as c,execution,native
+from scidiscovery.research_loop.experiment_client import record_directory
 
 
 @pytest.fixture
@@ -17,12 +18,12 @@ def pure_upgrade(tmp_path):
     origin=execution.origin(root,1)
     for name,value in [('native-intent.json',{}),('native-outcome.json',dict(returncode=-15,stop_reason='token_limit',cleanup='observed_group_cleaned')),
                        ('usage.json',{}),('experiment-config.json',{})]:c.write(origin/name,value)
-    calls=c.workspace(root,1)/'work/lineage/calls/original';calls.mkdir(parents=True);(calls/'accepted.json').write_text('{}')
+    calls=record_directory(root,1)/'calls/original';calls.mkdir(parents=True);(calls/'accepted.json').write_text('{}')
     old=dict(version=1,scope='author_closeout_only',context='new_context',step=1,source_attempt=0,
         job=author._ref(root,root/'jobs/001.json'),settings=author._ref(root,root/'settings.json'),
         original_intent=author._ref(root,origin/'native-intent.json'),original_outcome=author._ref(root,origin/'native-outcome.json'),
         original_usage=author._ref(root,origin/'usage.json'),original_experiment_config=author._ref(root,origin/'experiment-config.json'),
-        calls=author._calls(root,1),implementation=[dict(path=str(code))])
+        calls=[author._ref(root,calls/'accepted.json')],implementation=[dict(path=str(code))])
     permit=root/'host-recovery/author-closeout/001.json';c.write(permit,old)
     first=origin/'continuations/001'
     c.write(first/'native-intent.json',dict(attempt=1,continuation_kind='author_closeout',context_mode='new_context',

@@ -69,19 +69,24 @@ def test_research_guidance_is_directly_visible_and_revoked_only_for_future_jobs(
     assert contracts.build_job(root, 1, 'H', []) == first
 
 
-def test_crash_after_job_publication_cannot_reedit_or_reapply(root):
+def test_crash_after_job_publication_cannot_reedit_or_reapply(root, monkeypatch):
     row = guidance.submit(root, 'Immutable advice', target='H')
-    with pytest.raises(RuntimeError, match='crash'):
-        with guidance.binding(root, 1, 'H', None) as values:
-            contracts.write(root / 'jobs/001.json', dict(step=1, role='H', user_guidance=values))
-            raise RuntimeError('crash after publication')
-    with pytest.raises(ValueError, match='already bound'):
+    def interrupted_application(*args, **kwargs):
+        raise RuntimeError('crash after publication')
+    # Publication becomes binding at acceptance. Interrupt only the following
+    # guidance update so the next writer must settle that accepted original.
+    with monkeypatch.context() as patch:
+        patch.setattr(guidance, 'apply_job', interrupted_application)
+        with pytest.raises(RuntimeError, match='crash'):
+            contracts.build_job(root, 1, 'H', [])
+    assert contracts.read(root / 'host-control/guidance' / f'{row["guidance_id"]}.json')['status'] == 'pending'
+    with pytest.raises(ValueError, match='immutable'):
         guidance.edit(root, row['guidance_id'], 'Overwrite', expected_revision=1)
     with guidance.binding(root, 2, 'W', None) as values:
         assert values == []
 
 
-def test_pending_edit_and_application_are_serialized(root):
+def test_pending_edit_and_application_are_serialized(root, monkeypatch):
     row = guidance.submit(root, 'Exact boundary text')
     entered = threading.Event()
     finished = threading.Event()
@@ -96,12 +101,17 @@ def test_pending_edit_and_application_are_serialized(root):
         finally:
             finished.set()
 
-    with guidance.binding(root, 1, 'H', None) as values:
-        thread = threading.Thread(target=edit_pending)
-        thread.start()
-        assert entered.wait(2)
-        assert not finished.wait(.05)
-        contracts.write(root / 'jobs/001.json', dict(step=1, role='H', user_guidance=values))
+    thread = threading.Thread(target=edit_pending)
+    original_application = guidance.apply_job
+    def apply_while_edit_waits(root_, job, *, current):
+        if thread.ident is None:
+            thread.start()
+            assert entered.wait(2)
+            assert not finished.wait(.05)
+        return original_application(root_, job, current=current)
+
+    monkeypatch.setattr(guidance, 'apply_job', apply_while_edit_waits)
+    contracts.build_job(root, 1, 'H', [])
     thread.join(3)
     assert finished.is_set()
     assert errors and 'immutable' in errors[0]

@@ -174,16 +174,31 @@ def test_saved_route_retains_exact_scope_on_cold_resume(tmp_path,monkeypatch):
 
 def test_retained_job_rejects_a_changed_supervision_cutoff(tmp_path,monkeypatch):
     frozen=supervision.request(summary(),budget_fraction=.4,automatic=True,budget_facts=budget_facts(.4))
-    job=dict(step=3,role='A',goal_text='Goal',public_root='/public',direct_refs=[],
+    public=tmp_path/'public';public.mkdir()
+    objective=public/'objective.md';objective.write_text('Goal')
+    root=tmp_path/'instance'
+    controller.prepare(root,objective,public,['fixture-never-launch'],max_tokens=1000,
+        max_seconds=60,max_steps=4,model='fixture',reasoning_effort='high',search_policy=None)
+    settings=c.settings(root)
+    job=dict(step=3,role='A',goal_text=settings['objective'],public_root=settings['public_root'],
+        direct_refs=[],material_refs=[],selected_inputs=[],
         instruction='Exact question',evidence_return=None,supervision_request=frozen)
-    monkeypatch.setattr(c,'read_job',lambda *args,**kwargs:job)
-    settings=dict(objective='Goal',public_root='/public')
-    assert controller._check_job(tmp_path,settings,3,'A',[],'Exact question',None,
-        supervision_request=frozen)==job
+    with budget._ledger_writer(root) as base:
+        head=c.publish_task(root,job,science_task=dict(step=3,role='A',instruction='Exact question'),
+            result_schema=dict(type='object'),
+            facts=accepted_budget.job_acceptance_facts(root,3,base=base),guidance_current={})
+    raw=c.read_accepted_job(root,3,head=head)
+    assert head.row('job/003')['job_ref']==c.record_ref(root/'jobs/003.json')
+    def forbidden(*args,**kwargs):
+        pytest.fail('Retained route checking must consume the supplied accepted original')
+    monkeypatch.setattr(c,'read',forbidden)
+    monkeypatch.setattr(c,'read_job',forbidden)
+    assert controller._check_job(root,settings,3,'A',[],'Exact question',None,
+        supervision_request=frozen,head=head,raw=raw)==dict(raw,direct_materials=[])
     changed=copy.deepcopy(frozen);changed['cutoff']['total_rounds']=3
     with pytest.raises(ValueError,match='Retained job differs'):
-        controller._check_job(tmp_path,settings,3,'A',[],'Exact question',None,
-            supervision_request=changed)
+        controller._check_job(root,settings,3,'A',[],'Exact question',None,
+            supervision_request=changed,head=head,raw=raw)
 
 
 @pytest.mark.parametrize('role',['H','W','E'])

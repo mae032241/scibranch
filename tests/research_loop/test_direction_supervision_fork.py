@@ -56,23 +56,32 @@ def test_selected_scope_survives_copy_bootstrap_and_unaccepted_job_crash_window(
     assert (child/'jobs/003.json').exists()
     assert accepted_budget.read(child)['current_job'] is None
     route=boot['route']
+    child_job=child/'jobs/003.json'
+    changed_job=c.read(child_job)
+    changed_job['supervision_request']['budget_scope']['tokens']+=1
+    c.write(child_job,changed_job)
+    # The interrupted file is still a draft. First acceptance republishes the
+    # selected original rather than granting authority to that edited draft.
+    resumed=fork_runtime.build_selected_job(child,3)
+    assert resumed['supervision_request']==frozen
+    head=accepted_budget.read(child)
+    raw=c.read_accepted_job(child,3,head=head)
     checked=controller._check_job(child,c.settings(child),3,route['role'],route['parents'],
         route['instruction'],route['evidence_return'],route['correction_request'],
-        route['author_correction'],route['supervision_request'])
+        route['author_correction'],route['supervision_request'],head=head,raw=raw)
     assert checked['supervision_request']==frozen and checked['fork_source']
     changed=copy.deepcopy(frozen);changed['automatic']=True
     with pytest.raises(ValueError,match='exact bootstrap route'):
         controller._check_job(child,c.settings(child),3,route['role'],route['parents'],
             route['instruction'],route['evidence_return'],route['correction_request'],
-            route['author_correction'],changed)
-    child_job=child/'jobs/003.json'
+            route['author_correction'],changed,head=head,raw=raw)
     retained_bytes=child_job.read_bytes()
     changed_job=c.read(child_job)
     changed_job['supervision_request']['budget_scope']['tokens']+=1
     c.write(child_job,changed_job)
-    with pytest.raises(ValueError,match='exact selected input contract'):
+    with pytest.raises(ValueError,match='Accepted scientific task seal changed'):
         fork_runtime.build_selected_job(child,3)
-    assert accepted_budget.read(child)['current_job'] is None
+    assert accepted_budget.read(child)['current_job']['step']==3
     child_job.write_bytes(retained_bytes)
     resumed=fork_runtime.build_selected_job(child,3)
     assert resumed['supervision_request']==frozen
@@ -93,7 +102,7 @@ def test_selected_policy_and_initial_budget_basis_cannot_change_before_admission
         changed[field]['max_tokens']=600
     originals={path:path.read_bytes() for path in (child/'settings.json',child/accepted_budget.HEAD)}
     with pytest.raises(ValueError,match='Fork selected task configuration changed: '+field):
-        fork_runtime.preflight_selected_settings(child,changed,step=3)
+        fork_runtime.preflight_selected_settings(child,changed,head=accepted_budget.read(child),step=3)
     assert all(path.read_bytes()==value for path,value in originals.items())
     assert not (child/'jobs/003.json').exists()
 

@@ -11,15 +11,21 @@ _native_call = controller._native_call
 
 @pytest.fixture
 def closeout(tmp_path, monkeypatch):
+    public = tmp_path / 'public'
+    public.mkdir()
+    objective = public / 'objective.md'
+    objective.write_text('Preserve the same original closeout task during recovery.')
     root = tmp_path / 'instance'
+    controller.prepare(root, objective, public, ['fixture-never-launch'],
+        max_tokens=1000, max_seconds=100., max_steps=3, model='fixture',
+        reasoning_effort='high', search_policy=None)
+    sources = dict(items=[], omitted_count=0, source_nodes=[])
+    begin = budget.begin_closeout(root, 0, 1, 'scientific_deliver', delivery_sources=sources)
+    contracts.build_job(root, 1, 'A', [], purpose='closeout', source_cutoff=0, delivery_sources=sources)
     record = root / 'native-evidence/001'
-    contracts.write(root / 'jobs/001.json', dict(step=1, role='A', purpose='closeout',
-        source_cutoff=0, direct_refs=[]))
     contracts.write(record / 'native-intent.json', dict(step=1))
     outcome = dict(returncode=1)
     contracts.write(record / 'native-outcome.json', outcome)
-    begin = dict(mode='model', first_step=1, source_cutoff=0, stop_reason='scientific_deliver',
-        preparation_seconds=0.)
     calls = []
     monkeypatch.setattr(budget, 'closeout_state', lambda root: dict(begin=begin))
     monkeypatch.setattr(budget, 'final_a_barrier', lambda root: None)
@@ -31,11 +37,10 @@ def closeout(tmp_path, monkeypatch):
     monkeypatch.setattr(correction, 'gate', lambda root, step: None)
     monkeypatch.setattr(fork_runtime, 'bootstrap', lambda root: None)
     monkeypatch.setattr(fork_runtime, 'is_fork', lambda root: False)
-    monkeypatch.setattr(controller.configuration_updates, 'for_new_job', lambda root, step: {})
     monkeypatch.setattr(controller.execution, 'record', lambda root, step: record)
     monkeypatch.setattr(controller.runtime, 'node_state', lambda root, step: 'terminal')
     monkeypatch.setattr(controller, '_closeout_funds', lambda *args, **kwargs: True)
-    monkeypatch.setattr(engineering, 'sources', lambda root, step: {})
+    monkeypatch.setattr(engineering, 'sources', lambda root, step: sources)
     monkeypatch.setattr(contracts, 'build_job', lambda *args, **kwargs: None)
     monkeypatch.setattr(controller, '_closeout_result', lambda root, status, **details: dict(status=status, **details))
     monkeypatch.setattr(controller, '_native_call', lambda *args, **kwargs: calls.append((args, kwargs)))
@@ -141,7 +146,7 @@ def test_first_launch_failure_keeps_original_resume_guidance(closeout, monkeypat
         raise RuntimeError('Private native diagnostic /private/native-home/token')
 
     monkeypatch.setattr(controller.native, 'execute_native', execute)
-    monkeypatch.setattr(controller.continuation, 'automatic_decision', lambda root, step:
+    monkeypatch.setattr(controller.continuation, 'automatic_decision', lambda root, step, *, inventory=None:
         dict(action='stop', reason='automatic_recovery_final_boundary', source_record=str(closeout.record))
         if arbitrated else dict(action='none'))
     monkeypatch.setattr(controller, '_recovery_state', lambda root, step, selected:
@@ -150,6 +155,7 @@ def test_first_launch_failure_keeps_original_resume_guidance(closeout, monkeypat
     assert set(result) == {'status', 'step', 'reason'}
     assert {key: result[key] for key in ('status', 'step')} == dict(status='closeout_native_unsealed', step=1)
     assert closeout.calls == [(closeout.root, 1)]
+    assert (closeout.record / 'automatic-recovery.json').exists() is arbitrated
     assert not (closeout.record / 'continuations').exists()
 
 

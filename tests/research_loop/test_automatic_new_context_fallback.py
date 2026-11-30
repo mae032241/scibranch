@@ -839,7 +839,6 @@ def interrupted_output_repair(tmp_path, monkeypatch, draft_kind, *, retained_ses
     job = c.build_job(root, 1, 'W', [])
     first = execution.origin(root, 1); work = c.workspace(root, 1)
     settings = c.settings(root, job)
-    c.write(first / 'science-result.schema.json', c.result_schema('W', settings['handoff_protocol'], False))
     anchor0 = budget.accept_node(root, job)
     intent0 = dict(step=1, task_ref=c.record_ref(root / 'jobs/001.json'),
         operator_interrupt_version=native.OPERATOR_INTERRUPT_VERSION,

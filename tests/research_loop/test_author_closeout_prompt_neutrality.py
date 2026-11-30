@@ -28,29 +28,52 @@ def test_author_closeout_transport_retains_original_evidence(tmp_path, monkeypat
     public.mkdir()
     goal = public / 'objective.md'
     goal.write_text(objective)
+    if review:
+        (public / 'review-subject.txt').write_text(evidence)
     root = tmp_path / 'instance'
     nodes = {role: dict(max_observed_tokens=10000, max_seconds=120) for role in 'HWAE'}
     controller.prepare(root, goal, public, ['captured-native'],
         max_tokens=100000, max_seconds=600, max_steps=4,
         model='fixture-no-model', reasoning_effort='high', search_policy=None,
-        node_budget_policy=nodes, node_budget_mode='soft')
-    job=c.build_job(root, 1, role, [])
+        node_budget_policy=nodes, node_budget_mode='soft',
+        user_updates=[public / 'review-subject.txt'] if review else [])
     if review:
         # Only capture the real review prompt branch; qualification and author
         # independence are verified by the separate formal-review tests.
         from scidiscovery.research_loop import formal_review
-        job['formal_review']=dict(fixture='prompt capture only; no scientific verdict')
-        c.write(root/'jobs/001.json',job)
         monkeypatch.setattr(formal_review,'selected_compiler',lambda *args,**kwargs:None)
         monkeypatch.setattr(formal_review,'input_binding',lambda *args,**kwargs:dict(materials=[]))
-        monkeypatch.setattr(formal_review,'public',lambda *args:dict(review=dict(
-            instruction='Independently assess the exact scientific subject.')))
+        subject = next(row for row in c.settings(root)['global_materials']
+            if row['source'] == str(public / 'review-subject.txt'))
+        request = dict(question='Independently assess the retained scientific subject.',
+            subject=dict(material=subject))
+        monkeypatch.setattr(formal_review, '_request_original', lambda *args: (None, request))
+        publish_task=c.publish_task
+        def publish_review_task(owner,job,**values):
+            # Enter the synthetic review packet before the real publication;
+            # native launch must retain the accepted task seal.
+            job['formal_review']=dict(fixture='prompt capture only; no scientific verdict')
+            values['science_task']=c.science_view(job,owner)
+            values['result_schema']=c.result_schema(job['role'],**c.response_options(job))
+            return publish_task(owner,job,**values)
+        with monkeypatch.context() as draft:
+            draft.setattr(c,'publish_task',publish_review_task)
+            job=c.build_job(root, 1, role, [])
+    else:
+        job=c.build_job(root, 1, role, [])
     work = c.workspace(root, 1)
     (work / 'artifacts/retained-evidence.txt').write_text(evidence)
     task = c.read(work / 'science-task.json')
-    # The objective is a framed original referenced by the task, not copied into the workspace.
-    objective_row = next(row for row in c.read(root / 'jobs/001.json')['global_materials']
-        if row['path'] == task['global']['objective'])
+    materials=c.read(root / 'jobs/001.json')['global_materials']
+    if review:
+        # Review packets expose only their declared subject and global inputs.
+        subject_row=next(row for row in materials if row['path']==task['review']['subject'])
+        assert Path(subject_row['source']).read_text()==evidence
+        objective_row=next(row for row in materials
+            if row['path'] in task['global_inputs'] and row['path'].endswith('/objective.md'))
+    else:
+        # The task references the framed objective original.
+        objective_row=next(row for row in materials if row['path']==task['global']['objective'])
     assert Path(objective_row['source']).read_text() == objective
     assert 'candidate_audit_policy' not in c.settings(root)
     assert 'delivery_policy' not in c.settings(root)
@@ -141,6 +164,8 @@ def test_author_closeout_transport_retains_original_evidence(tmp_path, monkeypat
 
     assert outcome['returncode'] == 0 and outcome['stop_reason'] is None
     assert len(prompts) == 1
+    if review:
+        assert 'science-task.json' in prompts[0]
     assert (work / 'artifacts/retained-evidence.txt').read_text() == evidence
 
 

@@ -131,24 +131,26 @@ def test_exact_review_to_ui_receipt_rejects_forgery_and_never_dispatches(chain, 
 
 def declared_request(tmp_path):
     """Permission documents only; these declarations claim no scientific qualification."""
-    from scidiscovery.research_loop import accepted_budget, material_references, originals
+    from scidiscovery.research_loop import accepted_budget, budget, material_references, originals
     root,secret_file=prepare(tmp_path)
     secret=secret_file.read_bytes();authority.bind_secret(root,secret)
-    material=dict(path='inputs/parents/001/artifacts/subject.py',source=str(tmp_path/'missing-scientific-original.py'),
-        size_bytes=17)
-    # Publish synthetic producer metadata only; neither the scientific body nor
-    # the declared implementation or qualification receipt exists in this fixture.
-    producer=dict(step=1,role='W',material_refs=[],selected_inputs=[])
-    q._save(root,root/'jobs/001.json',producer)
-    seal=dict(job_ref=dict(path=str(root/'jobs/001.json')),
-        raw_ref=dict(path=str(root/'native-evidence/001/science-output.json')),materials=[material])
-    producer_seal=q._save(root,root/'native-evidence/001/result-identity.json',seal)
+    # Establish genuine accepted task ownership and a synthetic result seal,
+    # then remove the scientific originals before exercising permission paths.
+    producer,_,producer_record=finish(root,1,'W',[],files={'subject.py':'# fixture source\n'})
+    seal=c.read(producer_record/'result-identity.json')
+    material={key:value for key,value in seal['materials'][0].items() if key!='file_stat'}
+    producer_seal=q._ref(root,producer_record/'result-identity.json')
+    for path in (producer_record/'science-output.json',producer_record/'result.json',Path(material['source'])):
+        path.unlink()
     sources={1:dict(owner=originals.node(root,1),job=producer,seal=seal)}
     review_ref=dict(path='qualification/reviews/declared.json',size_bytes=31)
     job=dict(step=2,role='W',material_refs=material_references.references([material],sources=sources),
         selected_inputs=[],execution_qualifications=[review_ref])
-    job_ref=q._save(root,root/'jobs/002.json',job)
-    accepted_budget.accept_job(root,2,job)
+    with budget._ledger_writer(root) as base:
+        facts=accepted_budget.job_acceptance_facts(root,2,base=base)
+        c.publish_task(root,job,science_task=dict(step=2,role='W',instruction='Permission-only fixture.'),
+            result_schema=dict(type='object'),facts=facts,guidance_current={})
+    job_ref=q._ref(root,root/'jobs/002.json')
     native_ref=q._save(root,root/'native-evidence/002/native-intent.json',dict(step=2,task_ref=q.control_reference(root,job_ref)))
     subject=dict(producer_step=1,producer_seal=producer_seal,material=material)
     grant=q._save(root,root/'host-runtime/permission-fixture-grant.json',dict(scope='Declared permission owner only'))

@@ -1,9 +1,9 @@
-"""Saved ordinary A delivery results need no extra FINAL or delivery call."""
+"""Saved pre-delivery A results need no extra FINAL or delivery call."""
 from urllib.parse import urlencode
 
 import pytest
 
-from scidiscovery.research_loop import contracts as c, delivery, native, ui_saved_status, ui_view
+from scidiscovery.research_loop import contracts as c, delivery, delivery_review, native, ui_saved_status, ui_view
 from test_execution_authority import prepare
 from test_instance_ui import session
 from test_instance_science import read
@@ -34,11 +34,19 @@ def saved_scene(tmp_path, monkeypatch, *, state='confirmed', closeout=True):
     paths = [root / 'settings.json', original, unrelated, observation_path]
     nodes = {}
 
-    def node(step, role, *, action=None, summary='Saved bounded research result.', **job_fields):
+    def node(step, role, *, action=None, summary='Saved bounded research result.',
+            author_scope='delivery_review', **job_fields):
         job = dict(step=step, role=role, direct_refs=[],
             history=dict(nodes=[dict(step=number) for number in (1, 2)] if step >= 3 else []), **job_fields)
+        if role == 'A' and author_scope == 'delivery_review' and not any(
+                job.get(field) for field in ('purpose', 'final_report', 'final_only')):
+            job.update(evidence_return=delivery_review.make('delivery_review', 2, 0),
+                direct_refs=[dict(path='inputs/parents/002/conclusion.json')])
+            delivery_review.validate_parent(job, {2: dict(job=nodes[2][0], payload=nodes[2][1])})
         payload = dict(summary=summary, scientific_result='Retain the exact observation and its scientific gaps.',
             limitations=['Missing scientific evidence remains unresolved.'])
+        if role == 'W':
+            payload['stage_intent'] = 'decision'
         if action is not None:
             payload.update(next_action=action, route_reason='Display the existing author decision.')
         normalized = dict(payload)
@@ -165,15 +173,27 @@ def test_later_cycle_or_resume_does_not_revive_an_old_delivery_author(tmp_path, 
     assert ui._final_step() is None
 
 
-@pytest.mark.parametrize('action,expected', [('finish', 3), ('continue_w', None), ('deliver', None)])
-def test_ordinary_terminal_selection_still_requires_finish(tmp_path, monkeypatch, action, expected):
+@pytest.mark.parametrize('author_scope,action,expected', [
+    ('delivery_review', 'finish', 3),
+    ('delivery_review', 'continue_w', None),
+    ('delivery_review', 'deliver', None),
+    (None, 'finish', None),
+    (None, 'continue_w', None),
+    (None, 'deliver', None),
+])
+def test_terminal_selection_requires_pre_delivery_review_finish(tmp_path, monkeypatch, author_scope, action, expected):
     scene = saved_scene(tmp_path, monkeypatch, closeout=False)
-    scene['node'](3, 'A', action=action)
+    scene['node'](3, 'A', action=action, author_scope=author_scope)
     assert scene['ui']._final_step() == expected
+    if author_scope is None:
+        ui = scene['ui']
+        page = ui.get('/final-results', host=ui.host, cookie=scene['cookie'])[1].decode()
+        assert '/nodes/3/science' not in page
+        assert 'Retained direct candidate' not in page
 
 
 @pytest.mark.parametrize('mode', ['model', 'final'])
-def test_active_pending_cycle_does_not_reuse_an_earlier_ordinary_finish(tmp_path, monkeypatch, mode):
+def test_active_pending_cycle_does_not_reuse_an_earlier_review_finish(tmp_path, monkeypatch, mode):
     scene = saved_scene(tmp_path, monkeypatch, closeout=False)
     scene['node'](3, 'A', action='finish')
     scene['event'](1, 'closeout_begin', mode=mode, source_cutoff=3, first_step=4)
@@ -186,7 +206,7 @@ def test_active_pending_cycle_does_not_reuse_an_earlier_ordinary_finish(tmp_path
 @pytest.mark.parametrize('final_fields', [
     dict(purpose='closeout'), dict(final_report=dict(source_cutoff=2)), dict(final_only=True),
 ])
-def test_resumed_final_finish_does_not_become_an_ordinary_result(tmp_path, monkeypatch, final_fields):
+def test_resumed_final_finish_does_not_become_a_terminal_review_result(tmp_path, monkeypatch, final_fields):
     scene = saved_scene(tmp_path, monkeypatch, closeout=False)
     scene['node'](3, 'A', action='finish', **final_fields)
     scene['event'](1, 'closeout_begin', mode='final', source_cutoff=2, first_step=3)
@@ -199,7 +219,7 @@ def test_resumed_final_finish_does_not_become_an_ordinary_result(tmp_path, monke
         assert snapshot['conclusion']['ordinary'] is False
 
 
-def test_export_only_keeps_the_existing_ordinary_finish_result(tmp_path, monkeypatch):
+def test_export_only_keeps_the_existing_review_finish_result(tmp_path, monkeypatch):
     scene = saved_scene(tmp_path, monkeypatch, closeout=False)
     scene['node'](3, 'A', action='finish')
     scene['event'](1, 'closeout_begin', mode='export_only', source_cutoff=3, first_step=4)
@@ -207,17 +227,17 @@ def test_export_only_keeps_the_existing_ordinary_finish_result(tmp_path, monkeyp
     assert ui._final_step() == 3
 
 
-def test_active_final_result_precedes_a_later_ordinary_finish(tmp_path, monkeypatch):
+def test_active_final_result_precedes_a_later_review_finish(tmp_path, monkeypatch):
     scene = saved_scene(tmp_path, monkeypatch)
     scene['event'](6, 'closeout_begin', mode='final', source_cutoff=3, first_step=4)
     scene['node'](4, 'A', action='finish', purpose='closeout', summary='Bounded FINAL result.')
     scene['event'](7, 'final_a_return', version=2, step=4)
-    scene['node'](5, 'A', action='finish', summary='Later ordinary finish.')
+    scene['node'](5, 'A', action='finish', summary='Later review finish.')
     ui = scene['ui']
     assert ui._final_step() == 4
     page = ui.get('/final-results', host=ui.host, cookie=scene['cookie'])[1].decode()
     assert 'Bounded FINAL result.' in page
-    assert 'Later ordinary finish.' not in page
+    assert 'Later review finish.' not in page
 
 
 @pytest.mark.parametrize('change', ['model', 'resume'])
