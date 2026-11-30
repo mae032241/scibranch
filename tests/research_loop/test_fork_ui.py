@@ -129,7 +129,7 @@ def test_failed_unsealed_current_task_forks_its_exact_inputs_into_paused_child(t
 
 
 def test_ui_private_state_is_excluded_from_fork_inventory_but_unknown_roots_remain_gaps(tmp_path):
-    from scidiscovery.research_loop import instance_archive
+    from scidiscovery.research_loop import accepted_budget, instance_archive
     root, _ = prepare(tmp_path, enabled=False)
     private = root / '.scid-ui'
     (private / 'errors').mkdir(parents=True)
@@ -138,7 +138,7 @@ def test_ui_private_state_is_excluded_from_fork_inventory_but_unknown_roots_rema
     (private / 'errors/diagnostic.json').write_text('private diagnostic')
     unknown = root / '.scid-ui-copy'; unknown.mkdir()
     (unknown / 'SKILL.md').write_text('Unknown ownership is still a gap.')
-    rows = list(instance_archive._inventory(root))
+    rows = list(instance_archive._inventory(root, head=accepted_budget.read(root)))
     excluded = next(row for row in rows if row['path'] == '.scid-ui')
     assert excluded['kind'] == 'excluded'
     assert excluded['reason'] == 'private_ui_cache_configuration_and_diagnostics'

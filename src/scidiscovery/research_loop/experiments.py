@@ -1930,14 +1930,7 @@ class Records:
         return external_id,state
 
     def external(self,call_id):
-        accepted=self.accepted(call_id)
-        path=self.directory(call_id)/'submission.json'
-        if not path.exists():return None
-        value=json.loads(read(path))
-        if (value.get('call_id')!=call_id or value.get('scope')!=self.config['scope']
-                or value.get('mechanism_binding')!=accepted.get('mechanism_binding')):
-            raise IntegrityError('External execution binding changed')
-        return value['external_run_id']
+        return external_for_accepted(self.directory(call_id),self.accepted(call_id))
 
     def state(self,call_id):
         """Canonical completion only; process observation belongs to an implementation."""
@@ -1954,6 +1947,20 @@ class Records:
                 raise IntegrityError('Completed execution native terminal state changed')
             return state
         return {'known_success':'succeeded','known_failed':'failed','unknown':'unknown'}.get(completed.get('status'),'unknown')
+
+
+def external_for_accepted(directory,accepted):
+    call_id=accepted['call_id']
+    path=directory/'submission.json'
+    if not path.exists():return None
+    value=json.loads(read(path))
+    if (not isinstance(value,dict) or value.get('call_id')!=call_id
+            or value.get('scope')!=accepted['scope']
+            or value.get('mechanism_binding')!=accepted.get('mechanism_binding')
+            or not isinstance(value.get('external_run_id'),str)
+            or not ID.fullmatch(value['external_run_id'])):
+        raise IntegrityError('External execution binding changed')
+    return value['external_run_id']
 
 
 def bound_call_outcome(config, call_id, *, read_only=False):
