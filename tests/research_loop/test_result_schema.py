@@ -213,8 +213,7 @@ def rendered_contract(tmp_path,job,task,intent,backend,**context):
     """Include actual renderer escaping and the selected backend's request wire."""
     import json
     from scidiscovery.research_loop import native, guidance
-    assert job.get('research_strategy_version') == 3
-    assert job.get('advisory_scope_version') == 1
+    assert job.get('handoff_protocol') == protocol.CURRENT
     assert isinstance(job.get('native_role_instruction'), str)
     prompt,instruction,projection=native.render_scientific_request(job,task,intent,
         backend_name=backend.name,instruction_transport=backend.instruction_transport,**context)

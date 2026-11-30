@@ -307,7 +307,9 @@ def test_bridge_keeps_verified_preparation_unknown_and_cached_retry_without_prep
     ledger=submission_ledger.SubmissionLedger(ledger_file)
     original_row=ledger.get(2,'S001')
     assert original_row is not None and original_row['state']=='unknown' and original_row['call_id']==call
-    assert original_row['result_ref'] is None and e.Records(config).calls()==[]
+    assert original_row['result_ref']==dict(kind='bound_call',call_id=call,submission_ref='S001',
+        origin_attempt=original_row['original_attempt'])
+    assert e.Records(config).calls()==[]
     assert not (private/'worker-submissions').exists()
     assert not (root/'host-runtime/worker-submissions').exists()
     def forbidden(*args,**kwargs):pytest.fail('Bridge replayed an unresolved external preparation')

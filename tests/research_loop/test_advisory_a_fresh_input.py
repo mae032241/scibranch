@@ -71,9 +71,9 @@ def test_operational_notice_does_not_insert_a_or_publish_live_pause(tmp_path):
     host['research_investment']=live
     host['shared']=dict(host['shared'],observed_tokens=30000,accounted_tokens=30000)
     limits=dict(limits,consumed_seconds=20)
-    _,hint=publish(root,job,intent,limits,host)
+    _,hint,published=publish(root,job,intent,limits,host)
     assert 'direction_review' not in hint
-    assert hint['research_investment']['suppression_reason']=='no_new_review_input'
+    assert published['research_investment']['suppression_reason']=='no_new_review_input'
     review=c.read(budget._review_directory(root,job)/'review.json')
     assert not review['pending'] and review['reason']!='worker_direction_review_due'
     summary=accepted_search.empty();summary['last_w']=job['step']

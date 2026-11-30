@@ -449,14 +449,18 @@ def test_formal_review_task_retains_subject_and_uses_launcher_for_independent_ru
     monkeypatch.setattr(user_guidance,'public',lambda *args:{})
     run=tmp_path/'run';run.mkdir()
     root=prepare(run)
-    record=intent(root, 'A')
-    job=c.read(root/'jobs/001.json');job['formal_review']={'exact':'original'}
-    c.write(root/'jobs/001.json',job)
-    value=c.read(record/'native-intent.json');value['task_ref']=c.record_ref(root/'jobs/001.json')
-    c.write(record/'native-intent.json',value)
-    # Use the same current build_job fixture for projection and launch, including
-    # its frozen worker/lineage view versions and complete scientific packet.
-    task=c.science_view(job,root)
+    publish_task=c.publish_task
+    def publish_review_task(owner,job,**values):
+        # This synthetic empty subject enters before the real task publication;
+        # the launcher must consume those sealed originals without later edits.
+        job['formal_review']={'exact':'original'}
+        values['science_task']=c.science_view(job,owner)
+        values['result_schema']=c.result_schema(job['role'],**c.response_options(job))
+        return publish_task(owner,job,**values)
+    with monkeypatch.context() as draft:
+        draft.setattr(c,'publish_task',publish_review_task)
+        intent(root, 'A')
+    task=c.read(c.workspace(root,1)/'science-task.json')
     assert task['review']==dict(subject='inputs/subject',scope='No execution permission')
     assert public['review']['instruction']=='Independent exact-subject assessment'
     class LaunchCaptured(RuntimeError):

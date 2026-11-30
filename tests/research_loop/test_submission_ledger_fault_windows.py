@@ -2633,8 +2633,10 @@ def test_fw6_fresh_lookup_under_lock_keeps_original_attempt_on_resume(
     assert len(e.Records(config1).calls()) == 1
 
 
+@pytest.mark.parametrize('producer_error', [e.IntegrityError, TimeoutError],
+    ids=['integrity-failure', 'producer-timeout'])
 def test_fw6_bad_process_after_acceptance_keeps_sticky_integrity_receipt(
-    tmp_path, monkeypatch, execution_registry, fixed_code
+    tmp_path, monkeypatch, execution_registry, fixed_code, producer_error
 ):
     root = _prepare_instance(tmp_path)
     work, config, path = _bind_attempt(root, 1, c.build_job(root, 1, 'W', []))
@@ -2649,7 +2651,7 @@ def test_fw6_bad_process_after_acceptance_keeps_sticky_integrity_receipt(
         directory = Path(config['record_dir']) / 'calls' / descriptor.name
         assert (directory / 'accepted.json').is_file()
         c.write(directory / 'process.json', dict(task_ref=None))
-        raise e.IntegrityError('Invalid process identity after call acceptance')
+        raise producer_error('Producer failed after call acceptance')
 
     monkeypatch.setattr(local_experiments.LocalExecution, 'submit', fail_after_accept)
     raw, first = _send(server, 'S001', ['run', '--experiment-dir', 'experiments/bad-process',
@@ -2675,6 +2677,132 @@ def test_fw6_bad_process_after_acceptance_keeps_sticky_integrity_receipt(
         assert reply['result']['diagnostic'] == first['result']['diagnostic']
     assert server.ledger.get(1, 'S001') == original
     assert (directory / 'accepted.json').read_bytes() == accepted_bytes
+    assert dispatches == [call_id]
+    directory.rename(tmp_path / 'lost-original-call')
+    bridge._handle(server, raw)
+    missing = c.read(server.directory / 'response.json')
+    assert missing['code'] == 3 and missing['result']['status'] == 'integrity_error'
+    assert server.ledger.get(1, 'S001') == original
+    assert original['result_ref']['kind'] == 'calls'
+    assert original['result_ref']['calls'][0]['call_id'] == call_id
+    assert dispatches == [call_id]
+
+
+def test_fw6_hard_crash_bad_process_recovery_seals_sticky_integrity_receipt(
+    tmp_path, monkeypatch, execution_registry, fixed_code
+):
+    root = _prepare_instance(tmp_path)
+    work, config, path = _bind_attempt(root, 1, c.build_job(root, 1, 'W', []))
+    server = _make_bridge_server(root, 1, 0, path, config)
+    script = work / 'code/crashed-process.py'
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text('raise AssertionError("must never launch")\n', encoding='utf-8')
+    dispatches = []
+
+    def crash_after_accept(executor, descriptor):
+        dispatches.append(descriptor.name)
+        directory = Path(config['record_dir']) / 'calls' / descriptor.name
+        assert (directory / 'accepted.json').is_file()
+        c.write(directory / 'process.json', dict(task_ref=None))
+        raise _SimulatedCrash('Hard crash after invalid process publication')
+
+    monkeypatch.setattr(local_experiments.LocalExecution, 'submit', crash_after_accept)
+    raw = bridge._encoded(dict(submission_ref='S001', arguments=[
+        'run', '--experiment-dir', 'experiments/crashed-process',
+        '--script', 'code/crashed-process.py', '--declare', 'crashed-process',
+        '--question', 'Recover the accepted original after a hard crash',
+        '--criterion', 'Seal the original integrity failure']))
+    with pytest.raises(_SimulatedCrash):
+        bridge._handle(server, raw)
+    ledger = server.ledger
+    original = ledger.get(1, 'S001')
+    assert original['state'] == 'dispatched' and original['response_json'] is None
+    call_id = original['call_id']
+    directory = Path(config['record_dir']) / 'calls' / call_id
+    accepted_proof = e.proof(directory / 'accepted.json')
+    call_files = [directory / name for name in ('accepted.json', 'process.json')]
+    def call_file_state():
+        return {path: (path.read_bytes(), path.stat().st_ino, path.stat().st_size,
+            path.stat().st_mtime_ns) for path in call_files}
+
+    before_files = call_file_state()
+    before_ledger = _fork_ledger_file_state(root)
+    monkeypatch.setattr(e, 'main', lambda *args: pytest.fail('Crash recovery must not redispatch'))
+
+    code, inspected, _, _ = bridge._resolve_submission_internal(
+        ledger, original, config=config, work=work, attempt=0,
+        config_sha256=submission_ledger.canonical_sha256(config), read_only=True, for_resume=True)
+    assert code == 3 and inspected['status'] == 'integrity_error'
+    assert inspected['call_id'] == call_id and inspected['accepted'] is True
+    assert ledger.get(1, 'S001') == original
+    assert _fork_ledger_file_state(root) == before_ledger
+    assert call_file_state() == before_files
+
+    _, first = _send(server, 'S002', ['resume', '--submission-ref', 'S001'])
+    assert first['code'] == 3 and first['result']['status'] == 'integrity_error'
+    assert first['result']['call_id'] == call_id and first['result']['accepted'] is True
+    sealed = ledger.get(1, 'S001')
+    assert sealed['state'] == 'integrity_error'
+    assert sealed['result_ref']['kind'] == 'calls'
+    assert sealed['result_ref']['calls'][0]['accepted'] == accepted_proof
+    assert sealed['response']['note'] == first['result']['note']
+
+    # Repairing the mutable process record cannot erase the sealed failure.
+    (directory / 'process.json').unlink()
+    _, resumed = _send(server, 'S003', ['resume', '--submission-ref', 'S001'])
+    bridge._handle(server, raw)
+    retry = c.read(server.directory / 'response.json')
+    for reply in (resumed, retry):
+        assert reply['code'] == 3 and reply['result']['status'] == 'integrity_error'
+        assert reply['result']['call_id'] == call_id and reply['result']['accepted'] is True
+        assert reply['result']['note'] == first['result']['note']
+    assert ledger.get(1, 'S001') == sealed
+    assert e.proof(directory / 'accepted.json') == accepted_proof
+    assert dispatches == [call_id]
+
+
+@pytest.mark.parametrize('damage_acceptance', [False, True], ids=['timeout-only', 'invalid-acceptance'])
+def test_fw6_timeout_preserves_only_verified_acceptance(
+    tmp_path, monkeypatch, execution_registry, fixed_code, damage_acceptance
+):
+    root = _prepare_instance(tmp_path)
+    work, config, path = _bind_attempt(root, 1, c.build_job(root, 1, 'W', []))
+    server = _make_bridge_server(root, 1, 0, path, config)
+    script = work / 'code/producer-timeout.py'
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text('raise AssertionError("must never launch")\n', encoding='utf-8')
+    dispatches = []
+
+    def timeout_after_accept(executor, descriptor):
+        dispatches.append(descriptor.name)
+        accepted = Path(config['record_dir']) / 'calls' / descriptor.name / 'accepted.json'
+        assert accepted.is_file()
+        if damage_acceptance:
+            broken = accepted.with_suffix('.broken')
+            broken.write_text('{broken-json', encoding='utf-8')
+            broken.replace(accepted)
+        raise TimeoutError('Producer response was not received')
+
+    monkeypatch.setattr(local_experiments.LocalExecution, 'submit', timeout_after_accept)
+    raw, first = _send(server, 'S001', ['run', '--experiment-dir', 'experiments/producer-timeout',
+        '--script', 'code/producer-timeout.py', '--declare', 'producer-timeout',
+        '--question', 'Preserve original uncertainty', '--criterion', 'Verify acceptance before promotion'])
+    original = server.ledger.get(1, 'S001')
+    call_id = original['call_id']
+    if damage_acceptance:
+        assert first['code'] == 3 and first['result']['status'] == 'integrity_error'
+        assert first['result'].get('accepted') is not True
+        assert not bridge._has_accepted_call_evidence(original)
+    else:
+        assert first['code'] == 2 and first['result']['status'] == 'unknown'
+        assert first['result']['call_id'] == call_id and first['result']['accepted'] is True
+        assert original['state'] == 'unknown'
+        assert bridge._has_accepted_call_evidence(original)
+    monkeypatch.setattr(e, 'main', lambda *args: pytest.fail('Timeout recovery must not redispatch'))
+    bridge._handle(server, raw)
+    retry = c.read(server.directory / 'response.json')
+    assert retry['result']['status'] == first['result']['status']
+    assert server.ledger.get(1, 'S001') == original
     assert dispatches == [call_id]
 
 
@@ -2713,6 +2841,99 @@ def test_fw6_legacy_nested_resume_chain_beyond_128_recovers_without_rewriting(
     bridge._handle(server, raw)
     assert c.read(server.directory / 'response.json') == fresh
     assert ledger.get(1, 'S131')['result_ref'] == dict(kind='resume', target_ref='S001', origin_attempt=0)
+
+
+@pytest.mark.parametrize('length,cross_attempt', [(16, False), (32, False), (64, False), (64, True)])
+def test_fw6_terminal_caller_error_nested_resume_scan_is_linear(
+    tmp_path, monkeypatch, execution_registry, length, cross_attempt
+):
+    root = _prepare_instance(tmp_path, resume_policy=dict(
+        max_attempts=2, protocol='codex_exec_resume', usage_scope='turn', output_repair=True))
+    job = c.build_job(root, 1, 'W', [])
+    _, config, config_path = _bind_attempt(root, 1, job)
+    server = _make_bridge_server(root, 1, 0, config_path, config)
+    _, first = _send(server, 'S001', ['capabilities'])
+    ledger = server.ledger
+    old_result = dict(first['result'], submission_ref='S001', recovery=dict(
+        submission_ref='S001', attempt=0, current_attempt_match=True,
+        original_call_bound=False, same_turn_wait=False))
+    for index in range(2, length + 1):
+        if cross_attempt and index == length // 2:
+            _, config, config_path = _bind_attempt(root, 1, job, attempt=1)
+            server = _make_bridge_server(root, 1, 1, config_path, config)
+        reference = f'S{index:03d}'
+        raw = bridge._encoded(dict(submission_ref=reference,
+            arguments=['resume', '--submission-ref', f'S{index - 1:03d}']))
+        ledger.reserve(1, reference, attempt=config['native_attempt']['number'], command='resume',
+            request_bytes=raw, config_sha256=submission_ledger.canonical_sha256(config))
+        ledger.record_response(1, reference, state='completed', response_code=0,
+            response_json=old_result, result_ref=dict(kind='resume', target_ref='S001', origin_attempt=0))
+    rejected_arguments = ['run', '--script', 'code/missing.py']
+    _, rejected = _send(server, f'S{length + 1:03d}', rejected_arguments)
+    assert rejected['result']['status'] == 'caller_error'
+    originals = ledger.list_for_step(1, read_only=True)
+    original_get = submission_ledger.SubmissionLedger.get
+    original_configuration = bridge._submission_configuration
+    lookups, configurations = [], []
+
+    def observe_get(self, step, reference, *, read_only=True):
+        assert read_only is True
+        lookups.append(reference)
+        return original_get(self, step, reference, read_only=read_only)
+
+    def observe_configuration(config, row, **kwargs):
+        configurations.append(row['submission_ref'])
+        return original_configuration(config, row, **kwargs)
+
+    monkeypatch.setattr(submission_ledger.SubmissionLedger, 'get', observe_get)
+    monkeypatch.setattr(bridge, '_submission_configuration', observe_configuration)
+    monkeypatch.setattr(e, 'main', lambda *args: pytest.fail('Closeout must not execute'))
+    terminal = bridge.terminal_caller_error(root, job, server.record)
+    assert terminal is not None and terminal['arguments'] == rejected_arguments
+    assert len(configurations) <= length + 1
+    assert len(lookups) <= (length // 2 if cross_attempt else 0)
+    assert ledger.list_for_step(1, read_only=True) == originals
+
+    # Even when its immediate parent was verified earlier in this scan, a new
+    # hop must bind the canonical original, not an unrelated intermediate ref.
+    with sqlite3.connect(str(ledger.path)) as connection:
+        connection.execute('UPDATE submissions SET result_ref = ? WHERE step = 1 AND submission_ref = ?',
+            (json.dumps(dict(kind='resume', target_ref='S002', origin_attempt=0)),
+                f'S{length // 2 + 1:03d}'))
+    with pytest.raises(e.IntegrityError, match='originating target binding'):
+        bridge.terminal_caller_error(root, job, server.record)
+
+
+def test_fw6_terminal_caller_error_loads_same_attempt_configuration_once(
+    tmp_path, monkeypatch, execution_registry
+):
+    root = _prepare_instance(tmp_path)
+    job = c.build_job(root, 1, 'W', [])
+    _, config, path = _bind_attempt(root, 1, job)
+    server = _make_bridge_server(root, 1, 0, path, config)
+    for index in range(1, 33):
+        _, reply = _send(server, f'S{index:03d}', ['capabilities'])
+        assert reply['code'] == 0
+    arguments = ['run', '--script', 'code/missing.py']
+    _, rejected = _send(server, 'S033', arguments)
+    assert rejected['result']['status'] == 'caller_error'
+    ledger = server.ledger
+    original_rows = ledger.list_for_step(1, read_only=True)
+    original_read = e.read
+    configuration_reads = []
+
+    def observe_read(path, *args, **kwargs):
+        candidate = Path(path)
+        if candidate.name == '000.json' and candidate.parent.name == 'interfaces':
+            configuration_reads.append(candidate)
+        return original_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(e, 'read', observe_read)
+    monkeypatch.setattr(e, 'main', lambda *args: pytest.fail('Closeout must not execute'))
+    terminal = bridge.terminal_caller_error(root, job, server.record)
+    assert terminal is not None and terminal['arguments'] == arguments
+    assert 1 <= len(configuration_reads) <= 2
+    assert ledger.list_for_step(1, read_only=True) == original_rows
 
 
 def test_fw7_late_false_external_identity_is_rejected_before_polling(
@@ -2754,6 +2975,52 @@ def test_fw7_late_false_external_identity_is_rejected_before_polling(
     assert resumed['code'] == 3 and resumed['result']['status'] == 'integrity_error'
     assert resumed['result'].get('recovery', {}).get('original_call_bound') is not True
     assert server.ledger.get(1, 'S001') == original
+    assert submissions == [call_id]
+
+
+def test_fw7_delayed_external_receipt_resumes_original_without_resubmission(
+    tmp_path, monkeypatch, remote_registry, fixed_code
+):
+    root = _prepare_instance(tmp_path, execution_config=dict(
+        executor='remote_execution:fixture', configuration=dict(max_seconds=60)))
+    work, config, path = _bind_attempt(root, 1, c.build_job(root, 1, 'W', []),
+        executor='remote_execution:fixture', exec_config=dict(max_seconds=60))
+    server = _make_bridge_server(root, 1, 0, path, config)
+    payload = work / 'code/payload.json'
+    payload.parent.mkdir(parents=True, exist_ok=True)
+    payload.write_text('{"message":"late original binding"}', encoding='utf-8')
+    submissions = []
+
+    def interrupt_submit(executor, descriptor):
+        submissions.append(descriptor.name)
+        raise _SimulatedCrash('Accepted before the external acknowledgement')
+
+    monkeypatch.setattr(DifferentExternalIdentity, 'submit', interrupt_submit)
+    with pytest.raises(_SimulatedCrash):
+        _send(server, 'S001', ['run', '--payload', 'code/payload.json', '--new-plan',
+            '--declare', 'late-external', '--question', 'Reconcile the original provider execution',
+            '--criterion', 'Resume the original without resubmission'])
+    ledger = server.ledger
+    call_id = ledger.get(1, 'S001')['call_id']
+    directory = Path(config['record_dir']) / 'calls' / call_id
+    accepted = c.read(directory / 'accepted.json')
+    monkeypatch.setattr(e, 'main', lambda *args: pytest.fail('Recovery must not execute'))
+    monkeypatch.setattr(DifferentExternalIdentity, 'status_details',
+        lambda *args, **kwargs: pytest.fail('Resume must hand off provider polling'))
+    monkeypatch.setattr(DifferentExternalIdentity, 'result',
+        lambda *args, **kwargs: pytest.fail('Resume must not collect a result'))
+    _, pending = _send(server, 'S002', ['resume', '--submission-ref', 'S001'])
+    assert pending['code'] == 2 and pending['result']['status'] == 'unknown'
+    assert pending['result']['recovery']['original_call_bound'] is False
+    assert pending['result']['handoff']['action'] == 'reconcile_or_stop'
+
+    c.write(directory / 'submission.json', dict(call_id=call_id, external_run_id='provider-A',
+        scope=config['scope'], mechanism_binding=accepted['mechanism_binding']))
+    _, resumed = _send(server, 'S003', ['resume', '--submission-ref', 'S001'])
+    assert resumed['code'] == 2 and resumed['result']['status'] == 'unknown'
+    assert resumed['result']['call_id'] == call_id and resumed['result']['accepted'] is True
+    assert resumed['result']['recovery']['original_call_bound'] is True
+    assert resumed['result']['handoff']['action'] == 'poll_original'
     assert submissions == [call_id]
 
 

@@ -5,7 +5,7 @@ from unittest.mock import patch
 import pytest
 
 from scidiscovery.research_loop import (
-    accepted_budget, contracts as c, controller, decision, guidance, supervision,
+    accepted_budget, contracts as c, controller, decision, guidance, protocol, supervision,
 )
 from scidiscovery.research_loop.output_repair import OutputRepairRequired
 from test_adaptive_a_budget import _prepare_publication_instance, _publish_synthetic
@@ -54,12 +54,15 @@ def test_conflicting_or_missing_scientific_advice_still_requires_author_correcti
     assert payload==before
 
 
-def test_legacy_supervision_still_requires_its_authored_result():
-    job=dict(role='A',research_strategy_version=3,supervision_request={})
-    payload=dict(scientific_result='Legacy assessment',next_action='continue_w',decision_request=None)
-    assert not decision.advice_returned(job,payload)
-    with pytest.raises(OutputRepairRequired):decision.validate_supervision(job,payload)
-    assert decision.validate_supervision(job,dict(payload,supervision_result='continue_existing'))=='continue_existing'
+def test_current_supervision_without_retired_markers_returns_advice():
+    job=dict(role='A',handoff_protocol=protocol.CURRENT,supervision_request={})
+    payload=dict(scientific_result='A scoped assessment',next_action='continue_w',decision_request=None)
+    before=copy.deepcopy(payload)
+    assert decision.advice_returned(job,payload)
+    assert decision.validate_supervision(job,payload)=='advice_returned'
+    assert decision.require_request(job,payload) is None
+    assert decision.validate_supervision(job,dict(payload,supervision_result='continue_existing'))=='advice_returned'
+    assert payload==before
 
 
 def test_operational_only_automatic_request_cannot_bypass_job_admission(tmp_path):

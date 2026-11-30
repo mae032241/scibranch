@@ -133,13 +133,16 @@ def test_fork_seed_materializes_saved_candidate_and_work_public_pages(tmp_path, 
     c.write(parent/'result-identity.json',dict(raw_ref=dict(path='raw.json'),result_ref=dict(path='result.json')))
     entry=dict(step=1,origin_identity=origin,member_ref=dict(path='member.json'),
         scientific_event=dict(path='event.json'),navigation_ref=dict(path='navigation.json'))
-    monkeypatch.setattr(originals,'_manifest',lambda root:dict(cut=dict(history=dict(prefix=prefix)),prefix_entries=[entry]))
+    seed=accepted_search.empty()
+    c.write(parent/'breadth-snapshot.json',seed)
+    snapshot_ref=dict(c.file_ref(parent/'breadth-snapshot.json'),origin_identity=origin)
+    monkeypatch.setattr(originals,'_manifest',lambda root:dict(
+        cut=dict(history=dict(prefix=prefix,breadth_snapshot=snapshot_ref)),prefix_entries=[entry]))
     monkeypatch.setattr(originals,'selected_source',lambda root:source)
     monkeypatch.setattr(originals,'for_origin',lambda *args,**kwargs:source)
     monkeypatch.setattr(originals,'source_for_ref',lambda *args:source)
     monkeypatch.setattr(originals,'resolve_ref',lambda owner,ref:parent/ref['path'])
     monkeypatch.setattr(originals,'source_record',lambda owner,name:parent/name)
-    seed=accepted_search.empty()
     frozen,rows,_=accepted_prefix.fork_seed(child,dict(goal_id='child'),search_seed=seed,identity_root=child)
     public=accepted_prefix.visibility(child,frozen)
     navigation=c.read(public/nav_path)

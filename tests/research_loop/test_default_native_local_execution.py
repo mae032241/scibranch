@@ -14,6 +14,7 @@ import pytest
 
 from scidiscovery.research_loop import budget, contracts as c, execution, experiments as e, native, runtime
 from scidiscovery.research_loop import controller
+from execution_fixtures import execution_registry
 from test_history_handoff import finish
 
 
