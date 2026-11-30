@@ -57,11 +57,12 @@ def test_current_task_view_binds_inputs_without_host_paths_and_diagnoses_old_ver
         assert 'formal_review_capability' not in task
 
 
-def test_assessor_author_correction_uses_its_bound_control_instruction():
-    job = dict(role='A', author_correction=dict(reason='implementation_unresolved'))
+@pytest.mark.parametrize('correction',['engineering_repair','author_correction','correction_request'])
+def test_assessor_correction_uses_its_bound_control_instruction(correction):
+    job = dict(role='A', **{correction: dict(reason='implementation_unresolved')})
     assert not guidance.advisory_assessment(job)
     contract = guidance.role_contract(job)
-    assert 'author correction in the task instruction' in contract
+    assert 'correction request in the task instruction' in contract
     assert 'supervision_result' not in contract and 'Returning deliver or finish' not in contract
 
 
@@ -309,8 +310,8 @@ def test_prepared_readiness_then_return_and_reassessment(tmp_path,backend_name,a
     assert guidance.DELIVERY_JUDGMENT not in prompt+instruction
     assert prompt.count(guidance.DELIVERY_HIGH_LEVERAGE_GAPS)==1
     assert guidance.DELIVERY_REASSESSMENT_CONVERGENCE not in prompt+instruction
-    assert 'Return work only for feasible action on an unmet objective or material evidence gap that could change the decision' in task['role_contract']
-    assert 'within remaining budget and permissions' in task['role_contract']
+    assert 'Continue research by default when a stated material objective is unmet or unverified' in task['role_contract']
+    assert 'within the original remaining budget and permissions' in task['role_contract']
     assert task['role_contract']==first['role_purpose_instruction']
     # Final A whitelist: the reviewed W conclusion is the direct parent, so its
     # duplicate preview, unusable capabilities and generic graph prose are omitted.
@@ -738,6 +739,12 @@ def test_repair_criterion_advice_is_frozen_only_for_final_delivery_review(monkey
     assert contract.count(advice)==expected
     rendered=instruction+'\n'+prompt if transport=='developer' else prompt
     assert rendered.count(advice)==expected
+    continuation=('Continue research by default when a stated material objective is unmet or unverified and feasible '
+        'work within the original remaining budget and permissions could materially improve it, resolve a '
+        'material evidence gap, or change the candidate supported by evidence. Include time for preparation, '
+        'execution, reporting and independent reassessment; ')
+    assert contract.count(continuation)==expected
+    assert rendered.count(continuation)==expected
     assert contract.count(guidance.RELATIVE_TARGET_GUIDANCE)==expected
     if role=='A':
         assert rendered.count(guidance.RELATIVE_TARGET_GUIDANCE)==expected

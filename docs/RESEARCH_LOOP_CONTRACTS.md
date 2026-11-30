@@ -1027,9 +1027,8 @@ attempts, including when no call was bound. An explicit non-Local preparation
 refusal after binding retains its original `call_id` without redispatch.
 `exp resume`
 points directly to the original submission and validates its frozen attempt
-configuration. Fork source checks observe the relevant submission ledger under
-the source guard. If a zero-write observation is unavailable, the affected fork
-is refused and its source is preserved.
+configuration. Fork and instance deletion check the relevant submission ledger
+under their lifecycle guards. Both require a zero-write observation.
 `register` and `collect` facts are recorded and reconciled independently. An
 initial candidate declaration can fill missing fields using a finite observed
 metric. A conflicting label or metric preserves the entire original candidate
@@ -1047,14 +1046,14 @@ recovery verifies the staged file's inode and SHA-256 recorded in
 `host-runtime/submission-ledger.sqlite` before confirming publication. Managed W
 `exp compile` with worker view v1 stages its public client stub under the reserved
 `.scid-compile-staging` directory beside the target after retaining the private
-package and binding. The task's scientific inventory excludes that staging
-directory. Compile syncs the stub and directory before recording the staged
+package and binding. The task's scientific inventory and the instance file inventory exclude this
+reserved directory under the W node's `artifacts/` tree. Compile syncs the stub and directory before recording the staged
 identity, then atomically moves the same inode into place without replacing the
 target. Both directories are synced before recording publication.
 Retry and resume verify the original package, client and public stub against
 the staged identity. A missing staged proof leaves the result unknown. Read-only
 observation leaves pending publications untouched. Fork
-closures/manifests and instance archives exclude only the exact host-private
+closures/manifests and instance inventories exclude the exact host-private ledger
 paths `host-runtime/submission-ledger.sqlite{,-wal,-shm,-journal}` and
 `host-runtime/.submission-staging`—never a wildcard such as `*.sqlite`, so
 scientific SQLite artifacts like `artifacts/results.sqlite` remain deliverable.
@@ -2070,6 +2069,14 @@ real-model, solver or scientific qualification.
 `instance_delete.py` removes only an explicitly named current-protocol instance,
 bound to its goal ID, frozen settings reference and operation ID. Unused prepared,
 paused and completed roots must pass the existing lifecycle quiescence checks.
+Fork and deletion use the accepted job index for native attempts and managed
+record directories (`project/nodes/<step>/work/lineage` and
+`host-runtime/experiment-control/<step>/records`). Step and native continuation
+directory names use canonical zero-padding to at least three digits. An orphan
+control directory or native intent blocks the operation. Deletion checks every
+unresolved bound `run` in the instance ledger against the exact step and call's
+verified terminal or permanent retirement original. If the ledger cannot be
+read without writing, deletion stops before retirement.
 Necessary accepted, submission, terminal, authority and retirement controls still
 prove stopping and identity; missing unselected science, old code drafts or removed
 exports are not deletion prerequisites. Active owner/source-reader locks, unknown

@@ -217,7 +217,7 @@ def _ensure_private_file_mode(path: Path, *, create: bool = False) -> None:
         if not create:
             return
         raise IntegrityError('Submission ledger file permissions could not be verified') from None
-    except OSError as error:
+    except (OSError, NotImplementedError) as error:
         raise IntegrityError('Submission ledger file permissions could not be verified') from error
 
 

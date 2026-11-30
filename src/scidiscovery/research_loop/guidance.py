@@ -295,22 +295,23 @@ def role_contract(job, *, review_phase=None):
             phase=DELIVERY_HIGH_LEVERAGE_GAPS
         else:
             phase=DELIVERY_REVIEW_CURRENT_EVIDENCE
-        return ('Before delivery, assess the original material objectives. Check claims against original criteria, '
-            'the stated roles of the evidence and its independence. Evidence used to select or refine a candidate '
-            'is conditional; independent confirmation requires evidence not used for those choices. Where permitted, '
-            'verify decisive results from retained artifacts. '
+        return ('Assess original material objectives and claims against original criteria, evidence roles and '
+            'independence. Evidence used to select or refine a candidate is conditional; independent confirmation '
+            'needs evidence unused for those choices. Where permitted, verify decisive retained results. '
             +DELIVERY_CANDIDATE_COMPARISON+RELATIVE_TARGET_GUIDANCE+DELIVERY_REVIEW_COVERAGE+
             DELIVERY_REPAIR_CRITERION+
-            'Return work only for feasible action on an unmet objective or material evidence gap that could change '
-            'the decision within remaining budget and permissions, including preparation, execution, reporting '
-            'and independent reassessment; prefer such work when comparable evidence shows a material tradeoff '
+            'Continue research by default when a stated material objective is unmet or unverified and feasible '
+            'work within the original remaining budget and permissions could materially improve it, resolve a '
+            'material evidence gap, or change the candidate supported by evidence. Include time for preparation, '
+            'execution, reporting and independent reassessment; prefer such work when '
+            'comparable evidence shows a material tradeoff '
             'or regression on an original primary objective that the action could resolve or avoid, before '
             'accepting that loss. Skip non-material polish. '
             +phase+
             'Blocked gaps or unused budget alone do not warrant reopening. Avoid unchanged repeats. '
-            'When stopping, deliver the best usable retained candidate under original conditions with limitations, '
-            'or finish if none is deliverable; for each open material gap, state what checks show or miss and why '
-            'no feasible work remains. See delivery_selection for action choices and request format.')
+            'On stopping, deliver the best usable retained candidate under original conditions with limitations, '
+            'or finish if none is usable; for each material gap, state what checks show or miss and why '
+            'no feasible work remains.')
     if scope=='delivery_correction':
         return (('Independent review found a material objective or evidence gap; complete one bounded focused check. Report '
             if job.get('worker_delivery_owner') is True else
@@ -340,9 +341,9 @@ def role_contract(job, *, review_phase=None):
             route=('Judge the retained candidates and claims and choose one of the closeout action options. '
                 'No new exploration is possible. '+DELIVERY_CANDIDATE_COMPARISON)
         else:
-            # Ordinary advice was handled above. A returning as an author
-            # has a specific control correction and its own frozen action menu.
-            route='Address the author correction in the task instruction using the available response fields. '
+            # Ordinary advice was handled above. A returning for a correction
+            # has a specific control request and its own frozen action menu.
+            route='Address the correction request in the task instruction using the available response fields. '
         return route+ASSESSMENT_SCOPE
     return ''
 

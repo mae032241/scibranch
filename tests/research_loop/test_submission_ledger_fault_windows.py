@@ -1831,6 +1831,419 @@ def test_fw6_first_fresh_lookup_observes_completed_unsealed_local_original(
     assert len(dispatched) == 1
 
 
+@pytest.mark.parametrize('first_recovery', ['retry', 'resume'])
+@pytest.mark.parametrize('late_evidence', ['process', 'completed'])
+@pytest.mark.parametrize('previous_ref', ['unsealed', 'bound_call'])
+def test_fw6_first_recovery_retains_late_local_acceptance(
+    tmp_path, monkeypatch, execution_registry, fixed_code,
+    first_recovery, late_evidence, previous_ref,
+):
+    root = _prepare_instance(tmp_path)
+    work, config, config_path = _bind_attempt(root, 1, c.build_job(root, 1, 'W', []))
+    server = _make_bridge_server(root, 1, 0, config_path, config)
+    ledger = submission_ledger.SubmissionLedger(server.ledger_path)
+    script = work / 'code/late-recovery.py'
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text('print("original call only")\n', encoding='utf-8')
+    dispatches = []
+
+    def interrupt_submit(executor, descriptor):
+        dispatches.append(descriptor.name)
+        raise _SimulatedCrash('Accepted before the first response was sealed')
+
+    monkeypatch.setattr(local_experiments.LocalExecution, 'submit', interrupt_submit)
+    raw = bridge._encoded(dict(submission_ref='S001', arguments=[
+        'run', '--experiment-dir', 'experiments/late-recovery', '--script', 'code/late-recovery.py',
+        '--declare', 'late', '--question', 'Recover original acceptance',
+        '--criterion', 'Preserve the exact original without dispatch']))
+    with pytest.raises(_SimulatedCrash):
+        bridge._handle(server, raw)
+    row = ledger.get(1, 'S001')
+    assert row['response'] is None and row['result_ref'] is None
+    call_id = row['call_id']
+    directory = Path(config['record_dir']) / 'calls' / call_id
+    accepted = c.read(directory / 'accepted.json')
+    if previous_ref == 'bound_call':
+        ledger.record_response(1, 'S001', state='unknown', response_code=2,
+            response_json=dict(bridge._unknown()['result'], call_id=call_id),
+            result_ref=bridge._bound_call_ref(row))
+    # Model the original launcher publishing its receipts after the bridge died.
+    # These exact identity bindings are sufficient for cached-proof verification;
+    # a fresh provider observation is deliberately outside retry/resume.
+    c.write(directory / 'process.json', dict(task_ref=dict(path=str(directory / 'accepted.json')),
+        pid=987654321, start_ticks=123, pgid=987654321, sid=987654321))
+    c.write(directory / 'submission.json', dict(call_id=call_id, external_run_id=call_id,
+        scope=config['scope'], mechanism_binding=accepted['mechanism_binding']))
+    if late_evidence == 'completed':
+        c.write(directory / 'completed.json', dict(call_id=call_id, scope=config['scope'],
+            mechanism_binding=accepted['mechanism_binding'], status='known_success', outputs=[], proofs=[]))
+    monkeypatch.setattr(e, 'main', lambda *args: pytest.fail('Recovery must not redispatch'))
+    seals = []
+    real_record_response = server.ledger.record_response
+
+    def track_seal(step, reference, **kwargs):
+        if reference == 'S001':
+            seals.append(kwargs)
+        return real_record_response(step, reference, **kwargs)
+
+    monkeypatch.setattr(server.ledger, 'record_response', track_seal)
+    if first_recovery == 'retry':
+        bridge._handle(server, raw)
+        first = c.read(server.directory / 'response.json')
+    else:
+        _, first = _send(server, 'S002', ['resume', '--submission-ref', 'S001'])
+    original = ledger.get(1, 'S001')
+    assert len(seals) == 1
+    assert original['state'] == 'unknown'
+    assert original['result_ref']['kind'] == 'calls'
+    proof = original['result_ref']['calls'][0]
+    assert proof['accepted'] == e.proof(directory / 'accepted.json')
+    assert proof['completed'] == (e.proof(directory / 'completed.json') if late_evidence == 'completed' else None)
+    assert first['code'] == 2 and first['result']['status'] == 'unknown'
+    assert first['result']['accepted'] is True and first['result']['call_id'] == call_id
+    assert 'no sealed original response' not in first['result']['note']
+    if first_recovery == 'resume':
+        assert first['result']['recovery'] == dict(submission_ref='S001', attempt=0,
+            current_attempt_match=True, original_call_bound=True,
+            same_turn_wait=experiment_client.supports_same_turn_wait(config['execution_interface']))
+        assert first['result']['handoff']['action'] == 'poll_original'
+        _, replay = _send(server, 'S002', ['resume', '--submission-ref', 'S001'])
+        assert replay == first
+    else:
+        bridge._handle(server, raw)
+        assert c.read(server.directory / 'response.json') == first
+    assert ledger.get(1, 'S001') == original
+    assert len(seals) == 1 and dispatches == [call_id]
+
+
+@pytest.mark.parametrize('fault_window', ['after_accept', 'after_observation'])
+@pytest.mark.parametrize('damage', ['invalid_json', 'scalar_json', 'call', 'scope', 'attempt', 'interface'])
+def test_fw6_acceptance_promotion_rejects_damaged_original(
+    tmp_path, monkeypatch, execution_registry, fixed_code, fault_window, damage,
+):
+    root = _prepare_instance(tmp_path)
+    work, config, config_path = _bind_attempt(root, 1, c.build_job(root, 1, 'W', []))
+    server = _make_bridge_server(root, 1, 0, config_path, config)
+    script = work / 'code/damaged-acceptance.py'
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text('raise AssertionError("must never launch")\n', encoding='utf-8')
+    dispatches = []
+
+    def damage_receipt(call_id):
+        path = Path(config['record_dir']) / 'calls' / call_id / 'accepted.json'
+        accepted = c.read(path)
+        if damage in {'invalid_json', 'scalar_json'}:
+            replacement = path.with_name('damaged-accepted.json')
+            replacement.write_text('{' if damage == 'invalid_json' else 'null\n', encoding='utf-8')
+            replacement.replace(path)
+        else:
+            if damage == 'call':
+                accepted['call_id'] = 'different-original'
+            elif damage == 'scope':
+                accepted['scope'] = dict(accepted['scope'], step=2)
+            elif damage == 'attempt':
+                accepted['native_attempt'] = dict(accepted['native_attempt'], number=1)
+            else:
+                accepted['interface'] = dict(accepted['interface'], executor='different:executor')
+            c.write(path, accepted)
+
+    def interrupt_submit(executor, descriptor):
+        dispatches.append(descriptor.name)
+        if fault_window == 'after_accept':
+            damage_receipt(descriptor.name)
+            raise OSError('Accepted original damaged before response acquisition')
+        raise _SimulatedCrash('Accepted before its original response')
+
+    monkeypatch.setattr(local_experiments.LocalExecution, 'submit', interrupt_submit)
+    raw = bridge._encoded(dict(submission_ref='S001', arguments=[
+        'run', '--experiment-dir', 'experiments/damaged-acceptance', '--script', 'code/damaged-acceptance.py',
+        '--declare', 'damaged', '--question', 'Verify the exact accepted original',
+        '--criterion', 'Never promote damaged or mismatched acceptance']))
+    real_bound_call_outcome = e.bound_call_outcome
+    if fault_window == 'after_observation':
+        with pytest.raises(_SimulatedCrash):
+            bridge._handle(server, raw)
+        call_id = dispatches[0]
+        directory = Path(config['record_dir']) / 'calls' / call_id
+        # A late original process receipt makes the observer fall through to
+        # normal call lookup. Damage its accepted identity before proof sealing.
+        c.write(directory / 'process.json', dict(task_ref=dict(path=str(directory / 'accepted.json')),
+            pid=987654321, start_ticks=123, pgid=987654321, sid=987654321))
+
+        def damage_after_observation(*args, **kwargs):
+            result = real_bound_call_outcome(*args, **kwargs)
+            assert result is None
+            damage_receipt(call_id)
+            return result
+
+        monkeypatch.setattr(e, 'bound_call_outcome', damage_after_observation)
+    bridge._handle(server, raw)
+    first = c.read(server.directory / 'response.json')
+    assert first['code'] == 3 and first['result']['status'] == 'integrity_error'
+    assert first['result'].get('accepted') is not True
+    ledger = submission_ledger.SubmissionLedger(server.ledger_path)
+    original = ledger.get(1, 'S001')
+    assert original['result_ref'] is None and original['response'] is None
+    monkeypatch.setattr(e, 'bound_call_outcome', real_bound_call_outcome)
+    monkeypatch.setattr(e, 'main', lambda *args: pytest.fail('Damaged original must not be resubmitted'))
+    bridge._handle(server, raw)
+    retry = c.read(server.directory / 'response.json')
+    assert retry['result'].get('accepted') is not True
+    assert retry['result']['status'] != 'known_not_started'
+    _, resumed = _send(server, 'S002', ['resume', '--submission-ref', 'S001'])
+    assert resumed['result'].get('accepted') is not True
+    assert resumed['result']['status'] != 'known_not_started'
+    assert not bridge._has_accepted_call_evidence(ledger.get(1, 'S001'))
+    assert dispatches == [original['call_id']]
+
+
+@pytest.mark.parametrize('lock_name', ['node', 'accept'])
+@pytest.mark.parametrize('response_acceptance', [True, False])
+def test_fw6_post_accept_failure_keeps_proof_during_real_lock_contention(
+    tmp_path, monkeypatch, execution_registry, fixed_code, lock_name, response_acceptance,
+):
+    root = _prepare_instance(tmp_path)
+    work, config, config_path = _bind_attempt(root, 1, c.build_job(root, 1, 'W', []))
+    server = _make_bridge_server(root, 1, 0, config_path, config)
+    script = work / 'code/locked-startup.py'
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text('raise AssertionError("startup never acknowledged")\n', encoding='utf-8')
+
+    def fail_after_accept(executor, descriptor):
+        raise OSError('Accepted call failed before process receipt')
+
+    monkeypatch.setattr(local_experiments.LocalExecution, 'submit', fail_after_accept)
+    real_execute = bridge._execute
+    real_bound_call_outcome = e.bound_call_outcome
+    held = []
+
+    def execute_then_hold_lock(*args, **kwargs):
+        response = real_execute(*args, **kwargs)
+        assert response['result']['accepted'] is True
+        if not response_acceptance:
+            response['result'].pop('accepted')
+        path = (Path(config['record_dir']) / 'node.lock' if lock_name == 'node' else
+            Path(config['admission']['directory']) / 'accept.lock')
+        fd = os.open(path, os.O_RDONLY)
+        held.append(fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        contended = real_bound_call_outcome(config, response['result']['call_id'], read_only=True)
+        assert contended['status'] == 'unknown' and contended.get('accepted') is not True
+        return response
+
+    monkeypatch.setattr(bridge, '_execute', execute_then_hold_lock)
+    monkeypatch.setattr(e, 'bound_call_outcome',
+        lambda *args, **kwargs: pytest.fail('Published acceptance must not enter binding-only recovery'))
+    try:
+        raw, first = _send(server, 'S001', [
+            'run', '--experiment-dir', 'experiments/locked-startup', '--script', 'code/locked-startup.py',
+            '--declare', 'locked', '--question', 'Preserve accepted proof under contention',
+            '--criterion', 'No acceptance downgrade'])
+    finally:
+        for fd in held:
+            os.close(fd)
+    ledger = submission_ledger.SubmissionLedger(server.ledger_path)
+    original = ledger.get(1, 'S001')
+    call_id = original['call_id']
+    directory = Path(config['record_dir']) / 'calls' / call_id
+    assert first['result']['status'] == 'unknown'
+    assert first['result']['accepted'] is True
+    assert original['result_ref']['kind'] == 'calls'
+    assert original['result_ref']['calls'][0]['accepted'] == e.proof(directory / 'accepted.json')
+    directory.rename(tmp_path / 'saved-locked-call')
+    bridge._handle(server, raw)
+    assert c.read(server.directory / 'response.json')['result']['status'] == 'integrity_error'
+    assert ledger.get(1, 'S001') == original
+
+
+def test_fw6_bound_call_alias_resume_retains_exact_origin_attempt(
+    tmp_path, monkeypatch, execution_registry, fixed_code,
+):
+    root = _prepare_instance(tmp_path, resume_policy=dict(
+        max_attempts=2, protocol='codex_exec_resume', usage_scope='turn', output_repair=True))
+    job = c.build_job(root, 1, 'W', [])
+    work, config0, config_path = _bind_attempt(root, 1, job)
+    server0 = _make_bridge_server(root, 1, 0, config_path, config0)
+    ledger = submission_ledger.SubmissionLedger(server0.ledger_path)
+    script = work / 'code/alias-origin.py'
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text('print("original attempt")\n', encoding='utf-8')
+
+    def interrupt_submit(executor, descriptor):
+        raise _SimulatedCrash('Original accepted before response seal')
+
+    monkeypatch.setattr(local_experiments.LocalExecution, 'submit', interrupt_submit)
+    arguments = ['run', '--experiment-dir', 'experiments/alias-origin', '--script', 'code/alias-origin.py',
+        '--declare', 'alias', '--question', 'Retain exact attempt identity',
+        '--criterion', 'No current authority from a later alias']
+    with pytest.raises(_SimulatedCrash):
+        bridge._handle(server0, bridge._encoded(dict(submission_ref='S001', arguments=arguments)))
+    target = ledger.get(1, 'S001')
+    call_id = target['call_id']
+    directory = Path(config0['record_dir']) / 'calls' / call_id
+    accepted = c.read(directory / 'accepted.json')
+    c.write(directory / 'submission.json', dict(call_id=call_id, external_run_id=call_id,
+        scope=config0['scope'], mechanism_binding=accepted['mechanism_binding']))
+    # Freeze the original acceptance, then retain a binding-only lookup receipt
+    # from a later native attempt, as produced by the old uncertainty path.
+    bridge._resolve_submission_internal(ledger, target, config=config0, work=work, attempt=0,
+        config_sha256=submission_ledger.canonical_sha256(config0))
+    original = ledger.get(1, 'S001')
+    _, config1, config_path = _bind_attempt(root, 1, job, attempt=1)
+    server1 = _make_bridge_server(root, 1, 1, config_path, config1)
+    ledger.reserve(1, 'S002', attempt=1, command='lookup',
+        request_bytes=bridge._encoded(dict(submission_ref='S002', arguments=['lookup', '--call-id', call_id])),
+        config_sha256=submission_ledger.canonical_sha256(config1))
+    ledger.bind_call(1, 'S002', call_id)
+    ledger.record_response(1, 'S002', state='unknown', response_code=2,
+        response_json=dict(bridge._unknown()['result'], call_id=call_id),
+        result_ref=bridge._bound_call_ref(original))
+    alias = ledger.get(1, 'S002')
+    monkeypatch.setattr(e, 'main', lambda *args: pytest.fail('Alias recovery must not redispatch'))
+    _, resumed = _send(server1, 'S003', ['resume', '--submission-ref', 'S002'])
+    assert resumed['result']['accepted'] is True and resumed['result']['call_id'] == call_id
+    assert resumed['result']['recovery'] == dict(submission_ref='S001', attempt=0,
+        current_attempt_match=False, original_call_bound=True, same_turn_wait=False)
+    assert resumed['result']['handoff']['action'] == 'reconcile_or_stop'
+    assert resumed['result']['handoff']['reason'] == 'original_attempt_reconciliation_required'
+    assert ledger.get(1, 'S003')['result_ref'] == dict(kind='resume', target_ref='S001', origin_attempt=0)
+    _, replay = _send(server1, 'S003', ['resume', '--submission-ref', 'S002'])
+    assert replay == resumed
+    assert ledger.get(1, 'S001') == original and ledger.get(1, 'S002') == alias
+
+
+@pytest.mark.parametrize('command', ['query', 'lookup'])
+@pytest.mark.parametrize('recovery', ['retry', 'resume'])
+def test_fw6_bound_call_alias_replay_preserves_readonly_original(
+    tmp_path, monkeypatch, execution_registry, fixed_code, command, recovery,
+):
+    root = _prepare_instance(tmp_path)
+    work, config, config_path = _bind_attempt(root, 1, c.build_job(root, 1, 'W', []))
+    server = _make_bridge_server(root, 1, 0, config_path, config,
+        launch=lambda *args: pytest.fail('An unpublished original must never launch'))
+    ledger = submission_ledger.SubmissionLedger(server.ledger_path)
+    script = work / 'code/alias-readonly.py'
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text('raise AssertionError("must never launch")\n', encoding='utf-8')
+    real_publish = instance_archive._publish
+
+    def crash_before_call_publication(source, destination):
+        if Path(destination).parent == Path(config['record_dir']) / 'calls':
+            raise _SimulatedCrash('Interrupted before atomic call publication')
+        return real_publish(source, destination)
+
+    monkeypatch.setattr(instance_archive, '_publish', crash_before_call_publication)
+    with pytest.raises(_SimulatedCrash):
+        _send(server, 'S001', ['run', '--experiment-dir', 'experiments/alias-readonly',
+            '--script', 'code/alias-readonly.py', '--declare', 'alias-readonly',
+            '--question', 'Keep cached observation read only', '--criterion', 'No original retirement'])
+    monkeypatch.setattr(instance_archive, '_publish', real_publish)
+    original = ledger.get(1, 'S001')
+    call_id = original['call_id']
+    assert not (Path(config['record_dir']) / 'calls' / call_id).exists()
+    held = os.open(Path(config['record_dir']) / 'node.lock', os.O_RDONLY)
+    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        raw, first = _send(server, 'S002', [command, '--call-id', call_id])
+    finally:
+        os.close(held)
+    alias = ledger.get(1, 'S002')
+    assert first['result']['status'] == 'unknown'
+    assert alias['result_ref'] == bridge._bound_call_ref(original)
+    assert ledger.get(1, 'S001') == original
+    assert ledger.unresolved_fork_runs({1}) == [(1, call_id)]
+    monkeypatch.setattr(e, 'main', lambda *args: pytest.fail('Cached observation must not redispatch'))
+    if recovery == 'retry':
+        bridge._handle(server, raw)
+        replay = c.read(server.directory / 'response.json')
+    else:
+        _, replay = _send(server, 'S003', ['resume', '--submission-ref', 'S002'])
+    assert replay['code'] == 2
+    assert replay['result']['status'] == 'known_not_started'
+    assert replay['result']['accepted'] is False
+    assert replay['result']['call_id'] == call_id
+    assert ledger.get(1, 'S001') == original
+    assert ledger.get(1, 'S002') == alias
+    assert ledger.unresolved_fork_runs({1}) == [(1, call_id)]
+
+
+@pytest.mark.parametrize('alias_attempt', [0, 1])
+def test_fw6_previously_sealed_alias_resume_verifies_direct_attempt(
+    tmp_path, monkeypatch, execution_registry, fixed_code, alias_attempt,
+):
+    root = _prepare_instance(tmp_path, resume_policy=dict(
+        max_attempts=2, protocol='codex_exec_resume', usage_scope='turn', output_repair=True))
+    job = c.build_job(root, 1, 'W', [])
+    work, config0, config_path = _bind_attempt(root, 1, job)
+    server0 = _make_bridge_server(root, 1, 0, config_path, config0)
+    ledger = submission_ledger.SubmissionLedger(server0.ledger_path)
+    script = work / 'code/old-alias-origin.py'
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text('print("original attempt")\n', encoding='utf-8')
+
+    def interrupt_submit(executor, descriptor):
+        raise _SimulatedCrash('Original accepted before response seal')
+
+    monkeypatch.setattr(local_experiments.LocalExecution, 'submit', interrupt_submit)
+    with pytest.raises(_SimulatedCrash):
+        _send(server0, 'S001', ['run', '--experiment-dir', 'experiments/old-alias-origin',
+            '--script', 'code/old-alias-origin.py', '--declare', 'old-alias',
+            '--question', 'Retain exact old receipt provenance', '--criterion', 'No new attempt authority'])
+    target = ledger.get(1, 'S001')
+    call_id = target['call_id']
+    directory = Path(config0['record_dir']) / 'calls' / call_id
+    accepted = c.read(directory / 'accepted.json')
+    c.write(directory / 'submission.json', dict(call_id=call_id, external_run_id=call_id,
+        scope=config0['scope'], mechanism_binding=accepted['mechanism_binding']))
+    bridge._resolve_submission_internal(ledger, target, config=config0, work=work, attempt=0,
+        config_sha256=submission_ledger.canonical_sha256(config0))
+    original = ledger.get(1, 'S001')
+    assert original['result_ref']['kind'] == 'calls'
+    _, config1, config_path = _bind_attempt(root, 1, job, attempt=1)
+    server1 = _make_bridge_server(root, 1, 1, config_path, config1)
+    alias_config = config1 if alias_attempt == 1 else config0
+    ledger.reserve(1, 'S002', attempt=alias_attempt, command='lookup',
+        request_bytes=bridge._encoded(dict(submission_ref='S002', arguments=['lookup', '--call-id', call_id])),
+        config_sha256=submission_ledger.canonical_sha256(alias_config))
+    ledger.bind_call(1, 'S002', call_id)
+    ledger.record_response(1, 'S002', state='unknown', response_code=2,
+        response_json=dict(bridge._unknown()['result'], call_id=call_id),
+        result_ref=bridge._bound_call_ref(original))
+    alias = ledger.get(1, 'S002')
+    arguments = ['resume', '--submission-ref', 'S002']
+    raw = bridge._encoded(dict(submission_ref='S003', arguments=arguments))
+    ledger.reserve(1, 'S003', attempt=1, command='resume', request_bytes=raw,
+        config_sha256=submission_ledger.canonical_sha256(config1))
+    # The prior same-protocol implementation sealed the direct alias identity
+    # in both the result reference and its public recovery envelope.
+    old_result = dict(bridge._unknown()['result'], call_id=call_id, accepted=True,
+        submission_ref='S002', recovery=dict(submission_ref='S002', attempt=1,
+            current_attempt_match=True, original_call_bound=True,
+            same_turn_wait=experiment_client.supports_same_turn_wait(config1['execution_interface'])),
+        handoff=dict(action='poll_original', reason='same_attempt_original_bound', call_id=call_id,
+            instruction='Query only this verified same-attempt original call; never resubmit.'))
+    ledger.record_response(1, 'S003', state='completed', response_code=2,
+        response_json=old_result, result_ref=dict(kind='resume', target_ref='S002', origin_attempt=1))
+    sealed_resume = ledger.get(1, 'S003')
+    monkeypatch.setattr(e, 'main', lambda *args: pytest.fail('Sealed alias resume must not redispatch'))
+    bridge._handle(server1, raw)
+    replay = c.read(server1.directory / 'response.json')
+    if alias_attempt == 1:
+        assert replay['code'] == 2
+        assert replay['result']['accepted'] is True and replay['result']['call_id'] == call_id
+        assert replay['result']['recovery'] == dict(submission_ref='S001', attempt=0,
+            current_attempt_match=False, original_call_bound=True, same_turn_wait=False)
+        assert replay['result']['handoff']['action'] == 'reconcile_or_stop'
+        assert replay['result']['handoff']['reason'] == 'original_attempt_reconciliation_required'
+    else:
+        # A numerically valid saved attempt that belongs to neither the alias
+        # nor the original cannot use the old direct-alias compatibility path.
+        assert replay['code'] == 3 and replay['result']['status'] == 'integrity_error'
+    assert ledger.get(1, 'S001') == original
+    assert ledger.get(1, 'S002') == alias
+    assert ledger.get(1, 'S003') == sealed_resume
+
+
 def test_fw6_unbound_known_not_started_receipt_survives_attempt_change(
     tmp_path, monkeypatch, execution_registry, fixed_code
 ):
@@ -2289,7 +2702,7 @@ def test_fw9_same_version_fork_excludes_ledger_and_delivers_sqlite_scientific_ar
         # The exact rollback-journal name is private even on a WAL installation.
         journal_path.write_bytes(b'fixture-journal-exclusion')
         # instance_archive must exclude the ledger companions with zero ledger gaps.
-        archive_entries = list(instance_archive._inventory(parent))
+        archive_entries = list(instance_archive._inventory(parent, head=accepted_budget.read(parent)))
         excluded_reasons = {row['path']: row['reason'] for row in archive_entries if row['kind'] == 'excluded'}
         assert excluded_reasons['host-runtime/submission-ledger.sqlite'] == 'host_private_submission_ledger'
         assert excluded_reasons['host-runtime/submission-ledger.sqlite-wal'] == 'host_private_submission_ledger'

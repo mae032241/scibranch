@@ -600,6 +600,32 @@ def test_delete_preserves_bound_submission_without_terminal_original(instance, s
     assert not (instance / owner.RETIREMENT).exists()
 
 
+@pytest.mark.parametrize('suffix', ['-wal', '-shm', '-journal'])
+def test_delete_normalizes_unavailable_zero_write_ledger_without_touching_originals(instance, suffix):
+    from scidiscovery.research_loop import submission_ledger
+    path = submission_ledger.ledger_path(instance)
+    ledger = submission_ledger.SubmissionLedger(path)
+    ledger.reserve(1, 'S001', attempt=0, command='run', request_bytes=b'{}', config_sha256='a' * 64)
+    sidecar = path.with_name(path.name + suffix)
+    sidecar.write_bytes(b'Residual sidecar must not be opened by SQLite or removed.\n')
+    sidecar.chmod(0o600)
+    request = _request(instance)
+    originals = [path, sidecar]
+    before = {item: (item.read_bytes(), item.stat()) for item in originals}
+    siblings = set(path.parent.iterdir())
+    with pytest.raises(archive.files.ArchiveError, match='without writing') as error:
+        deletion.delete_instance(instance, **request)
+    assert isinstance(error.value.__cause__, submission_ledger.ReadOnlyUnavailable)
+    for item, (raw, info) in before.items():
+        assert item.read_bytes() == raw
+        after = item.stat()
+        assert (after.st_dev, after.st_ino, after.st_mode, after.st_mtime_ns, after.st_ctime_ns) == (
+            info.st_dev, info.st_ino, info.st_mode, info.st_mtime_ns, info.st_ctime_ns)
+    assert set(path.parent.iterdir()) - siblings <= {path.parent / 'storage.lock'}
+    assert not (instance / owner.RETIREMENT).exists()
+    assert not _record_path(instance, request['operation_id']).exists()
+
+
 @pytest.mark.parametrize('retired', [False, True])
 def test_delete_reconciles_unknown_response_from_verified_same_call_terminal(instance, retired):
     from scidiscovery.research_loop import submission_ledger

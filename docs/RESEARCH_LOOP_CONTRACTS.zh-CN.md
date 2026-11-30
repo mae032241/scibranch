@@ -375,8 +375,7 @@ W 交付核准确留存观察事实，真实 missing/blocked 和宿主例外保�
 未发布绑定用准确 `call_id` 寻址，不占短句柄序号。已证明的 `known_not_started`、
 `accepted=false` 拒绝跨 attempt 保持有效，包括从未绑定调用的拒绝。非 Local 准备在绑定后
 明确拒绝时保留原 `call_id`，不重新派发。`exp resume` 直接指向原提交
-并校验原 attempt 的冻结配置。fork 在源守护锁内只读核验相关账本，无法零写核验时拒绝该 fork，
-保留源实例原状。`register` 与 `collect` 事实分别独立记录和对账。首次登记可补齐缺失标签或绑定
+并校验原 attempt 的冻结配置。fork 和实例删除各自在生命周期锁内零写读取相关提交账本，无法零写核验时停止操作。`register` 与 `collect` 事实分别独立记录和对账。首次登记可补齐缺失标签或绑定
 有限实测指标。标签或指标冲突时，该候选完整保留原声明，回执按产物记录冲突。匹配已密封声明可幂等
 核对。登记未完成时 `exp run` 返回 `1`，保留成功执行状态及产物。显式观察成功则返回 `0`，携带
 同一登记回执。跨 attempt `resume` 标明原 attempt，并保留该次登记回执和原执行状态。
@@ -386,11 +385,11 @@ W 交付核准确留存观察事实，真实 missing/blocked 和宿主例外保�
 以保持与目标同文件系统供 `os.link` 使用），恢复时在确认发布前核对
 `host-runtime/submission-ledger.sqlite` 中记录的暂存文件 inode 与 SHA-256。受管 W 的
 v1 `exp compile` 保留私有包与客户端绑定后，在目标旁的保留目录 `.scid-compile-staging` 暂存公开 stub。
-该目录在任务科学材料清单之外。先同步文件和目录，再将暂存身份写入账本。公开时原子移动同一 inode，
+任务科学材料清单和实例文件清单均排除 W 节点 `artifacts/` 树中的这个保留目录。先同步文件和目录，再将暂存身份写入账本。公开时原子移动同一 inode，
 目标已存在则拒绝覆盖。同步暂存目录和目标目录后记录发布证明。
 重试和 `resume` 按原暂存记录核验私有包、绑定与公开 stub。缺失暂存证明时结果保持 `unknown`。
 只读观察保留发布现场。fork 闭包／
-manifest 与实例归档仅按精确路径排除 `host-runtime/submission-ledger.sqlite{,-wal,-shm,-journal}`
+manifest 与实例文件清单按精确路径排除宿主私有账本和暂存路径 `host-runtime/submission-ledger.sqlite{,-wal,-shm,-journal}`
 与 `host-runtime/.submission-staging`，绝不使用 `*.sqlite` 通配符，因此
 `artifacts/results.sqlite` 等科学 SQLite 产物仍可正常交付。无 sidecar 的干净账本用
 `immutable=1` 零写读取。通用只读路径打开带有效、未 checkpoint 的 `-wal` 但缺 `-shm` 的副本时，
@@ -954,6 +953,10 @@ node/admission、适配器私有锁；生命周期先取 owner gate 独占非阻
 
 `instance_delete.py` 只删除明确指定的当前协议实例，请求绑定 goal ID、冻结 settings 引用和
 操作 ID。未使用的已准备实例、暂停实例和已完成实例均须通过既有生命周期静止检查。
+fork 和删除按已接受任务索引核对 native 尝试及受管记录目录（`project/nodes/<step>/work/lineage`、
+`host-runtime/experiment-control/<step>/records`）。步骤号和 native 续跑目录号用规范十进制写法，
+不足三位补零。孤立的受管记录目录或 native intent 会阻止操作。删除时对实例账本中每个未决的
+已绑定 `run` 核验同一步骤、同一调用的终态或永久退役原件。无法零写读取账本时，在退役前停止。
 必要 accepted、submission、terminal、authority 与 retirement 控制仍须证明停写和身份；
 不要求未选科学正文、旧代码草稿或已清导出仍存在。活动的 owner/source-reader 锁、未知执行
 或交付效果、清理状态不明均阻止删除，不取消或重放工作。

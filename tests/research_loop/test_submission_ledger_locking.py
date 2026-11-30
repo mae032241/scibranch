@@ -12,6 +12,31 @@ from scidiscovery.research_loop import submission_ledger
 pytestmark = pytest.mark.process_e2e
 
 
+def test_private_file_mode_normalizes_unsupported_chmod_after_symlink_replacement(tmp_path, monkeypatch):
+    path = tmp_path / 'submission-ledger.sqlite'
+    path.write_bytes(b'Original ledger inode.\n')
+    path.chmod(0o644)
+    target = tmp_path / 'untouched-target'
+    target.write_bytes(b'Symlink target must retain its contents and mode.\n')
+    target.chmod(0o640)
+    before = target.stat()
+
+    def replace_before_chmod(candidate, mode, *, follow_symlinks):
+        assert candidate == path and mode == 0o600 and follow_symlinks is False
+        path.unlink()
+        path.symlink_to(target)
+        raise NotImplementedError('fixture no-follow chmod is unavailable for a symlink')
+
+    monkeypatch.setattr(os, 'chmod', replace_before_chmod)
+    with pytest.raises(submission_ledger.IntegrityError, match='permissions could not be verified') as error:
+        submission_ledger._ensure_private_file_mode(path)
+    assert isinstance(error.value.__cause__, NotImplementedError)
+    assert path.is_symlink()
+    assert target.read_bytes() == b'Symlink target must retain its contents and mode.\n'
+    after = target.stat()
+    assert (after.st_dev, after.st_ino, after.st_mode) == (before.st_dev, before.st_ino, before.st_mode)
+
+
 _CHILD = r'''
 import sys
 from pathlib import Path

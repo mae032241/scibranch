@@ -65,7 +65,7 @@ def test_archive_includes_accepted_records_and_leases_and_rejects_orphans(tmp_pa
         c.write(records/'calls/original/accepted.json',{})
         for name in ('node.lock','tcad-submission-original.lock'):
             parts=(records/name).relative_to(root).parts
-            assert instance_archive._excluded(root,parts)=='managed_records_lease'
+            assert instance_archive._excluded(root,parts,head=head)=='managed_records_lease'
     assert set(instance_archive._managed_roots(root,head=head))==expected
     (root/'jobs/003.json').write_bytes(b'{unaccepted job draft')
     assert set(instance_archive._managed_roots(root,head=head))==expected

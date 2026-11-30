@@ -149,3 +149,51 @@ def test_lifecycle_discovery_ignores_malformed_job_drafts_but_rejects_orphan_rec
     orphan.mkdir(parents=True)
     with pytest.raises(archive.files.ArchiveError, match='Unknown managed records namespace'):
         list(archive._managed_roots(root, head=head))
+
+
+@pytest.mark.parametrize('role', ['H', 'W', 'A', 'E'])
+def test_inventory_prunes_only_reserved_managed_compile_staging(tmp_path, monkeypatch, role):
+    from scidiscovery.research_loop import accepted_budget
+    root, _ = scene(tmp_path)
+    c.build_job(root, 1, role, [])
+    head = accepted_budget.read(root)
+    artifacts = root / 'project/nodes/001/artifacts'
+    stages = [artifacts / '.scid-compile-staging',
+        artifacts / 'nested/.scid-compile-staging']
+    for stage in stages:
+        stage.mkdir(parents=True, mode=0o700)
+        (stage / '.stub-private').write_bytes(b'Host-only unpublished compile bytes.\n')
+    originals = [artifacts / 'regular-file/.scid-compile-staging',
+        artifacts / '.scid-compile-staging-science/result.bin',
+        artifacts / 'nested/.science.bin',
+        root / 'project/nodes/001/work/.scid-compile-staging/result.bin',
+        root / 'project/nodes/002/artifacts/.scid-compile-staging/result.bin',
+        root / 'project/nodes/0001/artifacts/.scid-compile-staging/result.bin']
+    for path in originals:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b'Ordinary scientific material remains inventoried.\n')
+    iterdir = type(root).iterdir
+
+    def bounded_children(path):
+        if role == 'W':
+            assert path not in stages, 'Inventory descended into private compile staging'
+        return iterdir(path)
+
+    monkeypatch.setattr(type(root), 'iterdir', bounded_children)
+    rows = {row['path']: row for row in archive._inventory(root, head=head)}
+    for stage in stages:
+        relative = stage.relative_to(root).as_posix()
+        if role == 'W':
+            assert rows[relative] == dict(path=relative, kind='excluded', reason='host_private_compile_staging')
+            assert not any(name.startswith(relative + '/') for name in rows)
+        else:
+            assert rows[relative]['kind'] == 'directory'
+            assert rows[relative + '/.stub-private']['kind'] == 'file'
+    for path in originals:
+        assert rows[path.relative_to(root).as_posix()]['kind'] == 'file'
+
+    link = artifacts / 'link/.scid-compile-staging'
+    link.parent.mkdir()
+    link.symlink_to(stages[0], target_is_directory=True)
+    with pytest.raises(archive.files.ArchiveError, match='Symbolic link'):
+        list(archive._inventory(root, head=head))

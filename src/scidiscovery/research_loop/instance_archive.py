@@ -40,7 +40,7 @@ def _path(value):
     return PurePosixPath(value)
 
 
-def _excluded(root, parts):
+def _excluded(root, parts, *, head):
     if parts == ('.scid-ui',):
         return 'private_ui_cache_configuration_and_diagnostics'
     if (len(parts) == 5 and parts[:2] == ('project', 'nodes')
@@ -66,6 +66,13 @@ def _excluded(root, parts):
         return 'host_private_submission_ledger'
     if len(parts) >= 2 and parts[:2] == ('host-runtime', '.submission-staging'):
         return 'host_private_submission_staging'
+    if len(parts) >= 5 and parts[:2] == ('project', 'nodes') and parts[3] == 'artifacts':
+        from .contracts import COMPILE_STAGING_DIRECTORY
+        if (parts[-1] == COMPILE_STAGING_DIRECTORY and canonical_native_attempt(Path(parts[2]))
+                and stat.S_ISDIR(root.joinpath(*parts).lstat().st_mode)):
+            owner = head.row(f'job/{int(parts[2]):03d}')
+            if owner is not None and owner['role'] == 'W':
+                return 'host_private_compile_staging'
     if len(parts) == 2 and parts[0] == 'execution-authority' and parts[1] in AUTHORITY_EXCLUDED:
         return 'private_key_locator_or_transient_ui_or_authority_lock'
     if (parts[0] == 'native-evidence' and parts[-1] == 'runner.lock'
@@ -103,7 +110,7 @@ def _private_originals(root):
     return frozenset({path.relative_to(root).as_posix()}) if path.is_relative_to(root) else frozenset()
 
 
-def _inventory(root, *, context=None, inventory=None):
+def _inventory(root, *, head, context=None, inventory=None):
     """Walk only explicit owning namespaces; unknown roots are gaps, not trees."""
     private = _private_originals(root)
     def walk(path, parts):
@@ -113,7 +120,7 @@ def _inventory(root, *, context=None, inventory=None):
             inventory.entry()
         name = '/'.join(parts)
         _path(name)
-        reason = 'declared_private_credential' if name in private else _excluded(root, parts)
+        reason = 'declared_private_credential' if name in private else _excluded(root, parts, head=head)
         if reason:
             yield dict(path=name, kind='excluded', reason=reason)
             return
@@ -328,7 +335,11 @@ def _quiescent(root, *, head):
     # A provider effect may precede accepted.json. Native transport cleanup
     # cannot prove that this separately bound original external call stopped.
     ledger = submission_ledger.SubmissionLedger(submission_ledger.ledger_path(root))
-    for step, call_id in ledger.unresolved_fork_runs():
+    try:
+        pending = ledger.unresolved_fork_runs()
+    except submission_ledger.ReadOnlyUnavailable as error:
+        raise files.ArchiveError('Submission ledger could not be verified without writing to it') from error
+    for step, call_id in pending:
         if not e.ID.fullmatch(call_id) or call_id in {'.', '..'}:
             raise files.ArchiveError('Invalid original submission binding')
         accepted = experiment_client._record_directory_from_facts(root, step, None) / 'calls' / call_id / 'accepted.json'
