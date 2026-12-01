@@ -593,12 +593,17 @@ def test_protected_current_uses_shared_delivery_judgment_without_new_work(tmp_pa
 
 
 @pytest.mark.parametrize('backend_name',['codex','protocol'])
-@pytest.mark.parametrize('scope',['ordinary','research','review','unknown_review','reassessment','correction','protected'])
+@pytest.mark.parametrize('scope,owner',[
+    ('ordinary',False),('research',False),('review',False),('unknown_review',False),
+    ('reassessment',False),('correction',False),('protected',False),
+    ('research',True),('correction',True)])
 @pytest.mark.parametrize('repair',[False,True])
-def test_current_fixed_contract_with_enabled_fields_keeps_existing_bound(tmp_path,backend_name,scope,repair):
+def test_current_fixed_contract_with_enabled_fields_keeps_existing_bound(tmp_path,backend_name,scope,owner,repair):
     role='W' if scope in {'research','correction'} else 'A'
     job=dict(role=role,step=3,handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,advisory_scope_version=1,
-        native_role_instruction=guidance.ADVISORY_WORKER_FIRST[role],formal_review_version=1)
+        native_role_instruction=(guidance.WORKER_DELIVERY_OWNER if owner else guidance.ADVISORY_WORKER_FIRST)[role],
+        formal_review_version=1)
+    if owner:job['worker_delivery_owner']=True
     if scope in {'review','unknown_review','reassessment','correction'}:
         job['evidence_return']=delivery_review.make('delivery_correction' if role=='W' else 'delivery_review',
             1 if scope=='review' else 2,0 if scope in {'review','unknown_review'} else 1)

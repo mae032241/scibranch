@@ -659,12 +659,26 @@ def test_worker_delivery_owner_keeps_background_review_and_exact_repair_criteria
     assert c.response_options(owner)==c.response_options(review)
     request=dict(decision='candidate',question='Check the retained counterexample.',
         change_criterion='Pass the exact original acceptance condition.')
+    original=dict(request)
     for render in (guidance.resume_research,guidance.delivery_correction):
-        text=render(2,request,'Preserve retained evidence.')
-        assert request['question'] in text and request['change_criterion'] in text
-        source='A step 002' if render is guidance.delivery_correction else 'inputs/parents/002/conclusion.json'
-        assert source in text
-        assert 'Preserve retained evidence.' in text
+        for delivery_owner in (False,True):
+            text=render(2,request,'Preserve retained evidence.',worker_delivery_owner=delivery_owner)
+            assert request['question'] in text and request['change_criterion'] in text
+            source='A step 002' if render is guidance.delivery_correction else 'inputs/parents/002/conclusion.json'
+            assert source in text
+            assert 'Preserve retained evidence.' in text
+            if delivery_owner:
+                assert 'Independent review' in text
+                assert 'final A' not in text and 'final assessment' not in text
+            else:
+                assert 'final A' in text
+    fallback=guidance.resume_research(2,request,'Preserve retained evidence.',
+        include_request=False,worker_delivery_owner=True)
+    assert 'Use the exact decision_request in the task advice pane.' in fallback
+    assert 'inputs/parents/002/conclusion.json' in fallback
+    assert 'Preserve retained evidence.' in fallback
+    assert 'final A' not in fallback and "that A's" not in fallback
+    assert request==original
 
 
 @pytest.mark.parametrize('backend_name,transport',[('codex','developer'),('pi','prompt')])
@@ -784,18 +798,22 @@ def test_rebuilding_current_tasks_preserves_literals_and_refuses_old_strategy(tm
 
 
 @pytest.mark.parametrize('backend_name',['codex','protocol'])
-@pytest.mark.parametrize('role,scope,branch',[
-    ('H','ordinary','ordinary'),('H','consultation','ordinary'),
-    ('W','ordinary','ordinary'),('W','ordinary','fragment'),('W','ordinary','repair'),
-    ('A','ordinary','ordinary'),('A','ordinary','repair'),('A','consultation','ordinary'),
-    ('A','supervision','ordinary'),('A','reflection','ordinary'),('A','reflection','repair'),
-    ('A','final','ordinary'),('E','ordinary','ordinary'),
-    ('W','correction','ordinary'),('W','correction','repair'),
+@pytest.mark.parametrize('role,scope,branch,delivery_owner',[
+    ('H','ordinary','ordinary',False),('H','consultation','ordinary',False),
+    ('W','ordinary','ordinary',False),('W','ordinary','fragment',False),('W','ordinary','repair',False),
+    ('A','ordinary','ordinary',False),('A','ordinary','repair',False),('A','consultation','ordinary',False),
+    ('A','supervision','ordinary',False),('A','reflection','ordinary',False),('A','reflection','repair',False),
+    ('A','final','ordinary',False),('E','ordinary','ordinary',False),
+    ('W','correction','ordinary',False),('W','correction','repair',False),
+    ('W','ordinary','ordinary',True),('W','ordinary','fragment',True),('W','ordinary','repair',True),
+    ('W','correction','ordinary',True),('W','correction','repair',True),
 ])
-def test_worker_first_actual_fixed_wire_contract_fits(tmp_path,backend_name,role,scope,branch):
+def test_worker_first_actual_fixed_wire_contract_fits(tmp_path,backend_name,role,scope,branch,delivery_owner):
     job=dict(role=role,step=3,handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,
         advisory_scope_version=1,worker_view_version=1,native_subagents=backend_name=='codex',
         native_role_instruction=guidance.ADVISORY_WORKER_FIRST[role],formal_review_version=1)
+    if delivery_owner:
+        job.update(worker_delivery_owner=True,native_role_instruction=guidance.WORKER_DELIVERY_OWNER[role])
     if role in {'H','W'}:job['search']={}
     if role=='W':
         job.update(worker_fragment_policy=dict(context='same_session',context_handoff_version=2),

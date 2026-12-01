@@ -307,12 +307,14 @@ def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str],
         else:
             role_guidance = guidance.ADVISORY_WORKER_FIRST
     literal_guidance = role_guidance
-    advice = guidance.policy(literal_guidance) if literal_guidance is not None else None
     owner_selected = (review_limits or {}).get('worker_delivery_owner') is True
     previous_owner = previous_review_limits.get('worker_delivery_owner') is True
-    if (advice is not None and (_existing_settings is None or owner_selected != previous_owner)
-            and guidance.is_builtin_worker_instruction(advice.get('W'))):
-        advice = dict(advice, W=guidance.role_instruction(dict(role='W', worker_delivery_owner=owner_selected)))
+    if (isinstance(literal_guidance, dict)
+            and (_existing_settings is None or owner_selected != previous_owner)
+            and guidance.is_builtin_worker_instruction(literal_guidance.get('W'))):
+        literal_guidance = dict(literal_guidance,
+            W=guidance.role_instruction(dict(role='W', worker_delivery_owner=owner_selected)))
+    advice = guidance.policy(literal_guidance) if literal_guidance is not None else None
     search_limits = search.policy(search_policy) if search_policy is not None else None
     correction_limits = correction.policy(correction_policy) if correction_policy is not None else None
     if correction_limits is not None and search_limits is None:

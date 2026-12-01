@@ -343,7 +343,10 @@ def role_contract(job, *, review_phase=None):
             'The final A asked for one bounded focused check of a material objective or evidence gap. Report ')
             +'against its exact decision_request criterion, within the remaining original budget and the mechanisms '
             'already frozen for it (--mechanism N). Do not declare new mechanisms, '
-            'widen the research or consult other roles. Your result goes back for one reassessment.')
+            'widen the research or consult other roles. '
+            +('Submit the exact evidence and any corrected deliverable for one reassessment.'
+                if job.get('worker_delivery_owner') is True else
+                'Your result goes back for one reassessment.'))
     if role=='A' and scope=='protected_closeout':
         return ('The research has ended and no new work is possible. Judge only the evidence that was retained. '
             +DELIVERY_JUDGMENT+' If delivery is available, choose deliver or finish; otherwise finish. '
@@ -414,7 +417,7 @@ def delivery_correction(step, request, instruction, *, include_request=True, wor
 
 def resume_research(step, request, instruction, *, include_request=True, worker_delivery_owner=False):
     question=('Its unresolved question: '+request['question']+' Requested criterion for the next work: '+request['change_criterion']+'. '
-        if include_request else 'Use that A\'s exact decision_request in the task advice pane. ')
+        if include_request else 'Use the exact decision_request in the task advice pane. ')
     if worker_delivery_owner:
         return (f'Independent review in inputs/parents/{step:03d}/conclusion.json returned material gaps for repair. '
             +question+'You own the deliverable, direction and methods; H/A/E consultation remains available. '

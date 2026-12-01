@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from scidiscovery.research_loop import contracts as c, controller, decision, guidance, native, search
+from scidiscovery.research_loop import contracts as c, controller, decision, guidance, native, research_config, search
 from test_history_handoff import finish
 
 COV_USAGE = (' Cov public tools: exp run [--script FILE] --new-plan or --parent-plan NAME; '
@@ -31,6 +31,8 @@ def test_current_role_advice_reaches_frozen_science_view_with_original_constrain
         job, work, _ = finish(root, step, role, [step - 1] if step > 1 else [])
         view = c.read(work / 'science-task.json')
         expected = guidance.ADVISORY_WORKER_FIRST[role] if advice is None else advice[role]
+        if role == 'W':
+            expected = guidance.WORKER_DELIVERY_OWNER['W']
         assert job['native_role_instruction'] == expected
         prompt, instruction, _ = native.render_scientific_request(job, view, {}, backend_name='codex',
             instruction_transport='prompt')
@@ -73,6 +75,28 @@ def test_guidance_accepts_exact_byte_bound_and_rejects_one_extra_byte():
     too_large = {**boundary, 'E': boundary['E'] + 'x'}
     with pytest.raises(ValueError, match='frozen byte bound'):
         guidance.policy(too_large)
+
+
+@pytest.mark.parametrize('extra_bytes', [0, 1])
+def test_prepare_validates_selected_worker_guidance_at_frozen_byte_bound(tmp_path, extra_bytes):
+    advice = dict(guidance.DEFAULT)
+    padding = guidance.MAX_BYTES - sum(
+        len(text.encode()) for text in guidance.WORKER_DELIVERY_OWNER.values()) + extra_bytes
+    assert padding >= 0
+    advice['E'] += 'x' * padding
+    assert sum(len(text.encode()) for text in guidance.policy(advice).values()) <= guidance.MAX_BYTES
+    selected = dict(advice, W=guidance.WORKER_DELIVERY_OWNER['W'])
+    assert sum(len(text.encode()) for text in selected.values()) == guidance.MAX_BYTES + extra_bytes
+    if extra_bytes:
+        with pytest.raises(ValueError, match='frozen byte bound'):
+            prepare(tmp_path, advice)
+        assert not (tmp_path / 'instance').exists()
+    else:
+        root = prepare(tmp_path, advice)
+        assert c.settings(root)['role_guidance'] == selected
+        document = research_config.to_document(root)
+        document['agent']['model'] = 'new-model'
+        assert research_config.validate_update(root, document)['role_guidance'] == selected
 
 
 def test_prepared_literal_and_current_fallback_are_not_rewritten(tmp_path, monkeypatch):
