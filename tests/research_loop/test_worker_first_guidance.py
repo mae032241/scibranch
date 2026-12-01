@@ -557,31 +557,35 @@ def test_ordinary_worker_freezes_conditional_baseline_preservation_guidance(tmp_
     root=prepare(tmp_path,None,research_strategy_version=3)
     job=c.build_job(root,1,'W',[])
     instruction=job['native_role_instruction']
-    assert instruction==guidance.ADVISORY_WORKER_FIRST['W']
+    assert instruction==guidance.WORKER_DELIVERY_OWNER['W']
     assert 'complete result meeting the delivery interface and basic runtime requirements' in instruction
     assert 'costly or risky exploration may exhaust closeout time' in instruction
     assert 'first pass available public checks and register a complete result' in instruction
     assert 'once through the declared interface' in instruction
+    assert 'Keep it as a fallback while evidence supports testing a materially stronger route.' in instruction
     assert 'Reuse an already registered version; do not register incomplete work.' in instruction
-    # Baseline preservation leaves further research and the delivery decision open.
-    assert 'likely to change candidate selection, implementation or a core conclusion' in instruction
-    assert 'Ask final A for whole-package delivery assessment' in instruction
+    # Baseline preservation leaves further research open while W owns its deliverable.
+    assert 'change candidate selection, implementation or a core conclusion' in instruction
+    assert 'W owns the final deliverable' in instruction
+    assert 'final A' not in instruction
 
 
 def test_worker_delivery_owner_changes_only_worker_default_and_preserves_consultation():
     assert guidance.policy(guidance.WORKER_DELIVERY_OWNER)==guidance.WORKER_DELIVERY_OWNER
+    assert sum(len(v.encode()) for v in guidance.DEFAULT.values())<=guidance.MAX_BYTES-200
     for role in ('H','A','E'):
         assert guidance.role_instruction(dict(role=role,worker_delivery_owner=True))==guidance.DEFAULT[role]
     text=guidance.role_instruction(dict(role='W',worker_delivery_owner=True))
+    assert text==guidance.WORKER_DELIVERY_OWNER['W']
     assert 'W owns the final deliverable' in text
+    assert 'concrete high-leverage ambiguities and single-pass recall gaps' in text
     assert 'self-contained' in text and 'originals that reproduce key claims' in text
     assert 'registered candidate' in text
     assert 'If none is deliverable, report why.' in text
     assert 'uncertainty and limits' in text
-    assert len(text.encode())<len(guidance.DEFAULT['W'].encode())
     assert 'A for scoped advice' in text
     assert 'final A' not in text
-    assert guidance.role_instruction(dict(role='W'))==guidance.DEFAULT['W']
+    assert 'final A' in guidance.role_instruction(dict(role='W'))
 
 
 @pytest.mark.parametrize('backend_name,transport',[('codex','developer'),('pi','prompt')])
@@ -647,7 +651,7 @@ def test_worker_delivery_owner_freezes_job_and_custom_guidance(tmp_path,monkeypa
 
 
 def test_worker_delivery_owner_keeps_background_review_and_exact_repair_criteria():
-    from scidiscovery.research_loop import delivery_review,native
+    from scidiscovery.research_loop import delivery_review
     review=dict(role='A',step=2,research_strategy_version=3,advisory_scope_version=1,
         evidence_return=delivery_review.make('delivery_review',1,0))
     owner=dict(review,worker_delivery_owner=True)
@@ -656,16 +660,11 @@ def test_worker_delivery_owner_keeps_background_review_and_exact_repair_criteria
     request=dict(decision='candidate',question='Check the retained counterexample.',
         change_criterion='Pass the exact original acceptance condition.')
     for render in (guidance.resume_research,guidance.delivery_correction):
-        text=render(2,request,'Preserve retained evidence.',worker_delivery_owner=True)
-        assert 'final A' not in text
-        source = 'A step 002' if render is guidance.delivery_correction else 'inputs/parents/002/conclusion.json'
-        assert source in text
+        text=render(2,request,'Preserve retained evidence.')
         assert request['question'] in text and request['change_criterion'] in text
-        assert 'final A' in render(2,request,'Preserve retained evidence.')
-    advice=dict(relation='consultation_advice',next_action='resume_research')
-    text=native._delivery_return_advice(dict(role='W',worker_delivery_owner=True),advice)['repair_guidance']
-    assert 'final A' not in text and 'registered self-contained result' in text
-    assert 'or report why none is deliverable' in text
+        source='A step 002' if render is guidance.delivery_correction else 'inputs/parents/002/conclusion.json'
+        assert source in text
+        assert 'Preserve retained evidence.' in text
 
 
 @pytest.mark.parametrize('backend_name,transport',[('codex','developer'),('pi','prompt')])
@@ -677,14 +676,24 @@ def test_worker_request_renders_decision_value_comparable_targets_and_stopping_r
     prompt,instruction,_=native.render_scientific_request(job,task,{},backend_name=backend_name,
         instruction_transport=transport)
     wire=prompt if transport=='prompt' else prompt+'\n'+(instruction or '')
+    assert 'final A' not in wire
+    assert len(wire.encode())<=c.MAX_FIXED_RESPONSE_BYTES
     for principle in ('most consequential open decision', 'cheapest feasible distinguishing test',
+            'diagnose the dominant bottleneck', 'materially different representation, algorithm or mechanism',
             'eligible candidates under comparable conditions', 'original task metrics',
+            'beating an earlier or naive candidate selects the better candidate, not that exploration is finished',
             'Reuse adequate evidence', 'Stop when no feasible work',
-            'original remaining budget and permissions'):
+            'materially improve an unmet or unverified primary objective',
+            'original remaining budget and permissions',
+            'method assumption, only a specific implementation, or exposes insufficient discriminating power',
+            'agreeing numerical variants or shared discrete labels',
+            'counterfactual ablation, positive/negative controls or independent conceptual checks',
+            'Keep it as a fallback while evidence supports testing a materially stronger route',
+            'concrete high-leverage ambiguities and single-pass recall gaps'):
         assert principle in wire
     assert 'differing predicted outcomes' in wire
     assert 'choose with reasons and limitations' in wire
-    assert 'independent checks on the same candidate version in one call' in wire
+    assert 'independent checks or variants sharing preprocessing on the same candidate version in one call' in wire
 
 
 def test_ordinary_worker_science_views_keep_original_objective_binding(tmp_path):
@@ -763,9 +772,9 @@ def test_rebuilding_current_tasks_preserves_literals_and_refuses_old_strategy(tm
     job=c.build_job(root,1,'W',[])
     paths=(root/'settings.json',root/'jobs/001.json',c.workspace(root,1)/'science-task.json')
     frozen={path:path.read_bytes() for path in paths}
-    assert job['native_role_instruction']==guidance.ADVISORY_WORKER_FIRST['W']
+    assert job['native_role_instruction']==guidance.WORKER_DELIVERY_OWNER['W']
     purpose_instruction=job['role_purpose_instruction']
-    monkeypatch.setitem(guidance.ADVISORY_WORKER_FIRST,'W','Changed future guidance; preserve the original task.')
+    monkeypatch.setitem(guidance.WORKER_DELIVERY_OWNER,'W','Changed future guidance; preserve the original task.')
     monkeypatch.setattr(guidance,'role_contract',lambda job:'Changed future purpose; preserve the original task.')
     assert c.build_job(root,1,'W',[])==job
     assert c.read(c.workspace(root,1)/'science-task.json')['role_contract']==purpose_instruction
@@ -1230,3 +1239,79 @@ def test_terminal_wake_keeps_new_binding_and_omitted_result_recovery(context,omi
     assert '\nUnresolved calls: ' not in prompt and '"status":"unknown"' not in prompt
     assert json.dumps(result,separators=(',',':')) in prompt
     assert 'Never rerun an accepted call.' in prompt
+
+
+def test_fresh_prepare_implicitly_freezes_worker_delivery_owner_true(tmp_path):
+    from scidiscovery.research_loop import accepted_budget
+    root=prepare(tmp_path,None,research_strategy_version=3)
+    settings=c.settings(root)
+    assert settings['delivery_review_policy']['worker_delivery_owner'] is True
+    job=c.build_job(root,1,'W',[])
+    assert job['worker_delivery_owner'] is True
+    assert 'W owns the final deliverable' in job['native_role_instruction']
+    assert 'decision=submit your final deliverable.' in c.read(c.workspace(root,1)/'science-task.json')['stage_response']
+    c.load_validated_input_facts(root,c.workspace(root,1),job,base=settings,policy=settings,
+        head=accepted_budget.read(root))
+
+
+def test_explicit_worker_delivery_owner_false_is_consistent_end_to_end(tmp_path):
+    from scidiscovery.research_loop import accepted_budget, controller, delivery_review, handoff_state
+    from test_history_handoff import finish
+    public = tmp_path / 'public'; public.mkdir()
+    objective = public / 'objective'; objective.write_text('Produce a supported reusable scientific result.')
+    root = tmp_path / 'instance'
+    controller.prepare(root, objective, public, ['fake'], max_tokens=100000, max_seconds=3600, max_steps=8,
+        model='fake', reasoning_effort='high', search_policy=None,
+        delivery_review_policy=dict(rework_enabled=True, worker_delivery_owner=False))
+    w1 = c.build_job(root, 1, 'W', [])
+    assert 'worker_delivery_owner' not in w1
+    assert 'final A' in w1['native_role_instruction']
+    assert 'decision=final A before delivery.' in c.read(c.workspace(root, 1) / 'science-task.json')['stage_response']
+    settings = c.settings(root); head = accepted_budget.read(root); work1 = c.workspace(root, 1)
+    c.load_validated_input_facts(root, work1, w1, base=settings, policy=settings, head=head)
+    for value in (False, None, 0, 1, True):
+        with pytest.raises(ValueError, match='delivery owner differs from its frozen configuration'):
+            c.load_validated_input_facts(root, work1, dict(w1, worker_delivery_owner=value),
+                base=settings, policy=settings, head=head)
+    finish(root, 1, 'W', [], stage_intent='decision')
+    a2 = c.build_job(root, 2, 'A', [1], evidence_return=delivery_review.make('delivery_review', 1, 0))
+    assert 'worker_delivery_owner' not in a2
+    finish(root, 2, 'A', [1], action='resume_research')
+    route = controller._route(root, 2, 'A', handoff_state.read_sealed(root, 2), a2, None, 1)
+    w3 = c.build_job(root, 3, route.role, list(route.parents), instruction=route.instruction)
+    assert 'worker_delivery_owner' not in w3
+    task3 = c.read(c.workspace(root, 3) / 'science-task.json')
+    advice = next(row for row in task3['parents'] if row.get('relation') == 'consultation_advice')
+    assert advice['conclusion'] == 'inputs/parents/002/conclusion.json'
+    head = accepted_budget.read(root)
+    c.load_validated_input_facts(root, c.workspace(root, 3), w3, base=settings, policy=settings, head=head)
+
+
+def test_prechange_absent_delivery_owner_settings_and_job_rebuild_unchanged(tmp_path):
+    from scidiscovery.research_loop import accepted_budget, controller
+    public=tmp_path/'public';public.mkdir()
+    objective=public/'objective';objective.write_text('Preserve the original supported result.')
+    root=tmp_path/'instance'
+    options=dict(max_tokens=100000,max_seconds=3600,max_steps=8,
+        model='fake',reasoning_effort='high',search_policy=None)
+    controller.prepare(root,objective,public,['fake'],
+        delivery_review_policy=dict(worker_delivery_owner=False),**options)
+    # Reproduce the pre-change settings fixture before publishing any jobs.
+    # The original legacy declaration had no delivery-owner marker.
+    settings=c.settings(root)
+    settings['delivery_review_policy'].pop('worker_delivery_owner')
+    c.write(root/'settings.json',settings)
+    job=c.build_job(root,1,'W',[])
+    assert 'worker_delivery_owner' not in job
+    assert job['native_role_instruction']==settings['role_guidance']['W']
+    assert 'final A' in job['native_role_instruction']
+    paths=(root/'settings.json',root/'jobs/001.json',c.workspace(root,1)/'science-task.json')
+    originals={path:path.read_bytes() for path in paths}
+    c.load_validated_input_facts(root,c.workspace(root,1),job,base=settings,policy=settings,
+        head=accepted_budget.read(root))
+    rebuilt=controller.prepare(root,objective,public,['fake'],validate_only=True,
+        _existing_settings=settings,delivery_review_policy=settings['delivery_review_policy'],**options)
+    assert 'worker_delivery_owner' not in rebuilt['delivery_review_policy']
+    assert rebuilt['role_guidance']['W']==settings['role_guidance']['W']
+    assert c.build_job(root,1,'W',[])==job
+    assert all(path.read_bytes()==value for path,value in originals.items())

@@ -293,10 +293,13 @@ def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str],
     observer = history.observer_config(history_observer) if history_observer is not None else None
     from . import delivery_review
     review_limits = (delivery_review.policy(delivery_review_policy)
-        if delivery_review_policy is not None else None)
+        if delivery_review_policy is not None or _existing_settings is None else None)
+    if _existing_settings is None:
+        review_limits.setdefault('worker_delivery_owner', True)
+    previous_review_limits = (_existing_settings or {}).get('delivery_review_policy') or {}
     if (_existing_settings is not None
             and (review_limits or {}).get('rework_enabled', False)
-                != (_existing_settings.get('delivery_review_policy') or {}).get('rework_enabled', False)):
+                != previous_review_limits.get('rework_enabled', False)):
         raise ValueError('delivery review rework_enabled is immutable for an existing instance')
     if role_guidance is _DEFAULT_ROLE_GUIDANCE:
         if _existing_settings is not None:
@@ -305,11 +308,11 @@ def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str],
             role_guidance = guidance.ADVISORY_WORKER_FIRST
     literal_guidance = role_guidance
     advice = guidance.policy(literal_guidance) if literal_guidance is not None else None
-    if advice is not None:
-        owner_guidance = guidance.role_instruction(dict(role='W', worker_delivery_owner=True))
-        if advice.get('W') in (guidance.ADVISORY_WORKER_FIRST['W'], owner_guidance):
-            advice = dict(advice, W=guidance.role_instruction(dict(role='W',
-                worker_delivery_owner=(review_limits or {}).get('worker_delivery_owner') is True)))
+    owner_selected = (review_limits or {}).get('worker_delivery_owner') is True
+    previous_owner = previous_review_limits.get('worker_delivery_owner') is True
+    if (advice is not None and (_existing_settings is None or owner_selected != previous_owner)
+            and guidance.is_builtin_worker_instruction(advice.get('W'))):
+        advice = dict(advice, W=guidance.role_instruction(dict(role='W', worker_delivery_owner=owner_selected)))
     search_limits = search.policy(search_policy) if search_policy is not None else None
     correction_limits = correction.policy(correction_policy) if correction_policy is not None else None
     if correction_limits is not None and search_limits is None:

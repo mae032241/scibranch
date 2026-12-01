@@ -40,7 +40,8 @@ def test_new_instances_leave_delivery_rework_disabled_by_default(tmp_path, entry
             validate_only=True)
     else:
         settings = research_config.prepare(**research_config.load(path), validate_only=True)
-    assert 'delivery_review_policy' not in settings
+    assert settings['delivery_review_policy']['worker_delivery_owner'] is True
+    assert settings['delivery_review_policy']['rework_enabled'] is False
     assert not (tmp_path / 'instance').exists()
 
 
@@ -50,7 +51,8 @@ def test_delivery_rework_requires_explicit_opt_in_and_freezes_default_limits(tmp
     settings = research_config.prepare(declaration(tmp_path,
         '\n[policies.delivery_review]\n' + body), validate_only=True)
     assert settings['delivery_review_policy'] == dict(version=1, rework_enabled=enabled,
-        min_rework_seconds=900., rework_fraction=.15, max_resume_research=2)
+        min_rework_seconds=900., rework_fraction=.15, max_resume_research=2,
+        worker_delivery_owner=True)
 
 
 def test_delivery_review_limits_roundtrip_and_pending_revision(tmp_path):
@@ -58,7 +60,7 @@ def test_delivery_review_limits_roundtrip_and_pending_revision(tmp_path):
     path = declaration(tmp_path, '\n[policies.delivery_review]\n'
         'rework_enabled = true\nmin_rework_seconds = 120\nrework_fraction = 0.2\nmax_resume_research = 3\n')
     declared = dict(version=1, rework_enabled=True, min_rework_seconds=120, rework_fraction=.2,
-        max_resume_research=3)
+        max_resume_research=3, worker_delivery_owner=True)
     frozen = research_config.prepare(path)
     root = tmp_path / 'instance'
     original = (root / 'settings.json').read_bytes()
@@ -137,7 +139,8 @@ def test_frozen_delivery_review_settings_require_complete_valid_policy(tmp_path,
 
 
 def test_legacy_delivery_review_settings_are_not_added_by_inspection_or_model_edit(tmp_path):
-    frozen = research_config.prepare(declaration(tmp_path))
+    frozen = research_config.prepare(declaration(tmp_path,
+        '\n[policies.delivery_review]\nworker_delivery_owner = false\n'))
     root = tmp_path / 'instance'
     # Retain an old identity that predates the stored policy field.
     frozen.pop('delivery_review_policy', None)
@@ -170,7 +173,7 @@ def test_delivery_rework_selection_is_fixed_for_existing_instance(tmp_path, init
 
 @pytest.mark.parametrize('rework', [False, True])
 @pytest.mark.parametrize('owner', [False, True])
-def test_worker_delivery_owner_and_rework_are_independent_opt_ins(tmp_path, rework, owner):
+def test_worker_delivery_owner_and_rework_are_independent_selections(tmp_path, rework, owner):
     from scidiscovery.research_loop import guidance
     path = declaration(tmp_path, '\n[policies.delivery_review]\n'
         'rework_enabled = ' + str(rework).lower() + '\n'
@@ -210,7 +213,8 @@ def test_worker_delivery_owner_requires_boolean(tmp_path, value):
 def test_worker_delivery_owner_revision_roundtrip_preserves_old_jobs(tmp_path):
     from scidiscovery.research_loop import configuration_updates, guidance
     from test_history_handoff import finish
-    research_config.prepare(declaration(tmp_path))
+    research_config.prepare(declaration(tmp_path,
+        '\n[policies.delivery_review]\nworker_delivery_owner = false\n'))
     root = tmp_path / 'instance'
     first, _, _ = finish(root, 1, 'W', [])
     original = (root / 'jobs/001.json').read_bytes()

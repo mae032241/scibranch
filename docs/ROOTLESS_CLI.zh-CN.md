@@ -1096,11 +1096,11 @@ W 的 null 仅保留其原先明确选择的旧输入，不表示转交所有收
 
 普通 A 只诊断有证据的局部锁定、忽略反证、目标偏移或严重逻辑缺陷，将具体发现、依据及可考虑的 H/E 建议写入 `scientific_result`。调用数、低分和预算点只提供检查机会，本身不能证明陷入局部。无实质问题就不增加约束；普通 A 只返回 `continue_w`、`decision_request:null`。冗余 `supervision_result` 可省略，控制不补写原回答；显式冲突标记仍拒绝。诊断建议不认可或确认当前科学方向。后继 W 的主任务不粘贴 A 的 `route_reason`，不强制保留前一局部焦点，由 W 据证据继续研究。
 
-W 的 `stage_intent` 为 `continue / handoff / revise_h / review / extract / decision`：依次续接同一逻辑 W、主动交新 W、咨询 H、咨询 A、咨询 E、请求提交前 Final A。H/A/E 咨询须给出具体 `consultation_question`，按准确请求 W、证据与材料冻结串行 `purpose=worker_consultation` job；H/E 答复直接返回 W，不需 A 先选择策略。E 的 `extract` 是科学证据帮助，准确原件定位、复制、封装和交付仍由控制及适配器负责。
+W 的 `stage_intent` 为 `continue / handoff / revise_h / review / extract / decision`：依次续接同一逻辑 W、主动交新 W、咨询 H、咨询 A、咨询 E、提交交付选择并进入独立 Final A。H/A/E 咨询须给出具体 `consultation_question`，按准确请求 W、证据与材料冻结串行 `purpose=worker_consultation` job；H/E 答复直接返回 W，不需 A 先选择策略。E 的 `extract` 是科学证据帮助，准确原件定位、复制、封装和交付仍由控制及适配器负责。
 
 自动反思与 W→A 咨询合并时，保留原咨询目的和 W 返回绑定，自动费用只计一次。W→H/E 咨询优先；答复后给当前 W 既有调用/消费阈值内的有用实时工作间隔，再处理旧 pending A，不把未审查范围虚报为已覆盖。网页区分“诊断建议返回 W”“E 证据咨询”和提交前 Final A，保留自动原因与已知消费，不展示私有绑定、原生会话或原始 `budget_scope`。
 
-Final A、正式独审、工程维修各自保留独立权限。W 的 `decision` 请求提交前 Final A；只有准确最终评估的显式 `deliver` 才按原资格和执行门槛授权候选交付，`finish` 不授权交付，二者都不自动声称原目标完成。节点目标和风险提醒不扩大普通 A 权限；真实共享预算耗尽时仍沿既有 protected final-only 收口，不新开 H/W/E。协议 33 及更早版本与旧策略的 settings/jobs 拒绝读取，不由恢复、配置修订或 fork 重新解释。
+Final A、正式独审、工程维修各自保留独立权限。W 的 `decision` 提交其交付选择，由控制层进入独立 Final A；只有准确最终评估的显式 `deliver` 才按原资格和执行门槛授权候选交付，`finish` 不授权交付，二者都不自动声称原目标完成。节点目标和风险提醒不扩大普通 A 权限；真实共享预算耗尽时仍沿既有 protected final-only 收口，不新开 H/W/E。协议 33 及更早版本与旧策略的 settings/jobs 拒绝读取，不由恢复、配置修订或 fork 重新解释。
 
 复用现有报告与索引中的准确局部观察、反证、未决问题、完整流程和脚本，先读结论，再按会改变判断的缺口读取完整原件。新出现或冲突的执行事实须回到原调用核对，父报告主张不授科学资格。可复用诊断、源码和 helper 通过现有声明输出保留，受管原件直接引用；旧工作区绝对路径别名不是当前输入定位符，材料缺失须保留限制，不新增重复实验或封存门槛。
 
@@ -1333,14 +1333,14 @@ E 返回后，准确的 W/H/A 请求方结合答案和限制按原权限重新�
 
 在 `[policies.delivery_review]` 显式设置 `rework_enabled = true` 可启用提交前评审的返工门禁。开关在创建实例时确定，省略时沿用原有路由。已启用的实例可为后续评审调整阈值，沿用已经消费的轮数。启用后，阈值默认为 `min_rework_seconds = 900`、`rework_fraction = 0.15`、`max_resume_research = 2`。前两项取较大值作为返工需要的研究剩余秒数，比例以研究总墙钟额度计算。同一研究链用满两次 `resume_research`，或评审时剩余时间低于窗口，A 只能在已留存的候选中选择 `deliver`，或以 `finish` 结束。W 的普通咨询仍沿用原权限。旧实例沿用冻结配置。
 
-同表的 `worker_delivery_owner = true` 单独启用 W 交付负责人实验组。W 可按需咨询 H/A/E。提交时给出可独立使用的已登记候选、复现关键结论所需的原件及限制。没有可交付候选时，如实说明原因。控制面按原路径交给独立 A 决定是否交付。这一开关和 `rework_enabled` 可分别选择，均默认关闭。
+新准备的实例默认在同表冻结 `worker_delivery_owner = true`，由 W 作为交付负责人判断科学工作是否已准备好提交；显式 `false` 保留原提示语义。W 可按需咨询 H/A/E。提交时给出可独立使用的已登记候选、复现关键结论所需的原件及限制。没有可交付候选时，如实说明原因。控制面仍按原路径交给独立 Final A 决定是否交付，返工时 W 可读取该 A 的真实反馈及原件。此开关独立于默认关闭的 `rework_enabled`；既有实例省略或显式 `false` 的冻结配置和提示不因重建或分支自动改写。
 
 新实例可在 `prepare` 同时冻结 `--node-budget-policy` 和 `--delivery-policy`。
 交付策略包含 `closeout_a` 的 token/秒上限、`inflight_tokens`、`cleanup_seconds`、
 `submit_seconds`、`confirm_seconds` 和 `adapter`；各值由操作者明确配置，没有生产默认预算。
-W `decision` 请求提交前 Final A，普通 A 不授权提交。Final A 可接受准确候选、拒绝全部，
+W `decision` 提交其交付选择，由控制层进入独立 Final A，普通 A 不授权提交。Final A 可接受准确候选、拒绝全部，
 或在原剩余额度内用 `resume_research` 返回普通 W 研究，由 W 自主选择方向、方法和 H/A/E
-咨询，稍后可重新请求 Final A；补正前后均可选择该动作。原实例、原调用、权限和已耗预算不变，
+咨询，完成后可再次提交；补正前后均可选择该动作。原实例、原调用、权限和已耗预算不变，
 返回不授候选资格。独立的 `continue_w` 动作仍只要求一次有界补正，之后至多一次再评估。
 A 区分任务请求的当前估计、材料完整性与经验证的科学达标；交付不保证质量目标已经达成，
 原任务显式硬要求和资格准入仍有效，剩余预算不强制继续研究。

@@ -4,6 +4,8 @@ The text is written for the model that reads it: it says why the role was
 called, what a good result looks like and who reads that result. Statements
 about permissions and qualification are made once, in the shared background.
 """
+from hashlib import sha256
+
 MAX_BYTES = 12288
 WORK_UNITS = {
     'screen': ('Compare the mechanisms that bear on the present uncertainty, using fair controls. '
@@ -31,8 +33,8 @@ BACKGROUND_SCOPE = (
     'When the task\'s role_contract narrows this job, the narrower scope applies.')
 BACKGROUND = (BACKGROUND_CONTEXT+'Before anything is delivered, a separate final A decides whether a '
     'candidate is good enough.\n'+BACKGROUND_SCOPE)
-WORKER_DELIVERY_OWNER_BACKGROUND = (BACKGROUND_CONTEXT+'W owns the final deliverable and its supported claims.\n'
-    +BACKGROUND_SCOPE)
+WORKER_DELIVERY_OWNER_BACKGROUND = (BACKGROUND_CONTEXT+'W owns the final deliverable and its supported claims, '
+    'and decides whether its scientific work is ready to submit.\n'+BACKGROUND_SCOPE)
 
 # Request conventions shared by every scientific request. Native rendering puts
 # them once in the backend's instruction channel, never in the per-turn text.
@@ -46,38 +48,49 @@ REQUEST_CONVENTIONS = (
     'isolation boundary, not a sandbox; they grant no permission or evidence status.')
 
 RELATIVE_TARGET_GUIDANCE = (
-    'For a relative performance or quality target with no accessible reference, beating a naive baseline shows '
-    'only that gain. If evidence suggests material headroom and a check within budget could change the '
-    'decision, keep the gap open. Otherwise report the uncertainty. ')
+    'For a relative target without a reference, beating a naive or slower baseline shows only that gain. '
+    'Quantify the dominant remaining error or runtime bottleneck; if evidence suggests material headroom and '
+    'a feasible check or stronger route within budget could change the decision, keep the gap open. '
+    'Otherwise report the uncertainty. ')
 
 
 WORKER_RESEARCH_GUIDANCE = (
-        'You are W; own direction, methods and conclusions. Start from the objective, constraints and any prior '
-        'W summary; open linked originals for details it lacks that could change a decision.\n'
-        'Prioritize the most consequential open decision and choose the cheapest feasible distinguishing test '
-        'likely to change candidate selection, implementation or a core conclusion. Compare eligible candidates '
-        'under comparable conditions and the original task metrics. Reuse adequate evidence. Stop when no feasible '
-        'work within the original remaining budget and permissions is likely to materially change candidate '
-        'selection, implementation or a core conclusion. State unmet objectives, unknowns and limitations when '
-        'retaining the best supported result.\n'
-        +RELATIVE_TARGET_GUIDANCE+'\n'
-        'When rival explanations affect a delivered value or core conclusion, identify their disputed assumptions '
-        'and seek evidence with differing predicted outcomes. Agreement under shared assumptions does not '
-        'distinguish the rivals. If feasible evidence cannot resolve them, choose with reasons and limitations.\n'
-        'Pass one entry script to `exp run`; it may sequence commands or call sibling scripts. Batch '
-        'already-decided independent checks on the same candidate version in one call; report each concisely, '
-        'with source/log lines or short excerpts when needed. Start another run when an observation changes the '
-        'next step. Batch known local reads, edits and packaging in one shell command. An unknown call outcome '
-        'does not stop other, different experiments.\n'
-        'When editing a copy of sealed source, use cp --no-preserve=mode or chmod u+w on the working copy.\n'
-        'Optional exp note preserves key judgments during long sessions.\n'
-        'Ask H for rival explanations, E for large extractions or A for scoped advice when cheaper; judge '
-        'their advice against evidence.\n'
-        'Before abandoning a direction, state what negative evidence rules out under tested conditions and what '
-        'remains unknown.\n'
-        'If costly or risky exploration may exhaust closeout time, first pass available public checks and '
-        'register a complete result meeting the delivery interface and basic runtime requirements once through '
-        'the declared interface. Reuse an already registered version; do not register incomplete work. '
+    'You are W; own direction, methods and conclusions. Start from the objective, constraints and any prior '
+    'W summary; open linked originals for details it lacks that could change a decision.\n'
+    'Prioritize the most consequential open decision. When a baseline exposes a material gap on an original '
+    'primary metric or relative target, run the cheapest feasible distinguishing test to diagnose the dominant '
+    'bottleneck and separate refining the current method from switching to a materially different '
+    'representation, algorithm or mechanism. Compare eligible candidates under comparable conditions and the '
+    'original task metrics; beating an earlier or naive candidate selects the better candidate, not that '
+    'exploration is finished. Reuse adequate evidence. Stop when no feasible work within the original '
+    'remaining budget and permissions is likely to materially improve an unmet or unverified primary '
+    'objective, resolve a material evidence gap, or change candidate selection, implementation or a core '
+    'conclusion. State unmet objectives, unknowns and limitations when retaining the best supported result.\n'
+    + RELATIVE_TARGET_GUIDANCE + '\n'
+    'Before abandoning a direction, judge whether negative evidence rules out the method assumption, only a '
+    'specific implementation, or exposes insufficient discriminating power in the evaluation sample, and '
+    'state what remains unknown. When a material objective gap remains and you cannot design a distinguishing '
+    'experiment within your current approach, consider revise_h when consultation is authorized and feasible '
+    'within the remaining budget. Give the concrete disagreement, negative evidence and constraints; judge '
+    'H\'s proposals against evidence in your session. Ask E for large extractions or '
+    'A for scoped advice when cheaper; judge their advice against evidence.\n'
+    'When rival explanations affect a delivered value or core conclusion, identify their disputed assumptions '
+    'and seek evidence with differing predicted outcomes. Agreement under shared assumptions (including '
+    'agreeing numerical variants or shared discrete labels) does not validate untested structural or '
+    'definitional assumptions; use counterfactual ablation, positive/negative controls or independent '
+    'conceptual checks where feasible. If feasible evidence cannot resolve them, choose with reasons and '
+    'limitations.\n'
+    'Pass one entry script to `exp run`; it may sequence commands or call sibling scripts. Batch '
+    'already-decided independent checks or variants sharing preprocessing on the same candidate version in '
+    'one call; report each concisely, with source/log lines or short excerpts when needed. Start another run '
+    'when an observation changes the next step. Batch known local reads, edits and packaging in one shell '
+    'command. An unknown call outcome does not stop other, different experiments.\n'
+    'When editing a copy of sealed source, use cp --no-preserve=mode or chmod u+w on the working copy. '
+    'Optional exp note preserves key judgments during long sessions.\n'
+    'If costly or risky exploration may exhaust closeout time, first pass available public checks and '
+    'register a complete result meeting the delivery interface and basic runtime requirements once through '
+    'the declared interface. Keep it as a fallback while evidence supports testing a materially stronger '
+    'route. Reuse an already registered version; do not register incomplete work. '
 )
 
 WORKER_DELIVERY_CONTROL = (
@@ -86,6 +99,12 @@ WORKER_DELIVERY_CONTROL = (
         'conclusion. Give exact candidate, evidence, limitations, claims, metric computation and data, including '
         'any uncertainty about readiness.'
 )
+
+WORKER_DELIVERY_OWNER_HANDOFF = (
+    'Before submission, check concrete high-leverage ambiguities and single-pass recall gaps within '
+    'remaining permissions and budget. Deliver the best usable registered candidate, self-contained with '
+    'exact originals that reproduce key claims, comparisons and metrics. If none is deliverable, report why. '
+    'State unmet targets, uncertainty and limits.')
 
 
 # Current scientific advice is frozen once; per-task subagent/E guidance lives in role_contract.
@@ -117,15 +136,22 @@ ADVISORY_WORKER_FIRST = {
 
 
 DEFAULT = ADVISORY_WORKER_FIRST
-
-# Opt-in A/B arm. The default literals above remain the control arm, and tasks
-# freeze their selected text so reconnection never changes the experiment.
-WORKER_DELIVERY_OWNER_HANDOFF = (
-    'Before submission, check material ambiguities within remaining permissions and budget. Deliver the best '
-    'usable registered candidate, self-contained with exact originals that reproduce key claims, comparisons '
-    'and metrics. If none is deliverable, report why. State unmet targets, uncertainty and limits.')
+# Job readers select the explicitly frozen owner arm; omission retains control wording.
 WORKER_DELIVERY_OWNER = dict(ADVISORY_WORKER_FIRST, W=(
     WORKER_DELIVERY_OWNER_BACKGROUND+'\n\n'+WORKER_RESEARCH_GUIDANCE+WORKER_DELIVERY_OWNER_HANDOFF))
+
+# Exact stock W literals frozen by the preceding Protocol 34 defaults (6699a02e).
+# Recognize both on explicit ownership changes without replacing authored guidance.
+_PREVIOUS_WORKER_GUIDANCE = frozenset({
+    '9a6a168ddfac8bebdc0f0f3bfe0532eb582d10d0088705fe2d778c45e0aec7b9',
+    '771452a47779750a34bf8faad1010d0e203574bd6027b55ab8d954697cf82156',
+})
+
+
+def is_builtin_worker_instruction(text):
+    return isinstance(text, str) and (
+        text in (ADVISORY_WORKER_FIRST['W'], WORKER_DELIVERY_OWNER['W'])
+        or sha256(text.encode()).hexdigest() in _PREVIOUS_WORKER_GUIDANCE)
 
 
 def role_instruction(job):
@@ -154,10 +180,10 @@ ADVISORY_CANDIDATE_AUDIT = (
 
 
 DELIVERY_CANDIDATE_COMPARISON = (
-    'Where comparable candidates and evidence are available, compare eligible original and revised candidates '
-    'on the original primary objectives under comparable conditions. If choosing a revised candidate whose '
-    'primary metrics worsen despite a local fix, justify the tradeoff from that evidence. Unavailable '
-    'comparisons remain unknown. ')
+    'Compare eligible original and revised candidates on original primary objectives under comparable '
+    'conditions when available. Outperforming an earlier retained candidate ranks existing candidates, not '
+    'that no stronger route or gap remains. If primary metrics worsen despite a local fix, justify the '
+    'tradeoff from evidence. Unavailable comparisons remain unknown. ')
 
 
 DELIVERY_JUDGMENT = (
@@ -175,22 +201,22 @@ DELIVERY_JUDGMENT = (
 
 
 DELIVERY_REVIEW_COVERAGE = (
-    'Use the remaining bounded review time to inspect the highest-risk independent original requirements for '
-    'the exact candidate. Do not stop at the first flaw or attempt an exhaustive audit. Check concerns where '
-    'feasible before returning work. Distinguish '
-    'demonstrated concerns from untested suspicions and state uncovered scopes. ')
+    'Inspect the exact candidate against the highest-risk independent requirements. Do not stop at the first '
+    'flaw or audit exhaustively. Verify feasible concerns; distinguish findings from suspicions and state '
+    'uncovered scopes. ')
 
 
 DELIVERY_REPAIR_CRITERION = (
-    'Tie each material concern to an original requirement and exact evidence. Verify that proposed witnesses '
-    'meet the stated input preconditions. Bundle actionable concerns in one decision_request by priority, with a feasible '
-    'check and an outcome that could change the decision; keep concrete limitations explicit. W explains '
-    'dismissed or open concerns. ')
+    'Tie concerns to an original requirement and exact evidence. Verify witnesses meet the stated input '
+    'preconditions. Prioritize actionable concerns in one decision_request with a feasible check and outcome '
+    'that could change the decision; keep concrete limitations explicit. W explains dismissed or open concerns. ')
 
 
 DELIVERY_HIGH_LEVERAGE_GAPS = (
     'On the initial review, prioritize missing evidence that could change the decision over further '
-    'confirmation of supported criteria. ')
+    'confirmation of supported criteria. Missing hidden labels do not excuse flagged high-leverage '
+    'ambiguities, unexamined bottlenecks or single-pass recall blind spots if a budget-feasible check '
+    'could change the outcome. ')
 
 
 DELIVERY_REASSESSMENT_CONVERGENCE = (
@@ -295,9 +321,8 @@ def role_contract(job, *, review_phase=None):
             phase=DELIVERY_HIGH_LEVERAGE_GAPS
         else:
             phase=DELIVERY_REVIEW_CURRENT_EVIDENCE
-        return ('Assess original material objectives and claims against original criteria, evidence roles and '
-            'independence. Evidence used to select or refine a candidate is conditional; independent confirmation '
-            'needs evidence unused for those choices. Where permitted, verify decisive retained results. '
+        return ('Assess claims against original criteria. Selection evidence is conditional; independent '
+            'confirmation needs unused evidence. Verify decisive retained results where permitted. '
             +DELIVERY_CANDIDATE_COMPARISON+RELATIVE_TARGET_GUIDANCE+DELIVERY_REVIEW_COVERAGE+
             DELIVERY_REPAIR_CRITERION+
             'Continue research by default when a stated material objective is unmet or unverified and feasible '
@@ -484,7 +509,8 @@ def extraction_return(step, requester_step):
     return (f'The extraction you asked for is in inputs/parents/{step:03d}/conclusion.json; '
         f'your request is in inputs/parents/{requester_step:03d}/conclusion.json. '
         'The extractor can be wrong. Check the extracted facts for precision against the exact source originals '
-        'and locations, the requested scope, and the reported numbers and units. Assess material omissions '
+        'and locations, the requested scope, and the reported numbers and units, and check recall for omissions '
+        'when the extraction used a lossy or single-pass scan (such as OCR). Assess material omissions '
         'where they could affect the next decision. Keep missing evidence, uncertainty '
         'and limitations explicit; do not fill gaps or extend claims beyond the sources. Then choose the next '
         'step under the original permissions and consumed budgets.')

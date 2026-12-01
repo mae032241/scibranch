@@ -195,8 +195,9 @@ def test_prepared_current_preserves_worker_led_roles(tmp_path,role,backend_name)
         instruction_transport='prompt')
     assert job['handoff_protocol']==c.settings(root)['handoff_protocol']==protocol.CURRENT
     assert 'research_strategy_version' not in job and 'research_strategy_version' not in c.settings(root)
-    assert job['native_role_instruction']==guidance.ADVISORY_WORKER_FIRST[role]
-    assert prompt.count(guidance.ADVISORY_WORKER_FIRST[role])==1
+    expected=guidance.WORKER_DELIVERY_OWNER['W'] if role=='W' else guidance.ADVISORY_WORKER_FIRST[role]
+    assert job['native_role_instruction']==expected
+    assert prompt.count(expected)==1
     assert job['goal_text'] in prompt
     assert guidance.DELIVERY_RETURN_REPAIR not in prompt+instruction
     if 'question' in task:
@@ -368,14 +369,17 @@ def test_delivery_return_packet_binds_exact_request_and_current_correction(tmp_p
     task=c.read(c.workspace(root,3)/'science-task.json')
     originals={path:path.read_bytes() for path in (root/'jobs/003.json',
         c.workspace(root,3)/'science-task.json',c.host_record(c.workspace(root,2))/'science-output.json')}
-    advice=next(row for row in task['parents'] if row['conclusion']=='inputs/parents/002/conclusion.json')
+    advice=next(row for row in task['parents'] if row.get('relation')=='consultation_advice')
     assert 'worker_continuity_version' not in job
-    assert advice['relation']=='consultation_advice'
     assert advice['decision_request']==source['decision_request']
-    assert advice['next_action']==source['next_action']
-    assert advice['scientific_result_truncated'] is True
     assert advice['limitations']==source['limitations']
     assert advice.get('limitations_omitted_count',0)==0
+    assert advice['role']=='A'
+    assert advice['conclusion']=='inputs/parents/002/conclusion.json'
+    assert advice['next_action']==action
+    assert advice['scientific_result_truncated'] is True
+    # Delivery rework retains the real assessor and accepted history navigation.
+    assert task['lineage']['indexes']['nodes']
     binding=job['worker_continuation']
     assert (binding['version'],binding['requester_step'],binding['advice_step'])==(1,1,2)
     intent=dict(context_mode='same_context' if same_context else 'new_context',
@@ -386,11 +390,12 @@ def test_delivery_return_packet_binds_exact_request_and_current_correction(tmp_p
         backend_name=backend_name,instruction_transport='developer' if backend_name=='codex' else 'prompt',
         resume_session_accepted=same_context,
         execution_interface=dict(capabilities={},result_protocol='local-result-v1'),managed_command=['experiment'])
+    wire=prompt+'\n'+instruction
     if same_context:
         pane=json.loads(next(line.removeprefix('Consultation advice: ') for line in prompt.splitlines()
             if line.startswith('Consultation advice: ')))
         rules=json.loads(next(line.removeprefix('Current response rules; scope binds: ')
-            for line in (prompt+'\n'+instruction).splitlines()
+            for line in wire.splitlines()
             if line.startswith('Current response rules; scope binds: ')))
         assert 'stage_response' in rules
     else:
@@ -398,9 +403,9 @@ def test_delivery_return_packet_binds_exact_request_and_current_correction(tmp_p
             if line.startswith('Task: ')))
         pane=next(row for row in brief['parents'] if row.get('relation')=='consultation_advice')
     assert pane['decision_request']==source['decision_request']
-    repair=guidance.DELIVERY_RETURN_REPAIR
+    repair=guidance.WORKER_DELIVERY_OWNER_RETURN_REPAIR
     assert pane.get('repair_guidance')==(repair if action=='resume_research' else None)
-    assert (prompt+'\n'+instruction).count(repair)==(action=='resume_research')
+    assert wire.count(repair)==(action=='resume_research')
     assert 'repair_guidance' not in advice
     assert all(path.read_bytes()==data for path,data in originals.items())
     assert pane['conclusion']==advice['conclusion']
@@ -420,9 +425,9 @@ def test_delivery_return_packet_binds_exact_request_and_current_correction(tmp_p
                 'Continue within the existing scope',
                 'likely to materially change candidate selection, implementation or a core conclusion',
                 'original remaining budget and permissions',
-                'preparation, execution and reporting for independent final assessment',
-                'Otherwise nominate the exact validated artifact and return to final A now',
-                'citing adverse results, timeouts and specific concerns untested for lack of time'):
+                'registered self-contained result with exact evidence and limits',
+                'or report why none is deliverable',
+                'adverse results, timeouts and untested concerns'):
             assert text in pane['repair_guidance']
         for field in ('output_repair','work_repair'):
             repair_intent=dict(intent,**{field:OutputRepairRequired('fixture','Preserve the original result.').request()})
@@ -446,7 +451,13 @@ def test_delivery_advice_fallback_preserves_long_request_from_loaded_exact_paren
     assert 'worker_continuation' not in job
     assert view['decision_request']==request
     assert view['evidence']==job['direct_entry_points']
+    assert view['artifacts']=='inputs/parents/002/artifacts'
     assert view['relation']=='consultation_advice'
+    assert view['role']=='A' and view['conclusion']==ref['path']
+    assert view['next_action']=='resume_research'
+    assert view['scientific_result']=='Retained advice'
+    owner=c._parent_view(dict(job,worker_delivery_owner=True),ref,source=source)
+    assert owner==view
     wrong=c._parent_view(dict(job,step=4),ref,source=source)
     assert 'decision_request' not in wrong and 'relation' not in wrong
 
@@ -737,6 +748,8 @@ def test_repair_criterion_advice_is_frozen_only_for_final_delivery_review(monkey
         assert principle in advice
     expected=scope in {'review','unknown_review','reassessment'}
     assert contract.count(advice)==expected
+    if expected:
+        assert 'finish if none is usable' in contract
     rendered=instruction+'\n'+prompt if transport=='developer' else prompt
     assert rendered.count(advice)==expected
     continuation=('Continue research by default when a stated material objective is unmet or unverified and feasible '
@@ -756,6 +769,7 @@ def test_repair_criterion_advice_is_frozen_only_for_final_delivery_review(monkey
         assert 'The control-plane rework gate is closed' in contract
     comparison=guidance.DELIVERY_CANDIDATE_COMPARISON
     for principle in ('eligible original and revised candidates', 'original primary objectives',
+            'Outperforming an earlier retained candidate ranks existing candidates',
             'primary metrics worsen despite a local fix', 'justify the tradeoff',
             'Unavailable comparisons remain unknown'):
         assert principle in comparison
@@ -774,6 +788,8 @@ def test_repair_criterion_advice_is_frozen_only_for_final_delivery_review(monkey
     assert initial.startswith('On the initial review, ')
     assert 'missing evidence that could change the decision' in initial
     assert 'over further confirmation of supported criteria' in initial
+    assert 'Missing hidden labels do not excuse flagged high-leverage ambiguities' in initial
+    assert 'single-pass recall blind spots' in initial
     for fact in ('close requested criteria',
             'conflict with an original requirement', 'outcome could change the decision'):
         assert fact in repeat
@@ -837,26 +853,39 @@ def test_worker_and_extraction_guidance_prioritize_decision_changing_evidence():
         assert 'Reuse adequate evidence' in worker
         assert 'Stop when no feasible work' in worker
         assert 'original remaining budget and permissions' in worker
-    for criterion in ('beating a naive baseline shows only that gain', 'evidence suggests material headroom',
-            'a check within budget could change the decision', 'Otherwise report the uncertainty'):
+    for criterion in ('beating a naive or slower baseline shows only that gain',
+            'Quantify the dominant remaining error or runtime bottleneck',
+            'evidence suggests material headroom',
+            'feasible check or stronger route within budget could change the decision',
+            'Otherwise report the uncertainty'):
         assert criterion in guidance.RELATIVE_TARGET_GUIDANCE
-    assert sum(len(v.encode()) for v in guidance.ADVISORY_WORKER_FIRST.values())<=guidance.MAX_BYTES
+    assert sum(len(v.encode()) for v in guidance.ADVISORY_WORKER_FIRST.values())<=guidance.MAX_BYTES-200
     ret=guidance.extraction_return(2,1)
     assert 'precision' in ret and 'reported numbers and units' in ret
+    assert 'and check recall for omissions when the extraction used a lossy or single-pass scan (such as OCR)' in ret
     assert 'material omissions' in ret and 'affect the next decision' in ret
 
 
 def test_worker_stage_rule_keeps_response_deliverables_and_scoped_direction_question():
-    job=dict(role='W',step=1,research_strategy_version=3,advisory_scope_version=1)
+    job=dict(role='W',step=1,research_strategy_version=3,advisory_scope_version=1,worker_delivery_owner=True)
     stage=c.response_instructions(job)['stage_response']
+    for fact in ('decision=submit your final deliverable.',
+            'registered, self-contained candidate and intended use',
+            'cite exact originals, comparisons, conditions and metric computation to reproduce key claims',
+            'State gaps and limits; if none is deliverable, report why.',
+            'Put scoped advice questions in consultation_question.',
+            'review=scoped A advice'):
+        assert fact in stage
+    assert 'final A' not in stage
+    legacy_stage=c.response_instructions(dict(job,worker_delivery_owner=False))['stage_response']
     for fact in ('preferred candidate and intended use','decisive comparisons with conditions and metrics',
             'open concerns with exact evidence','what would change your next step',
             'put the concrete gap in consultation_question','review=scoped A advice',
             'For whole-package delivery readiness, use decision even with unresolved concerns',
             'scientific_result and limitations'):
-        assert fact in stage
-    assert 'whole-package delivery assessment' in guidance.ADVISORY_WORKER_FIRST['W']
-    assert 'uncertainty about readiness' in guidance.ADVISORY_WORKER_FIRST['W']
+        assert fact in legacy_stage
+    assert 'concrete high-leverage ambiguities and single-pass recall gaps' in guidance.WORKER_DELIVERY_OWNER['W']
+    assert 'final A' not in guidance.WORKER_DELIVERY_OWNER['W']
     assert 'For decision or abandoning a direction' not in stage
     assert 'Before abandoning a direction' in guidance.ADVISORY_WORKER_FIRST['W']
 
