@@ -71,9 +71,11 @@ WORKER_RESEARCH_GUIDANCE = (
     'specific implementation, or exposes insufficient discriminating power in the evaluation sample, and '
     'state what remains unknown. When a material objective gap remains and you cannot design a distinguishing '
     'experiment within your current approach, consider revise_h when consultation is authorized and feasible '
-    'within the remaining budget. Give the concrete disagreement, negative evidence and constraints; judge '
-    'H\'s proposals against evidence in your session. Ask E for large extractions or '
-    'A for scoped advice when cheaper; judge their advice against evidence.\n'
+    'within the remaining budget: give H the concrete anomaly, residual pattern, negative evidence and '
+    'constraints to request new competing mechanisms or representations outside your current family; do not '
+    'ask H to pick among or blend existing candidates; judge H\'s proposals against evidence in your session. '
+    'Ask A for scoped advice on candidate tradeoffs, critique or audit, or E for large extractions when '
+    'cheaper; judge their advice against evidence.\n'
     'When rival explanations affect a delivered value or core conclusion, identify their disputed assumptions '
     'and seek evidence with differing predicted outcomes. Agreement under shared assumptions (including '
     'agreeing numerical variants or shared discrete labels) does not validate untested structural or '
@@ -110,11 +112,14 @@ WORKER_DELIVERY_OWNER_HANDOFF = (
 # Current scientific advice is frozen once; per-task subagent/E guidance lives in role_contract.
 ADVISORY_WORKER_FIRST = {
     'H': BACKGROUND+'\n\n'
-        'You are H. W asked you a specific question. Read that question and what W has already tried. Offer '
-        'mechanisms, representations or decompositions W has not considered, and challenge assumptions that may '
-        'be narrowing the search. Bold, incomplete ideas are welcome. Explain what the useful ideas could account '
-        'for, and suggest the cheapest observation or experiment that could help W choose its next step or change '
-        'its view. If you have nothing useful to add, say so plainly.',
+        'You are H. W asked you a specific question. Read that question and what W has already tried. Challenge '
+        'assumptions that may be narrowing the search; bold, incomplete ideas are welcome. Do not stop at picking '
+        'among, reweighting, blending or compromising between W\'s existing candidates. When facing unresolved '
+        'anomalies, residual patterns or a persistent primary-metric bottleneck, prioritize genuinely new competing '
+        'mechanisms, representations or structural decompositions outside W\'s current model or method family. '
+        'Explain what each useful idea could account for, and suggest the cheapest observation or experiment that '
+        'could falsify it or distinguish it from W\'s current line. If you have no genuinely new alternative beyond '
+        'W\'s current family, say so plainly rather than offering a conservative compromise.',
     'W': BACKGROUND+'\n\n'+WORKER_RESEARCH_GUIDANCE+WORKER_DELIVERY_CONTROL,
     'A': BACKGROUND+'\n\n'
         'You are A. You look at W\'s work with fresh eyes. The task\'s role_contract says which kind of assessment '
@@ -140,11 +145,13 @@ DEFAULT = ADVISORY_WORKER_FIRST
 WORKER_DELIVERY_OWNER = dict(ADVISORY_WORKER_FIRST, W=(
     WORKER_DELIVERY_OWNER_BACKGROUND+'\n\n'+WORKER_RESEARCH_GUIDANCE+WORKER_DELIVERY_OWNER_HANDOFF))
 
-# Exact stock W literals frozen by the preceding Protocol 34 defaults (6699a02e).
-# Recognize both on explicit ownership changes without replacing authored guidance.
+# Exact stock W literals frozen by preceding Protocol 34 defaults (6699a02e, 212d3d6b).
+# Recognize them on explicit ownership changes without replacing authored guidance.
 _PREVIOUS_WORKER_GUIDANCE = frozenset({
     '9a6a168ddfac8bebdc0f0f3bfe0532eb582d10d0088705fe2d778c45e0aec7b9',
     '771452a47779750a34bf8faad1010d0e203574bd6027b55ab8d954697cf82156',
+    '6747d6fb016a090703016bcb4e682fa6e02ed3add3d4c42ab96f49c593a94c8b',
+    '8f06a39a8b14f7e09679e74c7e068979e7892759b4d3456bbc8502ab951bb6dc',
 })
 
 
@@ -490,7 +497,9 @@ def worker_consultation(step, instruction, *, question, intent, same_session):
     if intent=='revise_h':
         return (f'W is asking for a consultation in inputs/parents/{step:03d}/conclusion.json.{request} '
             +('What W wants to know: '+question+' ' if question else '')
-            +'Explore W\'s question with fresh possibilities and observations or experiments that could help it choose a next step. '
+            +'Propose genuinely new competing mechanisms, representations or decompositions outside W\'s current family '
+            'rather than picking or blending existing candidates, paired with the cheapest falsifying or distinguishing '
+            'check, or say plainly if no genuinely new alternative exists. '
             +('Your reply goes back to the same W session.' if same_session else 'Your reply goes to a new W that has not seen this exchange.'))
     return (f'W is asking for a consultation in inputs/parents/{step:03d}/conclusion.json.{request} '
         +('What W wants to know: '+question+' ' if question else '')

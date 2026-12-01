@@ -758,11 +758,111 @@ def test_real_v3_final_correction_seals_without_loading_live_research(tmp_path,m
 
 
 def test_h_consultation_keeps_requesting_worker_binding():
+    h_role=guidance.ADVISORY_WORKER_FIRST['H']
+    for marker in (
+        'Challenge assumptions that may be narrowing the search; bold, incomplete ideas are welcome.',
+        "Do not stop at picking among, reweighting, blending or compromising between W's existing candidates.",
+        'unresolved anomalies, residual patterns or a persistent primary-metric bottleneck',
+        "genuinely new competing mechanisms, representations or structural decompositions outside W's current model or method family",
+        "cheapest observation or experiment that could falsify it or distinguish it from W's current line",
+        "If you have no genuinely new alternative beyond W's current family, say so plainly rather than offering a conservative compromise.",
+    ):
+        assert marker in h_role
     question='What flips the label?'
-    h_consult=guidance.worker_consultation(1,'Need rival hypotheses.',question=question,
-        intent='revise_h',same_session=True)
-    assert 'inputs/parents/001/conclusion.json' in h_consult
-    assert question in h_consult
+    for same_session,reply_target in ((True,'Your reply goes back to the same W session.'),
+            (False,'Your reply goes to a new W that has not seen this exchange.')):
+        h_consult=guidance.worker_consultation(1,'Need rival hypotheses.',question=question,
+            intent='revise_h',same_session=same_session)
+        assert 'inputs/parents/001/conclusion.json' in h_consult
+        assert question in h_consult
+        assert reply_target in h_consult
+        for marker in (
+            "Propose genuinely new competing mechanisms, representations or decompositions outside W's current family",
+            'rather than picking or blending existing candidates',
+            'cheapest falsifying or distinguishing check',
+            'say plainly if no genuinely new alternative exists',
+        ):
+            assert marker in h_consult
+
+
+@pytest.mark.parametrize('backend_name,transport',[('codex','developer'),('protocol','prompt'),('pi','prompt')])
+def test_h_consultation_request_renders_updated_guidance_within_bound(tmp_path,backend_name,transport):
+    from scidiscovery.research_loop import controller,handoff_state,native
+    from test_history_handoff import finish
+    question='What unobserved mechanism accounts for the residual failure pattern?'
+    root=prepare(tmp_path,None,research_strategy_version=3)
+    w1,_,_=finish(root,1,'W',[],stage_intent='revise_h',consultation_question=question)
+    route=controller._route(root,1,'W',handoff_state.read_sealed(root,1),w1,None,1)
+    assert route.role=='H'
+    job=c.build_job(root,2,route.role,list(route.parents),
+        instruction=route.instruction,evidence_return=route.evidence_return)
+    task=c.read(c.workspace(root,2)/'science-task.json')
+    assert task['consultation']['question']==question
+    prompt,instruction,schema=native.render_scientific_request(job,task,{},
+        backend_name=backend_name,instruction_transport=transport)
+    assert schema['properties']['next_action']['enum']==['wait']
+    h_role_markers=(
+        "Do not stop at picking among, reweighting, blending or compromising between W's existing candidates.",
+        "outside W's current model or method family",
+        "falsify it or distinguish it from W's current line",
+        'say so plainly rather than offering a conservative compromise',
+    )
+    consult_markers=(
+        'inputs/parents/001/conclusion.json',
+        'rather than picking or blending existing candidates',
+        'cheapest falsifying or distinguishing check',
+        'say plainly if no genuinely new alternative exists',
+    )
+    if transport=='developer':
+        for marker in h_role_markers:
+            assert marker in (instruction or '')
+        for marker in consult_markers:
+            assert marker in prompt
+    else:
+        for marker in h_role_markers+consult_markers:
+            assert marker in prompt
+    assert prompt.count(question)==1
+    wire=prompt if transport=='prompt' else prompt+'\n'+(instruction or '')
+    assert len(wire.encode())<=c.MAX_FIXED_RESPONSE_BYTES
+
+
+def test_worker_consultation_division_and_builtin_worker_guidance_hashes():
+    from hashlib import sha256
+    current_clause=(
+        'within the remaining budget: give H the concrete anomaly, residual pattern, negative evidence and '
+        'constraints to request new competing mechanisms or representations outside your current family; do not '
+        "ask H to pick among or blend existing candidates; judge H's proposals against evidence in your session. "
+        'Ask A for scoped advice on candidate tradeoffs, critique or audit, or E for large extractions when '
+        'cheaper; judge their advice against evidence.\n'
+    )
+    previous_clause=(
+        'within the remaining budget. Give the concrete disagreement, negative evidence and constraints; judge '
+        "H's proposals against evidence in your session. Ask E for large extractions or "
+        'A for scoped advice when cheaper; judge their advice against evidence.\n'
+    )
+    for text in (guidance.ADVISORY_WORKER_FIRST['W'],guidance.WORKER_DELIVERY_OWNER['W']):
+        assert guidance.is_builtin_worker_instruction(text) is True
+        for marker in (
+            'method assumption, only a specific implementation, or exposes insufficient discriminating power',
+            'consider revise_h when consultation is authorized and feasible within the remaining budget',
+            'give H the concrete anomaly, residual pattern, negative evidence and constraints to request new competing mechanisms or representations outside your current family',
+            'do not ask H to pick among or blend existing candidates',
+            "judge H's proposals against evidence in your session",
+            'A for scoped advice on candidate tradeoffs, critique or audit',
+            'E for large extractions when cheaper',
+        ):
+            assert marker in text
+        old_w=text.replace(current_clause,previous_clause,1)
+        assert old_w!=text
+        assert old_w not in (guidance.ADVISORY_WORKER_FIRST['W'],guidance.WORKER_DELIVERY_OWNER['W'])
+        assert guidance.is_builtin_worker_instruction(old_w) is True
+    assert {
+        '9a6a168ddfac8bebdc0f0f3bfe0532eb582d10d0088705fe2d778c45e0aec7b9',
+        '771452a47779750a34bf8faad1010d0e203574bd6027b55ab8d954697cf82156',
+    }<=guidance._PREVIOUS_WORKER_GUIDANCE
+    custom='Custom worker guidance.'
+    assert sha256(custom.encode()).hexdigest() not in guidance._PREVIOUS_WORKER_GUIDANCE
+    assert guidance.is_builtin_worker_instruction(custom) is False
 
 
 def test_v3_optional_research_memory_and_shared_reflection_contract():
