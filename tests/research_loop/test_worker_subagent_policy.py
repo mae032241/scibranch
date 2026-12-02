@@ -7,7 +7,7 @@ import sys
 import pytest
 
 from scidiscovery.research_loop import backends, continuation, contracts as c, controller
-from scidiscovery.research_loop import native, profiles, research_config
+from scidiscovery.research_loop import delivery_review, guidance, native, profiles, research_config
 # Registers source-lane execution interfaces; codex instances default to local execution.
 from execution_fixtures import execution_registry  # noqa: F401
 from test_consultation_continuity import PROFILE, original
@@ -157,19 +157,77 @@ def test_real_prepared_default_worker_subagents_contract_fits_existing_wire_budg
     root,settings=prepared(tmp_path)
     job=c.build_job(root,1,'W',[])
     assert job['native_subagents'] is True and job['native_profile']==PROFILE
+    assert job['role_purpose_instruction']==guidance.role_contract(job)
     assert profiles.binding(settings,job)==dict(native_profile=PROFILE,native_subagents=True)
     task=c.response_instructions(job)
     intent=profiles.binding(settings,job)
     if repair:intent['output_repair']=OutputRepairRequired('fixture','D'*512).request()
     backend=backends.selected(settings,schema_transport='prompt').for_job(job)
+    worst_work_unit=max(guidance.WORK_UNITS.values(),key=lambda value:len(value.encode()))
     size,prompt,instruction,packet=rendered_contract(tmp_path,
-        dict(job,scientific_work_unit=job.get('scientific_work_unit','')),task,intent,backend,
+        dict(job,scientific_work_unit=worst_work_unit),task,intent,backend,
         remaining={} if repair else None,
         budget_status=dict(shared_seconds_remaining=0,shared_observed_tokens_remaining=0))
     assert size<=c.MAX_FIXED_RESPONSE_BYTES,(repair,size)
-    assert 'subagent' in (json.dumps(task)+prompt+instruction).lower()
+    real_task=c.read(c.workspace(root,1)/'science-task.json')
+    assert real_task['role_contract']==guidance.role_contract(job)
+    real_prompt,real_instruction,_=native.render_scientific_request(
+        job,real_task,{},backend_name='codex',instruction_transport='developer')
+    prompt_wire,_,_=native.render_scientific_request(
+        job,real_task,{},backend_name='codex',instruction_transport='prompt')
+    assert len(prompt_wire.encode())<=c.MAX_FIXED_RESPONSE_BYTES,(repair,len(prompt_wire.encode()))
+    assert 'explore 2-3 materially different routes' not in (real_instruction or '')
+    for rule in (
+        'explore 2-3 materially different routes in parallel',
+        'disjoint code/<route>/ and work/<route>/ subdirectories',
+        'subagents must not edit shared files, put large outputs in code/, or invoke exp/registration commands',
+        'wait for active subagents to finish before calling exp run (it snapshots all of code/)',
+        'running timing- or memory-sensitive checks serially',
+        'own all exp calls, mechanism declarations and candidate registrations yourself',
+        'For a large or complex piece of independent evidence, you may ask E instead.',
+    ):
+        assert rule in real_prompt,rule
+        assert rule in prompt_wire,rule
     assert backends.selected(settings).permissions(settings)['effective']['subagents'] is False
     assert backend.permissions(settings)['effective']['subagents'] is True
+
+
+def test_worker_subagent_role_contract_scoping_for_disabled_fallback_and_delivery_correction():
+    evidence='For a large or complex piece of independent evidence, you may ask E instead.'
+    guardrail=(
+        'Do not widen with parallel subagent routes; keep all exp/registration calls and shared code/ edits '
+        'with you and wait for any subagent to finish before calling exp run.')
+    disabled=guidance.role_contract(dict(role='W',native_subagents=False))
+    assert disabled=='Subagents are disabled: do small tasks yourself. '+evidence
+    omitted=guidance.role_contract(dict(role='W'))
+    explicit_none=guidance.role_contract(dict(role='W',native_subagents=None))
+    expected_fallback=(
+        'Use subagents only where your backend supports and permits them; otherwise do small tasks yourself. '
+        +evidence)
+    assert omitted==expected_fallback and explicit_none==expected_fallback
+    for contract in (disabled,omitted,explicit_none):
+        assert 'explore 2-3 materially different routes' not in contract
+        assert 'code/<route>/' not in contract
+    correction_job=dict(role='W',step=3,native_subagents=True,
+        evidence_return=delivery_review.make('delivery_correction',2,1))
+    correction=guidance.role_contract(correction_job)
+    assert guidance.purpose(correction_job)=='delivery_correction'
+    assert 'bounded focused check' in correction
+    assert 'Do not declare new mechanisms, widen the research or consult other roles.' in correction
+    assert 'explore 2-3 materially different routes' not in correction
+    assert 'code/<route>/' not in correction
+    assert guardrail in correction
+    correction_disabled=guidance.role_contract(dict(correction_job,native_subagents=False))
+    assert 'bounded focused check' in correction_disabled
+    assert 'subagent' not in correction_disabled.lower()
+    for flag in ('engineering_repair','author_correction','correction_request'):
+        bounded_enabled=guidance.role_contract(dict(role='W',native_subagents=True,**{flag:True}))
+        assert 'explore 2-3 materially different routes' not in bounded_enabled
+        assert 'code/<route>/' not in bounded_enabled
+        assert guardrail in bounded_enabled
+        bounded_disabled=guidance.role_contract(dict(role='W',native_subagents=False,**{flag:True}))
+        assert bounded_disabled==''
+        assert 'subagent' not in bounded_disabled.lower()
 
 
 @pytest.mark.parametrize('changed',[False,True])

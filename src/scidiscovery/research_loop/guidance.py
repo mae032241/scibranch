@@ -279,6 +279,11 @@ def purpose(job):
     return 'assessment' if job['role']=='A' else 'research'
 
 
+_BOUNDED_SUBAGENT_GUARDRAIL = (
+    'Do not widen with parallel subagent routes; keep all exp/registration calls and shared code/ edits '
+    'with you and wait for any subagent to finish before calling exp run.')
+
+
 def role_contract(job, *, review_phase=None):
     """One current model-facing purpose contract, frozen with each new task."""
     if review_phase not in {None, 'initial', 'reassessment', 'unknown'}:
@@ -288,7 +293,14 @@ def role_contract(job, *, review_phase=None):
             and not any(job.get(key) for key in ('engineering_repair','author_correction','correction_request'))):
         evidence='For a large or complex piece of independent evidence, you may ask E instead.'
         if job.get('native_subagents') is True:
-            return 'Subagents are enabled: prefer them for small extractions and scripts. '+evidence
+            return ('Subagents are enabled: use them for small extractions/scripts or to explore 2-3 materially '
+                'different routes in parallel when a primary-metric gap or open relative target remains within '
+                'budget. Give each route a distinct method family and disjoint code/<route>/ and work/<route>/ '
+                'subdirectories; subagents must not edit shared files, put large outputs in code/, or invoke '
+                'exp/registration commands. Have them return entry scripts and check criteria to you; wait for '
+                'active subagents to finish before calling exp run (it snapshots all of code/) or running '
+                'timing- or memory-sensitive checks serially, relay observed results back as needed, and own '
+                'all exp calls, mechanism declarations and candidate registrations yourself. ' + evidence)
         if job.get('native_subagents') is False:
             return 'Subagents are disabled: do small tasks yourself. '+evidence
         return 'Use subagents only where your backend supports and permits them; otherwise do small tasks yourself. '+evidence
@@ -353,7 +365,8 @@ def role_contract(job, *, review_phase=None):
             'widen the research or consult other roles. '
             +('Submit the exact evidence and any corrected deliverable for one reassessment.'
                 if job.get('worker_delivery_owner') is True else
-                'Your result goes back for one reassessment.'))
+                'Your result goes back for one reassessment.')
+            +(' ' + _BOUNDED_SUBAGENT_GUARDRAIL if job.get('native_subagents') is True else ''))
     if role=='A' and scope=='protected_closeout':
         return ('The research has ended and no new work is possible. Judge only the evidence that was retained. '
             +DELIVERY_JUDGMENT+' If delivery is available, choose deliver or finish; otherwise finish. '
@@ -365,7 +378,7 @@ def role_contract(job, *, review_phase=None):
                 'report when you have no useful alternatives. This consultation cannot dispatch work.'
                 if scope=='worker_consultation' else ''))
     if role=='W':
-        return ''
+        return _BOUNDED_SUBAGENT_GUARDRAIL if job.get('native_subagents') is True else ''
     if role=='A':
         if scope=='formal_review':
             route='Judge the exact independent subject and give the requested verdict. Do not edit the subject. '
