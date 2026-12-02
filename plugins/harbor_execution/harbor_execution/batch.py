@@ -58,7 +58,15 @@ def framework_configuration(document, case, config, template):
         wall_deadline=dict(boot_id=harbor_agent.boot_id(), at_boottime=harbor_agent.boottime()
             + budget['max_seconds'] - config.agent.kwargs['closeout_seconds']))
     expected_profile = {key: profile[key] for key in ('model', 'reasoning_effort', 'service_tier')}
-    if (parsed.get('agent') != dict(backend='codex', launcher=['codex'], **expected_profile)
+    expected_agent = dict(backend='codex', launcher=['codex'], **expected_profile)
+    roles = parsed.get('agent', {}).get('roles')
+    if roles is not None:
+        if (not isinstance(roles, dict) or set(roles) != {'W'}
+                or not isinstance(roles['W'], dict) or set(roles['W']) != {'subagents'}
+                or type(roles['W']['subagents']) is not bool):
+            raise ValueError('framework template permits only an explicit W subagents boolean override')
+        expected_agent['roles'] = roles
+    if (parsed.get('agent') != expected_agent
             or parsed.get('permissions') != profile['native_permissions']):
         raise ValueError('framework template differs from the exact Backend profile or permissions')
     execution = parsed['executor']['config']['configuration']
@@ -70,15 +78,21 @@ def framework_configuration(document, case, config, template):
     settings = dict(native_backend=normalized['native_backend'],
         native_launcher_argv=normalized['launcher'], native_options=normalized['native_options'])
     permissions = backends.permission_summary(settings)
+    normalized_roles = normalized.get('role_profiles', {})
+    worker_subagents = normalized_roles.get('W', {}).get('subagents',
+        normalized['native_options']['subagents'])
     if (normalized['native_backend'] != 'codex'
             or {key: normalized[key] for key in expected_profile} != expected_profile
+            or normalized_roles != (roles or {})
+            or type(worker_subagents) is not bool
+            or worker_subagents != (roles['W']['subagents'] if roles else profile['native_permissions']['subagents'])
             or normalized['native_options'] != profile['native_permissions']
             or permissions['requested'] != profile['native_permissions']
             or permissions['effective'] != profile['native_permissions']
             or normalized['max_seconds'] != budget['max_seconds'] - config.agent.kwargs['closeout_seconds']
             or normalized['max_tokens'] != budget['max_tokens']):
         raise ValueError('framework normalized profile, permissions or shared budget differs')
-    return dict(profile=expected_profile, permissions=permissions,
+    return dict(profile=expected_profile, permissions=permissions, worker_subagents=worker_subagents,
         budget={key: normalized[key] for key in ('max_seconds', 'max_tokens', 'max_steps')},
         runtime_total_seconds=budget['max_seconds'],
         closeout_seconds=config.agent.kwargs['closeout_seconds'],

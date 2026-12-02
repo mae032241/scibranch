@@ -243,6 +243,67 @@ def test_framework_plan_binds_explicit_worker_guidance_text(batch, tmp_path, cap
     batch.Trial.create.assert_not_awaited()
 
 
+@pytest.mark.parametrize('subagents', [None, False, True])
+def test_framework_plan_admits_only_pinned_worker_subagents_overlay(batch, tmp_path, capsys, subagents):
+    path, template = _document(tmp_path)
+    if subagents is not None:
+        template.write_text(template.read_text() + '\n[agent.roles.W]\nsubagents = '
+            + str(subagents).lower() + '\n')
+    document = json.loads(path.read_text())
+    document['source_hashes'][str(template)] = hashlib.sha256(template.read_bytes()).hexdigest()
+    path.write_text(json.dumps(document))
+    original = template.read_bytes()
+    assert asyncio.run(batch.main(['--config', str(path), '--plan'])) == 0
+    planned = json.loads(capsys.readouterr().out)
+    contract = planned['jobs'][0]['framework_contract']
+    assert contract['worker_subagents'] is (subagents if subagents is not None else False)
+    assert contract['permissions']['effective'] == document['profile']['native_permissions']
+    assert contract['permissions']['effective']['subagents'] is False
+    assert template.read_bytes() == original
+    assert planned['jobs'][0]['config']['agent']['kwargs']['config_template_text'].encode() == original
+    batch.Trial.create.assert_not_awaited()
+
+
+@pytest.mark.parametrize('overlay', [
+    '[agent.roles]',
+    '[agent.roles.W]',
+    '[agent.roles.W]\nsubagents = 1',
+    '[agent.roles.W]\nsubagents = "true"',
+    '[agent.roles.W]\nsubagents = true\nmodel = "gpt-6.1-sol"',
+    '[agent.roles.W]\nsubagents = true\nnetwork = true',
+    '[agent.roles.H]\nsubagents = true',
+    '[agent.roles.W]\nsubagents = true\n[agent.roles.H]\nsubagents = false',
+    '[agent.workers]',
+    '[agent.native]',
+])
+def test_framework_plan_rejects_other_role_or_profile_additions(batch, tmp_path, overlay):
+    path, template = _document(tmp_path)
+    template.write_text(template.read_text() + '\n' + overlay + '\n')
+    document = json.loads(path.read_text())
+    document['source_hashes'][str(template)] = hashlib.sha256(template.read_bytes()).hexdigest()
+    path.write_text(json.dumps(document))
+    with pytest.raises(ValueError, match='framework template'):
+        batch.load_plan(path)
+    batch.Trial.create.assert_not_awaited()
+
+
+@pytest.mark.parametrize('before,after', [
+    ('reasoning_effort = "high"', 'reasoning_effort = "low"'),
+    ('subagents = false', 'subagents = true'),
+])
+def test_framework_worker_overlay_preserves_exact_base_profile_and_permissions(
+        batch, tmp_path, before, after):
+    path, template = _document(tmp_path)
+    template.write_text(template.read_text().replace(before, after)
+        + '\n[agent.roles.W]\nsubagents = true\n')
+    document = json.loads(path.read_text())
+    document['source_hashes'][str(template)] = hashlib.sha256(template.read_bytes()).hexdigest()
+    path.write_text(json.dumps(document))
+    with pytest.raises(ValueError, match='exact Backend profile or permissions'):
+        batch.load_plan(path)
+    batch.Trial.create.assert_not_awaited()
+
+
 @pytest.mark.parametrize('provider', ['docker_execution:experiment', 'harbor_execution:experiment'])
 def test_framework_plan_pins_docker_dependency_without_rewriting_originals(
         batch, monkeypatch, tmp_path, provider):
