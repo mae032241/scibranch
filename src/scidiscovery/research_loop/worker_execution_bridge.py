@@ -675,10 +675,12 @@ def _verify_calls(config, calls, *, arguments=None, response=None, external_bind
         work=c.workspace(root,config['scope']['step']) if root is not None else None
         requested=purpose.call_id.strip()
         recorded=result.get('call_id')
+        short_handle = re.fullmatch(r'[CP](\d{1,6})', requested)
+        valid_short_handle = short_handle is not None and int(short_handle[1]) >= 1
         if (isinstance(recorded,str) and e.ID.fullmatch(recorded) and recorded not in {'.','..'}
-                and (requested==recorded or re.fullmatch(r'C\d{1,6}',requested) is not None)):
+                and (requested==recorded or valid_short_handle)):
             purpose.call_id=recorded
-        elif re.fullmatch(r'C\d{1,6}',requested) is not None and len(calls)==1 and isinstance(calls[0].get('call_id'),str):
+        elif valid_short_handle and len(calls)==1 and isinstance(calls[0].get('call_id'),str):
             purpose.call_id=calls[0]['call_id']
         else:
             purpose.call_id=e.resolve_call_id(e.Records(config),purpose.call_id)
@@ -1039,7 +1041,7 @@ def _resolve_submission_internal(
             except e.CallerError as error:
                 raise e.IntegrityError('Bound call alias lost its original request') from error
             requested_call = purpose.call_id.strip() if isinstance(purpose.call_id, str) else ''
-            ordinal = re.fullmatch(r'C(\d{1,6})', requested_call)
+            ordinal = re.fullmatch(r'[CP](\d{1,6})', requested_call)
             if requested_call != target['call_id'] and not (ordinal and int(ordinal[1]) >= 1):
                 raise e.IntegrityError('Bound call alias changed its original request target')
             identities = {(ref, origin_attempt), (target['submission_ref'], target['original_attempt'])}
@@ -1489,7 +1491,19 @@ def _response_calls(server, request, response, before, *, bound_rows=None):
         if index+1<len(arguments):
             # Ordinals belong to the published inventory; unpublished ledger
             # bindings remain addressable by exact ID without taking a slot.
-            try:reference=e.resolve_call_reference(arguments[index+1],current)
+            raw_call_id = arguments[index+1]
+            try:
+                if isinstance(raw_call_id, str) and re.fullmatch(r'[CP]\d{1,6}', raw_call_id.strip()):
+                    try:
+                        sci_paths, probe_paths = e.partition_calls(records)
+                    except (e.IntegrityError, ValueError, OSError):
+                        reference = e.resolve_call_reference(raw_call_id, current)
+                    else:
+                        sci_current = [path.name for path in sci_paths]
+                        probe_current = [path.name for path in probe_paths]
+                        reference = e.resolve_call_reference(raw_call_id, sci_current, probe_call_ids=probe_current)
+                else:
+                    reference = e.resolve_call_reference(raw_call_id, current)
             except e.CallerError:
                 # Request addressing is only an optional source of existing
                 # calls here. Its rejection cannot replace the operation's
@@ -1569,7 +1583,17 @@ def _handle(server, raw, *, retained=False):
                             and raw_args[0] in {'query', 'lookup', 'collect', 'cancel', 'reconcile', 'retire', 'note'}):
                         purpose = _request_consumption(raw_args)
                         bound_rows = _bound_run_rows(ledger, step)
-                        addressed = e.resolve_call_reference(purpose.call_id, before)
+                        if isinstance(purpose.call_id, str) and re.fullmatch(r'[CP]\d{1,6}', purpose.call_id.strip()):
+                            try:
+                                sci_paths, probe_paths = e.partition_calls(e.Records(config))
+                            except (e.IntegrityError, ValueError, OSError):
+                                addressed = e.resolve_call_reference(purpose.call_id, before)
+                            else:
+                                sci_before = [path.name for path in sci_paths if path.name in before]
+                                probe_before = [path.name for path in probe_paths if path.name in before]
+                                addressed = e.resolve_call_reference(purpose.call_id, sci_before, probe_call_ids=probe_before)
+                        else:
+                            addressed = e.resolve_call_reference(purpose.call_id, before)
                         if addressed in bound_rows and (addressed not in before or purpose.command == 'lookup'):
                             bound_row = bound_rows[addressed]
                             bound_config = _submission_configuration(config, bound_row)
@@ -1760,7 +1784,7 @@ def _handle(server, raw, *, retained=False):
             if call_id is None and index + 1 < len(control):
                 try:
                     call_id = e.resolve_call_id(e.Records(server.configuration), control[index + 1])
-                except e.CallerError:
+                except (e.CallerError, e.IntegrityError, ValueError, OSError):
                     pass
         response['result'] = dict(response['result'], handoff=managed_wait.handoff(
             server.configuration, response['result'], arguments[0], call_id))

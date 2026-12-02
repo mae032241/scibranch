@@ -1532,7 +1532,7 @@ Local、Docker 和 Harbor 的单次执行可传 `exp run --script code/check.py 
 
 普通 W 可用 `exp run --probe --script code/check.py` 在 Docker 或 Harbor 容器里做临时调试。
 探测固定单个脚本，最长 15 秒，可用 `--timeout-seconds` 缩短。回执保留原调用、退出状态及有界
-stdout/stderr。探测省略机制和产物登记，使用同一套准入、预算和原调用查询。
+stdout/stderr。探测省略机制和产物登记，使用同一套准入、预算和原调用查询。探测使用独立编号（`probe-0001-...`，短句柄 `P001`），与科学调用（`0001-...` / `C001`）分开计数，不进入科学封存或候选引用。
 
 终审 A 在原生工作区允许编写脚本、且 Docker 或 Harbor Python 执行环境支持写入限制时，
 可以独立诊断当前任务已冻结的候选。

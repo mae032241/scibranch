@@ -287,6 +287,41 @@ def _review_probe_eligible(config, job, intent):
             'author_correction','correction_request','delivery_correction','output_repair','author_closeout','work_repair')))
 
 
+def validate_probe_job_eligibility(job, accepted, scope):
+    """Verify strict diagnostic probe shape and task-level eligibility."""
+    from . import budget_notice, delivery_review, worker_research
+    if (not isinstance(accepted, dict)
+            or accepted.get('debug_probe') is not True
+            or 'mechanism_binding' in accepted
+            or 'result_declaration' in accepted):
+        raise ValueError('Invalid diagnostic probe original')
+    role = scope.get('role') if isinstance(scope, dict) else None
+    if role == 'W':
+        if (not isinstance(job, dict)
+                or job.get('role') != 'W'
+                or not worker_research.applicable(job)
+                or job.get('project') is not None
+                or any(job.get(key) for key in (
+                    'engineering_repair', 'author_correction', 'correction_request',
+                    'delivery_correction', 'output_repair', 'author_closeout'))
+                or not budget_notice.ordinary_worker(job, {})):
+            raise ValueError('Invalid diagnostic probe original')
+        worker_research.accepted_binding(accepted, scope)
+    elif role == 'A':
+        if (not isinstance(job, dict)
+                or job.get('role') != 'A'
+                or delivery_review.scope(job) != 'delivery_review'
+                or job.get('project') is not None
+                or any(job.get(key) for key in (
+                    'purpose', 'formal_review', 'final_only', 'final_report',
+                    'engineering_repair', 'author_correction', 'correction_request',
+                    'delivery_correction', 'output_repair', 'author_closeout', 'work_repair'))
+                or not isinstance(accepted.get('review_probe_candidate'), dict)):
+            raise ValueError('Invalid diagnostic probe original')
+    else:
+        raise ValueError('Invalid diagnostic probe original')
+
+
 def _review_probe_command(config, args):
     """A review client exposes only its narrow run and original-call reads."""
     if config.get('review_probe_only') is not True:return
@@ -1043,7 +1078,18 @@ def _current_call_candidate_references(config, accepted, completed, *, registrat
     call_id = accepted['call_id']
     step = accepted['scope']['step']
     role = accepted['scope'].get('role', 'W')
-    calls = [path.name for path in Records(config).calls()]
+    records = Records(config)
+    calls = []
+    for path in records.calls():
+        if path.name == call_id:
+            calls.append(path.name)
+            continue
+        try:
+            is_probe = _accepted_is_debug_probe(path, records=records)
+        except (IntegrityError, ValueError, OSError):
+            is_probe = path.name.startswith('probe-')
+        if not is_probe:
+            calls.append(path.name)
     if call_id not in calls:return {}
     ordinal = calls.index(call_id) + 1
     row = dict(call_id=call_id, scope=accepted['scope'], result_protocol=LOCAL_RESULT_PROTOCOL,
@@ -1714,6 +1760,12 @@ class Records:
             raise IntegrityError('Execution call directory changed')
         return paths
 
+    def scientific_calls(self):
+        return partition_calls(self)[0]
+
+    def probe_calls(self):
+        return partition_calls(self)[1]
+
     def directory(self, call_id):
         if not isinstance(call_id, str) or not ID.fullmatch(call_id):
             raise ValueError('Exact original execution identity required')
@@ -2042,10 +2094,32 @@ class Records:
         from . import breadth
         from . import worker_research
         try:
-            if worker_research.enabled(self.config):worker_research.accepted_binding(value,self.config['scope'])
-            else:breadth.check_binding(self.config.get('breadth'),value.get('mechanism_binding'),self.config['scope'],
-                _validated=_validated_breadth,_rows=_breadth_rows)
+            if 'debug_probe' in value and value['debug_probe'] is not True:
+                raise ValueError('Invalid diagnostic probe flag')
+            if worker_research.enabled(self.config):
+                if 'debug_probe' in value and ('mechanism_binding' in value or 'result_declaration' in value):
+                    raise ValueError('Invalid diagnostic probe binding')
+                worker_research.accepted_binding(value, self.config['scope'])
+            elif 'debug_probe' in value:
+                if (self.config.get('review_probe_only') is not True
+                        or self.config['scope'].get('role') != 'A'
+                        or 'mechanism_binding' in value
+                        or 'result_declaration' in value
+                        or not isinstance(value.get('review_probe_candidate'), dict)):
+                    raise ValueError('Invalid diagnostic probe binding')
+            else:
+                breadth.check_binding(self.config.get('breadth'), value.get('mechanism_binding'), self.config['scope'],
+                    _validated=_validated_breadth, _rows=_breadth_rows)
         except ValueError as error:raise IntegrityError('Accepted scientific mechanism binding changed') from error
+        if 'debug_probe' in value:
+            from . import contracts as c, experiment_client
+            instance = experiment_client.root_for_configuration(self.config, allow_standalone=True)
+            if instance is not None:
+                job = c.read(c.regular(instance / 'jobs' / f'{self.config["scope"]["step"]:03d}.json'))
+                try:
+                    validate_probe_job_eligibility(job, value, self.config['scope'])
+                except ValueError as error:
+                    raise IntegrityError('Accepted scientific mechanism binding changed') from error
         parent=value.get('parent')
         if not isinstance(parent,dict) or 'candidate_id' not in parent:
             raise IntegrityError('Published execution parent is malformed')
@@ -2096,6 +2170,49 @@ class Records:
                 raise IntegrityError('Completed execution native terminal state changed')
             return state
         return {'known_success':'succeeded','known_failed':'failed','unknown':'unknown'}.get(completed.get('status'),'unknown')
+
+
+_RECORDS_TYPE = Records
+
+
+def _accepted_is_debug_probe(directory, *, records=None):
+    accepted_path = directory / 'accepted.json'
+    if accepted_path.exists() or accepted_path.is_symlink() or isinstance(records, _RECORDS_TYPE) or records is None:
+        try:
+            value = json.loads(read(accepted_path))
+        except (json.JSONDecodeError, UnicodeDecodeError) as error:
+            raise IntegrityError('Accepted execution binding is malformed') from error
+    else:
+        value = records.accepted(directory.name)
+    if not isinstance(value, dict):
+        raise IntegrityError('Accepted execution binding changed')
+    if 'debug_probe' not in value:
+        return False
+    if value['debug_probe'] is True:
+        return True
+    raise IntegrityError('Published execution debug_probe flag is malformed')
+
+
+def _next_call_ordinal(paths, pattern):
+    highest = len(paths)
+    for path in paths:
+        match = re.match(pattern, path.name)
+        if match is not None:
+            ordinal = int(match.group(1))
+            if ordinal > highest:
+                highest = ordinal
+    return highest + 1
+
+
+def partition_calls(records):
+    """Split published call directories into (scientific_paths, probe_paths)."""
+    scientific, probes = [], []
+    for path in records.calls():
+        if _accepted_is_debug_probe(path, records=records):
+            probes.append(path)
+        else:
+            scientific.append(path)
+    return scientific, probes
 
 
 def external_for_accepted(directory,accepted):
@@ -2901,16 +3018,22 @@ def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, cl
         except (UnsupportedExecution,common.UnsupportedExecution) as error:
             return dict(status='known_not_started',accepted=False,error='unsupported_execution',
                 note=_diagnostic(error,'Managed Local launch is unsupported',config=config,detail=True))
-    call_id = f'{len(expected_calls)+1:04d}-{uuid.uuid4().hex}'
     operation_context=storage.Deadline(config['max_seconds'])
-    if config.get('host_execution_authority') is not None:
-        from . import execution_authority
-        try:call_id=execution_authority.host_services(config).call_identity(payload,len(expected_calls)+1,
-            binding if worker_research.enabled(config) else
-            binding['mechanism_ref'] if binding is not None else mechanism)
-        except breadth.OpportunityRequired as error:_raise_admission_refusal(error)
-        if not local_prepare_only:
-            records.commit_pending_declaration(context=operation_context)
+    sci_calls, probe_calls = partition_calls(records)
+    if debug_probe:
+        probe_ordinal = _next_call_ordinal(probe_calls, r'probe-(\d+)-')
+        call_id = f'probe-{probe_ordinal:04d}-{uuid.uuid4().hex}'
+    else:
+        sci_ordinal = _next_call_ordinal(sci_calls, r'(\d+)-')
+        call_id = f'{sci_ordinal:04d}-{uuid.uuid4().hex}'
+        if config.get('host_execution_authority') is not None:
+            from . import execution_authority
+            try:call_id=execution_authority.host_services(config).call_identity(payload,sci_ordinal,
+                binding if worker_research.enabled(config) else
+                binding['mechanism_ref'] if binding is not None else mechanism)
+            except breadth.OpportunityRequired as error:_raise_admission_refusal(error)
+            if not local_prepare_only:
+                records.commit_pending_declaration(context=operation_context)
     descriptor = payload.model_copy(update={'name':call_id})
     options = dict(command_options=command_options) if command_options is not None else {}
     # Legacy direct Local input selection is host-owned and effect-free. New W
@@ -3551,27 +3674,46 @@ def _build_cli_research_request(config, *, declare=None, revise=None, merge=None
 
 
 def resolve_call_id(records, raw_id):
-    """Resolve an exact call_id or a short ordinal handle like C001/C1."""
-    call_ids=([path.name for path in records.calls()]
-        if isinstance(raw_id,str) and re.fullmatch(r'C\d{1,6}',raw_id.strip()) else ())
-    return resolve_call_reference(raw_id,call_ids)
+    """Resolve an exact call_id or a short ordinal handle like C001/P001."""
+    stripped = raw_id.strip() if isinstance(raw_id, str) else ''
+    if re.fullmatch(r'[CP]\d{1,6}', stripped):
+        sci_calls, probe_calls = partition_calls(records)
+        return resolve_call_reference(
+            raw_id,
+            [path.name for path in sci_calls],
+            probe_call_ids=[path.name for path in probe_calls],
+        )
+    return resolve_call_reference(raw_id, (), probe_call_ids=())
 
 
-def resolve_call_reference(raw_id, call_ids):
+def resolve_call_reference(raw_id, call_ids, *, probe_call_ids=None):
     """Resolve against the operation owner's already observed call inventory."""
     if not isinstance(raw_id, str) or not raw_id.strip():
-        raise CallerError('--call-id requires an exact call ID or short handle such as C001.')
+        raise CallerError('--call-id requires an exact call ID or short handle such as C001 or P001.')
     value = raw_id.strip()
-    match = re.fullmatch(r'C(\d{1,6})', value)
-    if match is not None and value not in call_ids:
-        ordinal = int(match.group(1))
-        calls = sorted(call_ids)
+    if probe_call_ids is None:
+        sci_ids = [cid for cid in call_ids if not cid.startswith('probe-')]
+        probe_ids = [cid for cid in call_ids if cid.startswith('probe-')]
+    else:
+        sci_ids = list(call_ids)
+        probe_ids = list(probe_call_ids)
+    match_c = re.fullmatch(r'C(\d{1,6})', value)
+    if match_c is not None and value not in sci_ids and value not in probe_ids:
+        ordinal = int(match_c.group(1))
+        calls = sorted(sci_ids)
         if 1 <= ordinal <= len(calls):
             return calls[ordinal - 1]
         raise CallerError(f'Short call handle {value!r} does not match any recorded call (1..{len(calls)}).')
+    match_p = re.fullmatch(r'P(\d{1,6})', value)
+    if match_p is not None and value not in sci_ids and value not in probe_ids:
+        ordinal = int(match_p.group(1))
+        probes = sorted(probe_ids)
+        if 1 <= ordinal <= len(probes):
+            return probes[ordinal - 1]
+        raise CallerError(f'Short probe handle {value!r} does not match any recorded probe call (1..{len(probes)}).')
     if ID.fullmatch(value) and value not in {'.','..'}:
         return value
-    raise CallerError(f'Invalid --call-id {value!r}; pass an exact call ID or short handle such as C001.')
+    raise CallerError(f'Invalid --call-id {value!r}; pass an exact call ID or short handle such as C001 or P001.')
 
 
 def call_registrations(call_dir, *, call_id, scope):
@@ -3906,9 +4048,12 @@ def publish_registration(config, *, call_id, artifact, label=None, metric=None):
         raise CallerError('--metric requires a nonempty metric name from the completed call.')
     records = Records(config)
     with records.lease():
-        call_ids=[path.name for path in records.calls()]
-        resolved_id=resolve_call_reference(call_id,call_ids)
-        if resolved_id not in call_ids:
+        sci_paths, probe_paths = partition_calls(records)
+        sci_call_ids = [path.name for path in sci_paths]
+        probe_call_ids = [path.name for path in probe_paths]
+        all_call_ids = set(sci_call_ids) | set(probe_call_ids)
+        resolved_id = resolve_call_reference(call_id, sci_call_ids, probe_call_ids=probe_call_ids)
+        if resolved_id not in all_call_ids:
             raise CallerError(
                 'register requires an original call record addressable by the current W task. '
                 'Pass C001 or an exact call_id recorded in this task.',
@@ -3959,8 +4104,8 @@ def publish_registration(config, *, call_id, artifact, label=None, metric=None):
         projected=generic_results.candidates([dict(call_id=resolved_id,scope=config['scope'],status=status,
             result_protocol=LOCAL_RESULT_PROTOCOL,execution=dict(result=result_block),outputs=outputs,
             completed={},candidate_registrations=existing_regs)])
-        ordinal=call_ids.index(resolved_id)+1
-        reference=f'W{step:03d}-C{ordinal:03d}/{checked_artifact}'
+        ordinal = sci_call_ids.index(resolved_id) + 1
+        reference = f'W{step:03d}-C{ordinal:03d}/{checked_artifact}'
         def registration_response(item,index,*,already_registered):
             candidate_id=f'local-{step:03d}-{resolved_id}-{index:03d}'
             response=dict(status='registered',call_id=resolved_id,candidate_id=candidate_id,
@@ -4794,6 +4939,8 @@ def main(argv=None):
             # Format/path corrections concern this note request only.
             args.call_id=resolve_call_id(Records(config),args.call_id)
             accepted_note=Records(config).accepted(args.call_id)
+            if accepted_note.get('debug_probe') is True:
+                raise CallerError('Debug probes retain logs only; attach research notes to a scientific experiment call.')
             facts=experiment_client.load_client_facts(config)
             try:
                 reference=experiment_client._observe_input_reference(config,args.note_file,facts=facts)

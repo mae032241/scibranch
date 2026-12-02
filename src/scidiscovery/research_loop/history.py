@@ -599,10 +599,16 @@ def _observe_managed_calls_from_facts(root,job,*,chain,scope,context=None,call_i
     for directory in directories:
         accepted_path=directory/'accepted.json'
         accepted=c.read(c.regular(accepted_path))
-        if accepted.get('debug_probe') is True:
-            continue
-        if accepted.get('scope')!=scope or accepted.get('call_id')!=directory.name:
+        if not isinstance(accepted,dict) or accepted.get('scope')!=scope or accepted.get('call_id')!=directory.name:
             raise ObserverIntegrityError('Managed original escaped its stage owner')
+        if 'debug_probe' in accepted:
+            try:
+                experiments.validate_probe_job_eligibility(job, accepted, scope)
+            except ValueError as error:
+                raise ObserverIntegrityError('Invalid diagnostic probe original') from error
+            if call_ids is not None:
+                raise ObserverIntegrityError('Diagnostic probe cannot be selected as a managed scientific call')
+            continue
         binding=_check_call_binding(job,accepted.get('mechanism_binding'),scope)
         completion=directory/'completed.json';terminal_path=directory/'terminal.json';state='unknown';terminal=None;value={}
         if completion.exists():
