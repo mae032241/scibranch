@@ -1081,8 +1081,8 @@ class Codex(Backend):
     def observe(self,meter,event): return _observe_meter(meter,event)
     def _usage_scope(self, value):
         if (self.options or {}).get('subagents') is True:
-            return dict(value, usage_scope='native_main_thread', subagent_usage_coverage='unknown',
-                unreported_usage='Subagent usage, running requests and reporting delay are unmeasured.')
+            return dict(value, usage_scope='native_session_reported', subagent_usage_coverage='unknown',
+                unreported_usage='Includes reported subagent requests. Unreported requests and reporting delay are unmeasured.')
         return value
 
     def snapshot_observation(self,meter): return self._usage_scope(meter.snapshot())
@@ -1198,16 +1198,27 @@ class Codex(Backend):
             raise MetadataUnavailable('Native required metadata capability unavailable: '+str(channel.get('reason')))
 
     def finish_observation(self, meter, *, required):
-        return self._usage_scope(meter.finish_context() if required else meter.poll())
+        observation = meter.poll()
+        return self._usage_scope(meter.finish_context() if required else observation)
 
     def terminal_usage(self, event, meter):
         current=event.get('usage')
-        if event.get('completed') and event.get('native_terminal') and current is None:
-            observation=meter.poll(); delivery=observation.get('metadata_delivery') or {}
-            if (observation.get('coverage')=='live' and observation.get('has_observation') is True
-                    and delivery.get('acknowledged') and not delivery.get('pending') and not delivery.get('fault')):
-                current=observation['tokens']
-        return current
+        if current is not None or not event.get('completed'):
+            return current
+        if self.app_server_transport:
+            # The app-server terminal does not carry billing. Read the settled
+            # hook sum after finish_observation, including any late receipts.
+            if not event.get('post_exit'): return None
+            observation=meter.snapshot()
+        elif event.get('native_terminal'):
+            observation=meter.poll()
+        else:
+            return None
+        delivery=observation.get('metadata_delivery') or {}
+        if (observation.get('coverage')=='live' and observation.get('has_observation') is True
+                and delivery.get('acknowledged') and not delivery.get('pending') and not delivery.get('fault')):
+            return observation['tokens']
+        return None
 
     def terminal_message(self,event):
         item=event.get('item')

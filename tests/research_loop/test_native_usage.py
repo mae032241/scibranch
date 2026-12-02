@@ -43,6 +43,61 @@ def test_hook_usage_is_invocation_local_and_repeated_snapshots_are_not_readded(t
     assert reader.poll()['tokens'] == dict(input_tokens=130, cached_input_tokens=90, output_tokens=7)
 
 
+def test_codex_child_hooks_share_usage_but_cannot_bind_root_context(tmp_path):
+    reader, _, work, root_path, _ = metadata(tmp_path)
+    child_path = root_path.with_name('child.jsonl')  # The meter never needs this file.
+    child_usage = dict(input_tokens=30, cached_input_tokens=10, output_tokens=2)
+    report(work, child_path, thread_id='child', agent_id='child', token_usage=child_usage)
+    child_only = reader.poll()
+    assert child_only['tokens'] == child_usage and child_only['session_binding'] is None
+    assert child_only['context_windows']['coverage'] == 'awaiting'
+
+    report(work, root_path, thread_id=THREAD)
+    report(work, child_path, kind='PostCompact', agent_id='child')
+    report(work, child_path, thread_id='second-child', token_usage=child_usage)
+    observed = reader.poll()
+    assert observed['tokens'] == dict(input_tokens=160, cached_input_tokens=100, output_tokens=9)
+    assert observed['session_binding']['path'] == str(root_path)
+    assert observed['context_windows']['windows_started'] == 1
+    assert observed['coverage'] == 'live' and observed['metadata_delivery']['fault'] is None
+    assert reader.poll() == observed
+
+    report(work, root_path, kind='PostCompact')
+    assert reader.poll()['context_windows']['windows_started'] == 2
+
+
+def test_child_delivery_preserves_legacy_root_receipt(tmp_path):
+    reader, _, work, root_path, receipt = metadata(tmp_path)
+    report(work, root_path)
+    value = budget_notice.read_metadata(receipt)
+    value.pop('root_observed')
+    budget_notice._publish_metadata(receipt, value)
+    assert reader.poll()['session_binding']['path'] == str(root_path)
+    report(work, root_path.with_name('child.jsonl'), agent_id='child')
+    observed = reader.poll()
+    assert observed['tokens'] == dict(input_tokens=200, cached_input_tokens=160, output_tokens=10)
+    assert observed['session_binding']['path'] == str(root_path)
+
+
+@pytest.mark.parametrize('late_usage', [None, dict(input_tokens=30, cached_input_tokens=10, output_tokens=2)])
+def test_codex_app_server_reconciles_reported_usage_after_exit(tmp_path, late_usage):
+    reader, _, work, root_path, _ = metadata(tmp_path)
+    backend = backends.Codex(dict(native_launcher_argv=['codex'], native_options=dict(subagents=True)))
+    report(work, root_path, thread_id=THREAD)
+    assert backend.poll_observation(reader)['tokens']['input_tokens'] == 100
+    assert backend.terminal_usage(dict(completed=True, native_terminal=True), reader) is None
+    report(work, root_path.with_name('child.jsonl'), thread_id='child', agent_id='child', token_usage=late_usage)
+    settled = backend.finish_observation(reader, required=True)
+    result = backend.terminal_usage(dict(completed=True, post_exit=True), reader)
+    assert settled['usage_scope'] == 'native_session_reported'
+    assert settled['subagent_usage_coverage'] == 'unknown'
+    if late_usage is None:
+        assert settled['tokens'] == dict(input_tokens=100, cached_input_tokens=80, output_tokens=5)
+        assert settled['coverage'] == 'unknown' and result is None
+    else:
+        assert result == settled['tokens'] == dict(input_tokens=130, cached_input_tokens=90, output_tokens=7)
+
+
 def test_huge_behavior_originals_are_never_opened_or_parsed(tmp_path, monkeypatch):
     reader, _, work, path, _ = metadata(tmp_path)
     # Includes escaped fake metadata, nested arrays and an unfinished native line.
@@ -85,7 +140,7 @@ def test_new_native_context_retains_consumption_and_adds_one_initial_window(tmp_
 
 
 @pytest.mark.parametrize('field,value', [('session_id', 'other'), ('cwd', '/other'),
-    ('trigger', 'not-completed')])
+    ('trigger', 'not-completed'), ('agent_id', ['child']), ('agent_id', THREAD)])
 def test_malformed_relevant_hook_metadata_fails_closed(tmp_path, field, value):
     reader, _, work, path, _ = metadata(tmp_path)
     report(work, path, kind='PostCompact', **{field:value})

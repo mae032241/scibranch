@@ -2145,7 +2145,7 @@ def run_native(root: Path, step: int, attempt=0):
         if terminal_usage_observed and not terminal_usage_missing and not terminal_fault:
             backend.retain_terminal(live_meter,observation,terminal_meter)
         if observation.get('subagent_usage_coverage') == 'unknown':
-            observation['unreported_usage'] = 'Subagent usage is unmeasured; tokens cover the native main thread only.'
+            observation['unreported_usage'] = 'Includes reported subagent requests. Coverage of unreported requests is unknown.'
         observation['tokens'] = dict(meter)
         if observed:
             write(record / 'usage.json', meter)

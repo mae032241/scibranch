@@ -217,6 +217,17 @@ def test_configured_exit_is_diagnostic_and_cannot_be_retained_as_closed_authorsh
 @pytest.mark.process_e2e
 def test_installed_pi_loads_native_local_package_and_preserves_primary_observer(tmp_path, monkeypatch, record_property):
     launcher, agent = installed_pi_fixture(tmp_path, monkeypatch, record_property)
+    # Production's explicit --tools list excludes this extension tool. Admit
+    # it in this synthetic launcher only to exercise actual SDK persistence.
+    fixture_launcher = tmp_path/'pi-fixture-launcher'
+    fixture_launcher.write_text(f'''#!{sys.executable}
+import os
+import sys
+args = sys.argv[1:]
+args[args.index('--tools') + 1] += ',subagent'
+os.execv({launcher!r}, [{launcher!r}, *args])
+''')
+    fixture_launcher.chmod(0o700)
     # Local already-installed package under the newly created fixture runtime;
     # native settings select it, without --extension conversion or npm/network.
     package = agent/'fixture-native-package'; package.mkdir()
@@ -224,9 +235,21 @@ def test_installed_pi_loads_native_local_package_and_preserves_primary_observer(
         version='1.0.0', pi=dict(extensions=['./extension.ts']))))
     (package/'extension.ts').write_text('''import fs from "node:fs";
 import path from "node:path";
+import { Type } from "typebox";
 export default function(pi) {
   pi.registerCommand("scid-native-package-fixture", {
     description: "Local engineering package fixture", handler: async () => {}
+  });
+  pi.registerTool({
+    name: "subagent", label: "Subagent", description: "Synthetic subagent usage fixture",
+    parameters: Type.Object({}),
+    async execute() {
+      return { content: [{type: "text", text: "Synthetic child results"}],
+        details: {mode: "parallel", results: [
+          {usage: {input: 10, output: 2, cacheRead: 7, cacheWrite: 3}},
+          {usage: {input: 2, output: 1, cacheRead: 3, cacheWrite: 0}}
+        ]} };
+    }
   });
   pi.on("session_start", async () => {
     fs.writeFileSync(path.join(process.env.PI_CODING_AGENT_DIR, "native-package-loaded.json"),
@@ -234,9 +257,9 @@ export default function(pi) {
   });
 }
 ''')
-    value = options(tmp_path, launcher=[launcher], native_options=dict(CONFIGURED, workspace='workspace-write'))
+    value = options(tmp_path, launcher=[str(fixture_launcher)], native_options=dict(CONFIGURED, workspace='workspace-write'))
     value['public_root'].mkdir(); value['objective'].write_text('Installed local package engineering fixture only')
-    with loopback(FINAL) as (url, requests, errors):
+    with loopback(('', FINAL), initial_tool='subagent') as (url, requests, errors):
         configure_installed_pi_fixture(agent, url)
         config = c.read(agent/'settings.json'); config['packages'] = [str(package)]
         c.write(agent/'settings.json', config)
@@ -246,8 +269,9 @@ export default function(pi) {
         c.write(root/'host-started.json', budget.clock_stamp())
         budget.transition(root, 'advance', 'configured-native-package')
         result = collect_separately(root)
+        assert errors == []
         assert result.returncode == 0, result.stderr.decode(errors='replace')
-        assert len(requests) == 1 and errors == []
+        assert len(requests) == 2
     assert c.read(agent/'native-package-loaded.json') == dict(loaded=True)
     assert (agent/'settings.json').read_bytes() == original_settings
     record = execution.origin(root, 1); outcome = c.read(record/'native-outcome.json')
@@ -255,7 +279,12 @@ export default function(pi) {
     assert outcome['metering']['coverage'] == 'terminal'
     assert outcome['native_identity']['participant_scope'] == 'unsupported'
     assert 'controlled' not in outcome['native_identity']
-    assert c.read(record/'usage.json') == dict(input_tokens=17, cached_input_tokens=7, output_tokens=5)
+    session = root/'native-homes/001/sessions/pi-session.jsonl'
+    rows = [json.loads(line) for line in session.read_bytes().splitlines()]
+    [tool] = [row['message'] for row in rows if row.get('message', {}).get('role') == 'toolResult']
+    assert tool['toolName'] == 'subagent' and 'usage' not in tool
+    assert len(tool['details']['results']) == 2
+    assert c.read(record/'usage.json') == dict(input_tokens=59, cached_input_tokens=24, output_tokens=13)
     assert (record/'science-output.json').read_bytes() == FINAL.encode()
     stream = [json.loads(line) for line in (record/'native.jsonl').read_bytes().splitlines()]
     receipt = stream[-1]

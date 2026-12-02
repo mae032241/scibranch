@@ -551,10 +551,11 @@ if not resumed:
  session.write_text(json.dumps(dict(type='session_meta',payload=dict(id=thread,cwd=str(work))))+'\n'
   +json.dumps(dict(type='event_msg',payload=dict(type='token_count',info=dict(total_token_usage=
    dict(input_tokens=99999999,cached_input_tokens=80000000,output_tokens=999999)))))+'\n')
-def report(tokens):
+def report(tokens, **facts):
  handler=config['hooks']['PostModelRequest'][0]['hooks'][0]
  event=dict(session_id=thread,cwd=str(work),transcript_path=str(session),
   hook_event_name='PostModelRequest',status='completed',token_usage=tokens)
+ event.update(facts)
  result=subprocess.run(shlex.split(handler['command']),input=json.dumps(event),text=True,capture_output=True,timeout=5)
  assert result.returncode==0,result.stderr
 
@@ -577,6 +578,11 @@ elif mode=='home':
 elif mode=='unreported':
  report(dict(input_tokens=100,cached_input_tokens=80,output_tokens=5))
  report(dict(input_tokens=10,output_tokens=2))
+elif mode=='subagent':
+ report(dict(input_tokens=100,cached_input_tokens=80,output_tokens=5),thread_id=thread)
+ report(dict(input_tokens=50,cached_input_tokens=20,output_tokens=3),
+  thread_id='child-thread',agent_id='child-thread',transcript_path=str(session.with_name('child.jsonl')))
+ report(dict(input_tokens=15,cached_input_tokens=7,output_tokens=4),thread_id=thread)
 elif mode=='profile':
  report(dict(input_tokens=7,cached_input_tokens=0,output_tokens=3))
 else:
@@ -610,7 +616,7 @@ def metering_instance(tmp_path, monkeypatch, mode, *, home=None, **parameters):
     controller.prepare(root,objective,public,[str(launcher)],max_tokens=5000000,
         max_seconds=60,max_steps=4,model='fixture-no-model',reasoning_effort='high',
         search_policy=None,experiment_mode='external',node_budget_mode='soft',
-        native_options=dict(workspace='workspace-write',network=False,web='disabled',subagents=False),
+        native_options=dict(workspace='workspace-write',network=False,web='disabled',subagents=mode=='subagent'),
         node_budget_policy={role:dict(max_observed_tokens=5000000,max_seconds=30) for role in 'HWAE'},
         resume_policy=None if mode=='home' else dict(max_attempts=2,protocol='codex_exec_resume',usage_scope='turn',
             output_repair=True,output_only=True,native_home=str(home)))
@@ -681,6 +687,22 @@ def test_terminal_billing_keeps_lower_bound_and_completed_scientific_original(tm
     assert all(path.read_bytes()==raw for path,raw in originals.items())
     assert (work/'work/launches').read_text()=='exec\n'
     assert not (root/'jobs/002.json').exists() and not (record/'continuations').exists()
+
+
+@pytest.mark.process_e2e
+def test_codex_reported_child_requests_share_one_terminal_budget(tmp_path, monkeypatch):
+    root=metering_instance(tmp_path,monkeypatch,'subagent')
+    result=native.execute_native(root,1)
+    record=execution.origin(root,1)
+    outcome=contracts.read(record/'native-outcome.json')
+    assert outcome['returncode']==0 and outcome['stop_reason'] is None
+    assert contracts.read(record/'usage.json')==dict(input_tokens=165,cached_input_tokens=107,output_tokens=12)
+    assert native.usage(root)['observed_tokens']==177
+    assert outcome['metering']['coverage']=='terminal' and outcome['metering']['reconciliation']=='matched'
+    assert outcome['metering']['usage_scope']=='native_session_reported'
+    assert outcome['metering']['subagent_usage_coverage']=='unknown'
+    assert outcome['native_identity']['session']['path']==str(tmp_path/'native-home/sessions/opaque.jsonl')
+    assert result['summary']=='Metered transport original'
 
 
 @pytest.mark.process_e2e

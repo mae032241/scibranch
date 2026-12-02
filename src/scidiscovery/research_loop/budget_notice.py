@@ -515,11 +515,26 @@ def start_metadata(work, attempt, *, session=None):
     if path.exists() or path.is_symlink():
         raise ValueError('Native metadata attempt already exists')
     value = dict(version=1, attempt=attempt, cwd=str(work), session_id=session,
-        transcript_path=None, compactions=0, calls=dict(completed=0, failed=0, cancelled=0),
+        transcript_path=None, root_observed=False, compactions=0, calls=dict(completed=0, failed=0, cancelled=0),
         tokens=dict(input_tokens=0, cached_input_tokens=0, output_tokens=0), reported_calls=0,
         usage_unknown=False, pending=False, pending_started_at=None, acknowledged=0, fault=None)
     _publish_metadata(path, value)
     return path
+
+
+def _child_metadata(event):
+    """Validate issuing-thread IDs without treating child rollouts as roots."""
+    thread = event.get('thread_id')
+    agent = event.get('agent_id')
+    if ('thread_id' in event and (not isinstance(thread, str)
+            or not re.fullmatch(r'[A-Za-z0-9_-]{1,256}', thread))
+            or agent is not None and (not isinstance(agent, str)
+                or not re.fullmatch(r'[A-Za-z0-9_-]{1,256}', agent))):
+        raise ValueError('Native metadata producer identity is invalid')
+    if agent is not None and (agent == event['session_id']
+            or thread is not None and agent != thread):
+        raise ValueError('Native metadata producer identities disagree')
+    return agent is not None or thread is not None and thread != event['session_id']
 
 
 def record_metadata(work, attempt, event=None, *, reader=None):
@@ -537,6 +552,9 @@ def record_metadata(work, attempt, event=None, *, reader=None):
             value['fault'] = 'native_metadata_delivery_incomplete'
             _publish_metadata(path, value)
             raise ValueError('Native metadata delivery is already incomplete')
+        # Preserve the legacy interpretation before a child can advance the
+        # acknowledgement without establishing root proof.
+        value.setdefault('root_observed', bool(value.get('acknowledged')))
         value['pending'] = True
         value['pending_started_at'] = time.monotonic()
         _publish_metadata(path, value)
@@ -550,12 +568,17 @@ def record_metadata(work, attempt, event=None, *, reader=None):
             and isinstance(event.get('session_id'), str) and re.fullmatch(r'[A-Za-z0-9_-]{1,256}', event['session_id'])
             and value.get('attempt') == attempt and value.get('cwd') == str(work)
             and value.get('session_id') in (None, event['session_id']))
+        if valid:
+            try:
+                child = _child_metadata(event)
+            except ValueError:
+                valid = False
         if not valid:
             value['fault'] = 'native_metadata_binding_invalid'
         else:
             value['session_id'] = event['session_id']
             transcript = event.get('transcript_path')
-            if transcript is not None:
+            if not child and transcript is not None:
                 if (not isinstance(transcript, str) or not Path(transcript).is_absolute()
                         or value.get('transcript_path') not in (None, transcript)):
                     value['fault'] = 'native_metadata_binding_invalid'
@@ -563,7 +586,8 @@ def record_metadata(work, attempt, event=None, *, reader=None):
                     value['transcript_path'] = transcript
             kind = event.get('hook_event_name')
             if kind == 'PostCompact' and event.get('trigger') in ('auto', 'manual'):
-                value['compactions'] += 1
+                if not child:
+                    value['compactions'] += 1
             elif kind == 'PostModelRequest' and event.get('status') in value['calls']:
                 value['calls'][event['status']] += 1
                 usage = event.get('token_usage')
@@ -576,6 +600,8 @@ def record_metadata(work, attempt, event=None, *, reader=None):
                     value['reported_calls'] += 1
             else:
                 value['fault'] = 'native_metadata_event_invalid'
+            if not child and value.get('fault') is None:
+                value['root_observed'] = True
         value['pending'] = False
         value['pending_started_at'] = None
         value['acknowledged'] += 1

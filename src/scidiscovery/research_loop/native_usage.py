@@ -372,6 +372,9 @@ class SessionUsage(BasicObservation):
                 raise ValueError('Native metadata delivery acknowledgement changed')
             if acknowledged and thread is None:
                 raise ValueError('Native metadata session identity is unavailable')
+            root_observed = value.get('root_observed', bool(acknowledged))
+            if type(root_observed) is not bool or root_observed and not acknowledged:
+                raise ValueError('Native root metadata observation is invalid')
             self.pending, self.acknowledged = value['pending'], acknowledged
             if self.pending:
                 if not self.context_blocked:self.context_min_observed_at=time.time()
@@ -386,10 +389,11 @@ class SessionUsage(BasicObservation):
                 self.bind_thread(thread)
                 if self.fault:
                     raise ValueError('Native metadata session identity changed')
-                self._session_binding(value)
-                if acknowledged and value.get('fault') is None and not self.fault:
+                if root_observed:
+                    self._session_binding(value)
+                if root_observed and value.get('fault') is None and not self.fault:
                     self.window_bound = True
-                if acknowledged and value.get('fault') is None and self.path is not None and not self.fault:
+                if root_observed and value.get('fault') is None and self.path is not None and not self.fault:
                     self.binding_verified = True
             count = value.get('compactions')
             calls = value.get('calls')

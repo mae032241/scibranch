@@ -886,12 +886,13 @@ def test_changed_task_refuses_before_original_pi_process(tmp_path, monkeypatch):
 
 
 @contextmanager
-def loopback(final, *, model_id='exact-model'):
+def loopback(final, *, model_id='exact-model', initial_tool=None):
     """Explicitly one or two deterministic POSTs; no remote provider/model."""
     assert isinstance(final, (str, tuple, list))
     assert isinstance(final, str) or len(final) in (1, 2)
     responses = (final,) if isinstance(final, str) else tuple(final)
     assert all(isinstance(text, str) for text in responses)
+    assert initial_tool is None or len(responses) == 2
     requests = []; errors = []; stop = threading.Event()
     class Handler(BaseHTTPRequestHandler):
         def setup(self): self.request.settimeout(2); super().setup()
@@ -904,8 +905,16 @@ def loopback(final, *, model_id='exact-model'):
                 assert body['model'] == model_id and body['scid_fixture_thinking'] == 'high'
                 assert self.headers.get('Authorization') == 'Bearer synthetic-not-a-credential'
                 text = responses[len(requests)-1]
-                chunks = [dict(choices=[dict(index=0, delta=dict(role='assistant', content=text), finish_reason=None)]),
-                    dict(choices=[dict(index=0, delta={}, finish_reason='stop')]),
+                delta = dict(role='assistant', content=text)
+                stop_reason = 'stop'
+                if initial_tool is not None and len(requests) == 1:
+                    tool_names = [tool.get('function', {}).get('name') for tool in body.get('tools', [])]
+                    assert initial_tool in tool_names, tool_names
+                    delta = dict(role='assistant', tool_calls=[dict(index=0, id='fixture-tool-call',
+                        type='function', function=dict(name=initial_tool, arguments='{}'))])
+                    stop_reason = 'tool_calls'
+                chunks = [dict(choices=[dict(index=0, delta=delta, finish_reason=None)]),
+                    dict(choices=[dict(index=0, delta={}, finish_reason=stop_reason)]),
                     dict(choices=[], usage=dict(prompt_tokens=17, completion_tokens=5, total_tokens=22,
                         prompt_tokens_details=dict(cached_tokens=7)))]
                 response_id = 'synthetic-one' if len(requests) == 1 else 'synthetic-two'

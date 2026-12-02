@@ -11,7 +11,7 @@ import pytest
 from scidiscovery.research_loop import continuation, contracts as c, execution
 from scidiscovery.research_loop import pi_sessions, pi_transport
 from test_pi_backend_interfaces import RESUME, original
-from test_pi_backend_v2 import AUX, PROFILE, STAMP, TOKENS, adapter, message
+from test_pi_backend_v2 import AUX, PROFILE, STAMP, TOKENS, USAGE, adapter, message
 from test_pi_native_packages import CONFIGURED
 from test_pi_resources import reply
 
@@ -72,6 +72,46 @@ def test_configured_setup_custom_charges_only_new_tail(tmp_path, monkeypatch):
     assert observed['baseline_offset'] == len(historical)
     assert 'sha256' not in observed['session_binding'] and path.read_bytes().startswith(historical)
     assert backend.complete_authorship is False
+
+
+@pytest.mark.parametrize('case, expected, coverage', [
+    ('extension', dict(input_tokens=45, cached_input_tokens=17, output_tokens=5), 'terminal'),
+    ('native', dict(input_tokens=25, cached_input_tokens=10, output_tokens=3), 'terminal'),
+    ('partial', dict(input_tokens=40, cached_input_tokens=14, output_tokens=4), 'unknown'),
+    ('other_tool', dict(input_tokens=20, cached_input_tokens=7, output_tokens=2), 'terminal'),
+])
+def test_configured_resume_bills_reported_subagent_usage_once(tmp_path, case, expected, coverage):
+    # Pi's example extension reports child totals in details.results without
+    # a native top-level usage record. The historical result earns no new debit.
+    old_tool = dict(role='toolResult', toolName='subagent', toolCallId='old', timestamp=1,
+        details=dict(mode='single', results=[dict(usage=USAGE)]))
+    home, work, path, session = original(tmp_path, [dict(type='message', id='old',
+        parentId=None, timestamp=STAMP, message=old_tool)])
+    backend = adapter(native_options=CONFIGURED, resume_policy=dict(RESUME))
+    backend.validate_resume_session(session, work, home)
+    backend.bind_attempt(home, work, session)
+    backend.launch(PROFILE, work, None, None, 'Synthetic continuation')
+    meter = backend.meter(home, work, session)
+    assert meter.poll()['tokens'] == dict(input_tokens=0, cached_input_tokens=0, output_tokens=0)
+
+    tool = dict(old_tool, toolCallId='new', timestamp=2,
+        details=dict(mode='parallel', results=[dict(usage=USAGE), dict(usage=AUX)]))
+    if case == 'native':
+        tool['usage'] = AUX
+    elif case == 'partial':
+        tool['details']['results'][1]['usage'] = dict(AUX, output=-1)
+    elif case == 'other_tool':
+        tool['toolName'] = 'ordinary-tool'
+    backend.event(dict(type='message_end', message=tool))
+    append(path, dict(type='message', id='new', parentId='old', timestamp=STAMP, message=tool))
+    append(path, dict(type='message', id='assistant', parentId='new', timestamp=STAMP,
+        message=message(stamp=3)))
+
+    assert meter.poll()['tokens'] == expected
+    assert meter.poll()['tokens'] == expected
+    observed = backend.finish_observation(meter, required=False)
+    assert observed['tokens'] == expected and observed['coverage'] == coverage
+    assert observed['session_binding']['thread_id'] == session['thread_id']
 
 
 @pytest.mark.parametrize('mode', ['closed', 'configured'])

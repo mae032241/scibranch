@@ -329,6 +329,29 @@ def usage_tokens(value):
         cached_input_tokens=value['cacheRead'], output_tokens=value['output'])
 
 
+def _subagent_usage(details):
+    """Pi's bundled subagent example returns child usage in durable details."""
+    if (not isinstance(details, dict) or not isinstance(details.get('mode'), str)
+            or details['mode'] not in ('single', 'parallel', 'chain')
+            or not isinstance(details.get('results'), list)):
+        return None, False
+    total, complete, observed = _zeros(), True, False
+    for result in details['results']:
+        converted = usage_tokens(result.get('usage')) if isinstance(result, dict) else None
+        if converted is None:
+            complete = False
+            continue
+        candidate = {key: total[key] + converted[key] for key in FIELDS}
+        if candidate['input_tokens'] + candidate['output_tokens'] > MAX_SAFE_INTEGER:
+            # Retain the validated subset instead of publishing an impossible
+            # aggregate or erasing usage already observed in other children.
+            complete = False
+            continue
+        total, observed = candidate, True
+    # An empty result list is also used for errors before any child dispatch.
+    return (total if observed else None), complete
+
+
 def message_identity(message):
     stamp, role = message.get('timestamp'), message.get('role')
     if role not in ('assistant', 'toolResult'): raise ValueError('pi_message_identity_unavailable')
@@ -539,13 +562,18 @@ class SessionUsage:
         if self.observation is not None: self.observation.entry(value)
         kind = category = value.get('type')
         usage = value.get('usage')
+        subagent_fallback, complete = False, True
         if kind == 'message':
             message = value.get('message')
             if not isinstance(message, dict): raise ValueError('invalid_session_message')
             category = message.get('role')
             if category not in {'assistant', 'toolResult', 'user', 'system', 'custom',
                     'bashExecution', 'compactionSummary', 'branchSummary'}: raise ValueError('unknown_session_message')
-            if category != 'assistant' and 'usage' not in message: return
+            if category == 'toolResult' and message.get('toolName') == 'subagent' and 'usage' not in message:
+                converted, complete = _subagent_usage(message.get('details'))
+                if complete and converted is None: return
+                subagent_fallback = True
+            elif category != 'assistant' and 'usage' not in message: return
             if category not in {'assistant', 'toolResult'}: raise ValueError('unknown_message_usage')
             identity = message_identity(message)
             if identity in self.persisted_messages: raise ValueError('pi_message_duplicated')
@@ -554,12 +582,12 @@ class SessionUsage:
             if 'usage' in value: raise ValueError('unknown_entry_usage')
             return
         elif kind not in {'usage', 'compaction', 'branch_summary'}: raise ValueError('unknown_session_entry')
-        converted = usage_tokens(usage)
+        if not subagent_fallback: converted = usage_tokens(usage)
         if kind == 'message': self.persisted_messages[identity] = converted
         self.counts[category] += 1
-        if converted is None:
+        if converted is None or not complete:
             self.usage_reason = self.usage_reason or 'pi_session_usage_unreported'
-            return
+            if converted is None: return
         for key in FIELDS: self.persisted[category][key] += converted[key]
         self.observed = True
 
