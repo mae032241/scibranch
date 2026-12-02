@@ -540,6 +540,8 @@ def native_lines(stream):
 class Transport:
     def __init__(self, declaration, *, emit, send):
         self.declaration, self.emit, self.send = declaration, emit, send
+        features = declaration['config'].get('features')
+        self.multi_agent = isinstance(features, dict) and features.get('multi_agent') is True
         self.stage = 1
         self.thread, self.turn, self.final = None, None, None
         self.finished = False
@@ -767,6 +769,12 @@ class Transport:
             return
         params = message.get('params')
         if not isinstance(params, dict): raise ValueError('Native notification metadata invalid')
+        thread = params.get('threadId')
+        if (self.multi_agent and self.thread is not None and isinstance(thread, str)
+                and IDENTITY.fullmatch(thread) is not None and thread != self.thread):
+            # Native multi-agent notifications share this connection. Only the
+            # owned root thread can supply its errors, lifecycle or evidence.
+            return
         method = message.get('method')
         item = params.get('item')
         if method == 'item/started' or method in PROGRESS_DELTAS:

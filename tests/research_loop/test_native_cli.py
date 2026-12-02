@@ -579,9 +579,19 @@ elif mode=='unreported':
  report(dict(input_tokens=100,cached_input_tokens=80,output_tokens=5))
  report(dict(input_tokens=10,output_tokens=2))
 elif mode=='subagent':
+ assert 'features.multi_agent=true' in args
+ child='child-thread';child_turn='child-turn'
  report(dict(input_tokens=100,cached_input_tokens=80,output_tokens=5),thread_id=thread)
+ send(dict(method='turn/started',params=dict(threadId=child,
+  turn=dict(id=child_turn,items=[],status='inProgress'))))
  report(dict(input_tokens=50,cached_input_tokens=20,output_tokens=3),
-  thread_id='child-thread',agent_id='child-thread',transcript_path=str(session.with_name('child.jsonl')))
+  thread_id=child,agent_id=child,transcript_path=str(session.with_name('child.jsonl')))
+ send(dict(method='thread/tokenUsage/updated',params=dict(threadId=child,turnId=child_turn,
+  tokenUsage=dict(last=dict(totalTokens=73),modelContextWindow=128))))
+ send(dict(method='item/completed',params=dict(threadId=child,turnId=child_turn,
+  item=dict(type='contextCompaction'))))
+ send(dict(method='error',params=dict(threadId=child,turnId=child_turn,
+  error=dict(codexErrorInfo='usageLimitExceeded'))))
  report(dict(input_tokens=15,cached_input_tokens=7,output_tokens=4),thread_id=thread)
 elif mode=='profile':
  report(dict(input_tokens=7,cached_input_tokens=0,output_tokens=3))
@@ -600,6 +610,11 @@ raw=json.dumps(payload,indent=2)+'\n'
 (work/('work/resumed-result.json' if resumed else 'work/original-result.json')).write_text(raw)
 send(dict(method='item/completed',params=dict(threadId=thread,turnId=turn,
  item=dict(type='agentMessage',text=raw,phase='final_answer'))))
+if mode=='subagent':
+ send(dict(method='item/completed',params=dict(threadId=child,turnId=child_turn,
+  item=dict(type='agentMessage',text='Private child result',phase='final_answer'))))
+ send(dict(method='turn/completed',params=dict(threadId=child,
+  turn=dict(id=child_turn,items=[],status='completed'))))
 send(dict(method='turn/completed',params=dict(threadId=thread,turn=dict(id=turn,status='completed'))))
 '''
 
@@ -702,6 +717,12 @@ def test_codex_reported_child_requests_share_one_terminal_budget(tmp_path, monke
     assert outcome['metering']['usage_scope']=='native_session_reported'
     assert outcome['metering']['subagent_usage_coverage']=='unknown'
     assert outcome['native_identity']['session']['path']==str(tmp_path/'native-home/sessions/opaque.jsonl')
+    assert (record/'science-output.json').read_bytes()==(contracts.workspace(root,1)/'work/original-result.json').read_bytes()
+    raw_events=(record/'native.jsonl').read_bytes()
+    events=[json.loads(line) for line in raw_events.splitlines()]
+    assert [event['type'] for event in events].count('turn.completed')==1
+    assert not any(event['type'] in {'context.compacted','context.reported','error'} for event in events)
+    assert b'Private child result' not in raw_events
     assert result['summary']=='Metered transport original'
 
 

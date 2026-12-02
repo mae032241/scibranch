@@ -28,9 +28,10 @@ def started(d, thread='thread-one'):
         reasoningEffort='high',serviceTier='priority'))
 
 
-def ready(tmp_path, *, resumed=None):
+def ready(tmp_path, *, resumed=None, multi_agent=None):
     emitted, sent = [], []
     d=declaration(tmp_path,resumed=resumed)
+    if multi_agent is not None:d['config']['features']=dict(multi_agent=multi_agent)
     transport=rpc.Transport(d,emit=emitted.append,send=sent.append)
     transport.initialize()
     transport.receive(dict(id=1,result={}), 'Private prompt')
@@ -290,6 +291,47 @@ def test_resume_context_identity_mismatch_still_stops(tmp_path,bound,thread,turn
     assert not any(event['type'] in {'context.reported','turn.completed'} for event in events)
     assert not transport.finished and not d['pending'].exists()
     assert [item['method'] for item in sent].count('turn/start')==1
+
+
+@pytest.mark.parametrize('multi_agent',[False,'true'])
+def test_other_thread_filter_requires_explicit_boolean_multi_agent(tmp_path,multi_agent):
+    transport,_,_,_=ready(tmp_path,multi_agent=multi_agent)
+    with pytest.raises(ValueError,match='thread changed'):
+        transport.receive(dict(method='turn/started',params=dict(threadId='child-thread',
+            turn=dict(id='child-turn'))),'Private prompt')
+
+
+@pytest.mark.parametrize('method,params,error', [
+    ('turn/completed', dict(threadId='thread-one', turn=dict(id='foreign-turn', status='completed')), 'turn changed'),
+    ('thread/tokenUsage/updated', dict(threadId='thread-one', turnId=None), 'identity unavailable'),
+    ('turn/started', dict(threadId='invalid/thread', turn=dict(id='child-turn')), 'thread changed'),
+])
+def test_multi_agent_control_identity_checks_remain_strict(tmp_path,method,params,error):
+    transport,d,events,_=ready(tmp_path,multi_agent=True)
+    with pytest.raises(ValueError,match=error):
+        transport.receive(dict(method=method,params=params),'Private prompt')
+    assert not transport.finished and not d['pending'].exists()
+    assert [event['type'] for event in events]==['thread.started','turn.started']
+
+
+def test_multi_agent_filter_keeps_rpc_global_error_and_unbound_thread_handling(tmp_path):
+    transport,d,events,_=ready(tmp_path,multi_agent=True)
+    with pytest.raises(ValueError,match='submission response'):
+        transport.receive(dict(id=3,method='turn/started',params=dict(threadId='child-thread'),
+            result=dict(turn=dict(id='child-turn'))),'Private prompt')
+    with pytest.raises(ValueError,match='notification metadata invalid'):
+        transport.receive(dict(method='error',params=None),'Private prompt')
+    transport.receive(dict(method='error',params={}), 'Private prompt')
+    assert events[-1]==dict(type='error',error=dict(message='Native app-server error'))
+    transport.receive(dict(method='error',params=dict(threadId=transport.thread,turnId=transport.turn,
+        error=dict(codexErrorInfo='usageLimitExceeded'))),'Private prompt')
+    assert events[-1]['error']['code']=='usage_limit_exceeded'
+    unbound=rpc.Transport(d,emit=events.append,send=lambda message:None)
+    with pytest.raises(ValueError,match='thread changed'):
+        unbound.receive(dict(method='turn/started',params=dict(threadId='child-thread',
+            turn=dict(id='child-turn'))),'Private prompt')
+    assert unbound.thread is None and unbound.turn is None
+    assert not transport.finished and not d['pending'].exists()
 
 
 def test_new_transport_proof_binds_frozen_profile_and_keeps_same_thread_identity(tmp_path):
