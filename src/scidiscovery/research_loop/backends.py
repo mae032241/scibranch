@@ -38,7 +38,7 @@ class Backend(ABC):
     Rendering and retained authorship methods are stateless class-dispatched
     hooks; invocation state remains on the instance methods.
     """
-    def experiment_tool_path(self, args, path, *, launcher=None):
+    def experiment_tool_path(self, args, path, *, launcher=None, review_probe=False):
         """Providers normally pass the launch owner's environment to tools."""
         return args
 
@@ -935,25 +935,28 @@ class Codex(Backend):
             args[-1:-1] = extra
         return args
 
-    def experiment_tool_path(self, args, path, *, launcher=None):
+    def experiment_tool_path(self, args, path, *, launcher=None, review_probe=False):
         # Codex filters child-shell environment separately from app-server's
         # environment. Bind only PATH; the declared access policy is unchanged.
         if not self.standard and self.options is None:return args
         position=len(self.launcher)+1
         extra=['-c','shell_environment_policy.set.PATH='+json.dumps(path)]
         if launcher is not None:
-            args=self._experiment_tool_registration(args, launcher=launcher)
+            args=self._experiment_tool_registration(args, launcher=launcher,
+                review_probe=review_probe,workspace_shell=False if review_probe else None)
         return [*args[:position],*extra,*args[position:]]
 
-    def _experiment_tool_registration(self, args, *, launcher=None, output_repair=False, workspace_shell=None):
+    def _experiment_tool_registration(self, args, *, launcher=None, output_repair=False, workspace_shell=None,
+            review_probe=False):
         if self.standard:
             from . import experiment_tool, shared_input_views
             command=shared_input_views.experiment_python_command('scidiscovery.research_loop.experiment_tool')
             client_timeout=experiment_tool.client_timeout_seconds(self.settings)
             tool_timeout=client_timeout+experiment_tool.TOOL_TIMEOUT_MARGIN_SECONDS
             mode=['--output-repair'] if output_repair else ['--launcher',str(launcher)]
+            if review_probe:mode.append('--review-probe-only')
             tools=dict(exp=dict(approval_mode='approve'))
-            if self._workspace_shell_supported() and workspace_shell is not False:
+            if self._workspace_shell_supported() and workspace_shell is not False and not review_probe:
                 mode.append('--workspace-shell')
                 tools['shell']=dict(approval_mode='approve')
             server=dict(command=command[0],args=[*command[1:],*mode,

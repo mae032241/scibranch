@@ -585,14 +585,8 @@ def response_instructions(job):
         fields['delivery_selection']=('deliver accepts one exact existing candidate: put only its ID or listed reference in candidate_recommendation and rationale in route_reason. '
             'Only deliver authorises that exact candidate. '
             'finish declines every candidate: give no recommendation and state the limits truthfully. '
-            'For pure confirmation unlikely to change candidate selection, delivery or a key conclusion, record the limitation and decide. '
-            'When worthwhile material work remains within the original remaining budget and permissions, prefer resume_research. '
-            'Use it when multiple actionable gaps remain, confirming a suspicion would require repair or implementation work, '
-            'or a gap requires iterative investigation, a new mechanism, or consultation. '
-            'It returns to ordinary W research, including from a single retained candidate. '
-            'W chooses directions and methods, including testing suspicions, repair and retesting. '
+            "Use resume_research when the role contract's material return criterion is met. This returns to ordinary W research. "
             'Give decision_request {decision:candidate|mechanism|compliance,question,change_criterion}; both texts nonblank. '
-            'The criterion states what resolves the gap, advances research or changes the supported candidate. '
             +('Before returning work, use available review time to check the highest-risk independent requirements '
               'for the same candidate. Combine prioritized findings, feasible checks and material gaps in one request. '
               if guidance.DELIVERY_REVIEW_COVERAGE not in contract else '')
@@ -600,7 +594,7 @@ def response_instructions(job):
             +('Reserve continue_w for one bounded evidence check whose result A must assess before choosing further work. '
               'Use the same decision_request shape and existing correction scope. W may read retained evidence and use '
               'only already-frozen active mechanisms; no declarations or H/A/E.' if scoped['corrections_used']==0 else
-              'The one bounded correction has been used; worthwhile work remaining requires resume_research.'))
+              'The one bounded correction has been used. Further work meeting the return criterion requires resume_research.'))
         if delivery_review.rework_reason(job) is not None:
             fields['delivery_selection']=('This review permits only deliver or finish: the frozen rework window '
                 'or research-return ceiling is reached. deliver accepts one exact existing candidate with '

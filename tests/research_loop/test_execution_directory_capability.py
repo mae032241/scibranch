@@ -16,8 +16,8 @@ from test_history_handoff import finish
 from test_native_execution_inputs import research_file
 from scidiscovery.operations.execution import ExecutionInterfaceRegistration, LocalFileDescriptor
 from scidiscovery.operations.runtime_plugins import RuntimePluginContribution, RuntimePluginFactory
-from scidiscovery.research_loop import (accepted_budget, budget, code_versions, contracts as c, controller,
-    delivery, execution, experiment_client, experiments as e, local_experiments, search, worker_execution_bridge as bridge,
+from scidiscovery.research_loop import (accepted_budget, accepted_prefix, budget, code_versions, contracts as c, controller,
+    delivery, delivery_review, execution, experiment_client, experiments as e, local_experiments, search, worker_execution_bridge as bridge,
     worker_research)
 
 
@@ -29,6 +29,8 @@ def directory_registry(monkeypatch, execution_registry):
     class DirectoryExecution(DifferentExternalIdentity):
         supports_debug_probe = True
         supports_execution_timeout = True
+        @property
+        def supports_review_probe(self):return self.config.get('review_probe_support',True)
         def __init__(self,config):
             super().__init__(config)
             self.result_protocol=e.LOCAL_RESULT_PROTOCOL if config.get('probe_protocol') else None
@@ -410,6 +412,105 @@ def test_short_probe_freezes_one_file_and_does_not_admit_a_research_mechanism(
     queried = json.loads(capsys.readouterr().out)
     assert queried['call_id'] == call and queried['debug_probe'] is True
     assert len(directory_registry['submitted']) == 1
+
+
+def _review_probe_case(tmp_path,capsys,*,support=True):
+    root,_,work,code,_,config_path=_case(tmp_path,probe_protocol=True)
+    assert e.main(['--config',str(config_path),'run','--script',str(code/'main.py'),
+        '--new-plan','--research',str(work/'work/research.json'),'--register','artifacts/model.py'])==0
+    receipt=json.loads(capsys.readouterr().out)
+    finish(root,2,'W',[1],preserve_native_intent=True)
+    job=c.build_job(root,3,'A',[1,2],evidence_return=dict(kind='delivery_review',step=2,corrections_used=0))
+    record=execution.record(root,3)
+    anchor=budget.accept_node(root,job)
+    c.write(record/'native-intent.json',dict(task_ref=c.record_ref(root/'jobs/003.json'),budget_slice=anchor))
+    accepted_budget.accept_native(root,3,record,c.read(record/'native-intent.json'))
+    work=c.workspace(root,3);code=work/'code';code.mkdir(exist_ok=True)
+    (code/'check.py').write_text('print("transient diagnostic")\n')
+    config_path=work/'work/experiment-config.json';options={}
+    config=e.configure(root,3,'directory_fixture:command',dict(probe_protocol=True,review_probe_support=support),
+        config_path,worker_options=options)
+    candidates=[accepted_prefix.candidate(root,accepted_prefix.for_job(job),identity,allow_short=False)['public_reference']
+        for identity in receipt['candidate_ids']]
+    return root,job,work,config,config_path,options,candidates
+
+
+@pytest.mark.process_e2e
+def test_delivery_review_probe_bridge_binds_candidate_and_limits_original_calls(tmp_path,capsys,directory_registry):
+    root,_,work,config,config_path,options,candidates=_review_probe_case(tmp_path,capsys)
+    assert options['review_probe'] is True and config['review_probe_only'] is True
+    candidate=candidates[0]
+    direct=['--config',str(config_path),'run','--probe','--script',str(work/'code/check.py')]
+    for flags in ([],['--candidate','W002-C001'],['--candidate',candidate,'--timeout-seconds','16']):
+        assert e.main([*direct,*flags])!=0
+        capsys.readouterr()
+        assert e.Records(config).calls()==[]
+    command=['run','--probe','--script','code/check.py','--candidate',candidate]
+    with bridge.serve(work/bridge.SUBMISSION_DIRECTORY,config_path,work,
+            launch=lambda *args:pytest.fail('review probe used host Local execution')):
+        for _ in range(delivery_review.MAX_PROBE_CALLS):
+            response=bridge.client(work/bridge.SUBMISSION_DIRECTORY,command)
+            assert response['code']==0,response
+            call=response['result']['call_id']
+            assert response['result']['debug_probe'] is True
+            assert 'review_probe_candidate' not in json.dumps(response)
+            accepted=e.Records(config).accepted(call)
+            binding=accepted['review_probe_candidate']
+            assert binding['reference']==candidate and Path(binding['path']).is_absolute()
+            assert binding['size_bytes']==Path(binding['path']).stat().st_size
+            assert binding['sha256']==e._file_sha256(binding['path'])
+            assert accepted['code_version']['selection']=='file'
+            assert accepted['execution_research_deadline']==e.review_status(config)['research_wall_deadline']
+            assert bridge.client(work/bridge.SUBMISSION_DIRECTORY,['query','--call-id',call])['code']==0
+        refused=bridge.client(work/bridge.SUBMISSION_DIRECTORY,command)
+        assert refused['code']!=0 and len(e.Records(config).calls())==delivery_review.MAX_PROBE_CALLS
+    assert len(directory_registry['submitted'])==1  # The bridge runs in its own process.
+    for arguments in (['run','--script','code/check.py'],['fetch','--source','/candidate','--to','artifacts/copied'],
+            ['compile','--implementation','code/check.py','--scientific-files','missing.json','--output','artifacts/new']):
+        with pytest.raises(e.UnsupportedExecution):bridge._arguments(arguments,work,config)
+    with pytest.raises(e.UnsupportedExecution):e.dispatch(config,work/'code/check.py')
+    with pytest.raises(e.UnsupportedExecution):e.dispatch_descriptor(config,None)
+    assert e.main(['--config',str(config_path),'run','--probe','--script',str(work/'code/check.py'),
+        '--candidate','W002-C001'])==2
+    capsys.readouterr()
+    assert len(e.Records(config).calls())==delivery_review.MAX_PROBE_CALLS
+
+
+@pytest.mark.process_e2e
+def test_delivery_review_probe_requires_adapter_capability_without_writing_config(tmp_path,capsys,directory_registry):
+    root,job,work,config,config_path,options,_=_review_probe_case(tmp_path,capsys,support=False)
+    assert config is None and 'review_probe' not in options
+    assert not config_path.exists() and not (execution.record(root,3)/'experiment-config.json').exists()
+    ordinary=dict(job,evidence_return=None,purpose='consultation')
+    assert not e._review_probe_eligible({},ordinary,{})
+
+
+def test_delivery_review_probe_rejects_a_candidate_without_sealed_material(tmp_path,monkeypatch):
+    reference='W002-C001/artifacts/model.py'
+    facts=dict(root=tmp_path,job=dict(history=dict(prefix=dict(version=1))))
+    def unbound(root,prefix,identity,*,allow_short):
+        assert identity==reference and allow_short is False
+        return dict(public_reference=reference)
+    monkeypatch.setattr(accepted_prefix,'candidate',unbound)
+    with pytest.raises(e.CallerError,match='sealed material binding'):
+        e._review_probe_candidate(facts,reference)
+    with pytest.raises(e.CallerError,match='requires an exact full'):
+        e._review_probe_candidate(facts,None)
+
+
+def test_delivery_review_probe_pins_the_existing_short_remaining_cutoff(tmp_path,monkeypatch):
+    stamp=budget.clock_stamp()
+    monkeypatch.setattr(budget,'clock_stamp',lambda:stamp)
+    cutoff=dict(boot_id=stamp['boot_id'],at_boottime=stamp['at_boottime']+2)
+    config=dict(review_probe_only=True,scope={},native_attempt={},
+        admission=dict(version=e.ADMISSION_VERSION,mode='soft',directory=str(tmp_path),stage_anchor={}))
+    c.write(tmp_path/'review.json',dict(scope={},native_attempt={},stage_anchor={},boot_id=stamp['boot_id'],
+        deadline_boottime=cutoff['at_boottime'],valid_until_boottime=stamp['at_boottime']+10,
+        pending=False,reason=None))
+    review=e.review_status(config)
+    assert review['research_wall_deadline']==cutoff
+    assert e._execution_budget_deadline(config,review)==cutoff
+    assert 'research_wall_deadline' not in e.review_status(dict(config,review_probe_only=False))
 
 
 @pytest.mark.parametrize('options',[

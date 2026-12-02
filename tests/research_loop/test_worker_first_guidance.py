@@ -672,6 +672,14 @@ def test_worker_delivery_owner_keeps_background_review_and_exact_repair_criteria
                 assert 'final A' not in text and 'final assessment' not in text
             else:
                 assert 'final A' in text
+            if render is guidance.resume_research:
+                assert 'H/A/E consultation remains available' in text
+                assert 'When ready, use stage_intent=decision directly' in text
+                assert 'Use review only for a concrete unanswered' in text
+    returned=guidance.resume_research(2,request,'Preserve retained evidence.')
+    assert 'Preserve the exact eligible pre-return candidate as the baseline' in returned
+    assert 'including with stated limitations' in returned
+    assert 'whose answer could change the decision' in returned
     fallback=guidance.resume_research(2,request,'Preserve retained evidence.',
         include_request=False,worker_delivery_owner=True)
     assert 'Use the exact decision_request in the task advice pane.' in fallback
@@ -1508,3 +1516,133 @@ def test_prechange_absent_delivery_owner_settings_and_job_rebuild_unchanged(tmp_
     assert rebuilt['role_guidance']['W']==settings['role_guidance']['W']
     assert c.build_job(root,1,'W',[])==job
     assert all(path.read_bytes()==value for path,value in originals.items())
+
+
+def _final_probe_review():
+    from scidiscovery.research_loop import delivery_review
+    return dict(role='A',step=2,experiment_mode='local',research_strategy_version=3,
+        advisory_scope_version=1,evidence_return=delivery_review.make('delivery_review',1,0))
+
+
+@pytest.mark.parametrize('backend_name,transport',[('codex','developer'),('pi','prompt')])
+def test_final_delivery_review_probe_prompt_is_narrow_and_task_relative(backend_name,transport):
+    from scidiscovery.research_loop import delivery_review,native
+    managed=_managed(2)
+    managed['execution_interface']=dict(managed['execution_interface'],reviewer_probe_only=True)
+    prompt,_,_=native.render_scientific_request(_final_probe_review(),{}, {},
+        backend_name=backend_name,instruction_transport=transport,**managed)
+    binding,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
+    assert binding['review_probe']==dict(max_calls=delivery_review.MAX_PROBE_CALLS,max_seconds=15,candidate='../candidate',
+        candidate_access='read-only',outputs='stdout/stderr only')
+    assert binding['lifecycle']==dict(query=True)
+    assert binding['blocking_tool']==dict(server='scid_experiment',tool='exp')
+    assert binding['launcher']=='work/.task-bin/exp'
+    assert 'exp run --probe --script code/check.py --candidate <exact-full-frozen-reference> [--timeout-seconds N]' in prompt
+    assert 'Write your own temporary reviewer script' in prompt
+    assert f'at most {delivery_review.MAX_PROBE_CALLS} accepted probes' in prompt
+    assert 'exp query --call-id <call-id>' in prompt
+    for forbidden in ('scid_experiment.shell','one non-login shell call','--register','--mechanism',
+            'standalone experiment already prepared elsewhere','Use capabilities or describe',PRIVATE_HOST):
+        assert forbidden not in prompt
+
+
+@pytest.mark.parametrize('change,intent,author,final_return',[
+    ({'evidence_return':None},{},False,False),
+    ({'project':{'base_root':'/project'}},{},False,False),
+    ({'formal_review':True},{},False,False),
+    ({'purpose':'worker_consultation'},{},False,False),
+    ({'final_only':True},{},False,False),
+    ({'experiment_mode':'external'},{},False,False),
+    ({},{'output_repair':{'code':'gap'}},False,False),
+    ({},{'work_repair':{'code':'gap'}},False,False),
+    ({},{},True,False),
+    ({},{},False,True),
+])
+def test_probe_binding_cannot_widen_other_review_or_repair_scope(change,intent,author,final_return):
+    from scidiscovery.research_loop import native
+    managed=_managed(2)
+    interface=dict(managed['execution_interface'],reviewer_probe_only=True)
+    job=dict(_final_probe_review(),**change)
+    assert native._execution_request_binding(job,intent,interface,['exp'],managed['managed_launcher'],
+        managed['managed_tool'],author=author,final_return=final_return) is None
+
+
+@pytest.mark.parametrize('workspace',['workspace-write','read-only'])
+def test_native_delivery_review_reuses_selected_runtime_without_widening_permissions(tmp_path,monkeypatch,workspace):
+    from types import SimpleNamespace
+    from scidiscovery.research_loop import author_closeout,experiments,native,native_execution
+    job=_final_probe_review()
+    selected=dict(executor='selected:container',configuration=dict(runtime='exact-frozen-runtime'))
+    settings=dict(experiment_mode='local',execution_config=selected,max_seconds=60)
+    work=tmp_path/'node';work.mkdir()
+    job_path=tmp_path/'jobs/002.json';job_path.parent.mkdir()
+    job_path.write_text(json.dumps(job),encoding='utf-8')
+    monkeypatch.setattr(native,'workspace',lambda *args:work)
+    monkeypatch.setattr(native,'_load_published_native_task',lambda *args,**kwargs:(job,settings,{}))
+    monkeypatch.setattr(native.execution,'record',lambda *args:tmp_path/'record')
+    monkeypatch.setattr(native_execution,'load_native_facts',lambda *args,**kwargs:dict(intent={}))
+    monkeypatch.setattr(author_closeout,'author_intent',lambda intent:False)
+    monkeypatch.setattr(native,'interrupt_binding',lambda *args:None)
+    monkeypatch.setattr(native.control_budget,'final_a_return',lambda *args:None)
+    monkeypatch.setattr(native.profiles,'validate_intent',lambda *args:{})
+    initial=SimpleNamespace(validate_profile=lambda profile:None,project_skills=lambda *args:None,
+        namespace_launcher=lambda settings:None,
+        permissions=lambda settings:dict(effective=dict(workspace=workspace)))
+    class StopAfterConfiguration(Exception):pass
+    selections=[]
+    def backend_selection(*args,**kwargs):
+        selections.append(kwargs)
+        if len(selections)>1:raise StopAfterConfiguration()
+        return initial
+    monkeypatch.setattr(native.backends,'selected',backend_selection)
+    monkeypatch.setattr(native.execution,'schema_transport',lambda *args:'prompt')
+    monkeypatch.setattr(experiments,'validate_operator_configuration',lambda value:None)
+    configured=[]
+    def configure(*args,**kwargs):
+        configured.append((args,kwargs))
+        return None  # An unsuitable adapter supplies no active config or tool.
+    monkeypatch.setattr(experiments,'configure',configure)
+    with pytest.raises(StopAfterConfiguration):native.run_native(tmp_path,2)
+    assert len(configured)==int(workspace=='workspace-write')
+    if configured:
+        args,kwargs=configured[0]
+        assert args[2:4]==(selected['executor'],selected['configuration'])
+        assert kwargs['worker_options']=={}
+    assert not (work/'work/experiment-config.json').exists()
+
+
+def test_codex_final_probe_tool_keeps_native_policy_and_has_no_combined_shell(tmp_path):
+    import tomllib
+    options=dict(workspace='workspace-write',network=False,web='disabled',subagents=False)
+    backend=backends.Codex(dict(native_launcher_argv=['codex'],native_options=options))
+    argv=backend.launch(dict(model='fixture'),tmp_path,tmp_path/'pending',tmp_path/'schema','instruction')
+    bound=backend.experiment_tool_path(argv,'/task/work/.task-bin:/usr/bin:/bin',
+        launcher=tmp_path/'work/.task-bin/exp',review_probe=True)
+    definition=next(item for item in bound if item.startswith('mcp_servers.scid_experiment='))
+    server=tomllib.loads(definition)['mcp_servers']['scid_experiment']
+    assert '--review-probe-only' in server['args']
+    assert '--workspace-shell' not in server['args']
+    assert server['tools']==dict(exp=dict(approval_mode='approve'))
+    assert bound[bound.index('--sandbox')+1]=='workspace-write'
+    assert backend.options==options
+
+
+def test_final_probe_mcp_lists_exact_narrow_schema_and_refuses_general_execution(monkeypatch):
+    import io
+    from scidiscovery.research_loop import delivery_review,experiment_tool
+    monkeypatch.setattr(experiment_tool.subprocess,'Popen',lambda *args,**kwargs:pytest.fail('No child may start'))
+    frames=[dict(id=1,method='tools/list'),
+        dict(id=2,method='tools/call',params=dict(name='exp',arguments=dict(arguments=['run','--script','code/x.py']))),
+        dict(id=3,method='tools/call',params=dict(name='shell',arguments=dict(command='touch forbidden'))),
+        dict(id=4,method='tools/call',params=dict(name='exp',arguments=dict(arguments=['help','run'])))]
+    requests=io.BytesIO(b''.join(json.dumps(row).encode()+b'\n' for row in frames));responses=io.BytesIO()
+    experiment_tool.serve(None,requests,responses,workspace_shell=True,review_probe=True)
+    replies=[json.loads(row) for row in responses.getvalue().splitlines()]
+    tools=replies[0]['result']['tools']
+    assert tools==[experiment_tool.REVIEW_PROBE_TOOL]
+    assert tools[0]['inputSchema']==experiment_tool.TOOL['inputSchema']
+    assert 'run --probe --script code/check.py --candidate <exact-full-frozen-reference>' in tools[0]['description']
+    assert f'At most {delivery_review.MAX_PROBE_CALLS} accepted probes' in tools[0]['description']
+    assert replies[1]['result']['isError'] is True
+    assert replies[2]['result']['isError'] is True
+    assert replies[3]['result']['content'][0]['text']==tools[0]['description']

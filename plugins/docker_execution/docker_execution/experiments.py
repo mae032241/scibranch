@@ -22,6 +22,7 @@ from scidiscovery.research_loop.local_experiments import LocalExecution, RESULT_
 
 from .config import configure, validate
 from .docker_backend import BackendError, DockerBackend, FileMissing, FileInvalid
+from .runner import validate_review_probe_candidate
 
 
 # result.json is the compact result declaration/handoff. Its original is
@@ -57,6 +58,10 @@ class DockerExecution:
     supports_execution_timeout = True
     supports_debug_probe = True
     prepare_has_external_effects = False
+
+    @property
+    def supports_review_probe(self):
+        return self.config.get("runner_mode", "python") == "python"
 
     def __init__(self, config, *, frozen_interface=None, backend=None):
         self.config = self._validate_config(config, host=True)
@@ -136,6 +141,17 @@ class DockerExecution:
             raise e.IntegrityError("Original container execution binding changed")
         if "debug_probe" in accepted and type(accepted["debug_probe"]) is not bool:
             raise e.IntegrityError("Original debug probe marker changed")
+        scope = accepted.get("scope")
+        review = "review_probe_candidate" in accepted
+        if review or accepted.get("debug_probe") is True and isinstance(scope, dict) and scope.get("role") == "A":
+            if (not review or accepted.get("debug_probe") is not True
+                    or not isinstance(scope, dict) or scope.get("role") != "A"
+                    or not self.supports_review_probe):
+                raise e.IntegrityError("Original review probe execution binding changed")
+            try:
+                validate_review_probe_candidate(accepted["review_probe_candidate"], host=True)
+            except ValueError as error:
+                raise e.IntegrityError("Original review probe candidate binding changed") from error
         if "timeout_seconds" in accepted and (type(accepted["timeout_seconds"]) is not int
                 or accepted["timeout_seconds"] <= 0):
             raise e.IntegrityError("Original requested execution timeout changed")
@@ -397,6 +413,8 @@ class DockerExecution:
             if (accepted.get("debug_probe") is True
                     or isinstance(logical_root, str) and logical_root.startswith("code/")):
                 launch_options["scoped_selection"] = True
+            if "review_probe_candidate" in accepted:
+                launch_options["review_probe_candidate"] = accepted["review_probe_candidate"]
             value = self.backend.launch(submission.name, code_root, entry, accepted["arguments"], **launch_options)
             state = self._retain_native(facts, value)["state"]
             return self.records.bind_external(submission.name, submission.name, state)

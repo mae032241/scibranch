@@ -15,7 +15,7 @@ import tempfile
 import threading
 import time
 
-from . import experiment_client
+from . import delivery_review, experiment_client
 from .worker_execution_bridge import MAX_BYTES, WAIT_SECONDS
 
 
@@ -40,6 +40,12 @@ TOOL = dict(
         additionalProperties=False,
     ),
 )
+REVIEW_PROBE_TOOL = dict(TOOL, description=(
+    'Check an exact frozen delivery candidate with a temporary reviewer script. '
+    'Use run --probe --script code/check.py --candidate <exact-full-frozen-reference> '
+    '[--timeout-seconds N], help, or query --call-id <id>. '
+    f'At most {delivery_review.MAX_PROBE_CALLS} accepted probes, each at most 15 seconds, return stdout/stderr only. '
+    'The private container scratch has the read-only candidate at ../candidate.'))
 # Separate native bootstrap diagnostics from stderr authored by the task.
 _SHELL_STARTED = b'scid-workspace-shell-started\n'
 SHELL_MAX_COMMAND_BYTES = 32 * 1024
@@ -276,7 +282,7 @@ def _shell_call(launcher, params, *, output_repair=False, client_timeout=None, c
         error=process.returncode != 0)
 
 
-def _call(launcher, params, *, output_repair=False, client_timeout=None):
+def _call(launcher, params, *, output_repair=False, client_timeout=None, review_probe=False):
     if output_repair:
         return _client_error('known_not_started', 'output_repair_only',
             'Output repair permits original results only; no experiment client was started.')
@@ -286,6 +292,13 @@ def _call(launcher, params, *, output_repair=False, client_timeout=None):
             or len(arguments['arguments']) > MAX_ARGUMENTS
             or any(not isinstance(arg, str) or '\x00' in arg for arg in arguments['arguments'])):
         return _text('Pass the argument tokens after exp as an array of strings.', error=True)
+    tokens=arguments['arguments']
+    if review_probe and (not tokens or not (tokens[0] in {'help','query'}
+            or tokens[0]=='run' and '--probe' in tokens)):
+        return _client_error('known_not_started','review_probe_only',
+            'This review permits only candidate probes, probe help and original-call queries.')
+    if review_probe and tokens[0]=='help':
+        return _text(REVIEW_PROBE_TOOL['description'])
     try:
         process = subprocess.Popen(
             [str(launcher), *arguments['arguments']], cwd=launcher.parents[2],
@@ -320,12 +333,13 @@ def _call(launcher, params, *, output_repair=False, client_timeout=None):
 
 
 def serve(launcher, requests, responses, *, output_repair=False, client_timeout=None,
-          workspace_shell=False):
+          workspace_shell=False, review_probe=False):
     """Keep reading cancellation/EOF while one workspace shell owns execution.
 
     The existing direct experiment call stays synchronous. Shell execution is
     never queued or replayed: overlapping tool calls receive a bounded refusal.
     """
+    workspace_shell=workspace_shell and not review_probe
     active = None
     response_lock = threading.Lock()
 
@@ -386,7 +400,8 @@ def serve(launcher, requests, responses, *, output_repair=False, client_timeout=
             elif method == 'ping':
                 reply['result'] = {}
             elif method == 'tools/list':
-                reply['result'] = dict(tools=[TOOL, SHELL_TOOL] if workspace_shell else [TOOL])
+                tool=REVIEW_PROBE_TOOL if review_probe else TOOL
+                reply['result'] = dict(tools=[tool, SHELL_TOOL] if workspace_shell else [tool])
             elif method == 'tools/call':
                 if active is not None:
                     reply['result'] = _client_error('known_not_started', 'workspace_command_in_progress',
@@ -401,8 +416,9 @@ def serve(launcher, requests, responses, *, output_repair=False, client_timeout=
                     continue
                 else:
                     call = _shell_call if workspace_shell and params.get('name') == SHELL_TOOL['name'] else _call
-                    reply['result'] = call(launcher, params, output_repair=output_repair,
-                        client_timeout=client_timeout)
+                    options=dict(output_repair=output_repair,client_timeout=client_timeout)
+                    if review_probe:options['review_probe']=True
+                    reply['result'] = call(launcher, params, **options)
             else:
                 reply['error'] = dict(code=-32601, message='Unknown method')
             send(reply)
@@ -418,8 +434,11 @@ def main():
     mode.add_argument('--launcher', type=Path)
     mode.add_argument('--output-repair', action='store_true')
     parser.add_argument('--workspace-shell', action='store_true')
+    parser.add_argument('--review-probe-only', action='store_true')
     parser.add_argument('--client-timeout-seconds', type=int, default=CLIENT_TIMEOUT_SECONDS)
     options = parser.parse_args()
+    if options.review_probe_only and (options.workspace_shell or options.output_repair):
+        parser.error('review probes require a launcher without a workspace shell or output repair')
     if not 0 < options.client_timeout_seconds <= MAX_TIMEOUT_SECONDS - TOOL_TIMEOUT_MARGIN_SECONDS:
         parser.error('expected a supported positive finite experiment client timeout')
     if options.output_repair:
@@ -440,7 +459,7 @@ def main():
             raise SystemExit(128 + signum)
         signal.signal(signal.SIGTERM, terminate)
     serve(launcher, sys.stdin.buffer, sys.stdout.buffer, client_timeout=options.client_timeout_seconds,
-        workspace_shell=options.workspace_shell)
+        workspace_shell=options.workspace_shell,review_probe=options.review_probe_only)
 
 
 if __name__ == '__main__':

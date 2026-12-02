@@ -3190,7 +3190,7 @@ def publish_review(root,job,intent,limits,meter,*,facts,observed,context_observa
         elif job['role']=='W' and job.get('search'):
             targets=dict(max_observed_tokens=job['search']['limits']['max_w_observed_tokens'],max_seconds=job['search']['limits']['max_w_seconds'])
             duration=limits['advance_seconds']-intent['search_slice']['advance_seconds']
-        prior=intent.get('budget_slice',{}).get('previous_tokens',0)
+        prior=anchor.get('previous_tokens',0) if anchor is not None else 0
         consumed=prior+meter['input_tokens']+meter['output_tokens'] if observed else prior
         reserve=delivery_reserve(settings) or dict(tokens=0,seconds=0,steps=0)
         basis=settings.get('supervision_budget_basis')
@@ -3226,7 +3226,7 @@ def publish_review(root,job,intent,limits,meter,*,facts,observed,context_observa
                     and not intent.get('output_repair') and not intent.get('work_repair')
                     and not job.get('final_only') and not job.get('final_report'))
         # The original grant remains the ceiling for this accepted stage.
-        grant=intent.get('budget_slice',{}).get('shared_limits',dict(max_tokens=settings['max_tokens'],max_seconds=settings['max_seconds']))
+        grant=(anchor or {}).get('shared_limits',dict(max_tokens=settings['max_tokens'],max_seconds=settings['max_seconds']))
         available_tokens=budget_limits.remaining(budget_limits.minimum(limits['max_tokens'],grant['max_tokens']),
             shared.get('accounted_tokens', shared['observed_tokens'])+reserve['tokens'])
         research_seconds=budget_limits.minimum(limits['seconds_remaining'],

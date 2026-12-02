@@ -1,6 +1,7 @@
 """Fake bounded subprocess transport; these tests need no Docker daemon."""
 import json
 import fcntl
+import hashlib
 import os
 from pathlib import Path
 import shlex
@@ -717,3 +718,192 @@ def test_debug_probe_collects_logs_without_harvesting_scientific_result(tmp_path
     assert completed["outputs"] == []
     assert completed["result"] == dict(status="debug_probe", metrics=[], outputs=[])
     assert len(published["collected.json"]["outputs"]) == 2
+
+
+def _review_candidate(path):
+    return dict(reference="artifact/candidate-1/deliverable.txt", path=str(path),
+        size_bytes=path.stat().st_size, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+
+@pytest.mark.parametrize("runner_mode,supported", [("python", True), ("shell", False)])
+def test_review_probe_capability_and_original_a_binding(tmp_path, runner_mode, supported):
+    from docker_execution import experiments
+    candidate = tmp_path / "candidate.txt"
+    candidate.write_text("original")
+    execution = object.__new__(experiments.DockerExecution)
+    execution.config = dict(scope={"role": "A"}, runner_mode=runner_mode)
+    execution.frozen_interface = None
+    assert execution.supports_review_probe is supported
+    accepted = dict(scope=execution.config["scope"], config_record=execution.config,
+        debug_probe=True, review_probe_candidate=_review_candidate(candidate))
+    if supported:
+        assert execution._check_accepted(accepted, None) is accepted
+        without_candidate = dict(accepted)
+        del without_candidate["review_probe_candidate"]
+        with pytest.raises(experiments.e.IntegrityError, match="review probe execution"):
+            execution._check_accepted(without_candidate, None)
+    else:
+        with pytest.raises(experiments.e.IntegrityError, match="review probe execution"):
+            execution._check_accepted(accepted, None)
+        with pytest.raises(ValueError, match="protected Python runner"):
+            module.DockerBackend(_config(runner_mode="shell")).launch("call-1", tmp_path,
+                "entry.py", [], deadline_epoch=time.time() + 5,
+                scoped_selection=True, review_probe_candidate=accepted["review_probe_candidate"])
+
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize("outcome", ["protected", "host_changed", "uploaded_changed", "unavailable",
+                                     "metadata_unavailable"])
+def test_review_probe_exact_transport_and_inherited_work_write_scope(tmp_path, monkeypatch, outcome):
+    """Exercise real shipped runner through a finite Docker-command transport."""
+    code = tmp_path / "frozen-code"
+    code.mkdir()
+    originals = tmp_path / "originals"
+    originals.mkdir()
+    candidate = originals / "selected.txt"
+    candidate.write_text("selected original bytes")
+    (originals / "unselected.txt").write_text("must not be uploaded")
+    binding = _review_candidate(candidate)
+    if outcome == "host_changed":
+        candidate.write_text("changed host source")
+    protected = tmp_path / "protected.txt"
+    protected.write_text("protected original bytes")
+    protected_metadata = (stat.S_IMODE(protected.stat().st_mode), protected.stat().st_mtime_ns)
+    call_root = tmp_path / "calls/call-1"
+    script = '''from pathlib import Path
+import errno, fcntl, json, os, struct, subprocess, sys
+work = Path.cwd()
+candidate = work.parent / 'candidate'
+protected = Path(sys.argv[1])
+assert Path('../candidate').read_text() == 'selected original bytes'
+def denied(action):
+    try:
+        action()
+    except OSError as error:
+        assert error.errno in (errno.EACCES, errno.EPERM, errno.EXDEV), error
+    else:
+        raise AssertionError('write escaped original work')
+for target in (candidate, protected, work.parent / 'code/entry.py', work.parent / 'control/request.json'):
+    denied(lambda: target.write_text('overwrite'))
+    denied(lambda: os.truncate(target, 0))
+    denied(lambda: target.rename(work / 'stolen'))
+    denied(lambda: os.chmod(target, 0o777))
+    denied(lambda: os.chown(target, os.getuid(), os.getgid()))
+    denied(lambda: os.utime(target, (1, 1)))
+    denied(lambda: os.setxattr(target, 'user.review-probe', b'changed'))
+    denied(lambda: os.removexattr(target, 'user.review-probe'))
+with protected.open('rb') as opened:
+    assert fcntl.ioctl(opened.fileno(), 0x5451) == 0  # Benign FIOCLEX.
+    assert not os.isatty(opened.fileno())
+    denied(lambda: os.fchmod(opened.fileno(), 0o777))
+    denied(lambda: os.fchown(opened.fileno(), os.getuid(), os.getgid()))
+    denied(lambda: os.utime(opened.fileno(), (1, 1)))
+    denied(lambda: fcntl.ioctl(opened.fileno(), 0x40086602, struct.pack('@L', 0)))  # FS_IOC_SETFLAGS.
+    denied(lambda: fcntl.ioctl(opened.fileno(), 0x401c5820, bytes(28)))  # FS_IOC_FSSETXATTR.
+denied(lambda: (protected.parent / 'outside-created').write_text('create'))
+(work / 'local').write_text('allowed')
+(work / 'local').rename(work / 'renamed')
+(work / 'subdirectory').mkdir()
+(work / 'subdirectory' / 'child').write_text('allowed')
+os.chdir('/')
+denied(lambda: protected.write_text('after chdir'))
+child = subprocess.run([sys.executable, '-B', '-c',
+    "from pathlib import Path; import sys; Path(sys.argv[1]).write_text('child escaped')", str(protected)],
+    capture_output=True)
+assert child.returncode != 0
+assert 'PermissionError' in child.stderr.decode()
+child = subprocess.run([sys.executable, '-B', '-c',
+    "import os, sys; os.chmod(sys.argv[1], 0o777)", str(protected)], capture_output=True)
+assert child.returncode != 0
+assert 'PermissionError' in child.stderr.decode()
+assert protected.read_text() == 'protected original bytes'
+print('candidate inspected; writes confined')
+print('review observation', file=sys.stderr)
+'''
+    (code / "entry.py").write_text(script)
+    commands, uploaded = [], []
+    def transport(command, **kwargs):
+        commands.append(command)
+        if "inspect" in command:
+            return SimpleNamespace(returncode=0, stdout=json.dumps(
+                {"Id": CONTAINER, "State": {"Running": True}}).encode(), stderr=b"")
+        if "cp" in command:
+            source, target = command[-2:]
+            destination = Path(target.split(":", 1)[1])
+            uploaded.append((source, destination))
+            if source.endswith("/."):
+                shutil.copyfile(code / "entry.py", destination / "entry.py")
+            else:
+                shutil.copyfile(source, destination)
+            if destination.name == "candidate" and outcome == "uploaded_changed":
+                destination.write_text("changed uploaded bytes")
+            if destination.name == "runner.py" and outcome == "unavailable":
+                text = destination.read_text()
+                original = "abi = syscall(444, ctypes.c_void_p(), ctypes.c_size_t(0), ctypes.c_uint(1))"
+                assert original in text
+                destination.write_text(text.replace(original, "abi = 2"))
+            if destination.name == "runner.py" and outcome == "metadata_unavailable":
+                text = destination.read_text()
+                original = "def _restrict_review_probe_metadata():"
+                assert original in text
+                destination.write_text(text.replace(original, original +
+                    "\n    raise RuntimeError('review probe metadata protection unavailable')\n"))
+            return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+        native = command[command.index(CONTAINER) + 1:]
+        completed = subprocess.run(native, capture_output=True, timeout=4)
+        return SimpleNamespace(returncode=completed.returncode, stdout=completed.stdout, stderr=completed.stderr)
+    monkeypatch.setattr(module, "run_bounded", transport)
+    backend = module.DockerBackend(_config(container_root=str(tmp_path / "calls"),
+        python_argv=[sys.executable, "-B", "-u"]))
+    if outcome == "host_changed":
+        with pytest.raises(ValueError, match="candidate bytes changed"):
+            backend.launch("call-1", code, "entry.py", [str(protected)],
+                deadline_epoch=time.time() + 8, scoped_selection=True, review_probe_candidate=binding)
+        assert not (call_root / "control/launch.json").exists()
+        assert not (call_root / "candidate").exists()
+        return
+    backend.launch("call-1", code, "entry.py", [str(protected)],
+        deadline_epoch=time.time() + 8, scoped_selection=True, review_probe_candidate=binding)
+    try:
+        terminal = _native_terminal(lambda _: backend.state("call-1"))
+    finally:
+        backend.cancel("call-1")
+    assert terminal["cleanup_confirmed"] is True
+    assert terminal["state"] == ("succeeded" if outcome == "protected" else "failed"), {
+        "terminal": terminal,
+        "stdout": (call_root / "control/stdout.raw").read_text(errors="replace"),
+        "stderr": (call_root / "control/stderr.raw").read_text(errors="replace"),
+    }
+    assert protected.read_text() == "protected original bytes"
+    assert (stat.S_IMODE(protected.stat().st_mode), protected.stat().st_mtime_ns) == protected_metadata
+    assert candidate.read_text() == "selected original bytes"
+    assert (code / "entry.py").read_text() == script
+    assert not (tmp_path / "outside-created").exists()
+    request = json.loads((call_root / "control/request.json").read_text())
+    assert request["review_probe_candidate"] == {key: binding[key]
+        for key in ("reference", "size_bytes", "sha256")}
+    assert len(uploaded) == 3
+    assert uploaded[-1][1] == call_root / "candidate"
+    assert not (call_root / "unselected.txt").exists()
+    if outcome == "protected":
+        assert (call_root / "work/renamed").read_text() == "allowed"
+        assert (call_root / "control/stdout.raw").read_text() == "candidate inspected; writes confined\n"
+        assert (call_root / "control/stderr.raw").read_text() == "review observation\n"
+    else:
+        assert not (call_root / "work/local").exists()
+        diagnostic = ("candidate bytes changed" if outcome == "uploaded_changed" else
+            "metadata protection unavailable" if outcome == "metadata_unavailable" else "requires Landlock ABI 3")
+        assert diagnostic in (call_root / "control/stderr.raw").read_text()
+
+
+def test_review_probe_host_source_refuses_symlink_components(tmp_path):
+    from docker_execution import runner
+    original = tmp_path / "original"
+    original.mkdir()
+    candidate = original / "selected"
+    candidate.write_text("exact")
+    binding = _review_candidate(candidate)
+    alias = tmp_path / "alias"
+    alias.symlink_to(original, target_is_directory=True)
+    with pytest.raises(OSError):
+        runner.verify_review_probe_candidate("/", str(alias / "selected")[1:], binding)

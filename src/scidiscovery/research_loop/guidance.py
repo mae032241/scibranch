@@ -187,10 +187,12 @@ ADVISORY_CANDIDATE_AUDIT = (
 
 
 DELIVERY_CANDIDATE_COMPARISON = (
-    'Compare eligible original and revised candidates on original primary objectives under comparable '
-    'conditions when available. Outperforming an earlier retained candidate ranks existing candidates, not '
-    'that no stronger route or gap remains. If primary metrics worsen despite a local fix, justify the '
-    'tradeoff from evidence. Unavailable comparisons remain unknown. ')
+    'Compare eligible original and revised candidates against the original primary objectives under comparable '
+    'conditions. If primary metrics worsen, justify the tradeoff. '
+    'Preserve the exact eligible pre-return candidate as the baseline. Replace it only for a demonstrated '
+    'primary-objective gain under comparable conditions or a verified fix of a material hard-requirement '
+    'defect. Justify tradeoffs from evidence. Weak proxies or unvalidated label tests alone are insufficient. '
+    'Candidate ranking alone does not settle whether feasible work remains. Unavailable comparisons remain unknown. ')
 
 
 DELIVERY_JUDGMENT = (
@@ -215,15 +217,16 @@ DELIVERY_REVIEW_COVERAGE = (
 
 DELIVERY_REPAIR_CRITERION = (
     'Tie concerns to an original requirement and exact evidence. Verify witnesses meet the stated input '
-    'preconditions. Prioritize actionable concerns in one decision_request with a feasible check and outcome '
-    'that could change the decision; keep concrete limitations explicit. W explains dismissed or open concerns. ')
+    'preconditions. Prioritize valid known-control or hard-requirement failures. Combine material findings '
+    'and concrete evidence gaps in one decision_request with feasible, decision-changing checks. '
+    'State which outcome would change the decision. Keep limitations explicit. W explains dismissed or open concerns. ')
 
 
 DELIVERY_HIGH_LEVERAGE_GAPS = (
     'On the initial review, prioritize missing evidence that could change the decision over further '
-    'confirmation of supported criteria. Missing hidden labels do not excuse flagged high-leverage '
-    'ambiguities, unexamined bottlenecks or single-pass recall blind spots if a budget-feasible check '
-    'could change the outcome. ')
+    'confirmation of supported criteria. Check concrete open performance gaps, bottlenecks and recall '
+    'blind spots when feasible and decision-changing. Treat uncertainty no feasible check can distinguish '
+    'as a stated limitation. ')
 
 
 DELIVERY_REASSESSMENT_CONVERGENCE = (
@@ -241,8 +244,7 @@ DELIVERY_RETURN_REPAIR_COMMON = (
     'Address each decision_request criterion against the original requirement with evidence or a concrete '
     'limitation. Verify disputed witnesses meet the stated input preconditions. Reuse adequate retained '
     'evidence for the exact candidate and relevant conditions; repeat only when its validity or the decision '
-    'could change. Compare eligible original and revised candidates on the original primary objectives under '
-    'comparable conditions and justify any tradeoff when primary metrics worsen despite a local fix. '
+    'could change. '+DELIVERY_CANDIDATE_COMPARISON+
     'Resolved criteria do not warrant repeated confirmation. Continue within the existing scope only while a '
     'feasible check or fix is likely to materially change candidate selection, implementation or a core '
     'conclusion within the original remaining budget and permissions, with time for ')
@@ -343,13 +345,11 @@ def role_contract(job, *, review_phase=None):
             'confirmation needs unused evidence. Verify decisive retained results where permitted. '
             +DELIVERY_CANDIDATE_COMPARISON+RELATIVE_TARGET_GUIDANCE+DELIVERY_REVIEW_COVERAGE+
             DELIVERY_REPAIR_CRITERION+
-            'Continue research by default when a stated material objective is unmet or unverified and feasible '
-            'work within the original remaining budget and permissions could materially improve it, resolve a '
-            'material evidence gap, or change the candidate supported by evidence. Include time for preparation, '
-            'execution, reporting and independent reassessment; prefer such work when '
-            'comparable evidence shows a material tradeoff '
-            'or regression on an original primary objective that the action could resolve or avoid, before '
-            'accepting that loss. Skip non-material polish. '
+            'Return work only when a demonstrated material defect or concrete evidence gap admits a feasible '
+            'check or fix that could change candidate selection, delivery or a core conclusion within the original remaining '
+            'budget and permissions. Include time for preparation, execution, reporting and independent '
+            'reassessment. An unmet or unverified target alone does not warrant return. Retain useful checks '
+            'of open primary-performance gaps and material regressions. Skip non-material polish. '
             +phase+
             'Blocked gaps or unused budget alone do not warrant reopening. Avoid unchanged repeats. '
             'On stopping, deliver the best usable retained candidate under original conditions with limitations, '
@@ -439,15 +439,17 @@ def resume_research(step, request, instruction, *, include_request=True, worker_
         if include_request else 'Use the exact decision_request in the task advice pane. ')
     if worker_delivery_owner:
         return (f'Independent review in inputs/parents/{step:03d}/conclusion.json returned material gaps for repair. '
-            +question+'You own the deliverable, direction and methods; H/A/E consultation remains available. '
-            'Address the requested criterion and original material objectives, preserve the exact evidence and '
-            'submit the registered self-contained result with limitations, or report why none is deliverable. Avoid optional scope after the '
-            'material gaps close. No candidate gains qualification from this return. '+instruction)
+            +question+'You own the deliverable, direction and methods. H/A/E consultation remains available. '
+            'Preserve the exact eligible pre-return candidate as the baseline. When ready, use stage_intent=decision '
+            'directly to submit the registered self-contained result with exact evidence and limitations, or report '
+            'why none is deliverable. Use review only for a concrete unanswered decision-changing question. '
+            'Avoid optional scope after material gaps close. No candidate gains qualification from this return. '+instruction)
     return (f'The final A in inputs/parents/{step:03d}/conclusion.json returned to ordinary research. '
         +question+
-        'You choose direction and methods and are not limited to this gap; H/A/E consultation and a later final '
-        'assessment remain available. Once the requested criterion and stated material objectives are addressed, '
-        'return for final assessment rather than expanding optional scope after soft targets are reached. '
+        'You choose direction and methods. H/A/E consultation remains available when useful. Preserve the exact '
+        'eligible pre-return candidate as the baseline. When ready, use stage_intent=decision directly for final '
+        'assessment, including with stated limitations. Use review only for a concrete unanswered question '
+        'whose answer could change the decision. Avoid optional scope after material gaps close. '
         'No candidate gains qualification from this return. '
         +instruction)
 

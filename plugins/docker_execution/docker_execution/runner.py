@@ -10,6 +10,7 @@ import argparse
 import ctypes
 import errno
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -330,12 +331,170 @@ def validate_request(request):
         raise ValueError("finite original deadline is required")
     if "scoped_selection" in request and type(request["scoped_selection"]) is not bool:
         raise ValueError("invalid scoped selection")
+    if "review_probe_candidate" in request:
+        validate_review_probe_candidate(request["review_probe_candidate"])
+        if request.get("scoped_selection") is not True:
+            raise ValueError("review probe requires its exclusive execution slot")
     bound = request.get("execution_deadline")
     if bound is not None and (not isinstance(bound, dict) or set(bound) != {"boot_id", "at_boottime"}
             or not isinstance(bound["boot_id"], str) or not bound["boot_id"]
             or type(bound["at_boottime"]) not in (float, int) or not math.isfinite(bound["at_boottime"])
             or bound["at_boottime"] <= 0):
         raise ValueError("invalid original boot-bound execution deadline")
+
+
+def validate_review_probe_candidate(value, *, host=False):
+    """Validate retained binding fields without observing the filesystem."""
+    keys = {"reference", "size_bytes", "sha256"} | ({"path"} if host else set())
+    if (not isinstance(value, dict) or set(value) != keys
+            or not isinstance(value["reference"], str) or not value["reference"]
+            or "\0" in value["reference"]
+            or type(value["size_bytes"]) is not int or value["size_bytes"] < 0
+            or not isinstance(value["sha256"], str)
+            or re.fullmatch(r"[0-9a-f]{64}", value["sha256"]) is None):
+        raise ValueError("invalid original review probe candidate binding")
+    if host:
+        path = value["path"]
+        if (not isinstance(path, str) or not path.startswith("/") or path.startswith("//")
+                or path == "/" or "\0" in path
+                or str(PurePosixPath(path)) != path or ".." in PurePosixPath(path).parts):
+            raise ValueError("review probe candidate must be an absolute exact source")
+
+
+def verify_review_probe_candidate(root, relative, binding, *, destination=None, deadline_monotonic=None):
+    """Read one ordinary exact file, with no symlink traversal or tree scan."""
+    fd = open_regular(root, relative)
+    digest, size = hashlib.sha256(), 0
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if before.st_size != binding["size_bytes"]:
+            raise ValueError("original review probe candidate bytes changed")
+        while True:
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                raise TimeoutError("original review probe candidate transfer deadline reached")
+            # At most one extra byte is observed. A growing original cannot
+            # turn this exact selected transfer into an unbounded stream.
+            block = stream.read(min(65536, binding["size_bytes"] - size + 1))
+            if not block:
+                break
+            digest.update(block)
+            size += len(block)
+            if size > binding["size_bytes"]:
+                raise ValueError("original review probe candidate bytes changed")
+            if destination is not None:
+                destination.write(block)
+        after = os.fstat(stream.fileno())
+    fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+    if (any(getattr(before, field) != getattr(after, field) for field in fields)
+            or size != binding["size_bytes"] or digest.hexdigest() != binding["sha256"]):
+        raise ValueError("original review probe candidate bytes changed")
+
+
+def _restrict_review_probe_writes(work):
+    """Linux file-content and namespace writes stay under this original work.
+
+    This is a write restriction in the trusted same-user task context, not a
+    read isolation boundary. ABI 3 is mandatory for TRUNCATE protection.
+    https://docs.kernel.org/userspace-api/landlock.html
+    """
+    if (sys.platform != "linux" or os.uname().machine not in {"x86_64", "aarch64", "riscv64"}
+            or ctypes.sizeof(ctypes.c_void_p) != 8 or sys.byteorder != "little"):
+        raise RuntimeError("review probe write protection unavailable on this platform")
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    def syscall(number, *arguments):
+        result = libc.syscall(ctypes.c_long(number), *arguments)
+        if result < 0:
+            raise OSError(ctypes.get_errno(), "review probe write protection unavailable")
+        return result
+    # Linux native syscall numbers on the explicitly supported 64-bit ABIs.
+    abi = syscall(444, ctypes.c_void_p(), ctypes.c_size_t(0), ctypes.c_uint(1))
+    if abi < 3:
+        raise RuntimeError("review probe write protection requires Landlock ABI 3")
+    # WRITE_FILE; REMOVE_DIR/FILE; MAKE_*; REFER; TRUNCATE. Reads and execution
+    # retain their declared native permissions. Device ioctls are denied when
+    # the native ABI can mediate them.
+    writes = (1 << 1) | sum(1 << bit for bit in range(4, 15))
+    handled = writes | ((1 << 15) if abi >= 5 else 0)
+    ruleset_attr = ctypes.c_uint64(handled)
+    class PathBeneath(ctypes.Structure):
+        _pack_ = 1
+        _fields_ = [("allowed_access", ctypes.c_uint64), ("parent_fd", ctypes.c_int32)]
+    ruleset = syscall(444, ctypes.byref(ruleset_attr), ctypes.c_size_t(8), ctypes.c_uint(0))
+    directory = None
+    try:
+        directory = os.open(work, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+        rule = PathBeneath(writes, directory)
+        syscall(445, ctypes.c_int(ruleset), ctypes.c_int(1), ctypes.byref(rule), ctypes.c_uint(0))
+        if libc.prctl(38, 1, 0, 0, 0) != 0:  # PR_SET_NO_NEW_PRIVS.
+            raise OSError(ctypes.get_errno(), "review probe no_new_privs unavailable")
+        syscall(446, ctypes.c_int(ruleset), ctypes.c_uint(0))
+    finally:
+        if directory is not None:
+            os.close(directory)
+        os.close(ruleset)
+    _restrict_review_probe_metadata()
+
+
+def _restrict_review_probe_metadata():
+    """Deny explicit metadata mutation inherited by A code and its children.
+
+    Landlock does not mediate chmod/chown/timestamps/xattrs. This small native
+    seccomp filter denies those calls globally, including scratch metadata
+    changes. Protected-mode A supports ordinary CPU diagnostics, native reads,
+    scratch data writes and children; only benign fd/terminal-query ioctls are
+    allowed, and metadata updates remain unavailable. There is no
+    alternate-ABI or unconfined fallback.
+    """
+    machine = os.uname().machine
+    audit_arch = {"x86_64": 0xc000003e, "aarch64": 0xc00000b7,
+                  "riscv64": 0xc00000f3}[machine]
+    # Linux UAPI native syscall tables: x86 syscall_64.tbl and asm-generic
+    # unistd.h. Generic AArch64/RISC-V have only the modern *at/fd forms.
+    if machine == "x86_64":
+        denied = {90, 91, 268,             # chmod, fchmod, fchmodat
+                  92, 93, 94, 260,         # chown, fchown, lchown, fchownat
+                  132, 235, 261, 280,      # utime, utimes, futimesat, utimensat
+                  188, 189, 190, 197, 198, 199}  # set/removexattr forms
+        ioctl_number = 16
+    else:
+        denied = {52, 53, 54, 55, 88,      # fchmod[at], fchown[at], utimensat
+                  5, 6, 7, 14, 15, 16}   # set/removexattr forms
+        ioctl_number = 29
+    denied |= {452, 463, 466, 469,         # fchmodat2, set/removexattrat, file_setattr
+               425, 426, 427}             # io_uring cannot bypass syscall mediation
+    class Filter(ctypes.Structure):
+        _fields_ = [("code", ctypes.c_ushort), ("jt", ctypes.c_ubyte),
+                    ("jf", ctypes.c_ubyte), ("k", ctypes.c_uint32)]
+    class Program(ctypes.Structure):
+        _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.POINTER(Filter))]
+    refuse = 0x00050000 | errno.EPERM  # SECCOMP_RET_ERRNO.
+    # seccomp_data.arch is at offset 4; nr at 0. Reject other syscall ABIs
+    # before interpreting nr, including compat children. x32 shares the x86
+    # audit architecture but adds __X32_SYSCALL_BIT to its syscall numbers.
+    instructions = [(0x20, 0, 0, 4), (0x15, 1, 0, audit_arch),
+                    (0x06, 0, 0, 0x80000000), (0x20, 0, 0, 0)]
+    if machine == "x86_64":
+        instructions += [(0x35, 0, 1, 0x40000000), (0x06, 0, 0, refuse)]
+    for number in sorted(denied):
+        instructions += [(0x15, 0, 1, number), (0x06, 0, 0, refuse)]
+    # Interpreter startup uses benign fd ioctls such as FIOCLEX. Blanket EPERM
+    # can make libc fopen fail before authored code is entered. Allow only fd
+    # flags and terminal/readability queries; filesystem mutation requests
+    # (including FS_IOC_SETFLAGS/FSSETXATTR) and device control stay denied.
+    fd_ioctls = (0x5401, 0x5405, 0x5413, 0x541b, 0x5421, 0x5450, 0x5451, 0x5452)
+    ioctl_body = [(0x20, 0, 0, 24)]  # Low word of seccomp_data.args[1].
+    for request in fd_ioctls:
+        ioctl_body += [(0x15, 0, 1, request), (0x06, 0, 0, 0x7fff0000)]
+    ioctl_body.append((0x06, 0, 0, refuse))
+    instructions += [(0x15, 0, len(ioctl_body), ioctl_number)] + ioctl_body
+    instructions.append((0x06, 0, 0, 0x7fff0000))  # SECCOMP_RET_ALLOW.
+    filters = (Filter * len(instructions))(*(Filter(*item) for item in instructions))
+    program = Program(len(instructions), filters)
+    libc = ctypes.CDLL(None, use_errno=True)
+    # PR_SET_SECCOMP / SECCOMP_MODE_FILTER, after mandatory no_new_privs.
+    if libc.prctl(22, 2, ctypes.byref(program), 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "review probe metadata protection unavailable")
 
 
 def _execution_clock(request):
@@ -530,6 +689,10 @@ def _execute(call_root):
     fd = open_regular(Path(call_root) / "code", request["entry"])
     os.close(fd)
     os.chdir(Path(call_root) / "work")
+    if "review_probe_candidate" in request:
+        verify_review_probe_candidate(call_root, "candidate", request["review_probe_candidate"],
+            deadline_monotonic=deadline_monotonic)
+        _restrict_review_probe_writes(Path(call_root) / "work")
     argv = request["python_argv"] + [entry] + request["arguments"]
     os.execv(argv[0], argv)
 
@@ -538,6 +701,12 @@ def _acquire_execution_slot(call_root, request, clock, deadline, deadline_monoto
     """Wait inside the original supervisor; queries never touch this lock."""
     fd = os.open(Path(call_root).parent / ".execution.lock",
                  os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    if "review_probe_candidate" in request:
+        # Authored code inherits this original slot, but must not inherit a
+        # writable descriptor for a file outside its work directory.
+        os.close(fd)
+        fd = os.open(Path(call_root).parent / ".execution.lock",
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError("execution lock must be a regular file")

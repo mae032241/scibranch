@@ -1534,6 +1534,15 @@ Local、Docker 和 Harbor 的单次执行可传 `exp run --script code/check.py 
 探测固定单个脚本，最长 15 秒，可用 `--timeout-seconds` 缩短。回执保留原调用、退出状态及有界
 stdout/stderr。探测省略机制和产物登记，使用同一套准入、预算和原调用查询。
 
+终审 A 在原生工作区允许编写脚本、且 Docker 或 Harbor Python 执行环境支持写入限制时，
+可以独立诊断当前任务已冻结的候选。
+例如 `exp run --probe --script code/check.py --candidate W001-C017/artifacts/solver.tar`。
+候选使用任务列出的完整引用。容器脚本可从 `../candidate` 读取候选，并按原任务路径读取公开输入。
+脚本的文件内容写入和新建、删除、重命名限于本次容器临时工作目录。探测也限制文件属性修改
+和设备控制调用。执行环境无法施加这些限制时拒绝运行。
+每个终审节点最多接纳六次探测，每次最多 15 秒，仍受原任务截止约束。探测回执仅保留日志和执行状态，
+候选修改及登记由 W 完成。普通咨询 A 和正式资格审阅沿用各自的原工具权限。
+
 分支可在任务根目录直接提交自己的实验，例如
 `work/.task-bin/exp run --code-dir code/route-a --script code/route-a/check.py --mechanism w001.route-a`。
 控制层冻结选定子目录和其中的依赖，`--script` 仍相对任务根目录。W 给每个子代理分配独立源码目录，

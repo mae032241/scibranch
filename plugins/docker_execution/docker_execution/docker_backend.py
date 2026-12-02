@@ -13,7 +13,8 @@ import time
 
 from scidiscovery.plugin_runtime.collection import CollectionContext, run_bounded
 
-from .runner import SHELL_RUNNER
+from .runner import (SHELL_RUNNER, validate_review_probe_candidate,
+                     verify_review_probe_candidate)
 
 
 class BackendError(RuntimeError):
@@ -288,7 +289,7 @@ class DockerBackend:
                     native_identity={"container_id": self.container_id})
 
     def launch(self, call_id, code_root, entry, arguments, *, deadline_epoch, execution_deadline=None,
-               scoped_selection=False):
+               scoped_selection=False, review_probe_candidate=None):
         root = self._root(call_id)
         self._relative(entry)
         code_root = Path(code_root)
@@ -300,6 +301,10 @@ class DockerBackend:
             raise ValueError("finite original deadline is required")
         if type(scoped_selection) is not bool:
             raise ValueError("scoped selection must be boolean")
+        if review_probe_candidate is not None:
+            validate_review_probe_candidate(review_probe_candidate, host=True)
+            if self.runner_mode != "python" or not scoped_selection:
+                raise ValueError("review probe requires the protected Python runner and exclusive slot")
         if execution_deadline is not None and (not isinstance(execution_deadline, dict)
                 or set(execution_deadline) != {"boot_id", "at_boottime"}
                 or not isinstance(execution_deadline["boot_id"], str) or not execution_deadline["boot_id"]
@@ -316,6 +321,10 @@ class DockerBackend:
                        python_argv=self.python_argv)
         if scoped_selection:
             request["scoped_selection"] = True
+        if review_probe_candidate is not None:
+            # The host path is transport-private, never authored request data.
+            request["review_probe_candidate"] = {key: review_probe_candidate[key]
+                for key in ("reference", "size_bytes", "sha256")}
         research = self.config.get("research_deadline")
         if research is not None:
             if Path("/proc/sys/kernel/random/boot_id").read_text().strip() != research["boot_id"]:
@@ -375,6 +384,22 @@ class DockerBackend:
             if result.returncode:
                 raise BackendError("Docker upload failed after the original transfer claim",
                                    returncode=result.returncode, stdout=result.stdout, stderr=result.stderr)
+        if review_probe_candidate is not None:
+            # Stage only the exact selected ordinary file. Hash the opened host
+            # original while staging; the native runner independently checks
+            # the uploaded copy before any authored instruction executes.
+            with tempfile.TemporaryDirectory(prefix="scid-review-candidate-") as temporary:
+                staged = Path(temporary) / "candidate"
+                with staged.open("xb") as destination:
+                    verify_review_probe_candidate("/", review_probe_candidate["path"][1:],
+                        review_probe_candidate, destination=destination,
+                        deadline_monotonic=time.monotonic() + min(TRANSPORT_SECONDS,
+                            max(0., deadline - time.time())))
+                result = self._run(self.docker_argv + ["cp", str(staged),
+                    self.container_id + ":" + root + "/candidate"])
+                if result.returncode:
+                    raise BackendError("Docker candidate upload failed after the original transfer claim",
+                        returncode=result.returncode, stdout=result.stdout, stderr=result.stderr)
         if self.runner_mode == "shell":
             with tempfile.NamedTemporaryFile(mode="w", prefix=self._temporary_prefix, suffix=".sh") as script:
                 script.write(SHELL_RUNNER)

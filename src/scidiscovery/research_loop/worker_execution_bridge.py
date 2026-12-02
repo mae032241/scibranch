@@ -42,7 +42,7 @@ PATH_OPTIONS = frozenset({'--script','--payload','--experiment-dir','--code-dir'
 VALUE_OPTIONS = PATH_OPTIONS | {'--start','--key','--parent-plan','--change-intent','--mechanism','--call-id',
     '--note-id','--supersedes','--timeout-seconds','--register','--retain','--candidate-label','--candidate-metric','--metric',
     '--declare','--revise','--merge','--from','--retire','--resume','--question','--criterion',
-    '--artifact','--label','--source','--kind','--text','--ref','--applicability','--action'}
+    '--artifact','--label','--source','--kind','--text','--ref','--applicability','--action','--candidate'}
 FLAG_OPTIONS = frozenset({'--metadata','--new-plan','--exploration','--probe'})
 _LOCAL_LAUNCH = ContextVar('scientific_local_launch', default=None)
 _LOCAL_LAUNCH_CONTEXT = ContextVar('scientific_local_launch_context', default=None)
@@ -105,6 +105,10 @@ def _arguments(arguments, work, config=None):
             or any(not isinstance(arg,str) or '\x00' in arg for arg in arguments)
             or arguments[0] not in COMMANDS):
         raise CallerError('Choose an existing scientific command with exp help.')
+    if config is not None and config.get('review_probe_only') is True:
+        from . import experiments as e
+        if arguments[0] not in {'run','capabilities','describe','lineage-status','query','lookup','collect','reconcile'}:
+            raise e.UnsupportedExecution('Delivery review permits only --probe runs and original-call queries.')
     result=[arguments[0]];index=1
     while index<len(arguments):
         tokens=_option_arguments([arguments[index]])
@@ -160,6 +164,11 @@ def _arguments(arguments, work, config=None):
         # their argparse meaning after owner validation and path resolution.
         result.extend([f'{option}={value}'] if inline else [option,value])
         index+=1 if inline else 2
+    if config is not None and config.get('review_probe_only') is True and arguments[0]=='run':
+        control=result[:result.index('--')] if '--' in result else result
+        if '--probe' not in control or not any(item.partition('=')[0]=='--script' for item in control):
+            from .experiments import UnsupportedExecution
+            raise UnsupportedExecution('Delivery review requires exp run --probe --script and an exact --candidate.')
     return result
 
 
