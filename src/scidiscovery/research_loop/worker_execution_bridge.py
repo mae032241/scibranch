@@ -37,13 +37,13 @@ COMMANDS = frozenset({'capabilities','describe','compile','run','lineage-status'
     'query','lookup','collect','cancel','reconcile','retire','research-declare','note','resume',
     'register','fetch','memo'})
 _BOUND_CALL_ALIAS_COMMANDS = frozenset({'query', 'lookup', 'collect', 'cancel', 'reconcile', 'retire', 'note'})
-PATH_OPTIONS = frozenset({'--script','--payload','--experiment-dir','--implementation',
+PATH_OPTIONS = frozenset({'--script','--payload','--experiment-dir','--code-dir','--implementation',
     '--scientific-files','--output','--research','--note-file','--to'})
 VALUE_OPTIONS = PATH_OPTIONS | {'--start','--key','--parent-plan','--change-intent','--mechanism','--call-id',
     '--note-id','--supersedes','--timeout-seconds','--register','--retain','--candidate-label','--candidate-metric','--metric',
     '--declare','--revise','--merge','--from','--retire','--resume','--question','--criterion',
     '--artifact','--label','--source','--kind','--text','--ref','--applicability','--action'}
-FLAG_OPTIONS = frozenset({'--metadata','--new-plan','--exploration'})
+FLAG_OPTIONS = frozenset({'--metadata','--new-plan','--exploration','--probe'})
 _LOCAL_LAUNCH = ContextVar('scientific_local_launch', default=None)
 _LOCAL_LAUNCH_CONTEXT = ContextVar('scientific_local_launch_context', default=None)
 
@@ -133,7 +133,10 @@ def _arguments(arguments, work, config=None):
                 path=_observe_fetch_destination(work,path)
             if option not in {'--output','--to'}:
                 try:
-                    if option=='--experiment-dir':
+                    if option=='--code-dir':
+                        if not path.is_dir():
+                            raise CallerError('Select an ordinary code/<branch> directory for --code-dir.',error='scientific_input_unusable')
+                    elif option=='--experiment-dir':
                         relative=path.relative_to(work)
                         local_runtime=(config is not None and config.get('scope',{}).get('role')=='W'
                             and config.get('execution_interface',{}).get('executor')=='local_execution:command'

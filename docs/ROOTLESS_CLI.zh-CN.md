@@ -1530,6 +1530,16 @@ Local、Docker 和 Harbor 的单次执行可传 `exp run --script code/check.py 
 宿主执行器负责停止和清理，并保留实际超时、退出、清理及已有日志证据；清理无法确认仍报 unknown。
 `--wait-seconds` 仅控制提前回执窗口，不限制实验执行时长，也不能替代 `--timeout-seconds`。
 
+普通 W 可用 `exp run --probe --script code/check.py` 在 Docker 或 Harbor 容器里做临时调试。
+探测固定单个脚本，最长 15 秒，可用 `--timeout-seconds` 缩短。回执保留原调用、退出状态及有界
+stdout/stderr。探测省略机制和产物登记，使用同一套准入、预算和原调用查询。
+
+分支可在任务根目录直接提交自己的实验，例如
+`work/.task-bin/exp run --code-dir code/route-a --script code/route-a/check.py --mechanism w001.route-a`。
+控制层冻结选定子目录和其中的依赖，`--script` 仍相对任务根目录。W 给每个子代理分配独立源码目录，
+让子代理返回准确调用 ID，并由 W 决定候选登记与选择。Docker 和 Harbor 的分支调用在容器内等候独占
+执行，仍使用原截止和取消路径。旧 Shell 容器需要有 `flock` 才能接受这种分支调用。
+
 工具在内部续查并收集结果。希望并发派发的试次，可在研究 TOML 的 `[executor]` 中设置
 `allow_early_receipt = true`，再由 W 在具体调用传入 `--wait-seconds 0..300`。
 设为 0 时最多等 5 秒拿首次回执。省略该参数时仍等原结果。

@@ -287,7 +287,8 @@ class DockerBackend:
                     cleanup_confirmed=cleanup_confirmed,
                     native_identity={"container_id": self.container_id})
 
-    def launch(self, call_id, code_root, entry, arguments, *, deadline_epoch, execution_deadline=None):
+    def launch(self, call_id, code_root, entry, arguments, *, deadline_epoch, execution_deadline=None,
+               scoped_selection=False):
         root = self._root(call_id)
         self._relative(entry)
         code_root = Path(code_root)
@@ -297,6 +298,8 @@ class DockerBackend:
             raise ValueError("scientific arguments must be a list of strings")
         if type(deadline_epoch) not in (int, float) or not math.isfinite(deadline_epoch):
             raise ValueError("finite original deadline is required")
+        if type(scoped_selection) is not bool:
+            raise ValueError("scoped selection must be boolean")
         if execution_deadline is not None and (not isinstance(execution_deadline, dict)
                 or set(execution_deadline) != {"boot_id", "at_boottime"}
                 or not isinstance(execution_deadline["boot_id"], str) or not execution_deadline["boot_id"]
@@ -311,6 +314,8 @@ class DockerBackend:
         request = dict(call_id=call_id, container_id=self.container_id, entry=entry,
                        arguments=list(arguments), deadline_epoch=deadline,
                        python_argv=self.python_argv)
+        if scoped_selection:
+            request["scoped_selection"] = True
         research = self.config.get("research_deadline")
         if research is not None:
             if Path("/proc/sys/kernel/random/boot_id").read_text().strip() != research["boot_id"]:
@@ -341,6 +346,8 @@ class DockerBackend:
                           deadline_epoch=str(deadline), deadline_seconds=str(math.floor(deadline)),
                           deadline_centiseconds=str(math.floor(deadline * 100)))
             settings = "\n".join(key + "=" + shlex.quote(value) for key, value in values.items())
+            if scoped_selection:
+                settings += "\nscoped_selection=true"
             native_deadline = request.get("execution_deadline")
             if native_deadline is not None:
                 # /proc/uptime has the BOOTTIME basis. Retain the historical

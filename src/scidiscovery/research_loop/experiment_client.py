@@ -347,15 +347,24 @@ def code_path(config, path):
     return _observe_code_path(path,facts=facts)
 
 
-def code_selection(config, path, *, resolved=None, experiment_directory=None):
+def code_selection(config, path, *, resolved=None, experiment_directory=None, code_directory=None):
     """Select dedicated current-W code; saved scientific inputs stay direct."""
-    if config.get('scope',{}).get('role')!='W':return None
+    if config.get('scope',{}).get('role')!='W':
+        if code_directory is not None:
+            from .experiments import CallerError
+            raise CallerError('--code-dir requires current-W code inside the assigned task workspace.')
+        return None
     facts=load_client_facts(config)
-    if facts['root'] is None:return None
-    return _observe_code_selection(config,path,resolved=resolved,experiment_directory=experiment_directory,facts=facts)
+    if facts['root'] is None:
+        if code_directory is not None:
+            from .experiments import CallerError
+            raise CallerError('--code-dir requires current-W code inside the assigned task workspace.')
+        return None
+    return _observe_code_selection(config,path,resolved=resolved,experiment_directory=experiment_directory,
+        code_directory=code_directory,facts=facts)
 
 
-def _observe_code_selection(config,path,*,resolved,experiment_directory,facts):
+def _observe_code_selection(config,path,*,resolved,experiment_directory,facts,code_directory=None,debug_probe=False):
     from . import project_layout, shared_input_views
     from .experiments import CallerError, IntegrityError
     root,work,job=facts['root'],facts['work'],facts['job']
@@ -365,17 +374,33 @@ def _observe_code_selection(config,path,*,resolved,experiment_directory,facts):
     bound=any(path in (work/item['path'],root/Path(item.get('source',work/item['path'])))
         for item in rows)
     if bound or resolved is not None and Path(resolved)!=path:
-        if experiment_directory is not None:
-            raise CallerError('Choose a current-W code entry for --experiment-dir; bound scientific inputs and compiled packages remain direct inputs.')
+        if experiment_directory is not None or code_directory is not None:
+            raise CallerError('Choose a current-W code entry for --experiment-dir or --code-dir; bound scientific inputs and compiled packages remain direct inputs.')
         return None
     if path.resolve()!=path:
         raise IntegrityError('Code selection requires an exact ordinary path')
     if any(path.is_relative_to(work/'work'/name) for name in shared_input_views.DYNAMIC_ROOTS):
+        if code_directory is not None:
+            raise CallerError('--code-dir requires a current-W entry inside the selected code/ subtree.')
         _observe_input_reference(config,path,facts=facts)
         return None
     project=job.get('project')
+    if debug_probe and project is not None:
+        raise CallerError('--probe requires a standalone code/ entry outside a declared project.')
     layout=project_layout.code_roots(project,work)
     code_root=layout['root']
+    if code_directory is not None:
+        if project is not None:
+            raise CallerError('--code-dir does not support project scopes; use the declared project code selection.')
+        selected=Path(code_directory).absolute()
+        if (not selected.is_relative_to(code_root) or selected==code_root
+                or selected.resolve()!=selected or not selected.is_dir()
+                or not path.is_relative_to(selected) or path==selected):
+            raise CallerError('Choose an ordinary code/<branch> directory containing --script; script paths remain relative to the task workspace.')
+        if not supports_frozen_code_directory(config.get('execution_interface',{})):
+            from .experiments import UnsupportedExecution
+            raise UnsupportedExecution('Selected executor does not declare frozen code directory inputs required by --code-dir.')
+        code_root=selected
     if not path.is_relative_to(code_root) or path==code_root:
         logical_root=code_root.relative_to(work).as_posix()+'/'
         raise CallerError(f'Move a new code entry into the declared {logical_root} code scope; --experiment-dir selects only the Local runtime working directory.')
@@ -390,7 +415,8 @@ def _observe_code_selection(config,path,*,resolved,experiment_directory,facts):
             raise CallerError('Choose an explicit current-W experiments/<name> runtime directory outside code/.')
         selection='directory';selected=code_root
         entry=path.relative_to(code_root).as_posix()
-    elif project is not None or supports_frozen_code_directory(config.get('execution_interface',{})):
+    elif not debug_probe and (code_directory is not None or project is not None
+            or supports_frozen_code_directory(config.get('execution_interface',{}))):
         selection='directory';selected=code_root;entry=path.relative_to(code_root).as_posix()
     else:
         code_root=path.parent;selection='file';selected=path;entry=path.name

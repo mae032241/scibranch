@@ -1,6 +1,11 @@
 """Fake bounded subprocess transport; these tests need no Docker daemon."""
 import json
+import fcntl
+import os
 from pathlib import Path
+import shlex
+import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -71,6 +76,7 @@ def test_launch_uses_only_bound_id_preserves_exec_projection_and_exact_code_expo
             assert "TASK_FLAG=original" in command
             assert command[command.index(CONTAINER) + 1:command.index(CONTAINER) + 4] == ["/usr/local/bin/python", "-B", "-u"]
     request = json.loads(commands[1][-1])
+    assert "scoped_selection" not in request
     assert request["deadline_epoch"] == 50.
     assert request["arguments"] == ["--x", "1"]
     assert all(kwargs["max_output_bytes"] == module.MAX_RESPONSE_BYTES for _, kwargs in transport.commands)
@@ -350,3 +356,364 @@ def test_readonly_transfer_collects_old_frozen_call_without_upgrading_or_relaunc
     assert destination.read_bytes() == payload
     assert legacy.read_bytes() == frozen
     assert len(commands) == 2
+
+
+@pytest.mark.parametrize("runner_mode", ["python", "shell"])
+def test_scoped_selection_is_frozen_in_native_request_without_changing_normal_requests(
+        tmp_path, monkeypatch, runner_mode):
+    transport = FakeTransport([{"Id": CONTAINER, "State": {"Running": True}}, {"created": True},
+        (0, b"", b""), (0, b"", b""), _state()])
+    monkeypatch.setattr(module, "run_bounded", transport)
+    module.DockerBackend(_config(runner_mode=runner_mode)).launch(
+        "call-1", tmp_path, "entry.py", [], deadline_epoch=50., scoped_selection=True)
+    command = transport.commands[1][0]
+    request = next(json.loads(part) for part in command if part.startswith('{"call_id":'))
+    assert request["scoped_selection"] is True
+    if runner_mode == "shell":
+        assert "scoped_selection=true" in command[-1]
+
+
+def _native_queue_call(tmp_path, runner_mode, *, scoped=True, seconds=8., environment=None):
+    """Use the shipped supervisor directly; no Docker daemon or client fake."""
+    from docker_execution import runner
+    root = tmp_path / "call-1"
+    marker = tmp_path / "scientist-started"
+    deadline = time.time() + seconds
+    request = dict(call_id="call-1", container_id=CONTAINER, entry="entry.py",
+        arguments=[str(marker)], python_argv=[sys.executable], deadline_epoch=deadline)
+    if scoped:
+        request["scoped_selection"] = True
+    assert runner.prepare(root, request)
+    (root / "code/entry.py").write_text(
+        "from pathlib import Path\nimport sys\nPath(sys.argv[1]).write_text('started')\n")
+    if runner_mode == "python":
+        command = [sys.executable, str(Path(runner.__file__)), "OPERATION", "--call-root", str(root)]
+    else:
+        script = root / "control/runner.sh"
+        script.write_text(runner.SHELL_RUNNER)
+        science = [sys.executable, str(root / "code/entry.py"), str(marker)]
+        (root / "control/request.sh").write_text(
+            "call_id=call-1\ncontainer_id=" + CONTAINER + "\n"
+            "deadline_epoch=" + str(deadline) + "\ndeadline_seconds=" + str(int(deadline)) + "\n"
+            "deadline_centiseconds=" + str(int(deadline * 100)) + "\n"
+            "scoped_selection=" + ("true" if scoped else "false") + "\n"
+            "science_argv=(" + shlex.join(science) + ")\n")
+        command = ["/bin/bash", str(script), "OPERATION", str(root)]
+    def invoke(operation):
+        argv = [operation if part == "OPERATION" else part for part in command]
+        completed = subprocess.run(argv, capture_output=True, timeout=4, env=environment)
+        assert completed.returncode == 0, completed.stderr.decode(errors="replace")
+        return json.loads(completed.stdout)
+    return invoke, root, marker, request
+
+
+def _native_terminal(invoke):
+    until = time.monotonic() + 6.
+    while time.monotonic() < until:
+        state = invoke("status")
+        if state["state"] in {"succeeded", "failed", "cancelled", "unknown"}:
+            return state
+        time.sleep(.03)
+    pytest.fail("native supervisor did not finish its original bounded call")
+
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize("runner_mode", ["python", "shell"])
+@pytest.mark.parametrize("outcome", ["released", "cancelled", "timeout"])
+def test_scoped_native_queue_waits_cancels_or_expires_without_starting_twice(
+        tmp_path, runner_mode, outcome):
+    if runner_mode == "shell" and shutil.which("flock") is None:
+        pytest.skip("native shell advisory lock is unavailable")
+    invoke, root, marker, request = _native_queue_call(
+        tmp_path, runner_mode, seconds=1.2 if outcome == "timeout" else 8.)
+    with (tmp_path / ".execution.lock").open("a+") as held:
+        fcntl.flock(held.fileno(), fcntl.LOCK_SH)
+        try:
+            first = invoke("launch")
+            assert first["state"] == "running"
+            assert not marker.exists()
+            identity = (root / ("control/identity.json" if runner_mode == "python"
+                                else "control/supervisor.pid")).read_bytes()
+            assert invoke("launch")["state"] == "running"
+            assert (root / ("control/identity.json" if runner_mode == "python"
+                            else "control/supervisor.pid")).read_bytes() == identity
+            assert invoke("status")["state"] == "running"
+            assert not marker.exists()
+            if outcome == "released":
+                fcntl.flock(held.fileno(), fcntl.LOCK_UN)
+            elif outcome == "cancelled":
+                invoke("cancel")
+            terminal = _native_terminal(invoke)
+        finally:
+            # A failed assertion must still stop this exact finite supervisor.
+            invoke("cancel")
+            fcntl.flock(held.fileno(), fcntl.LOCK_UN)
+    assert terminal["cleanup_confirmed"] is True
+    assert terminal["deadline_epoch"] == request["deadline_epoch"]
+    assert terminal["state"] == ("succeeded" if outcome == "released" else
+                                 "cancelled" if outcome == "cancelled" else "failed")
+    assert terminal["reason"] == ("exited" if outcome == "released" else outcome)
+    assert marker.exists() is (outcome == "released")
+    assert invoke("launch") == terminal
+
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize("runner_mode", ["python", "shell"])
+def test_normal_native_runs_retain_shared_concurrency(tmp_path, runner_mode):
+    invoke, _, marker, _ = _native_queue_call(tmp_path, runner_mode, scoped=False)
+    with (tmp_path / ".execution.lock").open("a+") as held:
+        fcntl.flock(held.fileno(), fcntl.LOCK_SH)
+        invoke("launch")
+        try:
+            assert _native_terminal(invoke)["state"] == "succeeded"
+        finally:
+            invoke("cancel")
+    assert marker.exists()
+
+
+def _wait_native_condition(predicate, description, *, seconds=2.):
+    until = time.monotonic() + seconds
+    while time.monotonic() < until:
+        if predicate():
+            return
+        time.sleep(.01)
+    pytest.fail(description)
+
+
+def _native_process_identity(pid):
+    from docker_execution import runner
+    try:
+        return runner.process_identity(pid)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _native_process_state(pid):
+    identity = _native_process_identity(pid)
+    return None if identity is None else identity["state"]
+
+
+def _native_lock_available(path, mode):
+    with path.open("a+") as stream:
+        try:
+            fcntl.flock(stream.fileno(), mode | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return True
+
+
+def _start_shell_supervisor(root):
+    if shutil.which("flock") is None:
+        pytest.skip("native shell advisory lock is unavailable")
+    return subprocess.Popen(["/bin/bash", str(root / "control/runner.sh"), "supervise", str(root)],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True)
+
+
+def _cleanup_shell_fixture(supervisor, science_group=None):
+    # These are only the sessions/groups created by this test. Never enumerate
+    # or signal other same-user processes, including other test supervisors.
+    for group in (science_group, supervisor.pid):
+        if group is not None:
+            try:
+                os.killpg(group, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    supervisor.wait(timeout=2.)
+
+
+@pytest.mark.process_e2e
+def test_ordinary_shell_call_waits_for_exclusive_slot_before_science(tmp_path):
+    _, root, marker, _ = _native_queue_call(tmp_path, "shell", scoped=False)
+    with (tmp_path / ".execution.lock").open("a+") as held:
+        fcntl.flock(held.fileno(), fcntl.LOCK_EX)
+        supervisor = _start_shell_supervisor(root)
+        try:
+            _wait_native_condition(lambda: (root / "control/supervisor.pid").exists(),
+                "original shell supervisor did not start")
+            time.sleep(.12)
+            assert supervisor.poll() is None
+            assert not marker.exists()
+            assert not (root / "control/stdout.pipe").exists()
+            fcntl.flock(held.fileno(), fcntl.LOCK_UN)
+            assert supervisor.wait(timeout=4.) == 0
+            terminal = json.loads((root / "control/terminal.json").read_text())
+            assert terminal["state"] == "succeeded"
+            assert terminal["cleanup_confirmed"] is True
+            assert marker.exists()
+        finally:
+            _cleanup_shell_fixture(supervisor)
+
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_shell_slot_cancellation_precedes_an_already_expired_deadline(tmp_path, cancelled):
+    _, root, marker, _ = _native_queue_call(tmp_path, "shell", seconds=-1.)
+    if cancelled:
+        (root / "control/cancel").touch()
+    supervisor = _start_shell_supervisor(root)
+    try:
+        assert supervisor.wait(timeout=2.) == 0
+        terminal = json.loads((root / "control/terminal.json").read_text())
+        assert terminal["state"] == ("cancelled" if cancelled else "failed")
+        assert terminal["reason"] == ("cancelled" if cancelled else "timeout")
+        assert terminal["returncode"] == (None if cancelled else 124)
+        assert terminal["cleanup_confirmed"] is True
+        assert not marker.exists()
+        assert not (root / "control/stdout.pipe").exists()
+    finally:
+        _cleanup_shell_fixture(supervisor)
+
+
+@pytest.mark.process_e2e
+def test_shell_fifo_readers_cannot_retain_slot_before_science_after_supervisor_kill(tmp_path):
+    _, root, marker, _ = _native_queue_call(tmp_path, "shell")
+    script = root / "control/runner.sh"
+    original = script.read_text()
+    launch = "      setsid timeout --signal=TERM"
+    assert original.count(launch) == 1
+    # Freeze only the supervisor after both readers are forked and before any
+    # scientific FIFO writer exists. Reader children must run their redirections.
+    script.write_text(original.replace(launch,
+        "      printf '%s %s\\n' \"$out_reader\" \"$err_reader\" > \"$control/readers.checkpoint.part\"\n"
+        "      mv \"$control/readers.checkpoint.part\" \"$control/readers.checkpoint\"\n"
+        "      kill -STOP \"$$\"\n" + launch))
+    supervisor = _start_shell_supervisor(root)
+    try:
+        checkpoint = root / "control/readers.checkpoint"
+        _wait_native_condition(checkpoint.exists, "shell did not reach the pre-science checkpoint")
+        readers = [int(value) for value in checkpoint.read_text().split()]
+        assert len(readers) == 2
+        _wait_native_condition(lambda: _native_process_state(supervisor.pid) == "T"
+            and all(_native_process_state(pid) == "S" for pid in readers),
+            "supervisor or FIFO readers did not reach the controlled checkpoint")
+        assert all(_native_process_identity(pid)["pgid"] == supervisor.pid for pid in readers)
+        assert not marker.exists()
+        assert not _native_lock_available(tmp_path / ".execution.lock", fcntl.LOCK_SH)
+        supervisor.kill()
+        supervisor.wait(timeout=2.)
+        _wait_native_condition(
+            lambda: _native_lock_available(tmp_path / ".execution.lock", fcntl.LOCK_EX),
+            "FIFO readers retained the scientific slot after supervisor loss")
+        assert all(_native_process_state(pid) == "S" for pid in readers)
+        assert all(not Path(f"/proc/{pid}/fd/9").exists() for pid in readers)
+        assert _native_lock_available(tmp_path / ".execution.lock", fcntl.LOCK_SH)
+        assert _native_lock_available(tmp_path / ".execution.lock", fcntl.LOCK_EX)
+        assert not marker.exists()
+    finally:
+        _cleanup_shell_fixture(supervisor)
+
+
+@pytest.mark.process_e2e
+def test_original_shell_science_retains_slot_after_supervisor_sigkill(tmp_path):
+    _, root, marker, _ = _native_queue_call(tmp_path, "shell")
+    (root / "code/entry.py").write_text(
+        "from pathlib import Path\nimport json, os, sys, time\n"
+        "target = Path(sys.argv[1])\n"
+        "partial = target.with_suffix('.part')\n"
+        "partial.write_text(json.dumps({'pid': os.getpid(), 'pgid': os.getpgrp()}))\n"
+        "partial.replace(target)\n"
+        "time.sleep(6)\n")
+    supervisor = _start_shell_supervisor(root)
+    science_group = None
+    try:
+        _wait_native_condition(marker.exists, "original scientific command did not start")
+        scientific = json.loads(marker.read_text())
+        science_group = scientific["pgid"]
+        assert science_group != supervisor.pid
+        assert scientific["pid"] != science_group
+        identity = _native_process_identity(scientific["pid"])
+        assert identity is not None and identity["pgid"] == science_group
+        supervisor.kill()
+        supervisor.wait(timeout=2.)
+        # Kill only the timeout leader to isolate the original scientific
+        # process's descriptor ownership from its remaining native watchdog.
+        os.kill(science_group, signal.SIGKILL)
+        _wait_native_condition(lambda: _native_process_state(science_group) in {None, "Z"},
+            "original timeout leader did not stop")
+        assert _native_process_state(scientific["pid"]) not in {None, "Z"}
+        lock = tmp_path / ".execution.lock"
+        assert os.stat(f"/proc/{scientific['pid']}/fd/9").st_ino == lock.stat().st_ino
+        assert not _native_lock_available(lock, fcntl.LOCK_SH)
+        assert not _native_lock_available(lock, fcntl.LOCK_EX)
+        os.killpg(science_group, signal.SIGKILL)
+        _wait_native_condition(lambda: _native_lock_available(lock, fcntl.LOCK_EX),
+            "scientific slot was not released after the original command stopped")
+    finally:
+        _cleanup_shell_fixture(supervisor, science_group)
+
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize("scoped", [False, True])
+def test_shell_without_flock_keeps_normal_jobs_and_rejects_scoped_before_science(tmp_path, scoped):
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name in ("date", "mv", "mkdir", "cat", "setsid", "sleep", "timeout", "mkfifo", "rm"):
+        original = shutil.which(name)
+        assert original is not None
+        (tools / name).symlink_to(original)
+    environment = dict(os.environ, PATH=str(tools))
+    invoke, _, marker, _ = _native_queue_call(tmp_path, "shell", scoped=scoped, environment=environment)
+    invoke("launch")
+    try:
+        terminal = _native_terminal(invoke)
+    finally:
+        invoke("cancel")
+    assert terminal["cleanup_confirmed"] is True
+    assert terminal["state"] == ("failed" if scoped else "succeeded")
+    assert terminal["reason"] == ("serialization_unavailable" if scoped else "exited")
+    assert marker.exists() is not scoped
+
+
+@pytest.mark.parametrize("marker", [None, 0, 1, "true", [], {}])
+def test_docker_accepted_debug_probe_rejects_non_boolean_markers(marker):
+    from docker_execution import experiments
+    execution = object.__new__(experiments.DockerExecution)
+    execution.config = {"scope": "scope"}
+    execution.frozen_interface = None
+    accepted = dict(scope="scope", config_record=execution.config, debug_probe=marker)
+    with pytest.raises(experiments.e.IntegrityError, match="debug probe marker changed"):
+        execution._check_accepted(accepted, None)
+
+
+@pytest.mark.parametrize("marked,marker", [(False, None), (True, False), (True, True)])
+def test_docker_accepted_debug_probe_preserves_boolean_and_legacy_records(marked, marker):
+    from docker_execution import experiments
+    execution = object.__new__(experiments.DockerExecution)
+    execution.config = {"scope": "scope"}
+    execution.frozen_interface = None
+    accepted = dict(scope="scope", config_record=execution.config)
+    if marked:
+        accepted["debug_probe"] = marker
+    original = dict(accepted)
+    assert execution._check_accepted(accepted, None) is accepted
+    assert accepted == original
+    assert ("debug_probe" in accepted) is marked
+
+
+def test_debug_probe_collects_logs_without_harvesting_scientific_result(tmp_path, monkeypatch):
+    from docker_execution import experiments
+    execution = object.__new__(experiments.DockerExecution)
+    execution.config = {"collection_seconds": 10, "max_seconds": 60}
+    published = {}
+    execution.records = SimpleNamespace(config={}, directory=lambda _: tmp_path,
+        publish=lambda _, name, value: published.update({name: value}))
+    for name in ("accepted.json", "docker-dispatch.json", "terminal.json"):
+        (tmp_path / name).write_text("{}")
+    transfers = []
+    def transfer(accepted, relative, destination, *rest):
+        transfers.append(relative)
+        assert relative in {"control/stdout.raw", "control/stderr.raw"}
+        destination.write_text("debug observation")
+        return experiments.e.proof(destination)
+    execution._transfer = transfer
+    monkeypatch.setattr(experiments, "artifact_directory",
+        lambda *args: pytest.fail("debug probe must not create or collect scientific artifacts"))
+    accepted = dict(call_id="call-1", scope="scope", parent={}, debug_probe=True,
+        result_declaration={"version": 1, "metrics": [{"name": "forbidden", "value": 1}]})
+    completed = execution._completion(accepted, _state(state="succeeded", returncode=0,
+        cleanup_confirmed=True))
+    assert transfers == ["control/stdout.raw", "control/stderr.raw"]
+    assert completed["outputs"] == []
+    assert completed["result"] == dict(status="debug_probe", metrics=[], outputs=[])
+    assert len(published["collected.json"]["outputs"]) == 2

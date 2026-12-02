@@ -55,6 +55,7 @@ class DockerExecution:
     terminal_evidence_kind = "adapter_result"
     result_protocol = e.LOCAL_RESULT_PROTOCOL
     supports_execution_timeout = True
+    supports_debug_probe = True
     prepare_has_external_effects = False
 
     def __init__(self, config, *, frozen_interface=None, backend=None):
@@ -133,6 +134,8 @@ class DockerExecution:
                 or accepted.get("config_record") != self.config
                 or self.frozen_interface is not None and accepted.get("interface") != self.frozen_interface):
             raise e.IntegrityError("Original container execution binding changed")
+        if "debug_probe" in accepted and type(accepted["debug_probe"]) is not bool:
+            raise e.IntegrityError("Original debug probe marker changed")
         if "timeout_seconds" in accepted and (type(accepted["timeout_seconds"]) is not int
                 or accepted["timeout_seconds"] <= 0):
             raise e.IntegrityError("Original requested execution timeout changed")
@@ -390,6 +393,10 @@ class DockerExecution:
             launch_options = dict(deadline_epoch=deadline)
             if "execution_deadline" in intent:
                 launch_options["execution_deadline"] = intent["execution_deadline"]
+            logical_root = accepted.get("code_version", {}).get("logical_root", "")
+            if (accepted.get("debug_probe") is True
+                    or isinstance(logical_root, str) and logical_root.startswith("code/")):
+                launch_options["scoped_selection"] = True
             value = self.backend.launch(submission.name, code_root, entry, accepted["arguments"], **launch_options)
             state = self._retain_native(facts, value)["state"]
             return self.records.bind_external(submission.name, submission.name, state)
@@ -508,89 +515,93 @@ class DockerExecution:
         retained = {}
         logs = [self._transfer(accepted, "control/" + name + ".raw", directory / (name + ".raw"),
             retained, context, inventory, total_deadline) for name in ("stdout", "stderr")]
-        output_root = artifact_directory(self.records.config, call_id)
-        result_path = output_root / "result.json"
         outputs = []
         author_diagnostics = []
         cli_declaration = accepted.get("result_declaration")
         value = None
         result = None
-        try:
-            original = self._transfer(accepted, "work/artifacts/result.json", result_path,
-                retained, context, inventory, total_deadline)
-        except FileMissing:
-            if cli_declaration is not None:
-                value, merge_diagnostics = LocalExecution.merge_result_declarations(
-                    dict(version=1, metrics=[], outputs=[]), cli_declaration)
-                author_diagnostics.extend(merge_diagnostics)
-            else:
-                result = dict(status="missing", metrics=[], outputs=[],
-                    detail="Pass --register/--retain on exp run or write artifacts/result.json with version=1, metrics and outputs to declare scientific results.")
-        except FileInvalid:
-            result = dict(status="invalid", metrics=[], outputs=[],
-                diagnostic="result_file_invalid",
-                detail="Write artifacts/result.json as an ordinary regular JSON file.")
+        debug_probe = accepted.get("debug_probe") is True
+        if debug_probe:
+            result = dict(status="debug_probe", metrics=[], outputs=[])
         else:
-            outputs.append(dict(original, name="result.json"))
+            output_root = artifact_directory(self.records.config, call_id)
+            result_path = output_root / "result.json"
             try:
-                def nonfinite(_):
-                    raise ValueError("Nonfinite JSON value")
-                file_value = json.loads(e.read(result_path, _RESULT_DECLARATION_BYTES), parse_constant=nonfinite)
-            except (ValueError, OverflowError, RecursionError):
-                bounded = original["size_bytes"] > _RESULT_DECLARATION_BYTES
-                result = dict(status="unavailable" if bounded else "invalid", metrics=[], outputs=[],
-                    diagnostic="result_declaration_document_bound" if bounded else "result_json_invalid",
-                    detail=("The complete result.json original is retained; its compact declaration exceeds the document decoding bound."
-                            if bounded else "result.json must contain strict JSON"), details_ref="result.json")
+                original = self._transfer(accepted, "work/artifacts/result.json", result_path,
+                    retained, context, inventory, total_deadline)
+            except FileMissing:
+                if cli_declaration is not None:
+                    value, merge_diagnostics = LocalExecution.merge_result_declarations(
+                        dict(version=1, metrics=[], outputs=[]), cli_declaration)
+                    author_diagnostics.extend(merge_diagnostics)
+                else:
+                    result = dict(status="missing", metrics=[], outputs=[],
+                        detail="Pass --register/--retain on exp run or write artifacts/result.json with version=1, metrics and outputs to declare scientific results.")
+            except FileInvalid:
+                result = dict(status="invalid", metrics=[], outputs=[],
+                    diagnostic="result_file_invalid",
+                    detail="Write artifacts/result.json as an ordinary regular JSON file.")
             else:
-                value, merge_diagnostics = LocalExecution.merge_result_declarations(file_value, cli_declaration)
-                author_diagnostics.extend(merge_diagnostics)
-        if result is None:
-            rows = value.get("outputs", []) if isinstance(value, dict) else []
-            names = set()
-            attempted = set()
-            for index, row in enumerate(rows if isinstance(rows, list) else []):
-                field = "outputs[" + str(index) + "]"
-                if index >= self.config["max_output_files"]:
-                    author_diagnostics.append(dict(field=field, code="declared_output_count_limit"))
-                    continue
-                name = row.get("path") if isinstance(row, dict) else None
-                if not isinstance(name, str):
-                    continue
-                path = PurePosixPath(name)
+                outputs.append(dict(original, name="result.json"))
                 try:
-                    safe = ("\0" not in name and "\\" not in name and not path.is_absolute()
-                        and ".." not in path.parts and path.as_posix() == name and len(path.parts) >= 2
-                        and path.parts[0] == "artifacts" and len(name.encode("utf-8")) <= 4096
-                        and all(len(part.encode("utf-8")) <= 255 for part in path.parts))
-                except UnicodeError:
-                    safe = False
-                if not safe:
-                    author_diagnostics.append(dict(field=field, code="declared_output_path_invalid"))
-                    continue
-                relative = PurePosixPath(*path.parts[1:]).as_posix()
-                if relative in attempted or relative == "result.json":
-                    continue
-                attempted.add(relative)
-                if any(PurePosixPath(relative).is_relative_to(PurePosixPath(other))
-                        or PurePosixPath(other).is_relative_to(PurePosixPath(relative))
-                        for other in names | {"result.json"}):
-                    author_diagnostics.append(dict(field=field, code="declared_output_path_conflict"))
-                    continue
-                names.add(relative)
-                try:
-                    item = self._transfer(accepted, "work/" + name, output_root / relative,
-                        retained, context, inventory, total_deadline)
-                except FileMissing:
-                    author_diagnostics.append(dict(field=field, code="declared_output_missing"))
-                    continue
-                except FileInvalid:
-                    author_diagnostics.append(dict(field=field, code="declared_output_file_invalid"))
-                    continue
-                outputs.append(dict(item, name=relative))
-            result = LocalExecution.parse_result(value, outputs)
-            if author_diagnostics:
-                result.setdefault("diagnostics", []).extend(author_diagnostics)
+                    def nonfinite(_):
+                        raise ValueError("Nonfinite JSON value")
+                    file_value = json.loads(e.read(result_path, _RESULT_DECLARATION_BYTES), parse_constant=nonfinite)
+                except (ValueError, OverflowError, RecursionError):
+                    bounded = original["size_bytes"] > _RESULT_DECLARATION_BYTES
+                    result = dict(status="unavailable" if bounded else "invalid", metrics=[], outputs=[],
+                        diagnostic="result_declaration_document_bound" if bounded else "result_json_invalid",
+                        detail=("The complete result.json original is retained; its compact declaration exceeds the document decoding bound."
+                                if bounded else "result.json must contain strict JSON"), details_ref="result.json")
+                else:
+                    value, merge_diagnostics = LocalExecution.merge_result_declarations(file_value, cli_declaration)
+                    author_diagnostics.extend(merge_diagnostics)
+            if result is None:
+                rows = value.get("outputs", []) if isinstance(value, dict) else []
+                names = set()
+                attempted = set()
+                for index, row in enumerate(rows if isinstance(rows, list) else []):
+                    field = "outputs[" + str(index) + "]"
+                    if index >= self.config["max_output_files"]:
+                        author_diagnostics.append(dict(field=field, code="declared_output_count_limit"))
+                        continue
+                    name = row.get("path") if isinstance(row, dict) else None
+                    if not isinstance(name, str):
+                        continue
+                    path = PurePosixPath(name)
+                    try:
+                        safe = ("\0" not in name and "\\" not in name and not path.is_absolute()
+                            and ".." not in path.parts and path.as_posix() == name and len(path.parts) >= 2
+                            and path.parts[0] == "artifacts" and len(name.encode("utf-8")) <= 4096
+                            and all(len(part.encode("utf-8")) <= 255 for part in path.parts))
+                    except UnicodeError:
+                        safe = False
+                    if not safe:
+                        author_diagnostics.append(dict(field=field, code="declared_output_path_invalid"))
+                        continue
+                    relative = PurePosixPath(*path.parts[1:]).as_posix()
+                    if relative in attempted or relative == "result.json":
+                        continue
+                    attempted.add(relative)
+                    if any(PurePosixPath(relative).is_relative_to(PurePosixPath(other))
+                            or PurePosixPath(other).is_relative_to(PurePosixPath(relative))
+                            for other in names | {"result.json"}):
+                        author_diagnostics.append(dict(field=field, code="declared_output_path_conflict"))
+                        continue
+                    names.add(relative)
+                    try:
+                        item = self._transfer(accepted, "work/" + name, output_root / relative,
+                            retained, context, inventory, total_deadline)
+                    except FileMissing:
+                        author_diagnostics.append(dict(field=field, code="declared_output_missing"))
+                        continue
+                    except FileInvalid:
+                        author_diagnostics.append(dict(field=field, code="declared_output_file_invalid"))
+                        continue
+                    outputs.append(dict(item, name=relative))
+                result = LocalExecution.parse_result(value, outputs)
+                if author_diagnostics:
+                    result.setdefault("diagnostics", []).extend(author_diagnostics)
         proofs = [e.proof(directory / "accepted.json"), e.proof(directory / self._record_name("dispatch.json")),
             e.proof(directory / "terminal.json"), *logs]
         completed = dict(call_id=call_id, scope=accepted["scope"], mechanism_binding=accepted.get("mechanism_binding"),
@@ -598,6 +609,8 @@ class DockerExecution:
             candidate_id=None, run_id=None, model=None, parent=accepted["parent"], change_intent=None,
             returncode=native.get("returncode"), outputs=outputs, result=result, proofs=proofs,
             note="Observed original task-container execution and declared results; scientific validity remains unqualified.")
+        if debug_probe:
+            completed["note"] = "Observed original debug-probe execution; only stdout and stderr are retained."
         if "timeout_seconds" in accepted:
             completed["timeout_seconds"] = accepted["timeout_seconds"]
         if "reason" in native:

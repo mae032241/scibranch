@@ -65,6 +65,28 @@ execution_centiseconds() {
     printf '%s\n' "$((10#$whole * 100 + 10#$fraction))"
   else printf '%s\n' "$(( $(execution_now) * 100 ))"; fi
 }
+acquire_execution_slot() {
+  # Old shell images keep their existing dependency set. A scoped call must
+  # fail closed when the native advisory-lock command is unavailable.
+  if ! command -v flock >/dev/null 2>&1; then
+    [[ ${scoped_selection-false} != true ]] && return 0
+    return 3
+  fi
+  local lock=${root%/*}/.execution.lock mode=-s result
+  [[ ${scoped_selection-false} == true ]] && mode=-x
+  [[ ! -L "$lock" ]] || return 3
+  [[ ! -e "$lock" || -f "$lock" ]] || return 3
+  exec 9>>"$lock" || return 3
+  [[ -f "$lock" && ! -L "$lock" ]] || return 3
+  while true; do
+    [[ -f "$control/cancel" ]] && return 1
+    (( $(execution_centiseconds) >= clock_deadline )) && return 2
+    flock -n "$mode" 9; result=$?
+    ((result == 0)) && return 0
+    ((result == 1)) || return 3
+    sleep .04
+  done
+}
 if [[ -n ${execution_boot_id-} ]]; then
   clock_deadline=$((${execution_deadline_seconds:-$deadline_seconds} * 100))
   clock_deadline=${execution_deadline_centiseconds:-$clock_deadline}
@@ -134,22 +156,27 @@ case "$operation" in
     reason=exited
     code=null
     clean=true
+    acquire_execution_slot; slot_result=$?
     remaining=$((clock_deadline - $(execution_centiseconds)))
     # Native clock observations round down to centiseconds. Stop at most one
     # tick early when the original request supplies a precise cutoff.
     [[ -n ${execution_boot_id-} || -n ${deadline_centiseconds-} ]] && remaining=$((remaining - 1))
     : > "$control/stdout.raw"
     : > "$control/stderr.raw"
-    if ((remaining <= 0)); then
+    if ((slot_result == 3)); then
+      reason=serialization_unavailable
+    elif ((slot_result == 1)) || { ((slot_result == 0)) && [[ -f "$control/cancel" ]]; }; then
+      reason=cancelled
+    elif ((slot_result == 2 || remaining <= 0)); then
       reason=timeout
       code=124
-    elif [[ -f "$control/cancel" ]]; then
-      reason=cancelled
     else
-      mkfifo "$control/stdout.pipe" "$control/stderr.pipe" || exit 2
-      cat < "$control/stdout.pipe" > "$control/stdout.raw" & out_reader=$!
-      cat < "$control/stderr.pipe" > "$control/stderr.raw" & err_reader=$!
       cd "$root/work" || exit 2
+      mkfifo "$control/stdout.pipe" "$control/stderr.pipe" || exit 2
+      # Close the slot before opening a FIFO, which can block before cat execs.
+      # Only the finite scientific group may retain it after supervisor loss.
+      cat 9>&- < "$control/stdout.pipe" > "$control/stdout.raw" & out_reader=$!
+      cat 9>&- < "$control/stderr.pipe" > "$control/stderr.raw" & err_reader=$!
       # GNU timeout retains the finite deadline even if this supervisor dies.
       # setsid gives this original command its own process group.
       printf -v remaining_seconds '%d.%02d' "$((remaining / 100))" "$((remaining % 100))"
@@ -198,6 +225,9 @@ case "$operation" in
     fi
     emit "$state" "$reason" "$code" "$clean" "$started" "$(date +%s)" > "$control/$record.part"
     mv "$control/$record.part" "$control/$record"
+    # The managed command also inherits this descriptor, retaining the lock
+    # if its supervisor disappears before the command has exited.
+    exec 9>&-
     ;;
   read-file)
     relative=$3
@@ -298,6 +328,8 @@ def validate_request(request):
     deadline = request.get("deadline_epoch")
     if type(deadline) not in (float, int) or not math.isfinite(deadline):
         raise ValueError("finite original deadline is required")
+    if "scoped_selection" in request and type(request["scoped_selection"]) is not bool:
+        raise ValueError("invalid scoped selection")
     bound = request.get("execution_deadline")
     if bound is not None and (not isinstance(bound, dict) or set(bound) != {"boot_id", "at_boottime"}
             or not isinstance(bound["boot_id"], str) or not bound["boot_id"]
@@ -502,6 +534,31 @@ def _execute(call_root):
     os.execv(argv[0], argv)
 
 
+def _acquire_execution_slot(call_root, request, clock, deadline, deadline_monotonic):
+    """Wait inside the original supervisor; queries never touch this lock."""
+    fd = os.open(Path(call_root).parent / ".execution.lock",
+                 os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("execution lock must be a regular file")
+        mode = fcntl.LOCK_EX if request.get("scoped_selection") else fcntl.LOCK_SH
+        while True:
+            if (Path(call_root) / "control/cancel.json").exists():
+                os.close(fd)
+                return None, "cancelled"
+            if clock() >= deadline or time.monotonic() >= deadline_monotonic:
+                os.close(fd)
+                return None, "timeout"
+            try:
+                fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                return fd, None
+            except BlockingIOError:
+                time.sleep(POLL_SECONDS)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def supervise(call_root):
     control = Path(call_root) / "control"
     request = read_json(control / "request.json")
@@ -519,19 +576,27 @@ def supervise(call_root):
     truncated = {"stdout": False, "stderr": False}
     reason, cleanup_confirmed, returncode = "runner_error", False, None
     cleanup_started = None
+    execution_lock = None
     try:
         _subreaper()
         atomic_json(control / "identity.json", identity)
         for name in sizes:
             fd = os.open(control / (name + ".raw"), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             logs[name] = os.fdopen(fd, "wb")
-        if clock() >= deadline:
+        execution_lock, waiting_reason = _acquire_execution_slot(
+            call_root, request, clock, deadline, deadline_monotonic)
+        if waiting_reason is not None:
+            reason, cleanup_confirmed = waiting_reason, True
+        elif (control / "cancel.json").exists():
+            reason, cleanup_confirmed = "cancelled", True
+        elif clock() >= deadline or time.monotonic() >= deadline_monotonic:
             reason, cleanup_confirmed = "timeout", True
         else:
             child = subprocess.Popen([sys.executable, "-B", str(Path(__file__).absolute()),
                                       "_execute", "--call-root", str(call_root)],
                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                     cwd=Path(call_root) / "work", start_new_session=True, close_fds=True)
+                                     cwd=Path(call_root) / "work", start_new_session=True, close_fds=True,
+                                     pass_fds=(execution_lock,))
             identity["science"] = process_identity(child.pid)
             atomic_json(control / "identity.json", identity)
             atomic_json(control / "execute.json", dict(call_id=request["call_id"]))
@@ -613,7 +678,11 @@ def supervise(call_root):
                     elapsed_seconds=time.monotonic() - started_monotonic,
                     deadline_epoch=request["deadline_epoch"], cleanup_confirmed=cleanup_confirmed,
                     native_identity=identity, log_bytes=sizes, log_truncated=truncated)
-    atomic_json(control / ("terminal.json" if cleanup_confirmed else "unresolved.json"), terminal)
+    try:
+        atomic_json(control / ("terminal.json" if cleanup_confirmed else "unresolved.json"), terminal)
+    finally:
+        if execution_lock is not None:
+            os.close(execution_lock)
     return 0
 
 

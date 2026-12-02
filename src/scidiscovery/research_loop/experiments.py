@@ -265,7 +265,50 @@ def record_effect(function):
     return guarded
 
 
-def _require_new_execution(config, *, existing_outputs=False):
+def _probe_eligible(config, job, intent):
+    """Project probe scope from the caller's already acquired task and intent."""
+    from . import budget_notice, worker_research
+    return (worker_research.enabled(config) and worker_research.applicable(job)
+        and job.get('project') is None and config.get('host_execution_authority') is None
+        and not any(job.get(key) or intent.get(key) for key in (
+            'engineering_repair','author_correction','correction_request','delivery_correction',
+            'output_repair','author_closeout'))
+        and budget_notice.ordinary_worker(job,intent))
+
+
+def _probe_options(*, parent, new, change, mechanism, code_directory, command_options):
+    """Validate shared probe flags before preparation or adapter effects."""
+    options=dict(command_options or {})
+    if (parent is not None or new or change is not None or mechanism is not None
+            or code_directory is not None or 'experiment_directory' in options
+            or 'result_declaration' in options):
+        raise CallerError('--probe takes a single --script and optional script arguments or shorter timeout; omit code-directory, mechanism and result declarations.')
+    timeout=options.setdefault('timeout_seconds',15)
+    if type(timeout) is not int or not 1<=timeout<=15:
+        raise CallerError('--probe requires an integer timeout from 1 to 15 seconds.')
+    return options
+
+
+def _validate_probe_result(value):
+    """Reject scientific declarations in already loaded probe metadata/results."""
+    if not isinstance(value,dict):raise IntegrityError('Debug probes retain logs only')
+    if (value.get('result_declaration') is not None or value.get('engineering_check') is not None
+            or any(value.get(key) for key in ('outputs','declared_outputs','candidates',
+                'candidate_id','candidate_ids','parent_candidate','candidate_registrations',
+                'candidate_ids_omitted_count','candidates_omitted_count','outputs_omitted_count',
+                'metrics_omitted_count'))
+            or value.get('metric') is not None
+            or 'metrics' in value and value['metrics']!=[]
+            or isinstance(value.get('parent'),dict) and value['parent'].get('candidate_id') is not None):
+        raise IntegrityError('Debug probes retain logs only; candidate and output declarations are forbidden')
+    if value.get('result') is not None:_validate_probe_result(value['result'])
+
+
+def _probe_log_original(path, directory):
+    return path in {str(directory/'stdout.raw'),str(directory/'stderr.raw')}
+
+
+def _require_new_execution(config, *, existing_outputs=False, debug_probe_job=None):
     """Bind active task permission; existing-output registration grants no run."""
     from . import contracts as c, execution, experiment_client
     root=experiment_client.root_for_configuration(config,allow_standalone=True)
@@ -286,6 +329,9 @@ def _require_new_execution(config, *, existing_outputs=False):
     from . import author_closeout, worker_research
     if not existing_outputs and (author_closeout.author_intent(intent) or author_closeout.author_intent(intents[-1][1])):
         raise UnsupportedExecution('Author closeout permits completed originals only; no new scientific execution or compilation')
+    if debug_probe_job is not None:
+        if not _probe_eligible(config,debug_probe_job,intent):
+            raise UnsupportedExecution('--probe requires an ordinary active W research task.')
     if worker_research.enabled(config) or existing_outputs:
         if (number!=len(intents)-1 or (record/'native-outcome.json').exists()
                 or (record/'stage-end.json').exists()
@@ -567,6 +613,12 @@ def _supports_execution_timeout(adapter):
     return type(adapter).__dict__.get('supports_execution_timeout') is True
 
 
+def _supports_debug_probe(adapter):
+    return (getattr(adapter,'supports_debug_probe',False) is True
+        and _supports_execution_timeout(adapter)
+        and getattr(adapter,'result_protocol',None)==LOCAL_RESULT_PROTOCOL)
+
+
 def _worker_capabilities(adapter):
     """Producer-owned science contracts, separate from frozen host metadata."""
     method = getattr(adapter, 'worker_capabilities', None)
@@ -648,6 +700,7 @@ def _recorded_public_outputs(observation, *, work, call_id):
 
 def _registered_candidate_view(accepted, completed, outputs, *, status, registrations=None):
     """Project exact candidate identities from full owner-loaded declarations."""
+    if accepted.get('debug_probe') is True:return {}
     from . import generic_results
     declared=completed.get('result')
     if (generic_results.protocol(accepted['interface'])!=LOCAL_RESULT_PROTOCOL
@@ -929,6 +982,7 @@ def _candidate_view(config, value, *, candidate_references=None):
 def _current_call_candidate_references(config, accepted, completed, *, registrations=None):
     """Map current-step local-result-v1 candidate IDs to readable scientific references."""
     if accepted is None or not isinstance(completed, dict) or instance_owner.configuration_root(config) is None:return {}
+    if accepted.get('debug_probe') is True:return {}
     from . import experiment_client, generic_results
     experiment_client.root_for_configuration(config)
     if generic_results.protocol(accepted.get('interface', {})) != LOCAL_RESULT_PROTOCOL:return {}
@@ -1010,7 +1064,8 @@ def _local_original_observation(config, observation):
     return False
 
 
-def scientific_outputs(config, observation, *, adapter=None, include_logs=False, operation_context=None):
+def scientific_outputs(config, observation, *, adapter=None, include_logs=False, operation_context=None,
+        accepted=None, completed=None):
     """Producer-owned science files from an already verified full observation."""
     from . import storage_policy as storage
     context=operation_context or storage.Deadline(config.get('max_seconds',65))
@@ -1024,6 +1079,7 @@ def scientific_outputs(config, observation, *, adapter=None, include_logs=False,
             for item in observation['scientific_outputs']),operation_context=context)
     descriptors=tuple(LocalFileDescriptor.model_validate(item['descriptor']).model_copy(update={'local_path':item['path']})
         for item in observation['outputs'])
+    local_protocol=config['execution_interface'].get('result_protocol')==LOCAL_RESULT_PROTOCOL
     if adapter is None:
         # Old seals remain readable but cannot acquire a newly installed domain
         # projection. The explicit built-in local protocol has a stable reader.
@@ -1033,6 +1089,7 @@ def scientific_outputs(config, observation, *, adapter=None, include_logs=False,
     else:
         declared,_=registration(config['execution_interface']['executor'])
         method=declared.scientific_outputs or getattr(adapter,'scientific_outputs',None)
+    if accepted is not None and accepted.get('debug_probe') is True:method=None
     if callable(method):
         call=observation.get('call_id')
         if not isinstance(call,str) or not ID.fullmatch(call):raise IntegrityError('Scientific projection has no exact original call')
@@ -1046,7 +1103,7 @@ def scientific_outputs(config, observation, *, adapter=None, include_logs=False,
             from . import local_experiments
             options['output_directory']=local_experiments.artifact_directory(config,call)
         selected=tuple(method(descriptors,**options))
-    if config['execution_interface'].get('result_protocol')==LOCAL_RESULT_PROTOCOL:
+    if local_protocol:
         def original(reference):
             actual=proof(reference['path'],context=context)
             if any(actual[key]!=reference[key] for key in ('size_bytes','file_stat') if key in reference):
@@ -1055,8 +1112,8 @@ def scientific_outputs(config, observation, *, adapter=None, include_logs=False,
             value=json.loads(read(Path(reference['path'])))
             storage.check(context)
             return value
-        completed=original(observation['completed'])
-        accepted=original(observation['accepted'])
+        if completed is None:completed=original(observation['completed'])
+        if accepted is None:accepted=original(observation['accepted'])
         status=completed.get('status')
         if config['execution_interface'].get('terminal_evidence')=='local_process':
             terminal=original(observation['native_terminal'])
@@ -1167,7 +1224,8 @@ def _collected_view(config, call_id, observation, adapter, *, operation_context=
     accepted=json.loads(read(directory/'accepted.json'));completed=json.loads(read(directory/'completed.json'))
     direct=_local_original_observation(config,observation)
     output_root=shared_input_views.dynamic_root(root,work,'retained-experiments')/call_id/'outputs'
-    for descriptor in scientific_outputs(config,observation,adapter=adapter,include_logs=True,operation_context=context):
+    for descriptor in scientific_outputs(config,observation,adapter=adapter,include_logs=True,operation_context=context,
+            accepted=accepted,completed=completed):
         inventory.entry();inventory.file(descriptor.size_bytes)
         target=output_root/descriptor.name
         if direct:
@@ -1222,10 +1280,13 @@ def freeze(config, executor, *, path=None, worker_options=None):
         raise ValueError('Finite frozen execution time limit required')
     value['execution_interface'] = dict(executor=executor)
     declared, adapter, body = _adapter(value, path or Path(config['record_dir']).parent / 'config.json')
+    if worker_options is not None:worker_options.pop('debug_probe',None)
     if worker_options is not None and _supports_execution_timeout(adapter):
         worker_options['max_seconds']=value['max_seconds']
         if 'default_timeout_seconds' in value:
             worker_options['default_timeout_seconds']=value['default_timeout_seconds']
+        if _supports_debug_probe(adapter):
+            worker_options['debug_probe']=True
     result_protocol=getattr(adapter,'result_protocol',None)
     if result_protocol is not None and (not isinstance(result_protocol,str) or not 0<len(result_protocol.encode())<=160):
         raise ValueError('An execution result protocol requires an explicit bounded identifier')
@@ -1257,7 +1318,8 @@ def configure(root,step,executor,config,output,*,worker_options=None):
     job=c.read_job(root/'jobs'/f'{step:03d}.json', sources=material_sources)
     c._validate_inputs(root,c.workspace(root,step),job,_sources=material_sources)
     record=execution.record(root,step)
-    if c.read(c.regular(record/'native-intent.json')).get('task_ref')!=c.record_ref(root/'jobs'/f'{step:03d}.json'):
+    intent=c.read(c.regular(record/'native-intent.json'))
+    if intent.get('task_ref')!=c.record_ref(root/'jobs'/f'{step:03d}.json'):
         raise IntegrityError('Host configuration has no exact accepted scientific task')
     native_attempt=dict(number=len(execution.records(root,step))-1,execution_key=execution.identity(root,step))
     selected=configuration_updates.for_job(root, job).get('execution_config')
@@ -1309,6 +1371,8 @@ def configure(root,step,executor,config,output,*,worker_options=None):
         from . import execution_authority
         value['host_execution_authority'] = execution_authority.contract(root, job)
     value=freeze(value,executor,path=output,worker_options=worker_options)
+    if worker_options is not None and not _probe_eligible(value,job,intent):
+        worker_options.pop('debug_probe',None)
     updates=[]
     # Complete originals remain in the existing host-control namespace.
     projection=root/'host-runtime/experiment-control'/f'{value["scope"]["step"]:03d}'/'interfaces'/f'{native_attempt["number"]:03d}.json'
@@ -1627,7 +1691,7 @@ class Records:
                 raise ConcurrentExecution('Another admission still owns its lease; no new call was accepted') from error
             yield
 
-    def admission_binding(self, mechanism, *, expected_calls=None, recovery_admission=None, recovery_binding=None, preflight_binding=None, _research_publish=False, review_facts=None):
+    def admission_binding(self, mechanism, *, expected_calls=None, recovery_admission=None, recovery_binding=None, preflight_binding=None, _research_publish=False, review_facts=None, debug_probe=False):
         calls=self.calls()
         if expected_calls is not None and [path.name for path in calls]!=expected_calls:
             raise ConcurrentExecution('Another original execution was accepted; query its identity')
@@ -1642,6 +1706,8 @@ class Records:
             _execution_budget_deadline(self.config,review)
         else:
             recovery_admission()
+        if debug_probe:
+            return None
         from . import worker_research
         if worker_research.enabled(self.config):
             # The admission owner observes each exact original once; native
@@ -1681,7 +1747,7 @@ class Records:
             [self.accepted(path.name,_validated_breadth=True,_breadth_rows=rows) for path in calls])
 
     @_configuration_effect
-    def preflight(self, *, expected_calls, mechanism=None, review_facts=None, defer_declaration=False):
+    def preflight(self, *, expected_calls, mechanism=None, review_facts=None, defer_declaration=False, debug_probe=False):
         from . import storage_policy as storage
         from . import worker_research
         if worker_research.enabled(self.config):_require_new_execution(self.config)
@@ -1690,7 +1756,7 @@ class Records:
             # declaration publication until external preparation starts or
             # in-process Local acceptance commits.
             return self.admission_binding(mechanism,expected_calls=expected_calls,_research_publish=not defer_declaration,
-                review_facts=review_facts)
+                review_facts=review_facts,debug_probe=debug_probe)
 
     @_configuration_effect
     def commit_pending_declaration(self, *, context=None):
@@ -1805,7 +1871,8 @@ class Records:
                 review_facts={}
                 binding=self.admission_binding(mechanism,expected_calls=expected_calls,
                     recovery_admission=recovery_admission,recovery_binding=recovery_binding,
-                    preflight_binding=preflight_binding,_research_publish=True,review_facts=review_facts)
+                    preflight_binding=preflight_binding,_research_publish=True,review_facts=review_facts,
+                    debug_probe=accepted.get('debug_probe') is True)
                 if 'timeout_seconds' in accepted and review_facts.get('research_wall_deadline') is not None:
                     earlier=accepted.get('execution_research_deadline')
                     current=review_facts['research_wall_deadline']
@@ -1893,7 +1960,7 @@ class Records:
         from . import breadth
         from . import worker_research
         try:
-            if worker_research.enabled(self.config):worker_research.check_binding(value.get('mechanism_binding'),self.config['scope'])
+            if worker_research.enabled(self.config):worker_research.accepted_binding(value,self.config['scope'])
             else:breadth.check_binding(self.config.get('breadth'),value.get('mechanism_binding'),self.config['scope'],
                 _validated=_validated_breadth,_rows=_breadth_rows)
         except ValueError as error:raise IntegrityError('Accepted scientific mechanism binding changed') from error
@@ -2017,18 +2084,21 @@ def bound_call_outcome(config, call_id, *, read_only=False):
         except (OSError,ValueError,KeyError,TypeError):return unknown
 
 
-def dispatch(config, script, *, parent=None, new=False, change=None, mechanism=None, command_options=None):
+def dispatch(config, script, *, parent=None, new=False, change=None, mechanism=None, command_options=None, code_directory=None):
     """Convenience input path; neutral callers may provide a descriptor directly."""
     from . import experiment_client
     with instance_owner.lease_for_configuration(config):
         return _dispatch_script(config,script,parent=parent,new=new,change=change,mechanism=mechanism,
-            command_options=command_options,client_facts=experiment_client.load_client_facts(config))
+            command_options=command_options,code_directory=code_directory,client_facts=experiment_client.load_client_facts(config))
 
 
-def _dispatch_script(config,script,*,client_facts,parent=None,new=False,change=None,mechanism=None,command_options=None):
+def _dispatch_script(config,script,*,client_facts,parent=None,new=False,change=None,mechanism=None,command_options=None,code_directory=None,debug_probe=False):
     """Consume the dispatch owner's already acquired scientific input facts."""
     from . import experiment_client
     with instance_owner.lease_for_configuration(config):
+        if (code_directory is not None or debug_probe) and (
+                client_facts['root'] is None or config.get('scope',{}).get('role')!='W'):
+            raise CallerError('--code-dir and --probe require current-W code inside the assigned task workspace.')
         if '\0' in os.fspath(script):raise CallerError('Script or payload path cannot contain NUL bytes.')
         logical=(experiment_client._observe_code_path(script,facts=client_facts)
             if client_facts['root'] is not None and config.get('scope',{}).get('role')=='W' else Path(script).absolute())
@@ -2038,7 +2108,8 @@ def _dispatch_script(config,script,*,client_facts,parent=None,new=False,change=N
             raise IntegrityError('Scientific payload changed after its saved input binding was checked')
         payload=LocalFileDescriptor(name='input',local_path=str(source),size_bytes=item['size_bytes'],media_type='application/octet-stream')
         return _dispatch_descriptor_operation(config,payload,parent=parent,new=new,change=change,mechanism=mechanism,
-            command_options=command_options,_source_script=str(logical),client_facts=client_facts)
+            command_options=command_options,_source_script=str(logical),code_directory=code_directory,
+            debug_probe=debug_probe,client_facts=client_facts)
 
 
 def local_process_status(terminal):
@@ -2137,6 +2208,25 @@ def verify_observation(value, original, *, interface=None, context=None, verify_
         raise IntegrityError('Frozen scientific projection contract is incomplete')
     accepted=decoded(value['accepted']);completed=decoded(value['completed'])
     submission=decoded(value['submission'])
+    if accepted.get('debug_probe') is True:
+        _validate_probe_result(accepted)
+        _validate_probe_result(completed)
+        _validate_probe_result(value.get('public_result',{}))
+        timeout=accepted.get('timeout_seconds')
+        if type(timeout) is not int or not 1<=timeout<=15:
+            raise IntegrityError('Debug probe lost its exact bounded timeout')
+        directory=Path(accepted['interface']['config_record']['record_dir'])/'calls'/accepted['call_id']
+        if accepted['interface'].get('result_protocol')!=LOCAL_RESULT_PROTOCOL:
+            raise IntegrityError('Debug probe requires the retained local log contract')
+        for item in value.get('outputs',[]):
+            if (not _probe_log_original(item.get('path'),directory)
+                    or not _probe_log_original((item.get('source') or {}).get('path'),directory)):
+                raise IntegrityError('Debug probes retain logs only; collected original is not stdout or stderr')
+        if value.get('scientific_source') is not None:
+            raise IntegrityError('Debug probes retain logs only; scientific source is forbidden')
+        for item in value.get('scientific_outputs',[]):
+            if item.get('name') not in {'execution-logs/stdout.txt','execution-logs/stderr.txt'}:
+                raise IntegrityError('Debug probes retain logs only; scientific output is not a projected log')
     terminal=(decoded(value['native_terminal'])
         if value.get('interface',{}).get('terminal_evidence')=='local_process' else None)
     terminal_status=(local_terminal_status(accepted,completed,terminal) if terminal is not None else completed.get('status'))
@@ -2465,6 +2555,9 @@ def record_observation(config, adapter, call_id, *, collected=None, operation_co
     completion=directory/'completed.json'
     if result.get('status')=='unknown' and not completion.exists() and not completion.is_symlink():return None
     completed=json.loads(read(directory/'completed.json'))
+    if accepted.get('debug_probe') is True:
+        _validate_probe_result(result)
+        _validate_probe_result(completed)
     projected=(local_terminal_result(accepted,completed,json.loads(read(directory/'terminal.json')))
         if (config['execution_interface'].get('executor')=='local_execution:command'
             or config['execution_interface'].get('executor')=='cov_execution:experiment'
@@ -2496,6 +2589,8 @@ def record_observation(config, adapter, call_id, *, collected=None, operation_co
     if lifecycle_capabilities(adapter).collect:
         descriptors=_collect_descriptors(adapter,call_id) if collected is None else collected
         for descriptor in descriptors:
+            if accepted.get('debug_probe') is True and not _probe_log_original(descriptor.local_path,directory):
+                raise IntegrityError('Debug probes retain logs only; collected original is not stdout or stderr')
             inventory.entry();inventory.file(descriptor.size_bytes)
             name=Path(descriptor.name)
             if (name.is_absolute() or '..' in name.parts or not name.parts or name.as_posix()!=descriptor.name
@@ -2518,12 +2613,15 @@ def record_observation(config, adapter, call_id, *, collected=None, operation_co
     verify_observation(dict(value,public_result=dict(status=status,call_id=call_id),
         scientific_source=None,scientific_outputs=[]),lambda item:Path(item['path']),context=operation_context)
     from . import replay_check
-    replay_check.complete(config,adapter,call_id,value)
+    if accepted.get('debug_probe') is not True:
+        replay_check.complete(config,adapter,call_id,value)
     source,source_version=_source_projection(config,accepted)
     value['scientific_source']=retain(source) if source is not None else None
     if source_version is not None:value['source_code_version']=source_version
     value['public_result']=_run_view(adapter.public_result(result))
-    selected=scientific_outputs(config,value,adapter=adapter,include_logs=True,operation_context=operation_context)
+    if accepted.get('debug_probe') is True:_validate_probe_result(value['public_result'])
+    selected=scientific_outputs(config,value,adapter=adapter,include_logs=True,operation_context=operation_context,
+        accepted=accepted,completed=completed)
     value['scientific_outputs']=[dict(retain(proof(item.local_path,context=operation_context)),
         name=item.name,descriptor=item.model_dump(mode='json')) for item in selected]
     value['public_result'].update(_registered_candidate_view(accepted,result,
@@ -2551,14 +2649,15 @@ def dispatch_descriptor(config, payload, *, parent=None, new=False, change=None,
         command_options=command_options,_source_script=_source_script,client_facts=experiment_client.load_client_facts(config))
 
 
-def _dispatch_descriptor_operation(config,payload,*,client_facts,parent=None,new=False,change=None,mechanism=None,command_options=None,_source_script=None):
+def _dispatch_descriptor_operation(config,payload,*,client_facts,parent=None,new=False,change=None,mechanism=None,command_options=None,_source_script=None,code_directory=None,debug_probe=False):
     from .protocol import require_scope
     require_scope(config.get('scope'))
     from . import execution_authority, experiment_client, storage_policy as storage
     root=client_facts['root']
     with instance_owner.lease_for_configuration(config), storage.bind(root,config.get('storage_policy')):
         try:return _dispatch_descriptor(config,payload,parent=parent,new=new,change=change,mechanism=mechanism,
-            command_options=command_options,_source_script=_source_script,client_facts=client_facts)
+            command_options=command_options,_source_script=_source_script,code_directory=code_directory,
+            debug_probe=debug_probe,client_facts=client_facts)
         except execution_authority.AuthorityRequired as error:return error.feedback
         except LocalPreparationCleanupError:
             return dict(status='known_not_started',accepted=False,error='local_cleanup_failed',
@@ -2584,7 +2683,7 @@ def _admission_conflict(config, expected_calls):
         note='Execution admission did not accept this dispatch; no new call was submitted.')
 
 
-def _dispatch_descriptor(config, payload, *, client_facts, parent=None, new=False, change=None, mechanism=None, command_options=None,_source_script=None):
+def _dispatch_descriptor(config, payload, *, client_facts, parent=None, new=False, change=None, mechanism=None, command_options=None,_source_script=None,code_directory=None,debug_probe=False):
     from . import contracts as c, experiment_client
     records=Records(config)
     with ExitStack() as originals:
@@ -2596,7 +2695,8 @@ def _dispatch_descriptor(config, payload, *, client_facts, parent=None, new=Fals
         if instance is not None:
             from . import shared_input_views
             shared_input_views.dynamic_root(instance,c.workspace(instance,config['scope']['step']),'retained-experiments')
-        original=_original_dispatch_state(config,payload,parent=parent,new=new,change=change,command_options=command_options)
+        original=_original_dispatch_state(config,payload,parent=parent,new=new,change=change,command_options=command_options,
+            debug_probe_job=client_facts['job'] if debug_probe else None)
     if isinstance(original,dict):return original
     adapter,capabilities,expected_calls=original
     with ExitStack() as preparation:
@@ -2608,7 +2708,7 @@ def _dispatch_descriptor(config, payload, *, client_facts, parent=None, new=Fals
                 note='Managed execution records are busy; this dispatch did not prepare or accept a call.')
         prepared=_prepare_descriptor(config,payload,adapter,records,expected_calls,
             parent=parent,new=new,change=change,mechanism=mechanism,command_options=command_options,
-            _source_script=_source_script,client_facts=client_facts)
+            _source_script=_source_script,code_directory=code_directory,debug_probe=debug_probe,client_facts=client_facts)
     if isinstance(prepared,dict):return prepared
     with c.record_writer(records.root):
         if prepared is None:return _admission_conflict(config,expected_calls)
@@ -2616,14 +2716,16 @@ def _dispatch_descriptor(config, payload, *, client_facts, parent=None, new=Fals
         return _submit_descriptor(config,adapter,capabilities,descriptor,accepted)
 
 
-def _original_dispatch_state(config, payload, *, parent=None, new=False, change=None, command_options=None):
+def _original_dispatch_state(config, payload, *, parent=None, new=False, change=None, command_options=None,debug_probe_job=None):
     from .protocol import require_scope
     require_scope(config.get('scope'))
-    _require_new_execution(config)
+    _require_new_execution(config,debug_probe_job=debug_probe_job)
     repair=config.get('engineering_repair')
     if repair is not None and (parent!=repair['candidate_id'] or new or not change or Records(config).calls()):
         raise ValueError('Engineering repair allows one exact parent candidate call with a declared change')
     adapter = load(config)
+    if debug_probe_job is not None and not _supports_debug_probe(adapter):
+        raise UnsupportedExecution('The selected executor does not support --probe.')
     if command_options is not None and 'timeout_seconds' in command_options:
         timeout=command_options['timeout_seconds']
         if type(timeout) is not int or timeout<=0:
@@ -2660,18 +2762,26 @@ def _effect_free_preparation(adapter):
     return False
 
 
-def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, client_facts, parent=None, new=False, change=None, mechanism=None, command_options=None,_source_script=None):
+def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, client_facts, parent=None, new=False, change=None, mechanism=None, command_options=None,_source_script=None,code_directory=None,debug_probe=False):
     from . import code_versions, experiment_client, preparation_recovery, experiments as common, storage_policy as storage
+    if debug_probe:
+        command_options=_probe_options(parent=parent,new=new,change=change,mechanism=mechanism,
+            code_directory=code_directory,command_options=command_options)
+        if not _supports_debug_probe(adapter):
+            raise UnsupportedExecution('The selected executor does not support --probe.')
     instance=client_facts['root']
     if [path.name for path in records.calls()]!=expected_calls:return None
     logical=Path(_source_script or payload.local_path).absolute()
     selection=(experiment_client._observe_code_selection(config,logical,resolved=payload.local_path,
-        experiment_directory=(command_options or {}).get('experiment_directory'),facts=client_facts)
+        experiment_directory=(command_options or {}).get('experiment_directory'),code_directory=code_directory,
+        debug_probe=debug_probe,facts=client_facts)
         if instance is not None and config.get('scope',{}).get('role')=='W' else None)
+    if debug_probe and (selection is None or selection['selection']!='file'):
+        raise CallerError('--probe requires one new ordinary script inside current-W code/.')
     if (selection is not None and selection['selection']=='directory'
             and not experiment_client.supports_frozen_code_directory(config['execution_interface'])):
         raise UnsupportedExecution('Selected executor does not declare frozen code directory inputs; select a supported executor or a self-contained input.')
-    _require_new_execution(config)
+    _require_new_execution(config,debug_probe_job=client_facts['job'] if debug_probe else None)
     from .local_experiments import LocalExecution
     local_preparation=(type(adapter) is LocalExecution
         and config['execution_interface']['executor']=='local_execution:command')
@@ -2683,7 +2793,7 @@ def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, cl
         validate_payload(payload)
     preflight_review={}
     try:binding=records.preflight(expected_calls=expected_calls,mechanism=mechanism,review_facts=preflight_review,
-        defer_declaration=True)
+        defer_declaration=True,debug_probe=debug_probe)
     except (ReviewRequired,breadth.OpportunityRequired) as error:_raise_admission_refusal(error)
     except ConcurrentExecution:return None
     from . import worker_research
@@ -2746,7 +2856,8 @@ def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, cl
         metadata=dict(metadata)
         if 'execution_research_deadline' in metadata:
             raise IntegrityError('Adapters cannot supply host-owned research execution deadlines')
-        if 'timeout_seconds' in (command_options or {}) and metadata.get('timeout_seconds')!=command_options['timeout_seconds']:
+        if 'timeout_seconds' in (command_options or {}) and (metadata.get('timeout_seconds')!=command_options['timeout_seconds']
+                or debug_probe and type(metadata.get('timeout_seconds')) is not int):
             raise IntegrityError('Executor did not retain the exact requested execution timeout')
         if 'result_declaration' in (command_options or {}) and metadata.get('result_declaration')!=command_options['result_declaration']:
             raise IntegrityError('Executor did not retain the exact requested result declaration')
@@ -2785,8 +2896,14 @@ def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, cl
                     payload_schema_version=item.payload_schema_version,media_type=item.media_type,
                     content=item.content.decode('utf-8'),size_bytes=len(item.content)),
                     view=method(prepared,metadata) if callable(method) else None)
-        from . import replay_check
-        metadata['engineering_check'] = replay_check.acceptance(config, adapter)
+        if 'debug_probe' in metadata:
+            raise IntegrityError('Adapters cannot set the host-owned debug probe flag')
+        if debug_probe:
+            _validate_probe_result(metadata)
+            metadata['debug_probe'] = True
+        else:
+            from . import replay_check
+            metadata['engineering_check'] = replay_check.acceptance(config, adapter)
         if (metadata.get('code_version')!=code_version
                 or code_version is None and 'code_version' in metadata):
             raise IntegrityError('Adapters cannot change host-owned code versions')
@@ -3699,6 +3816,8 @@ def publish_registration(config, *, call_id, artifact, label=None, metric=None):
                 'Pass C001 or an exact call_id recorded in this task.',
                 error='call_outside_current_task')
         accepted = records.accepted(resolved_id)
+        if accepted.get('debug_probe') is True:
+            raise CallerError('Debug probes retain logs only; run a scientific experiment to register a candidate.')
         directory = records.directory(resolved_id)
         if generic_results.protocol(accepted['interface']) != LOCAL_RESULT_PROTOCOL:
             raise CallerError('Post-hoc candidate registration requires a local-result-v1 call.')
@@ -4416,6 +4535,8 @@ def _cli_parser(*,configuration=True):
     sub=parser.add_subparsers(dest='command',required=True)
     run=sub.add_parser('run');payload=run.add_mutually_exclusive_group(required=True)
     payload.add_argument('--script',type=Path,help='Script path relative to the task workspace, independently of --experiment-dir');payload.add_argument('--payload',type=Path)
+    run.add_argument('--probe',action='store_true',help='Diagnostic-only single-file container run, at most 15 seconds. Returns stdout/stderr without a mechanism or retained scientific artifacts')
+    run.add_argument('--code-dir',type=Path,help='Current-W: freeze only this code/<branch> subtree, including helpers. --script remains relative to the task workspace; independent of --experiment-dir')
     run.add_argument('--experiment-dir',type=Path,help='Current-W Local: independent experiments/<name> runtime directory, created if absent; script remains relative to the task workspace. Other executors use their declared invocation; directory code inputs do not enable this runtime option')
     choice=run.add_mutually_exclusive_group();choice.add_argument('--parent-plan');choice.add_argument('--new-plan',action='store_true')
     run.add_argument('--change-intent')
@@ -4708,6 +4829,8 @@ def main(argv=None):
             code=0
         elif args.command=='run':
             from . import experiment_client
+            if args.code_dir is not None and args.script is None:
+                raise CallerError('--code-dir requires --script selecting an entry inside that code/<branch> subtree.')
             client_facts=experiment_client.load_client_facts(config)
             mechanism=args.mechanism
             if args.research is not None:
@@ -4727,6 +4850,8 @@ def main(argv=None):
                     question=args.question,criterion=args.criterion,exploration=args.exploration,batch=True)
             result_declaration=_build_cli_result_declaration(registers=args.register,retains=args.retain,
                 metrics=args.metric,label=args.candidate_label,candidate_metric=args.candidate_metric)
+            if args.probe and args.script is None:
+                raise CallerError('--probe requires --script.')
             arguments=args.arguments[1:] if args.arguments[:1]==['--'] else args.arguments
             options=dict(arguments=arguments)
             if args.experiment_dir is not None:options['experiment_directory']=str(args.experiment_dir.absolute())
@@ -4745,7 +4870,8 @@ def main(argv=None):
                     if isinstance(error,(IntegrityError,common.IntegrityError)):raise
                     raise CallerError('The --parent-plan reference does not select a listed candidate; choose its exact candidate reference.') from error
             result=_dispatch_script(config,args.script or args.payload,parent=parent,new=args.new_plan,change=args.change_intent,mechanism=mechanism,
-                command_options=options if arguments or args.experiment_dir or args.timeout_seconds is not None or result_declaration is not None else None,client_facts=client_facts)
+                command_options=options if len(options)>1 or arguments else None,
+                code_directory=args.code_dir,debug_probe=args.probe,client_facts=client_facts)
             observation=None
             if isinstance(result.get('call_id'),str):
                 call_id=result['call_id'];records=Records(config)
@@ -4878,6 +5004,7 @@ def main(argv=None):
             code=2 if args.command=='reconcile' and result['status'] not in {'known_success','known_failed'} else 0
         current_candidate_refs={}
         terminal_status=(observed['status'] if observed is not None else execution_status(result.get('state',result.get('status'))))
+        if accepted is not None and accepted.get('debug_probe') is True:result['debug_probe']=True
         requested=(accepted.get('result_declaration') or {}).get('candidates', []) if accepted is not None else []
         if accepted is not None and (observed is not None or requested and terminal_status in {'known_success','known_failed'}):
             directory=Records(config).directory(accepted['call_id'])
@@ -5364,10 +5491,11 @@ def _code_version_binding(config, accepted, *, source=None):
         raise IntegrityError('Accepted code version differs from its original project') from error
     _validate_base_identity(project,accepted)
     if version['selection']=='directory':
-        valid=(logical==Path('project' if project is not None else 'code')
+        valid=((logical==Path('project') if project is not None else logical.parts[0]=='code')
             and experiment_client.supports_frozen_code_directory(config.get('execution_interface',{})))
     else:valid=logical.parts[0]=='code' and len(entry.parts)==1
-    if (not valid or accepted.get('source_script')!=str(c.workspace(root,config['scope']['step'])/logical/entry)
+    if (not valid or accepted.get('debug_probe') is True and version['selection']!='file'
+            or accepted.get('source_script')!=str(c.workspace(root,config['scope']['step'])/logical/entry)
             or any(key in accepted for key in ('entry','source_reference','source_input'))):
         raise IntegrityError('Accepted code version differs from its selected logical source')
     return root

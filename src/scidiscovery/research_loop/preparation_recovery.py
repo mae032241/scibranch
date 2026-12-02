@@ -350,7 +350,7 @@ def _accepted(directory, value, config, ref, context=None, *, historical=False, 
         _fail('Durable accepted original differs from its host snapshot binding')
     from . import breadth, worker_research
     if worker_research.enabled(config):
-        worker_research.check_binding(accepted.get('mechanism_binding'),value['scope'])
+        worker_research.accepted_binding(accepted,value['scope'])
     else:
         breadth.check_binding(config.get('breadth'), accepted.get('mechanism_binding'), value['scope'])
     parent = accepted.get('parent')

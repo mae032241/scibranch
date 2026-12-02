@@ -430,12 +430,23 @@ def project(state):
         omitted_count=max(0,len(rows)-len(shown)))
 
 
+def accepted_binding(accepted, scope):
+    """Validate the mechanism binding, or the exact diagnostic-only call kind."""
+    if 'debug_probe' not in accepted:
+        return check_binding(accepted.get('mechanism_binding'), scope)
+    if (accepted['debug_probe'] is not True or scope.get('role') != 'W'
+            or 'mechanism_binding' in accepted or 'result_declaration' in accepted):
+        raise ValueError('Invalid original W debug probe binding')
+    return None
+
+
 def call_fact(accepted,scope):
     """Extract one original investment from already loaded accepted metadata."""
     if (not isinstance(accepted,dict) or accepted.get('scope')!=scope
             or not isinstance(accepted.get('call_id'),str) or not accepted['call_id']):
         raise ValueError('Exact original W investment required')
-    binding=check_binding(accepted.get('mechanism_binding'),scope)
+    binding=accepted_binding(accepted,scope)
+    if binding is None:return None
     return dict(original_call_id=json.dumps(scope['job_ref'],sort_keys=True,separators=(',',':'))+':'+accepted['call_id'],
         mechanism_ref=binding['mechanism_ref'],predecessors=list(binding['research_binding'].get('predecessors',[])))
 
@@ -452,7 +463,7 @@ def _ancestry(ref,lineage):
 def investment(scope,calls,*,research_state=None):
     """A compact projection of exact admitted originals, never native tool traffic."""
     lineage={ref:list(row.get('predecessors',[])) for ref,row in (research_state or {}).get('mechanisms',{}).items()}
-    facts=[call_fact(accepted,scope) for accepted in calls]
+    facts=[fact for accepted in calls if (fact:=call_fact(accepted,scope)) is not None]
     for fact in facts:
         ref=fact['mechanism_ref'];lineage[ref]=sorted(set(lineage.get(ref,[]))|set(fact['predecessors']))
     originals={};counts={};direction=None;consecutive=0;predecessors=[]

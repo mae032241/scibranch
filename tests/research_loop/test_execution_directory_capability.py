@@ -6,23 +6,33 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import threading
+from types import SimpleNamespace
 
 import pytest
 
 from execution_fixtures import DifferentExternalIdentity, execution_registry
 from test_history_handoff import finish
 from test_native_execution_inputs import research_file
-from scidiscovery.operations.execution import ExecutionInterfaceRegistration
+from scidiscovery.operations.execution import ExecutionInterfaceRegistration, LocalFileDescriptor
 from scidiscovery.operations.runtime_plugins import RuntimePluginContribution, RuntimePluginFactory
 from scidiscovery.research_loop import (accepted_budget, budget, code_versions, contracts as c, controller,
-    execution, experiment_client, experiments as e, local_experiments, search)
+    delivery, execution, experiment_client, experiments as e, local_experiments, search, worker_execution_bridge as bridge,
+    worker_research)
 
 
 @pytest.fixture
 def directory_registry(monkeypatch, execution_registry):
-    state=dict(prepared=[],submitted=[],before_prepare=None)
+    state=dict(prepared=[],submitted=[],before_prepare=None,probe_metadata={},probe_result={},
+        probe_public={},probe_collection=False)
 
     class DirectoryExecution(DifferentExternalIdentity):
+        supports_debug_probe = True
+        supports_execution_timeout = True
+        def __init__(self,config):
+            super().__init__(config)
+            self.result_protocol=e.LOCAL_RESULT_PROTOCOL if config.get('probe_protocol') else None
+
         def capabilities(self):
             return ((experiment_client.frozen_code_directory_capability(),)
                 if self.config.get('directory_inputs',True) else ())
@@ -34,13 +44,63 @@ def directory_registry(monkeypatch, execution_registry):
             if state['before_prepare'] is not None:state['before_prepare'](payload)
             return payload
 
+        def validate_request(self, *, command_options=None, **options):
+            return dict(command_options or {})
+
+        def acceptance_metadata(self, payload, **options):
+            metadata = super().acceptance_metadata(payload, **options)
+            preflight = options['preflight']
+            if 'timeout_seconds' in preflight:
+                metadata['timeout_seconds'] = preflight['timeout_seconds']
+            if 'result_declaration' in preflight:
+                metadata['result_declaration'] = preflight['result_declaration']
+            metadata.update(state['probe_metadata'])
+            return metadata
+
         def submit(self,payload):
             state['submitted'].append(dict(prepared=payload.model_dump(mode='json'),
                 code_version=dict(self.accepted['code_version']),
                 entry=Path(payload.local_path).read_bytes(),
                 helper=Path(payload.local_path).with_name('helper.py').read_bytes()
                     if self.accepted['code_version']['selection']=='directory' else None))
-            return super().submit(payload)
+            if self.result_protocol!=e.LOCAL_RESULT_PROTOCOL:return super().submit(payload)
+            call=payload.name
+            directory=self.records.directory(call)
+            for stream in ('stdout','stderr'):
+                (directory/(stream+'.raw')).write_text('transient diagnostic\n' if stream=='stdout' else '')
+            remote=dict(call_id=call,scope=self.config['scope'],external_run_id='remote-'+call,
+                mechanism_binding=self.accepted.get('mechanism_binding'),status='known_success')
+            e.write(self.remote_path(call),remote)
+            proofs=[e.proof(directory/'accepted.json'),e.proof(self.remote_path(call)),
+                e.proof(directory/'stdout.raw'),e.proof(directory/'stderr.raw')]
+            science={}
+            if self.accepted.get('debug_probe') is not True:
+                artifact=self.artifact_path(call).with_name('model.py')
+                artifact.parent.mkdir(parents=True,exist_ok=True)
+                artifact.write_bytes(b'# synthetic selected candidate\n')
+                artifact.chmod(0o400)
+                original=e.proof(artifact)
+                proofs.append(original)
+                science=dict(outputs=[dict(original,name='model.py')],
+                    result=dict(status='available',metrics=[],outputs=[dict(path='artifacts/model.py')],
+                        candidates=[dict(artifact='artifacts/model.py')]))
+            self.records.publish(call,'completed.json',dict(call_id=call,scope=self.config['scope'],
+                mechanism_binding=self.accepted.get('mechanism_binding'),status='known_success',
+                note='Synthetic local result contract',proofs=proofs,**science,**state['probe_result']))
+            return 'remote-'+call,self.records.state(call)
+
+        def public_result(self,result):
+            return dict(super().public_result(result),**state['probe_public'])
+
+        def collect_original(self,call):
+            if self.result_protocol!=e.LOCAL_RESULT_PROTOCOL:
+                return super().collect_original(call)
+            paths=([self.remote_path(call)] if state['probe_collection'] else
+                [self.records.directory(call)/(stream+'.raw') for stream in ('stdout','stderr')])
+            if self.records.accepted(call).get('debug_probe') is not True:
+                paths.insert(0,self.artifact_path(call).with_name('model.py'))
+            return tuple(LocalFileDescriptor(name='output-'+str(index),local_path=str(path),
+                size_bytes=path.stat().st_size,media_type='text/plain') for index,path in enumerate(paths))
 
     def build(context):
         config=json.loads(context.config_bytes)
@@ -74,7 +134,7 @@ def _project(tmp_path):
     return dict(base_root=str(base),editable=['src'],scratch=['build'],outputs=['out'])
 
 
-def _case(tmp_path,*,project=False,directory_inputs=True):
+def _case(tmp_path,*,project=False,directory_inputs=True,worker_options=None,probe_protocol=False):
     public=tmp_path/'public';public.mkdir()
     objective=public/'objective.md';objective.write_text('Synthetic directory input contract only.')
     root=tmp_path/'instance'
@@ -97,7 +157,9 @@ def _case(tmp_path,*,project=False,directory_inputs=True):
         **(dict(budget_slice=anchor) if anchor is not None else dict(search_slice=search.accept(root,job)))))
     accepted_budget.accept_native(root,2,record,c.read(record/'native-intent.json'))
     work=c.workspace(root,2);config_path=work/'work/experiment-config.json'
-    config=e.configure(root,2,'directory_fixture:command',dict(directory_inputs=directory_inputs),config_path)
+    config=e.configure(root,2,'directory_fixture:command',dict(directory_inputs=directory_inputs,
+        **(dict(probe_protocol=True) if probe_protocol else {})),config_path,
+        worker_options=worker_options)
     research_file(config_path, 2)
     code=work/('project/src' if project else 'code');code.mkdir(parents=True,exist_ok=True)
     (code/'main.py').write_bytes(b'from helper import VALUE\nprint(VALUE)\n')
@@ -234,6 +296,231 @@ def test_directory_capability_preserves_code_boundary_and_local_runtime_semantic
     with pytest.raises(e.IntegrityError,match='exact ordinary path'):
         experiment_client._observe_code_selection(config,linked,resolved=linked,
             experiment_directory=None,facts=facts)
+
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize('inline',[False,True])
+def test_bridge_code_dir_freezes_only_selected_branch(tmp_path,monkeypatch,directory_registry,inline):
+    root,job,work,code,config,config_path=_case(tmp_path)
+    branch=code/'P';branch.mkdir()
+    (branch/'main.py').write_bytes(b'from helper import VALUE\nprint(VALUE)\n')
+    helper=b'VALUE = "selected branch"\n'
+    (branch/'helper.py').write_bytes(helper)
+    sibling=code/'Q';sibling.mkdir()
+    # A full code/ capture would reject this sibling's unsupported link.
+    (sibling/'unselected.py').symlink_to(code/'main.py')
+    original_scan=code_versions._scan
+    workspace_scans=[]
+
+    def selected_scan(code_root,*args,**kwargs):
+        if Path(code_root).is_relative_to(work):
+            workspace_scans.append(code_root)
+            assert code_root==branch
+        return original_scan(code_root,*args,**kwargs)
+
+    monkeypatch.setattr(code_versions,'_scan',selected_scan)
+    directory_registry['before_prepare']=lambda payload:(branch/'helper.py').write_bytes(b'VALUE = "changed draft"\n')
+    server=SimpleNamespace(config_path=config_path,client=c.read(config_path),configuration=config,
+        work=work,record=execution.record(root,2),stop=threading.Event(),environment={},
+        launch=lambda *args:pytest.fail('directory fixture launched a Local process'),
+        diagnostic_clean=lambda value,limit:value if limit is None else value[:limit])
+    selection=(['--code-dir=code/P','--script=code/P/main.py'] if inline else
+        ['--code-dir','code/P','--script','code/P/main.py'])
+    errors=[]
+    with e.diagnostic_reporter(errors.append,clean=server.diagnostic_clean):
+        response=bridge._execute(server,['run',*selection,'--new-plan','--research','work/research.json'])
+    diagnostic=(f'{type(errors[0]).__name__}: {errors[0]}' if errors else json.dumps(response,sort_keys=True))
+    assert response['code']==0 and response['result']['status']=='known_success',diagnostic
+    assert workspace_scans
+    call=response['result']['call_id'];accepted=e.Records(config).accepted(call)
+    version=accepted['code_version']
+    assert version['selection']=='directory' and version['logical_root']=='code/P' and version['entry']=='main.py'
+    assert accepted['source_script']==str(branch/'main.py')
+    assert directory_registry['submitted'][0]['helper']==helper
+    assert set(code_versions.verify(root,step=2,call_id=call,code_version=version))=={'main.py','helper.py'}
+    assert e._code_version_binding(config,accepted)==root
+    for logical in ('code/Q','work/P','code/P/../Q'):
+        changed=dict(accepted,code_version=dict(version,logical_root=logical))
+        with pytest.raises(e.IntegrityError):e._code_version_binding(config,changed)
+    code_versions.cleanup_export(root,step=2,call_id=call)
+    e.verify_scientific_inputs(accepted,config=config)
+    assert not Path(accepted['prepared']['local_path']).exists()
+
+
+@pytest.mark.process_e2e
+def test_code_dir_rejects_invalid_scopes_before_preparation(tmp_path,directory_registry):
+    root,job,work,code,config,config_path=_case(tmp_path)
+    branch=code/'P';branch.mkdir()
+    (branch/'main.py').write_bytes(b'print("P")\n')
+    alias=code/'alias';alias.symlink_to(branch,target_is_directory=True)
+    facts=experiment_client.load_client_facts(config)
+    for selected in (code,work/'work',code/'missing',alias):
+        with pytest.raises(e.CallerError):
+            experiment_client._observe_code_selection(config,branch/'main.py',resolved=branch/'main.py',
+                experiment_directory=None,code_directory=selected,facts=facts)
+    with pytest.raises(e.CallerError,match='containing --script'):
+        e.dispatch(config,code/'main.py',new=True,code_directory=branch)
+    unsupported=dict(config,execution_interface=dict(config['execution_interface'],public_capabilities=[]))
+    with pytest.raises(e.UnsupportedExecution,match='required by --code-dir'):
+        experiment_client._observe_code_selection(unsupported,branch/'main.py',resolved=branch/'main.py',
+            experiment_directory=None,code_directory=branch,facts=facts)
+    local=dict(config,execution_interface=dict(config['execution_interface'],executor='local_execution:command'))
+    selected=experiment_client._observe_code_selection(local,branch/'main.py',resolved=branch/'main.py',
+        experiment_directory=work/'experiments/runtime',code_directory=branch,facts=facts)
+    assert selected==dict(code_root=branch,entry='main.py',selection='directory',logical_root='code/P')
+    project_path=tmp_path/'project-case';project_path.mkdir()
+    _,_,_,project_code,project_config,_=_case(project_path,project=True)
+    with pytest.raises(e.CallerError,match='does not support project scopes'):
+        experiment_client.code_selection(project_config,project_code/'main.py',code_directory=project_code)
+    assert directory_registry['prepared']==[] and e.Records(config).calls()==[]
+
+
+@pytest.mark.process_e2e
+def test_short_probe_freezes_one_file_and_does_not_admit_a_research_mechanism(
+        tmp_path, capsys, directory_registry):
+    worker_options={}
+    root, _, work, code, config, config_path = _case(tmp_path,probe_protocol=True,worker_options=worker_options)
+    assert worker_options['debug_probe'] is True
+    probe = code/'check.py'
+    probe.write_text('print("transient diagnostic")\n')
+    ordinary = ['--config', str(config_path), 'run', '--probe', '--script', str(probe)]
+    for extra in (['--timeout-seconds', '16'], ['--mechanism', 'w002.P'],
+            ['--register', 'artifacts/model.py'], ['--code-dir', str(code)]):
+        assert e.main([*ordinary, *extra]) == 2
+        assert json.loads(capsys.readouterr().out)['status'] == 'caller_error'
+    assert e.Records(config).calls() == []
+    assert bridge._arguments(['run','--probe','--script','code/check.py'], work, config) == [
+        'run','--probe','--script',str(probe)]
+    assert e.main(ordinary) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt['debug_probe'] is True
+    records = e.Records(config)
+    call = receipt['call_id']
+    accepted = records.accepted(call)
+    assert accepted['debug_probe'] is True and accepted['timeout_seconds'] == 15
+    assert 'mechanism_binding' not in accepted and 'result_declaration' not in accepted
+    assert accepted['code_version']['selection'] == 'file'
+    assert set(code_versions.verify(root, step=2, call_id=call,
+        code_version=accepted['code_version'])) == {'check.py'}
+    assert directory_registry['submitted'][0]['helper'] is None
+    assert worker_research.investment(config['scope'], [accepted])['total_calls'] == 0
+    with pytest.raises(e.CallerError, match='Debug probes retain logs only'):
+        e.publish_registration(config, call_id=call, artifact='artifacts/model.py')
+    assert e.main(['--config',str(config_path),'query','--call-id',call]) == 0
+    queried = json.loads(capsys.readouterr().out)
+    assert queried['call_id'] == call and queried['debug_probe'] is True
+    assert len(directory_registry['submitted']) == 1
+
+
+@pytest.mark.parametrize('options',[
+    dict(parent='candidate'),dict(new=True),dict(change='changed'),dict(mechanism='w002.P'),
+    dict(code_directory=Path('/code/P')),dict(command_options={'experiment_directory':'run'}),
+    dict(command_options={'result_declaration':{}}),
+    *[dict(command_options={'timeout_seconds':timeout}) for timeout in (True,False,0,-1,16,1.0,'1')],
+])
+def test_shared_probe_preparation_rejects_invalid_options_before_any_facts(options):
+    # No records, task facts or adapter are available: these are caller errors
+    # at the shared preparation entrance, before any effect can be reached.
+    with pytest.raises(e.CallerError,match='--probe'):
+        e._prepare_descriptor({},None,None,None,[],client_facts={},debug_probe=True,**options)
+
+
+@pytest.mark.parametrize('change',[
+    dict(purpose='delivery_correction'),
+    dict(author_correction={'reason':'correction'}),dict(correction_request={'reason':'correction'}),
+    dict(engineering_repair={'candidate_id':'x'}),dict(project={}),
+])
+def test_probe_eligibility_excludes_corrections_and_project_work(change):
+    config=dict(worker_research_enabled=True)
+    job=dict(role='W')
+    assert e._probe_eligible(config,job,{})
+    assert not e._probe_eligible(config,dict(job,**change),{})
+    assert not e._probe_eligible(dict(config,host_execution_authority={}),job,{})
+    assert not e._probe_eligible(config,job,dict(output_repair={'reason':'repair'}))
+
+
+@pytest.mark.process_e2e
+def test_probe_refuses_local_before_preparation(tmp_path,monkeypatch,directory_registry):
+    _,job,_,code,config,_=_case(tmp_path)
+    monkeypatch.setattr(e,'load',lambda config:object.__new__(local_experiments.LocalExecution))
+    with pytest.raises(e.UnsupportedExecution,match='does not support --probe'):
+        e._original_dispatch_state(config,None,debug_probe_job=job)
+    assert directory_registry['prepared']==[] and e.Records(config).calls()==[]
+
+
+@pytest.mark.process_e2e
+def test_probe_refuses_delivery_correction_at_exact_active_admission(tmp_path,directory_registry):
+    _,job,_,_,config,_=_case(tmp_path,probe_protocol=True)
+    correction=dict(job,evidence_return=dict(kind='delivery_correction',step=1,corrections_used=1))
+    correction.pop('purpose',None)
+    with pytest.raises(e.UnsupportedExecution,match='ordinary active W research task'):
+        e._original_dispatch_state(config,None,debug_probe_job=correction)
+    assert directory_registry['prepared']==[] and e.Records(config).calls()==[]
+
+
+@pytest.mark.process_e2e
+def test_scoped_candidate_delivery_materializes_verified_code_after_export_cleanup(
+        tmp_path,capsys,directory_registry):
+    root,_,work,code,config,config_path=_case(tmp_path,probe_protocol=True)
+    branch=code/'P';branch.mkdir()
+    entry=b'from helper import VALUE\nprint(VALUE)\n'
+    helper=b'VALUE = "selected candidate branch"\n'
+    (branch/'main.py').write_bytes(entry)
+    (branch/'helper.py').write_bytes(helper)
+    sibling=code/'Q';sibling.mkdir()
+    (sibling/'unselected.py').symlink_to(code/'main.py')
+    assert e.main(['--config',str(config_path),'run','--code-dir',str(branch),
+        '--script',str(branch/'main.py'),'--new-plan','--research',
+        str(work/'work/research.json'),'--register','artifacts/model.py'])==0
+    result=json.loads(capsys.readouterr().out)
+    assert result['registration']['status']=='complete'
+    assert len(result['candidate_ids'])==1
+    call=result['call_id']
+    accepted=e.Records(config).accepted(call)
+    directory=e.Records(config).directory(call)
+    observation=json.loads(e.read(directory/'execution-observation.json'))
+    assert e.verify_observation(observation,lambda item:Path(item['path']),
+        interface=config['execution_interface'])=='known_success'
+    assert observation['source_code_version']==accepted['code_version']
+    assert accepted['code_version']['logical_root']=='code/P'
+    assert accepted['result_declaration']['candidates']==[dict(artifact='artifacts/model.py')]
+    exported=Path(accepted['prepared']['local_path'])
+    code_versions.cleanup_export(root,step=2,call_id=call)
+    assert not exported.exists()
+    (branch/'main.py').write_bytes(b'print("later draft")\n')
+    (branch/'helper.py').write_bytes(b'VALUE = "later sibling"\n')
+    selected=delivery._selected_code(root,observation,materialize=True)
+    assert selected['call_id']==call and selected['code_version']==accepted['code_version']
+    materialized=Path(selected['source']['path'])
+    assert materialized.read_bytes()==entry
+    assert materialized.with_name('helper.py').read_bytes()==helper
+    assert set(code_versions.verify(root,step=2,call_id=call,
+        code_version=selected['code_version']))=={'main.py','helper.py'}
+    assert len(directory_registry['submitted'])==1
+    code_versions.cleanup_export(root,step=2,call_id=call)
+
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize('surface',['probe_metadata','probe_result','probe_public','probe_collection','probe_timeout',
+    'probe_engineering_check'])
+def test_probe_rejects_adapter_scientific_outputs(tmp_path,capsys,directory_registry,surface):
+    _,_,_,code,config,config_path=_case(tmp_path,probe_protocol=True)
+    if surface=='probe_collection':directory_registry[surface]=True
+    elif surface=='probe_timeout':directory_registry['probe_metadata']=dict(timeout_seconds=15.0)
+    elif surface=='probe_engineering_check':
+        directory_registry['probe_metadata']=dict(engineering_check={'version':1})
+    elif surface=='probe_metadata':
+        directory_registry[surface]=dict(result_declaration={'outputs':['artifacts/model.py']})
+    elif surface=='probe_public':directory_registry[surface]=dict(candidate_ids=['fake-candidate'])
+    else:
+        directory_registry[surface]=dict(result=dict(status='available',metrics=[],
+            outputs=[dict(path='artifacts/model.py')],candidates=[dict(artifact='artifacts/model.py')]))
+    assert e.main(['--config',str(config_path),'run','--probe','--script',str(code/'main.py')])!=0
+    result=json.loads(capsys.readouterr().out)
+    assert result['status']=='integrity_error'
+    assert 'candidate_ids' not in result
+    for call in e.Records(config).calls():
+        assert not (call/'execution-observation.json').exists()
 
 
 def test_pure_result_parser_reuses_decoded_value_and_exact_retained_names(monkeypatch):

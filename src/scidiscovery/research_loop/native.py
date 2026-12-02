@@ -391,6 +391,10 @@ def _execution_request_binding(job, intent, interface, command, launcher, tool, 
             for row in ((job.get('search') or {}).get('breadth') or {}).get('mechanisms',[])]
     if job.get('role')=='W':
         from scidiscovery.operations.execution import LOCAL_RESULT_PROTOCOL
+        from . import experiment_client, worker_research
+        ordinary_research_worker=(budget_notice.ordinary_worker(job,intent,author=author,final_return=final_return)
+            and worker_research.applicable(job)
+            and not job.get('author_correction') and not job.get('correction_request'))
         if (allow_early_receipt and budget_notice.ordinary_worker(job,intent,author=author,final_return=final_return)
                 and interface['capabilities'].get('query') is True
                 and (tool is not None or launcher is not None or command==['exp'])):
@@ -415,8 +419,18 @@ def _execution_request_binding(job, intent, interface, command, launcher, tool, 
             facts.append('Each call runs in its own scratch directory outside /app.')
         elif container.get('cwd')=='per_call_scratch':
             facts.append('Each call runs in its own container scratch directory.')
-        if container.get('code')=='complete_host_frozen_code_directory':
+        if (container.get('code')=='complete_host_frozen_code_directory' and job.get('project') is None
+                and experiment_client.supports_frozen_code_directory(interface)):
             facts.append('The complete frozen code/ directory, including sibling files, is available.')
+            if job.get('native_subagents') is True and launcher is not None and ordinary_research_worker:
+                facts.append('Subagents can use `work/.task-bin/exp run --code-dir code/<route> '
+                    '--script code/<route>/entry.py --mechanism <ref>` directly from the task root. '
+                    'This freezes only their subtree and queues the container run.')
+        if (interface.get('worker_debug_probe') is True and 'worker_run_max_seconds' in interface
+                and launcher is not None and job.get('project') is None and ordinary_research_worker):
+            probe_seconds=min(15,interface['worker_run_max_seconds'])
+            facts.append('For temporary debugging use `exp run --probe --script code/check.py` '
+                f'for one file and stdout/stderr, up to {probe_seconds:g} seconds.')
         optional=container.get('optional_result')
         if (isinstance(optional,dict) and optional.get('path')=='artifacts/result.json'
                 and optional.get('protocol')==interface['result_protocol']==LOCAL_RESULT_PROTOCOL):
@@ -1486,6 +1500,8 @@ def run_native(root: Path, step: int, attempt=0):
         interface=experiment_config['execution_interface']
         if 'max_seconds' in worker_options:
             interface=dict(interface,worker_run_max_seconds=worker_options['max_seconds'])
+        if worker_options.get('debug_probe') is True:
+            interface=dict(interface,worker_debug_probe=True)
         if 'default_timeout_seconds' in worker_options:
             interface=dict(interface,worker_run_default_timeout_seconds=worker_options['default_timeout_seconds'])
         from . import experiment_client

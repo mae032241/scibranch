@@ -180,10 +180,11 @@ def test_real_prepared_default_worker_subagents_contract_fits_existing_wire_budg
     for rule in (
         'explore 2-3 materially different routes in parallel',
         'disjoint code/<route>/ and work/<route>/ subdirectories',
-        'subagents must not edit shared files, put large outputs in code/, or invoke exp/registration commands',
-        'wait for active subagents to finish before calling exp run (it snapshots all of code/)',
-        'running timing- or memory-sensitive checks serially',
-        'own all exp calls, mechanism declarations and candidate registrations yourself',
+        'Keep shared files unchanged and large outputs out of code/',
+        'let each subagent submit its own branch with --code-dir and report exact call IDs',
+        'Otherwise keep exp calls with you and wait for concurrent code edits to stop',
+        'Keep timing and memory checks serial',
+        'Own candidate registration and selection yourself',
         'For a large or complex piece of independent evidence, you may ask E instead.',
     ):
         assert rule in real_prompt,rule

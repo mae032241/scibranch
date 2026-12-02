@@ -1004,9 +1004,14 @@ def test_execution_binding_exposes_supported_run_timeout_only_to_worker():
 
 def _task_container_managed(step):
     from scidiscovery.operations.execution import LOCAL_RESULT_PROTOCOL
+    from scidiscovery.research_loop import experiment_client
     from scidiscovery.research_loop.local_experiments import RESULT_SCHEMA
     managed=_managed(step)
     managed['execution_interface']['result_protocol']=LOCAL_RESULT_PROTOCOL
+    item=experiment_client.frozen_code_directory_capability()
+    managed['execution_interface']['public_capabilities'].append(dict(key=item.key,kind=item.kind,schema_id=item.schema_id,
+        payload_schema_version=item.payload_schema_version,media_type=item.media_type,
+        public_summary=dict(item.public_summary),size_bytes=len(item.content)))
     managed['execution_interface']['public_capabilities'].append(dict(key='task_container',kind='execution',
         schema_id='scidiscovery.task-container.v1',payload_schema_version=1,media_type='application/json',
         public_summary=dict(cwd='per_call_scratch_outside_app',code='complete_host_frozen_code_directory',
@@ -1042,7 +1047,76 @@ def test_worker_task_container_facts_follow_delivered_execution_binding(backend_
             'Keep whole files out of stdout. For inspection, print only relevant symbols, line numbers or short excerpts.')
         assert binding==native._execution_request_binding(job,intent,managed['execution_interface'],
             managed['managed_command'],managed['managed_launcher'],managed['managed_tool'])
+        assert '--code-dir' not in binding['task_container'] and '--probe' not in binding['task_container']
     assert PRIVATE_HOST not in prompt
+
+
+@pytest.mark.parametrize('subagents,probe,frozen_code,scope,timeout,expected',[
+    (True,True,True,None,60,(True,True,True)),
+    (False,True,True,None,60,(True,False,True)),
+    (None,True,True,None,60,(True,False,True)),
+    (True,False,True,None,60,(True,True,False)),
+    (True,None,True,None,60,(True,True,False)),
+    (True,True,False,None,60,(False,False,True)),
+    (True,True,True,None,None,(True,True,False)),
+    (True,True,True,'project',60,(False,False,False)),
+    (True,True,True,'correction',60,(True,False,False)),
+    (True,True,True,'author_correction',60,(True,False,False)),
+    (True,True,True,'correction_request',60,(True,False,False)),
+    (True,True,True,'work_repair',60,(True,False,False)),
+    (True,True,True,'no_launcher',60,(True,False,False)),
+    (True,True,True,'no_container',7,(False,False,True)),
+])
+def test_container_code_and_hints_follow_exact_independent_gates(subagents,probe,frozen_code,scope,timeout,expected):
+    from scidiscovery.research_loop import native
+    job=_worker(5,**({'correction':True} if scope=='correction' else {}))
+    intent={};managed=_task_container_managed(5);interface=managed['execution_interface']
+    if subagents is not None:job['native_subagents']=subagents
+    if probe is not None:interface['worker_debug_probe']=probe
+    if timeout is not None:interface['worker_run_max_seconds']=timeout
+    if not frozen_code:interface['public_capabilities'].pop(-2)
+    if scope in {'project','author_correction','correction_request'}:job[scope]={'version':1}
+    elif scope=='work_repair':intent[scope]=dict(code='retained_gap')
+    elif scope=='no_launcher':managed['managed_launcher']=None
+    elif scope=='no_container':interface['public_capabilities'].pop()
+    binding=native._execution_request_binding(job,intent,interface,
+        managed['managed_command'],managed['managed_launcher'],managed['managed_tool'])
+    text=binding.get('task_container','')
+    assert ('The complete frozen code/ directory, including sibling files, is available.' in text) is expected[0]
+    assert ('--code-dir code/<route>' in text) is expected[1]
+    assert ('--probe --script code/check.py' in text) is expected[2]
+    if expected[2]:assert f'up to {min(15,timeout)} seconds' in text
+    assert PRIVATE_HOST not in text
+
+
+def test_container_code_fact_validates_the_frozen_code_capability():
+    from scidiscovery.research_loop import experiments,native
+    managed=_task_container_managed(5)
+    managed['execution_interface']['public_capabilities'][-2]['size_bytes']+=1
+    with pytest.raises(experiments.IntegrityError,match='Frozen code directory capability'):
+        native._execution_request_binding(_worker(5),{},managed['execution_interface'],
+            managed['managed_command'],managed['managed_launcher'],managed['managed_tool'])
+
+
+def test_supported_subtree_and_probe_guidance_follow_execution_delivery():
+    from scidiscovery.research_loop import native,turn_input
+    job=_worker(5,native_subagents=True)
+    managed=_task_container_managed(5)
+    managed['execution_interface'].update(worker_debug_probe=True,worker_run_max_seconds=60)
+    binding=native._execution_request_binding(job,{},managed['execution_interface'],
+        managed['managed_command'],managed['managed_launcher'],managed['managed_tool'])
+    prompt,_,_=native.render_scientific_request(job,{}, {},backend_name='codex',instruction_transport='prompt',**managed)
+    delivered,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
+    assert delivered==binding and '--probe --script code/check.py' in prompt and '--code-dir code/<route>' in prompt
+    retained,_,_=native.render_scientific_request(job,{},dict(context_mode='same_session',session=dict(thread_id='original')),
+        backend_name='codex',instruction_transport='prompt',resume_session_accepted=True,requester_job=job,
+        execution_binding_unchanged=True,**managed)
+    assert '--probe --script code/check.py' not in retained and '--code-dir code/<route>' not in retained
+    without_probe=dict(managed['execution_interface'],worker_debug_probe=False)
+    previous=native._execution_request_binding(job,{},without_probe,
+        managed['managed_command'],managed['managed_launcher'],managed['managed_tool'])
+    assert turn_input.digest(binding)!=turn_input.digest(previous)
+    assert PRIVATE_HOST not in prompt and PRIVATE_HOST not in retained
 
 
 @pytest.mark.parametrize('case',['absent','other_capability','future_version','malformed_summary',
@@ -1101,6 +1175,7 @@ def test_worker_container_file_export_hint_requires_matching_local_result_protoc
         managed['managed_launcher'],managed['managed_tool'])
     assert binding['task_container']==('Each call runs in its own scratch directory outside /app. '
         'The complete frozen code/ directory, including sibling files, is available.')
+    assert '--code-dir' not in binding['task_container'] and '--probe' not in binding['task_container']
 
 
 def _unresolved_facts(step):

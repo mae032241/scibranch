@@ -296,11 +296,10 @@ def role_contract(job, *, review_phase=None):
             return ('Subagents are enabled: use them for small extractions/scripts or to explore 2-3 materially '
                 'different routes in parallel when a primary-metric gap or open relative target remains within '
                 'budget. Give each route a distinct method family and disjoint code/<route>/ and work/<route>/ '
-                'subdirectories; subagents must not edit shared files, put large outputs in code/, or invoke '
-                'exp/registration commands. Have them return entry scripts and check criteria to you; wait for '
-                'active subagents to finish before calling exp run (it snapshots all of code/) or running '
-                'timing- or memory-sensitive checks serially, relay observed results back as needed, and own '
-                'all exp calls, mechanism declarations and candidate registrations yourself. ' + evidence)
+                'subdirectories. Keep shared files unchanged and large outputs out of code/. Where Execution offers '
+                'scoped runs, let each subagent submit its own branch with --code-dir and report exact call IDs. '
+                'Otherwise keep exp calls with you and wait for concurrent code edits to stop before submission. '
+                'Keep timing and memory checks serial. Own candidate registration and selection yourself. ' + evidence)
         if job.get('native_subagents') is False:
             return 'Subagents are disabled: do small tasks yourself. '+evidence
         return 'Use subagents only where your backend supports and permits them; otherwise do small tasks yourself. '+evidence
