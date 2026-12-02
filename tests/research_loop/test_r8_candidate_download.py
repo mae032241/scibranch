@@ -48,6 +48,8 @@ def saved_candidate(tmp_path):
         scientific = dict(summary='Mechanical saved display fixture.',
             scientific_result='No scientific effectiveness is asserted.', limitations=['Fixture only'])
         if role == 'A':
+            # This saved final recommendation has frozen closeout authority.
+            job['purpose'] = 'closeout'
             scientific.update(next_action='deliver', candidate_recommendation=candidate_id,
                 route_reason='Display the exact declared candidate original.')
         seal = dict(materials=materials if step == 5 else [])

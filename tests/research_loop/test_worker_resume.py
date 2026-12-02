@@ -1027,25 +1027,20 @@ def test_accepted_continuation_rechecks_task_and_schema_before_actual_popen(tmp_
         return start(root,step,attempt)
     monkeypatch.setattr(runtime,'start',drift)
     for check in range(2):
-        if tamper=='task':
+        if tamper=='task' or check==0:
             error=RuntimeError;reason='Original native execution is unknown; preserved without replay'
         else:
-            # The first call collects the caught pre-Popen refusal. A repeated
-            # exact recovery source checks the still-missing schema before
+            # Exact recovery checks the still-missing sealed schema before
             # reusing its accepted successor; neither path submits again.
-            error=ValueError;reason=('Terminal scientific output is unverified or changed' if check==0
-                else 'Expected an original regular file')
+            error=ValueError;reason='Expected an original regular file'
         with pytest.raises(error,match='^'+reason+'$'):
             continuation.start(root,1,after_interrupt=True,expected_attempt=0,
                 native_intent_ref=c.record_ref(first/'native-intent.json'))
         current=wait_runner(root)
-        if tamper=='task':
-            assert not (current/'native-outcome.json').exists()
-        else:
-            refusal=c.read(current/'native-outcome.json')
-            assert refusal['native_started'] is False and refusal['returncode'] is None
-            assert refusal['stop_reason']=='native_error_unknown' and refusal['terminal_observed'] is False
-            assert refusal['cleanup'] is None and not (first/'science-result.schema.json').exists()
+        # Sealed task members are checked before native outcome collection.
+        assert not (current/'native-outcome.json').exists()
+        if tamper=='schema_missing':
+            assert not (first/'science-result.schema.json').exists()
         head=accepted_budget.read(root)
         assert head['dispatch_count']==2 and head['continuation_count']==0
         assert {key:head['usage'][key] for key in tokens}==tokens and budget.used_steps(root)==1

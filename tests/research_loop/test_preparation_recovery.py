@@ -16,7 +16,7 @@ from test_nonlocal_execution_observation import case, run, research, research_pa
 from test_history_handoff import finish
 from test_native_execution_inputs import chain, late_call as original_late_call, _approve, _resume, _reviewed_execution
 from scidiscovery.operations.execution import LocalFileDescriptor
-from scidiscovery.research_loop import (budget, cli, contracts as c, execution,
+from scidiscovery.research_loop import (accepted_budget, budget, cli, contracts as c, execution,
     execution_resume, experiments as e, fork_sources, instance_archive as archive,
     preparation_recovery as recovery, qualification as q)
 
@@ -341,7 +341,7 @@ def test_unbound_cleanup_preserves_foreign_executor_originals_without_adapter_ef
     monkeypatch.setattr(DifferentExternalIdentity, 'prepare', no_adapter_effect)
     monkeypatch.setattr(DifferentExternalIdentity, 'submit', no_adapter_effect)
     source = (snapshot / 'source.py').read_bytes()
-    blocker, = [row for row in fork_sources._parent_state(root)
+    blocker, = [row for row in fork_sources._parent_state(root, head=accepted_budget.read(root))
         if row['code'] == 'unknown_managed_preparation' and row['path'] == snapshot.relative_to(root).as_posix()]
     assert f'--step 2 --snapshot-token {snapshot.name.removeprefix(".prepared-")}' in blocker['reason']
     assert 'execution-preparation-maintain --help' in blocker['reason']
@@ -426,7 +426,7 @@ def test_partial_discard_retains_unknown_and_captures_pending_without_replay(tmp
     before = (root / ref['path']).read_bytes()
     assert execution_resume.capture_pending(root, job) == ref
     assert (root / ref['path']).read_bytes() == before
-    blockers = fork_sources._parent_state(root)
+    blockers = fork_sources._parent_state(root, head=accepted_budget.read(root))
     assert any('preparation' in row['code'] for row in blockers)
     with monkeypatch.context() as patch:
         patch.setattr(c, 'write', no_native)
@@ -437,7 +437,7 @@ def test_partial_discard_retains_unknown_and_captures_pending_without_replay(tmp
     from scidiscovery.research_loop import execution_recovery
     assert execution_recovery.pending(root) and not execution_recovery.pending(root, live_only=True)
     with pytest.raises(archive.files.ArchiveError, match='Retained original host preparation'):
-        archive._quiescent(root)
+        archive._quiescent(root, head=accepted_budget.read(root))
 
 
 @pytest.mark.process_e2e
@@ -637,7 +637,7 @@ def test_published_history_survives_device_remount_without_granting_live_mainten
     retained, = recovery.retained_preparations(root, records)
     assert retained['resolved'] is True and retained['status'] == 'published'
     # Publication history does not settle an unknown external submission.
-    blockers = fork_sources._parent_state(root)
+    blockers = fork_sources._parent_state(root, head=accepted_budget.read(root))
     assert any(item['code'] == 'unknown_managed_effect' for item in blockers)
     assert not any(item['code'] == 'unknown_managed_preparation' for item in blockers)
     for action in ('inspect', 'publish-accepted', 'discard-partial'):

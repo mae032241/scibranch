@@ -462,15 +462,21 @@ def test_interrupt_bridge_skips_future_operation_deadline_and_preserves_unknown(
     directory.mkdir(parents=True)
     private = root / 'private'
     ledger_file = submission_ledger.ledger_path(root)
+    client = dict(step=1, attempt=target['expected_attempt'])
     configuration = dict(record_dir=str(private / 'records'),
+        native_attempt=dict(number=client['attempt']),
         scope=dict(step=1, role='H', handoff_protocol=protocol.CURRENT))
+    c.write(root / f"host-runtime/experiment-control/001/interfaces/{client['attempt']:03d}.json",
+        configuration)
     config_path = work / 'work/experiment-config.json'
-    c.write(config_path, dict(step=1, attempt=0))
-    seeded = SimpleNamespace(directory=directory, root=root, ledger_path=ledger_file, configuration=configuration)
+    c.write(config_path, client)
+    seeded = SimpleNamespace(directory=directory, root=root, ledger_path=ledger_file,
+        client=client, configuration=configuration)
     raw, seeded_row = seed_bridge(seeded, known=False, arguments=['research-declare'])
     marker = record / 'fixture-blocked-operation'
     monkeypatch.setattr(experiment_client, 'resolve', lambda *args: configuration)
-    monkeypatch.setattr(experiment_client, 'root_for_configuration', lambda *args: root)
+    monkeypatch.setattr(experiment_client, 'root_for_configuration',
+        lambda _configuration, *, allow_standalone=False: root)
     monkeypatch.setattr(experiments, 'load', lambda *args, **kwargs: None)
     monkeypatch.setattr(bridge, '_configuration', lambda server: server.configuration)
     # The resolver already produced this exact original above. Isolate that
@@ -509,7 +515,13 @@ def test_interrupt_bridge_skips_future_operation_deadline_and_preserves_unknown(
             run()
     assert time.monotonic() - entered < 8
     assert c.read(record / 'bridge-outcome.json')['cleanup'] == cleanup
-    assert json.loads((directory / 'response.json').read_bytes())['result']['status'] == 'unknown'
+    response = json.loads((directory / 'response.json').read_bytes())
+    diagnostic_path = private / 'bridge-diagnostics/latest-error.json'
+    if response['result']['status'] != 'unknown':
+        bridge_diagnostic = c.read(diagnostic_path) if diagnostic_path.exists() else {}
+        assert response['result']['status'] == 'unknown', (
+            f"bridge error={bridge_diagnostic.get('error')!r}, "
+            f"note={bridge_diagnostic.get('note')!r}")
     after_row = submission_ledger.SubmissionLedger(ledger_file).get(1, 'S001')
     assert after_row == seeded_row
     assert after_row['request_json'].encode('utf-8') == raw

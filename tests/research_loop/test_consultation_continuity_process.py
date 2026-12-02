@@ -43,7 +43,7 @@ else:
     metadata=pathlib.Path(fixture['metadata'])
     receipt=json.loads(metadata.read_text())
     receipt.update(session_id=fixture['thread'],transcript_path=fixture['transcript'],
-        acknowledged=1,compactions=fixture['compactions'],reported_calls=1,
+        acknowledged=1,root_observed=True,compactions=fixture['compactions'],reported_calls=1,
         calls=dict(completed=1,failed=0,cancelled=0),tokens=fixture['tokens'])
     metadata.write_text(json.dumps(receipt))
     turn=dict(id=fixture['turn'],items=[],status='inProgress')
@@ -292,7 +292,8 @@ def test_consultation_successor_resumes_only_requester_with_current_workspace(tm
         assert observation['session_binding']==dict(session,workspace=str(work))
         terminal=backend.event(result['events'][-1])
         assert terminal['native_terminal'] is True
-        assert backend.terminal_usage(terminal,result['meter'])==delta
+        assert backend.terminal_usage(terminal,result['meter']) is None
+        assert backend.terminal_usage(dict(terminal,post_exit=True),result['meter'])==delta
         # Polling the same acknowledged receipt cannot re-add historical W/A
         # costs or the already consumed context windows.
         assert backend.poll_observation(result['meter'])['tokens']==delta

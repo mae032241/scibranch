@@ -273,7 +273,7 @@ def test_actual_backend_fake_rpc_enables_worker_only_and_resumes_main_thread_wit
     assert 'features.multi_agent=true' in result['launch']['argv']
     assert result['requests'][2]['params']['threadId']==session['thread_id']
     assert result['observation']['tokens']==tokens
-    assert result['observation']['usage_scope']=='native_main_thread'
+    assert result['observation']['usage_scope']=='native_session_reported'
     assert result['observation']['subagent_usage_coverage']=='unknown'
     identity=worker.identity(result['meter'],session['thread_id'])
     assert identity['participant_scope']=='unsupported' and worker.complete_authorship is False
