@@ -364,7 +364,7 @@ def _resolve_short_handle(identity, mapping):
     return hits[0] if len(hits) == 1 else None
 
 
-def resolve_reference(root, job, identity, *, source=None, source_facts=None, version=2, exact_only=False):
+def resolve_reference(root, job, identity, *, source=None, source_facts=None, version=2, exact_only=False, resolution_evidence=None):
     if type(version) is not int or version not in (1,2):
         raise ValueError('Unsupported candidate reference version')
     if identity is not None and not isinstance(identity,str):
@@ -384,11 +384,15 @@ def resolve_reference(root, job, identity, *, source=None, source_facts=None, ve
             hits=(matches or exact) if version==1 else (exact or matches)
             if len(hits)>1:raise UnresolvedCandidateReference('Candidate reference is ambiguous')
             if not hits:raise ValueError('Candidate reference is outside this frozen scientific task')
-            value=hits[0]['observation']['id']
+            row=hits[0]
+            value=row['observation']['id']
+            if resolution_evidence is not None:resolution_evidence.setdefault('candidate_rows',{})[value]=row
             return original_id(source.origin_identity,value) if source is not None and source.inherited else value
         from . import accepted_prefix
-        value=accepted_prefix.candidate(root,accepted_prefix.for_job(job),identity,
-            allow_short=allow_short,short_first=version==1)['observation']['id']
+        row=accepted_prefix.candidate(root,accepted_prefix.for_job(job),identity,
+            allow_short=allow_short,short_first=version==1)
+        value=row['observation']['id']
+        if resolution_evidence is not None:resolution_evidence.setdefault('candidate_rows',{})[value]=row
         return original_id(source.origin_identity,value) if source is not None and source.inherited else value
     if exact_only:
         if ((source_facts is not None and 'candidate_rows' in source_facts)
@@ -461,13 +465,19 @@ def resolve_reference(root, job, identity, *, source=None, source_facts=None, ve
     return identity
 
 
-def control_payload(job, payload, *, root=None, source=None, inventory=None, source_facts=None, version=2):
-    """Resolve only structured author choices; preserve the original return bytes."""
+def control_payload(job, payload, *, root=None, source=None, inventory=None, source_facts=None, version=2, resolution_evidence=None):
+    """Resolve structured choices; optional row evidence keeps integrity failures strict."""
     if type(version) is not int or version not in (1,2):
         raise ValueError('Unsupported candidate reference version')
     def resolve(identity):
-        try:return resolve_reference(root,job,identity,source=source,source_facts=source_facts,version=version)
-        except ValueError:return identity  # Unused scientific advice cannot veto its original.
+        try:return resolve_reference(root,job,identity,source=source,source_facts=source_facts,version=version,
+            resolution_evidence=resolution_evidence)
+        except ValueError as error:
+            if (resolution_evidence is not None and not isinstance(error,UnresolvedCandidateReference)
+                    and str(error) not in {'Candidate reference is outside this frozen scientific task',
+                        'Use the listed scientific candidate reference','Candidate reference is ambiguous',
+                        'Stopped candidate reference is ambiguous'}):raise
+            return identity  # Unused scientific advice cannot veto its original.
     value=copy.deepcopy(payload)
     if job['role']=='W' and 'candidate_nominations' in value:
         from . import candidate_nominations

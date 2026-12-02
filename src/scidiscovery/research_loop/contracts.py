@@ -538,7 +538,7 @@ def response_instructions(job):
     elif job['role']=='A':
         fields.pop('implementation_reuse')
     if job['role']=='A' and job.get('purpose')!='worker_consultation':
-        fields['delivery_selection']=('To deliver, give candidate_recommendation as one exact existing candidate ID string and your rationale, and state any gaps in '
+        fields['delivery_selection']=('To deliver, put only one exact existing candidate ID or listed reference in candidate_recommendation; put rationale in route_reason, and state any gaps in '
             'outputs or receipts; a delivery with stated gaps is acceptable.')
         if job.get('purpose')=='closeout':
             fields['closeout_response']=('This is the final step: choose one of the action options. No new work or audit is possible.'
@@ -576,7 +576,7 @@ def response_instructions(job):
                 +' then an ASCII letter (for example '+prefix+'m1 or '+prefix+'control_test).')
     scoped=delivery_review.binding(job)
     if scoped is not None and scoped['kind']=='delivery_review':
-        fields['delivery_selection']=('deliver accepts one exact existing candidate: give candidate_recommendation as its ID string and your rationale. '
+        fields['delivery_selection']=('deliver accepts one exact existing candidate: put only its ID or listed reference in candidate_recommendation and rationale in route_reason. '
             'Only deliver authorises that exact candidate. '
             'finish declines every candidate: give no recommendation and state the limits truthfully. '
             'For pure confirmation unlikely to change candidate selection, delivery or a key conclusion, record the limitation and decide. '
@@ -598,7 +598,7 @@ def response_instructions(job):
         if delivery_review.rework_reason(job) is not None:
             fields['delivery_selection']=('This review permits only deliver or finish: the frozen rework window '
                 'or research-return ceiling is reached. deliver accepts one exact existing candidate with '
-                'candidate_recommendation and rationale; finish declines every candidate with no recommendation. '
+                'only its ID or listed reference in candidate_recommendation and rationale in route_reason; finish declines every candidate with no recommendation. '
                 'Decide from retained originals and state unmet criteria and limitations truthfully.')
     elif scoped is not None:
         fields.pop('breadth_response',None)
@@ -3459,7 +3459,67 @@ def _current_candidate_payload(root, job, authored, *, inventory):
                 and _candidate_reference_version(seal) is None and isinstance(search_delta,dict) else None)
             return _sealed_control(job,authored,seal,json.loads(data),root=root,
                 source=owner,source_facts=facts,snapshot=snapshot)
-    return candidate_refs.control_payload(job,authored,root=root,inventory=inventory)
+        # Prepared publications retain their accepted interpretation, including
+        # newer seals. Admission rules apply only before the first publication.
+        return candidate_refs.control_payload(job,authored,root=root,inventory=inventory)
+    return _admitted_candidate_payload(root,job,authored,inventory=inventory)
+
+
+def _require_delivery_candidate(job, payload, *, rows, invalid):
+    """Validate produced candidate facts without reopening accepted originals."""
+    from . import candidate_refs
+    identity=payload.get('candidate_recommendation')
+    try:stopped=candidate_refs.stopped_reference(job,identity)
+    except ValueError as error:
+        if str(error)!='Stopped candidate reference is ambiguous':raise
+        stopped=None;invalid=True
+    if not invalid and isinstance(identity,str) and (identity in rows or stopped is not None):
+        return
+    from .output_repair import OutputRepairRequired
+    raise OutputRepairRequired('candidate_recommendation_invalid',
+        'Set candidate_recommendation to only one exact existing candidate ID or full listed reference. '
+        'Unknown or ambiguous references cannot authorize delivery. Put rationale in route_reason and '
+        'evidence, paths or SHA256 in scientific_result; do not append prose to the reference. '
+        'Keep the same task and retained originals; no new work, rerun or resubmit.')
+
+
+def _admitted_candidate_payload(root, job, authored, *, inventory=None):
+    """Resolve current choices once; validate only an authority-bearing A delivery."""
+    import errno
+    from . import accepted_prefix, candidate_refs
+    options=response_options(job)
+    authority=(job['role']=='A' and not job.get('formal_review') and not options['advisory_assessment']
+        and authored.get('next_action')=='deliver'
+        and (options['final_only'] and options['final_delivery'] or options['delivery_review'] is not None))
+    if not authority:
+        return candidate_refs.control_payload(job,authored,root=root,inventory=inventory)
+    evidence={};invalid=False;payload=authored
+    try:
+        payload=candidate_refs.control_payload(job,authored,root=root,inventory=inventory,
+            resolution_evidence=evidence)
+        identity=payload.get('candidate_recommendation')
+        rows=evidence.setdefault('candidate_rows',{})
+        # Frozen public mappings and implementation aliases can resolve without
+        # a retained row read. Prove that exact resolved object at one point.
+        if (isinstance(identity,str) and identity!=authored.get('candidate_recommendation') and identity not in rows
+                and candidate_refs.stopped_reference(job,identity) is None):
+            row=accepted_prefix.candidate(root,accepted_prefix.for_job(job),identity,allow_short=False)
+            rows[row['observation']['id']]=row
+    except FileNotFoundError:
+        invalid=True
+    except UnicodeEncodeError:
+        invalid=True
+    except ValueError as error:
+        if (not isinstance(error,candidate_refs.UnresolvedCandidateReference)
+                and str(error) not in {'Candidate reference is outside this frozen scientific task',
+                    'Stopped candidate reference is ambiguous'}):raise
+        invalid=True
+    except OSError as error:
+        if error.errno!=errno.ENAMETOOLONG:raise
+        invalid=True
+    rows=evidence.get('candidate_rows',{})
+    _require_delivery_candidate(job,payload,rows=rows,invalid=invalid)
+    return payload
 
 
 def _sealed_control(job, original, seal, saved, *, root=None, source=None, source_facts=None, snapshot=None):

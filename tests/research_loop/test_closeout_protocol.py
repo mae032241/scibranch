@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from scidiscovery.research_loop import budget, candidate_audit, cli, contracts as c, controller, delivery
+from scidiscovery.research_loop import accepted_budget, budget, candidate_audit, cli, contracts as c, controller, delivery, execution
 from test_delivery import FAKE_HARNESS, descriptor, delivery_policy
 from test_history_handoff import finish
 
@@ -23,25 +23,42 @@ assert job['role']=='A'
 manifest=json.loads(pathlib.Path(os.environ['THIN_HWA_JOB_MANIFEST']).read_text())
 index=manifest['step']-FIRST_STEP
 item=SCENARIO[index]
-with (work/'work/launches').open('a') as f:f.write('resume\n' if 'resume' in args else 'exec\n')
-thread='11111111-2222-4333-8444-555555555555'
+transport_resume='resume' in args
+fresh_repair=(not transport_resume and item.get('repair_candidate')
+ and (work/'work/launches').is_file() and 'Read work/repair-source-output.json' in prompt)
+repairing=bool(item.get('repair_candidate') and (transport_resume or fresh_repair))
+with (work/'work/launches').open('a') as f:f.write('resume\n' if transport_resume else 'exec\n')
+thread='11111111-2222-4333-8444-555555555556' if fresh_repair else '11111111-2222-4333-8444-555555555555'
 print(json.dumps(dict(type='thread.started',thread_id=thread)),flush=True)
 home=pathlib.Path(os.environ['THIN_HWA_NATIVE_HOME'])
-if item.get('crash') and 'resume' not in args:
+if (item.get('crash') or item.get('repair_candidate')) and not transport_resume and not fresh_repair:
  p=home/'sessions/rollout.jsonl';p.parent.mkdir(parents=True,exist_ok=True)
  p.write_text(json.dumps(dict(type='session_meta',payload=dict(id=thread,cwd=str(work))))+'\n')
  (work/'work/checkpoint').write_text('retained original task')
- print(json.dumps(dict(type='turn.completed',usage=dict(input_tokens=7,cached_input_tokens=2,output_tokens=3))),flush=True)
- sys.exit(7)
-if 'resume' in args:
+ if item.get('crash'):
+  print(json.dumps(dict(type='turn.completed',usage=dict(input_tokens=7,cached_input_tokens=2,output_tokens=3))),flush=True)
+  sys.exit(7)
+if transport_resume:
  assert thread in args and (work/'work/checkpoint').read_text()=='retained original task'
-if item.get('candidate') is not None and 'closeout' in job and 'catalogue' in job['closeout']['sources']:
+if repairing:
+ assert 'Fix only the JSON or layout problem diagnosed below' in prompt
+ assert 'candidate_recommendation_invalid' in prompt
+ assert (work/'work/checkpoint').read_text()=='retained original task'
+ if fresh_repair:
+  assert (work/'work/science-resume.json').is_file()
+  retained=json.loads((work/'work/repair-source-output.json').read_text())
+  assert retained['candidate_recommendation']==item['candidate']
+ assert not (root/'native-evidence'/work.name/'result-identity.json').exists()
+ assert not (root/'host-delivery/binding.json').exists() and not (root/'runs/submitted.json').exists()
+ (work/'work/candidate-repair-prompt').write_text(prompt)
+candidate=item.get('repair_candidate') if repairing else item.get('candidate')
+if candidate is not None and 'closeout' in job and 'catalogue' in job['closeout']['sources']:
  catalogue=json.loads((work/job['closeout']['sources']['catalogue']).read_text())
- assert any(r['candidate_id']==item['candidate'] for r in catalogue['items'])
+ assert any(r['candidate_id']==item.get('repair_candidate',candidate) for r in catalogue['items'])
 payload=dict(summary='A bounded choice',scientific_result='Exact public evidence; target performance remains unknown.',
  limitations=item.get('limitations',['Transport fixture; target performance unasserted']),implementation_selection=None,search_review=None,
  progress_assessment=None,decision_request=None,portfolio_review=None,
- next_action=item['action'],candidate_recommendation=item.get('candidate'),route_reason='Scientific selection within original authorization')
+ next_action=item['action'],candidate_recommendation=candidate,route_reason='Scientific selection within original authorization')
 if isinstance(payload.get('candidate_recommendation'),str):payload['selection_explanation']=dict(criteria='Compare the declared public fixture evidence and retain its stated limitations.',criteria_change=dict(status='unchanged',prior_criteria=None,changes=None,evidence=None,accepted_tradeoffs=None))
 pathlib.Path(args[args.index('--output-last-message')+1]).write_text(json.dumps(payload))
 if item.get('pause'):(root/'pause.request').touch()
@@ -92,6 +109,53 @@ def command(root, action='closeout', *extra):
         text=True,capture_output=True,timeout=60,env=env)
     assert result.returncode in (0,2),result.stdout+result.stderr
     return json.loads(result.stdout)
+
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize('entry,decoration',[
+    ('run', ', registered by W002; SHA256 '+ 'a'*64),
+    ('closeout', ', retained at inputs/parents/002/artifacts/train.py; SHA256 '+ 'b'*64),
+])
+def test_decorated_delivery_candidate_repairs_same_original_before_adapter_effect(tmp_path,entry,decoration):
+    malformed='run-1'+decoration
+    root=scene(tmp_path,[dict(action='deliver',candidate=malformed,repair_candidate='run-1')])
+    result=command(root,entry)
+    if result['status']!='delivery_confirmed':
+        stderr=execution.record(root,3)/'native.stderr'
+        pytest.fail(f"{result['status']} / {result.get('reason')}\n"
+            + (stderr.read_text()[-1000:] if stderr.exists() else ''))
+    record=execution.origin(root,3);attempts=execution.records(root,3)
+    assert len(attempts)==2
+    original=c.read(record/'native-intent.json');repair=c.read(attempts[1]/'native-intent.json')
+    request=repair['output_repair']
+    assert request['code']=='candidate_recommendation_invalid' and request['source_attempt']==0
+    assert request['raw_ref']==c.file_ref(record/'science-output.json')
+    assert request['outcome_ref']==c.record_ref(record/'native-outcome.json')
+    assert repair['root_intent_ref']==c.record_ref(record/'native-intent.json')
+    assert repair['task_ref']==original['task_ref'] and repair['native_profile']==original['native_profile']
+    assert 'work_repair' not in repair and not (attempts[1]/'native-execution-permissions.json').exists()
+    assert c.read(record/'science-output.json')['candidate_recommendation']==malformed
+    assert c.read(attempts[1]/'science-output.json')['candidate_recommendation']=='run-1'
+    meter=dict(input_tokens=7,cached_input_tokens=2,output_tokens=3)
+    for attempt in attempts:
+        assert c.read(attempt/'usage.json')==meter
+        assert accepted_budget.native_attempt(root,3,attempt)['meter']==meter
+    launches=(c.workspace(root,3)/'work/launches').read_text().splitlines()
+    if repair.get('context_mode')=='new_context':
+        assert launches==['exec','exec'] and repair.get('session') is None
+        assert (c.workspace(root,3)/'work/repair-source-output.json').is_file()
+    else:
+        assert launches==['exec','resume']
+    assert (c.workspace(root,3)/'work/candidate-repair-prompt').is_file()
+    actions=budget.closeout_state(root)['actions']
+    assert [row['intent']['action_kind'] for row in actions]==['submit','confirm']
+    assert all(row['intent']['binding']['candidate_id']=='run-1' for row in actions)
+    originals={path:path.read_bytes() for path in (record/'science-output.json',record/'usage.json',
+        record/'native-intent.json',attempts[1]/'science-output.json')}
+    assert command(root,entry)['status']=='delivery_confirmed'
+    assert all(path.read_bytes()==raw for path,raw in originals.items())
+    assert budget.closeout_state(root)['actions']==actions
+    assert not (root/'jobs/004.json').exists()
 
 
 @pytest.mark.process_e2e

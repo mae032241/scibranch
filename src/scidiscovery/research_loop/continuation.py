@@ -2400,10 +2400,9 @@ def output_request(root, step, record, *, inventory, source_attempt=None, verify
             if inventory is not None and inventory.record==record:
                 science=inventory.payload
             else:
-                from . import candidate_refs
                 options=c.response_options(job,author_closeout=author_closeout)
                 science=c.science_payload(raw,job['role'],job.get('handoff_protocol',1),'selection' in job,**options)
-                science=candidate_refs.control_payload(job,science,root=root,inventory=inventory)
+                science=c._admitted_candidate_payload(root,job,science,inventory=inventory)
             from . import formal_review
             formal_review.validate_choice(root,job,science,inventory=inventory)
             from . import semantic

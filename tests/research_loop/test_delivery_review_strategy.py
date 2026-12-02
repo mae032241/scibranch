@@ -507,6 +507,66 @@ def test_new_final_finish_with_visible_candidate_repairs_before_publication(tmp_
     assert not budget.closeout_state(root)['actions']
 
 
+@pytest.mark.process_e2e
+@pytest.mark.parametrize('decoration',[
+    ', registered by W002; SHA256 '+ 'a'*64,
+    ', retained at inputs/parents/002/artifacts/train.py; SHA256 '+ 'b'*64,
+])
+def test_delivery_review_rejects_decorated_existing_candidate_before_seal(tmp_path,monkeypatch,decoration):
+    from test_closeout_protocol import scene
+    from scidiscovery.research_loop import execution
+    root=scene(tmp_path,[])
+    job=review(root);record=execution.origin(root,3)
+    recommendation='run-1'+decoration
+    recommended=copy.deepcopy(accepted_budget.read(root)['search']['a_recommended'])
+    consumed=native.usage(root)['observed_tokens']
+    monkeypatch.setattr(delivery,'prepare_binding',lambda *args,**kwargs:pytest.fail('Unsealed A must not bind delivery'))
+    monkeypatch.setattr(delivery,'invoke',lambda *args,**kwargs:pytest.fail('Unsealed A has no adapter effect'))
+    with pytest.raises(OutputRepairRequired) as error:
+        publish(root,job,action='deliver',candidate=recommendation)
+    assert error.value.request()['code']=='candidate_recommendation_invalid'
+    assert c.read(record/'science-output.json')['candidate_recommendation']==recommendation
+    retained={path:path.read_bytes() for path in (root/'jobs/003.json',record/'science-output.json',
+        record/'native-intent.json',record/'usage.json',record/'native-outcome.json')}
+    with pytest.raises(OutputRepairRequired) as repeated:
+        c.seal_result(root,3)
+    assert repeated.value.request()['code']=='candidate_recommendation_invalid'
+    assert all(path.read_bytes()==raw for path,raw in retained.items())
+    assert not (record/'result-identity.json').exists() and not (record/'result.json').exists()
+    assert accepted_budget.read(root)['prefix']['cutoff']==2
+    assert accepted_budget.read(root)['search']['a_recommended']==recommended
+    assert accepted_budget.native_attempt(root,3,record)['meter']==dict(input_tokens=7,cached_input_tokens=2,output_tokens=3)
+    assert native.usage(root)['observed_tokens']==consumed+10
+    assert not budget.closeout_state(root)['actions']
+    assert not (root/'host-delivery/binding.json').exists() and not (root/'runs/submitted.json').exists()
+    assert not (root/'jobs/004.json').exists()
+
+
+@pytest.mark.process_e2e
+def test_delivery_review_corrupt_short_candidate_index_is_hard_integrity_failure(tmp_path,monkeypatch):
+    from test_closeout_protocol import scene
+    from scidiscovery.research_loop import execution
+    root=scene(tmp_path,[])
+    job=review(root);record=execution.origin(root,3)
+    prefix=job['history']['prefix']
+    version=root/accepted_prefix.MEMBERS/accepted_prefix._view_key(prefix)/'candidate-short-alias-version.json'
+    c.write(version,dict(version=999))
+    recommended=copy.deepcopy(accepted_budget.read(root)['search']['a_recommended'])
+    monkeypatch.setattr(delivery,'prepare_binding',lambda *args,**kwargs:pytest.fail('Corrupt index must not bind delivery'))
+    monkeypatch.setattr(delivery,'invoke',lambda *args,**kwargs:pytest.fail('Corrupt index has no adapter effect'))
+    with pytest.raises(ValueError,match='^Candidate short reference index version changed$') as error:
+        publish(root,job,action='deliver',candidate='C001')
+    assert not isinstance(error.value,OutputRepairRequired)
+    assert c.read(version)==dict(version=999)
+    assert not (record/'result-identity.json').exists() and not (record/'result.json').exists()
+    assert not (record/'continuations').exists()
+    assert accepted_budget.read(root)['prefix']['cutoff']==2
+    assert accepted_budget.read(root)['search']['a_recommended']==recommended
+    assert not budget.closeout_state(root)['actions']
+    assert not (root/'host-delivery/binding.json').exists() and not (root/'runs/submitted.json').exists()
+    assert not (root/'jobs/004.json').exists()
+
+
 def test_one_gap_requires_request_and_final_reassessment_has_no_second_correction(tmp_path):
     invalid=current_instance(tmp_path/'missing-request');chain(invalid)
     with pytest.raises(OutputRepairRequired,match='decision_request'):
