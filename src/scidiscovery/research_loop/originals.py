@@ -281,7 +281,7 @@ def inherited_source_from_head(root, step, *, head):
         return source if source.inherited else None
     if type(step) is not int or step < 1:
         raise ValueError('Exact positive logical step required')
-    current = head.current_job
+    current = head.get('current_job')
     if (current is not None and current['step'] == step) or head.row(f'job/{step:03d}') is not None:
         return None
     manifest = _manifest(root)

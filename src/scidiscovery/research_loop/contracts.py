@@ -147,7 +147,7 @@ def task_seal(root, step):
 def read_accepted_task(root, step, *, head,
         members=('job', 'science_task', 'result_schema')):
     """Acquire only the requested sealed members from one accepted observation."""
-    current = head.current_job
+    current = head.get('current_job')
     row = current if current is not None and current['step'] == step else head.row(f'job/{step:03d}')
     seal = None if row is None else row.get('task_seal')
     paths = task_paths(Path(root), step)
