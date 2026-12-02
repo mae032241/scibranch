@@ -76,7 +76,7 @@ def test_crash_after_job_publication_cannot_reedit_or_reapply(root, monkeypatch)
     # Publication becomes binding at acceptance. Interrupt only the following
     # guidance update so the next writer must settle that accepted original.
     with monkeypatch.context() as patch:
-        patch.setattr(guidance, 'apply_job', interrupted_application)
+        patch.setattr(guidance, 'write_application', interrupted_application)
         with pytest.raises(RuntimeError, match='crash'):
             contracts.build_job(root, 1, 'H', [])
     assert contracts.read(root / 'host-control/guidance' / f'{row["guidance_id"]}.json')['status'] == 'pending'
@@ -102,15 +102,15 @@ def test_pending_edit_and_application_are_serialized(root, monkeypatch):
             finished.set()
 
     thread = threading.Thread(target=edit_pending)
-    original_application = guidance.apply_job
-    def apply_while_edit_waits(root_, job, *, current):
+    original_application = guidance.write_application
+    def apply_while_edit_waits(root_, updates):
         if thread.ident is None:
             thread.start()
             assert entered.wait(2)
             assert not finished.wait(.05)
-        return original_application(root_, job, current=current)
+        return original_application(root_, updates)
 
-    monkeypatch.setattr(guidance, 'apply_job', apply_while_edit_waits)
+    monkeypatch.setattr(guidance, 'write_application', apply_while_edit_waits)
     contracts.build_job(root, 1, 'H', [])
     thread.join(3)
     assert finished.is_set()
