@@ -1,5 +1,6 @@
 """Unlimited global ceilings retain finite task and operation boundaries."""
 import copy
+from types import SimpleNamespace
 
 import pytest
 
@@ -152,7 +153,9 @@ def test_unlimited_globals_preserve_unknown_usage_and_closeout_step_checks(monke
     monkeypatch.setattr(native, 'usage', lambda *args: meter)
     assert controller._launch_limit(None, {}) is None
     settings = dict(delivery_policy=dict(closeout_a=dict(max_observed_tokens=100, max_seconds=20)))
-    monkeypatch.setattr(updates, 'current', lambda *args: settings)
+    head = SimpleNamespace(base=settings)
+    monkeypatch.setattr(accepted_budget, 'read', lambda root: head)
+    monkeypatch.setattr(updates, 'current_policy', lambda root, *, base, head: base)
     monkeypatch.setattr(budget, 'closeout_floor', lambda *args, **kwargs: dict(seconds=5, steps=1))
     monkeypatch.setattr(budget, 'effective_max_steps', lambda *args: 8)
     monkeypatch.setattr(budget, 'used_steps', lambda *args: 0)

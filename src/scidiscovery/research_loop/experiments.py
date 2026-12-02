@@ -2651,6 +2651,15 @@ def _local_metadata(adapter,descriptor,**options):
         raise CallerError(str(error)) from error
 
 
+def _effect_free_preparation(adapter):
+    """Use the declaration that governs this adapter's actual prepare method."""
+    for owner in type(adapter).__mro__:
+        members = vars(owner)
+        if 'prepare' in members or 'prepare_has_external_effects' in members:
+            return members.get('prepare_has_external_effects') is False
+    return False
+
+
 def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, client_facts, parent=None, new=False, change=None, mechanism=None, command_options=None,_source_script=None):
     from . import code_versions, experiment_client, preparation_recovery, experiments as common, storage_policy as storage
     instance=client_facts['root']
@@ -2666,7 +2675,7 @@ def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, cl
     from .local_experiments import LocalExecution
     local_preparation=(type(adapter) is LocalExecution
         and config['execution_interface']['executor']=='local_execution:command')
-    local_prepare_only=local_preparation or getattr(adapter,'prepare_has_external_effects',None) is False
+    local_prepare_only=local_preparation or _effect_free_preparation(adapter)
     preflight=adapter.validate_request(parent=parent,new=new,change=change,command_options=command_options,
         frozen_code=selection is not None,project=(client_facts.get('job') or {}).get('project'))
     validate_payload=getattr(adapter,'validate_payload',None)

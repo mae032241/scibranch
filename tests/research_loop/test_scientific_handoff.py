@@ -348,7 +348,7 @@ def test_sealed_ordinary_task_reads_its_frozen_shape_without_rewriting_originals
     assert c.validate(work)==c.read(c.host_record(work)/'result.json')
     assert before=={path:path.read_bytes() for path in paths}
     task['role']='E';c.write(task_path,task)
-    with pytest.raises(ValueError,match='input binding'):
+    with pytest.raises(ValueError,match='Accepted scientific task seal changed'):
         c.validate(work)
 
 
@@ -369,7 +369,9 @@ def test_old_task_launch_gates_leave_configuration_ledger_and_intent_unchanged(t
     monkeypatch.setattr(runtime,'_spawn',lambda *a,**kw:starts.append((a,kw)))
     launch={'execute_native':native.execute_native,'run_native':native.run_native,
         'runtime_start':runtime.start,'runtime_run':runtime._run,'continuation':continuation.validate_task}[entry]
-    with pytest.raises(ValueError,match='Unsupported frozen scientific task view version'):
+    diagnostic = ('Accepted scientific task seal changed' if entry in {'execute_native', 'run_native'}
+        else 'Unsupported frozen scientific task view version')
+    with pytest.raises(ValueError,match=diagnostic):
         launch(root,200)
     assert starts==[] and not (root/'native-evidence/200/native-intent.json').exists()
     assert before=={path:path.read_bytes() for path in paths}

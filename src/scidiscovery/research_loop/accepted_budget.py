@@ -809,6 +809,7 @@ def accept_job_from_facts(root, step, job, *, facts, guidance_current, seal=None
             raise ValueError('Another accepted scientific job remains open')
     if seal is None:
         raise ValueError('New scientific task requires its completed task seal')
+    guidance_updates = user_guidance.application_updates(job, current=guidance_current)
     accept_ref = dict(path=str(Path(state['logical_root'])/'control-ledger'/f'{state["seq"]+1:06d}.json'))
     row = dict(step=step, role=job['role'], job_ref=reference, status='prepared',
         task_seal=copy.deepcopy(seal), job_accept_ref=accept_ref,
@@ -820,7 +821,7 @@ def accept_job_from_facts(root, step, job, *, facts, guidance_current, seal=None
         updates=dict(current_job=row, prepared_count=state['prepared_count']+1,
             max_local_step=max(state['max_local_step'], step)),
         index_updates={f'job/{step:03d}': dict(previous_seq=state['seq'], previous=prior, current=row)})
-    user_guidance.apply_job(root, job, current=guidance_current)
+    user_guidance.write_application(root, guidance_updates)
     return state
 
 

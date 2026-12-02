@@ -6,6 +6,7 @@ requalified because a FINAL cursor retains a longer accepted prefix.
 from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -93,7 +94,8 @@ def test_final_cursor_keeps_exact_source_identity_and_sequence(tmp_path, monkeyp
     else:
         path = root / 'jobs/002.json'
         c.write(path, dict(c.read(path), final_only=True))
-    with _no_old_verification(monkeypatch), pytest.raises(ValueError, match='Final resume'):
+    diagnostic = 'Accepted scientific task seal changed' if change == 'final_source' else 'Final resume'
+    with _no_old_verification(monkeypatch), pytest.raises(ValueError, match=diagnostic):
         budget.begin_closeout(root, 2, 3, 'fixture_final', final_only=True, resume_cursor=bad)
     assert budget.closeout_state(root)['begin'] is None
 
@@ -206,9 +208,11 @@ def _final_without_launch(root, monkeypatch):
 
 
 def test_existing_final_job_reuses_assignment_without_source_discovery(tmp_path, monkeypatch):
-    root = tmp_path/'instance'
-    job = dict(step=3, role='A', final_only=True, history=dict(retained='exact original'))
-    c.write(root/'jobs/003.json', job)
+    root, cursor = _prefix(tmp_path, 2)
+    begin = budget.begin_closeout(root, 2, 3, 'fixture_final', final_only=True, resume_cursor=cursor)
+    job = c.build_job(root, 3, 'A', [2], instruction='Retain the exact final assignment.',
+        final_report=dict(source_cutoff=2, stopped_original=None))
+    original_job = (root/'jobs/003.json').read_bytes()
     _final_without_launch(root, monkeypatch)
     def forbidden(*args, **kwargs):
         raise AssertionError('Existing FINAL rebuilt its accepted sources')
@@ -216,7 +220,8 @@ def test_existing_final_job_reuses_assignment_without_source_discovery(tmp_path,
     monkeypatch.setattr(originals, 'source_sequence', forbidden)
     monkeypatch.setattr(fork_runtime, 'source_job', forbidden)
     monkeypatch.setattr(configuration_updates, 'bind_new_job', forbidden)
-    assert controller._run_final(root, dict(first_step=3, source_cutoff=2)) == job
+    assert controller._run_final(root, begin) == c.job_record(job)
+    assert (root/'jobs/003.json').read_bytes() == original_job
 
 
 @pytest.mark.parametrize('saved_cursor,stopped_original', [(True, False), (False, False), (False, True)])
@@ -269,7 +274,7 @@ def test_final_cursor_keeps_inherited_delivery_original_refs(tmp_path, monkeypat
     monkeypatch.setattr(configuration_updates, 'bind_new_job', lambda root, step: 0)
     monkeypatch.setattr(configuration_updates, 'for_new_job', lambda root, step:
         dict(delivery_policy=dict(adapter='original-fixture-adapter')))
-    monkeypatch.setattr(accepted_budget, 'read', lambda root: {})
+    monkeypatch.setattr(accepted_budget, 'read', lambda root: SimpleNamespace(row=lambda key: None))
     monkeypatch.setattr(accepted_budget, 'search_row', lambda root, key, **kwargs:
         dict(role='H' if key.endswith('/1') else 'W'))
     def forbidden(*args, **kwargs):

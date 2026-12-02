@@ -59,7 +59,7 @@ def test_protocol_entry_produces_base_job_and_selected_policy_once(tmp_path, mon
     assert settings_calls == [None]
     assert paths.count(root / 'settings-identity.json') == 1
     assert paths.count(root / 'jobs/001.json') == 1
-    assert paths.count(root / accepted.HEAD) == int(revision)
+    assert paths.count(root / accepted.HEAD) == 1
     if revision:
         assert selected['model'] == 'selected-model'
         assert paths.count(root / job['configuration_revision']['path']) == 1
@@ -227,13 +227,16 @@ def test_build_consumes_binding_result_without_selecting_again(tmp_path, monkeyp
 def test_inherited_policy_uses_its_original_source(tmp_path, monkeypatch):
     root = instance(tmp_path)
     base = c.settings(root)
+    head = accepted.load(root, base=base)
     source = object()
     policy = dict(base, model='original-source-model')
-    monkeypatch.setattr(originals, 'inherited', lambda current, step: True)
-    monkeypatch.setattr(originals, 'node', lambda current, step: source)
+    def inherited(current, step, *, head):
+        assert current == root and step == 1 and head.base is base
+        return source
+    monkeypatch.setattr(originals, 'inherited_source_from_head', inherited)
     monkeypatch.setattr(originals, 'source_settings', lambda current: policy if current is source else _forbidden())
     monkeypatch.setattr(updates, 'policy_for_job', _forbidden)
-    assert c.settings_for_job(root, dict(step=1), base=base, head=None) is policy
+    assert c.settings_for_job(root, dict(step=1), base=base, head=head) is policy
 
 
 def test_material_consumer_requires_the_owner_policy(tmp_path, monkeypatch):

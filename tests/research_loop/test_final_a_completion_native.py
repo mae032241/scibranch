@@ -540,7 +540,8 @@ def test_final_a_automatic_recovery_and_repair_retain_final_return_and_typed_inc
     session = dict(thread_id='original', home=str(root / 'native-homes/002'),
         path=str(root / 'native-homes/002/rollout-original.jsonl'), profile='original')
     monkeypatch.setattr(backends.provider(backend), 'validate_resume_session', lambda *_: session)
-    monkeypatch.setattr(backends.provider(backend), 'validate_session_event', lambda *_: None)
+    monkeypatch.setattr(backends.provider(backend), 'validate_session_event',
+        lambda self,event,thread,*,session=None: None)
 
     def bind_crash(rec, attempt_idx, intent, meter, *, code='rate_limit_exceeded'):
         binding = execution.identity(root, 2, attempt_idx)

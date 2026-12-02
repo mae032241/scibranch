@@ -1717,8 +1717,8 @@ def test_goal_change_rejects_incomplete_binding_and_keeps_escaped_draft(tmp_path
     assert (row['kind'], row['target'], row['scope'], row['effective_step']) == ('goal_change', 'global', 'research', 3)
 
 
-def test_guidance_read_only_csrf_bound_edits_and_future_revocation(tmp_path):
-    from scidiscovery.research_loop import contracts as c, user_guidance
+def test_guidance_read_only_csrf_bound_edits_and_future_revocation(tmp_path, monkeypatch):
+    from scidiscovery.research_loop import accepted_budget, contracts as c, user_guidance
     root, key = prepare(tmp_path, enabled=False)
     ui, cookie = session(root, key)
     reader = ui.get('/view?' + urlencode({'token': ui.read_token}), host=ui.host)[2]['Set-Cookie']
@@ -1733,13 +1733,22 @@ def test_guidance_read_only_csrf_bound_edits_and_future_revocation(tmp_path):
         post(ui, cookie, 'guidance-submit', value)
     assert len(user_guidance.list_guidance(root)) == 1
     # A task can already contain the advice before the application receipt is saved.
-    c.write(root / 'jobs/001.json', dict(user_guidance=[row]))
+    def failed_application(*args, **kwargs):
+        raise OSError('Application receipt publication interrupted')
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(user_guidance, 'write_application', failed_application)
+        with pytest.raises(OSError, match='Application receipt publication interrupted'):
+            c.build_job(root, 1, 'E', [])
+    assert accepted_budget.read(root).current_job['step'] == 1
+    guidance_path = root / 'host-control/guidance' / (row['guidance_id'] + '.json')
+    assert c.read(guidance_path)['status'] == 'pending'
     edit = dict(text='Preserve this <b>rejected edit</b>', guidance_id=row['guidance_id'], expected_revision='1',
         **control_fields(ui, cookie, 'guidance-edit'))
     status, page, _ = post(ui, cookie, 'guidance-edit', edit)
     assert status >= 400 and html.escape(edit['text']).encode() in page
-    assert user_guidance.list_guidance(root)[0]['text'] == row['text']
-    c.write(root / 'host-control/guidance' / (row['guidance_id'] + '.json'), dict(row, status='applied', applied_step=1, applied_role='E'))
+    applied = user_guidance.list_guidance(root)[0]
+    assert applied['text'] == row['text']
+    assert (applied['status'], applied['applied_step'], applied['applied_role']) == ('applied', 1, 'E')
     user_guidance.revoke(root, row['guidance_id'], expected_revision=1)
     page = ui.get('/guidance', host=ui.host, cookie=reader)[1].decode()
     assert '<form ' not in page

@@ -92,7 +92,16 @@ def calls(count):
     return [dict(call_id=f'{index:04d}', accepted=dict(at=1)) for index in range(1, count + 1)] + [dict(call_id='rejected', accepted=None)]
 
 
-def test_rounds_split_at_each_h_and_take_outcome_from_last_ordinary_a():
+def empty_earlier_sources(monkeypatch, reader):
+    """This synthetic display starts at node 1, with no preceding source facts."""
+    from scidiscovery.research_loop import originals
+    def source_sequence(root, before_step):
+        assert root == reader.root and before_step == 1
+        return iter(())
+    monkeypatch.setattr(originals, 'source_sequence', source_sequence)
+
+
+def test_rounds_split_at_each_h_and_take_outcome_from_last_closeout_a(monkeypatch):
     candidates = [dict(id='local-a', label='alpha', evaluation_key='val', metric=0.8, direction='higher', status='ok'),
                   dict(id='local-b', label='beta', evaluation_key='val', metric=0.9, direction='higher', status='ok')]
     reader = FakeReader({
@@ -104,13 +113,14 @@ def test_rounds_split_at_each_h_and_take_outcome_from_last_ordinary_a():
         4: sealed(4, 'A', dict(summary='Revise', next_action='revise_h', route_reason='Need a narrower question. Details.',
                                candidate_recommendation=None, search_review=dict(
                                    dispositions=[dict(mechanism_ref='h002.m1', status='screened'), dict(mechanism_ref='h002.m2', status='deferred')],
-                                   next_focus=dict(mechanism_ref='h002.m2', action='improve')))),
+                                   next_focus=dict(mechanism_ref='h002.m2', action='improve'))), purpose='closeout'),
         5: sealed(5, 'H', dict(summary='Revised', next_action='experiment', search_plan=None)),
         6: None,
     })
     nodes = [dict(step=1, role='E', state='seal_present_unverified'), dict(step=2, role='H', state='seal_present_unverified'),
              dict(step=3, role='W', state='seal_present_unverified'), dict(step=4, role='A', state='seal_present_unverified'),
              dict(step=5, role='H', state='seal_present_unverified'), dict(step=6, role='W', state='running', continuations=1)]
+    empty_earlier_sources(monkeypatch, reader)
     mechanisms = ui_view.mechanism_labels(reader, [1, 2, 3, 4, 5, 6])
     assert mechanisms['h002.m2'] == 'M2'
     value = ui_view.rounds(reader, nodes, lambda text, limit=16384: str(text)[:limit], mechanisms=mechanisms,
@@ -131,7 +141,7 @@ def test_rounds_split_at_each_h_and_take_outcome_from_last_ordinary_a():
     assert [link['href'] for link in running['links']] == ['/nodes/6/progress?attempt=1']
 
 
-def test_formal_review_does_not_decide_round_and_closeout_is_labelled():
+def test_formal_review_does_not_decide_round_and_closeout_is_labelled(monkeypatch):
     reader = FakeReader({
         1: sealed(1, 'H', dict(summary='Plan', next_action='experiment')),
         2: sealed(2, 'A', dict(summary='Review', verdict='pass', next_action='finish'), formal_review=True),
@@ -139,6 +149,7 @@ def test_formal_review_does_not_decide_round_and_closeout_is_labelled():
         4: sealed(4, 'A', dict(summary='Late review', verdict='fail'), formal_review=True),
     })
     nodes = [dict(step=index, role=role, state='seal_present_unverified') for index, role in ((1, 'H'), (2, 'A'), (3, 'A'), (4, 'A'))]
+    empty_earlier_sources(monkeypatch, reader)
     (item,) = ui_view.rounds(reader, nodes, lambda text, limit=16384: str(text), labels={'local-x': 'chosen <label>'})['rounds']
     assert item['outcome'] == ui_view.A_OUTCOMES[reader.nodes[3]['payload']['next_action']]
     assert {row['label']: row['value'] for row in item['a'][1]['facts']}['候选推荐'] == '★ chosen <label>'
@@ -230,7 +241,7 @@ def test_usage_cards_mark_overrun_unknown_usage_and_waiting():
 
 
 def test_final_coverage_displays_only_a_authored_rows_and_exact_scientific_sources():
-    job = dict(role='A',final_coverage_mechanisms=[dict(mechanism_ref='h001.m1', label='Alpha'),
+    job = dict(role='A',purpose='closeout',final_coverage_mechanisms=[dict(mechanism_ref='h001.m1', label='Alpha'),
         dict(mechanism_ref='h001.m2', label='Waived alternative')])
     payload = dict(final_coverage=[dict(mechanism_ref='h001.m1', status='screened_pending',
         reason='Evidence remains preliminary.', science_refs=[dict(source_step=2, pointer='/scientific_result')],
@@ -529,7 +540,8 @@ def test_protected_final_with_zero_excess_is_not_an_overrun():
 
 def test_audit_request_is_a_target_without_recommendation_or_delivery(tmp_path, monkeypatch):
     reader = FakeReader({1: sealed(1, 'A', dict(summary='Audit this evidence', next_action='audit',
-        candidate_recommendation='candidate-p'))})
+        candidate_recommendation='candidate-p'), purpose='closeout')})
+    empty_earlier_sources(monkeypatch, reader)
     node = dict(step=1, role='A', state='seal_present_unverified')
     line = ui_view.role_line(reader, node, lambda value, limit=300: value, labels={'candidate-p': 'P'})
     assert line['audit_target'] == 'candidate-p' and 'recommendation' not in line
@@ -546,9 +558,10 @@ def test_audit_request_is_a_target_without_recommendation_or_delivery(tmp_path, 
 
 def test_audit_preserves_prior_scientific_recommendation_in_overview(tmp_path, monkeypatch):
     reader = FakeReader({
-        1: sealed(1, 'A', dict(summary='Recommend P', next_action='continue_w', candidate_recommendation='P')),
-        2: sealed(2, 'A', dict(summary='Audit Q', next_action='audit', candidate_recommendation='Q')),
+        1: sealed(1, 'A', dict(summary='Recommend P', next_action='continue_w', candidate_recommendation='P'), purpose='closeout'),
+        2: sealed(2, 'A', dict(summary='Audit Q', next_action='audit', candidate_recommendation='Q'), purpose='closeout'),
     })
+    empty_earlier_sources(monkeypatch, reader)
     monkeypatch.setattr(ui_view, 'Reader', lambda root, memo=None: reader)
     nodes = [dict(step=step, role='A', state='seal_present_unverified') for step in (1, 2)]
     value = ui_view.project(reader.root, dict(nodes=nodes))

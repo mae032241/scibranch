@@ -123,7 +123,8 @@ def require_current(root, job=None):
     retained = c.read(c.regular(root / 'jobs' / f'{step:03d}.json'))
     _require_retained_job(job, retained=retained)
     from . import accepted_budget
-    head = accepted_budget.load(root, base=base) if job.get('configuration_revision') is not None else None
+    head = (accepted_budget.load(root, base=base)
+        if not job.get('fork_source') or job.get('configuration_revision') is not None else None)
     policy = c.settings_for_job(root, job, base=base, head=head)
     return require_settings_format(policy)
 

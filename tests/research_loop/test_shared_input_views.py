@@ -782,33 +782,38 @@ def test_capability_identity_changes_for_credentials_namespace_and_python_genera
     assert views._capability_key(program)!=changed
 
 
-@pytest.mark.parametrize('version', [None, 2, 3])
+@pytest.mark.parametrize('version', [None, 2, c.TASK_VIEW_VERSION])
 @pytest.mark.parametrize('scope',['Original advisory instructions, preserved verbatim.',''])
 def test_frozen_task_binding_uses_its_version_and_exact_consultation(version,scope):
     job=dict(role='H',public_root='/frozen/public',global_materials=[dict(path='objective')],direct_refs=[],
         purpose='worker_consultation',consultation_question='Exact original question?',evidence_return=dict(step=4))
     if version is not None:job['task_view_version']=version
     consultation=c.consultation_view(job)
-    if version!=3:consultation['scope']=scope
+    if version!=c.TASK_VIEW_VERSION:consultation['scope']=scope
     task={'role':'H','global':dict(objective='inputs/global/objective.md',updates=[]),
         'parents':[],'consultation':consultation}
     if version is None:task['public_root']=job['public_root']
+    frozen=json.dumps(dict(job=job,task=task),sort_keys=True)
+    if version!=c.TASK_VIEW_VERSION:
+        with pytest.raises(ValueError,match='Unsupported frozen scientific task view shape'):
+            views.validate_task_from_facts(job,task)
+        with pytest.raises(ValueError,match='Unsupported frozen scientific task view version'):
+            c.require_task_view_version(job)
+        assert json.dumps(dict(job=job,task=task),sort_keys=True)==frozen
+        return
     views.validate_task_from_facts(job,task)
     for field,value in [('question','Changed question?'),('requester','inputs/parents/005/conclusion.json'),('return_role','A')]:
         with pytest.raises(ValueError,match='consultation requester'):
             views.validate_task_from_facts(job,dict(task,consultation=dict(consultation,**{field:value})))
-    if version!=3:
-        for value in [None,42]:
-            changed=dict(consultation)
-            if value is None:changed.pop('scope')
-            else:changed['scope']=value
-            with pytest.raises(ValueError,match='consultation requester'):
-                views.validate_task_from_facts(job,dict(task,consultation=changed))
+    for value in [scope,42]:
+        with pytest.raises(ValueError,match='consultation requester'):
+            views.validate_task_from_facts(job,dict(task,consultation=dict(consultation,scope=value)))
     changed=dict(task)
     if version is None:changed['public_root']='/changed/public'
     else:changed['public_root']=job['public_root']
     with pytest.raises(ValueError,match='input binding'):
         views.validate_task_from_facts(job,changed)
+    assert json.dumps(dict(job=job,task=task),sort_keys=True)==frozen
 
 
 @pytest.mark.parametrize('version', [None, 2, 3, True])

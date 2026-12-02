@@ -39,13 +39,13 @@ def test_role_planning_uses_control_allowance_without_rewriting_science(tmp_path
     assert job['handoff_protocol']==protocol.CURRENT
     assert 'research_strategy_version' not in job and 'advisory_scope_version' not in job
     if role=='W':assert job['step']==1 and job['direct_refs']==[]
-    assert c.settings(root)['role_guidance']==guidance.ADVISORY_WORKER_FIRST
+    assert c.settings(root)['role_guidance']==guidance.WORKER_DELIVERY_OWNER
     assert task['role_contract']==guidance.role_contract(job)
     if role=='W':
         # guidance.role_contract and contracts.response_instructions deliberately
         # carry v3 W authority once in stage_response, not a second role banner.
         assert task['stage_response']==c.response_instructions(job)['stage_response']
-        assert job['native_role_instruction']==guidance.ADVISORY_WORKER_FIRST['W']
+        assert job['native_role_instruction']==guidance.WORKER_DELIVERY_OWNER['W']
     if role=='A':
         assert 'delivery_selection' not in c.response_instructions(job)
     # The renderer serializes status after the request body's first paragraph;
@@ -126,8 +126,12 @@ def test_custom_frozen_instruction_is_retained_with_launcher_level_budget_advice
     root,job,task,_=request_scene(tmp_path,'H',advice=custom)
     prompt,instruction,_=native.render_scientific_request(job,task,{},backend_name='codex',
         instruction_transport='prompt')
+    assert job['native_role_instruction']==custom['H']
     assert instruction.startswith(custom['H']+'\n') and prompt.startswith(custom['H']+'\n')
-    assert c.settings(root)['role_guidance']==custom
+    # H is authored guidance; the unchanged built-in W selects the new-instance
+    # delivery-owner wording without changing that custom scientific instruction.
+    expected=dict(custom,W=guidance.WORKER_DELIVERY_OWNER['W'])
+    assert c.settings(root)['role_guidance']==expected
 
 
 @pytest.mark.parametrize('unit',['screen','improve','validate','repair'])

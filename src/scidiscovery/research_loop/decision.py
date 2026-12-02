@@ -190,7 +190,7 @@ def assess(root, job, payload, *, focus=None):
     if job['role']!='A' or job.get('purpose') in {'closeout','formal_review','worker_consultation'}:
         return []
     if delivery_review.scope(job) is not None:return []
-    if payload['next_action'] not in ACTIONS:return []
+    if payload.get('next_action') not in ACTIONS:return []
     return _assess_from_facts(root,job,payload,policy=policy,
         interpretation=dict(focus=focus),head=accepted_budget.read(root))
 

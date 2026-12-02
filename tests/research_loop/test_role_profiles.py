@@ -106,7 +106,8 @@ def test_changed_profile_rejected_before_native_submission(tmp_path,monkeypatch,
     else:intent.pop('native_profile')
     accepted_budget.accept_native(root,1,execution.origin(root,1),intent)
     monkeypatch.setattr(native.subprocess,'Popen',lambda *a,**kw:pytest.fail('must reject before submission'))
-    with pytest.raises(ValueError,match='profile changed'):native.run_native(root,1)
+    diagnostic = 'Accepted scientific task seal changed' if damage == 'job' else 'profile changed'
+    with pytest.raises(ValueError,match=diagnostic):native.run_native(root,1)
 
 
 @pytest.mark.process_e2e

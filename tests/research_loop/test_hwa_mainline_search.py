@@ -77,15 +77,27 @@ def test_whole_pending_chain_is_assessed_once_and_cost_includes_earlier_w():
     pending=summary['portfolio']['pending_w']
     assert pending['steps']==[2,3,4] and pending['all_branches']==[P,'w003.m1']
     assert summary['portfolio']['completed_cycle_count']==0
-    meter=lambda step:dict(complete=True,reported_tokens=step*10)
-    summary=append(summary,facts,job(6,'A',[4]),dict(next_action='continue_w',scientific_result='Independent judgment'),
+    metered=[]
+    def meter(step):
+        metered.append(step)
+        return dict(complete=True,reported_tokens=step*10)
+    # Ordinary A advice leaves the W chain available for the actual closeout.
+    before=copy.deepcopy(summary['portfolio'])
+    summary=append(summary,facts,job(5,'A',[4]),dict(next_action='continue_w',scientific_result='Advice only'),
+        focus=dict(mechanism_ref=P,action='improve'),usage=meter)
+    assert summary['portfolio']==before and metered==[]
+    assert accepted_search.key('cycle',2) not in facts
+    assert all(not facts[accepted_search.key('node',step)]['assessed'] for step in (2,3,4))
+    summary=append(summary,facts,job(6,'A',[4],purpose='closeout'),dict(next_action='finish',scientific_result='Independent closeout judgment'),
         focus=dict(mechanism_ref=P,action='improve'),usage=meter)
     cycle=facts[accepted_search.key('cycle',2)]
     assert cycle['w_steps']==[2,3,4] and cycle['reported_tokens']==150
+    assert metered==[2,3,4,6]
     assert summary['portfolio']['completed_cycle_count']==1 and summary['portfolio']['pending_w'] is None
     assert all(facts[accepted_search.key('node',step)]['assessed'] for step in (2,3,4))
-    summary=append(summary,facts,job(7,'A',[4]),dict(next_action='finish'),usage=meter)
+    summary=append(summary,facts,job(7,'A',[4],purpose='closeout'),dict(next_action='finish'),usage=meter)
     assert summary['portfolio']['completed_cycle_count']==1
+    assert metered==[2,3,4,6]
 
 
 def test_a_consultation_preserves_pending_direction_and_recommendation():

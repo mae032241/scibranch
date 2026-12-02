@@ -3,6 +3,7 @@ from collections import Counter
 from contextvars import Context
 from copy import deepcopy
 from pathlib import Path
+import sys
 
 import pytest
 
@@ -13,18 +14,29 @@ from scidiscovery.research_loop import (
 from test_history_handoff import scene, finish
 
 
-def _physical_reads(monkeypatch, paths):
+def _physical_reads(monkeypatch, paths, *, readers=None):
     observed = Counter()
     read_text, read_bytes = Path.read_text, Path.read_bytes
 
+    def record(path):
+        observed[path] += 1
+        if readers is not None:
+            caller, stack = sys._getframe(1), []
+            while caller is not None:
+                module = caller.f_globals.get('__name__', '')
+                if module.startswith('scidiscovery.research_loop.'):
+                    stack.append(f'{module.rsplit(".", 1)[-1]}.{caller.f_code.co_name}:{caller.f_lineno}')
+                caller = caller.f_back
+            readers.setdefault(path, []).append(' <- '.join(stack))
+
     def text(path, *args, **kwargs):
         if path in paths:
-            observed[path] += 1
+            record(path)
         return read_text(path, *args, **kwargs)
 
     def bytes_(path, *args, **kwargs):
         if path in paths:
-            observed[path] += 1
+            record(path)
         return read_bytes(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, 'read_text', text)
@@ -62,15 +74,21 @@ def test_build_and_next_input_owner_each_read_their_direct_original_once(scene, 
     paths = {scene / 'jobs/001.json', scene / 'native-evidence/001/result-identity.json',
         scene / 'native-evidence/001/science-output.json'}
     original = (scene / 'native-evidence/001/science-output.json').read_bytes()
-    observed = _physical_reads(monkeypatch, paths)
+    readers = {}
+    observed = _physical_reads(monkeypatch, paths, readers=readers)
+
+    def details():
+        return '\n'.join(f'{path.relative_to(scene)}: {observed[path]}\n  '
+            + '\n  '.join(readers.get(path, [])) for path in sorted(paths))
 
     def build():
         with handoff_state.scope(scene):
             return c.build_job(scene, 2, 'E', [1])
 
     job = Context().run(build)
-    assert observed == Counter({path: 1 for path in paths})
+    assert observed == Counter({path: 1 for path in paths}), details()
     observed.clear()
+    readers.clear()
 
     def validate():
         with handoff_state.scope(scene):
@@ -78,7 +96,7 @@ def test_build_and_next_input_owner_each_read_their_direct_original_once(scene, 
 
     document = Context().run(validate)
     assert document['step'] == 2
-    assert observed == Counter({path: 1 for path in paths})
+    assert observed == Counter({path: 1 for path in paths}), details()
     assert (scene / 'native-evidence/001/science-output.json').read_bytes() == original
 
 
@@ -248,19 +266,21 @@ def test_input_owner_rejects_a_same_step_old_or_unaccepted_attempt(scene):
 
 
 def test_source_cache_is_bound_to_origin_and_retained_attempt(tmp_path):
+    from scidiscovery.research_loop import controller
     root = tmp_path / 'consumer'
     root.mkdir()
+    public = tmp_path / 'public'
+    public.mkdir()
+    objective = public / 'objective.md'
+    objective.write_text('Keep independent accepted originals distinct.')
     owners = []
     for name in ('one', 'two'):
         original = tmp_path / name
-        identity = dict(goal_id='same-label', settings_ref=dict(path=str(original / 'settings.json')))
-        owner = originals.NodeSource(identity, 1, str(original), original)
-        owners.append(owner)
-        c.write(original / 'jobs/001.json', dict(step=1, role='H'))
-        raw = original / 'native-evidence/001/science-output.json'
-        c.write(raw, dict(summary=name))
-        c.write(original / 'native-evidence/001/result-identity.json',
-            dict(job_ref=dict(path=str(original / 'jobs/001.json')), raw_ref=c.file_ref(raw)))
+        controller.prepare(original, objective, public, ['fake'], max_tokens=1000,
+            max_seconds=60, max_steps=1, model='fake', reasoning_effort='high',
+            search_policy=None)
+        finish(original, 1, 'H', [], action='wait', summary=name)
+        owners.append(originals.node(original, 1))
     with handoff_state.scope(root):
         first = handoff_state.source_facts(root, 1, owner=owners[0], head=None, resolve_choices=False)
         second = handoff_state.source_facts(root, 1, owner=owners[1], head=None, resolve_choices=False)
@@ -307,11 +327,13 @@ def test_nomination_dict_consumes_supplied_sealed_source_without_loading(monkeyp
 
 
 def test_inherited_projection_reuses_owner_mapping_without_renaming_science(monkeypatch):
-    owner = originals.NodeSource(dict(goal_id='origin', settings_ref=dict(path='/origin/settings.json')),
-        2, '/origin', Path('/retained'),entries=())
+    import hashlib
+    identity = dict(goal_id='origin', settings_ref=dict(path='/origin/settings.json'))
+    snapshot = originals.SourceSnapshot((), {}, {}, {}, (dict(step=1, origin_identity=identity),))
+    owner = originals.NodeSource(identity, 2, '/origin', Path('/retained'), snapshot=snapshot)
     prefix=accepted_prefix.empty(Path('/origin'),dict(goal_id='origin'))
     prefix.update(cutoff=1,count=1)
-    job = dict(step=2,role='H',history=dict(prefix=prefix,
+    job = dict(step=2,role='H',direct_refs=[],history=dict(prefix=prefix,
         candidate_ids=['raw'], candidate_references={'raw': 'W001-C001'}))
     mapping = {'raw': 'source:origin:raw'}
 
@@ -329,8 +351,15 @@ def test_inherited_projection_reuses_owner_mapping_without_renaming_science(monk
     authored = dict(scientific_result='raw remains authored prose', metrics={'raw': 1}, candidate_recommendation='raw')
     assert candidate_refs.public_science_fields(authored, mapping) == dict(
         scientific_result=authored['scientific_result'], metrics={'raw': 1}, candidate_recommendation='source:origin:raw')
-    seal=dict(observations=dict(path='retained-observation.json'))
-    facts=dict(owner=owner,job=job,seal=seal,seal_ref={},payload=authored,observation=observation)
+    result=c.result_projection(job,authored)
+    result_bytes=c._projection_bytes(result)
+    raw_sha256=hashlib.sha256(c._projection_bytes(authored)).hexdigest()
+    seal=dict(observations=dict(path='retained-observation.json'),
+        result_ref=dict(path='/origin/native-evidence/002/result.json',size_bytes=len(result_bytes)),
+        candidate_reference_version=2,result_sha256=hashlib.sha256(result_bytes).hexdigest(),
+        raw_sha256=raw_sha256)
+    facts=dict(owner=owner,job=job,seal=seal,seal_ref={},payload=authored,observation=observation,
+        result=result,raw_binding_sha256=raw_sha256)
     calls=[]
 
     class AcceptedRows:

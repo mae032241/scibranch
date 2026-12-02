@@ -216,6 +216,9 @@ def _observation_facts(facts):
 
 def source_facts(root, step, *, head, base=None, owner=None, resolve_choices=True):
     """Produce original and control views from one parsed author response."""
+    from . import originals
+    if owner is None:
+        owner = originals.node_from_head(root, step, head=head)
     return source_facts_from_sealed(root,sealed_facts(root,step,base=base,owner=owner),
         head=head,resolve_choices=resolve_choices)
 
@@ -395,16 +398,19 @@ def observation_from_facts(root, facts, *, head):
     return value
 
 
-def read_sealed(root, step):
+def read_sealed(root, step, *, owner=None):
     from . import contracts as c, originals
+    if owner is not None and owner.step != step:
+        raise ValueError('Sealed source belongs to another logical node')
     state = current(root)
-    if state is not None and step in state.results:
+    if (state is not None and step in state.results
+            and (owner is None or state.handles.get(step)==owner)):
         return state.results[step]
     with loading():
-        owner=originals.node(root,step)
+        if owner is None:owner=originals.node(root,step)
         _accepted_marker(root,step,owner)
         value = c.read(originals.source_record(owner, 'result.json'))
-    if state is not None:
+    if state is not None and state.handles.get(step)==owner:
         state.results[step] = value
     return value
 

@@ -217,21 +217,17 @@ def test_retained_unfinished_call_claim_stays_unknown(server,monkeypatch,command
 
 
 @pytest.fixture
-def unknown_preparation(server,tmp_path,monkeypatch):
-    call_id='unresolved-preparation-call';executions=[];preparations=[]
+def unknown_preparation(server,monkeypatch):
+    call_id='unresolved-preparation-call';executions=[]
+    server.configuration['execution_interface']=dict(executor='fixture:command')
     def execute(server,arguments,**kwargs):
         executions.append(arguments)
         assert arguments[0]=='run'
+        kwargs['ledger_context'].bind_call(call_id)
         return dict(code=2,result=dict(status='unknown',call_id=call_id))
-    def retained(root,records,*,context):
-        preparations.append((root,records))
-        return [dict(call_id=call_id,resolved=False)]
     monkeypatch.setattr(bridge,'_execute',execute)
-    monkeypatch.setattr('scidiscovery.research_loop.experiment_client.root_for_configuration',
-        lambda config,**kwargs:tmp_path)
-    monkeypatch.setattr('scidiscovery.research_loop.preparation_recovery.retained_preparations',retained)
     raw=_request(['run','--script','work/script.py'])
-    return SimpleNamespace(call_id=call_id,raw=raw,executions=executions,preparations=preparations)
+    return SimpleNamespace(call_id=call_id,raw=raw,executions=executions)
 
 
 def test_unaccepted_unknown_preparation_retains_original_call_and_does_not_reexecute(server,unknown_preparation):
@@ -246,37 +242,50 @@ def test_unaccepted_unknown_preparation_retains_original_call_and_does_not_reexe
     assert first['call_id']==result['call_id']==scene.call_id
     row=submission_ledger.SubmissionLedger(server.ledger_path).get(6,'S001')
     assert row is not None and row['state']=='unknown' and row['call_id']==scene.call_id
-    assert row['result_ref'] is None
+    assert row['result_ref']==dict(kind='bound_call',call_id=scene.call_id,
+        submission_ref='S001',origin_attempt=0)
     assert not (server.ledger_path.parent/'worker-submissions').exists()
-    assert len(scene.executions)==len(scene.preparations)==1
+    assert len(scene.executions)==1 and e.Records(server.configuration).calls()==[]
 
 
-def test_new_query_cannot_reclassify_an_unknown_preparation(server,unknown_preparation):
+def test_new_query_preserves_an_unknown_bound_preparation(server,unknown_preparation,monkeypatch):
     scene=unknown_preparation
     bridge._handle(server,scene.raw)
     ledger=submission_ledger.SubmissionLedger(server.ledger_path)
     original_row=ledger.get(6,'S001')
     assert original_row is not None and original_row['state']=='unknown'
+    bound_ref=dict(kind='bound_call',call_id=scene.call_id,submission_ref='S001',origin_attempt=0)
+    assert original_row['result_ref']==bound_ref
+    lookups=[];bound_response=bridge._bound_call_response
+    def observe(ledger,row,config,**kwargs):
+        lookups.append((row['submission_ref'],kwargs.get('read_only')))
+        return bound_response(ledger,row,config,**kwargs)
+    monkeypatch.setattr(bridge,'_bound_call_response',observe)
 
     bridge._handle(server,_request(['query',f'--call-id={scene.call_id}'],reference='S002'))
 
     result=c.read(server.directory/'response.json')['result']
-    assert result['status']=='caller_error' and result['accepted'] is False
-    assert result['error']=='call_outside_current_task' and 'state' not in result
+    assert result['status']=='unknown' and result['call_id']==scene.call_id
+    assert result.get('accepted') is not True and 'state' not in result
+    assert lookups==[('S001',True)]
     assert ledger.get(6,'S001')==original_row
     preserved=original_row['response']
     assert preserved['status']=='unknown' and preserved['call_id']==scene.call_id
     second_row=ledger.get(6,'S002')
-    assert second_row is not None and second_row['state']=='caller_error'
-    assert second_row['call_id'] is None and second_row['result_ref'] is None
+    assert second_row is not None and second_row['state']=='unknown'
+    assert second_row['call_id']==scene.call_id and second_row['result_ref']==bound_ref
     assert second_row['submission_seq']>original_row['submission_seq']
     assert not (server.ledger_path.parent/'worker-submissions').exists()
-    assert len(scene.executions)==len(scene.preparations)==1
+    assert len(scene.executions)==1 and e.Records(server.configuration).calls()==[]
 
     bridge._handle(server,scene.raw)
     restored=c.read(server.directory/'response.json')['result']
     assert restored['status']=='unknown' and restored['call_id']==scene.call_id
-    assert len(scene.executions)==len(scene.preparations)==1
+    assert len(scene.executions)==1
+    bridge._handle(server,_request(['query',f'--call-id={scene.call_id}'],reference='S002'))
+    assert c.read(server.directory/'response.json')['result']['status']=='unknown'
+    assert ledger.get(6,'S001')==original_row and ledger.get(6,'S002')==second_row
+    assert len(scene.executions)==1 and e.Records(server.configuration).calls()==[]
 
 
 def test_refused_collect_preserves_existing_historical_implementation_read(server,tmp_path,monkeypatch):

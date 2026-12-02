@@ -19,7 +19,7 @@ from execution_fixtures import execution_registry
     ({},dict(thread_id='original'),False,True,{},False),
     (dict(role='A'),dict(thread_id='original'),True,True,{},False),
     (dict(experiment_mode='external'),dict(thread_id='original'),True,True,{},False),
-    (dict(worker_view_version=0),dict(thread_id='original'),True,True,{},False),
+    (dict(worker_view_version=0),dict(thread_id='original'),True,True,{},True),
     ({},dict(thread_id='original'),True,False,{},False),
     ({},dict(thread_id='original'),True,True,dict(native_started=False),False),
     ({},dict(thread_id='original'),True,True,dict(native_backend='protocol'),False),

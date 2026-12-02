@@ -68,7 +68,7 @@ def test_fork_preparation_rejects_project_overlap_before_source_copy(tmp_path,mo
 @pytest.mark.parametrize('limited',[False,True])
 def test_fork_project_snapshot_reads_only_declared_drafts_and_shares_quota(tmp_path,monkeypatch,limited):
     from types import SimpleNamespace
-    from scidiscovery.research_loop import code_versions,execution,originals
+    from scidiscovery.research_loop import code_versions,execution
     root=tmp_path/'instance';work=c.workspace(root,2);record=root/'native-evidence/002'
     project=dict(base_root=str(tmp_path/'base'),editable=['src','tools','empty'],scratch=[],outputs=[],
         base_identity=dict(object_format='sha1',commit='a'*40))
@@ -77,7 +77,7 @@ def test_fork_project_snapshot_reads_only_declared_drafts_and_shares_quota(tmp_p
     (work/'project/tools/helper.py').write_bytes(b'two\n')
     (work/'project/unselected').symlink_to(tmp_path/'missing')
     source=SimpleNamespace(inherited=False,storage_root=root,step=2)
-    monkeypatch.setattr(originals,'source_job',lambda selected:dict(project=project))
+    job=dict(project=project)
     monkeypatch.setattr(execution,'origin',lambda *args:record)
     monkeypatch.setattr(execution,'record',lambda *args:record)
     if limited:
@@ -86,9 +86,9 @@ def test_fork_project_snapshot_reads_only_declared_drafts_and_shares_quota(tmp_p
     closure=fork_sources._Closure();captured=[]
     closure.add=lambda selected,path,**kwargs:captured.append(path)
     if limited:
-        with pytest.raises(ValueError):closure.snapshot(source)
+        with pytest.raises(ValueError):closure.snapshot(source,job=job)
     else:
-        closure.snapshot(source)
+        closure.snapshot(source,job=job)
         assert set(captured)=={(work/'project'/name).relative_to(root).as_posix()
             for name in ('src/main.py','tools/helper.py')}
 

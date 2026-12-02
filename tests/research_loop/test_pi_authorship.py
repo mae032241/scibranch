@@ -473,7 +473,7 @@ def test_formal_material_inputs_pass_known_owner_to_request_acquisition(monkeypa
 @pytest.mark.parametrize('nested', [False, True])
 def test_formal_fork_retains_requester_inclusive_canonical_prefix(monkeypatch, nested):
     """Synthetic retained controls only: no native process or scientific claim."""
-    from scidiscovery.research_loop import accepted_prefix, fork_sources, protocol
+    from scidiscovery.research_loop import accepted_budget, accepted_prefix, fork_sources, protocol
     branch = dict(goal_id='request-origin', settings_ref={'path': '/request/settings.json'})
     worker_origin = dict(goal_id='worker-origin', settings_ref={'path': '/worker/settings.json'})
     child_origin = dict(goal_id='child', settings_ref={'path': '/child/settings.json'})
@@ -521,7 +521,7 @@ def test_formal_fork_retains_requester_inclusive_canonical_prefix(monkeypatch, n
     class RetainedClosure(fork_sources._Closure):
         def task(self, owner, *, selected=False, **kwargs):
             assert owner is selected_owner and selected
-            return job, dict(origin_identity=owner.origin_identity, path='jobs/003.json', size_bytes=123), dict(path='science-task.json')
+            return job, dict(origin_identity=owner.origin_identity, path='jobs/003.json', size_bytes=123), dict(path='science-task.json'), {}
         def add(self, owner, path, **kwargs):
             return dict(origin_identity=owner.origin_identity, path=path, size_bytes=123)
         def sealed(self, owner, reference):
@@ -529,20 +529,33 @@ def test_formal_fork_retains_requester_inclusive_canonical_prefix(monkeypatch, n
             return dict(step=owner.step, origin_identity=owner.origin_identity,
                 job_ref=self.add(owner, f'jobs/{owner.step:03d}.json'), seal_ref=reference)
         def attempts(self, *a, **kw): return None
-        def snapshot(self, *a): pass
+        def snapshot(self, owner, *, job):
+            assert owner is selected_owner and job == original_job
         def phase(self, *a): return None
     selected_owner = selected
+    initial = dict(handoff_protocol=protocol.CURRENT)
+    accepted_head = object()
+    def load_head(root, *, base):
+        assert root == Path('/retained') and base is initial
+        return accepted_head
+    def selected_from_head(root, step, *, head):
+        assert root == Path('/retained') and step == 3 and head is accepted_head
+        return selected
+    def parent_state(root, *, head, managed_steps=None):
+        assert root == Path('/retained') and head is accepted_head
+        return []
     with monkeypatch.context() as guarded:
         deny_io(guarded)
         guarded.setattr(fork_sources.files, 'check_path', lambda path: path)
-        guarded.setattr(c, 'settings', lambda root: dict(handoff_protocol=protocol.CURRENT))
+        guarded.setattr(c, 'settings', lambda root: initial)
+        guarded.setattr(accepted_budget, 'load', load_head)
         guarded.setattr(protocol, 'require_job_format', lambda job: None)
         guarded.setattr(fork_sources, '_Closure', RetainedClosure)
-        guarded.setattr(fork_sources, '_parent_state', lambda root: [])
+        guarded.setattr(fork_sources, '_parent_state', parent_state)
+        guarded.setattr(fork_sources, '_unresolved_source_submissions', lambda root, steps: [])
         guarded.setattr(fork_sources, '_json', lambda key: records[key])
-        guarded.setattr(originals, 'node', lambda root, step: selected)
+        guarded.setattr(originals, 'node_from_head', selected_from_head)
         guarded.setattr(originals, 'source_job', lambda owner: jobs[owner.step])
-        guarded.setattr(originals, 'source_settings', lambda owner: {})
         guarded.setattr(originals, 'source_for_ref', lambda owner, ref: owners[ref.get('origin_identity', owner.origin_identity)['goal_id']])
         guarded.setattr(originals, 'resolve_ref', lambda owner, ref: (owner.origin_identity['goal_id'], ref['path']))
         guarded.setattr(originals, 'dependency', lambda owner, step, **kw: {1: worker, 2: requester}[step])

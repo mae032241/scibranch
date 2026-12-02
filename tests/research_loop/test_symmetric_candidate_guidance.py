@@ -38,12 +38,13 @@ def test_actual_prepared_worker_and_a_views_deliver_current_advice_and_exact_dom
     if domain:supplied['W']+=DOMAIN_SUFFIX
     root=prepare(tmp_path,supplied)
     worker_job,worker_view,judge_job,judge_view=assigned_views(root)
-    assert c.settings(root)['role_guidance']==supplied
+    expected = supplied if domain else guidance.WORKER_DELIVERY_OWNER
+    assert c.settings(root)['role_guidance']==expected
     assert sum(len(text.encode()) for text in supplied.values())<=guidance.MAX_BYTES
     for role,job,view in [('W',worker_job,worker_view),('A',judge_job,judge_view)]:
         assert job['handoff_protocol']==protocol.CURRENT
         assert 'research_strategy_version' not in job and 'advisory_scope_version' not in job
-        literal=supplied[role]
+        literal=expected[role]
         assert job['native_role_instruction']==literal
         assert 'role_guidance' not in view and 'role_instruction' not in view
         prompt,instruction,_=native.render_scientific_request(job,view,{},
@@ -61,7 +62,7 @@ def test_no_guidance_fallback_and_custom_frozen_text_preserve_their_actual_assig
     root=prepare(tmp_path,advice)
     w,w_view,judge,a_view=assigned_views(root)
     for role,job,view in [('W',w,w_view),('A',judge,a_view)]:
-        expected=advice[role] if custom else guidance.ADVISORY_WORKER_FIRST[role]
+        expected=advice[role] if custom else guidance.WORKER_DELIVERY_OWNER[role]
         assert job['native_role_instruction']==expected
         assert 'role_guidance' not in view and 'role_instruction' not in view
         prompt,instruction,_=native.render_scientific_request(job,view,{},
@@ -71,13 +72,13 @@ def test_no_guidance_fallback_and_custom_frozen_text_preserve_their_actual_assig
 
 def test_previously_frozen_native_literal_is_not_rewritten_by_new_defaults(tmp_path,monkeypatch):
     root=prepare(tmp_path,None)
-    monkeypatch.setitem(guidance.ADVISORY_WORKER_FIRST,'W','Previously frozen Worker scientific instruction.')
+    monkeypatch.setitem(guidance.WORKER_DELIVERY_OWNER,'W','Previously frozen Worker scientific instruction.')
     job=c.build_job(root,2,'W',[1])
     finish(root,2,'W',[1],stage_intent='decision',mechanism_findings=[dict(
         mechanism='h001.m1',basis='blocked',finding='A fixture observation remains missing; no experiment was run.')])
     files=[root/'settings.json',root/'jobs/002.json',c.workspace(root,2)/'science-task.json',c.host_record(c.workspace(root,2))/'result-identity.json']
     before={path:path.read_bytes() for path in files}
-    monkeypatch.setitem(guidance.ADVISORY_WORKER_FIRST,'W','New defaults cannot retroactively change an accepted assignment.')
+    monkeypatch.setitem(guidance.WORKER_DELIVERY_OWNER,'W','New defaults cannot retroactively change an accepted assignment.')
     assert c.build_job(root,2,'W',[1])==job
     c.validate(c.workspace(root,2))
     assert before=={path:path.read_bytes() for path in files}

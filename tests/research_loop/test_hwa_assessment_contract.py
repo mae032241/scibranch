@@ -3,7 +3,7 @@ import copy
 
 import pytest
 
-from scidiscovery.research_loop import contracts as c, decision, search
+from scidiscovery.research_loop import contracts as c, decision, delivery_review, search
 from scidiscovery.research_loop.output_repair import OutputRepairRequired
 from scidiscovery.research_loop.scientific_intent import resolve_intent
 from test_scientific_intent import plan
@@ -28,22 +28,25 @@ def test_assessment_and_advice_preserve_supplied_w_choice(purpose):
     assert parsed['state']==before and state==before
 
 
-@pytest.mark.parametrize('action',['continue_w','revise_h','extract'])
-def test_further_research_requires_concrete_question_and_change_criterion_without_io(monkeypatch,action):
+@pytest.mark.parametrize('action',['continue_w','resume_research'])
+def test_final_assessment_further_research_requires_concrete_question_and_change_criterion_without_io(monkeypatch,action):
     def no_read(*args,**kwargs):raise AssertionError('A request validator must not load evidence')
     monkeypatch.setattr(c,'read',no_read)
-    job=dict(role='A')
+    job=dict(role='A',step=3,evidence_return=delivery_review.make('delivery_review',2,0))
+    science='The target-condition observation remains missing; the claim is unresolved.'
     with pytest.raises(OutputRepairRequired,match='decision_request'):
-        decision.require_request(job,dict(next_action=action,route_reason='Continue because uncertainty remains'))
+        decision.require_request(job,dict(next_action=action,scientific_result=science,
+            route_reason='Continue because uncertainty remains'))
     request=dict(decision='mechanism',question='Does the missing target-condition observation contradict this claim?',
         change_criterion='A contradiction under the target condition would reopen the assessment.')
-    assert decision.require_request(job,dict(next_action=action,decision_request=request))==request
+    assert decision.require_request(job,dict(next_action=action,scientific_result=science,
+        decision_request=request))==request
 
 
 @pytest.mark.parametrize('action',['deliver','finish'])
 def test_delivery_assessment_needs_no_fabricated_comparison_or_research_request(action):
-    job=dict(role='A')
-    payload=dict(next_action=action)
+    job=dict(role='A',step=3,evidence_return=delivery_review.make('delivery_review',2,0))
+    payload=dict(next_action=action,scientific_result='Retain the supported result with its stated limitations.')
     assert decision.require_request(job,payload) is None
     assert search.require_portfolio_review(None,job,payload) is None
 
@@ -52,7 +55,18 @@ def test_delivery_assessment_needs_no_fabricated_comparison_or_research_request(
     dict(role='A',purpose='formal_review'),dict(role='A',formal_review={'subject':'exact'}),
     dict(role='A',purpose='closeout')])
 def test_advisory_and_protected_requests_keep_their_own_contract(job):
-    assert decision.require_request(job,dict(next_action='continue_w')) is None
+    assert decision.require_request(job,dict(next_action='continue_w',decision_request=None,
+        scientific_result='No material reasoning issue found in the supplied evidence.')) is None
+
+
+@pytest.mark.parametrize('action',['continue_w','revise_h','extract','deliver','finish'])
+def test_advisory_assessment_cannot_dispatch_or_finalize_with_a_concrete_request(action):
+    job=dict(role='A',step=3,purpose='worker_consultation')
+    request=dict(decision='mechanism',question='Does the missing target-condition observation contradict this claim?',
+        change_criterion='A contradiction under the target condition would reopen the assessment.')
+    with pytest.raises(OutputRepairRequired,match='never dispatch or finalization'):
+        decision.require_request(job,dict(next_action=action,decision_request=request,
+            scientific_result='The target-condition observation remains missing; W should consider this gap.'))
 
 
 def test_retained_repair_binds_its_actual_w_author_instead_of_intervening_a(tmp_path,monkeypatch):

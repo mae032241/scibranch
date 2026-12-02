@@ -458,7 +458,7 @@ def test_current_owner_reads_each_native_original_once_and_seal_consumes_it(scen
     seal=c.seal_result
     job,work,record=_unsealed_finish(scene,monkeypatch,action='wait')
     originals={scene/'jobs/001.json',record/'native-intent.json',record/'native-outcome.json'}
-    read=c.read;science=c.read_scientific_output
+    read=c.read;read_bytes=Path.read_bytes;science=c.read_scientific_output
     reads={path:0 for path in originals};science_reads=[]
     def observed(path):
         path=Path(path)
@@ -467,7 +467,12 @@ def test_current_owner_reads_each_native_original_once_and_seal_consumes_it(scen
     def observed_science(path):
         if Path(path)==record/'science-output.json':science_reads.append(Path(path))
         return science(path)
+    def observed_bytes(path):
+        if path in reads:reads[path]+=1
+        if path==record/'science-output.json':science_reads.append(path)
+        return read_bytes(path)
     monkeypatch.setattr(c,'read',observed)
+    monkeypatch.setattr(Path,'read_bytes',observed_bytes)
     monkeypatch.setattr(c,'read_scientific_output',observed_science)
     inventory=c.accept_current_inventory(scene,1)
     assert reads=={path:1 for path in originals}
@@ -477,8 +482,12 @@ def test_current_owner_reads_each_native_original_once_and_seal_consumes_it(scen
     def consumed(path):
         if Path(path) in originals:pytest.fail('A consumer reopened an accepted current native fact')
         return read(path)
+    def consumed_bytes(path):
+        if path in originals:pytest.fail('A consumer reopened an accepted current native fact')
+        return read_bytes(path)
     def forbidden(*args,**kwargs):pytest.fail('A consumer rebuilt the accepted chain or scientific payload')
     monkeypatch.setattr(c,'read',consumed)
+    monkeypatch.setattr(Path,'read_bytes',consumed_bytes)
     monkeypatch.setattr(c,'science_payload',forbidden)
     monkeypatch.setattr(execution,'accepted_intents',forbidden)
     monkeypatch.setattr(execution,'records',forbidden)

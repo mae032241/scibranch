@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from scidiscovery.research_loop import contracts as c, controller, execution, originals, protocol
+from scidiscovery.research_loop import accepted_budget, contracts as c, controller, execution, originals, protocol
 from test_history_handoff import finish
 from test_lineage_view import scene
 from test_native_execution_inputs import chain, _reviewed_execution
@@ -53,10 +53,12 @@ def test_retained_route_checks_exact_original_parent_and_validates_original_inpu
     finish(root,1,'H',[],action='experiment')
     job=c.build_job(root,2,'W',[1]);work=c.workspace(root,2)
     assert job['direct_originals'][0]['size_bytes']==execution.raw(root,1).stat().st_size
-    assert controller._check_job(root,c.settings(root),2,'W',[1],'',None)==job
+    head = accepted_budget.read(root)
+    raw = c.read(c.regular(root/'jobs/002.json'))
+    assert controller._check_job(root,head.base,2,'W',[1],'',None,head=head,raw=raw)==job
     c._validate_inputs(root,work,job)
     with pytest.raises(ValueError,match='sealed scientific route'):
-        controller._check_job(root,c.settings(root),2,'W',[],'',None)
+        controller._check_job(root,head.base,2,'W',[],'',None,head=head,raw=raw)
     original=execution.raw(root,1)
     original.chmod(0o600);original.write_text('{}')
     # Namespace aliases are supplied at launch; the host validates the bound

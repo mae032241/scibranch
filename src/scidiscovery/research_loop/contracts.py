@@ -147,7 +147,8 @@ def task_seal(root, step):
 def read_accepted_task(root, step, *, head,
         members=('job', 'science_task', 'result_schema')):
     """Acquire only the requested sealed members from one accepted observation."""
-    row = head.row(f'job/{step:03d}')
+    current = head.current_job
+    row = current if current is not None and current['step'] == step else head.row(f'job/{step:03d}')
     seal = None if row is None else row.get('task_seal')
     paths = task_paths(Path(root), step)
     logical = task_paths(Path(head['logical_root']), step)
@@ -347,7 +348,9 @@ def settings(root: Path, job=None):
     if job is not None:
         from . import accepted_budget
         base = settings(root)
-        head = accepted_budget.load(root, base=base) if job.get('configuration_revision') is not None else None
+        needs_head = (job.get('configuration_revision') is not None
+            or not job.get('fork_source') and type(job.get('step')) is int and job['step'] > 0)
+        head = accepted_budget.load(root, base=base) if needs_head else None
         return settings_for_job(root, job, base=base, head=head)
     path = regular(root / 'settings.json')
     identity = read(regular(root / 'settings-identity.json'))
@@ -361,9 +364,12 @@ def settings(root: Path, job=None):
 def settings_for_job(root, job, *, base, head):
     """Select one exact policy using the operation owner's existing facts."""
     from . import originals, configuration_updates
-    if (not job.get('fork_source') and type(job.get('step')) is int and job['step'] > 0
-            and originals.inherited(root, job['step'])):
-        return originals.source_settings(originals.node(root, job['step']))
+    if not job.get('fork_source') and type(job.get('step')) is int and job['step'] > 0:
+        if head is None:
+            raise ValueError('Exact job policy selection requires its accepted head')
+        source = originals.inherited_source_from_head(root, job['step'], head=head)
+        if source is not None:
+            return originals.source_settings(source)
     return configuration_updates.policy_for_job(root, job, base=base, head=head)
 
 
@@ -3314,7 +3320,7 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
     job['role_purpose_instruction']=guidance.role_contract(job, review_phase=review_phase)
     from .protocol import require_job_format
     require_job_format(job)
-    with user_guidance.binding_facts_from_base(root,step,role,None,base=base) as (statements,guidance_current,binding_head):
+    with user_guidance.binding_facts_from_base(root,step,role,None,base=base,sources=parent_facts) as (statements,guidance_current,binding_head):
         if statements:
             job['user_guidance'] = statements
         acceptance=accepted_budget.job_acceptance_from_head(step,head=binding_head)

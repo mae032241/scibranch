@@ -10,7 +10,7 @@ def test_new_prepare_uses_current_guidance_and_rejects_retired_strategy_without_
     selected=c.settings(root)
     assert selected['handoff_protocol']==protocol.CURRENT
     assert 'research_strategy_version' not in selected and 'advisory_scope_version' not in selected
-    assert selected['role_guidance']==guidance.ADVISORY_WORKER_FIRST
+    assert selected['role_guidance']==guidance.WORKER_DELIVERY_OWNER
     public=tmp_path/'public';public.mkdir()
     objective=public/'objective.md';objective.write_text('Keep the original objective.')
     frozen={path:path.read_bytes() for path in (root/'settings.json',root/'settings-identity.json')}

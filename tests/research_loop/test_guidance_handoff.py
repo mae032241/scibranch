@@ -27,22 +27,27 @@ def test_binding_never_enumerates_historical_jobs(scene, monkeypatch):
 
 def test_interrupted_task_acceptance_applies_guidance_once_without_history_scan(scene, monkeypatch):
     advice = user_guidance.submit(scene, 'Retain the missing evidence.', target='E')
-    apply = user_guidance.apply_job
+    write = user_guidance.write_application
 
-    def interrupted(root, job, *, current):
+    def interrupted(root, updates):
         assert (root / 'jobs/001.json').is_file()
         raise OSError('fixture interruption after task publication')
 
-    monkeypatch.setattr(user_guidance, 'apply_job', interrupted)
+    monkeypatch.setattr(user_guidance, 'write_application', interrupted)
     with pytest.raises(OSError, match='fixture interruption'):
         c.build_job(scene, 1, 'E', [])
     task_bytes = (scene / 'jobs/001.json').read_bytes()
-    assert accepted_budget.read(scene).current_job is None
+    head = accepted_budget.read(scene)
+    assert head.current_job['status'] == 'prepared'
+    assert head['prepared_count'] == 1
     path = scene / 'host-control/guidance' / (advice['guidance_id'] + '.json')
     assert c.read(path)['status'] == 'pending'
-    monkeypatch.setattr(user_guidance, 'apply_job', apply)
+    monkeypatch.setattr(user_guidance, 'write_application', write)
     job = c.build_job(scene, 1, 'E', [])
     assert (scene / 'jobs/001.json').read_bytes() == task_bytes
+    recovered = accepted_budget.read(scene)
+    assert recovered.current_job['job_accept_ref'] == head.current_job['job_accept_ref']
+    assert recovered['prepared_count'] == 1
     assert c.read(path) == job['user_guidance'][0]
     assert c.read(path)['status'] == 'applied'
     finish(scene, 1, 'E', [])

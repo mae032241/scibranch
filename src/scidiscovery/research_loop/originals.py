@@ -271,6 +271,31 @@ def inherited(root, step):
         and head.row(f'job/{step:03d}') is None)
 
 
+def inherited_source_from_head(root, step, *, head):
+    """Select an optional inherited original using the owner's accepted head."""
+    from . import handoff_state
+    root = files.check_path(Path(root).absolute())
+    state = handoff_state.current(root)
+    if state is not None and step in state.handles:
+        source = state.handles[step]
+        return source if source.inherited else None
+    if type(step) is not int or step < 1:
+        raise ValueError('Exact positive logical step required')
+    current = head.current_job
+    if (current is not None and current['step'] == step) or head.row(f'job/{step:03d}') is not None:
+        return None
+    manifest = _manifest(root)
+    matches = _prefix_rows(root, manifest, step)
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise ValueError('Scientific node has no unique visible original')
+    source = _source(root, manifest, matches[0]['origin_identity'], step)
+    if state is not None:
+        state.handles[step] = source
+    return source
+
+
 def dependency(source, step, *, seal_ref=None):
     if source.entries is None:
         return node(source.storage_root, step)

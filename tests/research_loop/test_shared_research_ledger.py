@@ -71,23 +71,29 @@ def test_current_research_index_links_complete_accepted_original(tmp_path):
 
 @pytest.mark.parametrize('version',[None,2,c.TASK_VIEW_VERSION])
 def test_task_view_marker_selects_current_producer_and_diagnoses_unsupported_versions(tmp_path,version):
+    from scidiscovery.research_loop import accepted_budget
     root=scene(tmp_path)
     job=c.build_job(root,1,'H',[])
     assert job['task_view_version']==c.TASK_VIEW_VERSION
     task=c.science_view(job,root)
     assert 'public_root' not in task
+    originals={path:path.read_bytes() for path in c.task_paths(root,1).values()}
     if version is None:job.pop('task_view_version')
     else:job['task_view_version']=version
     historical=dict(task,public_root=job['public_root']) if version is None else task
-    shared_input_views.validate_task_from_facts(job,historical)
     if version==c.TASK_VIEW_VERSION:
+        shared_input_views.validate_task_from_facts(job,historical)
         c.require_task_view_version(job)
+        with pytest.raises(ValueError,match='changed its input binding'):
+            shared_input_views.validate_task_from_facts(job,dict(task,public_root=job['public_root']))
     else:
+        with pytest.raises(ValueError,match='Unsupported frozen scientific task view shape'):
+            shared_input_views.validate_task_from_facts(job,historical)
         with pytest.raises(ValueError,match='Unsupported frozen scientific task view version'):
             c.require_task_view_version(job)
-    invalid=task if version is None else dict(task,public_root=job['public_root'])
-    with pytest.raises(ValueError,match='changed its input binding'):
-        shared_input_views.validate_task_from_facts(job,invalid)
+    retained=c.read_accepted_task(root,1,head=accepted_budget.read(root),members=('science_task',))
+    assert retained['science_task']==json.loads(originals[c.workspace(root,1)/'science-task.json'])
+    assert all(path.read_bytes()==raw for path,raw in originals.items())
 
 
 @pytest.mark.parametrize('role',['H','W','A','E'])

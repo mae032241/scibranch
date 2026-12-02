@@ -3,6 +3,7 @@ import pytest
 from pathlib import Path
 
 from scidiscovery.research_loop import contracts as c, fork_sources, originals
+from test_execution_authority import prepare
 from test_fork_source import completed_source
 from test_history_handoff import finish
 from execution_fixtures import execution_registry
@@ -111,7 +112,7 @@ def test_changed_copied_member_does_not_validate_from_manifest_only(tmp_path):
     path = child / originals.FORK_DIRECTORY / entry['storage_path']
     path.chmod(0o600)
     path.write_text('{}')
-    with pytest.raises(ValueError, match='Original size changed'):
+    with pytest.raises(ValueError, match='Retained control content changed'):
         fork_sources.validate_manifest(child, full=True)
 
 
@@ -145,7 +146,9 @@ def test_one_source_sequence_shares_one_manifest_snapshot(tmp_path, monkeypatch)
     for step, role, parents, action in [(3, 'H', [1, 2], 'analyze'), (4, 'A', [3], 'continue_w')]:
         _, _, record = finish(root, step, role, parents, action=action)
         c.write(record / 'native-outcome.json', dict(c.read(record / 'native-outcome.json'), native_started=False))
-    child = tmp_path / 'child'
+    child_context = tmp_path / 'child-context'
+    child_context.mkdir()
+    child, _ = prepare(child_context, enabled=False)
     fork_sources.copy_source(fork_sources.inspect_source(root, 4), child / originals.FORK_DIRECTORY)
     reads = []
     read = originals._json
@@ -290,7 +293,10 @@ def test_portable_local_inputs_use_exact_host_control_records_namespace(tmp_path
     from scidiscovery.research_loop import execution_inputs as inputs, experiments as e, qualification as q
     from test_fork_closure import _copy_closure
     root = completed_source(tmp_path)
-    legacy = tmp_path / 'portable-local-context'
+    legacy_context = tmp_path / 'portable-local-context'
+    legacy_context.mkdir()
+    legacy, _ = prepare(legacy_context, enabled=False)
+    job = c.build_job(legacy, 2, 'W', [])
     paths = []
     def write(path, value):
         actual = legacy / path
@@ -303,11 +309,7 @@ def test_portable_local_inputs_use_exact_host_control_records_namespace(tmp_path
         actual.write_bytes(value)
         paths.append(actual)
         return dict(path=str(actual),  size_bytes=actual.stat().st_size)
-    settings = write('settings.json', dict(goal_id='portable-local-source', handoff_protocol=c.CURRENT))
-    provenance = write('source-provenance/inputs.json', dict(version=1, step=2, edges=[], scope=q.SCOPE))
-    job = dict(step=2, role='W', handoff_protocol=c.CURRENT, global_materials=[], direct_refs=[], material_refs=[],
-        direct_materials=[], selected_inputs=[], source_provenance=provenance)
-    job_ref = write('jobs/002.json', c.job_record(job))
+    job_ref = q._ref(legacy, legacy / 'jobs/002.json')
     intent = write('native-evidence/002/native-intent.json', dict(task_ref=dict(path=str(legacy/job_ref['path']))))
     content = e.encoded(e.INPUT_SOURCES_CONTRACT)
     contract = dict(key=e.INPUT_SOURCES_KEY, kind='source_provenance', schema_id=e.INPUT_SOURCES_SCHEMA,
@@ -331,9 +333,10 @@ def test_portable_local_inputs_use_exact_host_control_records_namespace(tmp_path
         snapshot_files=[dict(authored, name='run.py')], input_sources=dict(contract=contract, view=view),
         config_ref=dict(path=str(legacy/configuration['path'])),
         config_record={key: value for key, value in config.items() if key != 'execution_interface'})
-    identity = dict(goal_id='portable-local-source', settings_ref=dict(path=str(legacy/settings['path'])))
-    local = originals.NodeSource(identity, 2, str(legacy), legacy)
+    local = originals.node(legacy, 2)
+    identity = local.origin_identity
     closure = fork_sources._Closure()
+    closure.task(local)
     for path in paths:
         closure.add(local, path.relative_to(legacy).as_posix())
     child = tmp_path / 'portable-local-reader'

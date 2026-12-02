@@ -1,20 +1,24 @@
 """Current-turn advice never starts a new native call or changes its identity."""
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 
 import pytest
 
-from scidiscovery.research_loop import backends, budget, contracts, turn_input, user_guidance
+from scidiscovery.research_loop import accepted_budget, backends, budget, contracts, turn_input, user_guidance
 from scidiscovery.research_loop.native_app_server import Transport, metadata_json, selected_line
+from test_execution_authority import prepare
 
 
 @pytest.fixture
-def queue(tmp_path, monkeypatch):
-    monkeypatch.setattr(budget, '_ledger_writer', lambda *args, **kwargs: nullcontext())
-    monkeypatch.setattr(budget, '_ledger_writer_from_base', lambda *args, **kwargs: nullcontext())
-    context = turn_input.begin(tmp_path, dict(step=4, role='W'), tmp_path / 'workspace', 0,
-        task_ref=dict(path='jobs/004.json', sha256='a' * 64), base={})
+def queue(tmp_path):
+    root, _ = prepare(tmp_path, enabled=False)
+    job = contracts.build_job(root, 4, 'W', [])
+    work = contracts.workspace(root, 4)
+    task_ref = contracts.record_ref(root / 'jobs/004.json')
+    accepted_budget.accept_native(root, 4, contracts.host_record(work), dict(task_ref=task_ref))
+    context = turn_input.begin(root, job, work, 0,
+        task_ref=task_ref, base=contracts.settings(root))
     turn_input.poll(context, thread='thread', turn='turn')
-    return tmp_path, context
+    return root, context
 
 
 def _request(context):
@@ -66,8 +70,8 @@ def test_delivered_guidance_uses_exact_receipt_across_requester_attempts(queue):
         turn_input.poll(context,event=turn_input.Inbox.receipt(_request(context),'accepted'))
         turn_input.retire(context)
         if number==0:
-            context=turn_input.begin(root,dict(step=4,role='W'),root/'workspace',1,
-                task_ref=first['task_ref'],base={})
+            context=turn_input.begin(root,dict(step=4,role='W'),contracts.workspace(root,4),1,
+                task_ref=first['task_ref'],base=first['base'])
             turn_input.poll(context,thread='thread',turn='second-turn');contexts.append(context)
     delivered=_delivered(root,first)
     assert [row['text'] for row in delivered]==['Exact live advice 0','Exact live advice 1']
@@ -162,7 +166,7 @@ def test_optional_queue_begin_failure_does_not_prevent_native_launch(queue, monk
         return write(path, value)
     monkeypatch.setattr(contracts, 'write', unavailable)
     assert turn_input.begin(root, dict(step=5, role='H'), root / 'other', 0,
-        task_ref={}, base={}) is None
+        task_ref={}, base=contracts.settings(root)) is None
 
 
 @pytest.mark.parametrize('operation', ['begin', 'poll', 'retire', 'end'])
@@ -179,7 +183,7 @@ def test_core_writer_identity_errors_are_not_optional_queue_failures(queue, monk
     adapter = backends.Protocol(dict(native_launcher_argv=['fixture']))
     actions = dict(
         begin=lambda: turn_input.begin(root, dict(step=5, role='H'), root / 'other', 0,
-            task_ref={}, base={}),
+            task_ref={}, base=context['base']),
         poll=lambda: adapter.poll_turn_input(context, thread='thread', turn='turn'),
         retire=lambda: adapter.retire_turn_input(context),
         end=lambda: adapter.end_turn_input(context))
@@ -214,7 +218,7 @@ def test_codex_steer_receipt_does_not_change_lifecycle(queue):
     user_guidance.submit(root, 'Existing turn advice', target='W')
     request = _request(context)
     events, sent = [], []
-    transport = Transport({}, emit=events.append, send=sent.append)
+    transport = Transport(dict(config={}), emit=events.append, send=sent.append)
     transport.stage, transport.thread, transport.turn = 4, 'thread', 'turn'
     transport.queue_input(request)
     assert sent[0]['method'] == 'turn/steer'
@@ -237,7 +241,7 @@ def test_codex_uncertain_write_is_not_repeated(queue):
     events = []
     def broken(_request):
         raise BrokenPipeError()
-    transport = Transport({}, emit=events.append, send=broken)
+    transport = Transport(dict(config={}), emit=events.append, send=broken)
     transport.stage, transport.thread, transport.turn = 4, 'thread', 'turn'
     inbox = turn_input.Inbox(context['inbox'])
     for item in inbox.requests('thread', 'turn'):

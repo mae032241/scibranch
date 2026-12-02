@@ -15,12 +15,22 @@ def _no_read(*args, **kwargs):
     pytest.fail('A guidance/admission consumer reopened a produced fact')
 
 
+def _publish_task_seal(root, job):
+    # Admission consumes the completed originals; rendering is outside this
+    # fixture's scope, so retain only the explicit task and guidance identity.
+    values = dict(job=job, science_task=dict(step=job['step'], role=job['role'],
+        user_guidance=job['user_guidance']), result_schema=c.result_schema(job['role']))
+    for name, path in c.task_paths(root, job['step']).items():
+        c.write(path, values[name])
+    return c.task_seal(root, job['step'])
+
+
 def test_guidance_consumers_publish_through_the_real_binding_writer_without_reads(scene, monkeypatch):
     advice = user_guidance.submit(scene, 'Keep the missing observation explicit.', target='E')
     base = c.settings(scene)
     with user_guidance.binding_from_base(scene, 1, 'E', None, base=base) as (statements, current):
         job = dict(step=1, role='E', user_guidance=statements)
-        c.write(scene / 'jobs/001.json', job)
+        seal = _publish_task_seal(scene, job)
         facts = accepted_budget.job_acceptance_facts(scene, 1, base=base)
         with monkeypatch.context() as blocked:
             blocked.setattr(c, 'read', _no_read)
@@ -31,7 +41,7 @@ def test_guidance_consumers_publish_through_the_real_binding_writer_without_read
             assert user_guidance.select_binding(1, 'E', None,
                 current=current, revocations={}) == statements
             state = accepted_budget.accept_job_from_facts(scene, 1, job,
-                facts=facts, guidance_current=current)
+                facts=facts, guidance_current=current, seal=seal)
         assert state.current_job['step'] == 1
     path = scene / 'host-control/guidance' / f'{advice["guidance_id"]}.json'
     assert c.read(path) == statements[0]
@@ -40,11 +50,12 @@ def test_guidance_consumers_publish_through_the_real_binding_writer_without_read
     # The retained acceptance branch also consumes its already produced row.
     with budget._ledger_writer_from_base(scene, base=base):
         facts = accepted_budget.job_acceptance_facts(scene, 1, base=base)
+        retained_current = {advice['guidance_id']: c.read(path)}
         with monkeypatch.context() as blocked:
             blocked.setattr(c, 'read', _no_read)
             blocked.setattr(accepted_budget.AcceptedState, 'row', _no_read)
             retained = accepted_budget.accept_job_from_facts(scene, 1, job,
-                facts=facts, guidance_current={})
+                facts=facts, guidance_current=retained_current)
         assert retained['prepared_count'] == 1
 
 
@@ -54,14 +65,14 @@ def test_guidance_revision_rejection_consumes_the_exact_current_original(scene, 
     with user_guidance.binding_from_base(scene, 1, 'E', None, base=base) as (statements, current):
         job = dict(step=1, role='E',
             user_guidance=[dict(statements[0], revision=statements[0]['revision'] + 1)])
-        c.write(scene / 'jobs/001.json', job)
+        seal = _publish_task_seal(scene, job)
         facts = accepted_budget.job_acceptance_facts(scene, 1, base=base)
         with monkeypatch.context() as blocked:
             blocked.setattr(c, 'read', _no_read)
             blocked.setattr(accepted_budget.AcceptedState, 'row', _no_read)
             with pytest.raises(ValueError, match='Frozen guidance revision changed'):
                 accepted_budget.accept_job_from_facts(scene, 1, job,
-                    facts=facts, guidance_current=current)
+                    facts=facts, guidance_current=current, seal=seal)
     assert accepted_budget.read(scene).current_job is None
     path = scene / 'host-control/guidance' / f'{advice["guidance_id"]}.json'
     assert c.read(path)['status'] == 'pending'

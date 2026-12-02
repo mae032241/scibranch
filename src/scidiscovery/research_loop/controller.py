@@ -1465,7 +1465,7 @@ class _RunCursor:
 
 def _recover_cursor(root, *, fork, resumed, head, events):
     """Load retained routing facts once; new admission belongs to advancement."""
-    from . import accepted_budget, fork_runtime
+    from . import accepted_budget, originals
     route=Route(role='W')
     completed,first_step,last=0,1,None
     supervision_request=None
@@ -1482,15 +1482,19 @@ def _recover_cursor(root, *, fork, resumed, head, events):
         payload=budget.resume_cursor(root,resumed,events=events)
         source_steps=[ref['step'] for ref in payload['source_refs']]
         current_h,current_w=route.current_h,route.current_w
+        source_jobs={}
         for number in source_steps:
-            source_role=fork_runtime.source_job(root,number)['role']
+            owner=originals.node_from_head(root,number,head=head)
+            source_jobs[number]=(owner,originals.source_job(owner))
+            source_role=source_jobs[number][1]['role']
             if source_role=='H':current_h=number
             if source_role=='W':current_w=number
         route=_route_from_payload(payload,current_h=current_h,current_w=current_w)
         supervision_request=payload.get('supervision_request')
         completed=max(source_steps,default=0)
-        last=handoff_state.read_sealed(root,completed) if completed else None
-        resumed_source=fork_runtime.source_job(root,completed) if completed else None
+        if completed:
+            owner,resumed_source=source_jobs[completed]
+            last=handoff_state.read_sealed(root,completed,owner=owner)
         first_step=resumed['first_step']
     unavailable=accepted_budget.unavailable_consultation(root,head=head)
     saved=(unavailable['route'] if unavailable is not None else
@@ -1509,16 +1513,24 @@ def _recover_cursor(root, *, fork, resumed, head, events):
                 current_h=head['search']['last_h'],current_w=head['search']['last_w'])
             supervision_request=job.get('supervision_request')
             completed=head['prefix']['tip']['step'] if head['prefix']['tip'] is not None else 0
-            last=handoff_state.read_sealed(root,completed) if completed else None
+            if completed:
+                owner=originals.node_from_head(root,completed,head=head)
+                last=handoff_state.read_sealed(root,completed,owner=owner)
+            else:last=None
             first_step=slot['step']
         if fork is not None and completed and resumed_source is None:
-            resumed_source=fork_runtime.source_job(root,completed)
-            if last is None:last=handoff_state.read_sealed(root,completed)
+            owner=originals.node_from_head(root,completed,head=head)
+            resumed_source=originals.source_job(owner)
+            if last is None:last=handoff_state.read_sealed(root,completed,owner=owner)
         return _RunCursor(route,completed,first_step,last,supervision_request,resumed_source)
     completed=saved['completed']
     route=_route_from_payload(saved['route'],current_h=saved['current_h'],current_w=saved['current_w'])
-    last=handoff_state.read_sealed(root,completed)
-    job=fork_runtime.source_job(root,completed)
+    if resumed_source is not None and resumed_source['step']==completed:
+        job=resumed_source
+    else:
+        owner=originals.node_from_head(root,completed,head=head)
+        last=handoff_state.read_sealed(root,completed,owner=owner)
+        job=originals.source_job(owner)
     return _RunCursor(route,completed,saved.get('next_step',completed+1),last,
         saved.get('supervision_request'),job)
 

@@ -434,7 +434,7 @@ def test_native_transport_exception_keeps_safe_actual_cause_without_request_body
     from scidiscovery.research_loop import native_app_server,native_usage
     error=OSError(5,'private request prompt=hidden-control cookie=hidden-cookie','/private/native/request.json')
     captured=[]
-    transport=native_app_server.Transport({},emit=captured.append,send=lambda value:None)
+    transport=native_app_server.Transport(dict(config={}),emit=captured.append,send=lambda value:None)
     transport.turn_submission_possible=True
     transport.diagnostic('rpc_response','native_io_error',error=error)
     selected=native_usage.actionable_stop(dict(technical_diagnostic=captured[0]['diagnostic']))

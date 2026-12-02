@@ -20,7 +20,11 @@ def research_bridge(tmp_path,monkeypatch):
     private=tmp_path/'private';private.mkdir()
     ledger_path=private/'submission-ledger.sqlite'
     records=private/'records';(records/'calls').mkdir(parents=True)
-    config=dict(record_dir=str(records),scope=dict(role='W',step=1),max_seconds=30)
+    config=dict(record_dir=str(records),scope=dict(role='W',step=1),max_seconds=30,
+        native_attempt=dict(number=0),execution_interface=dict(executor='fixture:command'))
+    original_config=tmp_path/'host-runtime/experiment-control/001/interfaces/000.json'
+    original_config.parent.mkdir(parents=True)
+    original_config.write_bytes(e.encoded(config))
     client=dict(worker_view_version=1,step=1,attempt=0)
     config_path=work/'work/experiment-config.json';config_path.write_text(json.dumps(client))
     server=SimpleNamespace(work=work,directory=work/'work/experiment',
@@ -331,27 +335,41 @@ def test_diagnostic_reporter_deduplicates_same_actual_exception_within_execute(r
     assert not (server.diagnostic.parent/'execution-diagnostics').exists()
 
 
-def test_pending_cached_unknown_keeps_original_diagnostic_links(research_bridge,monkeypatch):
+def test_pending_cached_unknown_keeps_original_diagnostic_links(research_bridge):
     server,main,dispatch=research_bridge
     research=server.work/'work/research.json';research.write_text('{}')
     def classified(argv):
+        context=e._SUBMISSION_LEDGER_CONTEXT.get()
+        assert context is not None
+        context.bind_call('original-call')
         for note in ('First owner error','Second owner error'):
             try:raise RuntimeError(note)
             except RuntimeError as error:e._diagnostic(error,'Preserve original call',config=server.configuration)
-        print(json.dumps(dict(status='unknown',accepted=True,call_id='original-call')))
+        print(json.dumps(dict(status='unknown',call_id='original-call')))
         return 3
     main.side_effect=classified
-    monkeypatch.setattr(bridge,'_response_calls',lambda *args:[dict(call_id='original-call')])
-    monkeypatch.setattr(bridge,'_verify_calls',lambda *args,**kwargs:False)
     response,raw=submit(server,['run','--script','code/explore.py','--research','work/research.json'])
     original=response['result']['diagnostic'];related=response['result']['related_diagnostics']
-    saved=(server.work/original['path']).read_bytes()
+    assert len(related)==1 and related[0]['reference']!=original['reference']
+    diagnostics=[original,*related]
+    saved={path:path.read_bytes() for reference in diagnostics for path in (
+        server.work/reference['path'],server.diagnostic.parent/(reference['reference']+'.json'))}
+    traces=[json.loads(saved[server.diagnostic.parent/(reference['reference']+'.json')])['traceback']
+        for reference in diagnostics]
+    assert any('First owner error' in trace for trace in traces)
+    assert any('Second owner error' in trace for trace in traces)
+    ledger=submission_ledger.SubmissionLedger(server.ledger_path)
+    row=ledger.get(1,'S001')
+    assert row['state']=='unknown' and row['call_id']=='original-call'
+    assert row['result_ref']==dict(kind='bound_call',call_id='original-call',
+        submission_ref='S001',origin_attempt=0)
     bridge._handle(server,raw)
     cached=json.loads((server.directory/'response.json').read_bytes())
     assert cached['result']['status']=='unknown'
     assert cached['result']['diagnostic']==original
     assert cached['result']['related_diagnostics']==related
-    assert (server.work/original['path']).read_bytes()==saved
+    assert all(path.read_bytes()==content for path,content in saved.items())
+    assert ledger.get(1,'S001')==row
     main.assert_called_once()
 
 

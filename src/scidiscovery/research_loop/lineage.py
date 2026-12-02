@@ -385,7 +385,7 @@ def load_source_records(root, before_step, *, source_facts, base, head, job=None
         base=base,head=head,source_cutoff=source_cutoff,extra_steps=extra_steps)
     from . import execution_recovery
     recovery_refs = (originals.frozen_recovery_refs(root, before_step) if (Path(root) / originals.MANIFEST).exists()
-        else originals.recovery_refs(originals.node_from_base(root,before_step,base=base),job)
+        else originals.recovery_refs(originals.node_from_head(root,before_step,head=head),job)
             if job is not None else execution_recovery.prefix(root,before_step))
     from . import handoff_state
     with handoff_state.loading():

@@ -126,7 +126,7 @@ def test_r8_requester_and_producer_job_views_share_one_operation_sources(tmp_pat
     requester_record = c.read(root / 'jobs/003.json')
     reads = []
     read = c.read
-    original_json = originals._json
+    read_bytes = Path.read_bytes
     def reading(path):
         if path.name == 'result-identity.json':
             reads.append(path)
@@ -134,9 +134,9 @@ def test_r8_requester_and_producer_job_views_share_one_operation_sources(tmp_pat
     def reading_original(path):
         if path == root / 'jobs/002.json':
             reads.append(path)
-        return original_json(path)
+        return read_bytes(path)
     monkeypatch.setattr(c, 'read', reading)
-    monkeypatch.setattr(originals, '_json', reading_original)
+    monkeypatch.setattr(Path, 'read_bytes', reading_original)
     sources = {}
     requester = handoff_state.material_inputs(root, requester_record, sources=sources)
     producer_record = sources[2]['job']

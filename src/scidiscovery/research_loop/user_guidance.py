@@ -173,22 +173,30 @@ def binding_from_base(root, step, role, retained, *, base):
 
 
 @contextmanager
-def binding_facts_from_base(root, step, role, retained, *, base):
+def binding_facts_from_base(root, step, role, retained, *, base, sources=None):
     """Keep current facts under the original lock through publication and accept."""
     with budget._ledger_writer_from_base(root, base=base):
         current, revocations = load_binding_facts(root, retained=retained)
-        head, current = _settle_accepted(root, base=base, current=current)
+        head, current = _settle_accepted(root, base=base, current=current, sources=sources)
         yield select_binding(step, role, retained,
             current=current, revocations=revocations), current, head
 
 
-def _settle_accepted(root, *, base, current):
+def _settle_accepted(root, *, base, current, sources=None):
     """Finish accepted bindings under the existing writer before future mutation."""
     from . import accepted_budget
     head = accepted_budget.recover(root, accepted_budget.load(root, base=base))
     accepted = head.current_job
     if accepted is not None:
-        job = contracts.read_accepted_job(root, accepted['step'], head=head)
+        known = sources.get(accepted['step']) if sources is not None else None
+        if known is None:
+            job = contracts.read_accepted_job(root, accepted['step'], head=head)
+        else:
+            if (known.get('seal', {}).get('job_ref') != accepted['job_ref']
+                    or known['job']['step'] != accepted['step'] or known['job']['role'] != accepted['role']
+                    or Path(known['owner'].original_root) != Path(root)):
+                raise ValueError('Loaded guidance owner differs from the accepted current job')
+            job = known['job']
         values = job.get('user_guidance', [])
         inherited = _inherited_binding(root, job)
         for value in values:
@@ -203,7 +211,8 @@ def _settle_accepted(root, *, base, current):
     return head, current
 
 
-def _application_updates(job, *, current):
+def application_updates(job, *, current):
+    """Validate the exact bound guidance and return pending writes."""
     updates = {}
     for value in job.get('user_guidance', []):
         identity = value['guidance_id']
@@ -224,15 +233,19 @@ def _application_updates(job, *, current):
     return updates
 
 
+def write_application(root, updates):
+    for identity, value in updates.items():
+        contracts.write(_path(root, identity), value)
+
+
 def apply_job(root, job, *, current):
     """Apply the advice bound to this published task under its accept lock.
 
     A retained task repeats this exact write after an interrupted publication;
     no other job needs to be opened to establish its binding.
     """
-    updates = _application_updates(job, current=current)
-    for identity, value in updates.items():
-        contracts.write(_path(root, identity), value)
+    updates = application_updates(job, current=current)
+    write_application(root, updates)
     return dict(current, **updates)
 
 

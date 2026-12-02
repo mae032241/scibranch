@@ -11,7 +11,8 @@ from scidiscovery.operations.execution import LocalFileDescriptor
 from scidiscovery.research_loop.protocol import CURRENT
 from scidiscovery.research_loop import (code_versions, contracts as c, execution, execution_inputs as inputs,
     execution_authority as authority, experiments as e, local_experiments as local, material_references,
-    originals, qualification as q)
+    accepted_budget, budget, originals, qualification as q)
+from test_execution_authority import prepare
 
 
 def _saved(path, value):
@@ -273,15 +274,36 @@ def test_observation_control_read_does_not_replace_missing_pin_consumption_check
     assert seen==[(value['root'],1,value['accepted']['call_id'],value['accepted']['code_version'])]
 
 
+def _accept_control_job(root, job):
+    """Publish exact synthetic task originals through their real admission owner."""
+    job = dict(job, handoff_protocol=CURRENT)
+    with budget._ledger_writer(root) as base:
+        facts = accepted_budget.job_acceptance_facts(root, job['step'], base=base)
+        c.publish_task(root, job, science_task=dict(step=job['step'], role=job['role']),
+            result_schema=c.result_schema(job['role']), facts=facts, guidance_current={})
+    return job
+
+
+def _seal_control_job(root, step, seal):
+    """Close a zero-usage fixture attempt without launching a native process."""
+    record = root / 'native-evidence' / f'{step:03d}'
+    intent = dict(task_ref=c.record_ref(root / 'jobs' / f'{step:03d}.json'))
+    accepted_budget.accept_native(root, step, record, intent)
+    head = accepted_budget.accept_terminal(root, step, record,
+        meter=dict(input_tokens=0, cached_input_tokens=0, output_tokens=0), unknown=False,
+        metering=dict(coverage='terminal', reporting_delay_unmeasured=False,
+            inflight_usage_unknown=False, subagent_usage_coverage='none'))
+    accepted_budget.publish_scientific_seal(root, step, prefix=head.prefix, role='W',
+        result_ref=c.record_ref(seal), search_ref=head['search_ref'])
+
+
 def _compiler_source_call(tmp_path,monkeypatch,*,mixed=None,input_slots=False):
     """Already accepted controls with deliberately absent scientific packages."""
-    root=tmp_path/'compiler-instance';call='compiler-consumer';identity='d'*32
-    _saved(root/'settings.json',dict(skills=None,goal_id='compiler-source-fixture'))
-    _saved(root/'settings-identity.json',dict(path='settings.json'))
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    root,_=prepare(tmp_path,enabled=False);call='compiler-consumer';identity='d'*32
     step=2 if input_slots else 1;requester=step+1;frozen=[];frozen_refs=[];slots=[];input_seal=None
     if input_slots:
-        first=dict(step=1,role='W',worker_view_version=1,material_refs=[],selected_inputs=[])
-        _saved(root/'jobs/001.json',first)
+        first=_accept_control_job(root,dict(step=1,role='W',worker_view_version=1,material_refs=[],selected_inputs=[]))
         input_material=dict(path='inputs/parents/001/artifacts/data.dat',
             source=str(c.workspace(root,1)/'artifacts/data.dat'),size_bytes=10)
         other=deepcopy(input_material);other['path']=other['path'].replace('data.dat','more.dat')
@@ -290,16 +312,17 @@ def _compiler_source_call(tmp_path,monkeypatch,*,mixed=None,input_slots=False):
             raw_ref=_saved(root/'native-evidence/001/science-output.json',dict(fixture='sealed raw output')),
             materials=[input_material,other])
         _saved(input_seal,input_value)
+        _seal_control_job(root,1,input_seal)
         input_sources={1:dict(owner=originals.node(root,1),job=first,seal=input_value)}
         frozen_refs=material_references.references([input_material],sources=input_sources)
-        original=dict(instance_id='compiler-source-fixture',producer_step=1,producer_seal=q._ref(root,input_seal),
+        original=dict(instance_id=c.settings(root)['goal_id'],producer_step=1,producer_seal=q._ref(root,input_seal),
             material_path=input_material['path'],size_bytes=input_material['size_bytes'])
         frozen=[input_material]
         slots=[dict(semantic_name=name,alias=input_material['path'],size_bytes=input_material['size_bytes'],
             media_type='application/octet-stream',original=deepcopy(original)) for name in ('slot-a','slot-b')]
     assert all(set(row)=={'path','source','size_bytes'} for row in frozen)
     producer_job=root/'jobs'/f'{step:03d}.json'
-    _saved(producer_job,dict(step=step,role='W',worker_view_version=1,material_refs=frozen_refs,selected_inputs=[]))
+    _accept_control_job(root,dict(step=step,role='W',worker_view_version=1,material_refs=frozen_refs,selected_inputs=[]))
     producer_scope=dict(step=step,role='W',job_ref=c.record_ref(producer_job));attempt=dict(number=0)
     declaration=dict(key='implementation_authoring',kind='authoring',size_bytes=1)
     producer_interface=dict(public_capabilities=[declaration])
@@ -327,9 +350,10 @@ def _compiler_source_call(tmp_path,monkeypatch,*,mixed=None,input_slots=False):
     seal=root/'native-evidence'/f'{step:03d}'/'result-identity.json';_saved(seal,dict(job_ref=c.record_ref(producer_job),
         raw_ref=_saved(root/'native-evidence'/f'{step:03d}'/'science-output.json',dict(fixture='sealed raw output')),
         materials=[material],compiled_implementations=[sealed]))
+    _seal_control_job(root,step,seal)
     job=root/'jobs'/f'{requester:03d}.json'
     producer_sources={step:dict(owner=originals.node(root,step),job=c.read(producer_job),seal=c.read(seal))}
-    _saved(job,dict(step=requester,role='W',worker_view_version=1,selected_inputs=[],
+    _accept_control_job(root,dict(step=requester,role='W',worker_view_version=1,selected_inputs=[],
         material_refs=material_references.references([material],sources=producer_sources)))
     scope=dict(step=requester,role='W',job_ref=c.record_ref(job))
     body=dict(scope=scope,native_attempt=attempt,max_seconds=10,
@@ -339,6 +363,7 @@ def _compiler_source_call(tmp_path,monkeypatch,*,mixed=None,input_slots=False):
     config=dict(body,execution_interface=interface)
     native=root/'native-evidence'/f'{requester:03d}';_saved(native/'experiment-config.json',config)
     intent=native/'native-intent.json';_saved(intent,dict(task_ref=c.record_ref(job)))
+    accepted_budget.accept_native(root,requester,native,c.read(intent))
     subject=dict(producer_step=step,producer_seal=q._ref(root,seal),material=material)
     request=dict(kind='execution_authorization',options=list(authority.OPTIONS),call_id=call,
         job=q._ref(root,job),native_intent=q._ref(root,intent),subject=subject,

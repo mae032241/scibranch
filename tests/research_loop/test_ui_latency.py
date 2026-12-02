@@ -125,16 +125,17 @@ def test_saved_time_does_not_erase_clock_records_without_a_start(tmp_path, monke
 
 
 def test_saved_paused_reanchor_preserves_closed_active_consumption(tmp_path, monkeypatch):
+    root, _ = prepare(tmp_path, enabled=False)
     settings = dict(max_tokens=100, max_seconds=60, max_steps=5, time_budget_basis='active')
     start = dict(at_unix=100., at_boottime=10., boot_id='original')
-    c.write(tmp_path / 'host-started.json', start)
+    c.write(root / 'host-started.json', start)
     events = [dict(kind='clock', phase='advance', **start),
         dict(kind='clock', phase='paused', at_unix=105., at_boottime=15., boot_id='original'),
         dict(kind='clock', phase='paused', at_unix=1000., at_boottime=1., boot_id='new', reanchor={'version': 1}),
         dict(kind='clock', phase='advance', at_unix=1002., at_boottime=3., boot_id='new'),
         dict(kind='clock', phase='paused', at_unix=1005., at_boottime=6., boot_id='new')]
     monkeypatch.setattr(budget, 'clock_stamp', lambda: pytest.fail('Paused active consumption uses only recorded intervals'))
-    value = ui_saved_status._budget(tmp_path, settings, events)
+    value = ui_saved_status._budget(root, settings, events)
     assert value['consumed_seconds'] == 8 and value['seconds_remaining'] == 52
     assert value['paused_seconds'] is None and value['elapsed_seconds'] is None
 

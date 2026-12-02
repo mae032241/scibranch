@@ -406,7 +406,10 @@ def test_review_subject_from_requester_keeps_artifact_but_not_its_conclusion(tmp
     assert not (work/'inputs/parents/002/conclusion.json').exists()
     assert not (work/'inputs/parents/002/artifacts/unrelated.txt').exists()
     assert not (work/'inputs/history').exists()
-    assert controller._check_job(root,c.settings(root),3,'A',[2],review.QUESTION,back)==job
+    head=accepted_budget.read(root)
+    raw=c.read(c.regular(root/'jobs/003.json'))
+    assert controller._check_job(root,head.base,3,'A',[2],review.QUESTION,back,
+        head=head,raw=raw)==job
 
 
 def compact_identity_fixture():

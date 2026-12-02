@@ -1,4 +1,4 @@
-"""Bounded display-cache lifecycle tests; no native runner or real instance."""
+"""Bounded display-cache lifecycle tests; no native runner or scientific execution."""
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import json
@@ -6,7 +6,7 @@ import threading
 
 import pytest
 
-from scidiscovery.research_loop import budget, contracts as c, ui_errors, ui_mechanisms, ui_saved_status, ui_view
+from scidiscovery.research_loop import budget, contracts as c, controller, ui_errors, ui_mechanisms, ui_saved_status, ui_view
 from scidiscovery.research_loop.instance_ui import InstanceUI
 
 
@@ -53,7 +53,7 @@ def synthetic_saved(monkeypatch, root, count):
 def test_overview_past_node_capacity_reuses_history_and_retains_old_a_choice(tmp_path, monkeypatch):
     versions, nodes, observations, reads = synthetic_saved(monkeypatch, tmp_path, 259)
     visible = list(range(1, 258))
-    nodes[1].update(job=dict(role='A'), payload=dict(next_action='continue_w', candidate_recommendation='candidate-2'))
+    nodes[1].update(job=dict(role='A', final_only=True), payload=dict(next_action='deliver', candidate_recommendation='candidate-2'))
     observations[1] = None
     monkeypatch.setattr(ui_saved_status, 'visible_steps', lambda root: list(visible))
     monkeypatch.setattr(ui_view, 'cleaner', lambda root: lambda text, limit=16384: str(text)[:limit])
@@ -90,7 +90,7 @@ def test_overview_past_node_capacity_reuses_history_and_retains_old_a_choice(tmp
 
     # A new explicit absence of a recommendation supersedes the old choice.
     visible.append(259)
-    nodes[259].update(job=dict(role='A'), payload=dict(next_action='continue_w', candidate_recommendation=None))
+    nodes[259].update(job=dict(role='A', final_only=True), payload=dict(next_action='finish', candidate_recommendation=None))
     observations[259] = None
     assert project()['recommended'] is None
     # A removed old source is a visible gap, never a cached complete count.
@@ -112,8 +112,8 @@ def test_a_implementation_choice_tracks_its_exact_source(tmp_path, monkeypatch, 
     nodes[2]['seal']['materials'] = [dict(path='inputs/parents/002/artifacts/model.py')]
     observations[2] = dict(candidates=[dict(id='original-candidate', label='Original',
         implementation='history/nodes/002/artifacts/model.py')])
-    nodes[3].update(job=dict(role='A', worker_view_version=1, history=dict(nodes=[dict(step=2)])),
-        payload=dict(next_action='continue_w', candidate_recommendation='W002-I001'))
+    nodes[3].update(job=dict(role='A', final_only=True, worker_view_version=1, history=dict(nodes=[dict(step=2)])),
+        payload=dict(next_action='deliver', candidate_recommendation='W002-I001'))
     observations[3] = None
     monkeypatch.setattr(ui_saved_status, 'visible_steps', lambda root: [2, 3])
     monkeypatch.setattr(ui_view, 'cleaner', lambda root: lambda text, limit=16384: str(text)[:limit])
@@ -149,14 +149,14 @@ def test_a_implementation_choice_tracks_its_exact_source(tmp_path, monkeypatch, 
 @pytest.mark.parametrize('failure', ['missing', 'value_error', 'json_error'])
 def test_later_a_missing_choice_source_never_revives_earlier_recommendation(tmp_path, monkeypatch, failure):
     versions, nodes, observations, _ = synthetic_saved(monkeypatch, tmp_path, 3)
-    nodes[1].update(job=dict(role='A'),
-        payload=dict(next_action='continue_w', candidate_recommendation='earlier-candidate'))
+    nodes[1].update(job=dict(role='A', final_only=True),
+        payload=dict(next_action='deliver', candidate_recommendation='earlier-candidate'))
     observations[1] = None
     nodes[2]['seal']['materials'] = [dict(path='inputs/parents/002/artifacts/model.py')]
     observations[2] = dict(candidates=[dict(id='later-candidate', label='Later',
         implementation='history/nodes/002/artifacts/model.py')])
-    nodes[3].update(job=dict(role='A', worker_view_version=1, history=dict(nodes=[dict(step=2)])),
-        payload=dict(next_action='continue_w', candidate_recommendation='W002-I001'))
+    nodes[3].update(job=dict(role='A', final_only=True, worker_view_version=1, history=dict(nodes=[dict(step=2)])),
+        payload=dict(next_action='deliver', candidate_recommendation='W002-I001'))
     observations[3] = None
     monkeypatch.setattr(ui_saved_status, 'visible_steps', lambda root: [1, 2, 3])
     monkeypatch.setattr(ui_view, 'cleaner', lambda root: lambda text, limit=16384: str(text)[:limit])
@@ -193,7 +193,7 @@ def test_later_a_missing_choice_source_never_revives_earlier_recommendation(tmp_
     restored = project()
     assert restored['recommended'] == 'restored-candidate'
     assert 'recommendation_gap' not in restored['candidates']
-    # Audit requests do not replace the earlier ordinary A's choice.
+    # Audit requests do not replace the earlier final A's choice.
     versions[2] = None
     versions[3] += 1
     nodes[3]['payload']['next_action'] = 'audit'
@@ -202,7 +202,7 @@ def test_later_a_missing_choice_source_never_revives_earlier_recommendation(tmp_
     assert 'recommendation_gap' not in audit['candidates']
     # An explicit later None replaces the old choice without a source gap.
     versions[3] += 1
-    nodes[3]['payload'].update(next_action='continue_w', candidate_recommendation=None)
+    nodes[3]['payload'].update(next_action='finish', candidate_recommendation=None)
     absent = project()
     assert absent['recommended'] is None and 'recommendation_gap' not in absent['candidates']
 
@@ -327,10 +327,15 @@ def test_history_page_keeps_frozen_prefix_and_clear_expires_it(tmp_path, monkeyp
     ('elapsed', dict(at_unix=109., at_boottime=20., boot_id='original'), None),
 ])
 def test_saved_budget_uses_control_clock_intervals(tmp_path, monkeypatch, basis, now, expected):
-    """One start file and two in-memory clock facts; no admission fixture."""
+    """Accepted empty custody with two supplied historical clock facts."""
     settings = dict(max_tokens=100, max_seconds=1000, max_steps=5, time_budget_basis=basis)
+    public = tmp_path / 'public'; public.mkdir()
+    objective = public / 'objective.md'; objective.write_text('Control clock fixture; no scientific execution.')
+    root = tmp_path / 'instance'
+    controller.prepare(root, objective, public, ['fixture-never-launch'], max_tokens=100,
+        max_seconds=1000, max_steps=5, model='fixture', reasoning_effort='high', search_policy=None)
     start = dict(at_unix=100., at_boottime=10., boot_id='original')
-    c.write(tmp_path / 'host-started.json', start)
+    c.write(root / 'host-started.json', start)
     events = [dict(kind='clock', phase='advance', **start),
         dict(kind='clock', phase='waiting', at_unix=105., at_boottime=15., boot_id='original')]
     monkeypatch.setattr(budget, 'clock_stamp', lambda: dict(now))
@@ -339,7 +344,7 @@ def test_saved_budget_uses_control_clock_intervals(tmp_path, monkeypatch, basis,
         calls.append(options)
         return original(before, after, **options)
     monkeypatch.setattr(budget, '_duration', counted)
-    value = ui_saved_status._budget(tmp_path, settings, events)
+    value = ui_saved_status._budget(root, settings, events)
     assert calls and all(set(options) == {'legacy_elapsed', 'exclude_downtime'}
         and options['legacy_elapsed'] == (basis == 'elapsed') for options in calls)
     assert sum(options['exclude_downtime'] is True for options in calls) == (3 if basis == 'active' else 0)
@@ -347,9 +352,9 @@ def test_saved_budget_uses_control_clock_intervals(tmp_path, monkeypatch, basis,
         assert value['time_status'] == 'unknown'
         assert value['consumed_seconds'] is None and value['seconds_remaining'] is None
         with pytest.raises(ValueError):
-            budget._snapshot(tmp_path, settings, events, sample_stamp=now)
+            budget._snapshot(root, settings, events, sample_stamp=now)
     else:
-        authority = budget._snapshot(tmp_path, settings, events, sample_stamp=now)
+        authority = budget._snapshot(root, settings, events, sample_stamp=now)
         # Omitted active_waiting_policy retains historical waiting charges.
         consumed = expected
         assert value['time_status'] == 'recorded' and value['consumed_seconds'] == consumed

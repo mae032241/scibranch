@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from scidiscovery.research_loop import experiments, instance_ui, protocol, ui_components, ui_mechanisms, ui_saved_status, ui_semantics, ui_view, worker_research
-from test_ui_view import FakeReader, sealed
+from test_ui_view import FakeReader, empty_earlier_sources, sealed
 
 
 def clean(value,limit=16384):
@@ -134,14 +134,17 @@ def test_inherited_investment_counts_can_overlap_without_double_counting_total()
     assert ui_saved_status._public_investment(value,{}) is None
 
 
-def test_consultation_does_not_decide_round_and_delivery_review_has_exact_label():
+def test_consultation_does_not_decide_round_and_delivery_review_has_exact_label(monkeypatch):
     reader=FakeReader({1:sealed(1,'W',dict(summary='Observed')),
         2:sealed(2,'A',dict(summary='Advice',next_action='finish',candidate_recommendation='unavailable'),
             purpose='worker_consultation',research_strategy_version=3),
-        3:sealed(3,'A',dict(summary='Decision request',next_action='deliver'),research_strategy_version=3)})
+        3:sealed(3,'A',dict(summary='Decision request',next_action='deliver'),research_strategy_version=3,
+            evidence_return=dict(kind='delivery_review',step=1,corrections_used=0))})
+    empty_earlier_sources(monkeypatch,reader)
     nodes=[dict(step=step,role=reader.node(step)['job']['role'],state='seal_present_unverified') for step in (1,2,3)]
     item,=ui_view.rounds(reader,nodes,clean)['rounds']
     assert len(item['a'])==1 and item['others'][0]['kind']=='consultation'
+    assert item['a'][0]['kind']=='delivery_review' and item['a'][0]['role_label']=='A · 提交前最终评估'
 
 
 @pytest.mark.parametrize('advice',[None,'local-b'])

@@ -86,8 +86,11 @@ def test_declared_opaque_control_survives_without_parent_proof(declared_control,
     assert entry['size_bytes']==len(row['raw'])
     assert not any(item['path'].startswith('native-homes/') for item in plan['entries'])
     child=tmp_path/'child'
-    fork_sources.copy_source(plan,child/originals.FORK_DIRECTORY)
-    inherited=originals.node(child,1)
+    manifest=fork_sources.copy_source(plan,child/originals.FORK_DIRECTORY)
+    origin=next(item['origin_identity'] for item in manifest['prefix_entries'] if item['step']==1)
+    # Archive custody binds retained originals before any child admission.
+    inherited=originals._snapshot_source(child/originals.FORK_DIRECTORY,
+        originals._snapshot(manifest),origin,1)
     terminal=next(item for item in plan['entries'] if item['path']==row['terminal'].relative_to(root).as_posix())
     assert terminal['visibility']==('historical_science' if row['scientific_terminal'] else 'host_proof')
     assert (inherited.storage_root/terminal['storage_path']).exists()==(not row['scientific_terminal'])
@@ -109,8 +112,10 @@ def test_required_control_copy_cannot_fall_back_to_parent(declared_control,tmp_p
     row=declared_control;root=row['root']
     plan=fork_sources.inspect_source(root,2)
     child=tmp_path/'child'
-    fork_sources.copy_source(plan,child/originals.FORK_DIRECTORY)
-    inherited=originals.node(child,1)
+    manifest=fork_sources.copy_source(plan,child/originals.FORK_DIRECTORY)
+    origin=next(item['origin_identity'] for item in manifest['prefix_entries'] if item['step']==1)
+    inherited=originals._snapshot_source(child/originals.FORK_DIRECTORY,
+        originals._snapshot(manifest),origin,1)
     path=row['opaque'].relative_to(root).as_posix()
     retained=originals.resolve_ref(inherited,dict(path=path))
     retained.unlink()
