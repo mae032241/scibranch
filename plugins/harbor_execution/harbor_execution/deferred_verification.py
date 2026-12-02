@@ -235,11 +235,11 @@ def bind_regrade_source(trial, job):
     trial._seed_from_source = MethodType(seed, trial)
 
 
-async def score_case(config_path, case_id, launch):
+async def score_case(config_path, case_id, launch, *, bounded_score=False):
     """One score claim per exact original; no agent/home/framework preflight."""
     from harbor.models.trial.config import SourceTrialConfig
     from . import batch
-    from .cached_image import CACHED_COMPOSE, CACHED_COMPOSE_TEXT
+    from .cached_image import CACHED_COMPOSE, CACHED_COMPOSE_TEXT, bounded_score_resources
 
     document = read_json(config_path)
     if document.get('defer_verification') is not True:
@@ -255,6 +255,7 @@ async def score_case(config_path, case_id, launch):
     root.mkdir(mode=0o700, exist_ok=False)
     receipt = dict(case=case_id, status='claimed_before_validation', external_dispatch=False,
         original_seal=str(original_root / 'deferred-seal.json'), native_agent_started=False,
+        bounded_score_requested=bounded_score,
         no_automatic_retry=True, no_automatic_resubmission=True)
     write_json(root / 'score-receipt.json', receipt)
     job, terminal, work = None, None, None
@@ -278,6 +279,12 @@ async def score_case(config_path, case_id, launch):
         sessions = (name + '__env', Trial._separate_verifier_session_id(SimpleNamespace(config=config), 'trial'))
         roles = {session: {**role, 'environment_dir': Path(role['environment_dir'])}
             for session, role in zip(sessions, seal['roles'].values(), strict=True)}
+        if bounded_score:
+            resources = bounded_score_resources(roles[sessions[1]]['original_config'])
+            if resources is None:
+                raise ValueError('sealed verifier resources have no bounded-score auxiliary headroom')
+            roles[sessions[1]]['bounded_score_resources'] = resources
+            receipt['bounded_score_resources'] = resources
         job = dict(seal['job'], case_root=str(root), config_path=str(root / 'trial.json'),
             result_path=str(root / 'trials' / name / 'result.json'), trial_name=name,
             config=config, roles=roles, artifacts=[ArtifactConfig(**item['declaration'])
@@ -287,6 +294,12 @@ async def score_case(config_path, case_id, launch):
                 or not shutil.which('docker') or CACHED_COMPOSE.read_text() != CACHED_COMPOSE_TEXT
                 or document['kernel_probe_image'] != batch.DockerEnvironment._EGRESS_CONTROL_KERNEL_PROBE_IMAGE):
             raise RuntimeError('original Harbor 0.25.0 Linux cached Docker transport is required')
+        if bounded_score:
+            daemon = json.loads(await batch.command(['docker', 'info', '--format', '{{json .}}'], timeout=15))
+            if (daemon.get('MemoryLimit') is not True or daemon.get('SwapLimit') is not True
+                    or not any(daemon.get(key) is True for key in ('CpuCfsQuota', 'CPUCfsQuota'))):
+                raise RuntimeError('bounded scoring requires Docker CPU, memory and swap limit support')
+            receipt['bounded_score_host_limit_support'] = dict(cpu=True, memory=True, swap=True)
         for image, identity in ((roles[sessions[1]]['image'], roles[sessions[1]]['image']),
                 (document['sidecar_image'], document['sidecar_image']),
                 (document['kernel_probe_image'], document['kernel_probe_id'])):

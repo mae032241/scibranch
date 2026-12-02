@@ -29,7 +29,7 @@ from harbor.trial.artifact_handler import artifact_host_path
 from harbor.trial.trial import Trial
 
 from .cached_image import (CACHED_COMPOSE, CACHED_COMPOSE_TEXT, cached_constructor_identity,
-    confirm_kernel_probe_cleanup, effective_constructor_config, start_cached_environment)
+    bounded_score_resources, confirm_kernel_probe_cleanup, effective_constructor_config, start_cached_environment)
 from .native_agent import command, native_workspace
 from .batch_summary import initial_row, publish_summary, read_json, summarize, write_json
 from .launch_contract import validate_launch_contract, validate_runtime_contract
@@ -110,6 +110,9 @@ def load_plan(path):
     deferred = document.get('defer_verification', False)
     if type(deferred) is not bool:
         raise ValueError('defer_verification must be a boolean')
+    forbid_work_probe = document.get('forbid_work_probe', False)
+    if type(forbid_work_probe) is not bool or (forbid_work_probe and not deferred):
+        raise ValueError('forbid_work_probe requires a deferred work config and a boolean value')
     profile, budget = document['profile'], document['budget']
     mode = document.get('mode', 'native')
     if (document['version'] != 1 or profile['model'] != 'gpt-6.1-sol'
@@ -247,6 +250,8 @@ def load_plan(path):
             config_path=str(case_root / 'trial.json'), result_path=str(case_root / 'trials' / name / 'result.json'),
             stdout_log=str(run_root / 'operator.log'), **budget,
             config=config, roles=roles, artifacts=task.artifacts,
+            overlap_score_resources=bounded_score_resources(roles[verifier_session]['original_config']) if deferred else None,
+            forbid_work_probe=forbid_work_probe,
             verifier_seconds=task.verifier.timeout_sec, framework_contract=contract,
             defer_verification=deferred, batch_config_path=str(Path(path).resolve()),
             work_source_hashes=document['source_hashes'],
@@ -410,6 +415,7 @@ async def launch_case(job):
     started = time.monotonic()
     try:
         with cached_constructor_identity(roles, probe_records=probes,
+                forbid_probe=job.get('forbid_work_probe', False) and not job.get('score'),
                 publish_probe=lambda value: write_json(root / 'kernel-probe.json', value)):
             trial = await Trial.create(config)
             if not job.get('score') and (trial.agent_environment.session_id != next(iter(roles))
@@ -491,8 +497,12 @@ async def main(argv=None):
     parser.add_argument('--plan', action='store_true')
     parser.add_argument('--check', action='store_true')
     parser.add_argument('--score', action='store_true')
+    parser.add_argument('--bounded-score', action='store_true',
+        help='with --score, cap verifier plus auxiliaries to 4 CPU and 4096 MiB')
     parser.add_argument('--case', help='exact case ID for a single deferred score call')
     args = parser.parse_args(argv)
+    if args.bounded_score and not args.score:
+        parser.error('--bounded-score requires --score')
     if args.score:
         if args.plan or args.check or not args.case:
             parser.error('--score requires --case and cannot combine with --plan or --check')
@@ -500,7 +510,7 @@ async def main(argv=None):
         loop, current = asyncio.get_running_loop(), asyncio.current_task()
         loop.add_signal_handler(signal.SIGTERM, current.cancel)
         try:
-            return await score_case(args.config, args.case, launch_case)
+            return await score_case(args.config, args.case, launch_case, bounded_score=args.bounded_score)
         finally:
             loop.remove_signal_handler(signal.SIGTERM)
     if args.case:

@@ -305,6 +305,22 @@ plugin to another snapshot. Use a fresh explicit interpreter invocation with the
 target snapshot's PYTHONPATH instead. A source snapshot does not install or prove
 the identity of external dependencies. Install the Docker plugin distribution in the framework interpreter so its execution entry point is discoverable.
 
+### Rolling holdout scheduling
+
+For a fresh holdout schedule, prepare one case per batch configuration with
+`defer_verification=true` and `forbid_work_probe=true`. During preparation,
+`scripts/acceptance/run_holdout_pool.py` provides `freeze_scheduler(root, plan)`
+to bind the rolling scheduler to the run. The prepared `launch.py --check`
+reports the cases eligible for overlapping verification before any work starts.
+
+Work can occupy up to three slots sharing 12 CPUs and 12 GiB of task-container
+memory. As a slot clears, the next case that fits can start. A single verifier
+may run alongside work when Docker can enforce a combined 4 CPU and 4 GiB
+limit for its main container, network sidecar, and pre-start probe. The pool
+also accounts for the Docker host's capacity. A verifier with larger or unknown
+requirements runs alone after the work and eligible verifications finish.
+The work and score processes record completion independently in `progress.json`.
+
 For a framework batch, `budget.max_seconds` and the accepted template's
 original `budget.max_seconds` declare the trial wall allowance. The host agent
 starts that clock before staging task inputs and reserves up to 600 seconds for

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from contextlib import contextmanager
 import hashlib
 import json
+import math
 from pathlib import Path
 import subprocess
 from types import FunctionType, MethodType, SimpleNamespace
@@ -23,6 +24,75 @@ CACHED_COMPOSE_TEXT = (
     "services:\n  main:\n    image: ${PREBUILT_IMAGE_NAME}\n"
     "    pull_policy: never\n    command: [ \"sh\", \"-c\", \"sleep infinity\" ]\n"
 )
+
+
+def bounded_score_resources(config):
+    """Return the complete score reservation only with auxiliary headroom.
+
+    The main keeps its effective declared resources. The sidecar receives the
+    remainder; the synchronous, cleaned-before-start probe uses this same total.
+    """
+    cpus, memory = config.get("cpus"), config.get("memory_mb")
+    # Docker's CPU quota period and minimum memory limit also apply to the
+    # sidecar. Leave a usable minimum for both services rather than only a
+    # mathematically positive remainder.
+    if (type(cpus) not in (int, float) or not math.isfinite(cpus) or not 0.01 <= cpus <= 3.99):
+        return None
+    if (not float(cpus * 10**9).is_integer()
+        or type(memory) is not int or not 6 <= memory <= 4090
+        or config.get("os") != "linux" or config.get("gpus") not in (None, 0)
+        or config.get("tpu") is not None):
+        return None
+    return dict(cpus=4, memory_mb=4096)
+
+
+def bounded_score_service_limits(config):
+    if bounded_score_resources(config) is None:
+        raise RuntimeError("effective verifier resources have no bounded-score auxiliary headroom")
+    main_cpu = round(config["cpus"] * 10**9)
+    return {"main": (main_cpu, config["memory_mb"] * 2**20),
+        DockerEnvironment._EGRESS_CONTROL_SERVICE_NAME:
+            (4 * 10**9 - main_cpu, (4096 - config["memory_mb"]) * 2**20)}
+
+
+def bind_bounded_score_limits(environment, config):
+    """Use Harbor's final generated overlay, preserving the main declaration."""
+    limits = bounded_score_service_limits(config)
+    original = environment._write_egress_control_services_compose_file
+    def write(instance):
+        path = original()
+        if path is None:
+            raise RuntimeError("bounded scoring requires the exact egress sidecar overlay")
+        document = json.loads(path.read_text())
+        for service, (nanocpus, memory) in limits.items():
+            document["services"].setdefault(service, {}).update(
+                cpus=f"{nanocpus / 10**9:.9f}", mem_limit=memory, memswap_limit=memory)
+        path.write_text(json.dumps(document, indent=2))
+        return path
+    environment._write_egress_control_services_compose_file = MethodType(write, environment)
+    return limits
+
+
+async def confirm_bounded_score_limits(environment, limits):
+    from .native_agent import command
+    ids = (await command(DockerEnvironment._engine_cmd("container", "ls", "--all", "--quiet", "--no-trunc",
+        "--filter", "label=com.docker.compose.project=" + environment.session_id), timeout=15)).decode().split()
+    if not ids:
+        raise RuntimeError("bounded score has no inspectable containers")
+    observed = json.loads(await command(DockerEnvironment._engine_cmd("container", "inspect", *ids), timeout=15))
+    services = {}
+    for item in observed:
+        service = item.get("Config", {}).get("Labels", {}).get("com.docker.compose.service")
+        host = item.get("HostConfig", {})
+        if (service not in limits or service in services
+            or (host.get("NanoCpus"), host.get("Memory"), host.get("MemorySwap"))
+                != (limits[service][0], limits[service][1], limits[service][1])):
+            raise RuntimeError("actual bounded score container CPU/memory limits differ")
+        services[service] = dict(container_id=item["Id"], nanocpus=host["NanoCpus"],
+            memory_bytes=host["Memory"], memory_swap_bytes=host["MemorySwap"])
+    if services.keys() != limits.keys():
+        raise RuntimeError("bounded score container service set differs")
+    return services
 
 
 def effective_constructor_config(task_config, runtime_config):
@@ -96,7 +166,8 @@ def confirm_kernel_probe_cleanup(records, *, runner=None):
 
 
 @contextmanager
-def cached_constructor_identity(role_bindings, *, probe_records=None, publish_probe=None, probe_runner=None):
+def cached_constructor_identity(role_bindings, *, probe_records=None, publish_probe=None, probe_runner=None,
+                                forbid_probe=False):
     """Avoid reading bundled hidden payload merely to name an unused build tag.
 
     Only the exact admitted sessions/directories/configs receive a label derived
@@ -139,6 +210,8 @@ def cached_constructor_identity(role_bindings, *, probe_records=None, publish_pr
         attempted = False
         def probe(cls):
             nonlocal attempted
+            if forbid_probe:
+                raise RuntimeError("deferred work refuses an auxiliary kernel probe before dispatch")
             if attempted:
                 raise RuntimeError("kernel probe already attempted; reconcile without resubmission")
             attempted = True
@@ -162,6 +235,12 @@ def cached_constructor_identity(role_bindings, *, probe_records=None, publish_pr
                 if list(command) != expected or kwargs != dict(capture_output=True, text=True, timeout=30):
                     raise RuntimeError("installed Harbor kernel probe invocation differs")
                 protected = [*prefix, "--pull=never", "--name", record["name"]]
+                if role.get("bounded_score_resources") is not None:
+                    if bounded_score_resources(role["original_config"]) != role["bounded_score_resources"]:
+                        raise RuntimeError("bounded probe reservation differs from the effective verifier")
+                    protected.extend(("--cpus", "4", "--memory", str(4096 * 2**20),
+                        "--memory-swap", str(4096 * 2**20)))
+                    record["bounded_score_resources"] = role["bounded_score_resources"]
                 for key, value in record["labels"].items():
                     protected.extend(("--label", key + "=" + value))
                 protected.extend(expected[len(prefix):])
@@ -303,7 +382,7 @@ def bind_cached_image(environment, image):
 
 async def start_cached_environment(environment, force_build, *, original_start, expected_sessions,
                                    environment_dir, original_config, image, sidecar_image, cached_compose_text,
-                                   bindings, publish_binding, declared_config=None):
+                                   bindings, publish_binding, declared_config=None, bounded_score_resources=None):
     observed = observe_start(environment, cached_compose_text)
     validate_start(observed, force_build=force_build, expected_sessions=expected_sessions,
                    environment_dir=environment_dir, original_config=original_config)
@@ -312,6 +391,7 @@ async def start_cached_environment(environment, force_build, *, original_start, 
     if observed.session_id in bindings:
         raise RuntimeError("exact environment already started/bound; reconcile without resubmission")
     forbid_build_and_pull(environment, sidecar_image)
+    limits = bind_bounded_score_limits(environment, original_config) if bounded_score_resources is not None else None
     receipt = dict(session_id=observed.session_id, environment_dir=str(observed.environment_dir),
                    original_task_environment=observed.original_config, original_compose_image=observed.compose_image,
                    declared_task_environment=declared_config,
@@ -322,6 +402,9 @@ async def start_cached_environment(environment, force_build, *, original_start, 
     bindings[observed.session_id] = receipt
     publish_binding(bindings)
     value = await original_start(environment, force_build=False)
+    if limits is not None:
+        receipt["bounded_score_resources"] = bounded_score_resources
+        receipt["actual_container_limits"] = await confirm_bounded_score_limits(environment, limits)
     if (environment._use_prebuilt is not True
         or environment.task_env_config.docker_image != image
         or environment._env_vars.prebuilt_image_name != image
