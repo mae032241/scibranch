@@ -412,6 +412,25 @@ def test_short_probe_freezes_one_file_and_does_not_admit_a_research_mechanism(
     queried = json.loads(capsys.readouterr().out)
     assert queried['call_id'] == call and queried['debug_probe'] is True
     assert len(directory_registry['submitted']) == 1
+    directory = records.directory(call)
+    originals = {directory/name: (directory/name).read_bytes() for name in (
+        'accepted.json', 'completed.json', 'execution-observation.json')}
+    assert e.main(['--config',str(config_path),'run','--script',str(code/'main.py'),
+        '--new-plan','--research',str(work/'work/research.json'),'--register','artifacts/model.py']) == 0
+    research = json.loads(capsys.readouterr().out)
+    assert len(research['candidate_ids']) == 1
+    finish(root,2,'W',[1],preserve_native_intent=True)
+    seal = c.read(execution.record(root,2)/'result-identity.json')
+    facts = c.read(root/seal['observations']['path'])
+    assert [row['call_id'] for row in facts['managed_calls']] == [research['call_id']]
+    assert call not in json.dumps(facts['execution_facts'])
+    assert len(facts['candidates']) == 1
+    c.validate(work)
+    assert all(path.read_bytes() == data for path,data in originals.items())
+    assert e.main(['--config',str(config_path),'query','--call-id',call]) == 0
+    queried = json.loads(capsys.readouterr().out)
+    assert queried['call_id'] == call and queried['debug_probe'] is True
+    assert len(directory_registry['submitted']) == 2
 
 
 def _review_probe_case(tmp_path,capsys,*,support=True):

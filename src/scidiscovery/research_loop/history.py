@@ -599,6 +599,8 @@ def _observe_managed_calls_from_facts(root,job,*,chain,scope,context=None,call_i
     for directory in directories:
         accepted_path=directory/'accepted.json'
         accepted=c.read(c.regular(accepted_path))
+        if accepted.get('debug_probe') is True:
+            continue
         if accepted.get('scope')!=scope or accepted.get('call_id')!=directory.name:
             raise ObserverIntegrityError('Managed original escaped its stage owner')
         binding=_check_call_binding(job,accepted.get('mechanism_binding'),scope)
