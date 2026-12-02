@@ -430,6 +430,7 @@ def test_assigned_objective_renderer_keeps_context_at_its_admitted_boundary(scop
     assert ('\nOriginal objective (' in prompt)==has_task
     if not has_task:
         assert 'science-task.json' not in prompt
+        assert 'Work from the task below and its linked originals.' not in prompt
     assert 'fixture-accepted-budget-notice' in prompt
     expected_schema=c.result_schema('W',c.HANDOFF_PROTOCOL,**c.response_options(job))
     if scope=='author':
@@ -456,6 +457,59 @@ def test_assigned_objective_renderer_keeps_context_at_its_admitted_boundary(scop
         assert 'return_control' not in prompt
 
 
+@pytest.mark.parametrize('backend_name',['codex','protocol'])
+def test_fresh_renderer_keeps_assigned_objective_and_execution_guidance_in_stable_prefix(backend_name):
+    """Fresh contexts share stable instructions before changing task and call facts."""
+    import json
+    from scidiscovery.research_loop import backends,native
+    objective='fixture-original-objective\n保留全部目标要求。'
+    job=dict(role='W',step=1,handoff_protocol=c.HANDOFF_PROTOCOL,advisory_scope_version=1,
+        native_role_instruction='fixture-ordinary-worker-guidance',goal_text=objective,
+        global_materials=[dict(path='inputs/global/objective.md')])
+    backend=backends.selected(dict(native_backend=backend_name,
+        native_launcher_argv=['codex'] if backend_name=='codex' else ['independent'],
+        native_options={} if backend_name=='codex' else None),
+        schema_transport='prompt' if backend_name=='codex' else None)
+    objective_section='\nOriginal objective (inputs/global/objective.md):\n'+objective
+    launcher_rule='The launcher and code/<entry> paths are relative to the task root.'
+    batch_rule='When the edit and check are known, use one non-login shell call to edit, submit and review.'
+    prefixes=[];instructions=[]
+    for intent in ({},dict(context_mode='new_context')):
+        for variant in ('first','second'):
+            task=dict(c.response_instructions(job),**{'global':dict(objective='inputs/global/objective.md'),
+                'fixture_task_marker':'fixture-task-'+variant})
+            budget=dict(fixture_budget='fixture-budget-'+variant)
+            interface=dict(capabilities=dict(query=True,fixture_call='fixture-call-'+variant),
+                result_protocol='local-result-v1',executor='local_execution:command')
+            command=['exp','fixture-command-'+variant]
+            prompt,instruction,schema=native.render_scientific_request(job,task,intent,
+                backend_name=backend_name,instruction_transport=backend.instruction_transport,
+                budget_status=budget,execution_interface=interface,managed_command=command,
+                managed_launcher=['fixture-launcher'],managed_tool=dict(shell_tool='shell'))
+            prefix,changing=prompt.split('\nTask: ',1)
+            prefixes.append(prefix);instructions.append(instruction)
+            assert prefix.count(objective_section)==1
+            assert prefix.index(objective_section)<prefix.index(launcher_rule)<prefix.index(batch_rule)
+            assert 'fixture-task-'+variant not in prefix
+            assert 'fixture-budget-'+variant not in prefix and 'fixture-call-'+variant not in prefix
+            task_view=json.loads(changing.split('\n',1)[0])
+            assert task_view['global']==task['global']
+            assert task_view['fixture_task_marker']==task['fixture_task_marker']
+            assert json.dumps(budget,separators=(',',':')) in changing
+            execution,_=json.JSONDecoder().raw_decode(changing.split('\nExecution: ',1)[1])
+            assert execution['command']==command and execution['lifecycle']==interface['capabilities']
+            assert schema==c.result_schema('W',c.HANDOFF_PROTOCOL,**c.response_options(job))
+            delivered=instruction+'\n'+prompt if backend.instruction_transport=='developer' else prompt
+            assert delivered.count(job['native_role_instruction'])==1
+            if backend.instruction_transport=='developer':
+                assert instruction.startswith(job['native_role_instruction']+'\n')
+                assert job['native_role_instruction'] not in prompt
+                if 'Current response rules' in prompt:
+                    assert prefix.index(batch_rule)<prompt.index('Current response rules')
+    assert all(prefix==prefixes[0] for prefix in prefixes)
+    assert all(instruction==instructions[0] for instruction in instructions)
+
+
 @pytest.mark.parametrize('scope',['formal_review','final_return','closeout','output_repair','work_repair'])
 def test_renderer_special_gates_keep_their_actual_schema_and_route_delta(scope):
     from scidiscovery.research_loop import native
@@ -465,7 +519,10 @@ def test_renderer_special_gates_keep_their_actual_schema_and_route_delta(scope):
     task=c.response_instructions(job)
     if scope=='formal_review':
         job['formal_review']=dict(subject='fixture-subject')
+        job.update(goal_text='fixture-original-objective',
+            global_materials=[dict(path='inputs/global/objective.md')])
         task=c.response_instructions(job)
+        task['global']=dict(objective='inputs/global/objective.md')
         task['review_instruction']='fixture-independent-review'
     elif scope in {'closeout','final_return'}:
         job['purpose']='closeout'
@@ -480,6 +537,8 @@ def test_renderer_special_gates_keep_their_actual_schema_and_route_delta(scope):
     if scope=='formal_review':
         assert instruction.startswith(task['review_instruction'])
         assert 'fixture-role-guidance' not in prompt
+        assert '\nTask: ' not in prompt and '\nOriginal objective (' not in prompt
+        assert 'fixture-original-objective' not in prompt
         assert set(schema['properties'])==set(task['final_response'])
     elif scope in {'closeout','final_return'}:
         assert job['final_only']==(schema['properties']['next_action']['enum']==['finish'])

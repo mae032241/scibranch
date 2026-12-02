@@ -572,6 +572,7 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
     first_delivery_correction=worker_continuation.is_first_delivery_correction(
         job,same_context=same_context,continuation_active=continuation)
     brief=None if author or same_context else _direct_task_brief(job,task)
+    execution_prefix='';prefix_end=None
     if brief is not None and not repairs and not final_return and isinstance(brief.get('parents'),list):
         brief=dict(brief,parents=[_delivery_return_advice(job,row) for row in brief['parents']])
     schema=c.result_schema(job['role'],job.get('handoff_protocol',c.HANDOFF_PROTOCOL),
@@ -672,6 +673,13 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             'Continue from the existing task and the updates below.' if same_context else
             'Work from the task below and its linked originals.'
             if brief is not None else 'Read science-task.json and the inputs it names.')
+        if brief is not None:
+            objective_text=brief.pop('objective_text',None)
+            if objective_text is not None:
+                prompt+='\nOriginal objective ('+brief['global']['objective']+'):\n'+objective_text+'\n'
+            # Execution help is selected below; fresh turns keep its stable
+            # prose ahead of response rules and changing task/binding facts.
+            prefix_end=len(prompt)
         if codex_thread and format_rule:prompt+=format_rule if format_rule.startswith('\n') else '\n'+format_rule
         if final_return:
             prompt+=(' This is the protected final return: conclude now, without starting a new role, audit or experiment. '
@@ -687,12 +695,9 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
                     'If the shared token or time balance is zero or below, keep the originals and gaps as they are; '
                     'the final-return admission and permissions still hold.')
     if brief is not None:
-        objective_text=brief.pop('objective_text',None)
         if 'user_guidance' in brief:
             brief['user_guidance']=_identified_guidance_view(job,brief['user_guidance'])
         prompt+='\nTask: '+json.dumps(brief,ensure_ascii=False,separators=(',',':'))
-        if objective_text is not None:
-            prompt+='\nOriginal objective ('+brief['global']['objective']+'):\n'+objective_text
         if (intent.get('context_mode')=='new_context' and
                 (_needs_new_context_brief(intent) or intent.get('continuation_kind')=='fragment' or continuation)):
             prompt+='\nFull frozen task in science-task.json.'
@@ -726,16 +731,19 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             tool_binding=_execution_request_binding(job,intent,execution_interface,managed_command,
                 managed_launcher,managed_tool,final_return=final_return,allow_early_receipt=allow_early_receipt)
             prompt+='\nExecution: '+json.dumps(tool_binding,ensure_ascii=False,separators=(',',':'))
+        execution_help=''
         if direct_shell and (not same_context or not execution_binding_unchanged):
-            prompt+=(' For shell commands containing exp run, pass the whole command directly to '
+            execution_help+=(' For shell commands containing exp run, pass the whole command directly to '
                 'scid_experiment.shell. It waits for shell exit and returns the output.')
         if not same_context:
             if managed_tool is not None and not combined_shell:
-                prompt+=' For a standalone experiment already prepared elsewhere, scid_experiment.exp is an option.'
+                execution_help+=' For a standalone experiment already prepared elsewhere, scid_experiment.exp is an option.'
             elif managed_launcher is not None:
-                prompt+=' `exp` is the task-bound executable on PATH.'
+                execution_help+=' `exp` is the task-bound executable on PATH.'
             if managed_launcher is not None:
-                prompt+=' The launcher and code/<entry> paths are relative to the task root.'
+                execution_help+=' The launcher and code/<entry> paths are relative to the task root.'
+        if brief is not None:execution_prefix+=execution_help
+        else:prompt+=execution_help
         if job['role']=='W':
             from . import worker_research
             if first_delivery_correction and not ((job.get('search') or {}).get('breadth') or {}).get('mechanisms',[]):
@@ -770,31 +778,34 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
                         'For revise/merge/retire or structured declarations, use `exp help run` or '
                         '`exp research-declare`; JSON files use `--research work/research.json`.')
             if bounded_client and not same_context:
+                execution_help=''
                 if combined_shell:
-                    prompt+=(' When the edit and check are known, use one non-login shell call to edit, submit and review. '
+                    execution_help+=(' When the edit and check are known, use one non-login shell call to edit, submit and review. '
                         'Submit only after the edit succeeds: `<edits> && work/.task-bin/exp run <assigned arguments>`. '
                         'Use the assigned mechanism and wait options. In that call, check the terminal receipt or retained '
                         'output against the criterion and return the call ID and observed result. '
                         'For an early receipt, follow its handoff and review the original call when it finishes.')
                     if not direct_shell:
-                        if backend_name=='codex':prompt+=' Set login:false.'
-                        if managed_tool is not None:prompt+=' If the shell yields, wait on the same session.'
+                        if backend_name=='codex':execution_help+=' Set login:false.'
+                        if managed_tool is not None:execution_help+=' If the shell yields, wait on the same session.'
                     if managed_tool is not None:
-                        prompt+=' For a standalone experiment already prepared elsewhere, scid_experiment.exp is an option.'
+                        execution_help+=' For a standalone experiment already prepared elsewhere, scid_experiment.exp is an option.'
                 else:
-                    prompt+=' Batch known local preparation in one shell call.'
+                    execution_help+=' Batch known local preparation in one shell call.'
                 if not bridge_available:
                     # The task-bound bridge's help and receipts supply these
                     # details. Other clients may not carry that guidance.
-                    prompt+=(' Keep the original call identity while waiting and collecting its terminal result. '
+                    execution_help+=(' Keep the original call identity while waiting and collecting its terminal result. '
                         'Read output_preview first, then output_dir as needed.')
                 if backend_name=='codex' and managed_tool is None:
-                    prompt+=(' For Codex shell fallback use exec_command with yield_time_ms:30000 '
+                    execution_help+=(' For Codex shell fallback use exec_command with yield_time_ms:30000 '
                         '(the supported outer maximum). In a compatible JavaScript tool wrapper, await the command '
                         'and at most five write_stdin resumes with yield_time_ms:30000 in that same outer call, '
                         'using only its returned original session_id while it remains running. Set the wrapper\'s '
                         'own supported wait long enough; if it yields, resume its original cell. Never repeat exp run '
                         'to recover a pending response.')
+                if brief is not None:execution_prefix+=execution_help
+                else:prompt+=execution_help
         wake_rows=(wake_results or {}).get('executions',[]) if intent.get('execution_wake') else []
         terminal={row['call_id'] for row in wake_rows if isinstance(row,dict)
             and isinstance(row.get('call_id'),str) and row['call_id']
@@ -822,24 +833,29 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             introduce=(introduce or not terminal or len(terminal)!=len(wake_rows)
                 or (wake_results or {}).get('omitted_count',0)!=0 or bool(unresolved is not None
                     and (not rows or unresolved.get('unresolved_omitted',0)!=0)))
+        execution_help=''
         if job['role']=='W':
             if queryable and (introduce or any(row['query']=='exp' for row in rows)):
-                prompt+=" For this task's pending or unknown call: `exp query --call-id <call-id>`."
+                execution_help+=" For this task's pending or unknown call: `exp query --call-id <call-id>`."
             current={'current',f'{job["role"]}{job["step"]:03d}'}
             if bridge_available and (introduce or any(row.get('node') in current
                     and (row.get('submission_ref') or row.get('blocking_submission_ref')) for row in rows)):
-                prompt+=(' For a missing or busy receipt: `exp resume --submission-ref <Snnn>` '
+                execution_help+=(' For a missing or busy receipt: `exp resume --submission-ref <Snnn>` '
                     'with its known submission_ref or blocking_submission_ref.')
         if not same_context:
-            prompt+=' Use capabilities or describe when you need an option or error explained.'
+            execution_help+=' Use capabilities or describe when you need an option or error explained.'
+        if brief is not None:execution_prefix+=execution_help
+        else:prompt+=execution_help
     if (job['role']=='W' and not author and not output_repair
             and ('managed_execution_wait' in job or execution_interface is not None or intent.get('execution_wake'))
             and not (execution_interface is not None and (managed_tool is not None or managed_launcher is not None))
             and (not same_context or continuation or intent.get('execution_wake')
                 or prior is not None and not execution_binding_unchanged)
             and not (prior is not None and execution_binding_unchanged and same_schema)):
-        prompt+=(' In an execution result, handoff.action finalize_response means return your final JSON now, and '
+        execution_help=(' In an execution result, handoff.action finalize_response means return your final JSON now, and '
             'return_control means end this turn so the host can wait for the pending call and wake you.')
+        if brief is not None:execution_prefix+=execution_help
+        else:prompt+=execution_help
     recovery=(intent.get('continuation_kind')=='operator_resume'
         or intent.get('continuation_kind')=='reentry' and intent.get('explicit_recovery'))
     if remaining is not None:
@@ -916,6 +932,8 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             'Original calls are read-only; stage_intent=decision; no consultation, handoff or continued work. '
             'Assess original goals, evidence and limitations; write only needed artifacts/. ')
         prompt+=json.dumps(author['limits'],separators=(',',':'))
+    if prefix_end is not None and execution_prefix:
+        prompt=prompt[:prefix_end]+'\n'+execution_prefix.lstrip()+prompt[prefix_end:]
     prompt=backends.renderer(backend_name).compose_instructions(prompt,instruction,instruction_transport)
     return prompt,instruction,schema
 
