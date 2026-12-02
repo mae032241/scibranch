@@ -548,7 +548,7 @@ def test_local_prepare_adapters_refusal_preserves_research_and_ledger(
             prepare_calls.append(payload.name)
             return orig_prepare(self, payload, **kwargs)
 
-        monkeypatch.setattr(CovExecution, 'prepare', track_prepare)
+        monkeypatch.setattr(LocalExecution, 'prepare', track_prepare)
         monkeypatch.setattr(cov_receipt, 'profile', lambda argv, channel: (_ for _ in ()).throw(
             ValueError('cov_receipt.profile rejected test runner')))
     else:

@@ -273,25 +273,26 @@ def test_fork_guidance_recovers_after_accept_before_apply(tmp_path, monkeypatch)
         target='H', scope='next')
     identity = guidance['guidance_id']
     guidance_path = user_guidance._path(root, identity)
-    apply = user_guidance.apply_job
+    write_application = user_guidance.write_application
     interrupted = []
 
     class GuidanceApplicationInterrupted(BaseException):
         pass
 
-    def before_apply(actual_root, job, *, current):
-        if Path(actual_root) == root and job['step'] == step and any(
-                row['guidance_id'] == identity for row in job.get('user_guidance', [])):
+    def before_apply(actual_root, updates):
+        if Path(actual_root) == root and identity in updates:
+            assert updates[identity] == dict(guidance, status='applied',
+                applied_step=step, applied_role='H')
             head = accepted_budget.read(root)
             assert head['prepared_count'] == 1
             assert head.current_job['step'] == step
             assert c.read(guidance_path)['status'] == 'pending'
             interrupted.append(head.current_job['job_ref'])
             raise GuidanceApplicationInterrupted()
-        return apply(actual_root, job, current=current)
+        return write_application(actual_root, updates)
 
     with monkeypatch.context() as patch:
-        patch.setattr(user_guidance, 'apply_job', before_apply)
+        patch.setattr(user_guidance, 'write_application', before_apply)
         with pytest.raises(GuidanceApplicationInterrupted):
             build()
     assert len(interrupted) == 1

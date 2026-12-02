@@ -1111,18 +1111,38 @@ def test_selected_fork_rechecks_delivery_state_and_owner_against_original_policy
 
 
 def test_unavailable_consultation_cursor_uses_inherited_completed_job(tmp_path,monkeypatch):
-    from scidiscovery.research_loop import fork_runtime
+    from scidiscovery.research_loop import originals
     source=dict(step=2,role='W')
     payload=dict(role='W',stage_intent='extract')
+    accepted_head=accepted_budget.AcceptedState(tmp_path,dict(seq=0),base={})
+    origin=tmp_path/'original'
+    identity=dict(goal_id='inherited-consultation',settings_ref=dict(path=str(origin/'settings.json')))
+    c.write(tmp_path/originals.MANIFEST,dict(version=2,kind='scientific_fork',entries=[],
+        origins={originals.identity_key(identity):dict(identity=identity,original_root=str(origin))},
+        prefix_entries=[dict(step=2,origin_identity=identity)]))
     saved=dict(completed=2,current_h=None,current_w=2,next_step=4,
         route=dict(role='W',parents=[2],instruction='Retain the exact unavailable-advice return.',
             evidence_return=None,correction_request=None,author_correction=None))
-    monkeypatch.setattr(accepted_budget,'unavailable_consultation',lambda *args,**kwargs:dict(route=saved))
-    monkeypatch.setattr(fork_runtime,'source_job',lambda root,step:source if step==2 else pytest.fail('Wrong inherited step'))
-    monkeypatch.setattr(handoff_state,'read_sealed',lambda root,step:payload)
-    cursor=controller._recover_cursor(tmp_path,fork=None,resumed=None,head={},events=[])
+    def unavailable(root,*,head):
+        assert root==tmp_path and head is accepted_head
+        return dict(route=saved)
+    def source_job(owner):
+        assert owner.inherited and owner.step==2 and owner.origin_identity==identity
+        assert owner.original_root==str(origin) and owner.storage_root==tmp_path/originals.FORK_DIRECTORY
+        owners.append(owner)
+        return source
+    def read_sealed(root,step,*,owner):
+        assert root==tmp_path and step==2
+        sealed_owners.append(owner)
+        return payload
+    owners=[];sealed_owners=[]
+    monkeypatch.setattr(accepted_budget,'unavailable_consultation',unavailable)
+    monkeypatch.setattr(originals,'source_job',source_job)
+    monkeypatch.setattr(handoff_state,'read_sealed',read_sealed)
+    cursor=controller._recover_cursor(tmp_path,fork=None,resumed=None,head=accepted_head,events=[])
     assert cursor.source_job is source and cursor.last is payload
     assert cursor.completed==2 and cursor.first_step==4 and list(cursor.route.parents)==[2]
+    assert len(owners)==len(sealed_owners)==1 and sealed_owners[0] is owners[0]
     assert not (tmp_path/'jobs/002.json').exists()
 
 
