@@ -31,6 +31,8 @@ def directory_registry(monkeypatch, execution_registry):
         supports_execution_timeout = True
         @property
         def supports_review_probe(self):return self.config.get('review_probe_support',True)
+        @property
+        def supports_extract_probe(self):return self.config.get('extract_probe_support',False)
         def __init__(self,config):
             super().__init__(config)
             self.result_protocol=e.LOCAL_RESULT_PROTOCOL if config.get('probe_protocol') else None
@@ -39,9 +41,11 @@ def directory_registry(monkeypatch, execution_registry):
             return ((experiment_client.frozen_code_directory_capability(),)
                 if self.config.get('directory_inputs',True) else ())
 
-        def prepare(self,payload,*,preparation_profile,exchange_directory):
+        def prepare(self,payload,*,preparation_profile,exchange_directory,debug_probe=False,extract_probe=False):
             assert preparation_profile=='research_loop.v1'
             assert exchange_directory==self.records.root
+            if self.config['scope']['role']=='E':
+                assert debug_probe and extract_probe
             state['prepared'].append(payload)
             if state['before_prepare'] is not None:state['before_prepare'](payload)
             return payload
@@ -136,19 +140,26 @@ def _project(tmp_path):
     return dict(base_root=str(base),editable=['src'],scratch=['build'],outputs=['out'])
 
 
-def _case(tmp_path,*,project=False,directory_inputs=True,worker_options=None,probe_protocol=False):
+def _case(tmp_path,*,project=False,directory_inputs=True,worker_options=None,probe_protocol=False,
+        delivery_review_policy=None,extract_probe_support=None):
     public=tmp_path/'public';public.mkdir()
     objective=public/'objective.md';objective.write_text('Synthetic directory input contract only.')
     root=tmp_path/'instance'
     options=(dict(project=_project(tmp_path),native_options=dict(workspace='workspace-write',network=False))
         if project else {})
+    configuration=dict(directory_inputs=directory_inputs,**(dict(probe_protocol=True) if probe_protocol else {}))
+    experiment_mode='external'
+    if extract_probe_support is not None:
+        configuration['extract_probe_support']=extract_probe_support
+        experiment_mode='local'
+        options['execution_config']=dict(executor='directory_fixture:command',configuration=configuration)
     launcher=tmp_path/'codex'
     if project:
         launcher.write_text('# synthetic declared launcher; never executed\n')
         launcher.chmod(0o700)
     controller.prepare(root,objective,public,[str(launcher)] if project else ['never-launched'],max_tokens=10000,max_seconds=120,
         max_steps=10,model='no-model',reasoning_effort='high',node_budget_mode='soft',
-        experiment_mode='external',**options)
+        experiment_mode=experiment_mode,delivery_review_policy=delivery_review_policy,**options)
     finish(root,1,'H',[],action='experiment',search_choice=dict(scope='Two explicit synthetic directory mechanisms',
         commitments=[dict(label=label,minimal_test='Observe the exact captured code',existing_ref=None)
             for label in ('P','Q')],
@@ -159,8 +170,7 @@ def _case(tmp_path,*,project=False,directory_inputs=True,worker_options=None,pro
         **(dict(budget_slice=anchor) if anchor is not None else dict(search_slice=search.accept(root,job)))))
     accepted_budget.accept_native(root,2,record,c.read(record/'native-intent.json'))
     work=c.workspace(root,2);config_path=work/'work/experiment-config.json'
-    config=e.configure(root,2,'directory_fixture:command',dict(directory_inputs=directory_inputs,
-        **(dict(probe_protocol=True) if probe_protocol else {})),config_path,
+    config=e.configure(root,2,'directory_fixture:command',configuration,config_path,
         worker_options=worker_options)
     research_file(config_path, 2)
     code=work/('project/src' if project else 'code');code.mkdir(parents=True,exist_ok=True)
@@ -433,25 +443,127 @@ def test_short_probe_freezes_one_file_and_does_not_admit_a_research_mechanism(
     assert len(directory_registry['submitted']) == 2
 
 
-def _review_probe_case(tmp_path,capsys,*,support=True):
-    root,_,work,code,_,config_path=_case(tmp_path,probe_protocol=True)
+def _review_probe_case(tmp_path,capsys,*,support=True,delivery_review_policy=None):
+    root,_,work,code,_,config_path=_case(tmp_path,probe_protocol=True,delivery_review_policy=delivery_review_policy)
     assert e.main(['--config',str(config_path),'run','--script',str(code/'main.py'),
         '--new-plan','--research',str(work/'work/research.json'),'--register','artifacts/model.py'])==0
     receipt=json.loads(capsys.readouterr().out)
     finish(root,2,'W',[1],preserve_native_intent=True)
     job=c.build_job(root,3,'A',[1,2],evidence_return=dict(kind='delivery_review',step=2,corrections_used=0))
-    record=execution.record(root,3)
-    anchor=budget.accept_node(root,job)
-    c.write(record/'native-intent.json',dict(task_ref=c.record_ref(root/'jobs/003.json'),budget_slice=anchor))
-    accepted_budget.accept_native(root,3,record,c.read(record/'native-intent.json'))
-    work=c.workspace(root,3);code=work/'code';code.mkdir(exist_ok=True)
-    (code/'check.py').write_text('print("transient diagnostic")\n')
-    config_path=work/'work/experiment-config.json';options={}
-    config=e.configure(root,3,'directory_fixture:command',dict(probe_protocol=True,review_probe_support=support),
-        config_path,worker_options=options)
+    work,config,config_path,options=_configure_review_probe(root,job,support=support)
     candidates=[accepted_prefix.candidate(root,accepted_prefix.for_job(job),identity,allow_short=False)['public_reference']
         for identity in receipt['candidate_ids']]
     return root,job,work,config,config_path,options,candidates
+
+
+def _accept_native_task(root, job):
+    step = job['step']
+    record = execution.record(root, step)
+    anchor=budget.accept_node(root,job)
+    c.write(record/'native-intent.json',dict(task_ref=c.record_ref(root/'jobs'/f'{step:03d}.json'),budget_slice=anchor))
+    accepted_budget.accept_native(root,step,record,c.read(record/'native-intent.json'))
+
+
+def _configure_review_probe(root, job, *, support=True):
+    _accept_native_task(root, job)
+    step = job['step']
+    work=c.workspace(root,step);code=work/'code';code.mkdir(exist_ok=True)
+    (code/'check.py').write_text('print("transient diagnostic")\n')
+    config_path=work/'work/experiment-config.json';options={}
+    config=e.configure(root,step,'directory_fixture:command',dict(probe_protocol=True,review_probe_support=support),
+        config_path,worker_options=options)
+    return work,config,config_path,options
+
+
+def test_delivery_review_probe_quota_is_fresh_on_gate_closed_reassessment(tmp_path,capsys,directory_registry):
+    policy = dict(rework_enabled=True, worker_delivery_owner=False, min_rework_seconds=0,
+        rework_fraction=0, max_resume_research=1)
+    root,job,work,config,config_path,options,candidates = _review_probe_case(
+        tmp_path,capsys,delivery_review_policy=policy)
+    assert delivery_review.rework_reason(job) is None
+
+    def exhaust_quota(work, config, config_path, options):
+        assert options['review_probe'] is True and config['review_probe_only'] is True
+        command = ['--config', str(config_path), 'run', '--probe', '--script',
+            str(work/'code/check.py'), '--candidate', candidates[0]]
+        for ordinal in range(1, delivery_review.MAX_PROBE_CALLS + 1):
+            assert e.main(command) == 0
+            call_id = json.loads(capsys.readouterr().out)['call_id']
+            assert call_id.startswith(f'probe-{ordinal:04d}-')
+            assert e.Records(config).accepted(call_id)['scope'] == config['scope']
+        assert e.main(command) != 0
+        refused = json.loads(capsys.readouterr().out)
+        assert refused['status'] == 'review_required' and refused['accepted'] is False
+        assert len(e.Records(config).probe_calls()) == delivery_review.MAX_PROBE_CALLS
+
+    exhaust_quota(work, config, config_path, options)
+    finish(root,3,'A',[1,2],action='resume_research',preserve_native_intent=True)
+    finish(root,4,'W',[2,3],stage_intent='decision')
+    reassessment = c.build_job(root,5,'A',[4],evidence_return=delivery_review.make('delivery_review',4,0))
+    assert delivery_review.rework_reason(reassessment) == 'delivery_review_rework_limit'
+    exhaust_quota(*_configure_review_probe(root, reassessment))
+
+
+@pytest.mark.parametrize('support',[True,False])
+def test_extraction_probe_cli_has_its_own_timeout_and_admission(tmp_path,monkeypatch,capsys,directory_registry,support):
+    root,_,_,_,_,_ = _case(tmp_path,probe_protocol=True,extract_probe_support=support)
+    finish(root,2,'W',[1],stage_intent='extract',preserve_native_intent=True)
+    job = c.build_job(root,3,'E',[2],evidence_return=dict(role='W',step=2))
+    _accept_native_task(root,job)
+    work = c.workspace(root,3)
+    script = work/'code/extract.py'
+    script.parent.mkdir(exist_ok=True)
+    script.write_text('print("transient diagnostic")\n')
+    config_path = work/'work/experiment-config.json'
+    options = {}
+    config = e.configure(root,3,'directory_fixture:command',
+        dict(directory_inputs=True,probe_protocol=True,extract_probe_support=support),config_path,worker_options=options)
+    if not support:
+        assert config is None and 'extract_probe' not in options
+        assert not config_path.exists()
+        return
+    assert config['extract_probe_only'] is True and options['extract_probe'] is True
+    assert 'review_probe_only' not in config
+    monkeypatch.chdir(work)
+    base = ['--config',str(config_path)]
+    command = ['run','--probe','--script','code/extract.py']
+    forbidden = [
+        ['run','--script','code/extract.py'],
+        [*command,'--candidate','candidate'],
+        [*command,'--candidate=candidate'],
+        ['register','--call-id','probe-0001','--artifact','artifacts/model.py'],
+        ['memo','--kind','finding','--text','not a probe'],
+        ['note','--call-id','probe-0001','--note-id','x','--note-file','code/extract.py'],
+        ['fetch','--source','/root/data/original','--to','code/copied'],
+    ]
+    for arguments in forbidden:
+        with pytest.raises(e.UnsupportedExecution):
+            bridge._arguments(arguments,work,config)
+        assert e.main([*base,*arguments]) == 2
+        assert json.loads(capsys.readouterr().out)['status'] == 'unavailable'
+    assert e.main([*base,*command,'--timeout-seconds','61']) == 2
+    assert '1 to 60 seconds' in json.loads(capsys.readouterr().out)['note']
+    assert not e.Records(config).calls()
+    assert bridge._arguments(command,work,config)[-1] == str(script)
+
+    for ordinal, seconds in enumerate((45, None, 60, 1, 45, 45, 45), 1):
+        timeout = ['--timeout-seconds',str(seconds)] if seconds is not None else []
+        assert e.main([*base,*command,*timeout]) == 0
+        response = json.loads(capsys.readouterr().out)
+        call = response['call_id']
+        assert call.startswith(f'probe-{ordinal:04d}-')
+        assert response['debug_probe'] is True
+        accepted = e.Records(config).accepted(call)
+        assert accepted['debug_probe'] is True and accepted['extract_probe'] is True
+        assert accepted['timeout_seconds'] == (30 if seconds is None else seconds)
+        assert accepted['scope'] == config['scope']
+        assert accepted['code_version']['selection'] == 'file'
+        assert accepted['execution_research_deadline'] == e.review_status(config)['research_wall_deadline']
+        assert {'review_probe_candidate','mechanism_binding','result_declaration'}.isdisjoint(accepted)
+    assert len(directory_registry['submitted']) == 7
+    assert len(e.Records(config).probe_calls()) == 7
+    assert e.main([*base,'query','--call-id',call]) == 0
+    assert json.loads(capsys.readouterr().out)['call_id'] == call
 
 
 @pytest.mark.process_e2e

@@ -40,6 +40,7 @@ operation=$1
 root=$2
 control=$root/control
 [[ -f "$control/request.sh" ]] || exit 3
+extract_probe=false
 source "$control/request.sh"
 log_truncated=false
 
@@ -79,6 +80,9 @@ acquire_execution_slot() {
   [[ ! -e "$lock" || -f "$lock" ]] || return 3
   exec 9>>"$lock" || return 3
   [[ -f "$lock" && ! -L "$lock" ]] || return 3
+  if [[ ${extract_probe-false} == true ]]; then
+    exec 9<"$lock" || return 3
+  fi
   while true; do
     [[ -f "$control/cancel" ]] && return 1
     (( $(execution_centiseconds) >= clock_deadline )) && return 2
@@ -331,7 +335,11 @@ def validate_request(request):
         raise ValueError("finite original deadline is required")
     if "scoped_selection" in request and type(request["scoped_selection"]) is not bool:
         raise ValueError("invalid scoped selection")
+    if "extract_probe" in request and type(request["extract_probe"]) is not bool:
+        raise ValueError("invalid extraction probe")
     if "review_probe_candidate" in request:
+        if request.get("extract_probe") is True:
+            raise ValueError("extraction and review probes are mutually exclusive")
         validate_review_probe_candidate(request["review_probe_candidate"])
         if request.get("scoped_selection") is not True:
             raise ValueError("review probe requires its exclusive execution slot")
@@ -692,6 +700,7 @@ def _execute(call_root):
     if "review_probe_candidate" in request:
         verify_review_probe_candidate(call_root, "candidate", request["review_probe_candidate"],
             deadline_monotonic=deadline_monotonic)
+    if "review_probe_candidate" in request or request.get("extract_probe") is True:
         _restrict_review_probe_writes(Path(call_root) / "work")
     argv = request["python_argv"] + [entry] + request["arguments"]
     os.execv(argv[0], argv)
@@ -701,7 +710,7 @@ def _acquire_execution_slot(call_root, request, clock, deadline, deadline_monoto
     """Wait inside the original supervisor; queries never touch this lock."""
     fd = os.open(Path(call_root).parent / ".execution.lock",
                  os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    if "review_probe_candidate" in request:
+    if "review_probe_candidate" in request or request.get("extract_probe") is True:
         # Authored code inherits this original slot, but must not inherit a
         # writable descriptor for a file outside its work directory.
         os.close(fd)

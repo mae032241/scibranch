@@ -44,8 +44,14 @@ REVIEW_PROBE_TOOL = dict(TOOL, description=(
     'Check an exact frozen delivery candidate with a temporary reviewer script. '
     'Use run --probe --script code/check.py --candidate <exact-full-frozen-reference> '
     '[--timeout-seconds N], help, or query --call-id <id>. '
-    f'At most {delivery_review.MAX_PROBE_CALLS} accepted probes, each at most 15 seconds, return stdout/stderr only. '
+    f'A fresh allowance of at most {delivery_review.MAX_PROBE_CALLS} accepted probes for this review step '
+    '(independent of prior review rounds), each at most 15 seconds, return stdout/stderr only. '
     'The private container scratch has the read-only candidate at ../candidate.'))
+EXTRACT_PROBE_TOOL = dict(TOOL, description=(
+    'Inspect original task container files read-only with a temporary extraction script. '
+    'Use run --probe --script code/<entry> [--timeout-seconds N], help, or query --call-id <id>. '
+    'Each probe runs in private container scratch (up to 60 seconds, default 30 seconds), '
+    'reads container files directly in place with no copying or hashing, and returns stdout/stderr only.'))
 # Separate native bootstrap diagnostics from stderr authored by the task.
 _SHELL_STARTED = b'scid-workspace-shell-started\n'
 SHELL_MAX_COMMAND_BYTES = 32 * 1024
@@ -282,7 +288,7 @@ def _shell_call(launcher, params, *, output_repair=False, client_timeout=None, c
         error=process.returncode != 0)
 
 
-def _call(launcher, params, *, output_repair=False, client_timeout=None, review_probe=False):
+def _call(launcher, params, *, output_repair=False, client_timeout=None, review_probe=False, extract_probe=False):
     if output_repair:
         return _client_error('known_not_started', 'output_repair_only',
             'Output repair permits original results only; no experiment client was started.')
@@ -299,6 +305,14 @@ def _call(launcher, params, *, output_repair=False, client_timeout=None, review_
             'This review permits only candidate probes, probe help and original-call queries.')
     if review_probe and tokens[0]=='help':
         return _text(REVIEW_PROBE_TOOL['description'])
+    if extract_probe:
+        if not tokens or not (tokens[0] in {'help','query'} or (
+                tokens[0]=='run' and '--probe' in tokens[1:]
+                and not any(token=='--candidate' or token.startswith('--candidate=') for token in tokens[1:]))):
+            return _client_error('known_not_started','extract_probe_only',
+                'Extraction consultations permit only extraction probes, probe help and original-call queries.')
+        if tokens[0]=='help':
+            return _text(EXTRACT_PROBE_TOOL['description'])
     try:
         process = subprocess.Popen(
             [str(launcher), *arguments['arguments']], cwd=launcher.parents[2],
@@ -333,13 +347,13 @@ def _call(launcher, params, *, output_repair=False, client_timeout=None, review_
 
 
 def serve(launcher, requests, responses, *, output_repair=False, client_timeout=None,
-          workspace_shell=False, review_probe=False):
+          workspace_shell=False, review_probe=False, extract_probe=False):
     """Keep reading cancellation/EOF while one workspace shell owns execution.
 
     The existing direct experiment call stays synchronous. Shell execution is
     never queued or replayed: overlapping tool calls receive a bounded refusal.
     """
-    workspace_shell=workspace_shell and not review_probe
+    workspace_shell=workspace_shell and not (review_probe or extract_probe)
     active = None
     response_lock = threading.Lock()
 
@@ -400,7 +414,7 @@ def serve(launcher, requests, responses, *, output_repair=False, client_timeout=
             elif method == 'ping':
                 reply['result'] = {}
             elif method == 'tools/list':
-                tool=REVIEW_PROBE_TOOL if review_probe else TOOL
+                tool=EXTRACT_PROBE_TOOL if extract_probe else REVIEW_PROBE_TOOL if review_probe else TOOL
                 reply['result'] = dict(tools=[tool, SHELL_TOOL] if workspace_shell else [tool])
             elif method == 'tools/call':
                 if active is not None:
@@ -418,6 +432,7 @@ def serve(launcher, requests, responses, *, output_repair=False, client_timeout=
                     call = _shell_call if workspace_shell and params.get('name') == SHELL_TOOL['name'] else _call
                     options=dict(output_repair=output_repair,client_timeout=client_timeout)
                     if review_probe:options['review_probe']=True
+                    if extract_probe:options['extract_probe']=True
                     reply['result'] = call(launcher, params, **options)
             else:
                 reply['error'] = dict(code=-32601, message='Unknown method')
@@ -435,10 +450,13 @@ def main():
     mode.add_argument('--output-repair', action='store_true')
     parser.add_argument('--workspace-shell', action='store_true')
     parser.add_argument('--review-probe-only', action='store_true')
+    parser.add_argument('--extract-probe-only', action='store_true')
     parser.add_argument('--client-timeout-seconds', type=int, default=CLIENT_TIMEOUT_SECONDS)
     options = parser.parse_args()
     if options.review_probe_only and (options.workspace_shell or options.output_repair):
         parser.error('review probes require a launcher without a workspace shell or output repair')
+    if options.extract_probe_only and (options.workspace_shell or options.output_repair or options.review_probe_only):
+        parser.error('extraction probes require a launcher without a workspace shell, review probes or output repair')
     if not 0 < options.client_timeout_seconds <= MAX_TIMEOUT_SECONDS - TOOL_TIMEOUT_MARGIN_SECONDS:
         parser.error('expected a supported positive finite experiment client timeout')
     if options.output_repair:
@@ -459,7 +477,7 @@ def main():
             raise SystemExit(128 + signum)
         signal.signal(signal.SIGTERM, terminate)
     serve(launcher, sys.stdin.buffer, sys.stdout.buffer, client_timeout=options.client_timeout_seconds,
-        workspace_shell=options.workspace_shell,review_probe=options.review_probe_only)
+        workspace_shell=options.workspace_shell,review_probe=options.review_probe_only,extract_probe=options.extract_probe_only)
 
 
 if __name__ == '__main__':

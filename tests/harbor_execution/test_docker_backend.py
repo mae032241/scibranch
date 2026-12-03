@@ -374,6 +374,35 @@ def test_scoped_selection_is_frozen_in_native_request_without_changing_normal_re
         assert "scoped_selection=true" in command[-1]
 
 
+@pytest.mark.parametrize("runner_mode", ["python", "shell"])
+def test_extract_probe_request_validates_before_transport(tmp_path, monkeypatch, runner_mode):
+    from docker_execution import runner
+
+    transport = FakeTransport([{"Id": CONTAINER, "State": {"Running": True}}, {"created": True},
+        (0, b"", b""), (0, b"", b""), _state()])
+    monkeypatch.setattr(module, "run_bounded", transport)
+    backend = module.DockerBackend(_config(runner_mode=runner_mode))
+    with pytest.raises(ValueError, match="must be boolean"):
+        backend.launch("call-1", tmp_path, "entry.py", [], deadline_epoch=50., extract_probe=1)
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        backend.launch("call-1", tmp_path, "entry.py", [], deadline_epoch=50.,
+            extract_probe=True, review_probe_candidate={})
+    assert transport.commands == []
+
+    backend.launch("call-1", tmp_path, "entry.py", [], deadline_epoch=50., extract_probe=True)
+    command = transport.commands[1][0]
+    request = next(json.loads(part) for part in command if part.startswith('{"call_id":'))
+    runner.validate_request(request)
+    assert request["extract_probe"] is True and "scoped_selection" not in request
+    assert "review_probe_candidate" not in request
+    if runner_mode == "shell":
+        assert "extract_probe=true" in command[-1]
+    with pytest.raises(ValueError, match="invalid extraction probe"):
+        runner.validate_request(dict(request, extract_probe=1))
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        runner.validate_request(dict(request, review_probe_candidate={}))
+
+
 def _native_queue_call(tmp_path, runner_mode, *, scoped=True, seconds=8., environment=None):
     """Use the shipped supervisor directly; no Docker daemon or client fake."""
     from docker_execution import runner
@@ -416,6 +445,86 @@ def _native_terminal(invoke):
             return state
         time.sleep(.03)
     pytest.fail("native supervisor did not finish its original bounded call")
+
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize("runner_mode", ["python", "shell"])
+def test_extract_probe_reads_original_in_place_with_read_only_slot(tmp_path, monkeypatch, runner_mode):
+    code = tmp_path / "frozen-code"
+    code.mkdir()
+    original = tmp_path / "original.csv"
+    original.write_text("original bytes\n")
+    call_root = tmp_path / "calls/call-1"
+    if runner_mode == "python":
+        interpreter = [sys.executable, "-B"]
+        entry = "extract.py"
+        script = '''import fcntl, os, sys
+from pathlib import Path
+original = Path(sys.argv[1])
+assert Path.cwd().name == 'work'
+lock = next(fd for fd in range(3, 256) if Path('/proc/self/fd', str(fd)).is_symlink()
+    and os.readlink('/proc/self/fd/' + str(fd)).endswith('/.execution.lock'))
+assert fcntl.fcntl(lock, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
+try:
+    original.open('wb')
+except PermissionError:
+    pass
+else:
+    raise AssertionError('original data must be protected by Landlock')
+Path('scratch').write_text('scratch')
+print(original.read_text(), end='')
+print('extraction diagnostic', file=sys.stderr)
+'''
+    else:
+        interpreter = ["/bin/bash"]
+        entry = "extract.sh"
+        script = '''set -eu
+[[ $PWD == */work ]]
+if { printf 'outside scratch' >&9; } 2>/dev/null; then exit 9; fi
+printf 'scratch' > scratch
+cat "$1"
+printf 'extraction diagnostic\n' >&2
+'''
+    (code / entry).write_text(script)
+    uploads = []
+
+    def transport(command, **options):
+        if "inspect" in command:
+            response = json.dumps({"Id": CONTAINER, "State": {"Running": True}}).encode()
+            return SimpleNamespace(returncode=0, stdout=response, stderr=b"")
+        if "cp" in command:
+            source, target = command[-2:]
+            assert target.startswith(CONTAINER + ":")
+            destination = Path(target.split(":", 1)[1])
+            uploads.append(destination)
+            if source.endswith("/."):
+                shutil.copyfile(code / entry, destination / entry)
+            else:
+                shutil.copyfile(source, destination)
+            if destination.name == "runner.py":
+                runner_source = destination.read_text()
+                destination.write_text(runner_source.replace("    digest, size = hashlib.sha256(), 0",
+                    "    raise AssertionError('extraction must never hash candidate or task data')"))
+            return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+        result = subprocess.run(command[command.index(CONTAINER) + 1:], capture_output=True, timeout=4)
+        return SimpleNamespace(returncode=result.returncode, stdout=result.stdout, stderr=result.stderr)
+
+    monkeypatch.setattr(module, "run_bounded", transport)
+    backend = module.DockerBackend(_config(container_root=str(tmp_path / "calls"),
+        runner_mode=runner_mode, python_argv=interpreter))
+    backend.launch("call-1", code, entry, [str(original)], deadline_epoch=time.time() + 8, extract_probe=True)
+    try:
+        terminal = _native_terminal(lambda _: backend.state("call-1"))
+    finally:
+        backend.cancel("call-1")
+    error = (call_root / "control/stderr.raw").read_text()
+    assert terminal["state"] == "succeeded", (terminal, error)
+    assert error == "extraction diagnostic\n"
+    assert (call_root / "control/stdout.raw").read_text() == "original bytes\n"
+    assert original.read_text() == "original bytes\n"
+    assert (call_root / "work/scratch").read_text() == "scratch"
+    assert (call_root.parent / ".execution.lock").read_bytes() == b""
+    assert uploads == [call_root / "code", call_root / f"control/runner.{'py' if runner_mode == 'python' else 'sh'}"]
 
 
 @pytest.mark.process_e2e

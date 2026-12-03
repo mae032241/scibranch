@@ -180,6 +180,7 @@ def test_rendered_prompts_have_no_unresolved_markers(monkeypatch):
         native.NEW_CONTEXT_INSTRUCTION,
         native.AUTHOR_INSTRUCTION,
         prompts.render('runtime_protocol', 'review_probe_help', max_probe_calls=delivery_review.MAX_PROBE_CALLS),
+        prompts.load('runtime_protocol', 'extract_probe_help'),
         contracts.NATIVE_TASK_INSTRUCTION,
         contracts.IMPLEMENTATION_REUSE,
         contracts.RESEARCH_MEMORY_RULE,
@@ -225,6 +226,20 @@ def test_rendered_prompts_have_no_unresolved_markers(monkeypatch):
 
     for text in rendered_samples:
         assert '{{' not in text and '}}' not in text, f'Unresolved marker in: {text!r}'
+
+
+def test_extract_probe_help_has_no_raw_template_markers():
+    help_text = prompts.load('runtime_protocol', 'extract_probe_help')
+    assert 'exp run --probe --script code/<entry> [--timeout-seconds N]' in help_text
+    assert 'zero copying or hashing' in help_text
+    assert 'exp query --call-id <call-id>' in help_text
+    assert '{{' not in help_text and '}}' not in help_text
+
+
+def test_role_guidance_headroom():
+    for role_guidance in (guidance.ADVISORY_WORKER_FIRST, guidance.WORKER_DELIVERY_OWNER):
+        checked = guidance.policy(role_guidance)
+        assert sum(len(text.encode('utf-8')) for text in checked.values()) <= guidance.MAX_BYTES - 1024
 
 
 def test_pyproject_packages_markdown_prompt_data():

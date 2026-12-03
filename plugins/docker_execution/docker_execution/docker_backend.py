@@ -289,7 +289,7 @@ class DockerBackend:
                     native_identity={"container_id": self.container_id})
 
     def launch(self, call_id, code_root, entry, arguments, *, deadline_epoch, execution_deadline=None,
-               scoped_selection=False, review_probe_candidate=None):
+               scoped_selection=False, review_probe_candidate=None, extract_probe=False):
         root = self._root(call_id)
         self._relative(entry)
         code_root = Path(code_root)
@@ -301,6 +301,10 @@ class DockerBackend:
             raise ValueError("finite original deadline is required")
         if type(scoped_selection) is not bool:
             raise ValueError("scoped selection must be boolean")
+        if type(extract_probe) is not bool:
+            raise ValueError("extraction probe must be boolean")
+        if extract_probe and review_probe_candidate is not None:
+            raise ValueError("extraction and review probes are mutually exclusive")
         if review_probe_candidate is not None:
             validate_review_probe_candidate(review_probe_candidate, host=True)
             if self.runner_mode != "python" or not scoped_selection:
@@ -321,6 +325,8 @@ class DockerBackend:
                        python_argv=self.python_argv)
         if scoped_selection:
             request["scoped_selection"] = True
+        if extract_probe:
+            request["extract_probe"] = True
         if review_probe_candidate is not None:
             # The host path is transport-private, never authored request data.
             request["review_probe_candidate"] = {key: review_probe_candidate[key]
@@ -357,6 +363,8 @@ class DockerBackend:
             settings = "\n".join(key + "=" + shlex.quote(value) for key, value in values.items())
             if scoped_selection:
                 settings += "\nscoped_selection=true"
+            if extract_probe:
+                settings += "\nextract_probe=true"
             native_deadline = request.get("execution_deadline")
             if native_deadline is not None:
                 # /proc/uptime has the BOOTTIME basis. Retain the historical

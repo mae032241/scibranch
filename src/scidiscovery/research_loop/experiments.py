@@ -44,6 +44,7 @@ OBSERVATION_VERSION = 1
 ADMISSION_VERSION = 1
 MAX_BYTES = 256_000
 MAX_ASSET = 32 * 1024 * 1024
+EXTRACT_PROBE_MAX_SECONDS = 60
 ID = re.compile(r'[A-Za-z0-9._-]{1,128}\Z')
 RETIREMENT_KEY = 'original_submission_retirement'
 RETIREMENT_SCHEMA = 'scidiscovery.permanent-submission-retirement.v1'
@@ -270,6 +271,8 @@ def _probe_eligible(config, job, intent):
     from . import budget_notice, worker_research
     if config.get('review_probe_only') is True:
         return _review_probe_eligible(config,job,intent)
+    if config.get('extract_probe_only') is True:
+        return _extract_probe_eligible(config,job,intent)
     return (worker_research.enabled(config) and worker_research.applicable(job)
         and job.get('project') is None and config.get('host_execution_authority') is None
         and not any(job.get(key) or intent.get(key) for key in (
@@ -287,6 +290,18 @@ def _review_probe_eligible(config, job, intent):
             'author_correction','correction_request','delivery_correction','output_repair','author_closeout','work_repair')))
 
 
+def _extract_probe_eligible(config, job, intent):
+    return (job.get('role')=='E' and job.get('project') is None
+        and config.get('host_execution_authority') is None
+        and not any(job.get(key) or intent.get(key) for key in (
+            'formal_review','final_only','final_report','engineering_repair','author_correction',
+            'correction_request','delivery_correction','output_repair','author_closeout','work_repair')))
+
+
+def _restricted_probe_client(config):
+    return config.get('review_probe_only') is True or config.get('extract_probe_only') is True
+
+
 def validate_probe_job_eligibility(job, accepted, scope):
     """Verify strict diagnostic probe shape and task-level eligibility."""
     from . import budget_notice, delivery_review, worker_research
@@ -296,6 +311,8 @@ def validate_probe_job_eligibility(job, accepted, scope):
             or 'result_declaration' in accepted):
         raise ValueError('Invalid diagnostic probe original')
     role = scope.get('role') if isinstance(scope, dict) else None
+    if role != 'E' and 'extract_probe' in accepted:
+        raise ValueError('Invalid diagnostic probe original')
     if role == 'W':
         if (not isinstance(job, dict)
                 or job.get('role') != 'W'
@@ -318,6 +335,10 @@ def validate_probe_job_eligibility(job, accepted, scope):
                     'delivery_correction', 'output_repair', 'author_closeout', 'work_repair'))
                 or not isinstance(accepted.get('review_probe_candidate'), dict)):
             raise ValueError('Invalid diagnostic probe original')
+    elif role == 'E':
+        if (not isinstance(job, dict) or not _extract_probe_eligible({},job,{})
+                or accepted.get('extract_probe') is not True or 'review_probe_candidate' in accepted):
+            raise ValueError('Invalid diagnostic probe original')
     else:
         raise ValueError('Invalid diagnostic probe original')
 
@@ -328,6 +349,13 @@ def _review_probe_command(config, args):
     if args.command in {'capabilities','describe','lineage-status','query','lookup','collect','reconcile'}:return
     if args.command=='run' and args.probe and args.script is not None:return
     raise UnsupportedExecution('Delivery review permits only exp run --probe --script with an exact --candidate and original-call queries.')
+
+
+def _extract_probe_command(config, args):
+    if config.get('extract_probe_only') is not True:return
+    if args.command in {'capabilities','lineage-status','query','lookup','collect','reconcile'}:return
+    if args.command=='run' and args.probe and args.script is not None and args.candidate is None:return
+    raise UnsupportedExecution('Extraction consultations permit only exp run --probe --script and original-call queries.')
 
 
 def _review_probe_candidate(facts, reference):
@@ -351,16 +379,17 @@ def _review_probe_candidate(facts, reference):
         raise CallerError('The --candidate reference must select one exact frozen candidate with an available sealed material binding.') from error
 
 
-def _probe_options(*, parent, new, change, mechanism, code_directory, command_options):
+def _probe_options(*, parent, new, change, mechanism, code_directory, command_options, extract_probe=False):
     """Validate shared probe flags before preparation or adapter effects."""
     options=dict(command_options or {})
     if (parent is not None or new or change is not None or mechanism is not None
             or code_directory is not None or 'experiment_directory' in options
             or 'result_declaration' in options):
         raise CallerError('--probe takes a single --script and optional script arguments or shorter timeout; omit code-directory, mechanism and result declarations.')
-    timeout=options.setdefault('timeout_seconds',15)
-    if type(timeout) is not int or not 1<=timeout<=15:
-        raise CallerError('--probe requires an integer timeout from 1 to 15 seconds.')
+    default, maximum = (30, EXTRACT_PROBE_MAX_SECONDS) if extract_probe else (15, 15)
+    timeout=options.setdefault('timeout_seconds',default)
+    if type(timeout) is not int or not 1<=timeout<=maximum:
+        raise CallerError(f'--probe requires an integer timeout from 1 to {maximum} seconds.')
     return options
 
 
@@ -388,6 +417,8 @@ def _require_new_execution(config, *, existing_outputs=False, debug_probe_job=No
     from . import contracts as c, execution, experiment_client
     if config.get('review_probe_only') is True and debug_probe_job is None:
         raise UnsupportedExecution('Delivery review permits only an explicit CLI --probe run.')
+    if config.get('extract_probe_only') is True and debug_probe_job is None:
+        raise UnsupportedExecution('Extraction consultations permit only an explicit CLI --probe run.')
     root=experiment_client.root_for_configuration(config,allow_standalone=True)
     if root is None:return
     step=config['scope']['step']
@@ -408,8 +439,10 @@ def _require_new_execution(config, *, existing_outputs=False, debug_probe_job=No
         raise UnsupportedExecution('Author closeout permits completed originals only; no new scientific execution or compilation')
     if debug_probe_job is not None:
         if not _probe_eligible(config,debug_probe_job,intent):
+            if config.get('extract_probe_only') is True:
+                raise UnsupportedExecution('--probe requires an ordinary active E extraction consultation.')
             raise UnsupportedExecution('--probe requires an ordinary active W research task.')
-    if worker_research.enabled(config) or existing_outputs or config.get('review_probe_only') is True:
+    if worker_research.enabled(config) or existing_outputs or _restricted_probe_client(config):
         if (number!=len(intents)-1 or (record/'native-outcome.json').exists()
                 or (record/'stage-end.json').exists()
                 or (c.host_record(c.workspace(root,step))/'result-identity.json').exists()):
@@ -457,7 +490,7 @@ def review_status(config):
         except ValueError:research_wall_deadline=None
         if research_wall_deadline is not None and research_wall_deadline['boot_id']!=stamp['boot_id']:
             research_wall_deadline=None
-        if config.get('review_probe_only') is True and deadline is not None:
+        if _restricted_probe_client(config) and deadline is not None:
             admitted=dict(boot_id=value['boot_id'],at_boottime=deadline)
             if research_wall_deadline is None or deadline<research_wall_deadline['at_boottime']:
                 research_wall_deadline=admitted
@@ -488,7 +521,7 @@ def review_feedback(config):
 
 def _execution_budget_deadline(config,review):
     """Consume the host's exact hard-balance observation for a new W call."""
-    if config.get('review_probe_only') is True:
+    if _restricted_probe_client(config):
         if review.get('reason') in {'host_review_observation_unavailable','host_review_observation_expired'}:
             raise _BudgetAdmissionUnavailable('shared_usage_unknown')
         return review.get('research_wall_deadline')
@@ -567,7 +600,8 @@ def registration(executor):
 HOST_CONFIGURATION_FIELDS = frozenset({'scope','record_dir','native_attempt','admission','breadth',
     'engineering_repair','execution_interface','registered_implementation', 'host_execution_authority',
     'execution_host_services', 'frozen_execution_interface', 'worker_view_version', 'host_launch_implementation',
-    'storage_policy','research_strategy_version','worker_research_enabled','worker_research_seed','worker_research_goal_id','review_probe_only'})
+    'storage_policy','research_strategy_version','worker_research_enabled','worker_research_seed','worker_research_goal_id',
+    'review_probe_only','extract_probe_only'})
 
 
 def operator_configuration(value, base=None, *, initial_research_seconds=...):
@@ -706,6 +740,10 @@ def _supports_debug_probe(adapter):
 
 def _supports_review_probe(adapter):
     return _supports_debug_probe(adapter) and getattr(adapter,'supports_review_probe',False) is True
+
+
+def _supports_extract_probe(adapter):
+    return _supports_debug_probe(adapter) and getattr(adapter,'supports_extract_probe',False) is True
 
 
 def _worker_capabilities(adapter):
@@ -1373,6 +1411,7 @@ def freeze(config, executor, *, path=None, worker_options=None):
     if worker_options is not None:
         worker_options.pop('debug_probe',None)
         worker_options.pop('review_probe',None)
+        worker_options.pop('extract_probe',None)
     if worker_options is not None and _supports_execution_timeout(adapter):
         worker_options['max_seconds']=value['max_seconds']
         if 'default_timeout_seconds' in value:
@@ -1381,6 +1420,8 @@ def freeze(config, executor, *, path=None, worker_options=None):
             worker_options['debug_probe']=True
         if value.get('review_probe_only') is True and _supports_review_probe(adapter):
             worker_options['review_probe']=True
+    if worker_options is not None and value.get('extract_probe_only') is True and _supports_extract_probe(adapter):
+        worker_options['extract_probe']=True
     result_protocol=getattr(adapter,'result_protocol',None)
     if result_protocol is not None and (not isinstance(result_protocol,str) or not 0<len(result_protocol.encode())<=160):
         raise ValueError('An execution result protocol requires an explicit bounded identifier')
@@ -1414,7 +1455,7 @@ def configure(root,step,executor,config,output,*,worker_options=None):
     record=execution.record(root,step)
     intent=c.read(c.regular(record/'native-intent.json'))
     attempt_number=len(execution.records(root,step))-1
-    if job['role']=='A':
+    if job['role'] in {'A','E'}:
         intents=list(execution.accepted_intents(root,step))
         record,intent=intents[-1]
         attempt_number=len(intents)-1
@@ -1444,12 +1485,15 @@ def configure(root,step,executor,config,output,*,worker_options=None):
         scope=stage_scope(root,job),breadth=(job.get('search') or {}).get('breadth'),
         **(dict(engineering_repair=dict(candidate_id=candidate_refs.resolve_reference(root,job,
             job['engineering_repair']['candidate_id']))) if job.get('engineering_repair') else {}))
-    if worker_options is not None:worker_options.pop('review_probe',None)
-    if job['role']=='A':
-        if (not _review_probe_eligible(value,job,intent) or (record/'native-outcome.json').exists()
+    if worker_options is not None:
+        worker_options.pop('review_probe',None)
+        worker_options.pop('extract_probe',None)
+    if job['role'] in {'A','E'}:
+        eligible = _review_probe_eligible if job['role']=='A' else _extract_probe_eligible
+        if (not eligible(value,job,intent) or (record/'native-outcome.json').exists()
                 or (record/'stage-end.json').exists()
                 or (c.host_record(c.workspace(root,step))/'result-identity.json').exists()):return None
-        value['review_probe_only']=True
+        value['review_probe_only' if job['role']=='A' else 'extract_probe_only']=True
     task_settings=c.settings(root,job)
     value['storage_policy'] = task_settings.get('storage_policy')
     from . import worker_research
@@ -1481,6 +1525,9 @@ def configure(root,step,executor,config,output,*,worker_options=None):
         if produced_options.get('review_probe') is not True:
             if worker_options is not None:worker_options.pop('debug_probe',None)
             return None
+    if value.get('extract_probe_only') is True and produced_options.get('extract_probe') is not True:
+        if worker_options is not None:worker_options.pop('debug_probe',None)
+        return None
     if worker_options is not None and not _probe_eligible(value,job,intent):
         worker_options.pop('debug_probe',None)
     updates=[]
@@ -1561,6 +1608,8 @@ def original_adapter(config,call_id,capability):
     """Both the current permission and the original interface must allow an action."""
     if config.get('review_probe_only') is True and capability not in {'query','lookup_submission','collect'}:
         raise UnsupportedExecution('Delivery review permits only original-call queries and reconciliation.')
+    if config.get('extract_probe_only') is True and capability not in {'query','lookup_submission','collect'}:
+        raise UnsupportedExecution('Extraction consultations permit only original-call queries and reconciliation.')
     current=load(config)
     def allowed(settings,adapter):
         if capability=='retire':
@@ -1827,6 +1876,7 @@ class Records:
             recovery_admission()
         if debug_probe:
             from . import delivery_review
+            # The record directory belongs to this review node across its native attempts.
             if self.config.get('review_probe_only') is True and sum(
                     path.name.startswith('probe-') for path in calls)>=delivery_review.MAX_PROBE_CALLS:
                 raise ReviewRequired(f'Delivery review permits at most {delivery_review.MAX_PROBE_CALLS} accepted --probe calls per node')
@@ -1894,6 +1944,8 @@ class Records:
                 self._pending_declaration = None
 
     def accept(self, descriptor, metadata, interface, *, expected_calls=None, mechanism=None, recovery_admission=None, recovery_binding=None, operation_context=None, _local_preparation=False):
+        if self.config.get('extract_probe_only') is True:
+            raise UnsupportedExecution('Extraction consultations require the explicit exp run --probe CLI.')
         if self.config.get('review_probe_only') is True:
             raise UnsupportedExecution('Delivery review does not permit descriptor acceptance APIs; use exp run --probe.')
         from . import experiment_client
@@ -2089,6 +2141,11 @@ class Records:
         if ('debug_probe' in value and value['debug_probe'] is not True
                 or directory.name.startswith('probe-') != (value.get('debug_probe') is True)):
             raise IntegrityError('Accepted diagnostic probe identity changed')
+        if ('extract_probe' in value or self.config.get('extract_probe_only') is True) and (
+                value.get('extract_probe') is not True or self.config.get('extract_probe_only') is not True
+                or value.get('debug_probe') is not True or value['scope'].get('role')!='E'
+                or 'review_probe_candidate' in value):
+            raise IntegrityError('Accepted extraction probe identity changed')
         return value
 
     def accepted(self,call_id,*,_validated_breadth=False,_breadth_rows=None):
@@ -2102,11 +2159,12 @@ class Records:
                     raise ValueError('Invalid diagnostic probe binding')
                 worker_research.accepted_binding(value, self.config['scope'])
             elif 'debug_probe' in value:
-                if (self.config.get('review_probe_only') is not True
-                        or self.config['scope'].get('role') != 'A'
+                review_probe = (self.config.get('review_probe_only') is True
+                    and self.config['scope'].get('role')=='A'
+                    and isinstance(value.get('review_probe_candidate'),dict))
+                if (not (review_probe or value.get('extract_probe') is True)
                         or 'mechanism_binding' in value
-                        or 'result_declaration' in value
-                        or not isinstance(value.get('review_probe_candidate'), dict)):
+                        or 'result_declaration' in value):
                     raise ValueError('Invalid diagnostic probe binding')
             else:
                 breadth.check_binding(self.config.get('breadth'), value.get('mechanism_binding'), self.config['scope'],
@@ -2266,6 +2324,8 @@ def bound_call_outcome(config, call_id, *, read_only=False):
 def dispatch(config, script, *, parent=None, new=False, change=None, mechanism=None, command_options=None, code_directory=None):
     """Convenience input path; neutral callers may provide a descriptor directly."""
     from . import experiment_client
+    if config.get('extract_probe_only') is True:
+        raise UnsupportedExecution('Extraction consultations require the explicit exp run --probe CLI.')
     if config.get('review_probe_only') is True:
         raise UnsupportedExecution('Delivery review requires the explicit exp run --probe CLI.')
     with instance_owner.lease_for_configuration(config):
@@ -2279,7 +2339,7 @@ def _dispatch_script(config,script,*,client_facts,parent=None,new=False,change=N
     with instance_owner.lease_for_configuration(config):
         if (code_directory is not None or debug_probe) and (
                 client_facts['root'] is None or config.get('scope',{}).get('role')!='W'
-                and not (debug_probe and config.get('review_probe_only') is True)):
+                and not (debug_probe and _restricted_probe_client(config))):
             raise CallerError('--code-dir and --probe require current-W code inside the assigned task workspace.')
         if '\0' in os.fspath(script):raise CallerError('Script or payload path cannot contain NUL bytes.')
         logical=(experiment_client._observe_code_path(script,facts=client_facts)
@@ -2395,7 +2455,9 @@ def verify_observation(value, original, *, interface=None, context=None, verify_
         _validate_probe_result(completed)
         _validate_probe_result(value.get('public_result',{}))
         timeout=accepted.get('timeout_seconds')
-        if type(timeout) is not int or not 1<=timeout<=15:
+        extract_probe=accepted.get('extract_probe') is True and accepted.get('scope',{}).get('role')=='E'
+        maximum=EXTRACT_PROBE_MAX_SECONDS if extract_probe else 15
+        if type(timeout) is not int or not 1<=timeout<=maximum:
             raise IntegrityError('Debug probe lost its exact bounded timeout')
         directory=Path(accepted['interface']['config_record']['record_dir'])/'calls'/accepted['call_id']
         if accepted['interface'].get('result_protocol')!=LOCAL_RESULT_PROTOCOL:
@@ -2624,6 +2686,8 @@ def retirement(config,call_id, *, verify_files=True):
 
 @_configuration_effect
 def retire_original(config,adapter,call_id):
+    if config.get('extract_probe_only') is True:
+        raise UnsupportedExecution('Extraction consultations permit only original-call queries and reconciliation.')
     if config.get('review_probe_only') is True:
         raise UnsupportedExecution('Delivery review permits original-call queries and reconciliation only.')
     capability=_retirement_capability(config['execution_interface'])
@@ -2826,6 +2890,8 @@ def record_observation(config, adapter, call_id, *, collected=None, operation_co
 
 
 def dispatch_descriptor(config, payload, *, parent=None, new=False, change=None, mechanism=None, command_options=None,_source_script=None):
+    if config.get('extract_probe_only') is True:
+        raise UnsupportedExecution('Extraction consultations require the explicit exp run --probe CLI.')
     if config.get('review_probe_only') is True:
         raise UnsupportedExecution('Delivery review does not permit descriptor APIs; use exp run --probe.')
     from .protocol import require_scope
@@ -2915,6 +2981,8 @@ def _original_dispatch_state(config, payload, *, parent=None, new=False, change=
         raise UnsupportedExecution('The selected executor does not support --probe.')
     if config.get('review_probe_only') is True and not _supports_review_probe(adapter):
         raise UnsupportedExecution('The selected executor does not support delivery review --probe.')
+    if config.get('extract_probe_only') is True and not _supports_extract_probe(adapter):
+        raise UnsupportedExecution('The selected executor does not support extraction --probe.')
     if command_options is not None and 'timeout_seconds' in command_options:
         timeout=command_options['timeout_seconds']
         if type(timeout) is not int or timeout<=0:
@@ -2953,9 +3021,10 @@ def _effect_free_preparation(adapter):
 
 def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, client_facts, parent=None,new=False,change=None,mechanism=None,command_options=None,_source_script=None,code_directory=None,debug_probe=False,review_probe_candidate=None):
     from . import code_versions, experiment_client, preparation_recovery, experiments as common, storage_policy as storage
+    extract_probe=config.get('extract_probe_only') is True
     if debug_probe:
         command_options=_probe_options(parent=parent,new=new,change=change,mechanism=mechanism,
-            code_directory=code_directory,command_options=command_options)
+            code_directory=code_directory,command_options=command_options,extract_probe=extract_probe)
         if not _supports_debug_probe(adapter):
             raise UnsupportedExecution('The selected executor does not support --probe.')
     if config.get('review_probe_only') is True:
@@ -2963,14 +3032,17 @@ def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, cl
             raise UnsupportedExecution('Delivery review requires --probe with an exact frozen --candidate.')
     elif review_probe_candidate is not None:
         raise CallerError('--candidate is available only for delivery review --probe.')
+    if extract_probe and (not debug_probe or review_probe_candidate is not None or not _supports_extract_probe(adapter)):
+        raise UnsupportedExecution('Extraction consultations require --probe without --candidate.')
     instance=client_facts['root']
     if [path.name for path in records.calls()]!=expected_calls:return None
     logical=Path(_source_script or payload.local_path).absolute()
     selection=(experiment_client._observe_code_selection(config,logical,resolved=payload.local_path,
         experiment_directory=(command_options or {}).get('experiment_directory'),code_directory=code_directory,
         debug_probe=debug_probe,facts=client_facts)
-        if instance is not None and (config.get('scope',{}).get('role')=='W' or config.get('review_probe_only') is True) else None)
+        if instance is not None and (config.get('scope',{}).get('role')=='W' or _restricted_probe_client(config)) else None)
     if debug_probe and (selection is None or selection['selection']!='file'):
+        if extract_probe:raise CallerError('--probe requires one new ordinary script inside this task’s code/.')
         raise CallerError('--probe requires one new ordinary script inside current-W code/.')
     if (selection is not None and selection['selection']=='directory'
             and not experiment_client.supports_frozen_code_directory(config['execution_interface'])):
@@ -3048,7 +3120,9 @@ def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, cl
             if ctx is not None:
                 ctx.bind_call(call_id)
         preparation_started=True
-        prepared = adapter.prepare(descriptor, preparation_profile='research_loop.v1', exchange_directory=records.root)
+        probe_preparation = dict(debug_probe=True,extract_probe=True) if extract_probe else {}
+        prepared = adapter.prepare(descriptor, preparation_profile='research_loop.v1', exchange_directory=records.root,
+            **probe_preparation)
         if local_preparation:
             metadata=local_metadata
         else:
@@ -3096,12 +3170,13 @@ def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, cl
                     payload_schema_version=item.payload_schema_version,media_type=item.media_type,
                     content=item.content.decode('utf-8'),size_bytes=len(item.content)),
                     view=method(prepared,metadata) if callable(method) else None)
-        if 'debug_probe' in metadata or 'review_probe_candidate' in metadata:
+        if {'debug_probe','review_probe_candidate','extract_probe'}.intersection(metadata):
             raise IntegrityError('Adapters cannot set the host-owned debug probe flag')
         if debug_probe:
             _validate_probe_result(metadata)
             metadata['debug_probe'] = True
             if review_probe_candidate is not None:metadata['review_probe_candidate']=dict(review_probe_candidate)
+            if extract_probe:metadata['extract_probe']=True
         else:
             from . import replay_check
             metadata['engineering_check'] = replay_check.acceptance(config, adapter)
@@ -4758,7 +4833,7 @@ def _cli_parser(*,configuration=True):
     sub=parser.add_subparsers(dest='command',required=True)
     run=sub.add_parser('run');payload=run.add_mutually_exclusive_group(required=True)
     payload.add_argument('--script',type=Path,help='Script path relative to the task workspace, independently of --experiment-dir');payload.add_argument('--payload',type=Path)
-    run.add_argument('--probe',action='store_true',help='Diagnostic-only single-file container run, at most 15 seconds. Returns stdout/stderr without a mechanism or retained scientific artifacts')
+    run.add_argument('--probe',action='store_true',help='Diagnostic-only single-file container run. W and A probes allow up to 15 seconds. E extraction probes allow up to 60 seconds (default 30). Returns stdout/stderr only')
     run.add_argument('--candidate',help='Delivery review --probe only: exact full frozen candidate reference, available read-only at ../candidate')
     run.add_argument('--code-dir',type=Path,help='Current-W: freeze only this code/<branch> subtree, including helpers. --script remains relative to the task workspace; independent of --experiment-dir')
     run.add_argument('--experiment-dir',type=Path,help='Current-W Local: independent experiments/<name> runtime directory, created if absent; script remains relative to the task workspace. Other executors use their declared invocation; directory code inputs do not enable this runtime option')
@@ -4897,6 +4972,7 @@ def main(argv=None):
         feedback_config=config
         protocol.require_scope(config.get('scope'))
         _review_probe_command(config,args)
+        _extract_probe_command(config,args)
         owner_lease.enter_context(instance_owner.lease_for_configuration(config))
         if args.command=='register':
             result=publish_registration(config,call_id=args.call_id,artifact=args.artifact,
@@ -5693,11 +5769,15 @@ def _code_version_binding(config, accepted, *, source=None):
     try:version=code_versions._version(accepted['code_version'])
     except (KeyError,TypeError,ValueError) as error:
         raise IntegrityError('Accepted code version binding is malformed') from error
-    if (config is None or accepted.get('scope')!=config.get('scope')
-            or config.get('scope',{}).get('role')!='W' and not (
-                config.get('scope',{}).get('role')=='A' and config.get('review_probe_only') is True and accepted.get('debug_probe') is True
-                and isinstance(accepted.get('review_probe_candidate'),dict))):
-        raise IntegrityError('Accepted code version requires its exact W configuration')
+    if config is None or accepted.get('scope')!=config.get('scope'):
+        raise IntegrityError('Accepted code version requires its exact task configuration')
+    role=config.get('scope',{}).get('role')
+    if role!='W' and not (accepted.get('debug_probe') is True and (
+            role=='A' and config.get('review_probe_only') is True
+            and isinstance(accepted.get('review_probe_candidate'),dict)
+            or role=='E' and config.get('extract_probe_only') is True
+            and accepted.get('extract_probe') is True and 'review_probe_candidate' not in accepted)):
+        raise IntegrityError('Accepted code version requires its exact task configuration')
     if source is None:
         root=experiment_client.root_for_configuration(config)
         job=c.read(c.regular(root/'jobs'/f'{config["scope"]["step"]:03d}.json'))
@@ -5706,8 +5786,7 @@ def _code_version_binding(config, accepted, *, source=None):
         source=originals.at_step(source,config['scope']['step'])
         root=Path(source.original_root);job=originals.source_job(source)
         records=root/'host-runtime/experiment-control'/f'{job["step"]:03d}'/'records'
-        if (config.get('record_dir')!=str(records) or job.get('role') not in (
-                {'A'} if config.get('review_probe_only') is True else {'W'})
+        if (config.get('record_dir')!=str(records) or job.get('role')!=role
                 or accepted['scope'].get('job_ref')!=dict(path=str(root/'jobs'/f'{job["step"]:03d}.json'))):
             raise IntegrityError('Accepted code version lost its original task configuration')
         attempt=(accepted.get('native_attempt') or {}).get('number',0)

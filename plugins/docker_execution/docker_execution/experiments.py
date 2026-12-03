@@ -57,6 +57,7 @@ class DockerExecution:
     result_protocol = e.LOCAL_RESULT_PROTOCOL
     supports_execution_timeout = True
     supports_debug_probe = True
+    supports_extract_probe = True
     prepare_has_external_effects = False
 
     @property
@@ -93,9 +94,13 @@ class DockerExecution:
         return items + ((same_turn_wait_capability(),) if self.config.get("same_turn_wait") is True else ())
 
     @e.record_effect
-    def prepare(self, payload, *, preparation_profile, exchange_directory):
+    def prepare(self, payload, *, preparation_profile, exchange_directory,
+                debug_probe=False, review_probe_candidate=None, extract_probe=False):
         if preparation_profile != "research_loop.v1" or Path(exchange_directory) != self.records.root:
             raise ValueError("Exact managed preparation context required")
+        if type(extract_probe) is not bool or (extract_probe
+                and (debug_probe is not True or review_probe_candidate is not None)):
+            raise ValueError("Extraction requires a diagnostic probe without a review candidate")
         if e.proof(payload.local_path)["size_bytes"] != payload.size_bytes:
             raise e.IntegrityError("Prepared code export changed")
         return payload
@@ -143,6 +148,12 @@ class DockerExecution:
             raise e.IntegrityError("Original debug probe marker changed")
         scope = accepted.get("scope")
         review = "review_probe_candidate" in accepted
+        if ("extract_probe" in accepted or self.config.get("extract_probe_only") is True
+                or accepted.get("debug_probe") is True and isinstance(scope, dict) and scope.get("role") == "E"):
+            if (accepted.get("extract_probe") is not True or accepted.get("debug_probe") is not True
+                    or not isinstance(scope, dict) or scope.get("role") != "E"
+                    or review or not self.supports_extract_probe):
+                raise e.IntegrityError("Original extraction probe execution binding changed")
         if review or accepted.get("debug_probe") is True and isinstance(scope, dict) and scope.get("role") == "A":
             if (not review or accepted.get("debug_probe") is not True
                     or not isinstance(scope, dict) or scope.get("role") != "A"
@@ -410,7 +421,9 @@ class DockerExecution:
             if "execution_deadline" in intent:
                 launch_options["execution_deadline"] = intent["execution_deadline"]
             logical_root = accepted.get("code_version", {}).get("logical_root", "")
-            if (accepted.get("debug_probe") is True
+            if accepted.get("extract_probe") is True:
+                launch_options["extract_probe"] = True
+            elif (accepted.get("debug_probe") is True
                     or isinstance(logical_root, str) and logical_root.startswith("code/")):
                 launch_options["scoped_selection"] = True
             if "review_probe_candidate" in accepted:

@@ -381,15 +381,31 @@ def _review_probe_intent(job, intent, *, author=False, final_return=False):
         and delivery_review.scope(job)=='delivery_review')
 
 
+def _extract_probe_intent(job, intent, *, author=False, final_return=False):
+    from .experiments import _extract_probe_eligible
+    return (job.get('experiment_mode')=='local' and not author and not final_return
+        and intent.get('output_repair') is None and intent.get('work_repair') is None
+        and _extract_probe_eligible({},job,intent))
+
+
 def _execution_request_binding(job, intent, interface, command, launcher, tool, *, author=False,
         final_return=False, allow_early_receipt=False):
     """The exact execution instructions this invocation can actually deliver."""
     if interface is None or author or intent.get('output_repair') is not None:return None
     from . import budget_notice, delivery_review
+    if interface.get('extract_probe_only') is True:
+        if not _extract_probe_intent(job,intent,author=author,final_return=final_return):return None
+        binding=dict(command=command,lifecycle=dict(query=interface['capabilities'].get('query') is True),
+            result_protocol=interface['result_protocol'],extract_probe=dict(max_seconds=60,
+                default_timeout_seconds=30,access='read-only',outputs='stdout/stderr only'))
+        if launcher is not None:binding['launcher']='work/.task-bin/exp'
+        if tool is not None:binding['blocking_tool']={key:value for key,value in tool.items() if key!='shell_tool'}
+        return binding
     if interface.get('reviewer_probe_only') is True:
         if not _review_probe_intent(job,intent,author=author,final_return=final_return):return None
         binding=dict(command=command,lifecycle=dict(query=interface['capabilities'].get('query') is True),
-            result_protocol=interface['result_protocol'],review_probe=dict(max_calls=delivery_review.MAX_PROBE_CALLS,max_seconds=15,
+            result_protocol=interface['result_protocol'],review_probe=dict(max_calls=delivery_review.MAX_PROBE_CALLS,
+                scope='this_review_node',max_seconds=15,
                 candidate='../candidate',candidate_access='read-only',outputs='stdout/stderr only'))
         if launcher is not None:binding['launcher']='work/.task-bin/exp'
         if tool is not None:binding['blocking_tool']={key:value for key,value in tool.items() if key!='shell_tool'}
@@ -582,8 +598,11 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
     repairs=bool(intent.get('output_repair') or intent.get('work_repair'))
     review_probe=(execution_interface is not None and execution_interface.get('reviewer_probe_only') is True
         and _review_probe_intent(job,intent,author=bool(author),final_return=final_return))
-    if (execution_interface is not None and execution_interface.get('reviewer_probe_only') is True
-            and not review_probe):
+    extract_probe=(execution_interface is not None and execution_interface.get('extract_probe_only') is True
+        and _extract_probe_intent(job,intent,author=bool(author),final_return=final_return))
+    if (execution_interface is not None and (
+            execution_interface.get('reviewer_probe_only') is True and not review_probe
+            or execution_interface.get('extract_probe_only') is True and not extract_probe)):
         execution_interface=None;managed_command=None;managed_launcher=None;managed_tool=None
     continuation=bool(intent.get('worker_continuation'))
     same_context=(intent.get('context_mode')!='new_context' and
@@ -765,10 +784,12 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
         if review_probe:
             execution_help+=' '+prompts.render('runtime_protocol','review_probe_help',
                 max_probe_calls=delivery_review.MAX_PROBE_CALLS)
+        if extract_probe:
+            execution_help+=' '+prompts.load('runtime_protocol','extract_probe_help')
         if direct_shell and (not same_context or not execution_binding_unchanged):
             execution_help+=(' For shell commands containing exp run, pass the whole command directly to '
                 'scid_experiment.shell. It waits for shell exit and returns the output.')
-        if not same_context and not review_probe:
+        if not same_context and not (review_probe or extract_probe):
             if managed_tool is not None and not combined_shell:
                 execution_help+=' For a standalone experiment already prepared elsewhere, scid_experiment.exp is an option.'
             elif managed_launcher is not None:
@@ -876,7 +897,7 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
                     and (row.get('submission_ref') or row.get('blocking_submission_ref')) for row in rows)):
                 execution_help+=(' For a missing or busy receipt: `exp resume --submission-ref <Snnn>` '
                     'with its known submission_ref or blocking_submission_ref.')
-        if not same_context and not review_probe:
+        if not same_context and not (review_probe or extract_probe):
             execution_help+=' Use capabilities or describe when you need an option or error explained.'
         if brief is not None:execution_prefix+=execution_help
         else:prompt+=execution_help
@@ -1345,13 +1366,15 @@ def run_native(root: Path, step: int, attempt=0):
     experiment_config=None
     worker_options={}
     output_repair=intent.get('output_repair') is not None
-    review_probe=(_review_probe_intent(job,intent,author=is_author,final_return=final_return is not None)
-        and initial_backend.permissions(settings).get('effective',{}).get('workspace')
-            in {'workspace-write','danger-full-access'})
+    review_probe=_review_probe_intent(job,intent,author=is_author,final_return=final_return is not None)
+    extract_probe=_extract_probe_intent(job,intent,author=is_author,final_return=final_return is not None)
+    if (review_probe or extract_probe) and initial_backend.permissions(settings).get('effective',{}).get('workspace') not in {
+            'workspace-write','danger-full-access'}:
+        review_probe=False;extract_probe=False
     # Retained outputs and the original client remain available for reading;
     # output-only repair must not renew an active client or expose its bridge.
     if ((job['role']=='W' and job.get('experiment_mode')=='local' and not output_repair)
-            or review_probe):
+            or review_probe or extract_probe):
         if is_author:
             existing_cfg=record/'experiment-config.json'
             if existing_cfg.exists():
@@ -1359,19 +1382,21 @@ def run_native(root: Path, step: int, attempt=0):
         else:
             from . import experiments
             selected=settings.get('execution_config')
-            if review_probe and selected is None:
-                review_probe=False
+            if selected is None:
+                review_probe=False;extract_probe=False
             if selected is None:  # Exact pre-selection instances retain the original default.
                 executor='local_execution:command'
                 configuration=dict(run_argv=[sys.executable],max_seconds=budget_limits.minimum(65,settings['max_seconds']),cwd=str(work))
             else:
                 experiments.validate_operator_configuration(selected)
                 executor=selected['executor'];configuration=selected['configuration']
-            if job['role']=='W' or review_probe:
+            if job['role']=='W' or review_probe or extract_probe:
                 experiment_config=experiments.configure(root,step,executor,configuration,work/'work/experiment-config.json',
                     worker_options=worker_options)
             review_probe=review_probe and worker_options.get('review_probe') is True and experiment_config is not None
+            extract_probe=extract_probe and worker_options.get('extract_probe') is True and experiment_config is not None
             if job['role']=='A' and not review_probe:experiment_config=None
+            if job['role']=='E' and not extract_probe:experiment_config=None
     origin_intent=intent
     if attempt:
         origin_intent=read(execution.origin(root, step) / 'native-intent.json')
@@ -1528,6 +1553,7 @@ def run_native(root: Path, step: int, attempt=0):
     if experiment_config is not None:
         interface=experiment_config['execution_interface']
         if review_probe:interface=dict(interface,reviewer_probe_only=True)
+        if extract_probe:interface=dict(interface,extract_probe_only=True)
         if 'max_seconds' in worker_options:
             interface=dict(interface,worker_run_max_seconds=worker_options['max_seconds'])
         if worker_options.get('debug_probe') is True:
@@ -1539,7 +1565,7 @@ def run_native(root: Path, step: int, attempt=0):
         command=[sys.executable,'-m','scidiscovery.research_loop.worker_execution_bridge','--submission-directory',str(work/SUBMISSION_DIRECTORY)]
         # Local helper waiting does not grant adapter host-handoff support.
         command.append('--same-turn-wait')
-        if settings.get('allow_early_receipt') is True and not review_probe:
+        if settings.get('allow_early_receipt') is True and not (review_probe or extract_probe):
             command.append('--allow-early-receipt')
         # Scientific arguments follow this private launcher prefix. They
         # cannot reinterpret the host-bound submission path or permissions.
@@ -1547,12 +1573,12 @@ def run_native(root: Path, step: int, attempt=0):
         if rpc_timeout > experiment_client.DEFAULT_RPC_TIMEOUT_SECONDS:
             command.append(f'--rpc-timeout-seconds={rpc_timeout}')
         command.append('--')
-        if (job['role']=='W' and not is_author) or review_probe:
+        if (job['role']=='W' and not is_author) or review_probe or extract_probe:
             managed_launcher=shared_input_views.prepare_experiment_launcher(work,command)
             native_facts=dict(native_facts,experiment_launcher=managed_launcher)
             command=['exp']
             managed_tool=backend.experiment_tool()
-            if review_probe and managed_tool is not None:
+            if (review_probe or extract_probe) and managed_tool is not None:
                 managed_tool={key:value for key,value in managed_tool.items() if key!='shell_tool'}
     wake_results=None
     if intent.get('execution_wake'):
@@ -1662,6 +1688,7 @@ def run_native(root: Path, step: int, attempt=0):
         tool_path=str(managed_launcher.parent)+os.pathsep+os.environ.get('PATH','/usr/bin:/bin')
         tool_options=dict(launcher=managed_launcher if managed_tool is not None else None)
         if review_probe and managed_tool is not None:tool_options['review_probe']=True
+        if extract_probe and managed_tool is not None:tool_options['extract_probe']=True
         args=backend.experiment_tool_path(args,_experiment_child_path(managed_launcher),**tool_options)
     elif repair_tool is not None:
         args=backend.output_repair_experiment_tool(args,workspace_shell=repair_tool.get('shell_tool')=='shell')

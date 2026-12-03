@@ -1365,13 +1365,14 @@ def test_final_delivery_review_probe_prompt_is_narrow_and_task_relative(backend_
     prompt,_,_=native.render_scientific_request(_final_probe_review(),{}, {},
         backend_name=backend_name,instruction_transport=transport,**managed)
     binding,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
-    assert binding['review_probe']==dict(max_calls=delivery_review.MAX_PROBE_CALLS,max_seconds=15,candidate='../candidate',
-        candidate_access='read-only',outputs='stdout/stderr only')
+    assert binding['review_probe']==dict(max_calls=delivery_review.MAX_PROBE_CALLS,scope='this_review_node',
+        max_seconds=15,candidate='../candidate',candidate_access='read-only',outputs='stdout/stderr only')
     assert binding['lifecycle']==dict(query=True)
     assert binding['blocking_tool']==dict(server='scid_experiment',tool='exp')
     assert binding['launcher']=='work/.task-bin/exp'
     assert 'exp run --probe --script code/check.py --candidate <exact-full-frozen-reference> [--timeout-seconds N]' in prompt
-    assert str(delivery_review.MAX_PROBE_CALLS) in prompt
+    assert f'a fresh allowance of at most {delivery_review.MAX_PROBE_CALLS} accepted probes for this review step' in prompt
+    assert 'independent of prior review rounds' in prompt
     assert 'exp query --call-id <call-id>' in prompt
     for forbidden in ('scid_experiment.shell','one non-login shell call','--register','--mechanism',
             'standalone experiment already prepared elsewhere','Use capabilities or describe',PRIVATE_HOST):
@@ -1399,11 +1400,56 @@ def test_probe_binding_cannot_widen_other_review_or_repair_scope(change,intent,a
         managed['managed_tool'],author=author,final_return=final_return) is None
 
 
+def _extraction_consultation():
+    return dict(role='E',step=2,experiment_mode='local',research_strategy_version=3,
+        advisory_scope_version=1,purpose='worker_consultation',evidence_return=dict(role='W',step=1),
+        consultation_question='What measurements are in the original data?')
+
+
+@pytest.mark.parametrize('backend_name,transport',[('codex','developer'),('pi','prompt')])
+def test_extraction_probe_prompt_is_narrow_and_task_relative(backend_name,transport):
+    from scidiscovery.research_loop import native, prompts
+    managed=_managed(2)
+    managed['execution_interface'].update(extract_probe_only=True)
+    managed['managed_tool']['shell_tool']='shell'
+    prompt,instruction,_=native.render_scientific_request(_extraction_consultation(),{}, {},
+        backend_name=backend_name,instruction_transport=transport,**managed)
+    binding,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
+    assert binding==dict(command=['exp'],lifecycle=dict(query=True),result_protocol='local-result-v1',
+        extract_probe=dict(max_seconds=60,default_timeout_seconds=30,access='read-only',outputs='stdout/stderr only'),
+        launcher='work/.task-bin/exp',blocking_tool=dict(server='scid_experiment',tool='exp'))
+    assert prompts.load('runtime_protocol','extract_probe_help') in prompt
+    for forbidden in ('scid_experiment.shell','--register','--candidate','--mechanism',
+            'standalone experiment already prepared elsewhere','Use capabilities or describe',PRIVATE_HOST):
+        assert forbidden not in prompt and forbidden not in instruction
+
+
+@pytest.mark.parametrize('change,intent,author,final_return',[
+    *[(dict(role=role),{},False,False) for role in ('W','A','H')],
+    (dict(project=dict(base_root='/project')),{},False,False),
+    (dict(experiment_mode='external'),{},False,False),
+    (dict(formal_review=True),{},False,False),
+    (dict(engineering_repair=True),{},False,False),
+    ({},dict(output_repair=dict(code='gap')),False,False),
+    ({},dict(work_repair=dict(code='gap')),False,False),
+    ({},{},True,False),
+    ({},{},False,True),
+])
+def test_extraction_probe_binding_cannot_widen_other_native_scopes(change,intent,author,final_return):
+    from scidiscovery.research_loop import native
+    managed=_managed(2)
+    interface=dict(managed['execution_interface'],extract_probe_only=True)
+    job=dict(_extraction_consultation(),**change)
+    assert native._execution_request_binding(job,intent,interface,['exp'],managed['managed_launcher'],
+        managed['managed_tool'],author=author,final_return=final_return) is None
+
+
 @pytest.mark.parametrize('workspace',['workspace-write','read-only'])
-def test_native_delivery_review_reuses_selected_runtime_without_widening_permissions(tmp_path,monkeypatch,workspace):
+@pytest.mark.parametrize('job_factory',[_final_probe_review,_extraction_consultation])
+def test_native_probe_reuses_selected_runtime_without_widening_permissions(tmp_path,monkeypatch,workspace,job_factory):
     from types import SimpleNamespace
     from scidiscovery.research_loop import author_closeout,experiments,native,native_execution
-    job=_final_probe_review()
+    job=job_factory()
     selected=dict(executor='selected:container',configuration=dict(runtime='exact-frozen-runtime'))
     settings=dict(experiment_mode='local',execution_config=selected,max_seconds=60)
     work=tmp_path/'node';work.mkdir()
@@ -1443,16 +1489,17 @@ def test_native_delivery_review_reuses_selected_runtime_without_widening_permiss
     assert not (work/'work/experiment-config.json').exists()
 
 
-def test_codex_final_probe_tool_keeps_native_policy_and_has_no_combined_shell(tmp_path):
+@pytest.mark.parametrize('probe',['review','extract'])
+def test_codex_probe_tool_keeps_native_policy_and_has_no_combined_shell(tmp_path,probe):
     import tomllib
     options=dict(workspace='workspace-write',network=False,web='disabled',subagents=False)
     backend=backends.Codex(dict(native_launcher_argv=['codex'],native_options=options))
     argv=backend.launch(dict(model='fixture'),tmp_path,tmp_path/'pending',tmp_path/'schema','instruction')
     bound=backend.experiment_tool_path(argv,'/task/work/.task-bin:/usr/bin:/bin',
-        launcher=tmp_path/'work/.task-bin/exp',review_probe=True)
+        launcher=tmp_path/'work/.task-bin/exp',**{f'{probe}_probe':True})
     definition=next(item for item in bound if item.startswith('mcp_servers.scid_experiment='))
     server=tomllib.loads(definition)['mcp_servers']['scid_experiment']
-    assert '--review-probe-only' in server['args']
+    assert f'--{probe}-probe-only' in server['args']
     assert '--workspace-shell' not in server['args']
     assert server['tools']==dict(exp=dict(approval_mode='approve'))
     assert bound[bound.index('--sandbox')+1]=='workspace-write'
@@ -1474,7 +1521,50 @@ def test_final_probe_mcp_lists_exact_narrow_schema_and_refuses_general_execution
     assert tools==[experiment_tool.REVIEW_PROBE_TOOL]
     assert tools[0]['inputSchema']==experiment_tool.TOOL['inputSchema']
     assert 'run --probe --script code/check.py --candidate <exact-full-frozen-reference>' in tools[0]['description']
-    assert f'At most {delivery_review.MAX_PROBE_CALLS} accepted probes' in tools[0]['description']
+    assert f'A fresh allowance of at most {delivery_review.MAX_PROBE_CALLS} accepted probes for this review step' in tools[0]['description']
+    assert 'independent of prior review rounds' in tools[0]['description']
     assert replies[1]['result']['isError'] is True
     assert replies[2]['result']['isError'] is True
     assert replies[3]['result']['content'][0]['text']==tools[0]['description']
+
+
+def test_extract_probe_mcp_cli_lists_narrow_tool_and_checks_arguments(tmp_path,monkeypatch):
+    import io
+    import sys
+    from types import SimpleNamespace
+    from scidiscovery.research_loop import experiment_tool
+
+    launcher=tmp_path/'work/.task-bin/exp'
+    launcher.parent.mkdir(parents=True)
+    launcher.touch(mode=0o500)
+    allowed=[['run','--probe','--script','code/extract.py'],['query','--call-id','probe-0001-example']]
+    refused=[['run','--script','code/extract.py'],[*allowed[0],'--candidate','x'],
+        [*allowed[0],'--candidate=x'],['register'],['memo'],['fetch']]
+    frames=[dict(id=1,method='tools/list')]
+    frames.extend(dict(id=index,method='tools/call',params=dict(name='exp',arguments=dict(arguments=tokens)))
+        for index,tokens in enumerate([*allowed,['help'],*refused],2))
+    requests=io.BytesIO(b''.join(json.dumps(row).encode()+b'\n' for row in frames))
+    responses=io.BytesIO()
+    started=[]
+
+    class Process:
+        def __init__(self,argv,**options):
+            started.append(argv)
+            assert options['cwd']==tmp_path
+        def __enter__(self):return self
+        def __exit__(self,*args):pass
+        def communicate(self,timeout):return b'{"status":"known_success"}\n',b''
+
+    monkeypatch.setattr(experiment_tool.subprocess,'Popen',Process)
+    monkeypatch.setattr(sys,'argv',['exp-tool','--launcher',str(launcher),'--extract-probe-only'])
+    with monkeypatch.context() as stream_patch:
+        stream_patch.setattr(sys,'stdin',SimpleNamespace(buffer=requests))
+        stream_patch.setattr(sys,'stdout',SimpleNamespace(buffer=responses))
+        experiment_tool.main()
+    replies=[json.loads(row)['result'] for row in responses.getvalue().splitlines()]
+    assert replies[0]['tools']==[experiment_tool.EXTRACT_PROBE_TOOL]
+    assert started==[[str(launcher),*tokens] for tokens in allowed]
+    for reply in replies[1:3]:
+        assert json.loads(reply['content'][0]['text'])==dict(status='known_success')
+    assert replies[3]['content'][0]['text']==experiment_tool.EXTRACT_PROBE_TOOL['description']
+    assert all(reply['isError'] for reply in replies[4:])

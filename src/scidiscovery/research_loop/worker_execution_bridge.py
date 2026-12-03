@@ -131,6 +131,10 @@ def _arguments(arguments, work, config=None):
         from . import experiments as e
         if arguments[0] not in {'run','capabilities','describe','lineage-status','query','lookup','collect','reconcile'}:
             raise e.UnsupportedExecution('Delivery review permits only --probe runs and original-call queries.')
+    extract_probe = config is not None and config.get('extract_probe_only') is True
+    if extract_probe and arguments[0] not in {'run','capabilities','lineage-status','query','lookup','collect','reconcile'}:
+        from .experiments import UnsupportedExecution
+        raise UnsupportedExecution('Extraction consultations permit only --probe runs and original-call queries.')
     result=[arguments[0]];index=1
     while index<len(arguments):
         tokens=_option_arguments([arguments[index]])
@@ -191,6 +195,12 @@ def _arguments(arguments, work, config=None):
         if '--probe' not in control or not any(item.partition('=')[0]=='--script' for item in control):
             from .experiments import UnsupportedExecution
             raise UnsupportedExecution('Delivery review requires exp run --probe --script and an exact --candidate.')
+    if extract_probe and arguments[0]=='run':
+        control=result[:result.index('--')] if '--' in result else result
+        options={item.partition('=')[0] for item in control}
+        if '--probe' not in control or '--script' not in options or '--candidate' in options:
+            from .experiments import UnsupportedExecution
+            raise UnsupportedExecution('Extraction consultations require exp run --probe --script without --candidate.')
     return result
 
 
@@ -1634,6 +1644,8 @@ def _handle(server, raw, *, retained=False):
                         )
             except e.CallerError as error:
                 response = _with_diagnostic(server, dict(code=2, result=e.caller_feedback(error)), error, reference)
+            except e.UnsupportedExecution as error:
+                response = _with_diagnostic(server, dict(code=2, result=dict(status='caller_error', accepted=False, note=str(error))), error, reference)
 
             verified_run_calls = None
             if command == 'run' and resume_meta is None:
