@@ -24,27 +24,20 @@ from . import budget as control_budget, execution, runtime, search, checkpoint, 
 from .output_repair import OutputRepairRequired
 from .experiment_client import child_path as _experiment_child_path
 from .native_usage import terminal_attempt_tokens, metadata_stop, transport_diagnostic
+from . import prompts
 from .guidance import role_contract, purpose, REQUEST_CONVENTIONS
 from .contracts import (ACTIONS, actions, ROLE_INSTRUCTIONS, record_ref, file_ref, host_record, read,
                         seal_result, workspace, write, NATIVE_TASK_INSTRUCTION, decode_scientific_output,
                         native_outcome)
 
 
-RESUME_INSTRUCTION = ('This continues the same task, with the same scope, permissions and budget. '
-    'Do not rerun an accepted call or one whose outcome is unknown.')
-OUTPUT_REPAIR_INSTRUCTION = ('Fix only the JSON or layout problem diagnosed below and return the complete JSON. '
-    'Keep the science, plans and limitations as they were. Do no new work, rerun nothing and resubmit nothing. '
-    'Permissions and grants are unchanged, and this repair does not imply that any earlier experiment took place: ')
-WORK_REPAIR_INSTRUCTION = ('Fill the assigned gaps listed below, within the original scope, permissions and budget. '
-    'Reuse existing results, do not rerun a call whose outcome is unknown, keep the recorded obstacles and limitations, '
-    'and return the complete updated JSON: ')
-FRAGMENT_INSTRUCTION = 'Read work/science-resume.json, then follow stage_response.'
-NEW_CONTEXT_INSTRUCTION = 'Read work/science-resume.json first: the stopped attempt\'s frozen brief.'
-CODEX_TURN_SCOPE = ('The host turn supplies the current task, IDs, response rules and limits; '
-    'consult science-task.json if a rule is missing.')
-AUTHOR_INSTRUCTION = ('Close out the retained scientific work from completed original evidence. '
-    'Report findings, missing evidence and limitations truthfully. Preserve the original native '
-    'permissions and declared write scope; the closeout restrictions below remain binding.')
+RESUME_INSTRUCTION = prompts.load('runtime_protocol', 'resume_instruction')
+OUTPUT_REPAIR_INSTRUCTION = prompts.load('runtime_protocol', 'output_repair_instruction') + ' '
+WORK_REPAIR_INSTRUCTION = prompts.load('runtime_protocol', 'work_repair_instruction') + ' '
+FRAGMENT_INSTRUCTION = prompts.load('runtime_protocol', 'fragment_instruction')
+NEW_CONTEXT_INSTRUCTION = prompts.load('runtime_protocol', 'new_context_instruction')
+CODEX_TURN_SCOPE = prompts.load('runtime_protocol', 'codex_turn_scope')
+AUTHOR_INSTRUCTION = prompts.load('runtime_protocol', 'author_instruction')
 OPERATOR_INTERRUPT_VERSION = 1
 MAX_INLINE_GOAL_BYTES = 24 * 1024
 
@@ -770,14 +763,8 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             prompt+='\nExecution: '+json.dumps(tool_binding,ensure_ascii=False,separators=(',',':'))
         execution_help=''
         if review_probe:
-            execution_help+=(' Write your temporary reviewer script at code/check.py within original native permissions '
-                'and run `exp run --probe --script code/check.py --candidate <exact-full-frozen-reference> '
-                '[--timeout-seconds N]`. Each probe runs in private container scratch with the frozen candidate '
-                f'read-only at ../candidate (at most {delivery_review.MAX_PROBE_CALLS} accepted probes, <=15s each, '
-                'stdout/stderr only; no registration or general execution). Bundle static hash/schema checks in '
-                'one probe and spend remaining probes on primary-objective failure modes, runtime micro-benchmarks, '
-                'worst slices or post-rework regressions. Recover an original call with `exp query --call-id <call-id>`; '
-                'never repeat an uncertain run.')
+            execution_help+=' '+prompts.render('runtime_protocol','review_probe_help',
+                max_probe_calls=delivery_review.MAX_PROBE_CALLS)
         if direct_shell and (not same_context or not execution_binding_unchanged):
             execution_help+=(' For shell commands containing exp run, pass the whole command directly to '
                 'scid_experiment.shell. It waits for shell exit and returns the output.')

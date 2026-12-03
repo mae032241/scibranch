@@ -41,6 +41,9 @@ local_execution = "scidiscovery.research_loop.local_experiments:REGISTRATION"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"scidiscovery.research_loop.prompts" = ["*.md"]
+
 [tool.pytest.ini_options]
 addopts = "--strict-markers"
 pythonpath = ["src", ".", "plugins/cov_execution", "plugins/tcad_artifact", "plugins/harbor_execution", "plugins/docker_execution"]

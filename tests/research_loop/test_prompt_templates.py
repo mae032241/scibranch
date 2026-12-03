@@ -1,0 +1,233 @@
+"""Tests for Markdown prompt templates and the importlib.resources loader."""
+from __future__ import annotations
+
+from importlib import resources
+from pathlib import Path
+import pytest
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
+    import tomli as tomllib
+
+from scidiscovery.research_loop import contracts, delivery_review, guidance, native, prompts
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+EXPECTED_TEMPLATES = (
+    'role_a',
+    'role_e',
+    'role_h',
+    'role_w',
+    'runtime_protocol',
+    'shared',
+    'transitions',
+    'w_contracts',
+    'work_units',
+)
+
+
+def test_template_names_and_markdown_hygiene():
+    names = prompts.template_names()
+    assert names == EXPECTED_TEMPLATES
+    root = resources.files(prompts.__name__)
+    for name in names:
+        raw = root.joinpath(f'{name}.md').read_text(encoding='utf-8')
+        assert raw.strip(), f'{name}.md must be non-empty UTF-8'
+        for lineno, line in enumerate(raw.splitlines(), start=1):
+            assert not line.endswith((' ', '\t')), (
+                f'Trailing whitespace in {name}.md:{lineno}'
+            )
+        sec_map = prompts.sections(name)
+        assert sec_map, f'{name}.md must define at least one section'
+        for section, body in sec_map.items():
+            assert isinstance(body, str) and body.strip()
+            # Every section's include references must resolve cleanly.
+            resolved = prompts._resolve(name, section, ())
+            assert resolved.strip()
+            stripped = prompts._SLOT_RE.sub('', resolved)
+            assert '{{' not in stripped and '}}' not in stripped
+
+
+def test_loader_error_handling(monkeypatch):
+    with pytest.raises(KeyError):
+        prompts.sections('nonexistent_template_file')
+    with pytest.raises(KeyError):
+        prompts.load('nonexistent_template_file', 'instruction')
+    with pytest.raises(KeyError):
+        prompts.load('shared', 'nonexistent_section')
+
+    # Missing required runtime slot fails closed (both via load and render).
+    with pytest.raises(KeyError):
+        prompts.load('transitions', 'decision_clarification')
+    with pytest.raises(KeyError):
+        prompts.render('transitions', 'decision_clarification')
+
+    # Unexpected extra runtime kwarg fails closed.
+    with pytest.raises(KeyError):
+        prompts.render('shared', 'background_context', extra='value')
+    with pytest.raises(KeyError):
+        prompts.render('transitions', 'decision_clarification', reason='ok', extra='value')
+
+    # Runtime slot values containing braces, other slots, includes, or regex/LaTeX backslashes
+    # are substituted in a single pass without re-expansion.
+    rendered = prompts.render('transitions', 'decision_clarification', reason='nested {{braces}}')
+    assert 'nested {{braces}}' in rendered
+    latex = r'\frac{a}{b} \1 \g<0>'
+    multi = prompts.render(
+        'transitions',
+        'delivery_correction_question',
+        question='{{change_criterion}} and {{> shared#background_context}}',
+        change_criterion=latex,
+    )
+    assert '{{change_criterion}} and {{> shared#background_context}}' in multi
+    assert latex in multi
+
+    # Cache isolation: mutating the dict returned by sections() does not poison cached state.
+    original_bg = prompts.load('shared', 'background_context')
+    leaked = prompts.sections('shared')
+    leaked['background_context'] = 'CORRUPTED'
+    leaked['injected'] = 'BAD'
+    assert prompts.sections('shared')['background_context'] == original_bg
+    assert 'injected' not in prompts.sections('shared')
+    assert prompts.load('shared', 'background_context') == original_bg
+
+    # Duplicate, empty, missing, and malformed headings fail closed during parsing.
+    with pytest.raises(ValueError):
+        prompts._parse_sections('## dup\nhello\n## dup\nworld\n', source='dup.md')
+    with pytest.raises(ValueError):
+        prompts._parse_sections('## empty\n\n## ok\nhello\n', source='empty.md')
+    with pytest.raises(ValueError):
+        prompts._parse_sections('# Only a title\n', source='none.md')
+    with pytest.raises(ValueError, match='Invalid prompt section heading'):
+        prompts._parse_sections('## ok\nhello\n## Bad-Name\nworld\n', source='bad.md')
+
+    # Circular include detection (both self-cycle and mutual A -> B -> A cycle),
+    # unresolved syntax, and positional-only name/section slot non-collision.
+    fake = {
+        'self_cycle': {'a': 'start {{> self_cycle#a}} end'},
+        'mutual_a': {'x': 'go {{> mutual_b#y}}'},
+        'mutual_b': {'y': 'back {{> mutual_a#x}}'},
+        'bad_syntax': {'u': 'leftover {{unclosed'},
+        'pos_only': {'s': '{{name}}:{{section}}'},
+    }
+    monkeypatch.setattr(prompts, 'sections', lambda name: fake[name])
+    with pytest.raises(ValueError, match='Circular prompt include'):
+        prompts.load('self_cycle', 'a')
+    with pytest.raises(ValueError, match='Circular prompt include'):
+        prompts.load('mutual_a', 'x')
+    with pytest.raises(KeyError, match='Unresolved template syntax'):
+        prompts.load('bad_syntax', 'u')
+    assert prompts.render('pos_only', 's', name='N', section='S') == 'N:S'
+
+
+def test_rendered_prompts_have_no_unresolved_markers(monkeypatch):
+    req = {'question': 'Does X hold?', 'change_criterion': 'Metric > 0.9'}
+    rendered_samples = [
+        *guidance.ADVISORY_WORKER_FIRST.values(),
+        *guidance.WORKER_DELIVERY_OWNER.values(),
+        *guidance.WORK_UNITS.values(),
+        guidance.REQUEST_CONVENTIONS,
+        guidance.ASSESSMENT_SCOPE,
+        guidance.ADVISORY_CANDIDATE_AUDIT,
+        guidance.DELIVERY_CANDIDATE_COMPARISON,
+        guidance.DELIVERY_JUDGMENT,
+        guidance.DELIVERY_HIGH_LEVERAGE_GAPS,
+        guidance.DELIVERY_REASSESSMENT_CONVERGENCE,
+        guidance.DELIVERY_REVIEW_CURRENT_EVIDENCE,
+        guidance.DELIVERY_RETURN_REPAIR,
+        guidance.WORKER_DELIVERY_OWNER_RETURN_REPAIR,
+        guidance.EMPTY_DELIVERY_CATALOGUE,
+        guidance.continue_wait(),
+        guidance.consultation_return(1, 2),
+        guidance.delivery_correction(3, req, 'Check it.', include_request=True, worker_delivery_owner=False),
+        guidance.delivery_correction(3, req, 'Check it.', include_request=False, worker_delivery_owner=True),
+        guidance.resume_research(4, req, 'Resume.', include_request=True, worker_delivery_owner=False),
+        guidance.resume_research(4, req, 'Resume.', include_request=False, worker_delivery_owner=True),
+        guidance.delivery_reassessment('Reassess.'),
+        guidance.pre_delivery_assessment('Assess.', ordinary_request=False),
+        guidance.pre_delivery_assessment('Assess.', ordinary_request=True),
+        guidance.worker_assessment(
+            5,
+            'Review this.',
+            ending={'reason': 'budget'},
+            control_outcome={'worker_delivery': {'status': 'partial', 'reason': 'timeout', 'missing': ['m1'], 'blocked': ['b1']}},
+        ),
+        guidance.worker_assessment(
+            5,
+            '',
+            ending=None,
+            control_outcome={'stage_end_reason': 'continuation_unavailable'},
+        ),
+        guidance.worker_handoff(6, 'Carry on.'),
+        guidance.worker_handoff(6, ''),
+        guidance.final_report(),
+        guidance.worker_consultation(7, 'Need ideas.', question='Why?', intent='revise_h', same_session=True),
+        guidance.worker_consultation(7, '', question='', intent='review', same_session=False),
+        guidance.worker_consultation(7, 'Check.', question='What?', intent='extract', same_session=True),
+        guidance.advisory_return(8),
+        guidance.extraction_return(9, 7),
+        guidance.direction_reflection(),
+        guidance.unavailable_advice(7, role='H', advice_step=8),
+        guidance.correction_reconsideration('bad action', 9),
+        guidance.decision_clarification('ambiguous criterion'),
+        guidance.author_control_correction('invalid ref'),
+        guidance.optional_route_reconsideration('declined'),
+        native.CODEX_TURN_SCOPE,
+        native.RESUME_INSTRUCTION,
+        native.OUTPUT_REPAIR_INSTRUCTION,
+        native.WORK_REPAIR_INSTRUCTION,
+        native.FRAGMENT_INSTRUCTION,
+        native.NEW_CONTEXT_INSTRUCTION,
+        native.AUTHOR_INSTRUCTION,
+        prompts.render('runtime_protocol', 'review_probe_help', max_probe_calls=delivery_review.MAX_PROBE_CALLS),
+        contracts.NATIVE_TASK_INSTRUCTION,
+        contracts.IMPLEMENTATION_REUSE,
+        contracts.RESEARCH_MEMORY_RULE,
+        contracts.MECHANISM_NAMING_RULE,
+        contracts.W_STANDING_RULES,
+    ]
+
+    # Exercise all role_contract branches.
+    role_jobs = [
+        {'role': 'W', 'native_subagents': True},
+        {'role': 'W', 'native_subagents': False},
+        {'role': 'W'},
+        {'role': 'W', 'engineering_repair': True, 'native_subagents': True},
+        {'role': 'A'},
+        {'role': 'A', 'final_only': True},
+        {'role': 'A', 'formal_review': True},
+        {'role': 'A', 'purpose': 'closeout'},
+        {'role': 'A', 'author_correction': True},
+        {'role': 'H'},
+        {'role': 'H', 'purpose': 'worker_consultation'},
+        {'role': 'E'},
+    ]
+    for job in role_jobs:
+        rendered_samples.append(guidance.role_contract(job))
+
+    # Exercise delivery_review (closed + initial/reassessment/unknown) and delivery_correction combos.
+    monkeypatch.setattr(delivery_review, 'scope', lambda job: job.get('_scope'))
+    monkeypatch.setattr(delivery_review, 'rework_reason', lambda job: job.get('_rework_reason'))
+    delivery_cases = [
+        ({'role': 'A', '_scope': 'delivery_review', '_rework_reason': 'closed', 'evidence_return': {'step': 2, 'corrections_used': 1}}, None),
+        ({'role': 'A', '_scope': 'delivery_review', 'evidence_return': {'step': 1, 'corrections_used': 0}}, 'initial'),
+        ({'role': 'A', '_scope': 'delivery_review', 'evidence_return': {'step': 1, 'corrections_used': 0}}, 'reassessment'),
+        ({'role': 'A', '_scope': 'delivery_review', 'evidence_return': {'step': 1, 'corrections_used': 0}}, 'unknown'),
+        ({'role': 'W', '_scope': 'delivery_correction', 'worker_delivery_owner': False, 'native_subagents': False}, None),
+        ({'role': 'W', '_scope': 'delivery_correction', 'worker_delivery_owner': False, 'native_subagents': True}, None),
+        ({'role': 'W', '_scope': 'delivery_correction', 'worker_delivery_owner': True, 'native_subagents': False}, None),
+        ({'role': 'W', '_scope': 'delivery_correction', 'worker_delivery_owner': True, 'native_subagents': True}, None),
+    ]
+    for job, phase in delivery_cases:
+        rendered = guidance.role_contract(job, review_phase=phase)
+        assert rendered.strip()
+        rendered_samples.append(rendered)
+
+    for text in rendered_samples:
+        assert '{{' not in text and '}}' not in text, f'Unresolved marker in: {text!r}'
+
+
+def test_pyproject_packages_markdown_prompt_data():
+    data = tomllib.loads((REPO_ROOT / 'pyproject.toml').read_text(encoding='utf-8'))
+    package_data = data['tool']['setuptools']['package-data']
+    assert '*.md' in package_data['scidiscovery.research_loop.prompts']

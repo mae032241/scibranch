@@ -27,7 +27,7 @@ COMPILE_STAGING_DIRECTORY = '.scid-compile-staging'
 from .protocol import CURRENT
 from .instance_owner import effect as owner_effect
 from . import atomic_files
-from . import guidance, delivery_review
+from . import guidance, delivery_review, prompts
 HANDOFF_PROTOCOL = CURRENT
 AUDIT_PROJECTION_VERSION = 1
 TASK_VIEW_VERSION = 3
@@ -37,35 +37,21 @@ ACTIONS = {
 }
 MAX_FIXED_RESPONSE_BYTES = 12288
 AUTHOR_EVIDENCE_GUIDANCE = guidance.ASSESSMENT_SCOPE
-NATIVE_TASK_INSTRUCTION = (
-    'Work from the current request and open exact linked originals when needed. Respect its goal, checks, scope, permissions and budget. '
-    'Return JSON; you do not need to produce hashes, manifests or validators.')
+NATIVE_TASK_INSTRUCTION = prompts.load('runtime_protocol', 'native_task_instruction')
 PORTFOLIO_RESPONSE = (
     'After W except wait: portfolio_review={main_line:ref|null,reason,discriminating_work:null|{mechanism_refs,question,next_action:continue_w|revise_h|extract}}. '
     'Optional work_updates[{work_ref,action:execute|defer|withdraw,reason}]; omitted=keep. '
     'Execute on work.next_action; continue_w focus in work refs.')
 FINAL_COVERAGE_RESPONSE = (
     'finish/deliver: final_coverage[{mechanism_ref,status:deep|screened_pending|ruled_out|unexplored,reason}] for all refs.')
-IMPLEMENTATION_REUSE = (
-    'implementation_selection: null keeps resolved inputs; [] clears; exact ID lists replace. '
-    'Selection is atomic: any unresolved ID refuses the whole selection.')
+IMPLEMENTATION_REUSE = prompts.load('w_contracts', 'implementation_reuse')
 STAGE_INTENT_HEADER = 'stage_intent says what happens after this response:\n'
 # The same text for every ordinary W task. A Codex developer instruction carries
 # it once per thread; the per-task stage_response remains the binding copy.
-RESEARCH_MEMORY_RULE = (
-    'Use `exp memo --kind finding|negative|open|next --text "..." [--supersedes M001]` only for durable cross-step '
-    'findings, negatives or handoffs (batch multiple calls with `&&`); finding/negative/open need `--ref` '
-    '(`C001`, `C001/artifacts/<name>`, `artifacts/<name>` or `inputs/...`); negative needs `--applicability`. '
-    'Memos compile automatically when optional JSON research_memory is omitted/null '
-    '(empty question without rows/next_step clears). Full memory: /candidate_memory in lineage.indexes.research.')
-MECHANISM_NAMING_RULE = (
-    'Short new mechanism names auto-prefix with mechanism_identity (ASCII letter, then letters/digits/_/-).')
+RESEARCH_MEMORY_RULE = prompts.load('w_contracts', 'research_memory_rule')
+MECHANISM_NAMING_RULE = prompts.load('w_contracts', 'mechanism_naming_rule')
 # Role-wide W rules, carried once by the instruction channel of every W request.
-W_STANDING_RULES = ('Standing W rules. research_memory, whenever stage_response offers it: '+RESEARCH_MEMORY_RULE
-    +'\nMechanism IDs, whenever mechanism_identity is given: '+MECHANISM_NAMING_RULE
-    +'\nHandoff: keep new or changed work a successor needs in artifacts/. Cite existing notes, scripts and packages '
-    'at their assigned paths and experiments by exact call ID and frozen code version. Put managed experiment '
-    'scripts in code/ and temporary files in work/. Include all files required for a standalone deliverable.')
+W_STANDING_RULES = prompts.load('w_contracts', 'w_standing_rules')
 
 
 ROLE_INSTRUCTIONS = guidance.ADVISORY_WORKER_FIRST
