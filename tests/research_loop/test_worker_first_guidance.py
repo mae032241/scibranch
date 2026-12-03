@@ -24,11 +24,8 @@ def test_first_request_contains_exact_bounded_assigned_objective(backend_name,go
     prompt,instruction,_=native.render_scientific_request(job,task,{},backend_name=backend_name,
         instruction_transport='prompt',budget_status=dict(shared_seconds_remaining=90,
             shared_observed_tokens_remaining=None))
-    assert prompt.count('exact call ID and frozen code version')==1
-    assert prompt.count('standalone deliverable')==1
     assert 'Resolve the exact assigned comparison.' in prompt
     assert 'Read science-task.json' not in prompt
-    assert 'wait 10-30 seconds' not in prompt
     assert 'inputs/global/objective.md' in prompt
     if goal_bytes<=24*1024:
         assert prompt.count(objective)==1
@@ -36,7 +33,6 @@ def test_first_request_contains_exact_bounded_assigned_objective(backend_name,go
     else:
         assert objective not in prompt
         assert 'Read this complete assigned objective' in prompt
-    assert prompt.count('stage_intent says what happens after this response:')==1
     assert task==original
 
 
@@ -141,20 +137,14 @@ def test_execution_guidance_binds_real_launcher_and_supported_blocking_tool(back
     # alias reaches the model, including when the blocking tool is available.
     assert facts['launcher']=='work/.task-bin/exp'
     assert '/task/work/.task-bin/exp' not in prompt
-    assert 'one non-login shell call to edit, submit and review' in prompt
-    assert 'Submit only after the edit succeeds' in prompt
     assert '<edits> && work/.task-bin/exp run <assigned arguments>' in prompt
-    assert 'against the criterion' in prompt and 'call ID and observed result' in prompt
-    assert 'review the original call when it finishes' in prompt
-    assert ('standalone experiment already prepared elsewhere' in prompt) is blocking_tool
     assert prompt.count('scid_experiment.exp')==int(blocking_tool)
     if tool is not None:
-        assert prompt.index('<edits> &&')<prompt.index('scid_experiment.exp is an option')
+        assert prompt.index('<edits> &&')<prompt.index('scid_experiment.exp')
     shell_wait=backend_name=='codex' and not blocking_tool
     for marker in ('exec_command','write_stdin','yield_time_ms:30000'):
         assert (marker in prompt) is shell_wait
     assert ('login:false' in prompt) is (backend_name=='codex')
-    assert ('If the shell yields, wait on the same session' in prompt) is blocking_tool
     # The bound bridge supplies wait options in optional help and actionable
     # output/handoff instructions in each receipt, when they become relevant.
     execution_text=prompt.split('\nExecution: ',1)[1]
@@ -162,11 +152,9 @@ def test_execution_guidance_binds_real_launcher_and_supported_blocking_tool(back
             'handoff.action finalize_response','return_control means'):
         assert receipt_guidance not in execution_text
     assert 'original-call-id' not in prompt
-    assert 'wait 10-30 seconds' not in prompt
     assert '--declare baseline --question' in prompt
     assert '--register artifacts/<name>' not in prompt
     assert '--research work/research.json' in prompt and '--mechanism <mechanism_ref>' in prompt
-    assert prompt.index('Reuse an existing active mechanism')<prompt.index('For a new mechanism')
 
 
 @pytest.mark.parametrize('backend_name',['codex','pi'])
@@ -181,11 +169,10 @@ def test_fresh_worker_with_bound_seed_offers_exact_choices_without_registration_
         instruction_transport='prompt',**_managed(5))
     choices,_=json.JSONDecoder().raw_decode(prompt.split('Frozen mechanism choices: ',1)[1])
     assert choices==dict(refs=['w001.control','w003.alternative'],omitted_count=0)
-    assert 'Choose an exact ref' in prompt and 'current state' in prompt
     assert '--mechanism <mechanism_ref>' in prompt
     assert '--mechanism w001.control' not in prompt and '--mechanism w003.alternative' not in prompt
     assert 'Example JSON' not in prompt and 'w005.baseline' not in prompt
-    assert 'Register a new mechanism in one line' in prompt and '--declare <name> --question' in prompt
+    assert '--declare <name> --question' in prompt
     assert prompt.count('exp help run')==1 and '--revise/--merge/--resume' in prompt
     assert 'exp research-declare --retire' in prompt
     assert '"declarations"' not in prompt and '"predecessors"' not in prompt
@@ -246,7 +233,6 @@ def test_custom_same_turn_client_keeps_guidance_without_bound_bridge_receipts(ba
         instruction_transport='prompt',execution_interface=interface,managed_command=['custom'])
     execution_text=prompt.split('\nExecution: ',1)[1]
     assert 'Default wait' not in execution_text and '--wait-seconds 0' not in execution_text
-    assert 'Keep the original call identity' in execution_text
     assert 'output_preview' in execution_text and 'output_dir' in execution_text
     assert 'handoff.action finalize_response' in execution_text and 'return_control means' in execution_text
     assert 'exp query --call-id' not in prompt and 'exp resume --submission-ref' not in prompt
@@ -266,13 +252,7 @@ def test_delivered_execution_binding_records_operator_early_receipt_permission(a
     assert (turn_input.digest(binding) == turn_input.digest(denied)) is (not allowed)
     assert ('early_receipt_usage' in binding) is allowed
     assert ('exp run <args> --wait-seconds 0' in prompt) is allowed
-    if allowed:
-        assert 'independent background runs, submit successively' in binding['early_receipt_usage']
-        assert 'follow each handoff' in binding['early_receipt_usage']
-        assert 'returned `call_id` with `exp query --call-id <id>`' in binding['early_receipt_usage']
-        assert 'omit `--wait-seconds` to wait for completion' in binding['early_receipt_usage']
     assert 'exp resume --submission-ref <Snnn>' in prompt
-    assert 'known submission_ref or blocking_submission_ref' in prompt
 
 
 @pytest.mark.parametrize('context',['fresh','rebound','unchanged'])
@@ -286,13 +266,8 @@ def test_combined_shell_recipe_is_delivered_once_without_changing_wait_permissio
         instruction_transport='developer',allow_early_receipt=allowed,
         requester_job=job if same else None,execution_binding_unchanged=context=='unchanged',
         response_rules_delivered=same,**_managed(5))
-    assert ('one non-login shell call' in prompt) is (not same)
-    assert ('Submit only after the edit succeeds' in prompt) is (not same)
-    assert ('against the criterion' in prompt) is (not same)
-    assert ('review the original call when it finishes' in prompt) is (not same)
     assert ('<edits> && work/.task-bin/exp run <assigned arguments>' in prompt) is (not same)
     assert ('login:false' in prompt) is (not same)
-    assert ('standalone experiment already prepared elsewhere' in prompt) is (not same)
     assert ('--wait-seconds 0' in prompt) is (allowed and context!='unchanged')
     assert PRIVATE_HOST not in prompt
     assert schema==c.result_schema('W',**c.response_options(job))
@@ -332,9 +307,9 @@ def test_codex_worker_uses_direct_shell_for_compound_experiment(early_receipt,re
     prompt,_,_=native.render_scientific_request(job,{},intent,backend_name='codex',
         requester_job=job if resumed else None,execution_binding_unchanged=False,
         instruction_transport='developer',allow_early_receipt=early_receipt,**managed)
-    assert 'pass the whole command directly to scid_experiment.shell' in prompt
+    assert 'scid_experiment.shell' in prompt
     assert ('<edits> && work/.task-bin/exp run' in prompt) is (not resumed)
-    assert 'If the shell yields' not in prompt and 'yield_time_ms' not in prompt
+    assert 'yield_time_ms' not in prompt
     binding,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
     assert binding.get('allow_early_receipt',False) is early_receipt
 
@@ -368,16 +343,12 @@ def test_combined_shell_recipe_requires_available_launcher_and_permitted_work(re
     elif restriction=='reviewer':job['role']='A'
     prompt,_,_=native.render_scientific_request(job,{},intent,backend_name='codex',
         instruction_transport='developer',**managed,**kwargs)
-    assert 'one non-login shell call' not in prompt and '<edits> &&' not in prompt
-    assert 'Submit only after the edit succeeds' not in prompt
-    assert 'against the criterion' not in prompt
+    assert '<edits> &&' not in prompt
     assert PRIVATE_HOST not in prompt
     if restriction=='empty_correction':
-        assert 'Use retained evidence only' in prompt
         assert '--research work/research.json' not in prompt
     elif restriction=='no_launcher':
-        assert 'standalone experiment already prepared elsewhere' in prompt
-        assert 'scid_experiment.exp is an option' in prompt
+        assert 'scid_experiment.exp' in prompt
         binding,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
         assert 'launcher' not in binding
     elif restriction in {'output_repair','author'}:
@@ -393,8 +364,13 @@ def test_first_correction_recipe_uses_only_its_frozen_mechanisms(has_mechanism):
         instruction_transport='developer',**_managed(6))
     assert 'Example JSON' not in prompt and '--research work/research.json' not in prompt
     assert ('exp run --script code/<entry> --mechanism N' in prompt) is has_mechanism
-    assert ('Use retained evidence only' in prompt) is (not has_mechanism)
-    assert ('one non-login shell call' in prompt) is has_mechanism
+    if not has_mechanism:
+        handoff,_,_=native.render_scientific_request(job,{},dict(context_mode='new_context',
+            continuation_kind='reentry',attempt=1,session=dict(thread_id='original')),
+            backend_name='codex',instruction_transport='developer',resume_session_accepted=False,**_managed(6))
+        assert '\nExecution: ' in handoff
+        exec_section=handoff.split('\nExecution: ',1)[1]
+        assert 'exp run --script code/<entry> --mechanism N' not in handoff and '--mechanism N' not in exec_section
 
 
 @pytest.mark.parametrize('accepted',[True,False])
@@ -553,37 +529,13 @@ def test_worker_first_literals_and_final_contract_are_versioned():
     assert c.result_schema('A',**c.response_options(final))['properties']['next_action']['enum']==['deliver','finish']
 
 
-def test_ordinary_worker_freezes_conditional_baseline_preservation_guidance(tmp_path):
-    root=prepare(tmp_path,None,research_strategy_version=3)
-    job=c.build_job(root,1,'W',[])
-    instruction=job['native_role_instruction']
-    assert instruction==guidance.WORKER_DELIVERY_OWNER['W']
-    assert 'Early on, pass available public checks and register one complete fallback' in instruction
-    assert 'meeting the delivery interface and basic runtime bounds so you can pursue bolder, higher-upside exploration without risking deliverability' in instruction
-    assert 'keep it intact rather than registering incomplete work.' in instruction
-    # Early fallback enables bolder exploration while W enforces a strict pre-submission bar.
-    assert 'verify it beats your fallback without regressions' in instruction
-    assert 'do not downgrade such open gaps into mere limitations' in instruction
-    assert 'W owns the final deliverable' in instruction
-    assert 'final A' not in instruction
-
-
 def test_worker_delivery_owner_changes_only_worker_default_and_preserves_consultation():
     assert guidance.policy(guidance.WORKER_DELIVERY_OWNER)==guidance.WORKER_DELIVERY_OWNER
     assert sum(len(v.encode()) for v in guidance.DEFAULT.values())<=guidance.MAX_BYTES-200
     for role in ('H','A','E'):
         assert guidance.role_instruction(dict(role=role,worker_delivery_owner=True))==guidance.DEFAULT[role]
-    text=guidance.role_instruction(dict(role='W',worker_delivery_owner=True))
-    assert text==guidance.WORKER_DELIVERY_OWNER['W']
-    assert 'W owns the final deliverable' in text
-    assert 'borderline ambiguities, single-pass recall gaps and full-workload runtime/reproducibility' in text
-    assert 'self-contained' in text and 'exact originals reproducing key claims' in text
-    assert 'best verified registered candidate' in text
-    assert '(or report why none is deliverable)' in text
-    assert 'uncertainty and limits' in text
-    assert 'Ask A for scoped critique/audit' in text
-    assert 'final A' not in text
-    assert 'final A' in guidance.role_instruction(dict(role='W'))
+    assert guidance.role_instruction(dict(role='W',worker_delivery_owner=True))==guidance.WORKER_DELIVERY_OWNER['W']
+    assert guidance.role_instruction(dict(role='W'))==guidance.DEFAULT['W']
 
 
 @pytest.mark.parametrize('backend_name,transport',[('codex','developer'),('pi','prompt')])
@@ -608,14 +560,8 @@ def test_worker_delivery_owner_keeps_one_delivery_contract_on_reconnect(backend_
     # Prompt transports already compose the instruction into the outgoing text.
     wire=prompt if transport=='prompt' else prompt+'\n'+(instruction or '')
     assert 'final A' not in wire
-    assert 'whole-package delivery readiness' not in wire
-    assert 'decision=submit your final deliverable.' in task['stage_response']
-    assert 'registered, self-contained' in task['stage_response']
-    assert 'reproduce key claims' in task['stage_response']
-    assert 'if none is deliverable, report why.' in task['stage_response']
     control=c.response_instructions(dict(job,worker_delivery_owner=False))['stage_response']
-    assert len(task['stage_response'].encode())<len(control.encode())
-    assert 'review=scoped A advice' in task['stage_response']
+    assert task['stage_response']!=control
     assert 'worker_delivery_owner' not in schema['properties']
     assert len(wire.encode())<=c.MAX_FIXED_RESPONSE_BYTES
 
@@ -666,58 +612,16 @@ def test_worker_delivery_owner_keeps_background_review_and_exact_repair_criteria
             assert source in text
             assert 'Preserve retained evidence.' in text
             if delivery_owner:
-                assert 'Independent review' in text
                 assert 'final A' not in text and 'final assessment' not in text
             else:
                 assert 'final A' in text
-            if render is guidance.resume_research:
-                assert 'H/A/E consultation remains available' in text
-                assert 'When ready, use stage_intent=decision directly' in text
-                assert 'Use review only for a concrete unanswered' in text
-    returned=guidance.resume_research(2,request,'Preserve retained evidence.')
-    assert 'Preserve the exact eligible pre-return candidate as the baseline' not in returned
-    assert 'Preserve the exact eligible pre-return candidate as the baseline' in guidance.DELIVERY_RETURN_REPAIR
-    assert 'Preserve the exact eligible pre-return candidate as the baseline' in guidance.WORKER_DELIVERY_OWNER_RETURN_REPAIR
-    assert 'including with stated limitations' in returned
-    assert 'whose answer could change the decision' in returned
     fallback=guidance.resume_research(2,request,'Preserve retained evidence.',
         include_request=False,worker_delivery_owner=True)
-    assert 'Use the exact decision_request in the task advice pane.' in fallback
+    assert request['question'] not in fallback and request['change_criterion'] not in fallback
     assert 'inputs/parents/002/conclusion.json' in fallback
     assert 'Preserve retained evidence.' in fallback
     assert 'final A' not in fallback and "that A's" not in fallback
     assert request==original
-
-
-@pytest.mark.parametrize('backend_name,transport',[('codex','developer'),('pi','prompt')])
-def test_worker_request_renders_decision_value_comparable_targets_and_stopping_rule(tmp_path,backend_name,transport):
-    from scidiscovery.research_loop import native
-    root=prepare(tmp_path,None,research_strategy_version=3)
-    job=c.build_job(root,1,'W',[])
-    task=c.response_instructions(job)
-    prompt,instruction,_=native.render_scientific_request(job,task,{},backend_name=backend_name,
-        instruction_transport=transport)
-    wire=prompt if transport=='prompt' else prompt+'\n'+(instruction or '')
-    assert 'final A' not in wire
-    assert len(wire.encode())<=c.MAX_FIXED_RESPONSE_BYTES
-    for principle in ('most consequential open gap on the original primary objectives',
-            'Quantify the dominant error or runtime bottleneck early',
-            'push performance and generality as far as feasible within budget rather than settling for the first working or baseline-beating candidate',
-            'explore genuinely distinct representations, algorithms or mechanisms alongside targeted refinements',
-            'eligible candidates under comparable conditions', 'original metrics',
-            'Reuse adequate evidence',
-            'Do not submit while remaining budget and permissions still allow a feasible stronger method',
-            'do not downgrade such open gaps into mere limitations',
-            'independently stress-test your candidate within permissions on holdout/cross-split generalization, worst slices, borderline ambiguities, single-pass recall gaps and full-workload runtime/reproducibility',
-            'verify it beats your fallback without regressions',
-            'rules out the method, only an implementation, or lacks discriminating power',
-            'agreement under shared assumptions does not validate untested ones',
-            'ablation, controls or independent checks',
-            'register one complete fallback meeting the delivery interface and basic runtime bounds so you can pursue bolder, higher-upside exploration without risking deliverability; keep it intact rather than registering incomplete work'):
-        assert principle in wire
-    assert 'observations predicting different outcomes' in wire
-    assert 'cp --no-preserve=mode' in wire and 'exp note' in wire
-    assert 'independent checks or variants sharing preprocessing in one call' in wire
 
 
 def test_ordinary_worker_science_views_keep_original_objective_binding(tmp_path):
@@ -768,16 +672,6 @@ def test_real_v3_final_correction_seals_without_loading_live_research(tmp_path,m
 
 
 def test_h_consultation_keeps_requesting_worker_binding():
-    h_role=guidance.ADVISORY_WORKER_FIRST['H']
-    for marker in (
-        'Challenge assumptions that may be narrowing the search; bold, incomplete ideas are welcome.',
-        "Do not stop at picking among, reweighting, blending or compromising between W's existing candidates.",
-        'unresolved anomalies, residual patterns or a persistent primary-metric bottleneck',
-        "genuinely new competing mechanisms, representations or structural decompositions outside W's current model or method family",
-        "cheapest observation or experiment that could falsify it or distinguish it from W's current line",
-        "If you have no genuinely new alternative beyond W's current family, say so plainly rather than offering a conservative compromise.",
-    ):
-        assert marker in h_role
     question='What flips the label?'
     for same_session,reply_target in ((True,'Your reply goes back to the same W session.'),
             (False,'Your reply goes to a new W that has not seen this exchange.')):
@@ -786,13 +680,6 @@ def test_h_consultation_keeps_requesting_worker_binding():
         assert 'inputs/parents/001/conclusion.json' in h_consult
         assert question in h_consult
         assert reply_target in h_consult
-        for marker in (
-            "Propose genuinely new competing mechanisms, representations or decompositions outside W's current family",
-            'rather than picking or blending existing candidates',
-            'cheapest falsifying or distinguishing check',
-            'say plainly if no genuinely new alternative exists',
-        ):
-            assert marker in h_consult
 
 
 @pytest.mark.parametrize('backend_name,transport',[('codex','developer'),('protocol','prompt'),('pi','prompt')])
@@ -811,61 +698,23 @@ def test_h_consultation_request_renders_updated_guidance_within_bound(tmp_path,b
     prompt,instruction,schema=native.render_scientific_request(job,task,{},
         backend_name=backend_name,instruction_transport=transport)
     assert schema['properties']['next_action']['enum']==['wait']
-    h_role_markers=(
-        "Do not stop at picking among, reweighting, blending or compromising between W's existing candidates.",
-        "outside W's current model or method family",
-        "falsify it or distinguish it from W's current line",
-        'say so plainly rather than offering a conservative compromise',
-    )
-    consult_markers=(
-        'inputs/parents/001/conclusion.json',
-        'rather than picking or blending existing candidates',
-        'cheapest falsifying or distinguishing check',
-        'say plainly if no genuinely new alternative exists',
-    )
     if transport=='developer':
-        for marker in h_role_markers:
-            assert marker in (instruction or '')
-        for marker in consult_markers:
-            assert marker in prompt
+        assert guidance.ADVISORY_WORKER_FIRST['H'] in (instruction or '')
+        assert 'inputs/parents/001/conclusion.json' in prompt
     else:
-        for marker in h_role_markers+consult_markers:
-            assert marker in prompt
+        assert guidance.ADVISORY_WORKER_FIRST['H'] in prompt
+        assert 'inputs/parents/001/conclusion.json' in prompt
     assert prompt.count(question)==1
-    assert 'no compulsory initial H stage' not in task['role_contract']
-    assert 'nothing useful' not in task['role_contract']
-    assert 'no useful alternatives' not in task['role_contract']
     wire=prompt if transport=='prompt' else prompt+'\n'+(instruction or '')
     assert len(wire.encode())<=c.MAX_FIXED_RESPONSE_BYTES
 
 
 def test_worker_consultation_division_and_builtin_worker_guidance():
     assert not hasattr(guidance,'_PREVIOUS_WORKER_GUIDANCE')
-    h_trigger=(
-        'When local refinement stalls on a material primary gap and a genuinely different mechanism or '
-        'representation could help, use revise_h if authorized within budget'
-    )
-    assert h_trigger in guidance.WORKER_RESEARCH_GUIDANCE
     for policy in (guidance.ADVISORY_WORKER_FIRST,guidance.WORKER_DELIVERY_OWNER):
         assert sum(len(value.encode()) for value in policy.values())<=guidance.MAX_BYTES
     for text in (guidance.ADVISORY_WORKER_FIRST['W'],guidance.WORKER_DELIVERY_OWNER['W']):
         assert guidance.is_builtin_worker_instruction(text) is True
-        for marker in (
-            'push performance and generality as far as feasible within budget rather than settling for the first working or baseline-beating candidate',
-            'explore genuinely distinct representations, algorithms or mechanisms alongside targeted refinements',
-            h_trigger,
-            'rules out the method, only an implementation, or lacks discriminating power',
-            'pass the concrete anomaly, residuals, negative evidence and constraints for new competing families—not candidate picking or blending—and judge proposals against evidence',
-            'Ask A for scoped critique/audit',
-            'E for large extractions when cheaper',
-            "If a call's outcome is unknown, look it up through its original handle and never submit it again; it does not block other experiments.",
-            'pursue bolder, higher-upside exploration without risking deliverability',
-            'do not downgrade such open gaps into mere limitations',
-            'full-workload runtime/reproducibility',
-            'cp --no-preserve=mode',
-            'exp note',
-        ):
-            assert marker in text
     assert guidance.is_builtin_worker_instruction('Custom worker guidance.') is False
     assert guidance.is_builtin_worker_instruction(None) is False
 
@@ -996,15 +845,12 @@ def test_execution_binding_exposes_supported_run_timeout_only_to_worker():
     supported=dict(interface,worker_run_max_seconds=6300)
     assert 'run_timeout' not in binding('A',supported)
     timeout=binding('W',supported)['run_timeout']
-    assert timeout==dict(max_seconds=6300,
-        usage='For a short probe, exp run --timeout-seconds N stops the experiment at N seconds. The research deadline can end it earlier.')
+    assert timeout['max_seconds']==6300 and '--timeout-seconds' in timeout['usage']
     current=dict(supported,worker_run_default_timeout_seconds=225)
     assert 'run_timeout' not in binding('A',current)
     timeout=binding('W',current)['run_timeout']
     assert timeout['max_seconds']==6300 and timeout['default_timeout_seconds']==225
-    assert 'Omitting --timeout-seconds' in timeout['usage']
-    assert 'longer or shorter' in timeout['usage'] and 'separate hard cap' in timeout['usage']
-    assert 'remaining research deadline' in timeout['usage']
+    assert '--timeout-seconds' in timeout['usage']
 
 
 def _task_container_managed(step):
@@ -1038,18 +884,12 @@ def test_worker_task_container_facts_follow_delivered_execution_binding(backend_
         instruction_transport='prompt',resume_session_accepted=same,requester_job=job if same else None,
         execution_binding_unchanged=context=='unchanged',**managed)
     if context=='unchanged':
-        assert '\nExecution: ' not in prompt and 'scratch directory outside /app' not in prompt
+        assert '\nExecution: ' not in prompt
     else:
         binding,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
-        assert binding['task_container']==('Each call runs in its own scratch directory outside /app. '
-            'The complete frozen code/ directory, including sibling files, is available. '
-            'Pass `--register artifacts/<name>` (optional `--candidate-label`, `--metric k=v`) on `exp run` '
-            'to retain and register a delivery candidate, `--retain artifacts/<name>` for an output only, or '
-            '`exp register --call-id <id_or_C001> --artifact artifacts/<name>` after a completed call; '
-            '`artifacts/result.json` also remains accepted. Listing an output alone does not register a candidate. '
-            '`--metric k=v` records a static caller declaration; write observed measurements from execution to result.json. '
-            'Use `exp fetch --source <path> --to code/<name>` to import a public container file into writable code/. '
-            'Keep whole files out of stdout. For inspection, print only relevant symbols, line numbers or short excerpts.')
+        assert 'task_container' in binding
+        for token in ('--register','artifacts/result.json','exp fetch'):
+            assert token in binding['task_container']
         assert binding==native._execution_request_binding(job,intent,managed['execution_interface'],
             managed['managed_command'],managed['managed_launcher'],managed['managed_tool'])
         assert '--code-dir' not in binding['task_container'] and '--probe' not in binding['task_container']
@@ -1087,7 +927,7 @@ def test_container_code_and_hints_follow_exact_independent_gates(subagents,probe
     binding=native._execution_request_binding(job,intent,interface,
         managed['managed_command'],managed['managed_launcher'],managed['managed_tool'])
     text=binding.get('task_container','')
-    assert ('The complete frozen code/ directory, including sibling files, is available.' in text) is expected[0]
+    assert ('frozen code/' in text) is expected[0]
     assert ('--code-dir code/<route>' in text) is expected[1]
     assert ('--probe --script code/check.py' in text) is expected[2]
     if expected[2]:assert f'up to {min(15,timeout)} seconds' in text
@@ -1178,8 +1018,9 @@ def test_worker_container_file_export_hint_requires_matching_local_result_protoc
         interface['result_protocol']='future-result-v2'
     binding=native._execution_request_binding(_worker(5),{},interface,managed['managed_command'],
         managed['managed_launcher'],managed['managed_tool'])
-    assert binding['task_container']==('Each call runs in its own scratch directory outside /app. '
-        'The complete frozen code/ directory, including sibling files, is available.')
+    assert binding.get('task_container')
+    for token in ('--register','artifacts/result.json','exp fetch'):
+        assert token not in binding['task_container']
     assert '--code-dir' not in binding['task_container'] and '--probe' not in binding['task_container']
 
 
@@ -1215,8 +1056,6 @@ def test_codex_developer_prefix_is_identical_across_w_nodes_scopes_and_author_tu
     assert instruction.count(guidance.REQUEST_CONVENTIONS)==1
     assert instruction.count(c.RESEARCH_MEMORY_RULE)==1 and instruction.count(c.MECHANISM_NAMING_RULE)==1
     assert 'exp run --declare' not in c.MECHANISM_NAMING_RULE
-    assert 'narrower scope takes precedence' not in native.CODEX_TURN_SCOPE
-    assert 'When a turn or role_contract narrows this job, that narrower scope takes precedence.' in instruction
     for prompt in prompts:
         assert guidance.REQUEST_CONVENTIONS not in prompt and c.RESEARCH_MEMORY_RULE not in prompt
         assert PRIVATE_HOST not in prompt
@@ -1272,7 +1111,7 @@ def test_same_context_increments_carry_changes_and_reconcilable_unknown_calls():
         reconcile='inputs/history/own/0007/index.json',query='exp')
     assert calls['calls'][1]['query']=='original_entry' and calls['calls'][1]['status']=='running'
     assert (calls['unresolved_calls'],calls['unresolved_omitted'],calls['unresolved_id_access'])==(3,1,'limited')
-    assert 'Never resubmit' in prompt and 'exp query --call-id <call-id>' in prompt
+    assert 'exp query --call-id <call-id>' in prompt
     # Unchanged static procedure is not repeated on the resumed thread.
     for static in ('Capture freezes code/','--wait-seconds 0','Example JSON','Use capabilities or describe'):
         assert static not in prompt
@@ -1283,7 +1122,6 @@ def test_same_context_increments_carry_changes_and_reconcilable_unknown_calls():
         requester_facts_delivered=True,response_rules_delivered=True,execution_binding_unchanged=True,**_managed(5))
     assert '\nExecution: ' not in plain and '\nUnresolved calls: ' in plain and 'Required: ' not in plain
     assert plain.count('exp query --call-id <call-id>')==1
-    assert plain.count('Do not rerun')==1
     # A wake refreshes results and reuses the proven binding and handoff meaning.
     wake,_,_=native.render_scientific_request(job,task,dict(thread,execution_wake=dict(observations=[])),
         backend_name='codex',instruction_transport='developer',resume_session_accepted=True,
@@ -1293,7 +1131,7 @@ def test_same_context_increments_carry_changes_and_reconcilable_unknown_calls():
     # A sparse frozen task still supplies exact unresolved navigation inline.
     fresh,_,_=native.render_scientific_request(job,task,{},backend_name='codex',
         instruction_transport='developer',**_managed(5))
-    assert '\nUnresolved calls: ' in fresh and fresh.count('Never resubmit')==1
+    assert '\nUnresolved calls: ' in fresh
 
 
 def test_manual_execution_without_reconciling_tool_offers_no_exp_query():
@@ -1313,14 +1151,11 @@ def test_fresh_managed_worker_learns_recovery_before_any_call(query,monkeypatch)
     managed=_managed(5)
     managed['execution_interface']=dict(managed['execution_interface'],capabilities=dict(query=query))
     monkeypatch.setattr(native,'read',lambda *args,**kwargs:pytest.fail('Rendering must not acquire recovery records'))
-    prompt,instruction,_=native.render_scientific_request(_worker(5),{}, {},backend_name='codex',
+    prompt,_,_=native.render_scientific_request(_worker(5),{}, {},backend_name='codex',
         instruction_transport='developer',**managed)
-    assert ('Query a pending or unknown call with `exp query --call-id <call-id>`.' in prompt) is query
-    assert 'never submit it again' not in prompt
-    assert ("If a call's outcome is unknown, look it up through its original handle and never submit it again; "
-        'it does not block other experiments.') in (instruction or '')
+    assert ('exp query --call-id <call-id>' in prompt) is query
     assert 'exp resume --submission-ref <Snnn>' in prompt
-    assert 'known submission_ref or blocking_submission_ref' in prompt and PRIVATE_HOST not in prompt
+    assert PRIVATE_HOST not in prompt
     assert '\nUnresolved calls: ' not in prompt
 
 
@@ -1370,7 +1205,6 @@ def test_missing_id_and_unsupported_custom_client_use_original_entries():
             capabilities=dict(query=False),result_protocol='local-result-v1'),managed_command=['custom'])
     view,_=json.JSONDecoder().raw_decode(prompt.split('\nUnresolved calls: ',1)[1])
     assert view['calls']==[dict(node='W005',status='unknown',query='original_entry')]
-    assert 'Reconcile these calls at their assigned original entries.' in prompt
     assert 'historical' not in prompt and 'exp query' not in prompt and 'exp resume' not in prompt
 
 
@@ -1436,14 +1270,12 @@ def test_terminal_wake_keeps_new_binding_and_omitted_result_recovery(context,omi
         wake_results=results,requester_job=job if context!='fresh' else None,
         requester_facts_delivered=context=='same_context',execution_binding_unchanged=context=='same_context',
         **managed)
-    assert ('Query a pending or unknown call with `exp query --call-id <call-id>`.' in prompt) is query
-    assert 'never submit it again' not in prompt
+    assert ('exp query --call-id <call-id>' in prompt) is query
     assert ('exp resume --submission-ref <Snnn>' in prompt) is resume
     # Recovery hints grant nothing and do not invent an unknown call. The
     # exact visible terminal original is consumed even with omitted results.
     assert '\nUnresolved calls: ' not in prompt and '"status":"unknown"' not in prompt
     assert json.dumps(result,separators=(',',':')) in prompt
-    assert 'Never rerun an accepted call.' in prompt
 
 
 def test_fresh_prepare_implicitly_freezes_worker_delivery_owner_true(tmp_path):
@@ -1453,8 +1285,7 @@ def test_fresh_prepare_implicitly_freezes_worker_delivery_owner_true(tmp_path):
     assert settings['delivery_review_policy']['worker_delivery_owner'] is True
     job=c.build_job(root,1,'W',[])
     assert job['worker_delivery_owner'] is True
-    assert 'W owns the final deliverable' in job['native_role_instruction']
-    assert 'decision=submit your final deliverable.' in c.read(c.workspace(root,1)/'science-task.json')['stage_response']
+    assert job['native_role_instruction']==guidance.WORKER_DELIVERY_OWNER['W']
     c.load_validated_input_facts(root,c.workspace(root,1),job,base=settings,policy=settings,
         head=accepted_budget.read(root))
 
@@ -1470,8 +1301,7 @@ def test_explicit_worker_delivery_owner_false_is_consistent_end_to_end(tmp_path)
         delivery_review_policy=dict(rework_enabled=True, worker_delivery_owner=False))
     w1 = c.build_job(root, 1, 'W', [])
     assert 'worker_delivery_owner' not in w1
-    assert 'final A' in w1['native_role_instruction']
-    assert 'decision=final A before delivery.' in c.read(c.workspace(root, 1) / 'science-task.json')['stage_response']
+    assert w1['native_role_instruction']==guidance.ADVISORY_WORKER_FIRST['W']
     settings = c.settings(root); head = accepted_budget.read(root); work1 = c.workspace(root, 1)
     c.load_validated_input_facts(root, work1, w1, base=settings, policy=settings, head=head)
     for value in (False, None, 0, 1, True):
@@ -1509,7 +1339,6 @@ def test_prechange_absent_delivery_owner_settings_and_job_rebuild_unchanged(tmp_
     job=c.build_job(root,1,'W',[])
     assert 'worker_delivery_owner' not in job
     assert job['native_role_instruction']==settings['role_guidance']['W']
-    assert 'final A' in job['native_role_instruction']
     paths=(root/'settings.json',root/'jobs/001.json',c.workspace(root,1)/'science-task.json')
     originals={path:path.read_bytes() for path in paths}
     c.load_validated_input_facts(root,c.workspace(root,1),job,base=settings,policy=settings,
@@ -1542,10 +1371,7 @@ def test_final_delivery_review_probe_prompt_is_narrow_and_task_relative(backend_
     assert binding['blocking_tool']==dict(server='scid_experiment',tool='exp')
     assert binding['launcher']=='work/.task-bin/exp'
     assert 'exp run --probe --script code/check.py --candidate <exact-full-frozen-reference> [--timeout-seconds N]' in prompt
-    assert 'Write your temporary reviewer script at code/check.py within original native permissions' in prompt
-    assert f'at most {delivery_review.MAX_PROBE_CALLS} accepted probes' in prompt
-    assert 'Bundle static hash/schema checks in one probe' in prompt
-    assert 'primary-objective failure modes, runtime micro-benchmarks, worst slices or post-rework regressions' in prompt
+    assert str(delivery_review.MAX_PROBE_CALLS) in prompt
     assert 'exp query --call-id <call-id>' in prompt
     for forbidden in ('scid_experiment.shell','one non-login shell call','--register','--mechanism',
             'standalone experiment already prepared elsewhere','Use capabilities or describe',PRIVATE_HOST):

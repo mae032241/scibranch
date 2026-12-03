@@ -34,9 +34,10 @@ RESUME_INSTRUCTION = ('This continues the same task, with the same scope, permis
     'Do not rerun an accepted call or one whose outcome is unknown.')
 OUTPUT_REPAIR_INSTRUCTION = ('Fix only the JSON or layout problem diagnosed below and return the complete JSON. '
     'Keep the science, plans and limitations as they were. Do no new work, rerun nothing and resubmit nothing. '
-    'W\'s grants are unchanged, and this repair does not imply that any earlier experiment took place: ')
+    'Permissions and grants are unchanged, and this repair does not imply that any earlier experiment took place: ')
 WORK_REPAIR_INSTRUCTION = ('Fill the assigned gaps listed below, within the original scope, permissions and budget. '
-    'Reuse existing results, do not rerun a call whose outcome is unknown, and keep the recorded obstacles and limitations: ')
+    'Reuse existing results, do not rerun a call whose outcome is unknown, keep the recorded obstacles and limitations, '
+    'and return the complete updated JSON: ')
 FRAGMENT_INSTRUCTION = 'Read work/science-resume.json, then follow stage_response.'
 NEW_CONTEXT_INSTRUCTION = 'Read work/science-resume.json first: the stopped attempt\'s frozen brief.'
 CODEX_TURN_SCOPE = ('The host turn supplies the current task, IDs, response rules and limits; '
@@ -791,10 +792,11 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
         else:prompt+=execution_help
         if job['role']=='W':
             from . import worker_research
-            if first_delivery_correction and not ((job.get('search') or {}).get('breadth') or {}).get('mechanisms',[]):
-                prompt+=' Use retained evidence only; this correction has no frozen mechanism for new execution.'
-            elif delivery_review.scope(job)=='delivery_correction' and (not same_context or first_delivery_correction):
-                prompt+=' Run with `exp run --script code/<entry> --mechanism N` using the frozen number.'
+            if delivery_review.scope(job)=='delivery_correction' and (not same_context or first_delivery_correction):
+                if not ((job.get('search') or {}).get('breadth') or {}).get('mechanisms',[]):
+                    prompt+=' Use retained evidence only; this correction has no frozen mechanism for new execution.'
+                else:
+                    prompt+=' Run with `exp run --script code/<entry> --mechanism N` using the frozen number.'
             elif not same_context and worker_research.applicable(job):
                 search=job.get('search') or {}
                 sources=worker_research.initial_sources(dict(breadth=search.get('breadth'),

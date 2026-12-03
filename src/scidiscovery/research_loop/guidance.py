@@ -68,7 +68,7 @@ WORKER_RESEARCH_GUIDANCE = (
     'step, and batch known local reads, edits and packaging in one shell command. If a call\'s outcome '
     'is unknown, look it up through its original handle and never submit it again; it does not block '
     'other experiments. Copy sealed sources with `cp --no-preserve=mode` or `chmod u+w`. '
-    'Use `exp note` for key judgments in long sessions.\n'
+    'Use `exp note` for long-session working notes.\n'
     'Early on, pass available public checks and register one complete fallback meeting the delivery '
     'interface and basic runtime bounds so you can pursue bolder, higher-upside exploration without '
     'risking deliverability; keep it intact rather than registering incomplete work. '
@@ -119,7 +119,9 @@ ADVISORY_WORKER_FIRST = {
     'E': BACKGROUND+'\n\n'
         'You are E. The requester asked a bounded factual question. Answer it from the files named or linked in the '
         'task. Report what you found, exactly where (file, field or line), and what you could not find. The requester '
-        'has not seen these files, so include the actual numbers and units.\n'
+        'has not seen these files, so include the actual numbers and units. '
+        'State the exact scope/method scanned and any truncation or lossy/single-pass step (such as OCR) that could '
+        'leave omissions.\n'
         'Do not widen the search or interpret beyond the question. If the evidence is not there, "missing" is the '
         'answer.',
 }
@@ -209,7 +211,7 @@ WORKER_DELIVERY_OWNER_RETURN_REPAIR = (DELIVERY_RETURN_REPAIR_COMMON
 EMPTY_DELIVERY_CATALOGUE = (
     'No registered candidate is available in this review; a usable result may still exist. Follow the declared delivery workflow. '
     'Cite exact retained artifact and call evidence in decision_request before asking W to fix registration. '
-    'For local-result-v1 managed delivery, use --register artifacts/<name> (or artifacts/result.json needs matching outputs.path and candidates[].artifact); '
+    'For local-result-v1 managed delivery, W registers via --register artifacts/<name> (or artifacts/result.json needs matching outputs.path and candidates[].artifact); '
     'outputs or prose alone do not register a candidate. If only declaration is missing, ask W to register exact retained '
     'bytes in a permitted packaging-only call without rerunning science or editing sealed originals. '
     'Use existing return routes, permissions and budget; keep missing evidence explicit. '
@@ -271,7 +273,9 @@ def role_contract(job, *, review_phase=None):
         from . import delivery_review
         if delivery_review.rework_reason(job) is not None:
             return ('The control-plane rework gate is closed. Choose only deliver or finish; do not return work, '
-                'request a correction or start another research round. '+DELIVERY_JUDGMENT)
+                'request a correction or start another research round. If the candidate changed from the pre-return '
+                'baseline, independently verify affected primary objectives and prior witnesses where permitted '
+                'rather than relying on static inspection alone. ' + DELIVERY_JUDGMENT)
         handoff=job.get('assessment_handoff') or {}
         bound=job['evidence_return']  # purpose() already validated this immutable binding.
         if review_phase=='unknown':
@@ -288,13 +292,15 @@ def role_contract(job, *, review_phase=None):
             + 'Inspect the exact candidate against the highest-risk independent requirements without stopping '
             'at the first flaw or auditing exhaustively; separate findings from suspicions. '
             'Return work in one decision_request (with the outcome that would change the decision; W explains '
-            'dismissed or open concerns) when a material defect, unresolved primary-objective gap, or flagged '
-            'high-leverage ambiguity admits a feasible check or fix within remaining budget and permissions '
+            'dismissed or open concerns) when a material defect or unresolved primary-objective gap admits a '
+            'feasible check or fix within remaining budget and permissions '
             '(including execution, reporting and reassessment); skip non-material polish. '
             + phase
             + 'Blocked gaps or unused budget alone do not warrant reopening; avoid unchanged repeats. '
-            'On stopping, deliver the best usable retained candidate (or finish if none is usable), stating '
-            'uncovered scopes, limitations and why no feasible work remains.')
+            'On stopping, prefer delivering the best usable retained candidate even when a scientific target is '
+            'missed or unverified; choose finish only when no candidate can be responsibly delivered (unmet '
+            'delivery condition, major factual conflict or disqualifying uncertainty). State uncovered scopes, '
+            'limitations and why no feasible work remains.')
     if scope=='delivery_correction':
         return (('Independent review found a material objective or evidence gap; complete one bounded focused check. Report '
             if job.get('worker_delivery_owner') is True else
@@ -302,6 +308,7 @@ def role_contract(job, *, review_phase=None):
             +'against its exact decision_request criterion, within the remaining original budget and the mechanisms '
             'already frozen for it (--mechanism N). Do not declare new mechanisms, '
             'widen the research or consult other roles. '
+            +DELIVERY_CANDIDATE_COMPARISON
             +('Submit the exact evidence and any corrected deliverable for one reassessment.'
                 if job.get('worker_delivery_owner') is True else
                 'Your result goes back for one reassessment.')
@@ -317,12 +324,9 @@ def role_contract(job, *, review_phase=None):
     if role=='A':
         if scope=='formal_review':
             route='Judge the exact independent subject and give the requested verdict. Do not edit the subject. '
-        elif scope=='worker_consultation':
-            route=('Answer W\'s concrete question with a judgment W can use, then return to W. This is not a decision '
-                'about budget allocation or candidate choice, and it is not a formal verdict. ')
         elif scope=='closeout':
             route=('Judge the retained candidates and claims and choose one of the closeout action options. '
-                'No new exploration is possible. '+DELIVERY_CANDIDATE_COMPARISON)
+                'No new exploration is possible. '+DELIVERY_JUDGMENT+' ')
         else:
             # Ordinary advice was handled above. A returning for a correction
             # has a specific control request and its own frozen action menu.
@@ -375,14 +379,15 @@ def resume_research(step, request, instruction, *, include_request=True, worker_
         if include_request else 'Use the exact decision_request in the task advice pane. ')
     if worker_delivery_owner:
         return (f'Independent review in inputs/parents/{step:03d}/conclusion.json returned material gaps for repair. '
-            +question+'H/A/E consultation remains available. When ready, use stage_intent=decision directly to '
-            'submit your deliverable. Use review only for a concrete unanswered decision-changing question. '
-            'Avoid optional scope after material gaps close. '+instruction)
+            +question+'Focus full research, enabled subagents and H/A/E consultation on closing the returned material gaps. '
+            'Once those gaps close or cannot feasibly be resolved within remaining budget, use stage_intent=decision '
+            'directly to submit your deliverable instead of opening unrelated exploration. Use review only for a '
+            'concrete unanswered decision-changing question. '+instruction)
     return (f'The final A in inputs/parents/{step:03d}/conclusion.json returned to ordinary research. '
-        +question+'H/A/E consultation remains available. When ready, use stage_intent=decision directly for '
-        'final assessment, including with stated limitations. Use review only for a concrete unanswered '
-        'question whose answer could change the decision. Avoid optional scope after material gaps close. '
-        +instruction)
+        +question+'Focus full research, enabled subagents and H/A/E consultation on closing the returned material gaps. '
+        'Once those gaps close or cannot feasibly be resolved within remaining budget, use stage_intent=decision '
+        'directly for final assessment, including with stated limitations, instead of opening unrelated exploration. '
+        'Use review only for a concrete unanswered question whose answer could change the decision. '+instruction)
 
 
 def delivery_reassessment(instruction):

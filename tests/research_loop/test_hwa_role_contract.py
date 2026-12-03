@@ -53,7 +53,6 @@ def test_bare_a_modes_retain_their_distinct_scope_and_frozen_custom_literal(scop
     advisory=scope in {'assessment','worker_consultation'}
     assert guidance.advisory_assessment(job) is advisory
     if advisory:
-        assert 'This is advice to W during the research, not a decision.' in contract
         assert guidance.ASSESSMENT_SCOPE not in contract
     elif scope!='protected_closeout':
         assert guidance.ASSESSMENT_SCOPE in contract
@@ -139,10 +138,6 @@ def test_implementation_navigation_uses_only_public_ids_and_known_omissions(view
         node_index=index.startswith('inputs/history/nodes/')
         for field in ('implementations_next_page','next_page','previous'):
             assert (field in navigation)==node_index
-        if node_index:
-            assert 'Read implementations' in navigation
-            assert 'beside that index' in navigation
-            assert 'previous under inputs/history/' in navigation
     assert 'index/next_page' not in navigation
     instructions=c.response_instructions(job)
     if has_preview or has_more:

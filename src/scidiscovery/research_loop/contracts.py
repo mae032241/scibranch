@@ -586,7 +586,7 @@ def response_instructions(job):
             'finish declines every candidate: give no recommendation and state the limits truthfully. '
             "Use resume_research when the role contract's material return criterion is met. This returns to ordinary W research. "
             'Give decision_request {decision:candidate|mechanism|compliance,question,change_criterion}; both texts nonblank. '
-            'An empty eligible set prevents only new managed execution. '
+            'An empty eligible mechanism set prevents only new managed execution. '
             +('Reserve continue_w for one bounded evidence check whose result A must assess before choosing further work. '
               'Use the same decision_request shape and existing correction scope. W may read retained evidence and use '
               'only already-frozen active mechanisms; no declarations or H/A/E.' if scoped['corrections_used']==0 else
@@ -607,7 +607,7 @@ def response_instructions(job):
             +'Address only the requesting A\'s decision_request with one bounded focused check and report against its exact criterion; '
             'you choose methods within the existing authorisation. '
             'No H/A/E consultation or new search: leave search_plan null or omitted.\n'
-            'implementation_selection: null keeps the current inputs, [] clears them, and a list of IDs selects those.')
+            +IMPLEMENTATION_REUSE)
     if guidance.advisory_assessment(job):
         fields.pop('delivery_selection',None)
     return fields
