@@ -82,31 +82,12 @@ def acquire(root, job, *, chain, context=None):
     items, public, references, scientific_results = [], [], {}, {}
     diagnostics, unresolved = [], []
     sci_number = 0
-    for directory in records.calls():
+    for directory in records.scientific_calls():
+        sci_number += 1
         accepted_path = directory / 'accepted.json'
         if not accepted_path.exists() and not accepted_path.is_symlink():
-            if not directory.name.startswith('probe-'):
-                sci_number += 1
             diagnostics.append(dict(call_id=directory.name, code='retained_call_original_missing'))
             continue
-        try:
-            accepted_doc = c.read(c.regular(accepted_path))
-        except FileNotFoundError:
-            if not directory.name.startswith('probe-'):
-                sci_number += 1
-            diagnostics.append(dict(call_id=directory.name, code='retained_call_original_missing'))
-            continue
-        if not isinstance(accepted_doc, dict):
-            raise history.ObserverIntegrityError('Managed original escaped its stage owner')
-        if 'debug_probe' in accepted_doc:
-            if accepted_doc.get('scope') != scope or accepted_doc.get('call_id') != directory.name:
-                raise history.ObserverIntegrityError('Managed original escaped its stage owner')
-            try:
-                experiments.validate_probe_job_eligibility(job, accepted_doc, scope)
-            except ValueError as error:
-                raise history.ObserverIntegrityError('Invalid diagnostic probe original') from error
-            continue
-        sci_number += 1
         metadata = {}
         try:
             row, = history._observe_managed_calls_from_facts(root, job,

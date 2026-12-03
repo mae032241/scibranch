@@ -80,6 +80,7 @@ def refusal_originals(tmp_path, monkeypatch):
     monkeypatch.setattr('scidiscovery.research_loop.public_output.cleaner', lambda *args: lambda text, limit: text[:limit])
     monkeypatch.setattr(e, 'Records', lambda config: SimpleNamespace(
         calls=lambda: list(calls.iterdir()),
+        scientific_calls=lambda: [call for call in calls.iterdir() if not call.name.startswith('probe-')],
         accepted=lambda reference: dict(native_attempt=config['native_attempt']),
     ))
     monkeypatch.setattr(bridge, '_call_evidence', lambda config, reference: dict(

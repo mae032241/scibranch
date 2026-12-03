@@ -16,9 +16,9 @@ from test_history_handoff import finish
 from test_native_execution_inputs import research_file
 from scidiscovery.operations.execution import ExecutionInterfaceRegistration, LocalFileDescriptor
 from scidiscovery.operations.runtime_plugins import RuntimePluginContribution, RuntimePluginFactory
-from scidiscovery.research_loop import (accepted_budget, accepted_prefix, budget, candidate_refs, code_versions, contracts as c, controller,
+from scidiscovery.research_loop import (accepted_budget, accepted_prefix, author_closeout, budget, candidate_refs, code_versions, contracts as c, controller,
     delivery, delivery_review, execution, experiment_client, experiments as e, history, local_experiments, protocol, search, stopped_candidates,
-    worker_execution_bridge as bridge, worker_research)
+    submission_ledger, worker_execution_bridge as bridge, worker_research)
 
 
 @pytest.fixture
@@ -743,7 +743,7 @@ def test_stopped_candidates_acquire_excludes_probes_and_aligns_scientific_ordina
 
 
 @pytest.mark.process_e2e
-def test_observe_managed_calls_rejects_tampered_and_explicitly_selected_probes(
+def test_observe_managed_calls_ignores_tampered_probes_and_refuses_explicit_selection(
         tmp_path, capsys, directory_registry):
     root, job, _, code, config, config_path = _case(tmp_path, probe_protocol=True)
     probe = code / 'check.py'
@@ -760,13 +760,20 @@ def test_observe_managed_calls_rejects_tampered_and_explicitly_selected_probes(
 
     tampered_scope = dict(original, scope=dict(original['scope'], step=999))
     accepted_path.write_text(json.dumps(tampered_scope))
-    with pytest.raises(history.ObserverIntegrityError, match='escaped its stage owner'):
-        history._observe_managed_calls(root, job)
+    assert history._observe_managed_calls(root, job) == []
+    assert e.main(['--config', str(config_path), 'query', '--call-id', 'P001']) == 3
+    assert json.loads(capsys.readouterr().out)['status'] == 'integrity_error'
 
     tampered_binding = dict(original, mechanism_binding=dict(mechanism_ref='w002.bogus'))
     accepted_path.write_text(json.dumps(tampered_binding))
-    with pytest.raises(history.ObserverIntegrityError, match='Invalid diagnostic probe original'):
-        history._observe_managed_calls(root, job)
+    assert history._observe_managed_calls(root, job) == []
+    assert e.main(['--config', str(config_path), 'query', '--call-id', 'P001']) == 3
+    assert json.loads(capsys.readouterr().out)['status'] == 'integrity_error'
+
+    accepted_path.unlink()
+    assert history._observe_managed_calls(root, job) == []
+    with pytest.raises(history.ObserverIntegrityError, match='Diagnostic probe cannot be selected'):
+        history._observe_managed_calls(root, job, call_ids=[probe_call])
 
 
 @pytest.mark.process_e2e
@@ -836,9 +843,129 @@ def test_bridged_probe_collect_lookup_alias_and_resume_verification(
 
 
 @pytest.mark.process_e2e
+@pytest.mark.parametrize('damage', ['corrupt', 'missing', 'replaced-file', 'replaced-link'])
+def test_damaged_probe_stays_outside_scientific_cli_bridge_seal_and_closeout(
+        tmp_path, capsys, directory_registry, damage):
+    root, job, work, code, config, config_path = _case(tmp_path, probe_protocol=True)
+    (code / 'check.py').write_text('print("transient diagnostic")\n')
+    with bridge.serve(work / bridge.SUBMISSION_DIRECTORY, config_path, work,
+            launch=lambda *args: pytest.fail('directory fixture used host Local execution')):
+        science1 = bridge.client(work / bridge.SUBMISSION_DIRECTORY,
+            ['run', '--script', 'code/main.py', '--new-plan', '--research', 'work/research.json',
+                '--register', 'artifacts/model.py'])
+        assert science1['code'] == 0, science1
+        sci1 = science1['result']
+        assert sci1['candidate_ids'] == ['W002-C001/artifacts/model.py']
+        mechanism_ref = e.Records(config).accepted(sci1['call_id'])['mechanism_binding']['mechanism_ref']
+        probe = bridge.client(work / bridge.SUBMISSION_DIRECTORY,
+            ['run', '--probe', '--script', 'code/check.py'])
+        assert probe['code'] == 0, probe
+        probe_call = probe['result']['call_id']
+        assert probe_call.startswith('probe-0001-')
+        accepted_probe = e.Records(config).directory(probe_call) / 'accepted.json'
+        if damage == 'corrupt':
+            accepted_probe.chmod(0o600)
+            accepted_probe.write_bytes(b'{corrupt-json')
+        elif damage == 'missing':
+            accepted_probe.unlink()
+        else:
+            probe_directory = accepted_probe.parent
+            moved_probe = tmp_path / 'moved-probe'
+            probe_directory.rename(moved_probe)
+            if damage == 'replaced-file':
+                probe_directory.write_text('discarded diagnostic directory\n')
+            else:
+                probe_directory.symlink_to(moved_probe, target_is_directory=True)
+        own_query = bridge.client(work / bridge.SUBMISSION_DIRECTORY, ['query', '--call-id', 'P001'])
+        assert own_query['code'] == 3 and own_query['result']['status'] == 'integrity_error'
+        if damage == 'replaced-link':
+            query_row = submission_ledger.SubmissionLedger(submission_ledger.ledger_path(root)).get(
+                2, own_query['result']['submission_ref'])
+            assert query_row['state'] == 'integrity_error' and query_row['response_code'] == 3
+            assert query_row['response']['status'] == 'integrity_error'
+        probe_resume = bridge.client(work / bridge.SUBMISSION_DIRECTORY,
+            ['resume', '--submission-ref', probe['result']['submission_ref']])
+        assert probe_resume['code'] == 3 and probe_resume['result']['status'] == 'integrity_error'
+        science_query = bridge.client(work / bridge.SUBMISSION_DIRECTORY, ['query', '--call-id', 'C001'])
+        assert science_query['code'] == 0 and science_query['result']['call_id'] == sci1['call_id']
+        science_run = bridge.client(work / bridge.SUBMISSION_DIRECTORY,
+            ['run', '--script', 'code/main.py', '--new-plan', '--mechanism', mechanism_ref,
+                '--register', 'artifacts/model.py'])
+        assert science_run['code'] == 0, science_run
+        sci2 = science_run['result']
+        assert sci2['candidate_ids'] == ['W002-C002/artifacts/model.py']
+
+    assert e.main(['--config', str(config_path), 'query', '--call-id', 'C001']) == 0
+    assert json.loads(capsys.readouterr().out)['call_id'] == sci1['call_id']
+    assert e.main(['--config', str(config_path), 'query', '--call-id', 'P001']) == 3
+    assert json.loads(capsys.readouterr().out)['status'] == 'integrity_error'
+    note_file = work / 'work/probe-note.txt'
+    note_file.write_text('diagnostic note\n')
+    for arguments in (['note', '--call-id', 'P001', '--note-id', 'probe-note', '--note-file', str(note_file)],
+            ['register', '--call-id', 'P001', '--artifact', 'artifacts/model.py']):
+        assert e.main(['--config', str(config_path), *arguments]) == 2
+        assert json.loads(capsys.readouterr().out)['status'] == 'caller_error'
+    assert bridge.terminal_caller_error(root, job, execution.record(root, 2)) is None
+
+    expected_calls = [sci1['call_id'], sci2['call_id']]
+    bundle = stopped_candidates.acquire(root, job, chain=execution.records(root, 2))
+    assert [row['call_id'] for row in bundle['candidates']] == expected_calls
+    assert probe_call not in json.dumps(bundle)
+    closeout = author_closeout.terminal_facts(root, 2)
+    assert [row['call_id'] for row in closeout['calls']] == expected_calls
+    call_refs = author_closeout._calls(root, 2)
+    assert [row['path'] for row in call_refs] == sorted(row['path'] for row in call_refs)
+    assert probe_call not in json.dumps(call_refs)
+
+    finish(root, 2, 'W', [1], preserve_native_intent=True)
+    seal = c.read(execution.record(root, 2) / 'result-identity.json')
+    facts = c.read(root / seal['observations']['path'])
+    assert [row['call_id'] for row in facts['managed_calls']] == expected_calls
+    assert probe_call not in json.dumps(facts['managed_calls'])
+    record = history.rebuild(root, 3, write_cache=False)[-1]
+    assert list(candidate_refs.references([record]).values()) == [
+        'W002-C001/artifacts/model.py', 'W002-C002/artifacts/model.py']
+
+
+@pytest.mark.process_e2e
+def test_failed_probe_resume_does_not_hide_later_scientific_caller_error(
+        tmp_path, directory_registry):
+    root, job, work, code, config, config_path = _case(tmp_path, probe_protocol=True)
+    (code / 'check.py').write_text('print("transient diagnostic")\n')
+    ordinary_arguments = ['run', '--script', 'code/not-created.py']
+    with bridge.serve(work / bridge.SUBMISSION_DIRECTORY, config_path, work,
+            launch=lambda *args: pytest.fail('probe used host Local execution')):
+        science1 = bridge.client(work / bridge.SUBMISSION_DIRECTORY,
+            ['run', '--script', 'code/main.py', '--new-plan', '--research', 'work/research.json',
+                '--register', 'artifacts/model.py'])
+        assert science1['code'] == 0, science1
+        mechanism_ref = e.Records(config).accepted(
+            science1['result']['call_id'])['mechanism_binding']['mechanism_ref']
+        probe = bridge.client(work / bridge.SUBMISSION_DIRECTORY,
+            ['run', '--probe', '--script', 'code/check.py'])
+        assert probe['code'] == 0, probe
+        accepted_probe = e.Records(config).directory(probe['result']['call_id']) / 'accepted.json'
+        accepted_probe.chmod(0o600)
+        accepted_probe.write_bytes(b'{corrupt-json')
+        resumed = bridge.client(work / bridge.SUBMISSION_DIRECTORY,
+            ['resume', '--submission-ref', probe['result']['submission_ref']])
+        assert resumed['code'] == 3 and resumed['result']['status'] == 'integrity_error'
+        assert bridge.terminal_caller_error(root, job, execution.record(root, 2)) is None
+        science2 = bridge.client(work / bridge.SUBMISSION_DIRECTORY,
+            ['run', '--script', 'code/main.py', '--new-plan', '--mechanism', mechanism_ref,
+                '--register', 'artifacts/model.py'])
+        assert science2['code'] == 0, science2
+        assert science2['result']['candidate_ids'] == ['W002-C002/artifacts/model.py']
+        ordinary_error = bridge.client(work / bridge.SUBMISSION_DIRECTORY, ordinary_arguments)
+        assert ordinary_error['code'] == 2 and ordinary_error['result']['status'] == 'caller_error'
+    terminal = bridge.terminal_caller_error(root, job, execution.record(root, 2))
+    assert terminal['arguments'] == ordinary_arguments
+
+
+@pytest.mark.process_e2e
 def test_bridged_and_direct_query_handle_corrupt_or_missing_sibling_accepted_json(
         tmp_path, capsys, directory_registry):
-    _, _, work, code, config, config_path = _case(tmp_path, probe_protocol=True)
+    root, job, work, code, config, config_path = _case(tmp_path, probe_protocol=True)
     assert e.main(['--config', str(config_path), 'run', '--script', str(code / 'main.py'),
         '--new-plan', '--research', str(work / 'work/research.json'), '--register', 'artifacts/model.py']) == 0
     sci1 = json.loads(capsys.readouterr().out)
@@ -848,23 +975,54 @@ def test_bridged_and_direct_query_handle_corrupt_or_missing_sibling_accepted_jso
     sci2 = json.loads(capsys.readouterr().out)
 
     accepted2 = e.Records(config).directory(sci2['call_id']) / 'accepted.json'
+    original2 = c.read(c.regular(accepted2))
     accepted2.chmod(0o600)
+    altered_documents = [dict(original2, call_id=sci1['call_id']),
+        dict(original2, scope=dict(original2['scope'], step=999)),
+        dict(original2, debug_probe=True), dict(original2, debug_probe=False), []]
+    for damaged in [*(json.dumps(value).encode() for value in altered_documents),
+            b'\xff', b'{corrupt-json']:
+        accepted2.write_bytes(damaged)
+        assert e.main(['--config', str(config_path), 'query', '--call-id', 'C002']) == 3
+        assert json.loads(capsys.readouterr().out)['status'] == 'integrity_error'
+        assert e.main(['--config', str(config_path), 'run', '--script', str(code / 'main.py'),
+            '--new-plan', '--mechanism', mechanism_ref]) == 3
+        assert json.loads(capsys.readouterr().out)['status'] == 'integrity_error'
+        assert len(e.Records(config).scientific_calls()) == 2
+        with pytest.raises(ValueError):
+            author_closeout.terminal_facts(root, 2)
     accepted2.write_bytes(b'{corrupt-json')
-    assert e.main(['--config', str(config_path), 'query', '--call-id', 'C001']) == 3
+    assert e.main(['--config', str(config_path), 'query', '--call-id', 'C001']) == 0
+    assert json.loads(capsys.readouterr().out)['call_id'] == sci1['call_id']
+    assert e.main(['--config', str(config_path), 'query', '--call-id', 'C002']) == 3
     assert json.loads(capsys.readouterr().out)['status'] == 'integrity_error'
+    with pytest.raises(ValueError):
+        history._observe_managed_calls(root, job)
+    with pytest.raises(ValueError):
+        stopped_candidates.acquire(root, job, chain=execution.records(root, 2))
+    with pytest.raises(ValueError):
+        author_closeout.terminal_facts(root, 2)
 
     with bridge.serve(work / bridge.SUBMISSION_DIRECTORY, config_path, work,
             launch=lambda *args: pytest.fail('query used host Local execution')):
         corrupt_res = bridge.client(work / bridge.SUBMISSION_DIRECTORY, ['query', '--call-id', 'C001'])
-        assert corrupt_res['code'] == 3 and corrupt_res['result']['status'] == 'integrity_error'
+        assert corrupt_res['code'] == 0 and corrupt_res['result']['call_id'] == sci1['call_id']
+        corrupt_own = bridge.client(work / bridge.SUBMISSION_DIRECTORY, ['query', '--call-id', 'C002'])
+        assert corrupt_own['code'] == 3 and corrupt_own['result']['status'] == 'integrity_error'
         exact_res = bridge.client(work / bridge.SUBMISSION_DIRECTORY, ['query', '--call-id', sci1['call_id']])
         assert exact_res['code'] == 0 and exact_res['result']['call_id'] == sci1['call_id']
 
         accepted2.unlink()
         missing_res = bridge.client(work / bridge.SUBMISSION_DIRECTORY, ['query', '--call-id', 'C001'])
-        assert missing_res['code'] == 3 and missing_res['result']['status'] == 'integrity_error'
+        assert missing_res['code'] == 0 and missing_res['result']['call_id'] == sci1['call_id']
+        missing_own = bridge.client(work / bridge.SUBMISSION_DIRECTORY, ['query', '--call-id', 'C002'])
+        assert missing_own['code'] == 3 and missing_own['result']['status'] == 'integrity_error'
         exact_res2 = bridge.client(work / bridge.SUBMISSION_DIRECTORY, ['query', '--call-id', sci1['call_id']])
         assert exact_res2['code'] == 0 and exact_res2['result']['call_id'] == sci1['call_id']
+    with pytest.raises((OSError, ValueError)):
+        history._observe_managed_calls(root, job)
+    with pytest.raises((OSError, ValueError)):
+        author_closeout.terminal_facts(root, 2)
 
 
 @pytest.mark.process_e2e
@@ -914,23 +1072,24 @@ def test_probe_negative_controls_reject_false_flag_and_ineligible_jobs(
     accepted_path.write_text(json.dumps(dict(original, debug_probe=False)))
     with pytest.raises(e.IntegrityError):
         e.Records(config).accepted(probe_call)
-    with pytest.raises(history.ObserverIntegrityError, match='Invalid diagnostic probe original'):
-        history._observe_managed_calls(root, job)
-    with pytest.raises(history.ObserverIntegrityError, match='Invalid diagnostic probe original'):
-        stopped_candidates.acquire(root, job, chain=execution.records(root, 2))
+    assert history._observe_managed_calls(root, job) == []
+    assert stopped_candidates.acquire(root, job, chain=execution.records(root, 2))['items'] == []
+    assert e.main(['--config', str(config_path), 'query', '--call-id', 'P001']) == 3
+    assert json.loads(capsys.readouterr().out)['status'] == 'integrity_error'
 
     accepted_path.write_text(json.dumps(original))
     correction_job = dict(job, evidence_return=dict(kind='delivery_correction', step=1, corrections_used=1))
     w_scope = protocol.stage_scope(root, job)
-    with pytest.raises(history.ObserverIntegrityError, match='Invalid diagnostic probe original'):
-        history._observe_managed_calls_from_facts(root, correction_job,
-            chain=execution.records(root, 2), scope=w_scope)
+    assert history._observe_managed_calls_from_facts(root, correction_job,
+        chain=execution.records(root, 2), scope=w_scope) == []
     job_path = root / 'jobs/002.json'
     job_path.chmod(0o600)
     c.write(job_path, c.job_record(correction_job))
     accepted_path.write_text(json.dumps(dict(original, scope=protocol.stage_scope(root, correction_job))))
-    with pytest.raises(history.ObserverIntegrityError, match='Invalid diagnostic probe original'):
-        stopped_candidates.acquire(root, correction_job, chain=execution.records(root, 2))
+    assert stopped_candidates.acquire(root, correction_job,
+        chain=execution.records(root, 2))['items'] == []
+    assert e.main(['--config', str(config_path), 'query', '--call-id', 'P001']) == 3
+    assert json.loads(capsys.readouterr().out)['status'] == 'integrity_error'
 
     a_dir = tmp_path / 'a'
     a_dir.mkdir()
@@ -942,9 +1101,8 @@ def test_probe_negative_controls_reject_false_flag_and_ineligible_jobs(
         assert response['code'] == 0, response
         aprobe_call = response['result']['call_id']
     final_job = dict(ajob, final_report=dict(source_cutoff=2))
-    with pytest.raises(history.ObserverIntegrityError, match='Invalid diagnostic probe original'):
-        history._observe_managed_calls_from_facts(aroot, final_job,
-            chain=execution.records(aroot, 3), scope=protocol.stage_scope(aroot, ajob))
+    assert history._observe_managed_calls_from_facts(aroot, final_job,
+        chain=execution.records(aroot, 3), scope=protocol.stage_scope(aroot, ajob)) == []
     a_accepted_path = e.Records(aconfig).directory(aprobe_call) / 'accepted.json'
     a_original = c.read(c.regular(a_accepted_path))
     a_accepted_path.chmod(0o600)

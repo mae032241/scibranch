@@ -595,20 +595,16 @@ def _observe_managed_calls_from_facts(root,job,*,chain,scope,context=None,call_i
     if call_ids is not None and (not isinstance(call_ids,(list,tuple))
             or any(not isinstance(item,str) for item in call_ids) or len(set(call_ids))!=len(call_ids)):
         raise ObserverIntegrityError('Managed selection requires distinct exact original call IDs')
-    directories=records.calls() if call_ids is None else [records.directory(item) for item in call_ids]
+    if call_ids is not None and any(item.startswith('probe-') for item in call_ids):
+        raise ObserverIntegrityError('Diagnostic probe cannot be selected as a managed scientific call')
+    directories=records.scientific_calls() if call_ids is None else [records.directory(item) for item in call_ids]
     for directory in directories:
         accepted_path=directory/'accepted.json'
         accepted=c.read(c.regular(accepted_path))
         if not isinstance(accepted,dict) or accepted.get('scope')!=scope or accepted.get('call_id')!=directory.name:
             raise ObserverIntegrityError('Managed original escaped its stage owner')
         if 'debug_probe' in accepted:
-            try:
-                experiments.validate_probe_job_eligibility(job, accepted, scope)
-            except ValueError as error:
-                raise ObserverIntegrityError('Invalid diagnostic probe original') from error
-            if call_ids is not None:
-                raise ObserverIntegrityError('Diagnostic probe cannot be selected as a managed scientific call')
-            continue
+            raise ObserverIntegrityError('Managed scientific original contains diagnostic probe metadata')
         binding=_check_call_binding(job,accepted.get('mechanism_binding'),scope)
         completion=directory/'completed.json';terminal_path=directory/'terminal.json';state='unknown';terminal=None;value={}
         if completion.exists():

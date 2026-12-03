@@ -99,6 +99,28 @@ def _option_arguments(arguments):
     return result
 
 
+def _control_options(arguments):
+    """Observe actual options, consuming their values and excluding script argv."""
+    options = {}; index = 1
+    while index < len(arguments):
+        argument = arguments[index]
+        if argument == '--':
+            break
+        option, separator, value = argument.partition('=')
+        index += 1
+        if option in VALUE_OPTIONS:
+            if not separator:
+                if index >= len(arguments):
+                    continue
+                if arguments[index] == '--':
+                    break
+                value = arguments[index]; index += 1
+            options[option] = value
+        elif not separator and option in FLAG_OPTIONS:
+            options[option] = True
+    return options
+
+
 def _arguments(arguments, work, config=None):
     from .experiments import CallerError,research_file_argument,_research_path_error,_observe_fetch_destination
     if (not isinstance(arguments,list) or not arguments
@@ -820,6 +842,33 @@ def _submission_configuration(config, row):
     return original
 
 
+def _submission_request(row, step):
+    """Validate the frozen ledger request before interpreting its purpose."""
+    from . import experiments as e
+    if not isinstance(row, dict):
+        raise e.IntegrityError('Submission ledger row is malformed')
+    ref = row.get('submission_ref')
+    if row.get('step') != step or not isinstance(ref, str) or not SUBMISSION_REF.fullmatch(ref):
+        raise e.IntegrityError('Recovered submission differs from its original task')
+    try:
+        request = _submission(row['request_json'].encode('utf-8'))
+    except (KeyError, AttributeError, ValueError) as error:
+        raise e.IntegrityError('Submission ledger request is malformed') from error
+    if (request != row.get('request') or request['submission_ref'] != ref
+            or _request_command(request.get('arguments')) != row.get('command')):
+        raise e.IntegrityError('Submission ledger request binding differs')
+    return request
+
+
+def _scan_submission_configuration(config, row, configurations):
+    if configurations is None:
+        return _submission_configuration(config, row)
+    identity = (row['original_attempt'], row['config_sha256'])
+    if identity not in configurations:
+        configurations[identity] = _submission_configuration(config, row)
+    return configurations[identity]
+
+
 def _bound_run_rows(ledger, step):
     """Address only host IDs already bound by this exact task's run submissions."""
     return {row['call_id']: row for row in ledger.list_for_step(step, read_only=True)
@@ -973,12 +1022,9 @@ def _resolve_submission_internal(
     # and must not consume Python stack frames. Validate every hop before the
     # final original can perform recovery writes.
     while True:
-        if not isinstance(row, dict):
-            raise e.IntegrityError('Submission ledger row is malformed')
-        step = row.get('step')
-        ref = row.get('submission_ref')
-        if step != config['scope']['step'] or not isinstance(ref, str) or not SUBMISSION_REF.fullmatch(ref):
-            raise e.IntegrityError('Recovered submission differs from its original task')
+        request = _submission_request(row, config['scope']['step'])
+        step = row['step']
+        ref = row['submission_ref']
         key = (step, ref)
         if key in seen:
             raise e.IntegrityError('Submission recovery cycle detected')
@@ -1000,28 +1046,12 @@ def _resolve_submission_internal(
             result_ref = row.get('result_ref')
             break
 
-        request = row['request']
-        try:
-            parsed_request = _submission(row['request_json'].encode('utf-8'))
-        except ValueError as error:
-            raise e.IntegrityError('Submission ledger request is malformed') from error
-        if parsed_request != request or request['submission_ref'] != ref:
-            raise e.IntegrityError('Submission ledger request binding differs')
-
         arguments = request.get('arguments')
         command = row['command']
         state = row['state']
         origin_attempt = row['original_attempt']
         same_attempt = (origin_attempt == attempt and row['config_sha256'] == config_sha256)
-        if _scan_configurations is None:
-            config = _submission_configuration(config, row)
-        else:
-            if type(origin_attempt) is not int:
-                raise e.IntegrityError('Submission original attempt is malformed')
-            identity = (origin_attempt, row['config_sha256'])
-            if identity not in _scan_configurations:
-                _scan_configurations[identity] = _submission_configuration(config, row)
-            config = _scan_configurations[identity]
+        config = _scan_submission_configuration(config, row, _scan_configurations)
         if _scan_targets is not None:
             path.append((key, row))
         result_ref = row.get('result_ref')
@@ -1483,27 +1513,15 @@ def _response_calls(server, request, response, before, *, bound_rows=None):
     arguments=request['arguments']
     if not isinstance(arguments,list) or any(not isinstance(item,str) for item in arguments):
         arguments=[]
-    arguments=_option_arguments(arguments)
-    if '--' in arguments:arguments=arguments[:arguments.index('--')]
-    if ('--call-id' in arguments
+    options=_control_options(arguments)
+    if ('--call-id' in options
             and not (arguments[:1]==['note'] and result.get('status')=='research_note_recorded')):
-        index=arguments.index('--call-id')
-        if index+1<len(arguments):
+        raw_call_id = options['--call-id']
+        if raw_call_id:
             # Ordinals belong to the published inventory; unpublished ledger
             # bindings remain addressable by exact ID without taking a slot.
-            raw_call_id = arguments[index+1]
             try:
-                if isinstance(raw_call_id, str) and re.fullmatch(r'[CP]\d{1,6}', raw_call_id.strip()):
-                    try:
-                        sci_paths, probe_paths = e.partition_calls(records)
-                    except (e.IntegrityError, ValueError, OSError):
-                        reference = e.resolve_call_reference(raw_call_id, current)
-                    else:
-                        sci_current = [path.name for path in sci_paths]
-                        probe_current = [path.name for path in probe_paths]
-                        reference = e.resolve_call_reference(raw_call_id, sci_current, probe_call_ids=probe_current)
-                else:
-                    reference = e.resolve_call_reference(raw_call_id, current)
+                reference = e.resolve_call_reference(raw_call_id, current)
             except e.CallerError:
                 # Request addressing is only an optional source of existing
                 # calls here. Its rejection cannot replace the operation's
@@ -1514,8 +1532,14 @@ def _response_calls(server, request, response, before, *, bound_rows=None):
     calls=[]
     for reference in sorted(references):
         directory=records.root/'calls'/reference
-        if reference in bound_rows and not (directory/'accepted.json').is_file():
+        unavailable = directory.is_symlink() or directory.resolve()!=directory or not directory.is_dir()
+        if reference in bound_rows and (unavailable
+                or not (directory/'accepted.json').is_file()):
             calls.append(_bound_call_ref(bound_rows[reference]))
+            continue
+        if unavailable and reference.startswith('probe-') and result.get('status') == 'integrity_error':
+            # A direct-CLI probe has no bridge run binding to retain. Its own
+            # integrity failure still seals without reading a replaced target.
             continue
         calls.append(_call_evidence(server.configuration,reference))
     return calls
@@ -1583,17 +1607,7 @@ def _handle(server, raw, *, retained=False):
                             and raw_args[0] in {'query', 'lookup', 'collect', 'cancel', 'reconcile', 'retire', 'note'}):
                         purpose = _request_consumption(raw_args)
                         bound_rows = _bound_run_rows(ledger, step)
-                        if isinstance(purpose.call_id, str) and re.fullmatch(r'[CP]\d{1,6}', purpose.call_id.strip()):
-                            try:
-                                sci_paths, probe_paths = e.partition_calls(e.Records(config))
-                            except (e.IntegrityError, ValueError, OSError):
-                                addressed = e.resolve_call_reference(purpose.call_id, before)
-                            else:
-                                sci_before = [path.name for path in sci_paths if path.name in before]
-                                probe_before = [path.name for path in probe_paths if path.name in before]
-                                addressed = e.resolve_call_reference(purpose.call_id, sci_before, probe_call_ids=probe_before)
-                        else:
-                            addressed = e.resolve_call_reference(purpose.call_id, before)
+                        addressed = e.resolve_call_reference(purpose.call_id, before)
                         if addressed in bound_rows and (addressed not in before or purpose.command == 'lookup'):
                             bound_row = bound_rows[addressed]
                             bound_config = _submission_configuration(config, bound_row)
@@ -1775,15 +1789,12 @@ def _handle(server, raw, *, retained=False):
         # Recompute only the public projection, never cached ledger originals.
         # A retained unknown remains unknown even if its old hint said to wait.
         from . import managed_wait
-        control = _option_arguments(arguments)
-        if '--' in control:
-            control = control[:control.index('--')]
+        options = _control_options(arguments)
         call_id = response['result'].get('call_id')
-        if '--call-id' in control:
-            index = control.index('--call-id')
-            if call_id is None and index + 1 < len(control):
+        if '--call-id' in options:
+            if call_id is None:
                 try:
-                    call_id = e.resolve_call_id(e.Records(server.configuration), control[index + 1])
+                    call_id = e.resolve_call_id(e.Records(server.configuration), options['--call-id'])
                 except (e.CallerError, e.IntegrityError, ValueError, OSError):
                     pass
         response['result'] = dict(response['result'], handoff=managed_wait.handoff(
@@ -1823,6 +1834,105 @@ def terminal_caller_error(root, job, record):
     scan_rows = {(row['step'], row['submission_ref']): row for row in rows}
     scan_targets = {}
     scan_configurations = {}
+    diagnostic_refs = {}
+
+    def diagnostic_submission(row):
+        """Select scientific correction evidence without opening probe originals."""
+        seen_refs = set()
+        path = []
+        resume_bindings = set()
+        alias_identities = set()
+        identities = None
+        while row is not None:
+            request = _submission_request(row, step)
+            _scan_submission_configuration(config, row, scan_configurations)
+            key = (row['step'], row['submission_ref'])
+            if key in seen_refs:
+                raise e.IntegrityError('Submission recovery cycle detected')
+            seen_refs.add(key)
+            if key in diagnostic_refs:
+                identities = diagnostic_refs[key]
+                break
+            path.append((key, row))
+            response = row.get('response')
+            result_ref = row.get('result_ref')
+            call_ids = [row.get('call_id')]
+            for source in (result_ref, response):
+                if not isinstance(source, dict):
+                    continue
+                call_ids.append(source.get('call_id'))
+                if 'calls' not in source:
+                    continue
+                calls = source['calls']
+                if not isinstance(calls, list) or any(not isinstance(call, dict) for call in calls):
+                    return False
+                call_ids.extend(call.get('call_id') for call in calls)
+            # Diagnostic hints cannot hide any scientific binding or override
+            # the frozen purpose of an ordinary run or call query.
+            if any(call_id is not None and (not isinstance(call_id, str)
+                    or not call_id.startswith('probe-')) for call_id in call_ids):
+                return False
+            arguments = request.get('arguments')
+            if not isinstance(arguments, list) or any(not isinstance(argument, str) for argument in arguments):
+                return False
+            options = _control_options(arguments)
+            if arguments[:1] == ['resume']:
+                if (len(arguments) != 3 or arguments[:2] != ['resume', '--submission-ref']
+                        or not SUBMISSION_REF.fullmatch(arguments[2])):
+                    return False
+                if result_ref is not None:
+                    if not isinstance(result_ref, dict) or result_ref.get('kind') != 'resume':
+                        return False
+                    target_ref = result_ref.get('target_ref')
+                    origin = result_ref.get('origin_attempt')
+                    if (row['state'] != 'completed' or not isinstance(target_ref, str)
+                            or not SUBMISSION_REF.fullmatch(target_ref) or type(origin) is not int
+                            or not 0 <= origin <= row['original_attempt']):
+                        raise e.IntegrityError('Resumed submission lost its originating target binding')
+                    resume_bindings.add((target_ref, origin))
+                # Follow immediate frozen argv even when a saved receipt names
+                # the canonical target of a nested resume.
+                target_ref = arguments[2]
+            else:
+                requested = options.get('--call-id', '').strip()
+                probe_request = (arguments[:1] == ['run'] and options.get('--probe') is True
+                    or row['command'] in _BOUND_CALL_ALIAS_COMMANDS | {'register'} and '--call-id' in options
+                    and (requested.startswith('probe-')
+                        or re.fullmatch(r'P[0-9]{1,6}', requested) and int(requested[1:]) > 0))
+                if not probe_request:
+                    return False
+                if (isinstance(result_ref, dict) and result_ref.get('kind') == 'bound_call'
+                        and result_ref.get('submission_ref') != row['submission_ref']):
+                    target_ref = result_ref.get('submission_ref')
+                    if not isinstance(target_ref, str) or not SUBMISSION_REF.fullmatch(target_ref):
+                        return False
+                    alias_identities.add((row['submission_ref'], row['original_attempt']))
+                else:
+                    identities = {(row['submission_ref'], row['original_attempt'])}
+                    break
+            key = (row['step'], target_ref)
+            if key not in scan_rows:
+                scan_rows[key] = ledger.get(row['step'], target_ref, read_only=True)
+            target = scan_rows[key]
+            if (isinstance(result_ref, dict) and result_ref.get('kind') == 'bound_call'
+                    and (target is None or target['command'] != 'run'
+                        or result_ref != _bound_call_ref(target) or row.get('call_id') != target['call_id'])):
+                raise e.IntegrityError('Bound call receipt changed its original submission')
+            row = target
+        if identities is None:
+            return False
+        identities = set(identities)
+        if not resume_bindings <= identities | alias_identities:
+            raise e.IntegrityError('Resumed submission lost its originating attempt or target binding')
+        # Cache only validated diagnostic paths; aliases retain their own
+        # identities, while a run cannot inherit an upstream alias identity.
+        for key, source in reversed(path):
+            source_ref = source.get('result_ref')
+            if isinstance(source_ref, dict) and source_ref.get('kind') == 'bound_call':
+                identities.add((source['submission_ref'], source['original_attempt']))
+            diagnostic_refs[key] = frozenset(identities)
+        return True
+
     for row in rows:
         seq = row['submission_seq']
         if seq in seen_seqs:
@@ -1830,6 +1940,8 @@ def terminal_caller_error(root, job, record):
         seen_seqs.add(seq)
         if row['config_sha256'] != config_sha256:
             raise e.IntegrityError('Caller-error submission binding changed')
+        if diagnostic_submission(row):
+            continue
         request = row['request']
         arguments = request.get('arguments')
         arg_command = _request_command(arguments, default=None)
@@ -1898,7 +2010,7 @@ def terminal_caller_error(root, job, record):
     winning_seq = winning_row['submission_seq']
     known_calls = {item['call_id']: item['submission_seq'] for item in rows if item['call_id'] is not None}
     records = e.Records(config)
-    for call in records.calls():
+    for call in records.scientific_calls():
         accepted = records.accepted(call.name)
         if accepted.get('native_attempt') != attempt:
             continue

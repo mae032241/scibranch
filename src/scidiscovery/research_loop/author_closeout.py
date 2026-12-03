@@ -417,11 +417,14 @@ def _optional_original(root, path, source):
 
 
 def _calls(root, step):
+    from . import experiments as e
     from .experiment_client import record_directory
-    directory=record_directory(root,step)/'calls'
+    records=e.Records(dict(record_dir=str(record_directory(root,step))))
+    directory=records.root/'calls'
     if not directory.is_dir() or directory.resolve()!=directory:
         raise ValueError('Author closeout requires retained managed experiments')
-    return [_ref(root,p) for p in sorted(directory.rglob('*')) if p.is_file()]
+    return [_ref(root,p) for p in sorted(
+        path for call in records.scientific_calls() for path in call.rglob('*')) if p.is_file()]
 
 
 def _declared_ref(root, ref, expected=None):
@@ -657,8 +660,11 @@ def terminal_facts(root, step):
     root=Path(root);work=c.workspace(root,step);rows=[]
     config=c.read(root/'native-evidence'/f'{step:03d}'/'experiment-config.json')
     from .experiment_client import record_directory
-    for directory in sorted((record_directory(root,step)/'calls').iterdir()):
+    records=e.Records(dict(record_dir=str(record_directory(root,step))))
+    for directory in records.scientific_calls():
         accepted=c.read(c.regular(directory/'accepted.json'))
+        if not isinstance(accepted,dict) or 'debug_probe' in accepted:
+            raise ValueError('Retained scientific call has a malformed accepted identity')
         observation=c.read(c.regular(directory/'execution-observation.json'))
         completed=c.read(c.regular(directory/'completed.json'))
         if (accepted.get('interface')!=config['execution_interface'] or accepted.get('scope')!=config['scope']

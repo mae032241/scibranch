@@ -789,7 +789,7 @@ def _recorded_public_outputs(observation, *, work, call_id):
 
 def _registered_candidate_view(accepted, completed, outputs, *, status, registrations=None):
     """Project exact candidate identities from full owner-loaded declarations."""
-    if accepted.get('debug_probe') is True:return {}
+    if accepted['call_id'].startswith('probe-'):return {}
     from . import generic_results
     declared=completed.get('result')
     if (generic_results.protocol(accepted['interface'])!=LOCAL_RESULT_PROTOCOL
@@ -1071,7 +1071,7 @@ def _candidate_view(config, value, *, candidate_references=None):
 def _current_call_candidate_references(config, accepted, completed, *, registrations=None):
     """Map current-step local-result-v1 candidate IDs to readable scientific references."""
     if accepted is None or not isinstance(completed, dict) or instance_owner.configuration_root(config) is None:return {}
-    if accepted.get('debug_probe') is True:return {}
+    if accepted['call_id'].startswith('probe-'):return {}
     from . import experiment_client, generic_results
     experiment_client.root_for_configuration(config)
     if generic_results.protocol(accepted.get('interface', {})) != LOCAL_RESULT_PROTOCOL:return {}
@@ -1079,17 +1079,7 @@ def _current_call_candidate_references(config, accepted, completed, *, registrat
     step = accepted['scope']['step']
     role = accepted['scope'].get('role', 'W')
     records = Records(config)
-    calls = []
-    for path in records.calls():
-        if path.name == call_id:
-            calls.append(path.name)
-            continue
-        try:
-            is_probe = _accepted_is_debug_probe(path, records=records)
-        except (IntegrityError, ValueError, OSError):
-            is_probe = path.name.startswith('probe-')
-        if not is_probe:
-            calls.append(path.name)
+    calls = [path.name for path in records.scientific_calls()]
     if call_id not in calls:return {}
     ordinal = calls.index(call_id) + 1
     row = dict(call_id=call_id, scope=accepted['scope'], result_protocol=LOCAL_RESULT_PROTOCOL,
@@ -1756,7 +1746,8 @@ class Records:
         if root.resolve() != root:
             raise IntegrityError('Execution call namespace changed')
         paths = sorted(root.iterdir()) if root.exists() else []
-        if any(path.resolve() != path or not path.is_dir() for path in paths):
+        if any(path.resolve() != path or not path.is_dir() for path in paths
+                if not path.name.startswith('probe-')):
             raise IntegrityError('Execution call directory changed')
         return paths
 
@@ -1837,14 +1828,15 @@ class Records:
         if debug_probe:
             from . import delivery_review
             if self.config.get('review_probe_only') is True and sum(
-                    json.loads(read(path/'accepted.json')).get('debug_probe') is True for path in calls)>=delivery_review.MAX_PROBE_CALLS:
+                    path.name.startswith('probe-') for path in calls)>=delivery_review.MAX_PROBE_CALLS:
                 raise ReviewRequired(f'Delivery review permits at most {delivery_review.MAX_PROBE_CALLS} accepted --probe calls per node')
             return None
         from . import worker_research
         if worker_research.enabled(self.config):
             # The admission owner observes each exact original once; native
             # polling consumes only its compact derived view.
-            self._research_prior_calls=[json.loads(read(path/'accepted.json')) for path in calls]
+            self._research_prior_calls=[self._accepted_document(path) for path in calls
+                if not path.name.startswith('probe-')]
             for accepted in self._research_prior_calls:worker_research.call_fact(accepted,self.config['scope'])
             if recovery_admission is not None:
                 # Explicit host recovery owns its original allocation proof;
@@ -1876,7 +1868,8 @@ class Records:
         opportunities=breadth.validate(self.config.get('breadth'))
         rows={row['mechanism_ref']:row for row in opportunities['mechanisms']} if opportunities else {}
         return breadth.admit(opportunities,mechanism,self.config['scope'],
-            [self.accepted(path.name,_validated_breadth=True,_breadth_rows=rows) for path in calls])
+            [self.accepted(path.name,_validated_breadth=True,_breadth_rows=rows) for path in calls
+                if not path.name.startswith('probe-')])
 
     @_configuration_effect
     def preflight(self, *, expected_calls, mechanism=None, review_facts=None, defer_declaration=False, debug_probe=False):
@@ -2084,18 +2077,26 @@ class Records:
             state=value.get('native_state') or value.get('status') or 'unknown'
         if state is not None:self.live_status(call_id,state,accepted=accepted)
 
-    def accepted(self,call_id,*,_validated_breadth=False,_breadth_rows=None):
-        """Read accepted control identity without reopening scientific payloads."""
-        value=json.loads(read(self.directory(call_id)/'accepted.json'))
-        if (not isinstance(value,dict) or value.get('call_id')!=call_id
+    def _accepted_document(self,directory):
+        """Read one exact accepted identity without loading its scientific originals."""
+        try:value=json.loads(read(directory/'accepted.json'))
+        except (json.JSONDecodeError,UnicodeDecodeError) as error:
+            raise IntegrityError('Accepted execution binding is malformed') from error
+        if (not isinstance(value,dict) or value.get('call_id')!=directory.name
                 or not isinstance(value.get('scope'),dict) or type(value['scope'].get('step')) is not int
                 or value['scope']!=self.config['scope']):
             raise IntegrityError('Accepted execution binding changed')
+        if ('debug_probe' in value and value['debug_probe'] is not True
+                or directory.name.startswith('probe-') != (value.get('debug_probe') is True)):
+            raise IntegrityError('Accepted diagnostic probe identity changed')
+        return value
+
+    def accepted(self,call_id,*,_validated_breadth=False,_breadth_rows=None):
+        """Read accepted control identity without reopening scientific payloads."""
+        value=self._accepted_document(self.directory(call_id))
         from . import breadth
         from . import worker_research
         try:
-            if 'debug_probe' in value and value['debug_probe'] is not True:
-                raise ValueError('Invalid diagnostic probe flag')
             if worker_research.enabled(self.config):
                 if 'debug_probe' in value and ('mechanism_binding' in value or 'result_declaration' in value):
                     raise ValueError('Invalid diagnostic probe binding')
@@ -2172,27 +2173,6 @@ class Records:
         return {'known_success':'succeeded','known_failed':'failed','unknown':'unknown'}.get(completed.get('status'),'unknown')
 
 
-_RECORDS_TYPE = Records
-
-
-def _accepted_is_debug_probe(directory, *, records=None):
-    accepted_path = directory / 'accepted.json'
-    if accepted_path.exists() or accepted_path.is_symlink() or isinstance(records, _RECORDS_TYPE) or records is None:
-        try:
-            value = json.loads(read(accepted_path))
-        except (json.JSONDecodeError, UnicodeDecodeError) as error:
-            raise IntegrityError('Accepted execution binding is malformed') from error
-    else:
-        value = records.accepted(directory.name)
-    if not isinstance(value, dict):
-        raise IntegrityError('Accepted execution binding changed')
-    if 'debug_probe' not in value:
-        return False
-    if value['debug_probe'] is True:
-        return True
-    raise IntegrityError('Published execution debug_probe flag is malformed')
-
-
 def _next_call_ordinal(paths, pattern):
     highest = len(paths)
     for path in paths:
@@ -2205,10 +2185,10 @@ def _next_call_ordinal(paths, pattern):
 
 
 def partition_calls(records):
-    """Split published call directories into (scientific_paths, probe_paths)."""
+    """Split published call IDs without loading diagnostic or scientific originals."""
     scientific, probes = [], []
     for path in records.calls():
-        if _accepted_is_debug_probe(path, records=records):
+        if path.name.startswith('probe-'):
             probes.append(path)
         else:
             scientific.append(path)
@@ -3261,7 +3241,7 @@ def progress(config):
         raise UnsupportedExecution('Execution query unavailable')
     rows = []
     counts = dict.fromkeys(('accepted', 'submitted', 'queued', 'running', 'cancelling', 'known_success', 'known_failed', 'not_submitted', 'unknown'), 0)
-    for path in Records(config).calls():
+    for path in Records(config).scientific_calls():
         if retirement(original_configuration(config,path.name),path.name,verify_files=False) is not None:
             counts['not_submitted']+=1
             rows.append(dict(call_id=path.name,status='not_submitted',candidate_id=None))
@@ -4058,9 +4038,9 @@ def publish_registration(config, *, call_id, artifact, label=None, metric=None):
                 'register requires an original call record addressable by the current W task. '
                 'Pass C001 or an exact call_id recorded in this task.',
                 error='call_outside_current_task')
-        accepted = records.accepted(resolved_id)
-        if accepted.get('debug_probe') is True:
+        if resolved_id.startswith('probe-'):
             raise CallerError('Debug probes retain logs only; run a scientific experiment to register a candidate.')
+        accepted = records.accepted(resolved_id)
         directory = records.directory(resolved_id)
         if generic_results.protocol(accepted['interface']) != LOCAL_RESULT_PROTOCOL:
             raise CallerError('Post-hoc candidate registration requires a local-result-v1 call.')
@@ -4935,12 +4915,12 @@ def main(argv=None):
             original_operation_started=False
         if args.command=='note':
             from . import research_notes, experiment_client, contracts as c
-            # The exact call is accepted independently of the optional note.
+            # Resolve diagnostic identity before opening scientific originals.
             # Format/path corrections concern this note request only.
             args.call_id=resolve_call_id(Records(config),args.call_id)
-            accepted_note=Records(config).accepted(args.call_id)
-            if accepted_note.get('debug_probe') is True:
+            if args.call_id.startswith('probe-'):
                 raise CallerError('Debug probes retain logs only; attach research notes to a scientific experiment call.')
+            accepted_note=Records(config).accepted(args.call_id)
             facts=experiment_client.load_client_facts(config)
             try:
                 reference=experiment_client._observe_input_reference(config,args.note_file,facts=facts)

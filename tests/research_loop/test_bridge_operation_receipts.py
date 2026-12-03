@@ -1809,6 +1809,164 @@ def test_read_only_fetch_oserror_returns_none_and_corrupt_receipt_raises_integri
         bridge.terminal_caller_error(case3, dict(step=1), server3.record)
 
 
+def test_scientific_caller_error_ignores_nested_probe_resumes_across_attempts(
+        tmp_path, monkeypatch, execution_registry):
+    server = _server(tmp_path, monkeypatch)
+    requests = [
+        ('S001', ['run', '--probe', '--script', 'code/check.py']),
+        ('S002', ['resume', '--submission-ref', 'S001']),
+        ('S003', ['resume', '--submission-ref', 'S002']),
+    ]
+    for attempt, (reference, arguments) in enumerate(requests):
+        _switch_attempt(server, attempt)
+        bridge._configuration(server)  # Freeze every original used by the resume chain.
+        server.ledger.reserve(1, reference, attempt=attempt, command=arguments[0],
+            request_bytes=bridge._encoded(dict(submission_ref=reference, arguments=arguments)),
+            config_sha256=server.config_sha256)
+
+    _setup_terminal_caller_error_env(server, monkeypatch)
+
+    def rejected(argv):
+        print(json.dumps(e.caller_feedback(e.CallerError('Fix the scientific inputs'))))
+        return 2
+
+    monkeypatch.setattr(e, 'main', rejected)
+    bridge._handle(server, bridge._encoded(dict(submission_ref='S004', arguments=['compile'])))
+    assert bridge.terminal_caller_error(tmp_path, dict(step=1), server.record) == dict(
+        diagnostic='Fix the scientific inputs', arguments=['compile'],
+    )
+
+
+@pytest.mark.parametrize('arguments,diagnostic', [
+    (['run', '--script', 'code/main.py', '--question=--probe'], False),
+    (['run', '--script', 'code/main.py', '--question', '--probe'], False),
+    (['run', '--script', 'code/main.py', '--question', '--', '--probe'], False),
+    (['run', '--script', 'code/main.py', '--', '--probe'], False),
+    (['query', '--call-id', 'probe-first', '--call-id=science-last'], False),
+    (['query', '--call-id=science-first', '--call-id', 'probe-last'], True),
+    (['run', '--probe', '--script', 'code/check.py', '--question=--call-id'], True),
+])
+def test_terminal_probe_selection_consumes_option_values(
+        tmp_path, monkeypatch, execution_registry, arguments, diagnostic):
+    server = _server(tmp_path, monkeypatch)
+    _setup_terminal_caller_error_env(server, monkeypatch)
+    server.ledger.reserve(1, 'S001', attempt=0, command=arguments[0],
+        request_bytes=bridge._encoded(dict(submission_ref='S001', arguments=arguments)),
+        config_sha256=bridge._server_config_sha256(server))
+    if arguments[0] == 'query':
+        server.ledger.record_response(1, 'S001', state='integrity_error', response_code=3,
+            response_json=submission_ledger._dumps_json(dict(status='integrity_error')),
+            call_id=None, result_ref=None)
+    monkeypatch.setattr(e, 'main', lambda argv: (
+        print(json.dumps(e.caller_feedback(e.CallerError('Fix the scientific inputs')))), 2)[1])
+    bridge._handle(server, bridge._encoded(dict(submission_ref='S002', arguments=['compile'])))
+    result = bridge.terminal_caller_error(tmp_path, dict(step=1), server.record)
+    assert result == (dict(diagnostic='Fix the scientific inputs', arguments=['compile']) if diagnostic else None)
+
+
+@pytest.mark.parametrize('damage', ['config', 'request_ref', 'request_command'])
+def test_diagnostic_ledger_rows_keep_frozen_request_and_config_checks(
+        tmp_path, monkeypatch, execution_registry, damage):
+    server = _server(tmp_path, monkeypatch)
+    _setup_terminal_caller_error_env(server, monkeypatch)
+    request = dict(submission_ref='S001', arguments=['run', '--probe', '--script', 'code/check.py'])
+    server.ledger.reserve(1, 'S001', attempt=0, command='run', request_bytes=bridge._encoded(request),
+        config_sha256=bridge._server_config_sha256(server))
+    if damage == 'config':
+        _sql_exec(server.ledger_path, 'UPDATE submissions SET config_sha256 = ? WHERE submission_ref = ?',
+            ('0' * 64, 'S001'))
+    else:
+        if damage == 'request_ref':
+            request['submission_ref'] = 'S099'
+        else:
+            request['arguments'] = ['query', '--call-id', 'P001']
+        raw = bridge._encoded(request)
+        _sql_exec(server.ledger_path,
+            'UPDATE submissions SET request_json = ?, request_sha256 = ? WHERE submission_ref = ?',
+            (raw.decode(), submission_ledger.raw_sha256(raw), 'S001'))
+    with pytest.raises(e.IntegrityError, match='binding'):
+        bridge.terminal_caller_error(tmp_path, dict(step=1), server.record)
+
+
+@pytest.mark.parametrize('reroute', ['target', 'attempt', 'response_hint'])
+def test_resume_probe_selection_follows_immediate_request_and_verified_target(
+        tmp_path, monkeypatch, execution_registry, reroute):
+    server = _server(tmp_path, monkeypatch)
+    _setup_terminal_caller_error_env(server, monkeypatch)
+    for reference, arguments in [
+            ('S001', ['run', '--script', 'code/science.py']),
+            ('S002', ['run', '--probe', '--script', 'code/check.py']),
+            ('S003', ['resume', '--submission-ref', 'S002' if reroute != 'response_hint' else 'S001'])]:
+        server.ledger.reserve(1, reference, attempt=0, command=arguments[0],
+            request_bytes=bridge._encoded(dict(submission_ref=reference, arguments=arguments)),
+            config_sha256=bridge._server_config_sha256(server))
+    reference = dict(kind='resume', target_ref='S001' if reroute in {'target', 'response_hint'} else 'S002',
+        origin_attempt=1 if reroute == 'attempt' else 0)
+    server.ledger.record_response(1, 'S003', state='completed', response_code=3,
+        response_json=submission_ledger._dumps_json(dict(status='integrity_error', call_id='probe-hint')),
+        result_ref=reference)
+    monkeypatch.setattr(e, 'main', lambda argv: (
+        print(json.dumps(e.caller_feedback(e.CallerError('Later scientific correction')))), 2)[1])
+    bridge._handle(server, bridge._encoded(dict(submission_ref='S004', arguments=['compile'])))
+    # Inspect only the resume and its acquired target rows, so the unresolved
+    # scientific row cannot short-circuit the resume validation beforehand.
+    original_list = server.ledger.list_for_attempt
+    monkeypatch.setattr(submission_ledger.SubmissionLedger, 'list_for_attempt',
+        lambda *args, **kwargs: [row for row in original_list(*args[1:], **kwargs)
+            if row['submission_ref'] in {'S003', 'S004'}])
+    if reroute == 'response_hint':
+        assert bridge.terminal_caller_error(tmp_path, dict(step=1), server.record) is None
+    else:
+        with pytest.raises(e.IntegrityError, match='originating'):
+            bridge.terminal_caller_error(tmp_path, dict(step=1), server.record)
+
+
+@pytest.mark.parametrize('arguments,expected', [
+    (['query', '--call-id', 'probe-old', '--call-id=science-new'], ['science-new']),
+    (['query', '--call-id=science-old', '--call-id', 'probe-new'], ['probe-new']),
+    (['run', '--script', 'code/main.py', '--question=--call-id', '--', 'probe-new'], []),
+])
+def test_response_call_addressing_uses_actual_last_option(
+        tmp_path, monkeypatch, arguments, expected):
+    response_calls = bridge._response_calls
+    server = _server(tmp_path, monkeypatch)
+    inventory = {'probe-old', 'science-new', 'science-old', 'probe-new'}
+    monkeypatch.setattr(e.Records, 'calls', lambda _: [Path(name) for name in sorted(inventory)])
+    monkeypatch.setattr(bridge, '_call_evidence', lambda config, call_id: dict(call_id=call_id))
+    calls = response_calls(server, dict(submission_ref='S001', arguments=arguments),
+        dict(code=2, result=dict(status='unknown')), inventory, bound_rows={})
+    assert [call['call_id'] for call in calls] == expected
+
+
+@pytest.mark.parametrize('replacement', ['file', 'symlink', 'symlink_loop'])
+def test_unbound_probe_topology_failure_seals_without_reading_target(
+        tmp_path, monkeypatch, replacement):
+    response_calls = bridge._response_calls
+    server = _server(tmp_path, monkeypatch)
+    monkeypatch.setattr(bridge, '_response_calls', response_calls)
+    directory = Path(server.configuration['record_dir']) / 'calls/probe-original'
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    if replacement == 'file':
+        directory.write_text('discarded diagnostic directory')
+    elif replacement == 'symlink_loop':
+        directory.symlink_to(directory)
+    else:
+        target = tmp_path / 'probe-target'
+        target.mkdir()
+        directory.symlink_to(target, target_is_directory=True)
+    monkeypatch.setattr(bridge, '_execute', lambda *args, **kwargs: dict(code=3,
+        result=dict(status='integrity_error', call_id='probe-original')))
+    monkeypatch.setattr(bridge, '_call_evidence', lambda *args: pytest.fail('Do not read replaced probe target'))
+    bridge._handle(server, bridge._encoded(dict(submission_ref='S001',
+        arguments=['query', '--call-id', 'probe-original'])))
+    reply = c.read(server.directory / 'response.json')
+    assert reply['code'] == 3 and reply['result']['status'] == 'integrity_error'
+    row = server.ledger.get(1, 'S001', read_only=True)
+    assert row['state'] == 'integrity_error' and row['response_code'] == 3
+    assert row['response']['status'] == 'integrity_error'
+    assert row['call_id'] == 'probe-original' and row['result_ref'] is None
+
+
 def test_terminal_caller_error_uses_monotonic_submission_seq_despite_future_timestamps(
         tmp_path, monkeypatch, execution_registry):
     server = _server(tmp_path, monkeypatch)
