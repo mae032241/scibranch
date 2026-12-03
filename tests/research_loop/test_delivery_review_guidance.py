@@ -258,12 +258,14 @@ def test_advisory_candidate_audit_is_conditional_advice_with_ordinary_consultati
             'prioritized actionable concerns, checks and uncovered scopes together in scientific_result'):
         assert item in task['role_contract']
     for principle in ('original requirements and exact evidence',
-            'proposed witnesses meet the stated input preconditions',
-            'cite the requirement, evidence and an actionable check'):
+            'witnesses meet stated input preconditions',
+            'cite the requirement, evidence and an actionable check',
+            'observations compatible with rival explanations do not resolve them',
+            'if no material issue exists, say so briefly without inventing constraints'):
         assert principle in rendered
     assert 'For direction diagnosis, suggest at most one' in task['role_contract']
     assert 'identify the disputed assumptions and observations with different expected outcomes' in task['role_contract']
-    assert "do not choose W's explanation from wording alone" in task['role_contract']
+    assert 'If you find none, say so briefly' not in task['role_contract']
     assert task['consultation']['question']==question
     assert question in prompt
     assert schema['properties']['next_action']['enum']==['continue_w']
@@ -309,10 +311,11 @@ def test_prepared_readiness_then_return_and_reassessment(tmp_path,backend_name,a
     assert guidance.DELIVERY_JUDGMENT not in prompt+instruction
     assert prompt.count(guidance.DELIVERY_HIGH_LEVERAGE_GAPS)==1
     assert guidance.DELIVERY_REASSESSMENT_CONVERGENCE not in prompt+instruction
-    assert ('Return work when a demonstrated material defect, unresolved primary-objective gap, or flagged '
+    assert ('Return work in one decision_request (with the outcome that would change the decision; W explains '
+        'dismissed or open concerns) when a material defect, unresolved primary-objective gap, or flagged '
         'high-leverage ambiguity admits a feasible check or fix') in task['role_contract']
-    assert 'within the original remaining budget and permissions' in task['role_contract']
-    assert 'Blocked gaps or unused budget alone do not warrant reopening.' in task['role_contract']
+    assert 'within remaining budget and permissions' in task['role_contract']
+    assert 'Blocked gaps or unused budget alone do not warrant reopening; avoid unchanged repeats.' in task['role_contract']
     assert task['role_contract']==first['role_purpose_instruction']
     # Final A whitelist: the reviewed W conclusion is the direct parent, so its
     # duplicate preview, unusable capabilities and generic graph prose are omitted.
@@ -423,18 +426,12 @@ def test_delivery_return_packet_binds_exact_request_and_current_correction(tmp_p
         assert 'review=scoped A advice' in wire
         assert 'require a nonblank consultation_question' in wire
         assert guidance.DELIVERY_CANDIDATE_COMPARISON in pane['repair_guidance']
-        for text in ('each decision_request criterion against the original requirement',
-                'evidence or a concrete limitation', 'Reuse adequate retained evidence',
-                'exact candidate and relevant conditions',
+        for text in ('Address each decision_request criterion against the original requirement.',
                 'Preserve the exact eligible pre-return candidate as the baseline',
-                'Weak proxies or unvalidated label tests alone are insufficient',
-                'Resolved criteria do not warrant repeated confirmation',
-                'Continue within the existing scope',
-                'likely to materially change candidate selection, implementation or a core conclusion',
-                'original remaining budget and permissions',
-                'registered self-contained result with exact evidence and limits',
-                'or report why none is deliverable',
-                'adverse results, timeouts and untested concerns'):
+                'Weak proxies or unvalidated label tests alone are insufficient.',
+                'Do not repeat resolved criteria; once material gaps close or cannot feasibly be resolved within remaining budget',
+                'submit the registered self-contained result (or report why none is deliverable)',
+                'citing adverse results, timeouts and untested concerns'):
             assert text in pane['repair_guidance']
         for field in ('output_repair','work_repair'):
             repair_intent=dict(intent,**{field:OutputRepairRequired('fixture','Preserve the original result.').request()})
@@ -694,33 +691,27 @@ def test_final_reassessment_parent_carries_prior_final_request_and_result():
 
 
 @pytest.mark.parametrize('backend_name',['codex','protocol'])
-@pytest.mark.parametrize('frozen_contract',['current','coverage_only','legacy','partial'])
-def test_review_coverage_has_one_owner_and_legacy_contracts_keep_route_guidance(backend_name,frozen_contract):
+def test_delivery_review_contract_has_one_owner_without_legacy_fallback(backend_name):
     job=dict(role='A',step=2,handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,
         advisory_scope_version=1,evidence_return=delivery_review.make('delivery_review',1,0),
         native_role_instruction=guidance.ADVISORY_WORKER_FIRST['A'])
     contract=guidance.role_contract(job)
-    if frozen_contract!='current':
-        contract=contract.replace(guidance.DELIVERY_REPAIR_CRITERION,'')
-    if frozen_contract in {'legacy','partial'}:
-        contract=contract.replace(guidance.DELIVERY_REVIEW_COVERAGE,
-            'Inspect the highest-risk independent requirements. ' if frozen_contract=='partial' else '')
     job['role_purpose_instruction']=contract
     objective='inputs/global/objective.md'
     job.update(goal_text='Verify the candidate.',global_materials=[dict(path=objective)])
     task={**c.response_instructions(job),'global':dict(objective=objective)}
     originals=json.loads(json.dumps(dict(job=job,task=task)))
-    fallback='Before returning work, use available review time'
-    assert (fallback in task['delivery_selection'])==(frozen_contract in {'legacy','partial'})
+    assert 'Before returning work, use available review time' not in task['delivery_selection']
     assert task['role_contract']==contract
     transport='developer' if backend_name=='codex' else 'prompt'
     prompt,instruction,_=native.render_scientific_request(job,task,{},backend_name=backend_name,
         instruction_transport=transport)
     rendered=instruction+'\n'+prompt if transport=='developer' else prompt
-    assert rendered.count('Do not stop at the first flaw')==(frozen_contract in {'current','coverage_only'})
-    assert rendered.count(fallback)==(frozen_contract in {'legacy','partial'})
-    assert rendered.count(guidance.DELIVERY_REPAIR_CRITERION)==(frozen_contract=='current')
-    assert 'Combine prioritized findings' in rendered or 'state uncovered scopes' in rendered
+    assert rendered.count('without stopping at the first flaw')==1
+    assert rendered.count('Return work in one decision_request')==1
+    assert rendered.count('stating uncovered scopes')==1
+    for removed in ('DELIVERY_REVIEW_COVERAGE','DELIVERY_REPAIR_CRITERION','RELATIVE_TARGET_GUIDANCE'):
+        assert not hasattr(guidance,removed)
     assert dict(job=job,task=task)==originals
 
 
@@ -751,73 +742,60 @@ def test_repair_criterion_advice_is_frozen_only_for_final_delivery_review(monkey
     transport='developer' if backend_name=='codex' else 'prompt'
     prompt,instruction,_=native.render_scientific_request(job,task,{},backend_name=backend_name,
         instruction_transport=transport)
-    advice=guidance.DELIVERY_REPAIR_CRITERION
-    for principle in ('original requirement and exact evidence',
-            'witnesses meet stated input preconditions',
-            'Prioritize valid known-control or hard-requirement failures, unresolved primary-objective gaps and high-leverage ambiguities',
-            'in one decision_request with feasible, decision-changing checks',
-            'feasible, decision-changing checks',
-            'State what outcome would change the decision',
-            'keep limits explicit', 'W explains dismissed or open concerns'):
-        assert principle in advice
     expected=scope in {'review','unknown_review','reassessment'}
-    assert contract.count(advice)==expected
+    coverage=('Inspect the exact candidate against the highest-risk independent requirements without stopping '
+        'at the first flaw or auditing exhaustively; separate findings from suspicions. ')
+    continuation=('Return work in one decision_request (with the outcome that would change the decision; W explains '
+        'dismissed or open concerns) when a material defect, unresolved primary-objective gap, or flagged '
+        'high-leverage ambiguity admits a feasible check or fix within remaining budget and permissions '
+        '(including execution, reporting and reassessment); skip non-material polish. ')
     if expected:
-        assert 'Verify decisive results and primary-objective failure modes where permitted.' in contract
-        assert 'Blocked gaps or unused budget alone do not warrant reopening.' in contract
+        assert 'confirm decisive claims and primary-objective failure modes on unused evidence where permitted.' in contract
+        assert 'Blocked gaps or unused budget alone do not warrant reopening; avoid unchanged repeats.' in contract
         assert 'finish if none is usable' in contract
     rendered=instruction+'\n'+prompt if transport=='developer' else prompt
-    assert rendered.count(advice)==expected
-    continuation=('Return work when a demonstrated material defect, unresolved primary-objective gap, or flagged '
-        'high-leverage ambiguity admits a feasible check or fix that could change selection, delivery or '
-        'a core conclusion within the original remaining budget and permissions, including preparation, '
-        'execution, reporting and independent reassessment. ')
+    assert contract.count(coverage)==expected
+    assert rendered.count(coverage)==expected
     assert contract.count(continuation)==expected
     assert rendered.count(continuation)==expected
-    assert contract.count(guidance.RELATIVE_TARGET_GUIDANCE)==expected
-    if role=='A':
-        assert rendered.count(guidance.RELATIVE_TARGET_GUIDANCE)==expected
-    open_gap=('Prefer returning over accepting an avoidable primary-objective loss or unexamined bottleneck; '
-        'skip non-material polish.')
-    assert contract.count(open_gap)==expected
-    assert rendered.count(open_gap)==expected
-    no_reopen='Blocked gaps or unused budget alone do not warrant reopening.'
+    no_reopen='Blocked gaps or unused budget alone do not warrant reopening; avoid unchanged repeats.'
     assert contract.count(no_reopen)==expected
     assert rendered.count(no_reopen)==expected
     if scope=='gate_closed':
         assert 'The control-plane rework gate is closed' in contract
+    if scope=='protected':
+        assert guidance.DELIVERY_JUDGMENT in contract
+        assert 'deliver only where delivery is available.' in contract
+        assert 'Only deliver authorises the exact candidate.' not in contract
     comparison=guidance.DELIVERY_CANDIDATE_COMPARISON
     for principle in ('Preserve the exact eligible pre-return candidate as the baseline',
-            'Replace it only for a demonstrated primary-objective gain under comparable conditions',
-            'or a verified fix of a material hard-requirement defect',
-            'Justify tradeoffs from evidence',
-            'Weak proxies or unvalidated label tests alone are insufficient',
-            'Candidate ranking alone does not settle whether feasible work remains',
-            'Unavailable comparisons remain unknown'):
+            'replace it only for a demonstrated primary-objective gain or verified fix of a material hard-requirement defect',
+            'justifying any tradeoff from evidence',
+            'Weak proxies or unvalidated label tests alone are insufficient'):
         assert principle in comparison
     comparing=scope in {'review','unknown_review','reassessment','gate_closed','protected','closeout'}
     assert contract.count(comparison)==comparing
     assert rendered.count(comparison)==comparing
     if role=='A':
-        for principle in ('Start with the original requirements',
-                'proposed witnesses meet the stated input preconditions',
+        for principle in ('Ground every judgment in the original requirements and exact evidence',
+                'witnesses meet stated input preconditions',
                 'eligible candidates under comparable conditions',
                 'cite the requirement, evidence and an actionable check',
-                'An observation compatible with competing explanations does not resolve them'):
+                'observations compatible with rival explanations do not resolve them'):
             assert (principle in rendered)==(scope!='formal')
     initial=guidance.DELIVERY_HIGH_LEVERAGE_GAPS
     repeat=guidance.DELIVERY_REASSESSMENT_CONVERGENCE
-    assert initial.startswith('On the initial review, ')
+    assert initial.startswith('On initial review, ')
     assert 'missing decision-changing evidence' in initial
-    assert 'over confirming supported criteria' in initial
+    assert 'over re-confirming supported criteria' in initial
+    assert 'Beating an earlier baseline alone does not close an open primary error or runtime gap.' in initial
+    assert initial.count('bottleneck')==1
     assert ('Missing hidden labels or references do not excuse flagged high-leverage ambiguities, '
-        'unexamined runtime bottlenecks, systematic slice errors or single-pass recall blind spots when '
-        'a budget-feasible check could change the outcome.') in initial
-    assert ('Focus independent checks on failure modes most likely to reverse delivery; '
-        'state unresolvable uncertainty as a limitation.') in initial
-    for fact in ('close requested criteria',
-            'When the candidate changed from the pre-return baseline, independently verify the affected primary objectives and prior witnesses where permitted instead of relying on static inspection alone.',
-            'conflict with an original requirement', 'outcome could change the decision'):
+        'unexamined runtime or performance bottlenecks, systematic slice errors, or single-pass recall '
+        'blind spots when a budget-feasible check could change the outcome.') in initial
+    for fact in ('close resolved criteria',
+            'If the candidate changed from the pre-return baseline, independently verify affected primary objectives and prior witnesses where permitted rather than relying on static inspection alone.',
+            'Reopen only on a demonstrated failure or concrete conflict with an original requirement.'):
         assert fact in repeat
     # Only an original source at step 1 proves there could not have been a prior A.
     assert contract.count(initial)==(scope=='review')
@@ -828,7 +806,8 @@ def test_repair_criterion_advice_is_frozen_only_for_final_delivery_review(monkey
     neutral=guidance.DELIVERY_REVIEW_CURRENT_EVIDENCE
     assert contract.count(neutral)==(scope=='unknown_review')
     assert rendered.count(neutral)==(scope=='unknown_review')
-    assert 'unavailable prior results are unknown' in neutral
+    assert 'Prioritize unresolved material requirements from the available evidence.' in neutral
+    assert 'Omitted or unread history, files and calls are unknown, not absent.' in guidance.REQUEST_CONVENTIONS
     assert 'Review phase is unknown.' not in rendered
 
 
@@ -873,18 +852,25 @@ def test_explicit_unknown_review_phase_overrides_legacy_reassessment_hints(corre
 def test_worker_and_extraction_guidance_prioritize_decision_changing_evidence():
     for policy in (guidance.ADVISORY_WORKER_FIRST,guidance.WORKER_DELIVERY_OWNER):
         worker=policy['W']
-        assert worker.count(guidance.RELATIVE_TARGET_GUIDANCE)==1
-        assert 'distinguishing test' in worker
-        assert 'candidate selection, implementation or a core conclusion' in worker
+        assert 'Quantify the dominant error or runtime bottleneck early' in worker
+        assert worker.count('bottleneck')==1
+        assert 'push performance and generality as far as feasible within budget rather than settling for the first working or baseline-beating candidate' in worker
+        assert 'explore genuinely distinct representations, algorithms or mechanisms alongside targeted refinements' in worker
         assert 'Reuse adequate evidence' in worker
-        assert 'Stop when no feasible work' in worker
-        assert 'original remaining budget and permissions' in worker
-    for criterion in ('beating a naive or slower baseline shows only that gain',
-            'Quantify the dominant remaining error or runtime bottleneck',
-            'evidence suggests material headroom',
-            'feasible check or stronger route within budget could change the decision',
-            'Otherwise report the uncertainty'):
-        assert criterion in guidance.RELATIVE_TARGET_GUIDANCE
+        assert 'do not downgrade such open gaps into mere limitations' in worker
+        assert 'full-workload runtime/reproducibility' in worker
+        assert ("If a call's outcome is unknown, look it up through its original handle and never submit it again; "
+            'it does not block other experiments.') in worker
+    assert ('Do not stop for final A while remaining budget and permissions still allow a feasible '
+        'stronger method, representation or fix') in guidance.ADVISORY_WORKER_FIRST['W']
+    assert 'confirm it beats your fallback without regressions' in guidance.ADVISORY_WORKER_FIRST['W']
+    assert ('Do not submit while remaining budget and permissions still allow a feasible stronger method, '
+        'representation or fix') in guidance.WORKER_DELIVERY_OWNER['W']
+    assert 'experiment call is unknown' not in guidance.BACKGROUND_SCOPE
+    assert 'Being cited by you does not make a file authorised for anything.' not in guidance.ADVISORY_WORKER_FIRST['E']
+    assess=guidance.worker_assessment(1,'',ending=None,control_outcome={})
+    assert assess.endswith('completion claims.')
+    assert 'Use the exact retained originals' not in assess and 'keep the stated limitations' not in assess
     assert sum(len(v.encode()) for v in guidance.ADVISORY_WORKER_FIRST.values())<=guidance.MAX_BYTES-200
     ret=guidance.extraction_return(2,1)
     assert 'precision' in ret and 'reported numbers and units' in ret
@@ -910,7 +896,7 @@ def test_worker_stage_rule_keeps_response_deliverables_and_scoped_direction_ques
             'For whole-package delivery readiness, use decision even with unresolved concerns',
             'scientific_result and limitations'):
         assert fact in legacy_stage
-    assert 'concrete high-leverage ambiguities and single-pass recall gaps' in guidance.WORKER_DELIVERY_OWNER['W']
+    assert 'borderline ambiguities, single-pass recall gaps' in guidance.WORKER_DELIVERY_OWNER['W']
     assert 'final A' not in guidance.WORKER_DELIVERY_OWNER['W']
     assert 'For decision or abandoning a direction' not in stage
     assert 'Before abandoning a direction' in guidance.ADVISORY_WORKER_FIRST['W']

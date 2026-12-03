@@ -558,14 +558,12 @@ def test_ordinary_worker_freezes_conditional_baseline_preservation_guidance(tmp_
     job=c.build_job(root,1,'W',[])
     instruction=job['native_role_instruction']
     assert instruction==guidance.WORKER_DELIVERY_OWNER['W']
-    assert 'complete result meeting the delivery interface and basic runtime requirements' in instruction
-    assert 'costly or risky exploration may exhaust closeout time' in instruction
-    assert 'first pass available public checks and register a complete result' in instruction
-    assert 'once through the declared interface' in instruction
-    assert 'Keep it as a fallback while evidence supports testing a materially stronger route.' in instruction
-    assert 'Reuse an already registered version; do not register incomplete work.' in instruction
-    # Baseline preservation leaves further research open while W owns its deliverable.
-    assert 'change candidate selection, implementation or a core conclusion' in instruction
+    assert 'Early on, pass available public checks and register one complete fallback' in instruction
+    assert 'meeting the delivery interface and basic runtime bounds so you can pursue bolder, higher-upside exploration without risking deliverability' in instruction
+    assert 'keep it intact rather than registering incomplete work.' in instruction
+    # Early fallback enables bolder exploration while W enforces a strict pre-submission bar.
+    assert 'verify it beats your fallback without regressions' in instruction
+    assert 'do not downgrade such open gaps into mere limitations' in instruction
     assert 'W owns the final deliverable' in instruction
     assert 'final A' not in instruction
 
@@ -578,12 +576,12 @@ def test_worker_delivery_owner_changes_only_worker_default_and_preserves_consult
     text=guidance.role_instruction(dict(role='W',worker_delivery_owner=True))
     assert text==guidance.WORKER_DELIVERY_OWNER['W']
     assert 'W owns the final deliverable' in text
-    assert 'concrete high-leverage ambiguities and single-pass recall gaps' in text
-    assert 'self-contained' in text and 'originals that reproduce key claims' in text
-    assert 'registered candidate' in text
-    assert 'If none is deliverable, report why.' in text
+    assert 'borderline ambiguities, single-pass recall gaps and full-workload runtime/reproducibility' in text
+    assert 'self-contained' in text and 'exact originals reproducing key claims' in text
+    assert 'best verified registered candidate' in text
+    assert '(or report why none is deliverable)' in text
     assert 'uncertainty and limits' in text
-    assert 'A for scoped advice' in text
+    assert 'Ask A for scoped critique/audit' in text
     assert 'final A' not in text
     assert 'final A' in guidance.role_instruction(dict(role='W'))
 
@@ -677,7 +675,9 @@ def test_worker_delivery_owner_keeps_background_review_and_exact_repair_criteria
                 assert 'When ready, use stage_intent=decision directly' in text
                 assert 'Use review only for a concrete unanswered' in text
     returned=guidance.resume_research(2,request,'Preserve retained evidence.')
-    assert 'Preserve the exact eligible pre-return candidate as the baseline' in returned
+    assert 'Preserve the exact eligible pre-return candidate as the baseline' not in returned
+    assert 'Preserve the exact eligible pre-return candidate as the baseline' in guidance.DELIVERY_RETURN_REPAIR
+    assert 'Preserve the exact eligible pre-return candidate as the baseline' in guidance.WORKER_DELIVERY_OWNER_RETURN_REPAIR
     assert 'including with stated limitations' in returned
     assert 'whose answer could change the decision' in returned
     fallback=guidance.resume_research(2,request,'Preserve retained evidence.',
@@ -700,22 +700,24 @@ def test_worker_request_renders_decision_value_comparable_targets_and_stopping_r
     wire=prompt if transport=='prompt' else prompt+'\n'+(instruction or '')
     assert 'final A' not in wire
     assert len(wire.encode())<=c.MAX_FIXED_RESPONSE_BYTES
-    for principle in ('most consequential open decision', 'cheapest feasible distinguishing test',
-            'diagnose the dominant bottleneck', 'materially different representation, algorithm or mechanism',
-            'eligible candidates under comparable conditions', 'original task metrics',
-            'beating an earlier or naive candidate selects the better candidate, not that exploration is finished',
-            'Reuse adequate evidence', 'Stop when no feasible work',
-            'materially improve an unmet or unverified primary objective',
-            'original remaining budget and permissions',
-            'method assumption, only a specific implementation, or exposes insufficient discriminating power',
-            'agreeing numerical variants or shared discrete labels',
-            'counterfactual ablation, positive/negative controls or independent conceptual checks',
-            'Keep it as a fallback while evidence supports testing a materially stronger route',
-            'concrete high-leverage ambiguities and single-pass recall gaps'):
+    for principle in ('most consequential open gap on the original primary objectives',
+            'Quantify the dominant error or runtime bottleneck early',
+            'push performance and generality as far as feasible within budget rather than settling for the first working or baseline-beating candidate',
+            'explore genuinely distinct representations, algorithms or mechanisms alongside targeted refinements',
+            'eligible candidates under comparable conditions', 'original metrics',
+            'Reuse adequate evidence',
+            'Do not submit while remaining budget and permissions still allow a feasible stronger method',
+            'do not downgrade such open gaps into mere limitations',
+            'independently stress-test your candidate within permissions on holdout/cross-split generalization, worst slices, borderline ambiguities, single-pass recall gaps and full-workload runtime/reproducibility',
+            'verify it beats your fallback without regressions',
+            'rules out the method, only an implementation, or lacks discriminating power',
+            'agreement under shared assumptions does not validate untested ones',
+            'ablation, controls or independent checks',
+            'register one complete fallback meeting the delivery interface and basic runtime bounds so you can pursue bolder, higher-upside exploration without risking deliverability; keep it intact rather than registering incomplete work'):
         assert principle in wire
-    assert 'differing predicted outcomes' in wire
-    assert 'choose with reasons and limitations' in wire
-    assert 'independent checks or variants sharing preprocessing on the same candidate version in one call' in wire
+    assert 'observations predicting different outcomes' in wire
+    assert 'cp --no-preserve=mode' in wire and 'exp note' in wire
+    assert 'independent checks or variants sharing preprocessing in one call' in wire
 
 
 def test_ordinary_worker_science_views_keep_original_objective_binding(tmp_path):
@@ -830,78 +832,42 @@ def test_h_consultation_request_renders_updated_guidance_within_bound(tmp_path,b
         for marker in h_role_markers+consult_markers:
             assert marker in prompt
     assert prompt.count(question)==1
+    assert 'no compulsory initial H stage' not in task['role_contract']
+    assert 'nothing useful' not in task['role_contract']
+    assert 'no useful alternatives' not in task['role_contract']
     wire=prompt if transport=='prompt' else prompt+'\n'+(instruction or '')
     assert len(wire.encode())<=c.MAX_FIXED_RESPONSE_BYTES
 
 
-def test_worker_consultation_division_and_builtin_worker_guidance_hashes():
-    from hashlib import sha256
-    new_stopping_clause=(
-        'Do not treat a known gap affecting an original primary objective—such as an unexamined runtime '
-        'bottleneck, a worst-slice or holdout generalization gap, or a flagged borderline ambiguity—as a '
-        'mere stated limitation while a feasible distinguishing experiment or stronger alternative within '
-        'the remaining budget could change the candidate. '
+def test_worker_consultation_division_and_builtin_worker_guidance():
+    assert not hasattr(guidance,'_PREVIOUS_WORKER_GUIDANCE')
+    h_trigger=(
+        'When local refinement stalls on a material primary gap and a genuinely different mechanism or '
+        'representation could help, use revise_h if authorized within budget'
     )
-    new_h_trigger=(
-        'When local refinement stalls while a material primary-objective gap remains and a genuinely '
-        'different mechanism or representation could distinguish or improve it, consider revise_h'
-    )
-    previous_h_trigger=(
-        'When a material objective gap remains and you cannot design a distinguishing experiment within '
-        'your current approach, consider revise_h'
-    )
-    current_clause=(
-        'within the remaining budget: give H the concrete anomaly, residual pattern, negative evidence and '
-        'constraints to request new competing mechanisms or representations outside your current family; do not '
-        "ask H to pick among or blend existing candidates; judge H's proposals against evidence in your session. "
-        'Ask A for scoped advice on candidate tradeoffs, critique or audit, or E for large extractions when '
-        'cheaper; judge their advice against evidence.\n'
-    )
-    previous_clause=(
-        'within the remaining budget. Give the concrete disagreement, negative evidence and constraints; judge '
-        "H's proposals against evidence in your session. Ask E for large extractions or "
-        'A for scoped advice when cheaper; judge their advice against evidence.\n'
-    )
-    assert new_stopping_clause in guidance.WORKER_RESEARCH_GUIDANCE
-    assert new_h_trigger in guidance.WORKER_RESEARCH_GUIDANCE
+    assert h_trigger in guidance.WORKER_RESEARCH_GUIDANCE
     for policy in (guidance.ADVISORY_WORKER_FIRST,guidance.WORKER_DELIVERY_OWNER):
         assert sum(len(value.encode()) for value in policy.values())<=guidance.MAX_BYTES
-    expected_86b47ff0={
-        guidance.ADVISORY_WORKER_FIRST['W']:'ea4bfb328b6e019b5fa4a75c6f3326a808089ba2132409825a310ac660804ea1',
-        guidance.WORKER_DELIVERY_OWNER['W']:'e273b6787c50d9a11c10e5fb5548d9c119ba3a80635d3d3db7266180ae983e21',
-    }
-    for text,expected_hash in expected_86b47ff0.items():
+    for text in (guidance.ADVISORY_WORKER_FIRST['W'],guidance.WORKER_DELIVERY_OWNER['W']):
         assert guidance.is_builtin_worker_instruction(text) is True
         for marker in (
-            new_stopping_clause,
-            new_h_trigger,
-            'method assumption, only a specific implementation, or exposes insufficient discriminating power',
-            'consider revise_h when consultation is authorized and feasible within the remaining budget',
-            'give H the concrete anomaly, residual pattern, negative evidence and constraints to request new competing mechanisms or representations outside your current family',
-            'do not ask H to pick among or blend existing candidates',
-            "judge H's proposals against evidence in your session",
-            'A for scoped advice on candidate tradeoffs, critique or audit',
+            'push performance and generality as far as feasible within budget rather than settling for the first working or baseline-beating candidate',
+            'explore genuinely distinct representations, algorithms or mechanisms alongside targeted refinements',
+            h_trigger,
+            'rules out the method, only an implementation, or lacks discriminating power',
+            'pass the concrete anomaly, residuals, negative evidence and constraints for new competing families—not candidate picking or blending—and judge proposals against evidence',
+            'Ask A for scoped critique/audit',
             'E for large extractions when cheaper',
+            "If a call's outcome is unknown, look it up through its original handle and never submit it again; it does not block other experiments.",
+            'pursue bolder, higher-upside exploration without risking deliverability',
+            'do not downgrade such open gaps into mere limitations',
+            'full-workload runtime/reproducibility',
+            'cp --no-preserve=mode',
+            'exp note',
         ):
             assert marker in text
-        prev_86b47ff0=text.replace(new_stopping_clause,'',1).replace(new_h_trigger,previous_h_trigger,1)
-        assert prev_86b47ff0!=text
-        assert prev_86b47ff0 not in (guidance.ADVISORY_WORKER_FIRST['W'],guidance.WORKER_DELIVERY_OWNER['W'])
-        assert sha256(prev_86b47ff0.encode()).hexdigest()==expected_hash
-        assert guidance.is_builtin_worker_instruction(prev_86b47ff0) is True
-        old_w=prev_86b47ff0.replace(current_clause,previous_clause,1)
-        assert old_w!=prev_86b47ff0
-        assert old_w not in (guidance.ADVISORY_WORKER_FIRST['W'],guidance.WORKER_DELIVERY_OWNER['W'])
-        assert guidance.is_builtin_worker_instruction(old_w) is True
-    assert {
-        '9a6a168ddfac8bebdc0f0f3bfe0532eb582d10d0088705fe2d778c45e0aec7b9',
-        '771452a47779750a34bf8faad1010d0e203574bd6027b55ab8d954697cf82156',
-        'ea4bfb328b6e019b5fa4a75c6f3326a808089ba2132409825a310ac660804ea1',
-        'e273b6787c50d9a11c10e5fb5548d9c119ba3a80635d3d3db7266180ae983e21',
-    }<=guidance._PREVIOUS_WORKER_GUIDANCE
-    custom='Custom worker guidance.'
-    assert sha256(custom.encode()).hexdigest() not in guidance._PREVIOUS_WORKER_GUIDANCE
-    assert guidance.is_builtin_worker_instruction(custom) is False
+    assert guidance.is_builtin_worker_instruction('Custom worker guidance.') is False
+    assert guidance.is_builtin_worker_instruction(None) is False
 
 
 def test_v3_optional_research_memory_and_shared_reflection_contract():
@@ -1248,6 +1214,9 @@ def test_codex_developer_prefix_is_identical_across_w_nodes_scopes_and_author_tu
     # Static rules and conventions are stated once, in the developer channel.
     assert instruction.count(guidance.REQUEST_CONVENTIONS)==1
     assert instruction.count(c.RESEARCH_MEMORY_RULE)==1 and instruction.count(c.MECHANISM_NAMING_RULE)==1
+    assert 'exp run --declare' not in c.MECHANISM_NAMING_RULE
+    assert 'narrower scope takes precedence' not in native.CODEX_TURN_SCOPE
+    assert 'When a turn or role_contract narrows this job, that narrower scope takes precedence.' in instruction
     for prompt in prompts:
         assert guidance.REQUEST_CONVENTIONS not in prompt and c.RESEARCH_MEMORY_RULE not in prompt
         assert PRIVATE_HOST not in prompt
@@ -1344,9 +1313,12 @@ def test_fresh_managed_worker_learns_recovery_before_any_call(query,monkeypatch)
     managed=_managed(5)
     managed['execution_interface']=dict(managed['execution_interface'],capabilities=dict(query=query))
     monkeypatch.setattr(native,'read',lambda *args,**kwargs:pytest.fail('Rendering must not acquire recovery records'))
-    prompt,_,_=native.render_scientific_request(_worker(5),{}, {},backend_name='codex',
+    prompt,instruction,_=native.render_scientific_request(_worker(5),{}, {},backend_name='codex',
         instruction_transport='developer',**managed)
-    assert ('exp query --call-id <call-id>' in prompt) is query
+    assert ('Query a pending or unknown call with `exp query --call-id <call-id>`.' in prompt) is query
+    assert 'never submit it again' not in prompt
+    assert ("If a call's outcome is unknown, look it up through its original handle and never submit it again; "
+        'it does not block other experiments.') in (instruction or '')
     assert 'exp resume --submission-ref <Snnn>' in prompt
     assert 'known submission_ref or blocking_submission_ref' in prompt and PRIVATE_HOST not in prompt
     assert '\nUnresolved calls: ' not in prompt
@@ -1464,7 +1436,8 @@ def test_terminal_wake_keeps_new_binding_and_omitted_result_recovery(context,omi
         wake_results=results,requester_job=job if context!='fresh' else None,
         requester_facts_delivered=context=='same_context',execution_binding_unchanged=context=='same_context',
         **managed)
-    assert ('exp query --call-id <call-id>' in prompt) is query
+    assert ('Query a pending or unknown call with `exp query --call-id <call-id>`.' in prompt) is query
+    assert 'never submit it again' not in prompt
     assert ('exp resume --submission-ref <Snnn>' in prompt) is resume
     # Recovery hints grant nothing and do not invent an unknown call. The
     # exact visible terminal original is consumed even with omitted results.
@@ -1569,8 +1542,10 @@ def test_final_delivery_review_probe_prompt_is_narrow_and_task_relative(backend_
     assert binding['blocking_tool']==dict(server='scid_experiment',tool='exp')
     assert binding['launcher']=='work/.task-bin/exp'
     assert 'exp run --probe --script code/check.py --candidate <exact-full-frozen-reference> [--timeout-seconds N]' in prompt
-    assert 'Write your own temporary reviewer script' in prompt
+    assert 'Write your temporary reviewer script at code/check.py within original native permissions' in prompt
     assert f'at most {delivery_review.MAX_PROBE_CALLS} accepted probes' in prompt
+    assert 'Bundle static hash/schema checks in one probe' in prompt
+    assert 'primary-objective failure modes, runtime micro-benchmarks, worst slices or post-rework regressions' in prompt
     assert 'exp query --call-id <call-id>' in prompt
     for forbidden in ('scid_experiment.shell','one non-login shell call','--register','--mechanism',
             'standalone experiment already prepared elsewhere','Use capabilities or describe',PRIVATE_HOST):

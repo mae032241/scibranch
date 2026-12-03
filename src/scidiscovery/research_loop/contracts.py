@@ -59,8 +59,7 @@ RESEARCH_MEMORY_RULE = (
     'Memos compile automatically when optional JSON research_memory is omitted/null '
     '(empty question without rows/next_step clears). Full memory: /candidate_memory in lineage.indexes.research.')
 MECHANISM_NAMING_RULE = (
-    'Declare/evolve mechanisms in one line (`exp run --declare/--revise/--merge/--resume` or `exp research-declare`); '
-    'short new names auto-prefix with mechanism_identity (ASCII letter, then letters/digits/_/-).')
+    'Short new mechanism names auto-prefix with mechanism_identity (ASCII letter, then letters/digits/_/-).')
 # Role-wide W rules, carried once by the instruction channel of every W request.
 W_STANDING_RULES = ('Standing W rules. research_memory, whenever stage_response offers it: '+RESEARCH_MEMORY_RULE
     +'\nMechanism IDs, whenever mechanism_identity is given: '+MECHANISM_NAMING_RULE
@@ -587,10 +586,7 @@ def response_instructions(job):
             'finish declines every candidate: give no recommendation and state the limits truthfully. '
             "Use resume_research when the role contract's material return criterion is met. This returns to ordinary W research. "
             'Give decision_request {decision:candidate|mechanism|compliance,question,change_criterion}; both texts nonblank. '
-            +('Before returning work, use available review time to check the highest-risk independent requirements '
-              'for the same candidate. Combine prioritized findings, feasible checks and material gaps in one request. '
-              if guidance.DELIVERY_REVIEW_COVERAGE not in contract else '')
-            +'An empty eligible set prevents only new managed execution. '
+            'An empty eligible set prevents only new managed execution. '
             +('Reserve continue_w for one bounded evidence check whose result A must assess before choosing further work. '
               'Use the same decision_request shape and existing correction scope. W may read retained evidence and use '
               'only already-frozen active mechanisms; no declarations or H/A/E.' if scoped['corrections_used']==0 else

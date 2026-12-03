@@ -618,8 +618,9 @@ def test_combined_original_criteria_survive_research_return_and_independent_reas
     prior=final_task['assessment_handoff']['reassessment']['previous_a']
     assert prior['step']==3 and prior['next_action']=='resume_research'
     assert prior['decision_request']==request
-    for principle in ('close requested criteria', 'eligible original and revised candidates',
-            'original primary objectives', 'primary metrics worsen', 'justify the tradeoff'):
+    for principle in ('close resolved criteria', 'Preserve the exact eligible pre-return candidate as the baseline',
+            'demonstrated primary-objective gain or verified fix of a material hard-requirement defect',
+            'justifying any tradeoff from evidence', 'independently verify affected primary objectives'):
         assert principle in final_task['role_contract']
     assert c.read(c.host_record(c.workspace(root,3))/'science-output.json')['decision_request']==request
 
@@ -1387,8 +1388,9 @@ def test_next_delivery_review_after_post_normal_resume_w_keeps_reassessment_and_
     assert c._load_delivery_review_phase(root,final,base=c.settings(root),sources={},members={})=='reassessment'
     without_handoff={key:value for key,value in final.items() if key!='assessment_handoff'}
     assert c._load_delivery_review_phase(root,without_handoff,base=c.settings(root),sources={},members={})=='reassessment'
-    assert 'close requested criteria' in final['role_purpose_instruction']
-    assert 'original primary objectives' in final['role_purpose_instruction']
+    assert 'close resolved criteria' in final['role_purpose_instruction']
+    assert 'affected primary objectives' in final['role_purpose_instruction']
+    assert 'Preserve the exact eligible pre-return candidate as the baseline' in final['role_purpose_instruction']
     final_task=c.read(c.workspace(root,5)/'science-task.json')
     assert final_task['role_contract']==final['role_purpose_instruction']
     assert final_task['assessment_handoff']['reassessment']['previous_a']['step']==2

@@ -39,10 +39,8 @@ WORK_REPAIR_INSTRUCTION = ('Fill the assigned gaps listed below, within the orig
     'Reuse existing results, do not rerun a call whose outcome is unknown, and keep the recorded obstacles and limitations: ')
 FRAGMENT_INSTRUCTION = 'Read work/science-resume.json, then follow stage_response.'
 NEW_CONTEXT_INSTRUCTION = 'Read work/science-resume.json first: the stopped attempt\'s frozen brief.'
-CODEX_TURN_SCOPE = ('The host turn supplies the current task, IDs, response rules and limits. '
-    'Consult science-task.json if a task rule is missing. '
-    'The current turn\'s narrower scope takes precedence: output repair fixes only the response; '
-    'author closeout uses completed originals only. Neither permits new experiments.')
+CODEX_TURN_SCOPE = ('The host turn supplies the current task, IDs, response rules and limits; '
+    'consult science-task.json if a rule is missing.')
 AUTHOR_INSTRUCTION = ('Close out the retained scientific work from completed original evidence. '
     'Report findings, missing evidence and limitations truthfully. Preserve the original native '
     'permissions and declared write scope; the closeout restrictions below remain binding.')
@@ -771,13 +769,14 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             prompt+='\nExecution: '+json.dumps(tool_binding,ensure_ascii=False,separators=(',',':'))
         execution_help=''
         if review_probe:
-            execution_help+=(' Write your own temporary reviewer script at code/check.py within the original native permissions. '
-                'Use `exp run --probe --script code/check.py --candidate <exact-full-frozen-reference> '
+            execution_help+=(' Write your temporary reviewer script at code/check.py within original native permissions '
+                'and run `exp run --probe --script code/check.py --candidate <exact-full-frozen-reference> '
                 '[--timeout-seconds N]`. Each probe runs in private container scratch with the frozen candidate '
-                f'read-only at ../candidate; at most {delivery_review.MAX_PROBE_CALLS} accepted probes, '
-                'each at most 15 seconds, return stdout/stderr only. '
-                'A probe grants no candidate registration or general experiment execution. '
-                'Recover an original call with `exp query --call-id <call-id>`; never repeat an uncertain run.')
+                f'read-only at ../candidate (at most {delivery_review.MAX_PROBE_CALLS} accepted probes, <=15s each, '
+                'stdout/stderr only; no registration or general execution). Bundle static hash/schema checks in '
+                'one probe and spend remaining probes on primary-objective failure modes, runtime micro-benchmarks, '
+                'worst slices or post-rework regressions. Recover an original call with `exp query --call-id <call-id>`; '
+                'never repeat an uncertain run.')
         if direct_shell and (not same_context or not execution_binding_unchanged):
             execution_help+=(' For shell commands containing exp run, pass the whole command directly to '
                 'scid_experiment.shell. It waits for shell exit and returns the output.')
@@ -882,7 +881,7 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
         execution_help=''
         if job['role']=='W':
             if queryable and (introduce or any(row['query']=='exp' for row in rows)):
-                execution_help+=" For this task's pending or unknown call: `exp query --call-id <call-id>`."
+                execution_help+=' Query a pending or unknown call with `exp query --call-id <call-id>`.'
             current={'current',f'{job["role"]}{job["step"]:03d}'}
             if bridge_available and (introduce or any(row.get('node') in current
                     and (row.get('submission_ref') or row.get('blocking_submission_ref')) for row in rows)):
