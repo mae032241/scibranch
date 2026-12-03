@@ -309,8 +309,10 @@ def test_prepared_readiness_then_return_and_reassessment(tmp_path,backend_name,a
     assert guidance.DELIVERY_JUDGMENT not in prompt+instruction
     assert prompt.count(guidance.DELIVERY_HIGH_LEVERAGE_GAPS)==1
     assert guidance.DELIVERY_REASSESSMENT_CONVERGENCE not in prompt+instruction
-    assert 'Return work only when a demonstrated material defect or concrete evidence gap admits a feasible check or fix' in task['role_contract']
+    assert ('Return work when a demonstrated material defect, unresolved primary-objective gap, or flagged '
+        'high-leverage ambiguity admits a feasible check or fix') in task['role_contract']
     assert 'within the original remaining budget and permissions' in task['role_contract']
+    assert 'Blocked gaps or unused budget alone do not warrant reopening.' in task['role_contract']
     assert task['role_contract']==first['role_purpose_instruction']
     # Final A whitelist: the reviewed W conclusion is the direct parent, so its
     # duplicate preview, unusable capabilities and generic graph prose are omitted.
@@ -751,32 +753,37 @@ def test_repair_criterion_advice_is_frozen_only_for_final_delivery_review(monkey
         instruction_transport=transport)
     advice=guidance.DELIVERY_REPAIR_CRITERION
     for principle in ('original requirement and exact evidence',
-            'witnesses meet the stated input preconditions',
-            'Prioritize valid known-control or hard-requirement failures',
-            'material findings and concrete evidence gaps in one decision_request',
+            'witnesses meet stated input preconditions',
+            'Prioritize valid known-control or hard-requirement failures, unresolved primary-objective gaps and high-leverage ambiguities',
+            'in one decision_request with feasible, decision-changing checks',
             'feasible, decision-changing checks',
-            'State which outcome would change the decision.',
-            'Keep limitations explicit', 'W explains dismissed or open concerns'):
+            'State what outcome would change the decision',
+            'keep limits explicit', 'W explains dismissed or open concerns'):
         assert principle in advice
     expected=scope in {'review','unknown_review','reassessment'}
     assert contract.count(advice)==expected
     if expected:
+        assert 'Verify decisive results and primary-objective failure modes where permitted.' in contract
+        assert 'Blocked gaps or unused budget alone do not warrant reopening.' in contract
         assert 'finish if none is usable' in contract
     rendered=instruction+'\n'+prompt if transport=='developer' else prompt
     assert rendered.count(advice)==expected
-    continuation=('Return work only when a demonstrated material defect or concrete evidence gap admits a feasible '
-        'check or fix that could change candidate selection, delivery or a core conclusion within the original remaining '
-        'budget and permissions. Include time for preparation, execution, reporting and independent '
-        'reassessment. ')
+    continuation=('Return work when a demonstrated material defect, unresolved primary-objective gap, or flagged '
+        'high-leverage ambiguity admits a feasible check or fix that could change selection, delivery or '
+        'a core conclusion within the original remaining budget and permissions, including preparation, '
+        'execution, reporting and independent reassessment. ')
     assert contract.count(continuation)==expected
     assert rendered.count(continuation)==expected
     assert contract.count(guidance.RELATIVE_TARGET_GUIDANCE)==expected
     if role=='A':
         assert rendered.count(guidance.RELATIVE_TARGET_GUIDANCE)==expected
-    open_gap=('An unmet or unverified target alone does not warrant return. Retain useful checks '
-        'of open primary-performance gaps and material regressions.')
+    open_gap=('Prefer returning over accepting an avoidable primary-objective loss or unexamined bottleneck; '
+        'skip non-material polish.')
     assert contract.count(open_gap)==expected
     assert rendered.count(open_gap)==expected
+    no_reopen='Blocked gaps or unused budget alone do not warrant reopening.'
+    assert contract.count(no_reopen)==expected
+    assert rendered.count(no_reopen)==expected
     if scope=='gate_closed':
         assert 'The control-plane rework gate is closed' in contract
     comparison=guidance.DELIVERY_CANDIDATE_COMPARISON
@@ -801,11 +808,15 @@ def test_repair_criterion_advice_is_frozen_only_for_final_delivery_review(monkey
     initial=guidance.DELIVERY_HIGH_LEVERAGE_GAPS
     repeat=guidance.DELIVERY_REASSESSMENT_CONVERGENCE
     assert initial.startswith('On the initial review, ')
-    assert 'missing evidence that could change the decision' in initial
-    assert 'over further confirmation of supported criteria' in initial
-    assert 'open performance gaps, bottlenecks and recall blind spots' in initial
-    assert 'Treat uncertainty no feasible check can distinguish as a stated limitation' in initial
+    assert 'missing decision-changing evidence' in initial
+    assert 'over confirming supported criteria' in initial
+    assert ('Missing hidden labels or references do not excuse flagged high-leverage ambiguities, '
+        'unexamined runtime bottlenecks, systematic slice errors or single-pass recall blind spots when '
+        'a budget-feasible check could change the outcome.') in initial
+    assert ('Focus independent checks on failure modes most likely to reverse delivery; '
+        'state unresolvable uncertainty as a limitation.') in initial
     for fact in ('close requested criteria',
+            'When the candidate changed from the pre-return baseline, independently verify the affected primary objectives and prior witnesses where permitted instead of relying on static inspection alone.',
             'conflict with an original requirement', 'outcome could change the decision'):
         assert fact in repeat
     # Only an original source at step 1 proves there could not have been a prior A.

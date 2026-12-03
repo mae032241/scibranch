@@ -65,12 +65,17 @@ WORKER_RESEARCH_GUIDANCE = (
     'exploration is finished. Reuse adequate evidence. Stop when no feasible work within the original '
     'remaining budget and permissions is likely to materially improve an unmet or unverified primary '
     'objective, resolve a material evidence gap, or change candidate selection, implementation or a core '
-    'conclusion. State unmet objectives, unknowns and limitations when retaining the best supported result.\n'
+    'conclusion. Do not treat a known gap affecting an original primary objective—such as an unexamined runtime '
+    'bottleneck, a worst-slice or holdout generalization gap, or a flagged borderline ambiguity—as a '
+    'mere stated limitation while a feasible distinguishing experiment or stronger alternative within '
+    'the remaining budget could change the candidate. '
+    'State unmet objectives, unknowns and limitations when retaining the best supported result.\n'
     + RELATIVE_TARGET_GUIDANCE + '\n'
     'Before abandoning a direction, judge whether negative evidence rules out the method assumption, only a '
     'specific implementation, or exposes insufficient discriminating power in the evaluation sample, and '
-    'state what remains unknown. When a material objective gap remains and you cannot design a distinguishing '
-    'experiment within your current approach, consider revise_h when consultation is authorized and feasible '
+    'state what remains unknown. When local refinement stalls while a material primary-objective gap remains '
+    'and a genuinely different mechanism or representation could distinguish or improve it, consider revise_h '
+    'when consultation is authorized and feasible '
     'within the remaining budget: give H the concrete anomaly, residual pattern, negative evidence and '
     'constraints to request new competing mechanisms or representations outside your current family; do not '
     'ask H to pick among or blend existing candidates; judge H\'s proposals against evidence in your session. '
@@ -145,13 +150,15 @@ DEFAULT = ADVISORY_WORKER_FIRST
 WORKER_DELIVERY_OWNER = dict(ADVISORY_WORKER_FIRST, W=(
     WORKER_DELIVERY_OWNER_BACKGROUND+'\n\n'+WORKER_RESEARCH_GUIDANCE+WORKER_DELIVERY_OWNER_HANDOFF))
 
-# Exact stock W literals frozen by preceding Protocol 34 defaults (6699a02e, 212d3d6b).
+# Exact stock W literals frozen by preceding Protocol 34 defaults (6699a02e, 212d3d6b, 86b47ff0).
 # Recognize them on explicit ownership changes without replacing authored guidance.
 _PREVIOUS_WORKER_GUIDANCE = frozenset({
     '9a6a168ddfac8bebdc0f0f3bfe0532eb582d10d0088705fe2d778c45e0aec7b9',
     '771452a47779750a34bf8faad1010d0e203574bd6027b55ab8d954697cf82156',
     '6747d6fb016a090703016bcb4e682fa6e02ed3add3d4c42ab96f49c593a94c8b',
     '8f06a39a8b14f7e09679e74c7e068979e7892759b4d3456bbc8502ab951bb6dc',
+    'ea4bfb328b6e019b5fa4a75c6f3326a808089ba2132409825a310ac660804ea1',
+    'e273b6787c50d9a11c10e5fb5548d9c119ba3a80635d3d3db7266180ae983e21',
 })
 
 
@@ -216,23 +223,27 @@ DELIVERY_REVIEW_COVERAGE = (
 
 
 DELIVERY_REPAIR_CRITERION = (
-    'Tie concerns to an original requirement and exact evidence. Verify witnesses meet the stated input '
-    'preconditions. Prioritize valid known-control or hard-requirement failures. Combine material findings '
-    'and concrete evidence gaps in one decision_request with feasible, decision-changing checks. '
-    'State which outcome would change the decision. Keep limitations explicit. W explains dismissed or open concerns. ')
+    'Tie concerns to an original requirement and exact evidence. Verify witnesses meet stated input '
+    'preconditions. Prioritize valid known-control or hard-requirement failures, unresolved '
+    'primary-objective gaps and high-leverage ambiguities in one decision_request with feasible, '
+    'decision-changing checks. State what outcome would change the decision; keep limits explicit. '
+    'W explains dismissed or open concerns. ')
 
 
 DELIVERY_HIGH_LEVERAGE_GAPS = (
-    'On the initial review, prioritize missing evidence that could change the decision over further '
-    'confirmation of supported criteria. Check concrete open performance gaps, bottlenecks and recall '
-    'blind spots when feasible and decision-changing. Treat uncertainty no feasible check can distinguish '
-    'as a stated limitation. ')
+    'On the initial review, prioritize missing decision-changing evidence over confirming supported '
+    'criteria. Missing hidden labels or references do not excuse flagged high-leverage ambiguities, '
+    'unexamined runtime bottlenecks, systematic slice errors or single-pass recall blind spots when '
+    'a budget-feasible check could change the outcome. Focus independent checks on failure modes most '
+    'likely to reverse delivery; state unresolvable uncertainty as a limitation. ')
 
 
 DELIVERY_REASSESSMENT_CONVERGENCE = (
-    'On reassessment, close requested criteria that the evidence resolves. Reopen a concern only with a '
-    'demonstrated failure or concrete evidence of a material '
-    'conflict with an original requirement, and an actionable check whose outcome could change the decision. ')
+    'On reassessment, close requested criteria that the evidence resolves. When the candidate changed '
+    'from the pre-return baseline, independently verify the affected primary objectives and prior '
+    'witnesses where permitted instead of relying on static inspection alone. Reopen a concern only '
+    'with a demonstrated failure or concrete evidence of a material conflict with an original '
+    'requirement, and an actionable check whose outcome could change the decision. ')
 
 
 DELIVERY_REVIEW_CURRENT_EVIDENCE = (
@@ -342,17 +353,18 @@ def role_contract(job, *, review_phase=None):
         else:
             phase=DELIVERY_REVIEW_CURRENT_EVIDENCE
         return ('Assess claims against original criteria. Selection evidence is conditional; independent '
-            'confirmation needs unused evidence. Verify decisive retained results where permitted. '
+            'confirmation needs unused evidence. Verify decisive results and primary-objective failure modes '
+            'where permitted. '
             +DELIVERY_CANDIDATE_COMPARISON+RELATIVE_TARGET_GUIDANCE+DELIVERY_REVIEW_COVERAGE+
             DELIVERY_REPAIR_CRITERION+
-            'Return work only when a demonstrated material defect or concrete evidence gap admits a feasible '
-            'check or fix that could change candidate selection, delivery or a core conclusion within the original remaining '
-            'budget and permissions. Include time for preparation, execution, reporting and independent '
-            'reassessment. An unmet or unverified target alone does not warrant return. Retain useful checks '
-            'of open primary-performance gaps and material regressions. Skip non-material polish. '
+            'Return work when a demonstrated material defect, unresolved primary-objective gap, or flagged '
+            'high-leverage ambiguity admits a feasible check or fix that could change selection, delivery or '
+            'a core conclusion within the original remaining budget and permissions, including preparation, '
+            'execution, reporting and independent reassessment. Prefer returning over accepting an avoidable '
+            'primary-objective loss or unexamined bottleneck; skip non-material polish. '
             +phase+
             'Blocked gaps or unused budget alone do not warrant reopening. Avoid unchanged repeats. '
-            'On stopping, deliver the best usable retained candidate under original conditions with limitations, '
+            'On stopping, deliver the best usable retained candidate under original conditions with limits, '
             'or finish if none is usable; for each material gap, state what checks show or miss and why '
             'no feasible work remains.')
     if scope=='delivery_correction':

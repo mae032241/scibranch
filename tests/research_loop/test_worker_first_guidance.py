@@ -836,6 +836,20 @@ def test_h_consultation_request_renders_updated_guidance_within_bound(tmp_path,b
 
 def test_worker_consultation_division_and_builtin_worker_guidance_hashes():
     from hashlib import sha256
+    new_stopping_clause=(
+        'Do not treat a known gap affecting an original primary objective—such as an unexamined runtime '
+        'bottleneck, a worst-slice or holdout generalization gap, or a flagged borderline ambiguity—as a '
+        'mere stated limitation while a feasible distinguishing experiment or stronger alternative within '
+        'the remaining budget could change the candidate. '
+    )
+    new_h_trigger=(
+        'When local refinement stalls while a material primary-objective gap remains and a genuinely '
+        'different mechanism or representation could distinguish or improve it, consider revise_h'
+    )
+    previous_h_trigger=(
+        'When a material objective gap remains and you cannot design a distinguishing experiment within '
+        'your current approach, consider revise_h'
+    )
     current_clause=(
         'within the remaining budget: give H the concrete anomaly, residual pattern, negative evidence and '
         'constraints to request new competing mechanisms or representations outside your current family; do not '
@@ -848,9 +862,19 @@ def test_worker_consultation_division_and_builtin_worker_guidance_hashes():
         "H's proposals against evidence in your session. Ask E for large extractions or "
         'A for scoped advice when cheaper; judge their advice against evidence.\n'
     )
-    for text in (guidance.ADVISORY_WORKER_FIRST['W'],guidance.WORKER_DELIVERY_OWNER['W']):
+    assert new_stopping_clause in guidance.WORKER_RESEARCH_GUIDANCE
+    assert new_h_trigger in guidance.WORKER_RESEARCH_GUIDANCE
+    for policy in (guidance.ADVISORY_WORKER_FIRST,guidance.WORKER_DELIVERY_OWNER):
+        assert sum(len(value.encode()) for value in policy.values())<=guidance.MAX_BYTES
+    expected_86b47ff0={
+        guidance.ADVISORY_WORKER_FIRST['W']:'ea4bfb328b6e019b5fa4a75c6f3326a808089ba2132409825a310ac660804ea1',
+        guidance.WORKER_DELIVERY_OWNER['W']:'e273b6787c50d9a11c10e5fb5548d9c119ba3a80635d3d3db7266180ae983e21',
+    }
+    for text,expected_hash in expected_86b47ff0.items():
         assert guidance.is_builtin_worker_instruction(text) is True
         for marker in (
+            new_stopping_clause,
+            new_h_trigger,
             'method assumption, only a specific implementation, or exposes insufficient discriminating power',
             'consider revise_h when consultation is authorized and feasible within the remaining budget',
             'give H the concrete anomaly, residual pattern, negative evidence and constraints to request new competing mechanisms or representations outside your current family',
@@ -860,13 +884,20 @@ def test_worker_consultation_division_and_builtin_worker_guidance_hashes():
             'E for large extractions when cheaper',
         ):
             assert marker in text
-        old_w=text.replace(current_clause,previous_clause,1)
-        assert old_w!=text
+        prev_86b47ff0=text.replace(new_stopping_clause,'',1).replace(new_h_trigger,previous_h_trigger,1)
+        assert prev_86b47ff0!=text
+        assert prev_86b47ff0 not in (guidance.ADVISORY_WORKER_FIRST['W'],guidance.WORKER_DELIVERY_OWNER['W'])
+        assert sha256(prev_86b47ff0.encode()).hexdigest()==expected_hash
+        assert guidance.is_builtin_worker_instruction(prev_86b47ff0) is True
+        old_w=prev_86b47ff0.replace(current_clause,previous_clause,1)
+        assert old_w!=prev_86b47ff0
         assert old_w not in (guidance.ADVISORY_WORKER_FIRST['W'],guidance.WORKER_DELIVERY_OWNER['W'])
         assert guidance.is_builtin_worker_instruction(old_w) is True
     assert {
         '9a6a168ddfac8bebdc0f0f3bfe0532eb582d10d0088705fe2d778c45e0aec7b9',
         '771452a47779750a34bf8faad1010d0e203574bd6027b55ab8d954697cf82156',
+        'ea4bfb328b6e019b5fa4a75c6f3326a808089ba2132409825a310ac660804ea1',
+        'e273b6787c50d9a11c10e5fb5548d9c119ba3a80635d3d3db7266180ae983e21',
     }<=guidance._PREVIOUS_WORKER_GUIDANCE
     custom='Custom worker guidance.'
     assert sha256(custom.encode()).hexdigest() not in guidance._PREVIOUS_WORKER_GUIDANCE
