@@ -76,11 +76,16 @@ def test_pi_resumed_turn_keeps_role_rules_and_schema_for_in_turn_compaction(tmp_
     backend.validate_resume_session(session, work, home)
     backend.bind_attempt(home, work, session)
     backend.launch(PROFILE, work, None, None, '')
-    job = dict(role=role, step=1, native_role_instruction='Original role instruction',
+    job = dict(role=role, step=2 if role == 'A' else 1, research_strategy_version=3,
+        advisory_scope_version=1, native_role_instruction='Original role instruction',
         role_purpose_instruction='Original response rule')
+    if role == 'A':
+        job['evidence_return'] = delivery_review.make('delivery_review', 1, 0)
+    task = dict(c.response_instructions(job))
     intent = dict(context_mode='same_context', continuation_kind='reentry', session=session)
-    prompt, _, schema = native.render_scientific_request(job, {}, intent,
+    prompt, _, schema = native.render_scientific_request(job, task, intent,
         backend_name='pi', instruction_transport='prompt',
+        requester_job=job if role == 'W' else None,
         resume_session_accepted=True, execution_binding_unchanged=True,
         response_rules_delivered=True)
     wire = backend.request(prompt, profile=PROFILE, work=work, schema=None, response_schema=schema).decode()
@@ -97,6 +102,8 @@ def test_pi_resumed_turn_keeps_role_rules_and_schema_for_in_turn_compaction(tmp_
     if role == 'W':
         assert c.W_STANDING_RULES in visible_text
     assert 'Original response rule' in visible_text
+    if role == 'A':
+        assert task['delivery_selection'] in visible_text
     assert 'Current required final response JSON Schema:' in visible_text
     assert json.dumps(schema, ensure_ascii=False, separators=(',', ':')) in visible_text
 

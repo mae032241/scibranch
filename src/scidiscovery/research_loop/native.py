@@ -631,6 +631,9 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             # once in the instruction layer, including frozen-task append rules.
             replacements=rules
             additions={}
+        elif same_context and not author and backend_name=='pi' and instruction_transport=='prompt':
+            # Pi puts rules in user messages that compaction can evict during resume.
+            replacements=dict(rules);additions={}
         elif prior is not None:
             # Compare independent static rules; ID navigation and the mechanism
             # namespace may change without repeating the role's standing menu.
