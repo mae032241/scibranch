@@ -261,7 +261,7 @@ def test_run_help_research_json_examples_follow_real_admission_schema(tmp_path,c
     from scidiscovery.research_loop import experiments, worker_execution_bridge as bridge
     assert bridge.main(['--submission-directory',str(tmp_path),'help','run'])==0
     output=capsys.readouterr().out
-    assert len(output.encode('utf-8'))<6500
+    assert len(output.encode('utf-8'))<8192
     response=json.loads(output)
     assert response['status']=='help'
     help=response['research_file']

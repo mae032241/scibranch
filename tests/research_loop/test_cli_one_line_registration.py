@@ -1111,7 +1111,7 @@ def test_non_authority_local_w_registration_without_experiment_dir_rejects_befor
     monkeypatch.setattr(experiment_client, '_observe_input_reference', lambda cfg, path, *, facts: e.proof(path))
     monkeypatch.setattr(experiment_client, '_observe_payload_path', lambda cfg, path, *, facts: Path(path).absolute())
     monkeypatch.setattr(experiment_client, '_observe_code_selection',
-        lambda cfg, logical, *, resolved, experiment_directory, facts: dict(
+        lambda cfg, logical, *, resolved, experiment_directory, code_directory=None, debug_probe=False, facts: dict(
             selection='directory', code_root=work / 'code', entry='train.py'))
     monkeypatch.setattr(shared_input_views, 'dynamic_root', lambda *args, **kwargs: None)
     monkeypatch.setattr(e, '_require_new_execution', lambda *args, **kwargs: None)

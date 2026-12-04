@@ -57,8 +57,11 @@ class DockerExecution:
     result_protocol = e.LOCAL_RESULT_PROTOCOL
     supports_execution_timeout = True
     supports_debug_probe = True
-    supports_extract_probe = True
     prepare_has_external_effects = False
+
+    @property
+    def supports_extract_probe(self):
+        return self.config.get("runner_mode", "python") == "python"
 
     @property
     def supports_review_probe(self):
@@ -101,6 +104,8 @@ class DockerExecution:
         if type(extract_probe) is not bool or (extract_probe
                 and (debug_probe is not True or review_probe_candidate is not None)):
             raise ValueError("Extraction requires a diagnostic probe without a review candidate")
+        if extract_probe and not self.supports_extract_probe:
+            raise ValueError("Extraction probe requires the protected Python runner")
         if e.proof(payload.local_path)["size_bytes"] != payload.size_bytes:
             raise e.IntegrityError("Prepared code export changed")
         return payload
@@ -152,7 +157,7 @@ class DockerExecution:
                 or accepted.get("debug_probe") is True and isinstance(scope, dict) and scope.get("role") == "E"):
             if (accepted.get("extract_probe") is not True or accepted.get("debug_probe") is not True
                     or not isinstance(scope, dict) or scope.get("role") != "E"
-                    or review or not self.supports_extract_probe):
+                    or review):
                 raise e.IntegrityError("Original extraction probe execution binding changed")
         if review or accepted.get("debug_probe") is True and isinstance(scope, dict) and scope.get("role") == "A":
             if (not review or accepted.get("debug_probe") is not True

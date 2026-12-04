@@ -305,6 +305,8 @@ class DockerBackend:
             raise ValueError("extraction probe must be boolean")
         if extract_probe and review_probe_candidate is not None:
             raise ValueError("extraction and review probes are mutually exclusive")
+        if extract_probe and self.runner_mode != "python":
+            raise ValueError("extraction probe requires the protected Python runner")
         if review_probe_candidate is not None:
             validate_review_probe_candidate(review_probe_candidate, host=True)
             if self.runner_mode != "python" or not scoped_selection:
@@ -363,8 +365,6 @@ class DockerBackend:
             settings = "\n".join(key + "=" + shlex.quote(value) for key, value in values.items())
             if scoped_selection:
                 settings += "\nscoped_selection=true"
-            if extract_probe:
-                settings += "\nextract_probe=true"
             native_deadline = request.get("execution_deadline")
             if native_deadline is not None:
                 # /proc/uptime has the BOOTTIME basis. Retain the historical

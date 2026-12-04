@@ -40,7 +40,6 @@ operation=$1
 root=$2
 control=$root/control
 [[ -f "$control/request.sh" ]] || exit 3
-extract_probe=false
 source "$control/request.sh"
 log_truncated=false
 
@@ -80,9 +79,6 @@ acquire_execution_slot() {
   [[ ! -e "$lock" || -f "$lock" ]] || return 3
   exec 9>>"$lock" || return 3
   [[ -f "$lock" && ! -L "$lock" ]] || return 3
-  if [[ ${extract_probe-false} == true ]]; then
-    exec 9<"$lock" || return 3
-  fi
   while true; do
     [[ -f "$control/cancel" ]] && return 1
     (( $(execution_centiseconds) >= clock_deadline )) && return 2
@@ -130,6 +126,7 @@ case "$operation" in
     fi
     status ;;
   launch)
+    [[ ${extract_probe-false} != true ]] || exit 5
     if [[ -n ${execution_boot_id-} ]]; then
       read -r native_boot < /proc/sys/kernel/random/boot_id
       if [[ "$native_boot" != "$execution_boot_id" ]]; then
@@ -147,6 +144,7 @@ case "$operation" in
     done
     status ;;
   supervise)
+    [[ ${extract_probe-false} != true ]] || exit 5
     if [[ -n ${execution_boot_id-} ]]; then
       read -r native_boot < /proc/sys/kernel/random/boot_id
       if [[ "$native_boot" != "$execution_boot_id" ]]; then

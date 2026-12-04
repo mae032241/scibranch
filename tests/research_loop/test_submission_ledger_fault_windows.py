@@ -2568,7 +2568,7 @@ def test_fw6_local_uncertain_or_damaged_publication_keeps_original_without_new_l
         )
     try:
         if obstacle == 'published-malformed-accepted':
-            with pytest.raises(e.IntegrityError, match='acceptance receipt is unreadable'):
+            with pytest.raises(e.IntegrityError, match='Accepted execution binding is malformed'):
                 observe()
         else:
             code, result, state, _ = observe()
