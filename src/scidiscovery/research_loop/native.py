@@ -563,8 +563,8 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
         managed_launcher=None, managed_tool=None, retained_instruction=None,
         requester_job=None, delivered_guidance=None, execution_binding_unchanged=False,
         requester_facts_delivered=None, response_rules_delivered=False, response_delivery=None,
-        allow_early_receipt=False, retained_pi_response=None):
-    """Render the scientific prompt, role instruction and current response schema.
+        allow_early_receipt=False):
+    """Pure rendering of the complete request; no later response-format appends.
 
     Static conventions and rules fixed for the whole native thread go to the
     instruction channel once; the user turn carries only task facts and changes.
@@ -610,7 +610,6 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
     from .guidance import role_instruction
     instruction=job['native_role_instruction'] if 'native_role_instruction' in job else role_instruction(job)
     codex_thread=backend_name=='codex' and instruction_transport=='developer'
-    pi_prompt=backend_name=='pi' and instruction_transport=='prompt'
     author_base=False
     if author:
         if 'stage_intent' in schema['properties']:
@@ -626,30 +625,12 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             'A pass grants no execution permission; reading is not blinded or isolated.')
     else:
         rules={} if author else c.response_instructions(job)
-        retained=bool(codex_thread and same_context and not continuation
-            and author and retained_instruction==AUTHOR_THREAD_INSTRUCTION)
-        # Keep the role-wide memory rule stable even when W changes node or scope.
-        w_standing=job['role']=='W' and not author_base and not retained
-        pi_binding=None
-        if pi_prompt and not author:
-            from . import turn_input
-            base=instruction+'\n'+REQUEST_CONVENTIONS+('\n'+c.W_STANDING_RULES if w_standing else '')
-            pi_binding=dict(instruction=turn_input.digest([job['role'],base]),schema=turn_input.digest(schema))
-            previous=retained_pi_response or {}
-            base_retained=same_context and previous.get('instruction')==pi_binding['instruction']
-            schema_retained=(base_retained and previous.get('schema')==pi_binding['schema']
-                and not repairs and not final_return)
-            rules_digest=turn_input.digest(rules)
-            rules_retained=schema_retained and previous.get('rules')==rules_digest
         additions={};replacements={}
         if brief is not None:
             # The brief excludes response rules; deliver their current version
             # once in the instruction layer, including frozen-task append rules.
             replacements=rules
             additions={}
-        elif pi_binding is not None and same_context:
-            # Reissue changed rules and any rules delivered only in the task file.
-            replacements={} if rules_retained else rules
         elif prior is not None:
             # Compare independent static rules; ID navigation and the mechanism
             # namespace may change without repeating the role's standing menu.
@@ -675,11 +656,16 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
             return text
         full_rules_rendered=not additions and replacements==rules
         menu=backends.renderer(backend_name).response_guidance(schema)
+        retained=bool(codex_thread and same_context and not continuation
+            and author and retained_instruction==AUTHOR_THREAD_INSTRUCTION)
         # Rules fixed for this whole thread go to the developer text: all rules
         # of a non-W task (its thread never changes task), and only the
         # role-wide memory rule of W, whose thread may change node or scope.
         thread_rules=codex_thread and not retained and not author
         moved=thread_rules and job['role']!='W'
+        # W_STANDING_RULES is identical for every W task, so a thread that
+        # changes node or scope keeps one developer prefix.
+        w_standing=job['role']=='W' and not author_base and not retained
         if w_standing:
             def strip(value):
                 return value.replace(c.RESEARCH_MEMORY_RULE+'\n','') if isinstance(value,str) else value
@@ -702,14 +688,6 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
                     or (not same_schema and (format_rule or continuation))):
                 format_rule+=menu
                 menu_rendered=True
-        elif pi_binding is not None:
-            instruction='' if base_retained else base
-            if format_rule:instruction+=('\n' if instruction else '')+format_rule
-            if not schema_retained:instruction+=menu
-            if response_delivery is not None:
-                if rules_retained or full_rules_rendered:pi_binding['rules']=rules_digest
-                response_delivery['request_pi_response_binding']=pi_binding
-                response_delivery['pi_schema_retained']=schema_retained
         else:
             instruction+=('\n'+REQUEST_CONVENTIONS+('\n'+c.W_STANDING_RULES if w_standing else '')
                 +('\n'+format_rule if format_rule else '')+menu)
@@ -1471,12 +1449,9 @@ def run_native(root: Path, step: int, attempt=0):
     instruction_source=None
     retained_instruction=None
     retained_argv=None
-    pi_prompt=backend.name=='pi' and backend.instruction_transport=='prompt'
     retained_launch=(_latest_started_thread_launch(root,step,attempt,resume_session,
         prior_record=prior_record,prior_outcome=prior_outcome)
-        if resume_session is not None and (backend.name=='codex' or pi_prompt) and attempt else None)
-    retained_pi_response=(backend.retained_response_binding(resume_session,retained_launch[2])
-        if pi_prompt and retained_launch is not None and not is_author else None)
+        if resume_session is not None and backend.name=='codex' and attempt else None)
     if (resume_session is not None and backend.name=='codex' and backend.instruction_transport=='developer'
             and retained_launch is not None and retained_launch[2].get('native_backend')=='codex'):
         # New ordinary launches reconstruct their stable role from the frozen
@@ -1614,8 +1589,7 @@ def run_native(root: Path, step: int, attempt=0):
             if requester_job.get('step')!=binding['requester_step'] or requester_job.get('role')!='W':
                 raise ValueError('Delivered requester task changed its qualified binding')
             requester_outcome=read(_contracts.regular(Path(binding['requester_native']['path']).parent/'native-outcome.json'))
-        elif (retained_launch is not None and (not pi_prompt or retained_pi_response is not None)
-                and retained_launch[2].get('native_started') is True
+        elif (retained_launch is not None and retained_launch[2].get('native_started') is True
                 and (retained_launch[2].get('native_activity_observed') is True
                     or retained_launch[2].get('terminal_observed') is True)
                 and (retained_launch[2].get('technical_diagnostic') or {}).get('original_call_state')!='not_submitted'):
@@ -1652,7 +1626,6 @@ def run_native(root: Path, step: int, attempt=0):
         allow_early_receipt=allow_early_receipt,
         execution_binding_unchanged=execution_binding_unchanged,
         response_rules_delivered=response_rules_delivered,response_delivery=response_delivery,
-        retained_pi_response=retained_pi_response,
         requester_facts_delivered=(requester_outcome is not None
             and isinstance(requester_outcome.get('request_execution_binding_sha256'),str)
             and requester_outcome.get('thread_id')==(resume_session or {}).get('thread_id')
@@ -1660,9 +1633,6 @@ def run_native(root: Path, step: int, attempt=0):
             and (requester_outcome.get('technical_diagnostic') or {}).get('original_call_state')!='not_submitted'
             and (requester_outcome.get('native_activity_observed') is True
                 or requester_outcome.get('terminal_observed') is True)))
-    request_options={}
-    if response_delivery.pop('pi_schema_retained',False):
-        request_options['response_schema_retained']=True
     home = execution.home(root, step, attempt)
     home.mkdir(parents=True, exist_ok=True)
     backend.bind_attempt(home,work,resume_session)
@@ -1922,8 +1892,7 @@ def run_native(root: Path, step: int, attempt=0):
                 progress_observation = _NativeProgress(time.monotonic())
             process_id = runtime.process_identity(process.pid, execution.identity(root, step, attempt))
             write(record / "native-process.json", process_id)
-            request = memoryview(backend.request(prompt, profile=profile, work=work, schema=schema_path,
-                formal_review=bool(job.get('formal_review')),response_schema=response_schema,**request_options))
+            request = memoryview(backend.request(prompt, profile=profile, work=work, schema=schema_path,formal_review=bool(job.get('formal_review')),response_schema=response_schema))
             # Startup events can fill stdout before the launcher consumes its
             # request. Keep both directions in the same interruptible loop so
             # the existing finite clocks still run while stdin is backpressured.
@@ -2336,10 +2305,6 @@ def run_native(root: Path, step: int, attempt=0):
         outcome['request_execution_binding_sha256']=request_execution_binding_sha256
         if (outcome.get('native_started') is True
                 and (outcome.get('technical_diagnostic') or {}).get('original_call_state')!='not_submitted'):
-            pi_binding=response_delivery.pop('request_pi_response_binding',None)
-            if pi_binding is not None:
-                receipt=backend.response_binding_receipt(pi_binding)
-                if receipt is not None:outcome['request_pi_response_binding']=receipt
             outcome.update(response_delivery)
     if error is not None:
         write(record / 'native-outcome.json', outcome)

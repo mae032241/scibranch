@@ -873,7 +873,6 @@ class Pi(Backend):
         self.settings = settings; self.launcher = list(settings['native_launcher_argv'])
         self.engine = PiEvents(); self._binding = None; self._profile = None; self._meter = None
         self._args = None; self._session = self._resume_original = None
-        self._retained_response = None
         self._observation_proof = None
         self._observer_staged = False
         self._observer_source = self._launch_evidence = self._controlled_exit = None
@@ -1127,70 +1126,17 @@ class Pi(Backend):
             raise ValueError('Pi resume differs from its exact owner-bound attempt')
         self._args = [*args[:3], '--resume-proof', json.dumps(session, ensure_ascii=True, separators=(',', ':')), *args[3:]]
         return list(self._args), None
-    def request(self, prompt, *, profile, work, schema, formal_review=False, response_schema=None,
-            response_schema_retained=False):
+    def request(self, prompt, *, profile, work, schema, formal_review=False, response_schema=None):
         if (dict(self._profile or {}) != {k: profile.get(k) for k in ('model', 'reasoning_effort', 'service_tier')}
                 or self._binding is None or self._binding['workspace'] != str(work)):
             raise ValueError('Pi original request profile or workspace changed')
         if not isinstance(response_schema, dict): raise ValueError('Pi requires the owner-provided current response schema')
-        retained = False
-        if response_schema_retained and self._session is not None and self._retained_response is not None and not formal_review:
-            from . import turn_input
-            retained = self._retained_response['schema'] == turn_input.digest(response_schema)
-        request = prompt + '\n' + JSON_RESPONSE_INSTRUCTION
-        if not retained:
-            request += ('\nCurrent required final response JSON Schema:\n'
-                + json.dumps(response_schema, ensure_ascii=False, separators=(',', ':')))
-        request = (request + '\n').encode('utf-8')
+        request = (prompt + '\n' + JSON_RESPONSE_INSTRUCTION + '\nCurrent required final response JSON Schema:\n'
+            + json.dumps(response_schema, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8')
         if self._meter is not None and self._meter.observation is not None:
             import hashlib
             self._meter.observation.prompt_hash = hashlib.sha256(request).hexdigest()
         return request
-    def response_binding_receipt(self, binding):
-        """Attest the exact submitted user message in the stopped session."""
-        meter = self._meter
-        if (meter is None or not meter.finished or meter.verified_offset != meter.offset
-                or meter.runtime_history_gap or meter.observation is None):
-            return None
-        observer = meter.observation
-        if observer.window_fault in {'context_cursor_changed', 'context_native_history_changed'}:
-            return None
-        previous = None
-        found = False
-        for entry_id, row in observer.entries.items():
-            if (previous is None and self._session is not None and row['parent'] is None
-                    or previous is not None and row['parent'] != previous
-                    or row['type'] in {'compaction', 'branch_summary', 'context_edit', 'custom', 'custom_message'}
-                    or row.get('role') in {'compactionSummary', 'branchSummary', 'custom'}):
-                return None
-            previous = entry_id
-            found |= (row.get('role') == 'user' and observer.prompt_hash is not None
-                and row.get('prompt_hash') == observer.prompt_hash)
-        if not found:return None
-        try:
-            info = meter.path.lstat()
-        except OSError:
-            return None
-        if ((info.st_dev, info.st_ino) != meter.identity or info.st_size != meter.offset
-                or info.st_mtime_ns != meter.mtime):
-            return None
-        return dict(binding, session_ctime_ns=info.st_ctime_ns)
-    def retained_response_binding(self, session, outcome):
-        """Use the acquired session cursor without reading historical context."""
-        original = self._resume_original
-        receipt = outcome.get('request_pi_response_binding')
-        self._retained_response = None
-        if (original is None or original['session'] != session or original['history_changed']
-                or outcome.get('native_backend') != 'pi' or outcome.get('thread_id') != session['thread_id']
-                or outcome.get('native_started') is not True
-                or not (outcome.get('native_activity_observed') is True or outcome.get('terminal_observed') is True)
-                or (outcome.get('technical_diagnostic') or {}).get('original_call_state') == 'not_submitted'
-                or (outcome.get('native_identity') or {}).get('session') != session
-                or not isinstance(receipt, dict) or receipt.get('session_ctime_ns') != original['info'].st_ctime_ns
-                or not _hash(receipt.get('instruction')) or not _hash(receipt.get('schema'))):
-            return None
-        self._retained_response = dict(receipt)
-        return dict(receipt)
     def transport_args(self, args): return list(args)
     def for_job(self, job):
         self._job = job
@@ -1352,7 +1298,6 @@ class Pi(Backend):
         from .pi_sessions import load_resume_original
         # This is the operation owner's explicit acquisition boundary. Binding,
         # argv construction and metering consume these facts without reloading.
-        self._retained_response = None
         mode = validate_configuration(self.settings.get('native_options')).get('resource_mode', 'closed')
         self._resume_original = load_resume_original(session, workspace, home, resource_mode=mode)
         return session
@@ -1446,7 +1391,7 @@ class Pi(Backend):
     @staticmethod
     def response_guidance(schema): return ''
     @staticmethod
-    def compose_instructions(prompt, instruction, transport): return instruction + '\n' + prompt if instruction else prompt
+    def compose_instructions(prompt, instruction, transport): return instruction + '\n' + prompt
     def terminal_message(self, event): return None
     def terminal_binding(self, event): return None
     @staticmethod
