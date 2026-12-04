@@ -72,7 +72,7 @@ W's own request: {{instruction}}
 
 ## worker_assessment
 
-W asked for an assessment in {{source}}.{{request_clause}} Assess the core scientific direction, the evidence that would change a decision, and the delivery or completion claims.
+W asked for an assessment in {{source}}.{{request_clause}} Follow the task's role_contract to assess the evidence that would change a decision within the active review scope.
 
 ## worker_assessment_ending
 
@@ -148,7 +148,7 @@ Continue your original work from inputs/parents/{{requester_step}}/conclusion.js
 
 ## correction_reconsideration
 
-Control requires H to reconsider {{reason}} after the sealed assessment at step {{step}}. Give your own scientific response; the earlier assessment itself is unchanged.
+Control requires reconsidering {{reason}} after the sealed assessment at step {{step}}. Give your own scientific response; the earlier assessment itself is unchanged.
 
 ## decision_clarification
 
