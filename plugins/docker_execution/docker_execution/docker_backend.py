@@ -305,12 +305,10 @@ class DockerBackend:
             raise ValueError("extraction probe must be boolean")
         if extract_probe and review_probe_candidate is not None:
             raise ValueError("extraction and review probes are mutually exclusive")
-        if extract_probe and self.runner_mode != "python":
-            raise ValueError("extraction probe requires the protected Python runner")
         if review_probe_candidate is not None:
             validate_review_probe_candidate(review_probe_candidate, host=True)
-            if self.runner_mode != "python" or not scoped_selection:
-                raise ValueError("review probe requires the protected Python runner and exclusive slot")
+            if not scoped_selection:
+                raise ValueError("review probe requires an exclusive slot")
         if execution_deadline is not None and (not isinstance(execution_deadline, dict)
                 or set(execution_deadline) != {"boot_id", "at_boottime"}
                 or not isinstance(execution_deadline["boot_id"], str) or not execution_deadline["boot_id"]
@@ -365,6 +363,11 @@ class DockerBackend:
             settings = "\n".join(key + "=" + shlex.quote(value) for key, value in values.items())
             if scoped_selection:
                 settings += "\nscoped_selection=true"
+            if extract_probe:
+                settings += "\nextract_probe=true"
+            if review_probe_candidate is not None:
+                settings += "\nreview_probe_candidate_size=" + shlex.quote(str(review_probe_candidate["size_bytes"]))
+                settings += "\nreview_probe_candidate_sha256=" + shlex.quote(review_probe_candidate["sha256"])
             native_deadline = request.get("execution_deadline")
             if native_deadline is not None:
                 # /proc/uptime has the BOOTTIME basis. Retain the historical

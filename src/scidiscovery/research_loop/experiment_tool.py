@@ -43,7 +43,7 @@ TOOL = dict(
 )
 REVIEW_PROBE_TOOL = dict(TOOL, description=(
     'Check an exact frozen delivery candidate with a temporary reviewer script. '
-    'Use run --probe --script code/check.py --candidate <exact-full-frozen-reference> '
+    'Use run --probe --script code/<entry> --candidate <exact-full-frozen-reference> '
     '[--timeout-seconds N], help, or query --call-id <id>. '
     f'A fresh allowance of at most {delivery_review.MAX_PROBE_CALLS} accepted probes for this review step '
     '(independent of prior review rounds). Probes return stdout/stderr only. '

@@ -1534,17 +1534,22 @@ Local、Docker 和 Harbor 的单次执行可传 `exp run --script code/check.py 
 探测固定单个脚本，默认 30 秒，可用 `--timeout-seconds` 调整，实际时长受执行器上限和研究截止约束。回执保留原调用、退出状态及有界
 stdout/stderr。探测省略机制和产物登记，使用同一套准入、预算和原调用查询。探测使用独立编号（`probe-0001-...`，短句柄 `P001`），与科学调用（`0001-...` / `C001`）分开计数，不进入科学封存或候选引用。
 
-终审 A 在原生工作区允许编写脚本、且 Docker 或 Harbor Python 执行环境支持写入限制时，
-可以独立诊断当前任务已冻结的候选。
-例如 `exp run --probe --script code/check.py --candidate W001-C017/artifacts/solver.tar`。
+终审 A 在原生工作区允许编写脚本时，可在 Docker 或 Harbor 的 `python` 和 `shell` 执行模式中，
+独立诊断当前任务已冻结的候选。
+例如 `exp run --probe --script code/<entry> --candidate W001-C017/artifacts/solver.tar`。
 候选使用任务列出的完整引用。容器脚本可从 `../candidate` 读取候选，并按原任务路径读取公开输入。
-脚本的文件内容写入和新建、删除、重命名限于本次容器临时工作目录。探测也限制文件属性修改
-和设备控制调用。执行环境无法施加这些限制时拒绝运行。
+`python` 模式使用 Landlock ABI 3 和 seccomp 施加内核级写入及元数据限制：脚本的文件内容写入和新建、删除、重命名
+限于本次容器临时工作目录，也限制文件属性修改和设备控制调用；无法施加这些限制时拒绝运行。
+`shell` 模式在执行脚本前核验暂存候选为非符号链接的普通文件，逐一验证精确字节大小和 SHA-256，
+并设置权限为 `0444`；核验失败不执行脚本。该模式使用容器原有的可信软边界，不提供上述内核级写入限制。
+两种模式都不得修改原始任务文件，探测不登记实验或创建候选。
 每个终审节点独立享有最多六次探测额度，默认 60 秒，可用 `--timeout-seconds` 调整，实际时长受执行器上限和研究截止约束。探测回执仅保留日志和执行状态，
 候选修改及登记由 W 完成。普通咨询 A 和正式资格审阅沿用各自的原工具权限。
 
-提取咨询 E 在原生工作区允许编写脚本、且 Docker 或 Harbor Python 执行环境支持写入限制时，
-可用 `exp run --probe --script code/<entry>` 原位只读读取容器内原始文件（默认 30 秒，可用 `--timeout-seconds` 调整，实际时长受执行器上限和研究截止约束），不复制也不校验原文件哈希；写入限制与终审 A 相同，执行环境无法施加保护时拒绝开启。
+提取咨询 E 在原生工作区允许编写脚本时，可在 Docker 或 Harbor 的 `python` 和 `shell` 执行模式中，
+用 `exp run --probe --script code/<entry>` 原位只读读取容器内原始文件（默认 30 秒，可用 `--timeout-seconds` 调整，实际时长受执行器上限和研究截止约束），
+不复制也不校验原文件哈希，不登记实验或创建候选。`python` 模式执行与终审 A 相同的 Landlock/seccomp 写入和元数据保护，
+无法施加保护时拒绝开启；`shell` 模式在容器原有的可信软边界内运行，脚本不得修改原始任务文件。
 
 分支可在任务根目录直接提交自己的实验，例如
 `work/.task-bin/exp run --code-dir code/route-a --script code/route-a/check.py --mechanism w001.route-a`。

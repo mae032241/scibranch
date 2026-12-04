@@ -41,9 +41,76 @@ root=$2
 control=$root/control
 [[ -f "$control/request.sh" ]] || exit 3
 extract_probe=false
+scoped_selection=false
+review_probe_candidate_size=""
+review_probe_candidate_sha256=""
 source "$control/request.sh"
 log_truncated=false
 
+validate_probe_request() {
+  if [[ ${extract_probe-false} == true && ( -n ${review_probe_candidate_sha256-} || -n ${review_probe_candidate_size-} ) ]]; then
+    return 5
+  fi
+  if [[ -n ${review_probe_candidate_size-} || -n ${review_probe_candidate_sha256-} ]]; then
+    [[ -n ${review_probe_candidate_size-} && -n ${review_probe_candidate_sha256-} && ${scoped_selection-false} == true ]] || return 5
+  fi
+}
+verify_review_candidate() {
+  local verifier verifier_code until remaining_seconds
+  refresh_remaining
+  if [[ -f "$control/cancel" ]]; then reason=cancelled; return 1; fi
+  if ((remaining <= 0)); then reason=timeout; code=124; return 1; fi
+  printf -v remaining_seconds '%d.%02d' "$((remaining / 100))" "$((remaining % 100))"
+  # Every verification step shares one finite group without the slot descriptor.
+  setsid timeout --signal=TERM --kill-after=1s "${remaining_seconds}s" /bin/bash -c '
+    if [[ ! -f "$1" || -L "$1" ]]; then
+      printf "%s\n" "Review probe candidate must be a regular file, not a symlink." >&2
+      exit 1
+    fi
+    if ! candidate_size=$(stat -c %s "$1") || [[ "$candidate_size" != "$2" ]]; then
+      printf "%s\n" "Review probe candidate size verification failed." >&2
+      exit 1
+    fi
+    # Hash stdin so scratch-path newlines/backslashes cannot escape the digest.
+    if ! candidate_digest=$(sha256sum < "$1"); then
+      printf "%s\n" "Review probe candidate SHA-256 verification unavailable or failed." >&2
+      exit 1
+    fi
+    candidate_digest=${candidate_digest%%[[:space:]]*}
+    if [[ "$candidate_digest" != "$3" ]]; then
+      printf "%s\n" "Review probe candidate SHA-256 mismatch." >&2
+      exit 1
+    fi
+    if ! chmod 0444 "$1"; then
+      printf "%s\n" "Review probe candidate read-only mode could not be set." >&2
+      exit 1
+    fi
+  ' _ "$root/candidate" "$review_probe_candidate_size" "$review_probe_candidate_sha256" \
+    9>&- > /dev/null & verifier=$!
+  while kill -0 "$verifier" 2>/dev/null; do
+    if [[ -f "$control/cancel" ]]; then reason=cancelled; break; fi
+    if (( $(execution_centiseconds) >= clock_deadline )); then reason=timeout; break; fi
+    sleep .05
+  done
+  if kill -0 "$verifier" 2>/dev/null || kill -0 -- "-$verifier" 2>/dev/null; then
+    kill -TERM -- "-$verifier" 2>/dev/null || true
+    sleep .2
+    if kill -0 "$verifier" 2>/dev/null || kill -0 -- "-$verifier" 2>/dev/null; then
+      kill -KILL -- "-$verifier" 2>/dev/null || true
+    fi
+    until=$(( $(elapsed_now) + 3 ))
+    while kill -0 "$verifier" 2>/dev/null || kill -0 -- "-$verifier" 2>/dev/null; do
+      if (( $(elapsed_now) >= until )); then clean=false; return 1; fi
+      sleep .05
+    done
+  fi
+  wait "$verifier"; verifier_code=$?
+  [[ "$reason" != cancelled ]] || return 1
+  if [[ "$reason" == timeout || "$verifier_code" == 124 || "$verifier_code" == 137 ]]; then
+    reason=timeout; code=124; return 1
+  fi
+  ((verifier_code == 0))
+}
 elapsed_now() {
   local uptime ignored; read -r uptime ignored < /proc/uptime
   printf '%s\n' "${uptime%%.*}"
@@ -67,11 +134,17 @@ execution_centiseconds() {
     printf '%s\n' "$((10#$whole * 100 + 10#$fraction))"
   else printf '%s\n' "$(( $(execution_now) * 100 ))"; fi
 }
+refresh_remaining() {
+  remaining=$((clock_deadline - $(execution_centiseconds)))
+  # Native clock observations round down to centiseconds. Stop at most one
+  # tick early when the original request supplies a precise cutoff.
+  [[ -n ${execution_boot_id-} || -n ${deadline_centiseconds-} ]] && remaining=$((remaining - 1))
+}
 acquire_execution_slot() {
-  # Old shell images keep their existing dependency set. A scoped call must
+  # Old shell images keep their existing dependency set. A probe or scoped call must
   # fail closed when the native advisory-lock command is unavailable.
   if ! command -v flock >/dev/null 2>&1; then
-    [[ ${scoped_selection-false} != true ]] && return 0
+    [[ ${scoped_selection-false} != true && ${extract_probe-false} != true ]] && return 0
     return 3
   fi
   local lock=${root%/*}/.execution.lock mode=-s result
@@ -127,7 +200,7 @@ case "$operation" in
     fi
     status ;;
   launch)
-    [[ ${extract_probe-false} != true ]] || exit 5
+    validate_probe_request || exit 5
     if [[ -n ${execution_boot_id-} ]]; then
       read -r native_boot < /proc/sys/kernel/random/boot_id
       if [[ "$native_boot" != "$execution_boot_id" ]]; then
@@ -145,7 +218,7 @@ case "$operation" in
     done
     status ;;
   supervise)
-    [[ ${extract_probe-false} != true ]] || exit 5
+    validate_probe_request || exit 5
     if [[ -n ${execution_boot_id-} ]]; then
       read -r native_boot < /proc/sys/kernel/random/boot_id
       if [[ "$native_boot" != "$execution_boot_id" ]]; then
@@ -161,10 +234,7 @@ case "$operation" in
     code=null
     clean=true
     acquire_execution_slot; slot_result=$?
-    remaining=$((clock_deadline - $(execution_centiseconds)))
-    # Native clock observations round down to centiseconds. Stop at most one
-    # tick early when the original request supplies a precise cutoff.
-    [[ -n ${execution_boot_id-} || -n ${deadline_centiseconds-} ]] && remaining=$((remaining - 1))
+    refresh_remaining
     : > "$control/stdout.raw"
     : > "$control/stderr.raw"
     if ((slot_result == 3)); then
@@ -174,7 +244,16 @@ case "$operation" in
     elif ((slot_result == 2 || remaining <= 0)); then
       reason=timeout
       code=124
-    else
+    elif [[ -n ${review_probe_candidate_sha256-} ]] && ! verify_review_candidate 2> "$control/stderr.raw"; then
+      if [[ "$reason" == exited ]]; then reason=candidate_verification_failed; code=1; fi
+    fi
+    if [[ "$reason" == exited && "$clean" == true ]]; then
+      # Verification consumes the original budget and may race cancellation.
+      refresh_remaining
+      if [[ -f "$control/cancel" ]]; then reason=cancelled
+      elif ((remaining <= 0)); then reason=timeout; code=124; fi
+    fi
+    if [[ "$reason" == exited && "$clean" == true ]]; then
       cd "$root/work" || exit 2
       mkfifo "$control/stdout.pipe" "$control/stderr.pipe" || exit 2
       # Close the slot before opening a FIFO, which can block before cat execs.

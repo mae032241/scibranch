@@ -387,17 +387,12 @@ def test_extract_probe_request_validates_before_transport(tmp_path, monkeypatch,
         record_dir=str(tmp_path / "records"),
         scope=dict(step=2, role="E"),
     ))
-    assert adapter.supports_extract_probe is (runner_mode == "python")
+    assert adapter.supports_extract_probe is True
     with pytest.raises(ValueError, match="must be boolean"):
         backend.launch("call-1", tmp_path, "entry.py", [], deadline_epoch=50., extract_probe=1)
     with pytest.raises(ValueError, match="mutually exclusive"):
         backend.launch("call-1", tmp_path, "entry.py", [], deadline_epoch=50.,
             extract_probe=True, review_probe_candidate={})
-    if runner_mode == "shell":
-        with pytest.raises(ValueError, match="protected Python runner"):
-            backend.launch("call-1", tmp_path, "entry.py", [], deadline_epoch=50., extract_probe=True)
-        assert transport.commands == []
-        return
     assert transport.commands == []
 
     backend.launch("call-1", tmp_path, "entry.py", [], deadline_epoch=50., extract_probe=True)
@@ -406,6 +401,8 @@ def test_extract_probe_request_validates_before_transport(tmp_path, monkeypatch,
     runner.validate_request(request)
     assert request["extract_probe"] is True and "scoped_selection" not in request
     assert "review_probe_candidate" not in request
+    if runner_mode == "shell":
+        assert "\nextract_probe=true\n" in command[-1]
     with pytest.raises(ValueError, match="invalid extraction probe"):
         runner.validate_request(dict(request, extract_probe=1))
     with pytest.raises(ValueError, match="mutually exclusive"):
@@ -530,25 +527,330 @@ print('extraction diagnostic', file=sys.stderr)
 
 
 @pytest.mark.process_e2e
-def test_shell_runner_ignores_inherited_extract_probe_env_but_rejects_request_flag(tmp_path):
+def test_shell_runner_ignores_inherited_probe_environment(tmp_path):
     invoke, root, marker, _ = _native_queue_call(
-        tmp_path, "shell", scoped=False, seconds=8., environment=dict(os.environ, extract_probe="true"))
+        tmp_path, "shell", scoped=False, seconds=8., environment=dict(os.environ,
+            extract_probe="true", review_probe_candidate_size="123",
+            review_probe_candidate_sha256="a" * 64))
     first = invoke("launch")
     assert first["state"] in {"running", "succeeded"}
     terminal = _native_terminal(lambda _: invoke("status"))
     assert terminal["state"] == "succeeded"
     assert marker.exists()
+    assert not (root / "candidate").exists()
 
-    rejected_root = tmp_path / "rejected"
-    rejected_root.mkdir()
-    _, req_root, req_marker, _ = _native_queue_call(rejected_root, "shell", scoped=False, seconds=8.)
-    request_sh = req_root / "control/request.sh"
-    request_sh.write_text(request_sh.read_text() + "extract_probe=true\n")
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize("metadata,scoped", [
+    ("review_probe_candidate_size=8\nreview_probe_candidate_sha256=" + "a" * 64 + "\n", "false"),
+    ("review_probe_candidate_size=8\nreview_probe_candidate_sha256=" + "a" * 64 + "\n", None),
+    ("review_probe_candidate_size=8\n", "true"),
+    ("review_probe_candidate_sha256=" + "a" * 64 + "\n", "true"),
+    ("extract_probe=true\nreview_probe_candidate_sha256=" + "a" * 64 + "\n", "true"),
+    ("extract_probe=true\nreview_probe_candidate_size=8\n", "true"),
+    ("extract_probe=true\nreview_probe_candidate_size=8\nreview_probe_candidate_sha256=" + "a" * 64 + "\n", "true"),
+])
+def test_shell_runner_rejects_invalid_probe_request_in_both_entry_points(tmp_path, metadata, scoped):
+    _, root, marker, _ = _native_queue_call(tmp_path, "shell", scoped=False)
+    request_sh = root / "control/request.sh"
+    settings = request_sh.read_text().replace("scoped_selection=false\n", "")
+    if scoped is not None:
+        settings += "scoped_selection=" + scoped + "\n"
+    request_sh.write_text(settings + metadata)
     for op in ("launch", "supervise"):
-        result = subprocess.run(["/bin/bash", str(req_root / "control/runner.sh"), op, str(req_root)],
+        result = subprocess.run(["/bin/bash", str(root / "control/runner.sh"), op, str(root)],
             capture_output=True, text=True, timeout=4)
         assert result.returncode == 5
-    assert not req_marker.exists()
+    assert not marker.exists()
+    assert not (root / "control/launched").exists()
+    assert not (root / "control/supervisor.pid").exists()
+
+
+def _shell_probe_backend(tmp_path, monkeypatch, *, outcome=None, container_root=None):
+    """Execute shipped shell transport locally, copying only its exact uploads."""
+    code = tmp_path / "frozen-code"
+    code.mkdir()
+    container_root = tmp_path / "calls" if container_root is None else container_root
+    root = container_root / "call-1"
+    uploads = []
+
+    def transport(command, **options):
+        if "inspect" in command:
+            return SimpleNamespace(returncode=0, stdout=json.dumps(
+                {"Id": CONTAINER, "State": {"Running": True}}).encode(), stderr=b"")
+        if "cp" in command:
+            source, target = command[-2:]
+            destination = Path(target.split(":", 1)[1])
+            uploads.append(destination)
+            if source.endswith("/."):
+                shutil.copyfile(code / "probe.sh", destination / "probe.sh")
+            else:
+                shutil.copyfile(source, destination)
+            if destination.name == "candidate":
+                if outcome == "size_changed":
+                    destination.write_bytes(b"")
+                elif outcome == "same_size_changed":
+                    destination.write_bytes(b"x" * destination.stat().st_size)
+                elif outcome == "symlinked":
+                    destination.unlink()
+                    destination.symlink_to(tmp_path / "selected.txt")
+                elif outcome == "missing":
+                    destination.unlink()
+                elif outcome == "directory":
+                    destination.unlink()
+                    destination.mkdir()
+            if destination.name == "runner.sh" and outcome in {"sha256_unavailable", "chmod_failed"}:
+                # Simulate a required utility failing inside the task container.
+                utility = "sha256sum" if outcome == "sha256_unavailable" else "chmod"
+                tools = tmp_path / "tools"
+                tools.mkdir()
+                wrapper = tools / utility
+                wrapper.write_text("#!/bin/bash\nexit 127\n")
+                wrapper.chmod(0o755)
+                with (root / "control/request.sh").open("a") as request:
+                    request.write("export PATH=" + shlex.quote(str(tools)) + ':"$PATH"\n')
+            return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+        result = subprocess.run(command[command.index(CONTAINER) + 1:], capture_output=True, timeout=4)
+        return SimpleNamespace(returncode=result.returncode, stdout=result.stdout, stderr=result.stderr)
+
+    monkeypatch.setattr(module, "run_bounded", transport)
+    backend = module.DockerBackend(_config(container_root=str(container_root),
+        runner_mode="shell", python_argv=["/bin/bash"]))
+    return backend, code, root, uploads
+
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize("inherited_scoped", [False, True])
+def test_shell_extract_probe_reads_original_in_place_with_shared_slot(tmp_path, monkeypatch, inherited_scoped):
+    if inherited_scoped:
+        monkeypatch.setenv("scoped_selection", "true")
+    backend, code, root, uploads = _shell_probe_backend(tmp_path, monkeypatch)
+    original = tmp_path / "original.csv"
+    original.write_text("original bytes\n")
+    ready = tmp_path / "probe-ready"
+    gate = tmp_path / "probe-release"
+    (code / "probe.sh").write_text('''set -eu
+[[ "$PWD" == */work ]]
+[[ ! -e ../candidate ]]
+printf ready > "$2"
+while [[ ! -e "$3" ]]; do sleep .02; done
+cat "$1"
+printf scratch > scratch
+printf 'extraction diagnostic\n' >&2
+''')
+    # A separate shared holder proves extraction never requests an exclusive slot.
+    root.parent.mkdir(parents=True)
+    with (root.parent / ".execution.lock").open("a+") as held:
+        fcntl.flock(held.fileno(), fcntl.LOCK_SH)
+        backend.launch("call-1", code, "probe.sh", [str(original), str(ready), str(gate)],
+            deadline_epoch=time.time() + 8, extract_probe=True)
+        try:
+            _wait_native_condition(ready.exists, "shell extraction did not reach its gate")
+            # Release our holder so only the runner can prevent an exclusive lock.
+            fcntl.flock(held.fileno(), fcntl.LOCK_UN)
+            with (root.parent / ".execution.lock").open("a+") as independent:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(independent.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(independent.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            gate.touch()
+            terminal = _native_terminal(lambda _: backend.state("call-1"))
+        finally:
+            backend.cancel("call-1")
+    error = (root / "control/stderr.raw").read_text()
+    assert terminal["state"] == "succeeded", (terminal, error)
+    assert terminal["cleanup_confirmed"] is True and terminal["returncode"] == 0
+    assert error == "extraction diagnostic\n"
+    assert (root / "control/stdout.raw").read_text() == "original bytes\n"
+    assert original.read_text() == "original bytes\n"
+    assert (root / "work/scratch").read_text() == "scratch"
+    settings = (root / "control/request.sh").read_text()
+    assert "extract_probe=true\n" in settings and "scoped_selection=true" not in settings
+    assert uploads == [root / "code", root / "control/runner.sh"]
+    assert _native_lock_available(root.parent / ".execution.lock", fcntl.LOCK_EX)
+
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize("outcome,diagnostic", [
+    ("verified", None),
+    ("size_changed", "Review probe candidate size verification failed."),
+    ("same_size_changed", "Review probe candidate SHA-256 mismatch."),
+    ("symlinked", "Review probe candidate must be a regular file, not a symlink."),
+    ("missing", "Review probe candidate must be a regular file, not a symlink."),
+    ("directory", "Review probe candidate must be a regular file, not a symlink."),
+    ("sha256_unavailable", "Review probe candidate SHA-256 verification unavailable or failed."),
+    ("chmod_failed", "Review probe candidate read-only mode could not be set."),
+])
+def test_shell_review_probe_verifies_exact_candidate_before_science(tmp_path, monkeypatch, outcome, diagnostic):
+    backend, code, root, uploads = _shell_probe_backend(tmp_path, monkeypatch, outcome=outcome)
+    candidate = tmp_path / "selected.txt"
+    candidate.write_text("selected original bytes")
+    binding = _review_candidate(candidate)
+    (code / "probe.sh").write_text('''set -eu
+[[ "$PWD" == */work ]]
+printf started > scientist-started
+[[ -f ../candidate && ! -L ../candidate ]]
+[[ $(stat -c %a ../candidate) == 444 ]]
+[[ $(cat ../candidate) == 'selected original bytes' ]]
+# An independent shared lock must fail while this review holds its exclusive slot.
+if flock -n -s ../../.execution.lock true; then exit 1; fi
+cat ../candidate
+printf 'review observation\n' >&2
+''')
+    backend.launch("call-1", code, "probe.sh", [], deadline_epoch=time.time() + 8,
+        scoped_selection=True, review_probe_candidate=binding)
+    try:
+        terminal = _native_terminal(lambda _: backend.state("call-1"))
+    finally:
+        backend.cancel("call-1")
+    error = (root / "control/stderr.raw").read_text()
+    assert terminal["cleanup_confirmed"] is True, (terminal, error)
+    assert terminal["state"] == ("succeeded" if diagnostic is None else "failed"), (terminal, error)
+    assert candidate.read_text() == "selected original bytes"
+    assert uploads == [root / "code", root / "candidate", root / "control/runner.sh"]
+    settings = (root / "control/request.sh").read_text()
+    assert "scoped_selection=true\n" in settings
+    assert "review_probe_candidate_size=" + str(binding["size_bytes"]) + "\n" in settings
+    assert "review_probe_candidate_sha256=" + binding["sha256"] + "\n" in settings
+    request = json.loads((root / "control/request.json").read_text())
+    assert request["review_probe_candidate"] == {key: binding[key]
+        for key in ("reference", "size_bytes", "sha256")}
+    if diagnostic is None:
+        assert terminal["returncode"] == 0
+        assert (root / "work/scientist-started").read_text() == "started"
+        assert stat.S_IMODE((root / "candidate").stat().st_mode) == 0o444
+        assert (root / "control/stdout.raw").read_text() == candidate.read_text()
+        assert error == "review observation\n"
+    else:
+        assert terminal["returncode"] == 1
+        assert terminal["reason"] == "candidate_verification_failed"
+        assert not (root / "work/scientist-started").exists()
+        assert (root / "control/stdout.raw").read_bytes() == b""
+        assert error == diagnostic + "\n"
+    assert not (root / "control/candidate.sha256").exists()
+    # Both successful and rejected candidates release the native exclusive slot.
+    with (root.parent / ".execution.lock").open("a+") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+@pytest.mark.process_e2e
+def test_shell_review_probe_accepts_newline_scratch_path(tmp_path, monkeypatch):
+    backend, code, root, _ = _shell_probe_backend(tmp_path, monkeypatch,
+        container_root=tmp_path / "line1\nline2")
+    candidate = tmp_path / "selected.txt"
+    candidate.write_text("selected original bytes")
+    (code / "probe.sh").write_text('cat ../candidate\nprintf started > scientist-started\n')
+    backend.launch("call-1", code, "probe.sh", [], deadline_epoch=time.time() + 8,
+        scoped_selection=True, review_probe_candidate=_review_candidate(candidate))
+    try:
+        terminal = _native_terminal(lambda _: backend.state("call-1"))
+    finally:
+        backend.cancel("call-1")
+    assert terminal["state"] == "succeeded", (terminal, (root / "control/stderr.raw").read_text())
+    assert terminal["returncode"] == 0 and terminal["cleanup_confirmed"] is True
+    assert (root / "control/stdout.raw").read_text() == candidate.read_text()
+    assert (root / "work/scientist-started").read_text() == "started"
+    assert _native_lock_available(root.parent / ".execution.lock", fcntl.LOCK_EX)
+
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize("verified", [False, True])
+def test_shell_review_probe_skips_cleanup_for_exited_verifier(tmp_path, verified):
+    invoke, root, marker, _ = _native_queue_call(tmp_path, "shell")
+    candidate = root / "candidate"
+    candidate.write_bytes(b"candidate")
+    binding = _review_candidate(candidate)
+    with (root / "control/request.sh").open("a") as request:
+        request.write("review_probe_candidate_size=" + str(binding["size_bytes"] + (not verified)) + "\n"
+            "review_probe_candidate_sha256=" + binding["sha256"] + "\n" + r'''
+# Observe supervisor cleanup calls without changing their native behavior.
+kill() {
+  if [[ ${FUNCNAME[1]-} == verify_review_candidate && $1 != -0 ]]; then
+    printf 'kill %s\n' "$*" >> "$control/verifier-cleanup"
+  fi
+  builtin kill "$@"
+}
+sleep() {
+  if [[ ${FUNCNAME[1]-} == verify_review_candidate && $1 == .2 ]]; then
+    printf 'sleep %s\n' "$*" >> "$control/verifier-cleanup"
+  fi
+  command sleep "$@"
+}
+''')
+    invoke("launch")
+    try:
+        terminal = _native_terminal(invoke)
+    finally:
+        invoke("cancel")
+    assert terminal["state"] == ("succeeded" if verified else "failed")
+    assert terminal["reason"] == ("exited" if verified else "candidate_verification_failed")
+    assert terminal["returncode"] == (0 if verified else 1)
+    assert terminal["cleanup_confirmed"] is True
+    assert marker.exists() is verified
+    assert not (root / "control/verifier-cleanup").exists()
+    assert _native_lock_available(root.parent / ".execution.lock", fcntl.LOCK_EX)
+
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize("outcome", ["cancelled", "timeout"])
+@pytest.mark.parametrize("utility", ["stat", "sha256sum", "chmod"])
+def test_shell_review_probe_stops_slow_verification_before_science(tmp_path, monkeypatch, outcome, utility):
+    backend, code, root, _ = _shell_probe_backend(tmp_path, monkeypatch)
+    candidate = tmp_path / "selected.txt"
+    candidate.write_text("selected original bytes")
+    (code / "probe.sh").write_text('printf started > scientist-started\n')
+    checkpoint = tmp_path / "verifier.json"
+    completed = tmp_path / "verification-completed"
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    original_utility = shutil.which(utility)
+    assert original_utility is not None
+    wrapper = tools / utility
+    wrapper.write_text(f'''#!{sys.executable}
+import json, os, sys, time
+from pathlib import Path
+if {utility!r} == 'chmod' and sys.argv[1:] != ['0444', {str(root / 'candidate')!r}]:
+    os.execv({original_utility!r}, [{original_utility!r}, *sys.argv[1:]])
+checkpoint = Path({str(checkpoint)!r})
+partial = checkpoint.with_suffix('.part')
+partial.write_text(json.dumps(dict(pid=os.getpid(), pgid=os.getpgrp(),
+    slot_open=Path('/proc/self/fd/9').exists())))
+partial.replace(checkpoint)
+time.sleep(20)
+Path({str(completed)!r}).touch()
+''')
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tools) + os.pathsep + os.environ["PATH"])
+    backend.launch("call-1", code, "probe.sh", [],
+        deadline_epoch=time.time() + (1.5 if outcome == "timeout" else 8),
+        scoped_selection=True, review_probe_candidate=_review_candidate(candidate))
+    verifier = None
+    try:
+        _wait_native_condition(checkpoint.exists, "candidate verifier did not start")
+        verifier = json.loads(checkpoint.read_text())
+        assert verifier["slot_open"] is False
+        assert not _native_lock_available(root.parent / ".execution.lock", fcntl.LOCK_SH)
+        stopped_at = time.monotonic()
+        if outcome == "cancelled":
+            backend.cancel("call-1")
+        terminal = _native_terminal(lambda _: backend.state("call-1"))
+        assert time.monotonic() - stopped_at < 3.
+        assert terminal["state"] == ("cancelled" if outcome == "cancelled" else "failed"), terminal
+        assert terminal["reason"] == outcome
+        assert terminal["returncode"] == (None if outcome == "cancelled" else 124)
+        assert terminal["cleanup_confirmed"] is True
+        assert not (root / "work/scientist-started").exists()
+        assert not completed.exists()
+        assert _native_process_state(verifier["pid"]) is None
+        with pytest.raises(ProcessLookupError):
+            os.killpg(verifier["pgid"], 0)
+        assert _native_lock_available(root.parent / ".execution.lock", fcntl.LOCK_EX)
+    finally:
+        backend.cancel("call-1")
+        if verifier is not None:
+            try:
+                os.killpg(verifier["pgid"], signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
 
 @pytest.mark.process_e2e
@@ -778,8 +1080,8 @@ def test_original_shell_science_retains_slot_after_supervisor_sigkill(tmp_path):
 
 
 @pytest.mark.process_e2e
-@pytest.mark.parametrize("scoped", [False, True])
-def test_shell_without_flock_keeps_normal_jobs_and_rejects_scoped_before_science(tmp_path, scoped):
+@pytest.mark.parametrize("scoped,extract_probe", [(False, False), (True, False), (False, True)])
+def test_shell_without_flock_keeps_normal_jobs_and_rejects_probes_before_science(tmp_path, scoped, extract_probe):
     tools = tmp_path / "tools"
     tools.mkdir()
     for name in ("date", "mv", "mkdir", "cat", "setsid", "sleep", "timeout", "mkfifo", "rm"):
@@ -787,16 +1089,20 @@ def test_shell_without_flock_keeps_normal_jobs_and_rejects_scoped_before_science
         assert original is not None
         (tools / name).symlink_to(original)
     environment = dict(os.environ, PATH=str(tools))
-    invoke, _, marker, _ = _native_queue_call(tmp_path, "shell", scoped=scoped, environment=environment)
+    invoke, root, marker, _ = _native_queue_call(tmp_path, "shell", scoped=scoped, environment=environment)
+    if extract_probe:
+        with (root / "control/request.sh").open("a") as request:
+            request.write("extract_probe=true\n")
     invoke("launch")
     try:
         terminal = _native_terminal(invoke)
     finally:
         invoke("cancel")
     assert terminal["cleanup_confirmed"] is True
-    assert terminal["state"] == ("failed" if scoped else "succeeded")
-    assert terminal["reason"] == ("serialization_unavailable" if scoped else "exited")
-    assert marker.exists() is not scoped
+    requires_lock = scoped or extract_probe
+    assert terminal["state"] == ("failed" if requires_lock else "succeeded")
+    assert terminal["reason"] == ("serialization_unavailable" if requires_lock else "exited")
+    assert marker.exists() is not requires_lock
 
 
 @pytest.mark.parametrize("marker", [None, 0, 1, "true", [], {}])
@@ -858,30 +1164,26 @@ def _review_candidate(path):
         size_bytes=path.stat().st_size, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
 
 
-@pytest.mark.parametrize("runner_mode,supported", [("python", True), ("shell", False)])
-def test_review_probe_capability_and_original_a_binding(tmp_path, runner_mode, supported):
+@pytest.mark.parametrize("runner_mode", ["python", "shell"])
+def test_review_probe_capability_and_original_a_binding(tmp_path, runner_mode):
     from docker_execution import experiments
     candidate = tmp_path / "candidate.txt"
     candidate.write_text("original")
     execution = object.__new__(experiments.DockerExecution)
     execution.config = dict(scope={"role": "A"}, runner_mode=runner_mode)
     execution.frozen_interface = None
-    assert execution.supports_review_probe is supported
+    assert execution.supports_review_probe is True
     accepted = dict(scope=execution.config["scope"], config_record=execution.config,
         debug_probe=True, review_probe_candidate=_review_candidate(candidate))
-    if supported:
-        assert execution._check_accepted(accepted, None) is accepted
-        without_candidate = dict(accepted)
-        del without_candidate["review_probe_candidate"]
-        with pytest.raises(experiments.e.IntegrityError, match="review probe execution"):
-            execution._check_accepted(without_candidate, None)
-    else:
-        with pytest.raises(experiments.e.IntegrityError, match="review probe execution"):
-            execution._check_accepted(accepted, None)
-        with pytest.raises(ValueError, match="protected Python runner"):
-            module.DockerBackend(_config(runner_mode="shell")).launch("call-1", tmp_path,
-                "entry.py", [], deadline_epoch=time.time() + 5,
-                scoped_selection=True, review_probe_candidate=accepted["review_probe_candidate"])
+    assert execution._check_accepted(accepted, None) is accepted
+    without_candidate = dict(accepted)
+    del without_candidate["review_probe_candidate"]
+    with pytest.raises(experiments.e.IntegrityError, match="review probe execution"):
+        execution._check_accepted(without_candidate, None)
+    with pytest.raises(ValueError, match="requires an exclusive slot"):
+        module.DockerBackend(_config(runner_mode=runner_mode)).launch("call-1", tmp_path,
+            "entry.py", [], deadline_epoch=time.time() + 5,
+            review_probe_candidate=accepted["review_probe_candidate"])
 
 
 @pytest.mark.process_e2e

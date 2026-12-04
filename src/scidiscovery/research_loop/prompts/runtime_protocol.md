@@ -36,7 +36,7 @@ Close out the retained scientific work from completed original evidence. Report 
 
 ## review_probe_help
 
-Write your temporary reviewer script at code/check.py within original native permissions. Your fresh allowance of accepted probes for this review step is independent of prior review rounds. Probes run in private execution scratch. See Execution for limits, default timeout, candidate location and read-only/output bounds. Override the default timeout with `--timeout-seconds`. Bundle static hash/schema checks in one probe and spend remaining probes on primary-objective failure modes, runtime micro-benchmarks, worst slices or post-rework regressions. No registration or general execution. Never repeat an uncertain run. See exp help run for CLI syntax.
+Write your temporary reviewer script at code/<entry> within original native permissions. Your fresh allowance of accepted probes for this review step is independent of prior review rounds. Probes run in private execution scratch. See Execution for limits, default timeout, candidate location and read-only/output bounds. Override the default timeout with `--timeout-seconds`. Bundle static hash/schema checks in one probe and spend remaining probes on primary-objective failure modes, runtime micro-benchmarks, worst slices or post-rework regressions. Do not modify original task files. No registration or general execution. Never repeat an uncertain run. See exp help run for CLI syntax.
 
 ## extract_probe_help
 

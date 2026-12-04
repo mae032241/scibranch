@@ -61,11 +61,11 @@ class DockerExecution:
 
     @property
     def supports_extract_probe(self):
-        return self.config.get("runner_mode", "python") == "python"
+        return self.config.get("runner_mode", "python") in {"python", "shell"}
 
     @property
     def supports_review_probe(self):
-        return self.config.get("runner_mode", "python") == "python"
+        return self.config.get("runner_mode", "python") in {"python", "shell"}
 
     def __init__(self, config, *, frozen_interface=None, backend=None):
         self.config = self._validate_config(config, host=True)
@@ -105,7 +105,7 @@ class DockerExecution:
                 and (debug_probe is not True or review_probe_candidate is not None)):
             raise ValueError("Extraction requires a diagnostic probe without a review candidate")
         if extract_probe and not self.supports_extract_probe:
-            raise ValueError("Extraction probe requires the protected Python runner")
+            raise ValueError("Extraction probe requires a supported runner mode")
         if e.proof(payload.local_path)["size_bytes"] != payload.size_bytes:
             raise e.IntegrityError("Prepared code export changed")
         return payload
