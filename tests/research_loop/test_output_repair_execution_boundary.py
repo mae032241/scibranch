@@ -45,6 +45,43 @@ def test_historical_repairs_without_registration_do_not_infer_an_older_tool():
         legacy_argv=['codex','exec','-c','mcp_servers.scid_experiment={enabled=false,args=["--launcher"]}']) is None
 
 
+@pytest.mark.parametrize('role,mode,other', [('A','review','extract'), ('E','extract','review')])
+def test_probe_repair_requires_the_exact_original_role_and_mode(role, mode, other):
+    job=dict(role=role,experiment_mode='local')
+    session=dict(thread_id='original')
+    outcome=dict(native_started=True,native_backend='codex',thread_id='original')
+    exp=dict(server='scid_experiment',tool='exp')
+    tool=dict(exp,shell_tool='shell')
+    identity=dict(exp,**{mode+'_probe':True})
+    mismatched=dict(exp,**{other+'_probe':True})
+
+    def legacy(*flags):
+        import json
+        args=json.dumps(['--launcher','/task/work/.task-bin/exp',*flags])
+        return ['codex','exec','-c',f'mcp_servers.scid_experiment={{args={args}}}']
+
+    def retained(original, argv=None, **changes):
+        return native._output_repair_tool(job,session,tool,
+            dict(outcome,managed_experiment_tool=original,**changes),legacy_argv=argv)
+
+    assert retained(identity)==identity
+    assert retained(dict(identity,shell_tool='shell')) is None
+    assert retained(identity,thread_id='foreign') is None
+    assert retained(identity,native_backend='pi') is None
+    assert retained(mismatched,legacy(f'--{mode}-probe-only')) is None
+    assert retained(exp) is None
+    assert retained(None,legacy(f'--{mode}-probe-only')) is None
+    assert retained(exp,legacy(f'--{mode}-probe-only'))==identity
+    assert retained(exp,legacy(f'--{mode}-probe-only','--workspace-shell')) is None
+    assert retained(exp,legacy()) is None
+    assert native._output_repair_tool(job,session,tool,outcome,
+        legacy_argv=legacy(f'--{mode}-probe-only'))==identity
+    assert native._output_repair_tool(job,session,tool,outcome,
+        legacy_argv=legacy(f'--{other}-probe-only')) is None
+    assert native._output_repair_tool(dict(job,role='W'),session,tool,outcome,
+        legacy_argv=legacy(f'--{mode}-probe-only')) is None
+
+
 @pytest.mark.parametrize('predecessor,expected',[
     (dict(native_started=False),0),
     (dict(native_started=True,thread_id='different'),0),

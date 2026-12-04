@@ -295,7 +295,8 @@ def _shell_call(launcher, params, *, output_repair=False, client_timeout=None, c
 
 def _call(launcher, params, *, output_repair=False, client_timeout=None, review_probe=False, extract_probe=False):
     if output_repair:
-        return _client_error('known_not_started', 'output_repair_only',
+        reason = 'output_repair_no_execution' if review_probe or extract_probe else 'output_repair_only'
+        return _client_error('known_not_started', reason,
             'Output repair permits original results only; no experiment client was started.')
     arguments = params.get('arguments')
     if (params.get('name') != TOOL['name'] or not isinstance(arguments, dict)
@@ -458,15 +459,16 @@ def main():
     parser.add_argument('--extract-probe-only', action='store_true')
     parser.add_argument('--client-timeout-seconds', type=int, default=CLIENT_TIMEOUT_SECONDS)
     options = parser.parse_args()
-    if options.review_probe_only and (options.workspace_shell or options.output_repair):
-        parser.error('review probes require a launcher without a workspace shell or output repair')
-    if options.extract_probe_only and (options.workspace_shell or options.output_repair or options.review_probe_only):
-        parser.error('extraction probes require a launcher without a workspace shell, review probes or output repair')
+    if options.workspace_shell and (options.review_probe_only or options.extract_probe_only):
+        parser.error('probe modes do not support a workspace shell')
+    if options.review_probe_only and options.extract_probe_only:
+        parser.error('review and extraction probe modes are mutually exclusive')
     if not 0 < options.client_timeout_seconds <= MAX_TIMEOUT_SECONDS - TOOL_TIMEOUT_MARGIN_SECONDS:
         parser.error('expected a supported positive finite experiment client timeout')
     if options.output_repair:
         serve(None, sys.stdin.buffer, sys.stdout.buffer, output_repair=True,
-            workspace_shell=options.workspace_shell)
+            workspace_shell=options.workspace_shell, review_probe=options.review_probe_only,
+            extract_probe=options.extract_probe_only)
         return
     launcher = options.launcher
     if (not launcher.is_absolute() or launcher.resolve() != launcher

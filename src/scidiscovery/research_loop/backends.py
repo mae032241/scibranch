@@ -46,7 +46,7 @@ class Backend(ABC):
         """Optional blocking transport; it adds no scientific operation."""
         return None
 
-    def output_repair_experiment_tool(self, args, *, workspace_shell=None):
+    def output_repair_experiment_tool(self, args, *, workspace_shell=None, review_probe=False, extract_probe=False):
         """Retain an original tool's metadata without an execution client."""
         return args
 
@@ -977,8 +977,9 @@ class Codex(Backend):
             return [*args[:position],*configs,*args[position:]]
         return args
 
-    def output_repair_experiment_tool(self, args, *, workspace_shell=None):
-        return self._experiment_tool_registration(args, output_repair=True, workspace_shell=workspace_shell)
+    def output_repair_experiment_tool(self, args, *, workspace_shell=None, review_probe=False, extract_probe=False):
+        return self._experiment_tool_registration(args, output_repair=True, workspace_shell=workspace_shell,
+            review_probe=review_probe, extract_probe=extract_probe)
 
     def experiment_tool(self):
         if not self.standard:return None

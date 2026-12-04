@@ -1411,21 +1411,22 @@ def test_final_delivery_review_probe_prompt_is_narrow_and_task_relative(backend_
     from scidiscovery.research_loop import delivery_review,native
     managed=_managed(2)
     managed['execution_interface'].update(reviewer_probe_only=True,capabilities=dict(query=queryable))
+    if backend_name=='pi':managed['managed_tool']=None
     prompt,_,_=native.render_scientific_request(_final_probe_review(),{}, {},
         backend_name=backend_name,instruction_transport=transport,**managed)
     binding,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
     assert binding['review_probe']==dict(max_calls=delivery_review.MAX_PROBE_CALLS,scope='this_review_node',
         default_timeout_seconds=60,candidate='../candidate',candidate_access='read-only',outputs='stdout/stderr only')
     assert binding['lifecycle']==dict(query=queryable)
-    assert binding['blocking_tool']==dict(server='scid_experiment',tool='exp')
+    assert binding.get('blocking_tool')==(dict(server='scid_experiment',tool='exp') if backend_name=='codex' else None)
     assert binding['launcher']=='work/.task-bin/exp'
     assert 'code/check.py within original native permissions' in prompt
-    assert 'exact frozen candidate read-only at ../candidate' in prompt
+    assert 'See Execution for limits, default timeout, candidate location and read-only/output bounds.' in prompt
     assert 'See exp help run for CLI syntax.' in prompt
     assert 'Override the default timeout with `--timeout-seconds`.' in prompt and 'stdout/stderr only' in prompt
     assert 'Bundle static hash/schema checks' in prompt and 'post-rework regressions' in prompt
-    assert f'a fresh allowance of at most {delivery_review.MAX_PROBE_CALLS} accepted probes for this review step' in prompt
-    assert 'independent of prior review rounds' in prompt
+    assert 'Your fresh allowance of accepted probes for this review step is independent of prior review rounds.' in prompt
+    assert prompt.count('../candidate')==prompt.count('stdout/stderr only')==1
     assert 'Never repeat an uncertain run.' in prompt
     assert 'exp query --call-id' not in prompt and 'exp run --probe' not in prompt
     for forbidden in ('scid_experiment.shell','one non-login shell call','--register','--mechanism',
@@ -1467,13 +1468,17 @@ def test_extraction_probe_prompt_is_narrow_and_task_relative(backend_name,transp
     managed=_managed(2)
     managed['execution_interface'].update(extract_probe_only=True,capabilities=dict(query=queryable))
     managed['managed_tool']['shell_tool']='shell'
+    if backend_name=='pi':managed['managed_tool']=None
     prompt,instruction,_=native.render_scientific_request(_extraction_consultation(),{}, {},
         backend_name=backend_name,instruction_transport=transport,**managed)
     binding,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
-    assert binding==dict(command=['exp'],lifecycle=dict(query=queryable),result_protocol='local-result-v1',
+    expected=dict(command=['exp'],lifecycle=dict(query=queryable),result_protocol='local-result-v1',
         extract_probe=dict(default_timeout_seconds=30,access='read-only',outputs='stdout/stderr only'),
-        launcher='work/.task-bin/exp',blocking_tool=dict(server='scid_experiment',tool='exp'))
+        launcher='work/.task-bin/exp')
+    if backend_name=='codex':expected['blocking_tool']=dict(server='scid_experiment',tool='exp')
+    assert binding==expected
     assert prompts.load('runtime_protocol','extract_probe_help') in prompt
+    assert prompt.count('stdout/stderr only')==1
     assert 'Never repeat an uncertain run.' in prompt
     assert 'exp query --call-id' not in prompt and 'exp run --probe' not in prompt
     for forbidden in ('scid_experiment.shell','--register','--candidate','--mechanism',

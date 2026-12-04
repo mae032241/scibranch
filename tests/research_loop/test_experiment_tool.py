@@ -6,6 +6,7 @@ import sys
 import time
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 
@@ -136,6 +137,69 @@ def test_output_repair_lists_identical_tool_and_refuses_calls_without_client(mon
     assert all(row['result']['isError'] for row in replies[1:])
     assert bodies==[dict(status='known_not_started',reason='output_repair_only',
         note='Output repair permits original results only; no experiment client was started.')]*4
+
+
+@pytest.mark.parametrize('mode,definition', [
+    ('review', experiment_tool.REVIEW_PROBE_TOOL), ('extract', experiment_tool.EXTRACT_PROBE_TOOL),
+])
+def test_codex_probe_repair_lists_original_definition_and_refuses_all_calls(monkeypatch, mode, definition):
+    monkeypatch.setattr(shared_input_views, 'experiment_python_command', lambda module: ['python', '-m', module])
+    monkeypatch.setattr(shared_input_views, 'experiment_python_environment', lambda: {})
+    monkeypatch.setattr(experiment_tool.subprocess, 'Popen',
+        lambda *a, **kw: pytest.fail('Output repair started an execution client'))
+    backend = backends.Codex(dict(native_launcher_argv=['codex'],
+        native_options=dict(workspace='workspace-write', network=False)))
+    assert backend.experiment_tool()['shell_tool'] == 'shell'
+    probe = {mode + '_probe': True}
+    initial = backend.experiment_tool_path(['codex', 'exec', '-'], '/managed-path',
+        launcher='/task/work/.task-bin/exp', **probe)
+    repair = backend.output_repair_experiment_tool(['codex', 'exec', '-'], **probe)
+    resumed, _ = backend.resume(repair, dict(model='test'), Path('/task'), Path('/pending'),
+        Path('/schema'), dict(thread_id='original-thread'))
+
+    def server(argv):
+        config = next(value for value in argv if value.startswith('mcp_servers.scid_experiment='))
+        return tomllib.loads(config)['mcp_servers']['scid_experiment']
+
+    original, retained = server(initial), server(resumed)
+    assert original['tools'] == retained['tools'] == dict(exp=dict(approval_mode='approve'))
+    assert f'--{mode}-probe-only' in original['args'] and f'--{mode}-probe-only' in retained['args']
+    assert '--workspace-shell' not in retained['args'] and '--launcher' not in retained['args']
+    assert '--output-repair' in retained['args']
+
+    request = dict(jsonrpc='2.0', id=1, method='tools/list')
+    messages = [request]
+    for index, args in enumerate((['help', 'run'], ['query', '--call-id', 'original'],
+            ['run', '--probe', '--script', 'code/check.py'], ['run'], ['register']), 2):
+        messages.append(dict(jsonrpc='2.0', id=index, method='tools/call',
+            params=dict(name='exp', arguments=dict(arguments=args))))
+    messages.append(dict(jsonrpc='2.0', id=7, method='tools/call', params=dict(name='shell')))
+    original_reply, repair_reply = BytesIO(), BytesIO()
+    experiment_tool.serve(None, BytesIO((json.dumps(request) + '\n').encode()), original_reply, **probe)
+    monkeypatch.setattr(sys, 'argv', retained['args'][1:])
+    monkeypatch.setattr(sys, 'stdin', SimpleNamespace(buffer=BytesIO(
+        ''.join(json.dumps(row) + '\n' for row in messages).encode())))
+    monkeypatch.setattr(sys, 'stdout', SimpleNamespace(buffer=repair_reply))
+    experiment_tool.main()
+    replies = [json.loads(row) for row in repair_reply.getvalue().splitlines()]
+    assert len(replies) == len(messages)
+    assert replies[0] == json.loads(original_reply.getvalue())
+    assert replies[0]['result']['tools'] == [definition]
+    for reply in replies[1:]:
+        assert reply['result']['isError']
+        body = json.loads(reply['result']['content'][0]['text'])
+        assert (body['status'], body['reason']) == ('known_not_started', 'output_repair_no_execution')
+
+
+@pytest.mark.parametrize('flags', [
+    ['--review-probe-only', '--extract-probe-only'],
+    ['--review-probe-only', '--workspace-shell'],
+    ['--extract-probe-only', '--workspace-shell'],
+])
+def test_output_repair_cli_rejects_incompatible_probe_modes(monkeypatch, flags):
+    monkeypatch.setattr(sys, 'argv', ['experiment_tool', '--output-repair', *flags])
+    with pytest.raises(SystemExit, match='2'):
+        experiment_tool.main()
 
 
 @pytest.mark.process_e2e

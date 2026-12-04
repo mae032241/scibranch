@@ -67,6 +67,119 @@ def test_ordinary_roles_and_owner_response_schemas_use_one_pi_request(tmp_path, 
             schema=None, response_schema=schema)
 
 
+@pytest.mark.parametrize('role', list('HWAE'))
+def test_pi_same_context_reuses_only_the_delivered_role_rules_and_schema(tmp_path, role):
+    from scidiscovery.research_loop.guidance import REQUEST_CONVENTIONS
+
+    home, work, path, session = original(tmp_path)
+    backend = adapter()
+    backend.validate_resume_session(session, work, home)
+    backend.bind_attempt(home, work, session)
+    backend.launch(PROFILE, work, None, None, '')
+    job = dict(role=role, step=1, native_role_instruction='Original role instruction',
+        role_purpose_instruction='Original response rule')
+    schema_heading = 'Current required final response JSON Schema:'
+
+    def request(intent, *, current=job, retained=None, verified=None):
+        delivery = {}
+        prompt, instruction, schema = native.render_scientific_request(current, {}, intent,
+            backend_name='pi', instruction_transport='prompt', retained_pi_response=retained,
+            resume_session_accepted=verified, response_delivery=delivery)
+        wire = backend.request(prompt, profile=PROFILE, work=work, schema=None, response_schema=schema,
+            response_schema_retained=delivery['pi_schema_retained']).decode()
+        return wire, instruction, schema, delivery['request_pi_response_binding']
+
+    fresh, _, fresh_schema, binding = request({})
+    unverified_wire = backend.request('Unverified resume', profile=PROFILE, work=work, schema=None,
+        response_schema=fresh_schema, response_schema_retained=True).decode()
+    assert schema_heading in unverified_wire
+    outcome = dict(native_backend='pi', native_started=True, terminal_observed=True,
+        thread_id=session['thread_id'], native_identity=dict(session=session),
+        request_pi_response_binding=dict(binding, session_ctime_ns=path.stat().st_ctime_ns))
+    retained = backend.retained_response_binding(session, outcome)
+    assert retained == outcome['request_pi_response_binding']
+    resume = dict(context_mode='same_context', session=session)
+    compact, instruction, schema, current_binding = request(resume, retained=retained, verified=True)
+    assert instruction == '' and schema == fresh_schema and current_binding == binding
+    assert compact.startswith('Continue from the existing task')
+    assert 'Return only one JSON object' in compact
+    repeated = ['Original role instruction', REQUEST_CONVENTIONS, 'Original response rule', schema_heading]
+    if role == 'W': repeated.append(c.W_STANDING_RULES)
+    for wire in (fresh, request(resume)[0], request(resume, retained=retained, verified=False)[0],
+            request(dict(resume, context_mode='new_context'), retained=retained, verified=True)[0]):
+        assert all(part in wire for part in repeated)
+    assert all(part not in compact for part in repeated)
+
+    repair = dict(resume, output_repair=dict(code='invalid_json', diagnostic='Invalid original JSON.'))
+    repaired, _, repair_schema, _ = request(repair, retained=retained, verified=True)
+    assert repair_schema == fresh_schema and schema_heading in repaired
+    assert native.OUTPUT_REPAIR_INSTRUCTION in repaired and 'Original response rule' in repaired
+    assert 'Original role instruction' not in repaired
+
+    changed_rules = dict(job, role_purpose_instruction='Updated response rule')
+    updated, _, updated_schema, _ = request(resume, current=changed_rules, retained=retained, verified=True)
+    assert 'Updated response rule' in updated and 'Original response rule' not in updated
+    assert updated_schema == fresh_schema and schema_heading not in updated
+    if role == 'W':
+        changed_schema = dict(job, optional_worker_summary=True)
+        updated, _, updated_schema, _ = request(resume, current=changed_schema, retained=retained, verified=True)
+        assert updated_schema != fresh_schema and schema_heading in updated
+        assert json.dumps(updated_schema, separators=(',', ':')) in updated
+        assert schema_heading in backend.request('Updated schema', profile=PROFILE, work=work, schema=None,
+            response_schema=updated_schema, response_schema_retained=True).decode()
+        _, author_instruction, _ = native.render_scientific_request(job, {}, resume, backend_name='pi',
+            instruction_transport='prompt', retained_pi_response=retained, resume_session_accepted=True,
+            author=dict(facts='author-closeout-facts.json', limits={}))
+        assert native.AUTHOR_INSTRUCTION in author_instruction
+    changed_base = dict(job, native_role_instruction='Updated role instruction')
+    updated, _, _, _ = request(resume, current=changed_base, retained=retained, verified=True)
+    assert 'Updated role instruction' in updated and schema_heading in updated
+
+
+def test_pi_retained_response_binding_requires_delivered_unchanged_session(tmp_path):
+    home, work, path, session = original(tmp_path)
+    backend = adapter()
+    outcome = dict(native_backend='pi', native_started=True, native_activity_observed=True,
+        thread_id=session['thread_id'], native_identity=dict(session=session), request_pi_response_binding=dict(
+            instruction='a'*64, schema='b'*64, session_ctime_ns=path.stat().st_ctime_ns))
+    assert backend.retained_response_binding(session, outcome) is None
+    backend.validate_resume_session(session, work, home)
+    assert backend.retained_response_binding(session, outcome) is not None
+    for damage in (dict(native_started=False), dict(native_activity_observed=False), dict(thread_id='another'),
+            dict(technical_diagnostic=dict(original_call_state='not_submitted')),
+            dict(native_identity=dict(session=dict(session, size_bytes=1))), dict(request_pi_response_binding=None)):
+        assert backend.retained_response_binding(session, dict(outcome, **damage)) is None
+    path.write_bytes(path.read_bytes().replace(b'Original task', b'Replaced task'))
+    backend.validate_resume_session(session, work, home)
+    assert backend.retained_response_binding(session, outcome) is None
+
+
+@pytest.mark.parametrize('damage', [None, 'different_prompt', 'edited_context'])
+def test_pi_response_receipt_requires_exact_persisted_request(tmp_path, damage):
+    home, work = tmp_path/'home', tmp_path/'workspace'
+    work.mkdir()
+    backend = adapter()
+    backend.bind_attempt(home, work)
+    backend.launch(PROFILE, work, None, None, '')
+    meter = backend.meter(home, work)
+    request = backend.request('Owner request', profile=PROFILE, work=work, schema=None,
+        response_schema=dict(type='object')).decode()
+    rows = [dict(type='session', version=3, id='exact-session', timestamp=STAMP, cwd=str(work)),
+        dict(type='message', id='user', parentId=None, timestamp=STAMP,
+            message=dict(role='user', content='Other request' if damage=='different_prompt' else request, timestamp=0)),
+        dict(type='message', id='msg', parentId='user', timestamp=STAMP, message=message())]
+    if damage == 'edited_context':
+        rows.append(dict(type='context_edit', id='edit', parentId='msg', timestamp=STAMP))
+    meter.path.write_text(''.join(json.dumps(row)+'\n' for row in rows))
+    meter.terminal()
+    binding = dict(instruction='a'*64, schema='b'*64, rules='c'*64)
+    receipt = backend.response_binding_receipt(binding)
+    if damage is None:
+        assert receipt == dict(binding, session_ctime_ns=meter.path.stat().st_ctime_ns)
+    else:
+        assert receipt is None
+
+
 @pytest.mark.parametrize('kind,used,role,field,choices', [
     ('delivery_review', 0, 'A', 'next_action', ['deliver', 'finish', 'resume_research', 'continue_w']),
     ('delivery_review', 1, 'A', 'next_action', ['deliver', 'finish', 'resume_research']),
@@ -869,6 +982,10 @@ def test_accepted_output_repair_continues_exact_private_session_scope_and_tail_o
     assert [row['type'] for row in tail[:2]] == ['model_change', 'thinking_level_change']
     assert tail[0]['parentId'] == 'shutdown-1' and tail[1]['parentId'] == tail[0]['id']
     assert {'setup-model-2', 'setup-thinking-2'} <= {row['id'] for row in tail}
+    repaired, = [row['message']['content'] for row in tail if row.get('message', {}).get('role') == 'user']
+    assert native.OUTPUT_REPAIR_INSTRUCTION in repaired
+    assert 'Current required final response JSON Schema:' in repaired
+    assert c.read(root/'jobs/001.json')['native_role_instruction'] not in repaired
     assert first_outcome['native_identity']['session']['size_bytes'] == len(first_bytes)
     assert (first/'science-output.json').read_bytes() == b'{malformed'
     assert (second/'science-output.json').read_bytes() == FINAL.encode()
@@ -936,7 +1053,14 @@ print(json.dumps(result))
     assert completed['thread_id'] == stopped['thread_id'] == 'exact-session'
     assert completed['terminal_observed'] is True and completed['stop_reason'] is None
     assert (second/'science-output.json').read_bytes() == FINAL.encode()
-    assert (agent/'session-2.bin').read_bytes().startswith((agent/'session-1.bin').read_bytes())
+    fresh_bytes = (agent/'session-1.bin').read_bytes()
+    resumed_bytes = (agent/'session-2.bin').read_bytes()
+    assert resumed_bytes.startswith(fresh_bytes)
+    tail = [json.loads(line) for line in resumed_bytes[len(fresh_bytes):].splitlines()]
+    resumed_prompt, = [row['message']['content'] for row in tail if row.get('message', {}).get('role') == 'user']
+    assert stopped['request_pi_response_binding']['instruction'] == completed['request_pi_response_binding']['instruction']
+    assert c.read(root/'jobs/001.json')['native_role_instruction'] not in resumed_prompt
+    assert 'Current required final response JSON Schema:' not in resumed_prompt
     assert all(path.read_bytes() == data for path, data in originals.items())
     for number in (1, 2):assert c.read(agent/f'commands-{number}.json').count('prompt') == 1
 

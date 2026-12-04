@@ -179,7 +179,7 @@ def test_rendered_prompts_have_no_unresolved_markers(monkeypatch):
         native.FRAGMENT_INSTRUCTION,
         native.NEW_CONTEXT_INSTRUCTION,
         native.AUTHOR_INSTRUCTION,
-        prompts.render('runtime_protocol', 'review_probe_help', max_probe_calls=delivery_review.MAX_PROBE_CALLS),
+        prompts.load('runtime_protocol', 'review_probe_help'),
         prompts.load('runtime_protocol', 'extract_probe_help'),
         contracts.NATIVE_TASK_INSTRUCTION,
         contracts.IMPLEMENTATION_REUSE,
@@ -234,7 +234,8 @@ def test_extract_probe_help_has_no_raw_template_markers():
     assert 'Override the default timeout with `--timeout-seconds`.' in help_text
     assert 'Do not modify original task files.' in help_text
     assert '/root/data/...' in help_text and 'private execution scratch' in help_text
-    assert 'stdout/stderr only' in help_text
+    assert 'See Execution for default timeout and output bounds.' in help_text
+    assert 'stdout/stderr only' not in help_text
     assert 'zero copying or hashing' in help_text
     assert 'Never repeat an uncertain run.' in help_text
     assert 'exp run --probe' not in help_text
@@ -265,6 +266,15 @@ def test_role_guidance_headroom():
     for role_guidance in (guidance.ADVISORY_WORKER_FIRST, guidance.WORKER_DELIVERY_OWNER):
         checked = guidance.policy(role_guidance)
         assert sum(len(text.encode('utf-8')) for text in checked.values()) <= guidance.MAX_BYTES - 1024
+
+
+def test_worker_delivery_checks_are_scoped_to_the_primary_objectives():
+    checks = prompts.load('role_w', 'delivery_validation').split('. ')[1]
+    assert checks.startswith('Where applicable to the original primary objectives, prioritize decision-changing checks')
+    assert all(check in checks for check in ('holdout and worst-slice generalization',
+        'borderline ambiguities', 'single-pass recall', 'full-workload reproducibility', 'within permissions'))
+    for guidance_by_role in (guidance.ADVISORY_WORKER_FIRST, guidance.WORKER_DELIVERY_OWNER):
+        assert checks in guidance_by_role['W']
 
 
 def test_pyproject_packages_markdown_prompt_data():
