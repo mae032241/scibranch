@@ -74,6 +74,6 @@ def test_hint_symlink_does_not_write_outside_workspace(tmp_path):
         task=intent['task_ref'],scope=protocol.stage_scope(root,job),
         native_attempt=dict(number=0,execution_key=intent['task_ref']),
         final_return=None,closeout_preparation_seconds=None)
-    budget.write_node_hint(root,job,intent,budget.snapshot(root),dict(input_tokens=0,output_tokens=0),
+    budget.write_node_hint(root,job,intent,budget.snapshot(root),dict(input_tokens=0,cached_input_tokens=0,output_tokens=0),
         facts=facts,observed=False)
     assert outside.read_text()=='Original outside file' and path.is_symlink()

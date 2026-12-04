@@ -14,6 +14,7 @@ select_route=partial(controller._supervision_route,source_job=dict(role='W'))
 
 def summary(rounds=4):
     value=accepted_search.empty()
+    value['supervision']=supervision.empty(current_policy(mode='review'))
     value['last_h']=1
     value['last_w']=2
     for number in range(rounds):
@@ -28,7 +29,7 @@ def summary(rounds=4):
 
 def facts(value=None,fraction=.2):
     return dict(summary=summary() if value is None else value,budget_fraction=fraction,
-        policy=supervision.policy(),budget_facts=budget_facts(fraction))
+        policy=current_policy(mode='review'),budget_facts=budget_facts(fraction))
 
 
 def route(role='W',evidence_return=None):
@@ -65,6 +66,16 @@ def test_already_scheduled_ordinary_a_merges_scope_without_an_automatic_insertio
 def test_ordinary_a_before_any_due_threshold_gets_no_supervision_contract():
     original=route('A')
     assert select_route(2,dict(role='W'),original,facts=facts(summary(0),.05))==(original,None)
+
+
+def test_default_notice_never_inserts_an_automatic_a():
+    value=summary()
+    value['supervision']['policy']=supervision.policy()
+    supplied=facts(value,.65)
+    supplied['policy']=supervision.policy()
+    assert supplied['policy']['mode']=='notice'
+    original=route()
+    assert select_route(2,dict(role='W'),original,facts=supplied)==(original,None)
 
 
 @pytest.mark.parametrize('changed', [dict(formal_review=True),dict(purpose='formal_review'),
@@ -120,8 +131,8 @@ def test_routing_consumer_never_reloads_originals(tmp_path,monkeypatch):
 @pytest.mark.parametrize('fraction,expected',[(None,False),(.099,False),(.10,True),(.65,True)])
 def test_explicit_operational_review_uses_known_budget_without_fabricating_input(fraction,expected):
     value=summary(0)
-    value['supervision']=supervision.empty(current_policy(require_fresh_input=False))
-    supplied=facts(value,fraction);supplied['policy']=current_policy(require_fresh_input=False)
+    value['supervision']=supervision.empty(current_policy(mode='review',require_fresh_input=False))
+    supplied=facts(value,fraction);supplied['policy']=current_policy(mode='review',require_fresh_input=False)
     selected,binding=select_route(2,dict(role='W'),route(),facts=supplied)
     assert (selected.role=='A') is expected
     if expected:
@@ -133,18 +144,18 @@ def test_explicit_operational_review_uses_known_budget_without_fabricating_input
 
 def test_cooldown_and_maximum_keep_due_state_without_inserting_more_a():
     value=summary()
-    value['supervision']['policy']=current_policy(max_automatic_reviews=2)
+    value['supervision']['policy']=current_policy(mode='review',max_automatic_reviews=2)
     frozen=supervision.request(value,budget_fraction=.3,automatic=True,budget_facts=budget_facts(.3))
     value['supervision']=supervision.cover(value['supervision'],frozen,source_step=3,
         completion_fraction=.3,budget_facts=budget_facts(.3))
     value['supervision']=supervision.add_investment(value['supervision'],dict(
         original_call_id='new-original',mechanism_ref='w004.question',completed_receipt=True))
-    supplied=facts(value,.35);supplied['policy']=current_policy(max_automatic_reviews=2)
+    supplied=facts(value,.35);supplied['policy']=current_policy(mode='review',max_automatic_reviews=2)
     before=copy.deepcopy(value)
     selected,binding=select_route(4,dict(role='W'),route(),facts=supplied)
     assert selected.role=='W' and binding is None and value==before
     value['supervision']['automatic_reviews']=2
-    supplied=facts(value,.9);supplied['policy']=current_policy(max_automatic_reviews=2)
+    supplied=facts(value,.9);supplied['policy']=current_policy(mode='review',max_automatic_reviews=2)
     selected,binding=select_route(4,dict(role='W'),route(),facts=supplied)
     assert selected.role=='W' and binding is None
     selected,binding=select_route(4,dict(role='W'),route('A'),facts=supplied)

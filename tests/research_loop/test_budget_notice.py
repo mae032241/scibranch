@@ -37,6 +37,43 @@ def save(work,value):
     return path
 
 
+@pytest.mark.parametrize('dimension',['token','time'])
+@pytest.mark.parametrize('level',['near','reached','overrun'])
+@pytest.mark.parametrize('used,target',[(99_900_000,5_000_000),(999_900_000,5_000_000),
+    (10**22,5_000_000),(9_999_999_999,99_999_999_999),(10**100,5_000_000),(None,None)])
+def test_node_notices_are_bounded_advice_with_separate_cached_and_shared_facts(dimension,level,used,target):
+    value=published(role='W',dimension=dimension,target=level!='near',near=True,
+        target_overrun=level=='overrun')
+    alert=notice.closeout_notice(dict(role='W'),{},dimension=dimension,
+        target_reached=level!='near',target_near=True,target_overrun=level=='overrun',
+        shared_reached=False,used=used,target=target)
+    value['closeout_notices'][dimension]=alert
+    text=alert['text']
+    assert len(text.encode('utf-8'))<=notice.MAX_NOTICE_BYTES
+    assert 'wrap up for a' not in text.lower()
+    if dimension=='token':
+        assert 'includes cached input' in text
+        assert 'shared remaining time and context window' in text
+        assert 'No forced stop; permissions hold; unknown usage != 0.' in text
+    expected=dimension+'-node'+('-'+level if level in {'near','overrun'} else '')
+    assert notice.notice_key(dimension,alert)==expected
+    value['notice_keys']=expected
+    assert notice.published_notices(value)==value['closeout_notices']
+
+
+@pytest.mark.parametrize('level,suffix',[
+    ('near',notice._WORKER_NODE_NEAR_SUFFIX),
+    ('near',notice._LEGACY_WORKER_NODE_NEAR_SUFFIX),
+    ('overrun',notice._WORKER_NODE_OVERRUN_SUFFIX),
+    ('overrun',notice._LEGACY_WORKER_NODE_OVERRUN_SUFFIX)])
+def test_retained_node_notice_wording_keeps_its_receipt_level(level,suffix):
+    value=published(role='W')
+    alert=dict(cause='node',text='Token budget risk.'+suffix)
+    value.update(closeout_notices=dict(token=alert),notice_keys='token-node-'+level)
+    assert notice.notice_key('token',alert)=='token-node-'+level
+    assert notice.published_notices(value)==value['closeout_notices']
+
+
 def hook_metadata(work,*,declared=None):
     hooks=[]
     if declared is not None:

@@ -15,7 +15,7 @@ import tempfile
 import threading
 import time
 
-from . import delivery_review, experiment_client
+from . import experiment_client
 from .experiments import PROBE_DEFAULT_TIMEOUT_SECONDS, REVIEW_PROBE_DEFAULT_TIMEOUT_SECONDS
 from .worker_execution_bridge import MAX_BYTES, WAIT_SECONDS
 
@@ -45,8 +45,7 @@ REVIEW_PROBE_TOOL = dict(TOOL, description=(
     'Check an exact frozen delivery candidate with a temporary reviewer script. '
     'Use run --probe --script code/<entry> --candidate <exact-full-frozen-reference> '
     '[--timeout-seconds N], help, or query --call-id <id>. '
-    f'A fresh allowance of at most {delivery_review.MAX_PROBE_CALLS} accepted probes for this review step '
-    '(independent of prior review rounds). Probes return stdout/stderr only. '
+    'Probes return stdout/stderr only. '
     f'Default {REVIEW_PROBE_DEFAULT_TIMEOUT_SECONDS}s, override with --timeout-seconds N. '
     'Execution is bounded by executor max_seconds and the research deadline. '
     'The private execution scratch has the read-only candidate at ../candidate.'))

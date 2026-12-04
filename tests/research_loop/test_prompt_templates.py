@@ -250,16 +250,30 @@ def test_generic_templates_are_executor_neutral():
 
 
 def test_delivery_guidance_uses_the_same_evidence_standard_for_a_and_w():
-    standard = 'demonstrated primary-objective gain or verified fix of a material hard-requirement defect'
     comparison = guidance.DELIVERY_CANDIDATE_COMPARISON
-    assert 'baseline candidate (or pre-return candidate after rework)' in comparison
-    assert standard in comparison
-    for role_guidance, fallback in ((guidance.ADVISORY_WORKER_FIRST, 'nominate'),
-                                    (guidance.WORKER_DELIVERY_OWNER, 'deliver')):
+    assert 'fallback or pre-return candidate intact for comparison' in comparison
+    assert 'every eligible candidate and competing interpretation on equal footing' in comparison
+    assert 'registration order confers no scientific preference' in comparison
+    assert 'Justify any tradeoff from evidence' in comparison
+    for role_guidance in (guidance.ADVISORY_WORKER_FIRST, guidance.WORKER_DELIVERY_OWNER):
         worker = role_guidance['W'].lower()
-        assert standard in worker
-        assert 'tradeoff justified from evidence' in worker
-        assert f'{fallback} the verified fallback itself' in worker
+        assert 'all eligible candidates and competing interpretations' in worker
+        assert 'on equal footing' in worker
+        assert 'registration order gives a fallback no scientific preference' in worker
+        assert 'justify any tradeoff from evidence' in worker
+        assert 'replace your fallback only' not in worker
+        assert 'otherwise' not in worker
+        assert 'register one complete fallback' in worker
+
+
+def test_worker_consultation_is_stall_conditioned_and_avoids_whole_package_pre_audit():
+    for role_guidance in (guidance.ADVISORY_WORKER_FIRST, guidance.WORKER_DELIVERY_OWNER):
+        worker = role_guidance['W']
+        assert 'When repeated consecutive calls under the same mechanism stop producing new discriminating evidence or stop narrowing the primary gap' in worker
+        assert 'consider consulting an independent reviewer (A) for critique or H for a competing mechanism' in worker
+        assert 'concrete scientific question or independent evidence check that can change the decision' in worker
+        assert 'do not run a separate whole-package pre-audit before final delivery' in worker
+        assert 'leave time for independent pre-delivery review' not in worker
 
 
 def test_role_guidance_headroom():

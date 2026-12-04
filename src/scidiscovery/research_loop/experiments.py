@@ -1878,8 +1878,8 @@ class Records:
         if debug_probe:
             from . import delivery_review
             # The record directory belongs to this review node across its native attempts.
-            if self.config.get('review_probe_only') is True and sum(
-                    path.name.startswith('probe-') for path in calls)>=delivery_review.MAX_PROBE_CALLS:
+            if (self.config.get('review_probe_only') is True and delivery_review.MAX_PROBE_CALLS is not None
+                    and sum(path.name.startswith('probe-') for path in calls)>=delivery_review.MAX_PROBE_CALLS):
                 raise ReviewRequired(f'Delivery review permits at most {delivery_review.MAX_PROBE_CALLS} accepted --probe calls per node')
             return None
         from . import worker_research

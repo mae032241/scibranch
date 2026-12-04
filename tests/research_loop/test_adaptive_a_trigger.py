@@ -7,7 +7,7 @@ from scidiscovery.research_loop import accepted_prefix, accepted_search, contrac
 from scidiscovery.research_loop.routing import Route
 
 
-POLICY=supervision.policy(dict(supervision.DEFAULT_POLICY,require_fresh_input=False))
+POLICY=supervision.policy(dict(supervision.DEFAULT_POLICY,mode='review',require_fresh_input=False))
 
 
 def facts(tokens=0,seconds=0,*,token_limit=10000,seconds_limit=1000,tokens_complete=True,seconds_complete=True):

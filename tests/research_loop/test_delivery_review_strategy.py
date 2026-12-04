@@ -21,7 +21,7 @@ from execution_fixtures import execution_registry, remote_registry
 
 
 @pytest.mark.process_e2e
-def test_default_review_resume_cold_frontier_admits_new_managed_run_and_new_work_is_due(tmp_path,monkeypatch,remote_registry):
+def test_default_notice_and_review_resume_admit_new_managed_work_without_automatic_a(tmp_path,monkeypatch,remote_registry):
     """Synthetic adapter originals exercise real admission; no model or scientific qualification."""
     from test_adaptive_a_budget import _publish_synthetic
     from test_nonlocal_execution_observation import case, research
@@ -30,6 +30,7 @@ def test_default_review_resume_cold_frontier_admits_new_managed_run_and_new_work
     selected=c.settings(root)
     assert selected['search_policy'] is not None
     assert selected['supervision_policy']==supervision.policy()
+    assert selected['supervision_policy']['mode']=='notice'
     package=c.workspace(root,2)/'code/opaque-original'
     package.write_bytes(b'Synthetic remote input; no solver or efficacy claim.\n')
     original_calls=[]
@@ -43,7 +44,7 @@ def test_default_review_resume_cold_frontier_admits_new_managed_run_and_new_work
     facts=controller._supervision_facts(root,selected)
     before=accepted_budget.read(root)['search']['supervision']
     assert before['adaptive']['receipts']==4 and before['investment']['total_calls']==4
-    assert supervision.due(facts['summary'],budget_facts=facts['budget_facts'])['automatic_allowed']
+    assert not supervision.due(facts['summary'],budget_facts=facts['budget_facts'])['automatic_allowed']
     assessor=review(root)
     assert assessor.get('supervision_request') is None
     publish(root,assessor,action='resume_research',request=copy.deepcopy(REQUEST))
@@ -87,13 +88,13 @@ def test_default_review_resume_cold_frontier_admits_new_managed_run_and_new_work
     first=e.dispatch(next_config,payload,new=True,mechanism=declaration)
     assert first['status']=='known_success',first
     assert all(path.read_bytes()==raw for path,raw in originals.items())
-    # Further genuinely new work plus a completed consumption interval becomes
-    # eligible again; the accepted assessment did not reset any global budget.
+    # New evidence retains its frontier without forcing another A; the
+    # accepted assessment did not reset any global budget.
     _publish_synthetic(root,resumed,tokens=1100,intent=fresh_intent)
     c.seal_result(root,4)
     later=controller._supervision_facts(root,selected)
     due=supervision.due(later['summary'],budget_facts=later['budget_facts'])
-    assert due['fresh_input'] and due['automatic_allowed']
+    assert due['fresh_input'] and not due['automatic_allowed']
     assert later['summary']['supervision']['investment']['total_calls']==5
     assert later['summary']['supervision']['investment']['covered_calls']==4
     assert native.usage(root)['observed_tokens']==2220

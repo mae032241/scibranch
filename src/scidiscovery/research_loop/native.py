@@ -406,7 +406,7 @@ def _execution_request_binding(job, intent, interface, command, launcher, tool, 
         if local_executor or not _review_probe_intent(job,intent,author=author,final_return=final_return):return None
         binding=dict(command=command,lifecycle=dict(query=interface['capabilities'].get('query') is True),
             result_protocol=interface['result_protocol'],review_probe=dict(max_calls=delivery_review.MAX_PROBE_CALLS,
-                scope='this_review_node',default_timeout_seconds=experiments.REVIEW_PROBE_DEFAULT_TIMEOUT_SECONDS,
+                default_timeout_seconds=experiments.REVIEW_PROBE_DEFAULT_TIMEOUT_SECONDS,
                 candidate='../candidate',candidate_access='read-only',outputs='stdout/stderr only'))
         if launcher is not None:binding['launcher']='work/.task-bin/exp'
         if tool is not None:binding['blocking_tool']={key:value for key,value in tool.items() if key!='shell_tool'}

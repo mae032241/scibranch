@@ -1,19 +1,20 @@
 """Live original-call effort reaches the existing advice and hook publishers."""
 import pytest
 
-from scidiscovery.research_loop import accepted_budget, budget, budget_notice, contracts as c, controller, protocol, search, supervision
+from scidiscovery.research_loop import accepted_budget, budget, budget_notice, contracts as c, controller, experiments, protocol, search, supervision
 from current_strategy_fixtures import current_policy
 
 
-def scene(tmp_path,mode,*,policy=None):
+def scene(tmp_path,mode=None,*,policy=None):
     public=tmp_path/'public';public.mkdir()
     goal=public/'goal.md';goal.write_text('Explore the public observations and retain uncertainties.')
     root=tmp_path/'instance'
-    chosen=(current_policy(mode=mode,max_automatic_reviews=1)
+    chosen=(supervision.policy() if mode is None and policy is None else
+        current_policy(mode=mode,max_automatic_reviews=1)
         if policy is None else supervision.policy(policy))
     controller.prepare(root,goal,public,['never-launched'],native_backend='protocol',
         model='fixture',reasoning_effort='high',max_tokens=100_000,max_seconds=120,max_steps=6,
-        supervision_policy=chosen)
+        **({} if mode is None and policy is None else dict(supervision_policy=chosen)))
     job=c.build_job(root,1,'W',[])
     c.write(root/'host-started.json',budget.clock_stamp())
     budget.transition(root,'advance','deterministic investment advice')
@@ -72,9 +73,65 @@ def test_missing_live_projection_is_an_explicit_lower_bound_not_zero_progress(tm
     assert budget_notice.hook_output(work,0) is None
 
 
+@pytest.mark.parametrize('total,consecutive',[(0,0),(3,3),(8,3),(4,4),(8,8)])
+@pytest.mark.parametrize('fraction',[.099,.10,.30])
+def test_default_notice_requires_same_mechanism_calls_and_cooldown(tmp_path,total,consecutive,fraction):
+    root,job,intent,limits,facts,live=scene(tmp_path)
+    assert supervision.DEFAULT_POLICY['mode']=='notice'
+    assert supervision.ADAPTIVE_REFLECTION_POLICY['mode']=='review'
+    assert facts['settings']['supervision_policy']==supervision.DEFAULT_POLICY
+    live.update(total_calls=total,consecutive_calls=consecutive,
+        by_mechanism={'w001.first':consecutive,'w001.other':total-consecutive})
+    facts['research_investment']=live
+    facts['shared']=dict(observed_tokens=int(fraction*100_000),
+        accounted_tokens=int(fraction*100_000),unknown_steps=[])
+    work,hint,published=publish(root,job,intent,limits,facts)
+    expected=consecutive>=supervision.DEFAULT_POLICY['consecutive_calls'] and fraction>=.10
+    assert published['investment_notice'] is expected
+    assert published['research_investment']['due'] is expected
+    assert published['research_investment']['total_calls']==total
+    assert published['research_investment']['consecutive_calls']==consecutive
+    assert facts['head']['search']['supervision']['adaptive']['receipts']==0
+    review=c.read(budget._review_directory(root,job)/'review.json')
+    assert review['reason'] is None and review['pending'] is False
+    admission=dict(version=experiments.ADMISSION_VERSION,mode='soft',
+        directory=str(budget._review_directory(root,job)),stage_anchor=intent['task_ref'])
+    config=dict(admission=admission,scope=review['scope'],native_attempt=review['native_attempt'])
+    gate=experiments.review_status(config)
+    assert gate['requested'] is False and gate['reason'] is None and gate['enforced'] is False
+    assert 'direction_review' not in hint
+    if expected:
+        assert hint['research_investment']['due'] is True
+        assert budget_notice.published_notices(hint)==hint['closeout_notices']
+        assert hint['closeout_notices']==dict(investment=budget_notice.worker_investment_notice())
+        assert budget_notice.hook_output(work,0)['hookSpecificOutput']['additionalContext']==budget_notice.WORKER_INVESTMENT_TEXT
+        assert budget_notice.hook_output(work,1) is None
+    else:
+        assert 'research_investment' not in hint
+        assert budget_notice.hook_output(work,0) is None
+
+
+def test_notice_does_not_use_stale_threshold_after_switching_mechanisms(tmp_path):
+    root,job,intent,limits,facts,live=scene(tmp_path)
+    state=facts['head']['search']['supervision']
+    for number in range(4):
+        state=supervision.add_investment(state,dict(original_call_id=f'prior-{number}',
+            mechanism_ref='w000.prior'))
+    facts['head']['search']['supervision']=state
+    assert 'consecutive_calls' in state['pending_due']
+    live.update(total_calls=1,consecutive_calls=1,by_mechanism={'w001.first':1})
+    facts['research_investment']=live
+    facts['shared']=dict(observed_tokens=30_000,accounted_tokens=30_000,unknown_steps=[])
+    _,hint,published=publish(root,job,intent,limits,facts)
+    assert published['research_investment']['total_calls']==5
+    assert published['research_investment']['consecutive_calls']==1
+    assert published['investment_notice'] is False
+    assert 'research_investment' not in hint
+
+
 def test_explicit_operational_review_reaches_existing_safe_gate_on_long_worker(tmp_path):
     root,job,intent,limits,facts,live=scene(tmp_path,'review',
-        policy=current_policy(require_fresh_input=False))
+        policy=current_policy(mode='review',require_fresh_input=False))
     # Producer-owned shared consumption reaches the checkpoint before a managed
     # call has completed. Missing live call data stays an explicit lower bound.
     facts['shared']=dict(observed_tokens=30_000,accounted_tokens=30_000,unknown_steps=[])
@@ -95,7 +152,7 @@ def test_explicit_operational_review_reaches_existing_safe_gate_on_long_worker(t
 
 def test_default_fresh_input_rule_does_not_treat_live_calls_as_completed_receipts(tmp_path):
     root,job,intent,limits,facts,live=scene(tmp_path,'review',
-        policy=current_policy())
+        policy=current_policy(mode='review'))
     facts['shared']=dict(observed_tokens=100,accounted_tokens=100,unknown_steps=[])
     facts['research_investment']=live
     work,hint,published=publish(root,job,intent,limits,facts)

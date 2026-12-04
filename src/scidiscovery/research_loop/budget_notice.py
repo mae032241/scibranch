@@ -48,6 +48,15 @@ _WORKER_NODE_NEAR_SUFFIX = (
 _WORKER_NODE_OVERRUN_SUFFIX = (
     ' >=2x node soft target. Wrap up once objective/review is met or hand off to a fresh W; '
     'no forced stop. Permissions hold; unknown usage != 0.')
+_WORKER_NODE_TOKEN_NEAR_SUFFIX = (
+    ' Near advisory token target (includes cached input); check shared remaining time and context window. '
+    'No forced stop; permissions hold; unknown usage != 0.')
+_WORKER_NODE_TOKEN_REACHED_SUFFIX = (
+    ' Advisory node token target (includes cached input); check shared remaining time and context window. '
+    'No forced stop; permissions hold; unknown usage != 0.')
+_WORKER_NODE_TOKEN_OVERRUN_SUFFIX = (
+    ' >=2x advisory token target (includes cached input); check shared remaining time and context window. '
+    'No forced stop; permissions hold; unknown usage != 0.')
 # Retained current hints can outlive the producer's wording. Keep their typed
 # receipt levels and state validation when this newer helper consumes them.
 _LEGACY_WORKER_NODE_NEAR_SUFFIX = (
@@ -186,10 +195,13 @@ def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, t
             and not (shared_reached or shared_risk or shared_expired or shared_exhausted)):
         usage = _format_node_usage(dimension, used, target)
         node_risk = f'{dimension.capitalize()} budget risk ({usage}).' if usage else risk
-        if target_overrun:
+        if dimension == 'token':
+            text = node_risk + (_WORKER_NODE_TOKEN_OVERRUN_SUFFIX if target_overrun else
+                _WORKER_NODE_TOKEN_REACHED_SUFFIX if target_reached else _WORKER_NODE_TOKEN_NEAR_SUFFIX)
+        elif target_overrun:
             text = node_risk + _WORKER_NODE_OVERRUN_SUFFIX
         elif target_reached:
-            text = (node_risk+' W: node soft target reached; wrap up for A if goals are met or pick high-value next work. '
+            text = (node_risk+' Advisory node time target reached; check shared remaining time and prioritize high-value work. '
                 'No forced stop; permissions hold; unknown usage != 0.')
         else:
             text = node_risk + _WORKER_NODE_NEAR_SUFFIX
@@ -335,9 +347,9 @@ def worker_investment_notice():
 def _node_notice_level(notice):
     text = notice.get('text') if isinstance(notice, dict) else None
     if isinstance(text, str):
-        if text.endswith((_WORKER_NODE_OVERRUN_SUFFIX, _LEGACY_WORKER_NODE_OVERRUN_SUFFIX)):
+        if text.endswith((_WORKER_NODE_TOKEN_OVERRUN_SUFFIX, _WORKER_NODE_OVERRUN_SUFFIX, _LEGACY_WORKER_NODE_OVERRUN_SUFFIX)):
             return 'overrun'
-        if text.endswith((_WORKER_NODE_NEAR_SUFFIX, _LEGACY_WORKER_NODE_NEAR_SUFFIX)):
+        if text.endswith((_WORKER_NODE_TOKEN_NEAR_SUFFIX, _WORKER_NODE_NEAR_SUFFIX, _LEGACY_WORKER_NODE_NEAR_SUFFIX)):
             return 'near'
     return 'reached'
 

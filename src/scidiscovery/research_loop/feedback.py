@@ -24,8 +24,14 @@ def _finite(value):
 
 
 def valid_node_soft_target(soft_target):
+    fields = {'observed_tokens', 'target_tokens', 'active_seconds', 'target_seconds'}
+    breakdown = {'input_tokens', 'cached_input_tokens', 'output_tokens'}
     return (isinstance(soft_target, dict)
-            and set(soft_target) == {'observed_tokens', 'target_tokens', 'active_seconds', 'target_seconds'}
+            and set(soft_target) in (fields, fields | breakdown, fields | breakdown | {'previous_observed_tokens'})
+            and all(type(soft_target[key]) is int and soft_target[key] >= 0
+                    for key in breakdown | {'previous_observed_tokens'} if key in soft_target)
+            and ('cached_input_tokens' not in soft_target
+                 or soft_target['cached_input_tokens'] <= soft_target['input_tokens'])
             and type(soft_target['observed_tokens']) is int and soft_target['observed_tokens'] >= 0
             and type(soft_target['target_tokens']) is int and soft_target['target_tokens'] > 0
             and (soft_target['active_seconds'] is None
@@ -65,6 +71,7 @@ def budget_hint(work):
     token_fields = (fields[1], fields[3])
     unlimited_tokens = all(key in value and value[key] is None for key in token_fields)
     nullable = token_fields if unlimited_tokens else (fields[3],) if final else ()
+    nullable += (fields[2], fields[4])
     if any(not (key in nullable and key in value and value[key] is None)
            and (not _finite(value.get(key)) or value[key] < 0) for key in fields):
         return unavailable

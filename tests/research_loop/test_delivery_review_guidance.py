@@ -396,7 +396,7 @@ def test_delivery_return_packet_binds_exact_request_and_current_correction(tmp_p
         assert schema['properties']['search_plan']==dict(type='null')
     else:
         assert {'decision','review'}<=set(schema['properties']['stage_intent']['enum'])
-        assert 'pre-return candidate as your baseline under the same evidence standard' in pane['repair_guidance']
+        assert 'pre-return candidate intact for comparison under the same evidence standard' in pane['repair_guidance']
         for field in ('output_repair','work_repair'):
             repair_intent=dict(intent,**{field:OutputRepairRequired('fixture','Preserve the original result.').request()})
             repair_prompt,repair_instruction,_=native.render_scientific_request(job,task,repair_intent,
@@ -676,6 +676,9 @@ def test_delivery_review_contract_has_one_owner_without_legacy_fallback(backend_
         instruction_transport=transport)
     rendered=instruction+'\n'+prompt if transport=='developer' else prompt
     assert rendered.count(contract)==1
+    assert 'every eligible candidate and competing interpretation on equal footing' in rendered
+    assert 'registration order confers no scientific preference' in rendered
+    assert 'replace it only for' not in rendered
     for removed in ('DELIVERY_REVIEW_COVERAGE','DELIVERY_REPAIR_CRITERION','RELATIVE_TARGET_GUIDANCE'):
         assert not hasattr(guidance,removed)
     assert dict(job=job,task=task)==originals
@@ -723,8 +726,8 @@ def test_repair_criterion_advice_is_frozen_only_for_final_delivery_review(monkey
     assert contract.count(comparison)==comparing
     assert rendered.count(comparison)==comparing
     if scope=='correction':
-        assert 'pre-return candidate as your baseline under the same evidence standard' in contract
-        assert rendered.count('pre-return candidate as your baseline under the same evidence standard')==1
+        assert 'pre-return candidate intact for comparison under the same evidence standard' in contract
+        assert rendered.count('pre-return candidate intact for comparison under the same evidence standard')==1
     # Only an original source at step 1 proves there could not have been a prior A.
     assert contract.count(guidance.DELIVERY_HIGH_LEVERAGE_GAPS)==(scope=='review')
     assert rendered.count(guidance.DELIVERY_HIGH_LEVERAGE_GAPS)==(scope=='review')

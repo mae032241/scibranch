@@ -3019,6 +3019,10 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
     if targets is not None and boundary == 'node_slice':
         hint['node_soft_target'] = dict(
             observed_tokens=consumed,
+            previous_observed_tokens=prior,
+            input_tokens=meter['input_tokens'],
+            cached_input_tokens=meter['cached_input_tokens'],
+            output_tokens=meter['output_tokens'],
             target_tokens=targets['max_observed_tokens'],
             active_seconds=round(duration, 1) if duration is not None else None,
             target_seconds=targets['max_seconds'],
@@ -3221,7 +3225,14 @@ def publish_review(root,job,intent,limits,meter,*,facts,observed,context_observa
                 if chosen['version']==4:
                     investment['automatic_allowed']=status['automatic_allowed']
                     investment['suppression_reason']=status['suppression_reason']
-                investment_notice=(chosen['mode']=='notice' and status['due'] and not status['cooldown']
+                # Live W calls can cross the effort threshold before any
+                # accepted receipt makes adaptive review input fresh.
+                notice_due=(chosen['mode']=='notice' and 'consecutive_calls' in state['pending_due']
+                    and counts['consecutive_calls']>=chosen['consecutive_calls']
+                    and not status['cooldown'])
+                if chosen['mode']=='notice':
+                    investment['due']=notice_due if live_observed or notice_due else None
+                investment_notice=(notice_due and job.get('role')=='W'
                     and job.get('purpose') is None and not job.get('evidence_return')
                     and not intent.get('output_repair') and not intent.get('work_repair')
                     and not job.get('final_only') and not job.get('final_report'))

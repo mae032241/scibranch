@@ -221,7 +221,7 @@ scientific stagnation or benefit.
 ```toml
 [policies.supervision]
 version = 4
-mode = "review"
+mode = "notice"
 require_fresh_input = true
 consecutive_calls = 4
 min_budget_fraction = 0.10
@@ -233,7 +233,10 @@ tokens = 0.25
 seconds = 0.25
 ```
 
-`mode="off"` disables automatic A; `notice` retains advisory behavior. Both
+The default `mode="notice"` gives non-blocking advisory notices on repeated
+same-mechanism calls; it does not automatically request A or pause W.
+Set `mode="review"` explicitly to opt into automatic A review.
+`mode="off"` disables automatic A. Both
 automatic budget fractions must be positive and at most 1; the minimum consumption
 fraction must be positive and applies to the first review and later spacing.
 V4 requires empty fixed checkpoints. An optional nonnegative
@@ -246,7 +249,8 @@ accepted work or blocking W and original query/collect. Final A, formal review
 and W's proactive consultations keep separate scopes. Identities, consumed budgets,
 review counters and waiting survive configuration changes and recovery.
 
-`mode="off"` 关闭自动 A，`notice` 保留提醒。两个自动预算比例均须为正且不超过 1；
+默认 `mode="notice"` 对同一机制下的连续重复调用给出非阻塞建议提醒，不自动请求 A 或暂停 W；
+须显式设置 `mode="review"` 才启用自动 A 评估。`mode="off"` 关闭自动 A。两个自动预算比例均须为正且不超过 1；
 最低消费比例须为正，同时约束首次与后续间隔；v4 的固定检查点必须为空。
 可选非负 `max_automatic_reviews` 是紧急次数帽。自动 A 在各有限共享预算维度按全部尝试
 实际 token／活动秒累计费用，与结论无关。缺测保留未知及已知下界，只抑制额外自动 A；

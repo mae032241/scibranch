@@ -1405,27 +1405,46 @@ def _final_probe_review():
         advisory_scope_version=1,evidence_return=delivery_review.make('delivery_review',1,0))
 
 
+@pytest.mark.parametrize('max_calls',[None,2],ids=['default_unlimited','finite_compatibility'])
+def test_final_review_probe_admission_has_no_default_call_cap(tmp_path,monkeypatch,max_calls):
+    from scidiscovery.research_loop import delivery_review,experiments
+    assert delivery_review.MAX_PROBE_CALLS is None
+    if max_calls is not None:monkeypatch.setattr(delivery_review,'MAX_PROBE_CALLS',max_calls)
+    records=experiments.Records(dict(record_dir=str(tmp_path),review_probe_only=True,
+        admission=dict(version=experiments.ADMISSION_VERSION,mode='hard')))
+    # Supply the accepted-call inventory at the admission boundary without launching an executor.
+    calls=[tmp_path/'0001-scientific']
+    monkeypatch.setattr(records,'calls',lambda:list(calls))
+    for number in range(12 if max_calls is None else max_calls):
+        assert records.admission_binding(None,debug_probe=True) is None
+        calls.append(tmp_path/f'probe-{number+1:04d}-accepted')
+    if max_calls is not None:
+        with pytest.raises(experiments.ReviewRequired,match='at most 2 accepted --probe calls per node'):
+            records.admission_binding(None,debug_probe=True)
+
+
 @pytest.mark.parametrize('backend_name,transport',[('codex','developer'),('pi','prompt')])
 @pytest.mark.parametrize('queryable',[False,True])
 def test_final_delivery_review_probe_prompt_is_narrow_and_task_relative(backend_name,transport,queryable):
-    from scidiscovery.research_loop import delivery_review,native
+    from scidiscovery.research_loop import native
     managed=_managed(2)
     managed['execution_interface'].update(reviewer_probe_only=True,capabilities=dict(query=queryable))
     if backend_name=='pi':managed['managed_tool']=None
     prompt,_,_=native.render_scientific_request(_final_probe_review(),{}, {},
         backend_name=backend_name,instruction_transport=transport,**managed)
     binding,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
-    assert binding['review_probe']==dict(max_calls=delivery_review.MAX_PROBE_CALLS,scope='this_review_node',
+    assert binding['review_probe']==dict(max_calls=None,
         default_timeout_seconds=60,candidate='../candidate',candidate_access='read-only',outputs='stdout/stderr only')
     assert binding['lifecycle']==dict(query=queryable)
     assert binding.get('blocking_tool')==(dict(server='scid_experiment',tool='exp') if backend_name=='codex' else None)
     assert binding['launcher']=='work/.task-bin/exp'
-    assert 'code/check.py within original native permissions' in prompt
+    assert 'code/<entry> within original native permissions' in prompt
     assert 'See Execution for limits, default timeout, candidate location and read-only/output bounds.' in prompt
     assert 'See exp help run for CLI syntax.' in prompt
     assert 'Override the default timeout with `--timeout-seconds`.' in prompt and 'stdout/stderr only' in prompt
     assert 'Bundle static hash/schema checks' in prompt and 'post-rework regressions' in prompt
-    assert 'Your fresh allowance of accepted probes for this review step is independent of prior review rounds.' in prompt
+    assert 'focus probes on primary-objective failure modes' in prompt
+    assert 'fresh allowance' not in prompt and 'spend remaining probes' not in prompt
     assert prompt.count('../candidate')==prompt.count('stdout/stderr only')==1
     assert 'Never repeat an uncertain run.' in prompt
     assert 'exp query --call-id' not in prompt and 'exp run --probe' not in prompt
@@ -1586,7 +1605,7 @@ def test_codex_probe_tool_keeps_native_policy_and_has_no_combined_shell(tmp_path
 
 def test_final_probe_mcp_lists_exact_narrow_schema_and_refuses_general_execution(monkeypatch):
     import io
-    from scidiscovery.research_loop import delivery_review,experiment_tool
+    from scidiscovery.research_loop import experiment_tool
     monkeypatch.setattr(experiment_tool.subprocess,'Popen',lambda *args,**kwargs:pytest.fail('No child may start'))
     frames=[dict(id=1,method='tools/list'),
         dict(id=2,method='tools/call',params=dict(name='exp',arguments=dict(arguments=['run','--script','code/x.py']))),
@@ -1598,9 +1617,9 @@ def test_final_probe_mcp_lists_exact_narrow_schema_and_refuses_general_execution
     tools=replies[0]['result']['tools']
     assert tools==[experiment_tool.REVIEW_PROBE_TOOL]
     assert tools[0]['inputSchema']==experiment_tool.TOOL['inputSchema']
-    assert 'run --probe --script code/check.py --candidate <exact-full-frozen-reference>' in tools[0]['description']
-    assert f'A fresh allowance of at most {delivery_review.MAX_PROBE_CALLS} accepted probes for this review step' in tools[0]['description']
-    assert 'independent of prior review rounds' in tools[0]['description']
+    assert 'run --probe --script code/<entry> --candidate <exact-full-frozen-reference>' in tools[0]['description']
+    assert 'fresh allowance' not in tools[0]['description']
+    assert 'independent of prior review rounds' not in tools[0]['description']
     assert 'Default 60s, override with --timeout-seconds N.' in tools[0]['description']
     assert 'bounded by executor max_seconds and the research deadline' in tools[0]['description']
     assert replies[1]['result']['isError'] is True

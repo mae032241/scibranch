@@ -19,7 +19,7 @@ When W nominates a complete candidate and asks for a whole-package audit, answer
 
 ## delivery_candidate_comparison
 
-Preserve the exact eligible baseline candidate (or pre-return candidate after rework); replace it only for a demonstrated primary-objective gain or verified fix of a material hard-requirement defect, justifying any tradeoff from evidence. Weak proxies or unvalidated label tests alone are insufficient.
+Keep the exact eligible fallback or pre-return candidate intact for comparison, and evaluate every eligible candidate and competing interpretation on equal footing against the original objectives and evidence—registration order confers no scientific preference. Justify any tradeoff from evidence; weak proxies or unvalidated label tests alone are insufficient.
 
 ## delivery_judgment
 

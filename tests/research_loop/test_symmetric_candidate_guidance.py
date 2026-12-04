@@ -50,6 +50,17 @@ def test_actual_prepared_worker_and_a_views_deliver_current_advice_and_exact_dom
         prompt,instruction,_=native.render_scientific_request(job,view,{},
             backend_name='codex',instruction_transport='prompt')
         assert prompt.count(literal)==1 and instruction.startswith(literal+'\n')
+        if role=='W':
+            for rendered in (prompt,instruction):
+                assert 'registration order gives a fallback no scientific preference' in rendered
+                assert 'all eligible candidates and competing interpretations' in rendered
+                assert 'on equal footing' in rendered
+                assert 'replace your fallback only' not in rendered.lower()
+                assert 'leave time for independent pre-delivery review' not in rendered
+                assert 'do not run a separate whole-package pre-audit before final delivery' in rendered
+                assert 'When repeated consecutive calls under the same mechanism stop producing new discriminating evidence or stop narrowing the primary gap' in rendered
+                assert 'consider consulting an independent reviewer (A) for critique or H for a competing mechanism' in rendered
+                assert 'container' not in rendered.lower()
     assert 'delivery_selection' not in judge_view
     if domain:
         assert worker_job['native_role_instruction'].endswith(DOMAIN_SUFFIX)

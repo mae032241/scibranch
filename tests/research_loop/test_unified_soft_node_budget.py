@@ -181,7 +181,8 @@ def test_w_node_hint_exposes_node_soft_target_numbers_when_shared_tokens_unlimit
     assert raw_hint['shared_observed_tokens_remaining_upper_bound'] is None
     assert raw_hint['current_work_observed_tokens_remaining_upper_bound'] is None
     assert raw_hint['node_soft_target'] == dict(
-        observed_tokens=used, target_tokens=5_000_000, active_seconds=125.4, target_seconds=3600)
+        observed_tokens=used, previous_observed_tokens=0, input_tokens=input_tokens, cached_input_tokens=input_tokens - 10_000,
+        output_tokens=40_000, target_tokens=5_000_000, active_seconds=125.4, target_seconds=3600)
     advisory = feedback.budget_hint(work)
     assert advisory['node_soft_target'] == raw_hint['node_soft_target']
     def receipt():

@@ -13,7 +13,7 @@ ADAPTIVE_REFLECTION_POLICY = dict(version=4, mode='review', consecutive_calls=4,
     min_budget_fraction=0.10, budget_checkpoints=[], max_automatic_reviews=None,
     automatic_budget_fraction=dict(tokens=0.25, seconds=0.25))
 DEFAULT_WORKER_FIRST_REFLECTION_POLICY = dict(ADAPTIVE_REFLECTION_POLICY,
-    require_fresh_input=True)
+    mode='notice', require_fresh_input=True)
 DEFAULT_POLICY = DEFAULT_WORKER_FIRST_REFLECTION_POLICY
 _UNOBSERVED = object()
 

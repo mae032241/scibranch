@@ -1,6 +1,6 @@
 """Pure immutable pre-delivery scope carried by the existing return binding."""
 KINDS = frozenset({'delivery_review', 'delivery_correction'})
-MAX_PROBE_CALLS = 6
+MAX_PROBE_CALLS = None
 
 
 def policy(value=None):

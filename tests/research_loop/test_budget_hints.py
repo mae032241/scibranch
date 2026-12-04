@@ -44,7 +44,7 @@ def advice(tmp_path, monkeypatch):
         accepted_budget.accept_native(root,1,execution.origin(root,1),intent)
         limits=budget.snapshot(root)
         if anchor:limits['advance_seconds']=anchor['advance_seconds']+5
-        limits['seconds_remaining']=100.
+        limits['seconds_remaining']=100. if max_seconds is not None else None
         head=accepted_budget.read(root)
         shared=accepted_budget.usage_from_facts(head,
             job_rows=accepted_budget.load_usage_rows(head),current_native=dict(
@@ -88,14 +88,37 @@ def test_ordinary_worker_status_is_small_dynamic_advice(advice,context):
         if context else None)
     root,_,_,_,_,_,publish=advice(role='W',fragment_policy=fragment)
     observation=(dict(context_windows=dict(coverage='live',windows_started=1),
-        context=dict(status='last_reported',total_tokens=25,model_context_window=100,
+        context=dict(status='last_reported',total_tokens=17,model_context_window=100,
             current_window=True,observed_at=123.)) if context else None)
     hint=publish(context_observation=observation)
     path=c.workspace(root,1)/'work/budget-status.json'
-    assert path.stat().st_size<=1024
+    assert path.stat().st_size<=1024+32  # Include the prior-attempt token counter.
     assert 'closeout_notices' not in hint and 'notice_keys' not in hint
     assert ('worker_context' in hint) is context and ('worker_context_windows' in hint) is context
+    assert hint['node_soft_target']==dict(observed_tokens=25,previous_observed_tokens=0,input_tokens=20,
+        cached_input_tokens=19,output_tokens=5,target_tokens=100,active_seconds=5.,target_seconds=30)
+    assert hint['shared_active_seconds_remaining']==100.
+    if context:
+        assert hint['worker_context']['total_tokens']==17
+        assert hint['worker_context']['model_context_window']==100
     assert feedback.budget_hint(c.workspace(root,1))['status']=='observed_advice'
+
+
+@pytest.mark.parametrize('breakdown,valid',[
+    ({},True),
+    (dict(input_tokens=20,cached_input_tokens=19,output_tokens=5),True),
+    (dict(previous_observed_tokens=0,input_tokens=20,cached_input_tokens=19,output_tokens=5),True),
+    (dict(previous_observed_tokens=10,input_tokens=10,cached_input_tokens=9,output_tokens=5),True),
+    (dict(previous_observed_tokens=-1,input_tokens=20,cached_input_tokens=19,output_tokens=5),False),
+    (dict(previous_observed_tokens=True,input_tokens=20,cached_input_tokens=19,output_tokens=5),False),
+    (dict(previous_observed_tokens=1.5,input_tokens=20,cached_input_tokens=19,output_tokens=5),False),
+    (dict(input_tokens=20,cached_input_tokens=21,output_tokens=5),False),
+    (dict(input_tokens=20,cached_input_tokens=-1,output_tokens=5),False),
+    (dict(input_tokens=True,cached_input_tokens=0,output_tokens=5),False),
+    (dict(input_tokens=20),False)])
+def test_feedback_retains_legacy_and_separate_token_fields_only_when_valid(breakdown,valid):
+    target=dict(observed_tokens=25,target_tokens=100,active_seconds=5.,target_seconds=30,**breakdown)
+    assert feedback.valid_node_soft_target(target) is valid
 
 
 @pytest.mark.parametrize('due',[False,None,True])
@@ -153,7 +176,24 @@ def test_unreported_continuation_keeps_previous_consumption_and_unknown(advice):
     assert hint['inflight_usage_unknown'] is True
     assert hint['current_work_observed_tokens_remaining_upper_bound']==970
     assert hint['shared_observed_tokens_remaining_upper_bound']==970
+    target=hint['node_soft_target']
+    assert target['previous_observed_tokens']==30
+    assert target['observed_tokens']==target['previous_observed_tokens']+target['input_tokens']+target['output_tokens']
+    assert feedback.budget_hint(c.workspace(root,1))['node_soft_target']==target
     assert c.read(root/'host-runtime/experiment-control/001/review.json')['observed_tokens_lower_bound']==30
+
+
+def test_unlimited_shared_time_keeps_full_budget_feedback(advice):
+    targets={role:dict(max_observed_tokens=100,max_seconds=30) for role in 'HWAE'}
+    root,_,_,_,_,_,publish=advice(role='W',max_seconds=None,role_targets=targets)
+    hint=publish()
+    result=feedback.budget_hint(c.workspace(root,1))
+    assert result['status']=='observed_advice'
+    assert result['shared_active_seconds_remaining'] is None
+    assert result['current_work_active_seconds_available'] is None
+    assert result['node_soft_target']==hint['node_soft_target']
+    assert result['node_soft_target']['observed_tokens']==25
+    assert result['node_soft_target']['previous_observed_tokens']==0
 
 
 def test_soft_target_remains_advisory_and_shared_balance_is_not_a_fresh_grant(advice):
