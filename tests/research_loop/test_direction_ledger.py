@@ -56,9 +56,10 @@ def test_actual_a_publication_keeps_unknown_completion_separate_from_proved_trig
     immutable_base=dict(goal_id='goal',max_steps=10)
     settings_ref=dict(path=str(root/'settings.json'))
     origin=dict(goal_id='goal',settings_ref=settings_ref)
-    selected=dict(supervision_policy=supervision.policy(),
+    selected=dict(supervision_policy=supervision.policy(dict(supervision.DEFAULT_POLICY,mode='review')),
         supervision_budget_basis=dict(max_tokens=1000,max_seconds=100))
     summary=accepted_search.empty();summary.update(node_count=1,last_w=1)
+    summary['supervision']=supervision.empty(selected['supervision_policy'])
     prefix=dict(branch=origin,count=1,cutoff=1,tip=None)
     current_head=None
     observations=[dict(accounted_tokens=310,observed_tokens=310,unknown_step_count=1,

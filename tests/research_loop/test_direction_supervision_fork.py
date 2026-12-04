@@ -18,7 +18,7 @@ def selected_supervision(tmp_path,request):
     parent=tmp_path/'parent'
     controller.prepare(parent,objective,public,['fixture-never-launch'],max_tokens=100 if automatic else 1000,
         max_seconds=60,max_steps=6,model='fixture',reasoning_effort='high',
-        supervision_policy=current_policy(require_fresh_input=not automatic),
+        supervision_policy=current_policy(mode='review',require_fresh_input=not automatic),
         source_restrictions=[dict(source=str(objective),restriction='clear')])
     finish(parent,1,'H',[],action='analyze',search_choice=dict(scope='A bounded target-condition question',
         commitments=[dict(label='Retained fixture mechanism',minimal_test='A target-condition observation',existing_ref=None)],

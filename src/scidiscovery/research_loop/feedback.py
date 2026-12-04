@@ -69,9 +69,11 @@ def budget_hint(work):
              and value.get('final_response_allowance') == 'original_final_a_token_overrun_authorized'
              and value.get('target_kind') == 'final_a_token_target')
     token_fields = (fields[1], fields[3])
+    time_fields = (fields[2], fields[4])
     unlimited_tokens = all(key in value and value[key] is None for key in token_fields)
-    nullable = token_fields if unlimited_tokens else (fields[3],) if final else ()
-    nullable += (fields[2], fields[4])
+    unlimited_time = not final and all(key in value and value[key] is None for key in time_fields)
+    nullable = ((token_fields if unlimited_tokens else (fields[3],) if final else ())
+                + (time_fields if unlimited_time else ()))
     if any(not (key in nullable and key in value and value[key] is None)
            and (not _finite(value.get(key)) or value[key] < 0) for key in fields):
         return unavailable

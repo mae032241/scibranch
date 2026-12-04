@@ -13,9 +13,10 @@ from current_strategy_fixtures import budget_facts
 
 
 def review(state=None, fraction=.3, *, job=None, intent=None):
+    policy=dict(supervision.DEFAULT_POLICY,mode='review')
     return supervision.worker_review(job or dict(role='W'), intent or {},
-        summary=state if state is not None else supervision.authored_question_revision(supervision.empty(),True),
-        budget_fraction=fraction, selected_policy=supervision.DEFAULT_POLICY, budget_facts=budget_facts(fraction))
+        summary=state if state is not None else supervision.authored_question_revision(supervision.empty(policy),True),
+        budget_fraction=fraction, selected_policy=policy, budget_facts=budget_facts(fraction))
 
 
 @pytest.mark.parametrize('job,intent',[
@@ -101,7 +102,8 @@ def test_one_current_cut_publishes_both_admission_pause_and_w_advice(tmp_path,mo
             assert hint['direction_review']['cutoff']['total_rounds']==0
             assert hint['closeout_notices']['review']['text']==budget_notice.WORKER_REFLECTION_TEXT
         else:
-            assert hint['research_investment']['mode']=='notice'
+            assert 'research_investment' not in hint
+            assert 'investment' not in hint.get('closeout_notices',{})
         assert ('progress' in hint.get('closeout_notices',{})) is context_due
     assert len((work/'work/budget-status.json').read_bytes())<=4096
 

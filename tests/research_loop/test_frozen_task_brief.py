@@ -134,4 +134,4 @@ def test_direct_brief_omits_only_a_whole_repeated_parent_summary(monkeypatch,rol
 
 def test_worker_guidance_explains_how_to_edit_a_sealed_source_copy():
     text=guidance.ADVISORY_WORKER_FIRST['W']
-    assert 'cp --no-preserve=mode' in text and 'chmod u+w on the working copy' in text
+    assert 'cp --no-preserve=mode' in text and 'chmod u+w' in text

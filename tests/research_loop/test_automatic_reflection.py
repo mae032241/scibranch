@@ -16,8 +16,8 @@ def investment(number, mechanism='w001.question'):
     return dict(original_call_id=f'original-{number}', mechanism_ref=mechanism, completed_receipt=True)
 
 
-def test_default_requires_new_review_input_and_preserves_declaration():
-    declared=current_policy()
+def test_opt_in_review_requires_new_review_input_and_preserves_declaration():
+    declared=current_policy(mode='review')
     before=copy.deepcopy(declared)
     state=supervision.empty(declared)
     assert worker_review(state,.3) is None
@@ -26,7 +26,7 @@ def test_default_requires_new_review_input_and_preserves_declaration():
 
 
 def test_explicit_operational_opt_out_uses_known_consumption_without_inventing_rounds():
-    state=supervision.empty(current_policy(require_fresh_input=False))
+    state=supervision.empty(current_policy(mode='review',require_fresh_input=False))
     original=copy.deepcopy(state)
     assert worker_review(state,.099) is None
     review=worker_review(state,.1)
@@ -39,7 +39,7 @@ def test_explicit_operational_opt_out_uses_known_consumption_without_inventing_r
 
 
 def test_exact_original_receipt_counts_once_and_frozen_review_covers_only_its_input():
-    state=supervision.empty()
+    state=supervision.empty(current_policy(mode='review'))
     for number in range(4):state=supervision.add_investment(state,investment(number))
     assert supervision.add_investment(state,investment(3))==state
     assert worker_review(state,None) is None
@@ -56,7 +56,7 @@ def test_exact_original_receipt_counts_once_and_frozen_review_covers_only_its_in
 
 
 def test_unknown_consumption_cannot_open_an_automatic_opportunity():
-    state=supervision.add_investment(supervision.empty(),investment(1))
+    state=supervision.add_investment(supervision.empty(current_policy(mode='review')),investment(1))
     original=copy.deepcopy(state)
     assert worker_review(state,None) is None
     status=supervision.due(state,None,budget_facts=budget_facts(None))
@@ -74,7 +74,7 @@ def test_final_request_keeps_separate_authority_and_exact_budget_scope():
 
 
 def test_public_projection_omits_private_originals_and_lineage():
-    state=supervision.add_investment(supervision.empty(),investment(1))
+    state=supervision.add_investment(supervision.empty(current_policy(mode='review')),investment(1))
     view=supervision.project(state,budget_fraction=.3,budget_facts=budget_facts(.3))
     assert view['review_kind']=='ordinary_reflection' and view['automatic_allowed']
     assert view['investment']['total_calls']==1

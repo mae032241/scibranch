@@ -42,7 +42,7 @@ def test_advice_has_no_foreground_task_or_material_selection_authority(tmp_path)
 
 
 def test_explicit_operational_review_merges_exact_w_consultation_and_charges_once(tmp_path):
-    chosen=dict(supervision.DEFAULT_POLICY,require_fresh_input=False)
+    chosen=dict(supervision.DEFAULT_POLICY,mode='review',require_fresh_input=False)
     root=_prepare_publication_instance(tmp_path,supervision_policy=chosen)
     worker=c.build_job(root,1,'W',[])
     request=publish(root,worker,tokens=1100,stage_intent='review',consultation_question=QUESTION)
@@ -78,7 +78,7 @@ def test_separate_current_final_contract_keeps_its_actions(tmp_path):
 @pytest.mark.parametrize('role,intent',[('H','revise_h'),('E','extract')])
 def test_h_e_consultation_returns_w_with_pending_cut_and_real_useful_live_interval(tmp_path,role,intent):
     from scidiscovery.research_loop import protocol, search
-    chosen=dict(supervision.DEFAULT_POLICY,require_fresh_input=False)
+    chosen=dict(supervision.DEFAULT_POLICY,mode='review',require_fresh_input=False)
     root=_prepare_publication_instance(tmp_path,supervision_policy=chosen)
     worker=c.build_job(root,1,'W',[])
     request=publish(root,worker,tokens=1100,stage_intent=intent,consultation_question=QUESTION)

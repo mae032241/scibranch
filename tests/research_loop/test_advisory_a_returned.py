@@ -14,7 +14,7 @@ from test_worker_e_consultation import publish
 
 def test_effective_advice_without_redundant_marker_seals_and_covers_exact_cut(tmp_path):
     root=_prepare_publication_instance(tmp_path,
-        supervision_policy=supervision.DEFAULT_WORKER_FIRST_REFLECTION_POLICY)
+        supervision_policy=dict(supervision.DEFAULT_WORKER_FIRST_REFLECTION_POLICY,mode='review'))
     worker=c.build_job(root,1,'W',[])
     publish(root,worker,tokens=1100,stage_intent='handoff')
     produced=controller._supervision_facts(root,c.settings(root))
@@ -67,7 +67,7 @@ def test_current_supervision_without_retired_markers_returns_advice():
 
 def test_operational_only_automatic_request_cannot_bypass_job_admission(tmp_path):
     root=_prepare_publication_instance(tmp_path,
-        supervision_policy=supervision.DEFAULT_WORKER_FIRST_REFLECTION_POLICY)
+        supervision_policy=dict(supervision.DEFAULT_WORKER_FIRST_REFLECTION_POLICY,mode='review'))
     worker=c.build_job(root,1,'W',[])
     publish(root,worker,tokens=1100,stage_intent='handoff',research_memory=None)
     produced=controller._supervision_facts(root,c.settings(root))

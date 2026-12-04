@@ -342,7 +342,7 @@ def test_v4_reflection_hint_publication_precedes_pi_metadata_ack(tmp_path):
     from test_worker_first_investment import scene
     # This publication-order fixture opts into operational reflection without
     # fabricating a newly accepted question or original experiment receipt.
-    policy = dict(supervision.DEFAULT_WORKER_FIRST_REFLECTION_POLICY, require_fresh_input=False)
+    policy = dict(supervision.DEFAULT_WORKER_FIRST_REFLECTION_POLICY, mode='review', require_fresh_input=False)
     assert policy['version'] == 4
     root, job, intent, limits, facts, live = scene(tmp_path, 'review',
         policy=policy)

@@ -491,33 +491,47 @@ def _configure_review_probe(root, job, *, support=True):
     return work,config,config_path,options
 
 
-def test_delivery_review_probe_quota_is_fresh_on_gate_closed_reassessment(tmp_path,capsys,directory_registry):
+@pytest.mark.parametrize('probe_cap', [None, 2], ids=['default-unlimited', 'explicit-cap'])
+def test_delivery_review_probe_quota_is_fresh_on_gate_closed_reassessment(
+        tmp_path,monkeypatch,capsys,directory_registry,probe_cap):
+    assert delivery_review.MAX_PROBE_CALLS is None
+    if probe_cap is not None:
+        monkeypatch.setattr(delivery_review, 'MAX_PROBE_CALLS', probe_cap)
     policy = dict(rework_enabled=True, worker_delivery_owner=False, min_rework_seconds=0,
         rework_fraction=0, max_resume_research=1)
     root,job,work,config,config_path,options,candidates = _review_probe_case(
         tmp_path,capsys,delivery_review_policy=policy)
     assert delivery_review.rework_reason(job) is None
 
-    def exhaust_quota(work, config, config_path, options):
+    def check_quota(work, config, config_path, options):
         assert options['review_probe'] is True and config['review_probe_only'] is True
+        deadline = e.review_status(config)['research_wall_deadline']
         command = ['--config', str(config_path), 'run', '--probe', '--script',
             str(work/'code/check.py'), '--candidate', candidates[0]]
-        for ordinal in range(1, delivery_review.MAX_PROBE_CALLS + 1):
-            assert e.main(command) == 0
+        count = 7 if probe_cap is None else probe_cap
+        for ordinal in range(1, count + 1):
+            seconds = {1: 300, 2: 15}.get(ordinal)
+            timeout = [] if seconds is None else ['--timeout-seconds', str(seconds)]
+            assert e.main([*command, *timeout]) == 0
             call_id = json.loads(capsys.readouterr().out)['call_id']
             assert call_id.startswith(f'probe-{ordinal:04d}-')
-            assert e.Records(config).accepted(call_id)['scope'] == config['scope']
-        assert e.main(command) != 0
-        refused = json.loads(capsys.readouterr().out)
-        assert refused['status'] == 'review_required' and refused['accepted'] is False
-        assert len(e.Records(config).probe_calls()) == delivery_review.MAX_PROBE_CALLS
+            accepted = e.Records(config).accepted(call_id)
+            assert accepted['scope'] == config['scope']
+            assert accepted['timeout_seconds'] == (60 if seconds is None else seconds)
+            assert accepted['execution_research_deadline'] == deadline
+            assert deadline == e.review_status(config)['research_wall_deadline']
+        if probe_cap is not None:
+            assert e.main(command) != 0
+            refused = json.loads(capsys.readouterr().out)
+            assert refused['status'] == 'review_required' and refused['accepted'] is False
+        assert len(e.Records(config).probe_calls()) == count
 
-    exhaust_quota(work, config, config_path, options)
+    check_quota(work, config, config_path, options)
     finish(root,3,'A',[1,2],action='resume_research',preserve_native_intent=True)
     finish(root,4,'W',[2,3],stage_intent='decision')
     reassessment = c.build_job(root,5,'A',[4],evidence_return=delivery_review.make('delivery_review',4,0))
     assert delivery_review.rework_reason(reassessment) == 'delivery_review_rework_limit'
-    exhaust_quota(*_configure_review_probe(root, reassessment))
+    check_quota(*_configure_review_probe(root, reassessment))
 
 
 @pytest.mark.parametrize('support',[True,False])
@@ -586,6 +600,7 @@ def test_extraction_probe_cli_has_its_own_timeout_and_admission(tmp_path,monkeyp
 
 @pytest.mark.process_e2e
 def test_delivery_review_probe_bridge_binds_candidate_and_limits_original_calls(tmp_path,capsys,directory_registry):
+    assert delivery_review.MAX_PROBE_CALLS is None
     root,_,work,config,config_path,options,candidates=_review_probe_case(tmp_path,capsys)
     assert options['review_probe'] is True and config['review_probe_only'] is True
     candidate=candidates[0]
@@ -598,15 +613,17 @@ def test_delivery_review_probe_bridge_binds_candidate_and_limits_original_calls(
     command=['run','--probe','--script','code/check.py','--candidate',candidate]
     with bridge.serve(work/bridge.SUBMISSION_DIRECTORY,config_path,work,
             launch=lambda *args:pytest.fail('review probe used host Local execution')):
-        for ordinal in range(delivery_review.MAX_PROBE_CALLS):
+        for ordinal in range(7):
             seconds = {0: 300, 1: 15}.get(ordinal)
             timeout = [] if seconds is None else ['--timeout-seconds', str(seconds)]
             response=bridge.client(work/bridge.SUBMISSION_DIRECTORY,[*command,*timeout])
             assert response['code']==0,response
             call=response['result']['call_id']
+            assert call.startswith(f'probe-{ordinal + 1:04d}-')
             assert response['result']['debug_probe'] is True
             assert 'review_probe_candidate' not in json.dumps(response)
             accepted=e.Records(config).accepted(call)
+            assert accepted['scope']==config['scope']
             assert accepted['timeout_seconds']==(60 if seconds is None else seconds)
             binding=accepted['review_probe_candidate']
             assert binding['reference']==candidate and Path(binding['path']).is_absolute()
@@ -615,8 +632,16 @@ def test_delivery_review_probe_bridge_binds_candidate_and_limits_original_calls(
             assert accepted['code_version']['selection']=='file'
             assert accepted['execution_research_deadline']==e.review_status(config)['research_wall_deadline']
             assert bridge.client(work/bridge.SUBMISSION_DIRECTORY,['query','--call-id',call])['code']==0
+        assert len(e.Records(config).probe_calls())==7
+        review_path=Path(config['admission']['directory'])/'review.json'
+        c.write(review_path,dict(c.read(review_path),pending=True,reason='reserve_reached'))
+        assert e.review_status(config)['reason']=='reserve_reached'
         refused=bridge.client(work/bridge.SUBMISSION_DIRECTORY,command)
-        assert refused['code']!=0 and len(e.Records(config).calls())==delivery_review.MAX_PROBE_CALLS
+        assert refused['code']!=0,refused
+        assert refused['result']['status']=='budget_exhausted'
+        assert refused['result']['accepted'] is False
+        assert refused['result']['reason']=='shared_budget_exhausted'
+        assert len(e.Records(config).calls())==7
     assert len(directory_registry['submitted'])==1  # The bridge runs in its own process.
     for arguments in (['run','--script','code/check.py'],['fetch','--source','/candidate','--to','artifacts/copied'],
             ['compile','--implementation','code/check.py','--scientific-files','missing.json','--output','artifacts/new']):
@@ -626,7 +651,7 @@ def test_delivery_review_probe_bridge_binds_candidate_and_limits_original_calls(
     assert e.main(['--config',str(config_path),'run','--probe','--script',str(work/'code/check.py'),
         '--candidate','W002-C001'])==2
     capsys.readouterr()
-    assert len(e.Records(config).calls())==delivery_review.MAX_PROBE_CALLS
+    assert len(e.Records(config).calls())==7
 
 
 @pytest.mark.process_e2e

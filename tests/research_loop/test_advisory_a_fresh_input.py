@@ -13,7 +13,7 @@ from scidiscovery.research_loop.routing import Route
 from test_worker_first_investment import scene, publish
 
 
-POLICY=supervision.DEFAULT_WORKER_FIRST_REFLECTION_POLICY
+POLICY=dict(supervision.DEFAULT_WORKER_FIRST_REFLECTION_POLICY, mode='review')
 
 
 def facts(tokens=2000,seconds=200,*,complete=True):
@@ -24,13 +24,15 @@ def facts(tokens=2000,seconds=200,*,complete=True):
 def test_new_default_and_export_keep_explicit_fresh_input_requirement(tmp_path):
     root,_=prepare(tmp_path)
     selected=c.settings(root)
-    assert selected['supervision_policy']==POLICY
-    assert POLICY['require_fresh_input'] is True
+    default=supervision.DEFAULT_WORKER_FIRST_REFLECTION_POLICY
+    assert selected['supervision_policy']==default
+    assert default['mode']=='notice'
+    assert default['require_fresh_input'] is True
     document=research_config.to_document(root,selected)
     text=configuration_form.export_toml(configuration_form.imported(document,base=root))
     options=research_config.from_document(tomllib.loads(text),base=root)
-    assert supervision.policy(options['supervision_policy'])==POLICY
-    assert research_config.validate_update(root,document)['supervision_policy']==POLICY
+    assert supervision.policy(options['supervision_policy'])==default
+    assert research_config.validate_update(root,document)['supervision_policy']==default
 
 
 @pytest.mark.parametrize('value',[None,0,1,'true',[],{}])
