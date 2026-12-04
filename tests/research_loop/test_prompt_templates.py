@@ -232,8 +232,22 @@ def test_extract_probe_help_has_no_raw_template_markers():
     help_text = prompts.load('runtime_protocol', 'extract_probe_help')
     assert 'exp run --probe --script code/<entry> [--timeout-seconds N]' in help_text
     assert 'zero copying or hashing' in help_text
-    assert 'exp query --call-id <call-id>' in help_text
+    assert 'Never repeat an uncertain run.' in help_text
+    assert 'exp query --call-id' not in help_text
     assert '{{' not in help_text and '}}' not in help_text
+
+
+def test_delivery_guidance_uses_the_same_evidence_standard_for_a_and_w():
+    standard = 'demonstrated primary-objective gain or verified fix of a material hard-requirement defect'
+    comparison = guidance.DELIVERY_CANDIDATE_COMPARISON
+    assert 'baseline candidate (or pre-return candidate after rework)' in comparison
+    assert standard in comparison
+    for role_guidance, fallback in ((guidance.ADVISORY_WORKER_FIRST, 'nominate'),
+                                    (guidance.WORKER_DELIVERY_OWNER, 'deliver')):
+        worker = role_guidance['W'].lower()
+        assert standard in worker
+        assert 'tradeoff justified from evidence' in worker
+        assert f'{fallback} the verified fallback itself' in worker
 
 
 def test_role_guidance_headroom():

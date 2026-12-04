@@ -269,6 +269,8 @@ def test_combined_shell_recipe_is_delivered_once_without_changing_wait_permissio
     assert ('<edits> && work/.task-bin/exp run <assigned arguments>' in prompt) is (not same)
     assert ('login:false' in prompt) is (not same)
     assert ('--wait-seconds 0' in prompt) is (allowed and context!='unchanged')
+    early_receipt_help='For an early receipt, follow its handoff and review the original call when it finishes.'
+    assert (early_receipt_help in prompt) is (allowed and not same)
     assert PRIVATE_HOST not in prompt
     assert schema==c.result_schema('W',**c.response_options(job))
     if context!='unchanged':
@@ -360,17 +362,29 @@ def test_first_correction_recipe_uses_only_its_frozen_mechanisms(has_mechanism):
     from scidiscovery.research_loop import native
     job=_worker(6,correction=True)
     if not has_mechanism:job['search']['breadth']['mechanisms']=[]
+    managed=_managed(6)
+    managed['execution_interface']['worker_run_max_seconds']=3600
     prompt,_,_=native.render_scientific_request(job,{}, {},backend_name='codex',
-        instruction_transport='developer',**_managed(6))
+        instruction_transport='developer',**managed)
+    binding,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
+    assert ('run_timeout' in binding) is has_mechanism
     assert 'Example JSON' not in prompt and '--research work/research.json' not in prompt
     assert ('exp run --script code/<entry> --mechanism N' in prompt) is has_mechanism
     if not has_mechanism:
+        managed=_managed(6)
+        managed.pop('managed_tool')
         handoff,_,_=native.render_scientific_request(job,{},dict(context_mode='new_context',
             continuation_kind='reentry',attempt=1,session=dict(thread_id='original')),
-            backend_name='codex',instruction_transport='developer',resume_session_accepted=False,**_managed(6))
+            backend_name='codex',instruction_transport='developer',resume_session_accepted=False,**managed)
         assert '\nExecution: ' in handoff
         exec_section=handoff.split('\nExecution: ',1)[1]
         assert 'exp run --script code/<entry> --mechanism N' not in handoff and '--mechanism N' not in exec_section
+        for rendered in (prompt,handoff):
+            assert 'Use retained evidence only; this correction has no frozen mechanism for new execution.' in rendered
+            assert 'standalone experiment already prepared elsewhere' not in rendered
+            assert 'task-bound executable on PATH' not in rendered
+            assert 'launcher and code/<entry> paths' not in rendered
+    assert 'using --mechanism N when one is frozen; otherwise retained evidence only' in prompt
 
 
 @pytest.mark.parametrize('accepted',[True,False])
@@ -1358,22 +1372,24 @@ def _final_probe_review():
 
 
 @pytest.mark.parametrize('backend_name,transport',[('codex','developer'),('pi','prompt')])
-def test_final_delivery_review_probe_prompt_is_narrow_and_task_relative(backend_name,transport):
+@pytest.mark.parametrize('queryable',[False,True])
+def test_final_delivery_review_probe_prompt_is_narrow_and_task_relative(backend_name,transport,queryable):
     from scidiscovery.research_loop import delivery_review,native
     managed=_managed(2)
-    managed['execution_interface']=dict(managed['execution_interface'],reviewer_probe_only=True)
+    managed['execution_interface'].update(reviewer_probe_only=True,capabilities=dict(query=queryable))
     prompt,_,_=native.render_scientific_request(_final_probe_review(),{}, {},
         backend_name=backend_name,instruction_transport=transport,**managed)
     binding,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
     assert binding['review_probe']==dict(max_calls=delivery_review.MAX_PROBE_CALLS,scope='this_review_node',
         max_seconds=15,candidate='../candidate',candidate_access='read-only',outputs='stdout/stderr only')
-    assert binding['lifecycle']==dict(query=True)
+    assert binding['lifecycle']==dict(query=queryable)
     assert binding['blocking_tool']==dict(server='scid_experiment',tool='exp')
     assert binding['launcher']=='work/.task-bin/exp'
     assert 'exp run --probe --script code/check.py --candidate <exact-full-frozen-reference> [--timeout-seconds N]' in prompt
     assert f'a fresh allowance of at most {delivery_review.MAX_PROBE_CALLS} accepted probes for this review step' in prompt
     assert 'independent of prior review rounds' in prompt
-    assert 'exp query --call-id <call-id>' in prompt
+    assert 'Never repeat an uncertain run.' in prompt
+    assert ('exp query --call-id <call-id>' in prompt) is queryable
     for forbidden in ('scid_experiment.shell','one non-login shell call','--register','--mechanism',
             'standalone experiment already prepared elsewhere','Use capabilities or describe',PRIVATE_HOST):
         assert forbidden not in prompt
@@ -1407,21 +1423,40 @@ def _extraction_consultation():
 
 
 @pytest.mark.parametrize('backend_name,transport',[('codex','developer'),('pi','prompt')])
-def test_extraction_probe_prompt_is_narrow_and_task_relative(backend_name,transport):
+@pytest.mark.parametrize('queryable',[False,True])
+def test_extraction_probe_prompt_is_narrow_and_task_relative(backend_name,transport,queryable):
     from scidiscovery.research_loop import native, prompts
     managed=_managed(2)
-    managed['execution_interface'].update(extract_probe_only=True)
+    managed['execution_interface'].update(extract_probe_only=True,capabilities=dict(query=queryable))
     managed['managed_tool']['shell_tool']='shell'
     prompt,instruction,_=native.render_scientific_request(_extraction_consultation(),{}, {},
         backend_name=backend_name,instruction_transport=transport,**managed)
     binding,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
-    assert binding==dict(command=['exp'],lifecycle=dict(query=True),result_protocol='local-result-v1',
+    assert binding==dict(command=['exp'],lifecycle=dict(query=queryable),result_protocol='local-result-v1',
         extract_probe=dict(max_seconds=60,default_timeout_seconds=30,access='read-only',outputs='stdout/stderr only'),
         launcher='work/.task-bin/exp',blocking_tool=dict(server='scid_experiment',tool='exp'))
     assert prompts.load('runtime_protocol','extract_probe_help') in prompt
+    assert 'Never repeat an uncertain run.' in prompt
+    assert ('exp query --call-id <call-id>' in prompt) is queryable
     for forbidden in ('scid_experiment.shell','--register','--candidate','--mechanism',
             'standalone experiment already prepared elsewhere','Use capabilities or describe',PRIVATE_HOST):
         assert forbidden not in prompt and forbidden not in instruction
+
+
+@pytest.mark.parametrize('job_factory,probe_flag',[
+    (_final_probe_review,'reviewer_probe_only'),(_extraction_consultation,'extract_probe_only')])
+@pytest.mark.parametrize('update',[dict(continuation_kind='reentry'),dict(execution_wake=True)],ids=['resume','wake'])
+def test_unchanged_probe_turn_does_not_repeat_execution_help(job_factory,probe_flag,update):
+    from scidiscovery.research_loop import native
+    managed=_managed(2)
+    managed['execution_interface'][probe_flag]=True
+    intent=dict(context_mode='same_context',session=dict(thread_id='original'),**update)
+    prompt,_,_=native.render_scientific_request(job_factory(),{},intent,backend_name='codex',
+        instruction_transport='developer',execution_binding_unchanged=True,**managed)
+    assert '\nExecution: ' not in prompt
+    assert 'exp run --probe' not in prompt
+    assert 'fresh allowance' not in prompt
+    assert 'exp query --call-id' not in prompt
 
 
 @pytest.mark.parametrize('change,intent,author,final_return',[

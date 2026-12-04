@@ -14,11 +14,11 @@ Early on, pass available public checks and register one complete fallback meetin
 
 ## delivery_control
 
-Do not stop for final A while remaining budget and permissions still allow a feasible stronger method, representation or fix that could materially improve a primary objective or close an open target, generalization or runtime gap—do not downgrade such open gaps into mere limitations. {{> role_w#delivery_validation}} Before asking final A, confirm any replacement beats your fallback without regressions (otherwise nominate the verified fallback itself), then report the exact candidate, evidence, metrics, unmet targets and limitations.
+Do not stop for final A while remaining budget and permissions still allow a feasible stronger method, representation or fix that could materially improve a primary objective or close an open target, generalization or runtime gap—do not downgrade such open gaps into mere limitations. {{> role_w#delivery_validation}} Before asking final A, replace your fallback only for a demonstrated primary-objective gain or verified fix of a material hard-requirement defect, with no unaddressed material regression and any tradeoff justified from evidence (otherwise nominate the verified fallback itself), then report the exact candidate, evidence, metrics, unmet targets and limitations.
 
 ## delivery_owner_handoff
 
-Do not submit while remaining budget and permissions still allow a feasible stronger method, representation or fix that could materially improve a primary objective or close an open target, generalization or runtime gap—do not downgrade such open gaps into mere limitations. {{> role_w#delivery_validation}} Confirm any replacement beats your fallback without regressions (otherwise deliver the verified fallback itself). Deliver the best verified registered candidate, self-contained with exact originals reproducing key claims, comparisons and metrics (or report why none is deliverable), stating unmet targets, uncertainty and limits.
+Do not submit while remaining budget and permissions still allow a feasible stronger method, representation or fix that could materially improve a primary objective or close an open target, generalization or runtime gap—do not downgrade such open gaps into mere limitations. {{> role_w#delivery_validation}} Replace your fallback only for a demonstrated primary-objective gain or verified fix of a material hard-requirement defect, with no unaddressed material regression and any tradeoff justified from evidence (otherwise deliver the verified fallback itself). Deliver the best verified registered candidate, self-contained with exact originals reproducing key claims, comparisons and metrics (or report why none is deliverable), stating unmet targets, uncertainty and limits.
 
 ## delivery_validation
 
@@ -38,7 +38,7 @@ Audit each independent graded output and gate separately so a strong result cann
 
 ## delivery_return_repair_common
 
-Address each decision_request criterion against the original requirement. {{> role_a#delivery_candidate_comparison}} Do not repeat resolved criteria; once material gaps close or cannot feasibly be resolved within remaining budget,
+Address each decision_request criterion against the original requirement without repeating resolved criteria. Keep the exact eligible pre-return candidate as your baseline under the same evidence standard; weak proxies or unvalidated label tests alone are insufficient. When done,
 
 ## delivery_return_repair
 
@@ -46,7 +46,7 @@ Address each decision_request criterion against the original requirement. {{> ro
 
 ## worker_delivery_owner_return_repair
 
-{{> role_w#delivery_return_repair_common}} submit the registered self-contained result (or report why none is deliverable), citing adverse results, timeouts and untested concerns.
+{{> role_w#delivery_return_repair_common}} submit the exact validated deliverable, citing adverse results, timeouts and untested concerns.
 
 ## bounded_subagent_guardrail
 
@@ -70,7 +70,7 @@ Use subagents only where your backend supports and permits them; otherwise do sm
 
 ## contract_delivery_correction_common
 
-against its exact decision_request criterion, within the remaining original budget and the mechanisms already frozen for it (--mechanism N). Do not declare new mechanisms, widen the research or consult other roles. {{> role_a#delivery_candidate_comparison}}
+against its exact decision_request criterion, within the remaining original budget and any mechanisms already frozen for it (using --mechanism N when one is frozen; otherwise retained evidence only). Do not declare new mechanisms, widen the research or consult other roles. Keep the exact eligible pre-return candidate as your baseline under the same evidence standard; weak proxies or unvalidated label tests alone are insufficient.
 
 ## contract_delivery_correction
 

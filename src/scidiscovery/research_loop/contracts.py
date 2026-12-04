@@ -529,8 +529,9 @@ def response_instructions(job):
     elif job['role']=='A':
         fields.pop('implementation_reuse')
     if job['role']=='A' and job.get('purpose')!='worker_consultation':
-        fields['delivery_selection']=('To deliver, put only one exact existing candidate ID or listed reference in candidate_recommendation; put rationale in route_reason, and state any gaps in '
-            'outputs or receipts; a delivery with stated gaps is acceptable.')
+        if not job.get('final_only') or (job.get('delivery_sources') or {}).get('items'):
+            fields['delivery_selection']=('To deliver, put only one exact existing candidate ID or listed reference in candidate_recommendation; put rationale in route_reason, and state any gaps in '
+                'outputs or receipts; a delivery with stated gaps is acceptable.')
         if job.get('purpose')=='closeout':
             fields['closeout_response']=('This is the final step: choose one of the action options. No new work or audit is possible.'
                 if job.get('final_only') else 'This is closeout: choose deliver, audit, finish or wait. No new exploration is possible.')
@@ -590,9 +591,7 @@ def response_instructions(job):
             +('  decision: submit the corrected deliverable and exact evidence.\n'
                 if job.get('worker_delivery_owner') is True else
                 '  decision: return to the final A for its one reassessment.\n')
-            +'Address only the requesting A\'s decision_request with one bounded focused check and report against its exact criterion; '
-            'you choose methods within the existing authorisation. '
-            'No H/A/E consultation or new search: leave search_plan null or omitted.\n'
+            +'You choose methods within the existing authorisation; leave search_plan null or omitted.\n'
             +IMPLEMENTATION_REUSE)
     if guidance.advisory_assessment(job):
         fields.pop('delivery_selection',None)

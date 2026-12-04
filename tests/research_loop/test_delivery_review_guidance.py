@@ -396,7 +396,7 @@ def test_delivery_return_packet_binds_exact_request_and_current_correction(tmp_p
         assert schema['properties']['search_plan']==dict(type='null')
     else:
         assert {'decision','review'}<=set(schema['properties']['stage_intent']['enum'])
-        assert guidance.DELIVERY_CANDIDATE_COMPARISON in pane['repair_guidance']
+        assert 'pre-return candidate as your baseline under the same evidence standard' in pane['repair_guidance']
         for field in ('output_repair','work_repair'):
             repair_intent=dict(intent,**{field:OutputRepairRequired('fixture','Preserve the original result.').request()})
             repair_prompt,repair_instruction,_=native.render_scientific_request(job,task,repair_intent,
@@ -534,14 +534,18 @@ def test_resume_research_is_not_an_ordinary_or_protected_a_action(tmp_path,scope
 
 
 @pytest.mark.parametrize('backend_name',['codex','protocol'])
-def test_protected_current_uses_shared_delivery_judgment_without_new_work(tmp_path,backend_name):
+@pytest.mark.parametrize('has_delivery_sources',[False,True])
+def test_protected_current_uses_shared_delivery_judgment_without_new_work(tmp_path,backend_name,has_delivery_sources):
     job=dict(role='A',step=3,handoff_protocol=c.HANDOFF_PROTOCOL,research_strategy_version=3,advisory_scope_version=1,
-        purpose='closeout',final_only=True,delivery_sources=dict(items=[dict(candidate='retained')]),
+        purpose='closeout',final_only=True,delivery_sources=dict(items=[dict(candidate='retained')] if has_delivery_sources else []),
         native_role_instruction=guidance.ADVISORY_WORKER_FIRST['A'])
     task=c.response_instructions(job)
     prompt,instruction,schema=native.render_scientific_request(job,task,{},backend_name=backend_name,
         instruction_transport='prompt',final_return=True)
-    assert set(schema['properties']['next_action']['enum'])=={'deliver','finish'}
+    assert set(schema['properties']['next_action']['enum'])==({'deliver','finish'} if has_delivery_sources else {'finish'})
+    assert ('candidate_recommendation' in schema['properties']) is has_delivery_sources
+    assert ('delivery_selection' in task) is has_delivery_sources
+    assert 'closeout_response' in task
     assert task['role_contract'].count(guidance.DELIVERY_JUDGMENT)==1
     assert guidance.DELIVERY_JUDGMENT not in prompt+instruction
     final_report=guidance.final_report()
@@ -556,7 +560,8 @@ def test_protected_current_uses_shared_delivery_judgment_without_new_work(tmp_pa
         candidate_recommendation=None))
     assert c.science_payload(raw,'A',**c.response_options(job))['candidate_recommendation'] is None
     c.write(raw,dict(c.read(raw),next_action='deliver'))
-    with pytest.raises(OutputRepairRequired,match='explicit existing candidate'):
+    expected_error='explicit existing candidate' if has_delivery_sources else 'expected one of finish'
+    with pytest.raises(OutputRepairRequired,match=expected_error):
         c.science_payload(raw,'A',**c.response_options(job))
 
 
@@ -714,9 +719,12 @@ def test_repair_criterion_advice_is_frozen_only_for_final_delivery_review(monkey
     assert contract.count(guidance.DELIVERY_JUDGMENT)==judging
     assert rendered.count(guidance.DELIVERY_JUDGMENT)==judging
     comparison=guidance.DELIVERY_CANDIDATE_COMPARISON
-    comparing=scope in {'review','unknown_review','reassessment','gate_closed','correction','protected','closeout'}
+    comparing=scope in {'review','unknown_review','reassessment','gate_closed','protected','closeout'}
     assert contract.count(comparison)==comparing
     assert rendered.count(comparison)==comparing
+    if scope=='correction':
+        assert 'pre-return candidate as your baseline under the same evidence standard' in contract
+        assert rendered.count('pre-return candidate as your baseline under the same evidence standard')==1
     # Only an original source at step 1 proves there could not have been a prior A.
     assert contract.count(guidance.DELIVERY_HIGH_LEVERAGE_GAPS)==(scope=='review')
     assert rendered.count(guidance.DELIVERY_HIGH_LEVERAGE_GAPS)==(scope=='review')

@@ -54,7 +54,7 @@ def _direct_task_brief(job, task):
         return None  # Sparse or historical frozen tasks keep their original entry.
     rules=c.response_instructions(job)
     brief={key:value for key,value in task.items()
-        if key not in {*rules,'public_root','implementation_reuse','lineage','execution_facts','research_notes','research_note_recording',
+        if key not in {*rules,'public_root','implementation_reuse','delivery_selection','lineage','execution_facts','research_notes','research_note_recording',
             'experiment_execution','managed_execution_wait'}}
     lineage=task.get('lineage')
     if isinstance(lineage,dict):
@@ -413,6 +413,8 @@ def _execution_request_binding(job, intent, interface, command, launcher, tool, 
     binding=dict(command=command,lifecycle=interface['capabilities'],result_protocol=interface['result_protocol'])
     if allow_early_receipt:
         binding['allow_early_receipt'] = True
+    empty_correction=(delivery_review.scope(job)=='delivery_correction'
+        and not ((job.get('search') or {}).get('breadth') or {}).get('mechanisms'))
     if delivery_review.scope(job)=='delivery_correction':
         binding['frozen_mechanisms']=[dict(number=row['ordinal'],mechanism_ref=row['mechanism_ref'])
             for row in ((job.get('search') or {}).get('breadth') or {}).get('mechanisms',[])]
@@ -428,7 +430,7 @@ def _execution_request_binding(job, intent, interface, command, launcher, tool, 
             binding['early_receipt_usage']=('For independent background runs, submit successively with '
                 '`exp run <args> --wait-seconds 0` and follow each handoff. Retrieve each by returned '
                 '`call_id` with `exp query --call-id <id>`; omit `--wait-seconds` to wait for completion.')
-        if 'worker_run_max_seconds' in interface:
+        if 'worker_run_max_seconds' in interface and not empty_correction:
             binding['run_timeout']=dict(max_seconds=interface['worker_run_max_seconds'],
                 usage='For a short probe, exp run --timeout-seconds N stops the experiment at N seconds. The research deadline can end it earlier.')
             if 'worker_run_default_timeout_seconds' in interface:
@@ -764,32 +766,35 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
     if execution_interface is not None and not author and not output_repair:
         from . import experiment_client
         bounded_client=managed_launcher is not None or experiment_client.supports_same_turn_wait(execution_interface)
+        scope=delivery_review.scope(job)
+        empty_correction=(scope=='delivery_correction'
+            and not ((job.get('search') or {}).get('breadth') or {}).get('mechanisms'))
         combined_shell=(job['role']=='W' and managed_launcher is not None and not final_return
-            and not job.get('final_only') and not job.get('final_report')
-            and not (delivery_review.scope(job)=='delivery_correction'
-                and not ((job.get('search') or {}).get('breadth') or {}).get('mechanisms',[])))
+            and not job.get('final_only') and not job.get('final_report') and not empty_correction)
         direct_shell=combined_shell and (managed_tool or {}).get('shell_tool')=='shell'
         exp_available=managed_tool is not None or managed_launcher is not None or managed_command==['exp']
         bridge_available=managed_tool is not None or managed_launcher is not None
         queryable=exp_available and execution_interface['capabilities'].get('query') is True
         binding_introduced=((not same_context or continuation or prior is not None and not execution_binding_unchanged)
                 and not (prior is not None and execution_binding_unchanged
-                    and delivery_review.scope(prior)==delivery_review.scope(job)))
+                    and delivery_review.scope(prior)==scope))
         if binding_introduced:
             # A fresh context, or a resumed thread now bound to another node.
             tool_binding=_execution_request_binding(job,intent,execution_interface,managed_command,
                 managed_launcher,managed_tool,final_return=final_return,allow_early_receipt=allow_early_receipt)
             prompt+='\nExecution: '+json.dumps(tool_binding,ensure_ascii=False,separators=(',',':'))
         execution_help=''
-        if review_probe:
+        if review_probe and binding_introduced:
             execution_help+=' '+prompts.render('runtime_protocol','review_probe_help',
                 max_probe_calls=delivery_review.MAX_PROBE_CALLS)
-        if extract_probe:
+        if extract_probe and binding_introduced:
             execution_help+=' '+prompts.load('runtime_protocol','extract_probe_help')
+        if binding_introduced and (review_probe or extract_probe) and queryable:
+            execution_help+=' Recover an original call with `exp query --call-id <call-id>`.'
         if direct_shell and (not same_context or not execution_binding_unchanged):
             execution_help+=(' For shell commands containing exp run, pass the whole command directly to '
                 'scid_experiment.shell. It waits for shell exit and returns the output.')
-        if not same_context and not (review_probe or extract_probe):
+        if not same_context and not (review_probe or extract_probe or empty_correction):
             if managed_tool is not None and not combined_shell:
                 execution_help+=' For a standalone experiment already prepared elsewhere, scid_experiment.exp is an option.'
             elif managed_launcher is not None:
@@ -800,8 +805,8 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
         else:prompt+=execution_help
         if job['role']=='W':
             from . import worker_research
-            if delivery_review.scope(job)=='delivery_correction' and (not same_context or first_delivery_correction):
-                if not ((job.get('search') or {}).get('breadth') or {}).get('mechanisms',[]):
+            if scope=='delivery_correction' and (not same_context or first_delivery_correction):
+                if empty_correction:
                     prompt+=' Use retained evidence only; this correction has no frozen mechanism for new execution.'
                 else:
                     prompt+=' Run with `exp run --script code/<entry> --mechanism N` using the frozen number.'
@@ -838,8 +843,9 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
                     execution_help+=(' When the edit and check are known, use one non-login shell call to edit, submit and review. '
                         'Submit only after the edit succeeds: `<edits> && work/.task-bin/exp run <assigned arguments>`. '
                         'Use the assigned mechanism and wait options. In that call, check the terminal receipt or retained '
-                        'output against the criterion and return the call ID and observed result. '
-                        'For an early receipt, follow its handoff and review the original call when it finishes.')
+                        'output against the criterion and return the call ID and observed result.')
+                    if allow_early_receipt:
+                        execution_help+=' For an early receipt, follow its handoff and review the original call when it finishes.'
                     if not direct_shell:
                         if backend_name=='codex':execution_help+=' Set login:false.'
                         if managed_tool is not None:execution_help+=' If the shell yields, wait on the same session.'

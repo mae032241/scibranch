@@ -32,11 +32,11 @@ Use its decision_request from the task or the original in node history.
 
 ## delivery_correction
 
-The final A step {{step}} requested one bounded focused check before reassessment. {{question_clause}} {{instruction}}
+The final A step {{step}} requested a targeted check before reassessment. {{question_clause}} {{instruction}}
 
 ## delivery_correction_owner
 
-Independent review at A step {{step}} requires one bounded focused check. {{question_clause}} {{instruction}}
+Independent review at A step {{step}} requires a targeted check. {{question_clause}} {{instruction}}
 
 ## resume_research_question
 
@@ -124,7 +124,7 @@ Look for conclusions the evidence does not support, counterevidence or alternati
 
 ## worker_consultation_revise_h
 
-W is asking for a consultation in inputs/parents/{{step}}/conclusion.json.{{request_clause}}{{question_clause}} Propose genuinely new competing mechanisms, representations or decompositions outside W's current family rather than picking or blending existing candidates, paired with the cheapest falsifying or distinguishing check, or say plainly if no genuinely new alternative exists. {{session_note}}
+W is asking for a consultation in inputs/parents/{{step}}/conclusion.json.{{request_clause}}{{question_clause}} Answer with fresh competing alternatives beyond W's current line and their cheapest discriminating checks, or say plainly if none exists. {{session_note}}
 
 ## worker_consultation_default
 
