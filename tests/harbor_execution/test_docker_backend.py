@@ -530,6 +530,28 @@ print('extraction diagnostic', file=sys.stderr)
 
 
 @pytest.mark.process_e2e
+def test_shell_runner_ignores_inherited_extract_probe_env_but_rejects_request_flag(tmp_path):
+    invoke, root, marker, _ = _native_queue_call(
+        tmp_path, "shell", scoped=False, seconds=8., environment=dict(os.environ, extract_probe="true"))
+    first = invoke("launch")
+    assert first["state"] in {"running", "succeeded"}
+    terminal = _native_terminal(lambda _: invoke("status"))
+    assert terminal["state"] == "succeeded"
+    assert marker.exists()
+
+    rejected_root = tmp_path / "rejected"
+    rejected_root.mkdir()
+    _, req_root, req_marker, _ = _native_queue_call(rejected_root, "shell", scoped=False, seconds=8.)
+    request_sh = req_root / "control/request.sh"
+    request_sh.write_text(request_sh.read_text() + "extract_probe=true\n")
+    for op in ("launch", "supervise"):
+        result = subprocess.run(["/bin/bash", str(req_root / "control/runner.sh"), op, str(req_root)],
+            capture_output=True, text=True, timeout=4)
+        assert result.returncode == 5
+    assert not req_marker.exists()
+
+
+@pytest.mark.process_e2e
 @pytest.mark.parametrize("runner_mode", ["python", "shell"])
 @pytest.mark.parametrize("outcome", ["released", "cancelled", "timeout"])
 def test_scoped_native_queue_waits_cancels_or_expires_without_starting_twice(

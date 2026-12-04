@@ -40,6 +40,7 @@ operation=$1
 root=$2
 control=$root/control
 [[ -f "$control/request.sh" ]] || exit 3
+extract_probe=false
 source "$control/request.sh"
 log_truncated=false
 
