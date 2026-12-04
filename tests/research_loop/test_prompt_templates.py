@@ -230,11 +230,22 @@ def test_rendered_prompts_have_no_unresolved_markers(monkeypatch):
 
 def test_extract_probe_help_has_no_raw_template_markers():
     help_text = prompts.load('runtime_protocol', 'extract_probe_help')
-    assert 'exp run --probe --script code/<entry> [--timeout-seconds N]' in help_text
+    assert 'See exp help run for CLI syntax.' in help_text
+    assert 'Override the default timeout with `--timeout-seconds`.' in help_text
+    assert 'Do not modify original task files.' in help_text
+    assert '/root/data/...' in help_text and 'private execution scratch' in help_text
+    assert 'stdout/stderr only' in help_text
     assert 'zero copying or hashing' in help_text
     assert 'Never repeat an uncertain run.' in help_text
+    assert 'exp run --probe' not in help_text
     assert 'exp query --call-id' not in help_text
     assert '{{' not in help_text and '}}' not in help_text
+
+
+def test_generic_templates_are_executor_neutral():
+    for name in EXPECTED_TEMPLATES:
+        for section, text in prompts.sections(name).items():
+            assert 'container' not in text.lower(), f'{name}#{section}'
 
 
 def test_delivery_guidance_uses_the_same_evidence_standard_for_a_and_w():

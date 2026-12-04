@@ -137,10 +137,10 @@ def test_execution_guidance_binds_real_launcher_and_supported_blocking_tool(back
     # alias reaches the model, including when the blocking tool is available.
     assert facts['launcher']=='work/.task-bin/exp'
     assert '/task/work/.task-bin/exp' not in prompt
-    assert '<edits> && work/.task-bin/exp run <assigned arguments>' in prompt
-    assert prompt.count('scid_experiment.exp')==int(blocking_tool)
-    if tool is not None:
-        assert prompt.index('<edits> &&')<prompt.index('scid_experiment.exp')
+    assert 'Batch known edits and exp submission in one non-login shell call.' in prompt
+    assert 'Submit only after the edits succeed.' in prompt
+    assert 'Check the terminal receipt or retained output against the criterion and return the call ID and observed result.' in prompt
+    assert 'scid_experiment.exp' not in prompt and '<edits>' not in prompt
     shell_wait=backend_name=='codex' and not blocking_tool
     for marker in ('exec_command','write_stdin','yield_time_ms:30000'):
         assert (marker in prompt) is shell_wait
@@ -152,9 +152,9 @@ def test_execution_guidance_binds_real_launcher_and_supported_blocking_tool(back
             'handoff.action finalize_response','return_control means'):
         assert receipt_guidance not in execution_text
     assert 'original-call-id' not in prompt
-    assert '--declare baseline --question' in prompt
+    assert 'Reuse an active mechanism or declare a new one (see exp help run and exp help research-declare).' in prompt
     assert '--register artifacts/<name>' not in prompt
-    assert '--research work/research.json' in prompt and '--mechanism <mechanism_ref>' in prompt
+    assert '--research work/research.json' not in prompt and '--mechanism <mechanism_ref>' not in prompt
 
 
 @pytest.mark.parametrize('backend_name',['codex','pi'])
@@ -169,25 +169,23 @@ def test_fresh_worker_with_bound_seed_offers_exact_choices_without_registration_
         instruction_transport='prompt',**_managed(5))
     choices,_=json.JSONDecoder().raw_decode(prompt.split('Frozen mechanism choices: ',1)[1])
     assert choices==dict(refs=['w001.control','w003.alternative'],omitted_count=0)
-    assert '--mechanism <mechanism_ref>' in prompt
-    assert '--mechanism w001.control' not in prompt and '--mechanism w003.alternative' not in prompt
+    assert 'Reuse an active ref or declare a new mechanism (see exp help run and exp help research-declare).' in prompt
+    assert '--mechanism' not in prompt and '--declare' not in prompt
     assert 'Example JSON' not in prompt and 'w005.baseline' not in prompt
-    assert '--declare <name> --question' in prompt
-    assert prompt.count('exp help run')==1 and '--revise/--merge/--resume' in prompt
-    assert 'exp research-declare --retire' in prompt
+    assert '--revise/--merge/--resume' not in prompt and 'exp research-declare --retire' not in prompt
     assert '"declarations"' not in prompt and '"predecessors"' not in prompt
-    assert '--research work/research.json' in prompt
+    assert '--research work/research.json' not in prompt
     assert 'w002.retired' not in prompt
 
 
-def test_fresh_worker_with_only_retired_seed_keeps_new_mechanism_template():
+def test_fresh_worker_with_only_retired_seed_points_to_mechanism_help():
     from scidiscovery.research_loop import native
     job=_worker(5,search=dict(worker_research=dict(seed=[dict(mechanism_ref='w001.old',status='retired')])))
     prompt,_,_=native.render_scientific_request(job,{}, {},backend_name='codex',
         instruction_transport='prompt',**_managed(5))
     assert 'Frozen mechanism choices' not in prompt
     assert 'w001.old' not in prompt
-    assert '--declare baseline --question' in prompt
+    assert 'Reuse an active mechanism or declare a new one (see exp help run and exp help research-declare).' in prompt
     assert '--register artifacts/<name>' not in prompt
 
 
@@ -250,14 +248,14 @@ def test_delivered_execution_binding_records_operator_early_receipt_permission(a
     denied = native._execution_request_binding(job, {}, managed['execution_interface'],
         managed['managed_command'], managed.get('managed_launcher'), managed.get('managed_tool'))
     assert (turn_input.digest(binding) == turn_input.digest(denied)) is (not allowed)
-    assert ('early_receipt_usage' in binding) is allowed
-    assert ('exp run <args> --wait-seconds 0' in prompt) is allowed
-    assert 'exp resume --submission-ref <Snnn>' in prompt
+    assert 'early_receipt_usage' not in binding and '--wait-seconds 0' not in prompt
+    assert ('follow its handoff and review the original call' in prompt) is allowed
+    assert 'exp help <command>' in prompt
 
 
 @pytest.mark.parametrize('context',['fresh','rebound','unchanged'])
 @pytest.mark.parametrize('allowed',[False,True])
-def test_combined_shell_recipe_is_delivered_once_without_changing_wait_permission(context,allowed):
+def test_combined_shell_guidance_is_delivered_once_without_changing_wait_permission(context,allowed):
     from scidiscovery.research_loop import native
     job=_worker(5)
     same=context!='fresh'
@@ -266,9 +264,9 @@ def test_combined_shell_recipe_is_delivered_once_without_changing_wait_permissio
         instruction_transport='developer',allow_early_receipt=allowed,
         requester_job=job if same else None,execution_binding_unchanged=context=='unchanged',
         response_rules_delivered=same,**_managed(5))
-    assert ('<edits> && work/.task-bin/exp run <assigned arguments>' in prompt) is (not same)
+    assert ('Batch known edits and exp submission' in prompt) is (not same)
     assert ('login:false' in prompt) is (not same)
-    assert ('--wait-seconds 0' in prompt) is (allowed and context!='unchanged')
+    assert '--wait-seconds 0' not in prompt
     early_receipt_help='For an early receipt, follow its handoff and review the original call when it finishes.'
     assert (early_receipt_help in prompt) is (allowed and not same)
     assert PRIVATE_HOST not in prompt
@@ -280,7 +278,7 @@ def test_combined_shell_recipe_is_delivered_once_without_changing_wait_permissio
 
 @pytest.mark.parametrize('restriction',[
     'reviewer','no_query','custom_client','final_only','final_report','correction','final_return','work_repair'])
-def test_early_receipt_usage_requires_ordinary_worker_and_queryable_exp(restriction):
+def test_early_receipt_permission_adds_only_the_permission_flag(restriction):
     from scidiscovery.research_loop import native
     job=_worker(5,correction=restriction=='correction')
     intent={}
@@ -292,10 +290,11 @@ def test_early_receipt_usage_requires_ordinary_worker_and_queryable_exp(restrict
         managed['managed_command']=['custom']
     elif restriction in {'final_only','final_report'}:job[restriction]=True
     elif restriction=='work_repair':intent['work_repair']=dict(code='gap')
-    binding=native._execution_request_binding(job,intent,managed['execution_interface'],
-        managed['managed_command'],managed.get('managed_launcher'),managed.get('managed_tool'),
-        final_return=restriction=='final_return',allow_early_receipt=True)
-    assert 'early_receipt_usage' not in binding
+    def binding(allowed):
+        return native._execution_request_binding(job,intent,managed['execution_interface'],
+            managed['managed_command'],managed.get('managed_launcher'),managed.get('managed_tool'),
+            final_return=restriction=='final_return',allow_early_receipt=allowed)
+    assert binding(True)==dict(binding(False),allow_early_receipt=True)
 
 
 @pytest.mark.parametrize('early_receipt',[False,True])
@@ -310,7 +309,8 @@ def test_codex_worker_uses_direct_shell_for_compound_experiment(early_receipt,re
         requester_job=job if resumed else None,execution_binding_unchanged=False,
         instruction_transport='developer',allow_early_receipt=early_receipt,**managed)
     assert 'scid_experiment.shell' in prompt
-    assert ('<edits> && work/.task-bin/exp run' in prompt) is (not resumed)
+    assert ('Batch known edits and exp submission' in prompt) is (not resumed)
+    assert 'scid_experiment.exp' not in prompt and '<edits>' not in prompt
     assert 'yield_time_ms' not in prompt
     binding,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
     assert binding.get('allow_early_receipt',False) is early_receipt
@@ -331,7 +331,7 @@ def test_repair_of_older_codex_thread_keeps_the_original_exp_only_inventory():
 
 @pytest.mark.parametrize('restriction',[
     'output_repair','author','final_return','final_only','final_report','empty_correction','no_launcher','reviewer'])
-def test_combined_shell_recipe_requires_available_launcher_and_permitted_work(restriction):
+def test_combined_shell_guidance_requires_available_launcher_and_permitted_work(restriction):
     from scidiscovery.research_loop import native
     job=_worker(5,correction=restriction=='empty_correction')
     intent={};kwargs={};managed=_managed(5)
@@ -345,7 +345,7 @@ def test_combined_shell_recipe_requires_available_launcher_and_permitted_work(re
     elif restriction=='reviewer':job['role']='A'
     prompt,_,_=native.render_scientific_request(job,{},intent,backend_name='codex',
         instruction_transport='developer',**managed,**kwargs)
-    assert '<edits> &&' not in prompt
+    assert 'Batch known edits and exp submission' not in prompt
     assert PRIVATE_HOST not in prompt
     if restriction=='empty_correction':
         assert '--research work/research.json' not in prompt
@@ -358,7 +358,7 @@ def test_combined_shell_recipe_requires_available_launcher_and_permitted_work(re
 
 
 @pytest.mark.parametrize('has_mechanism',[False,True])
-def test_first_correction_recipe_uses_only_its_frozen_mechanisms(has_mechanism):
+def test_first_correction_uses_only_its_frozen_mechanisms(has_mechanism):
     from scidiscovery.research_loop import native
     job=_worker(6,correction=True)
     if not has_mechanism:job['search']['breadth']['mechanisms']=[]
@@ -369,7 +369,8 @@ def test_first_correction_recipe_uses_only_its_frozen_mechanisms(has_mechanism):
     binding,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
     assert ('run_timeout' in binding) is has_mechanism
     assert 'Example JSON' not in prompt and '--research work/research.json' not in prompt
-    assert ('exp run --script code/<entry> --mechanism N' in prompt) is has_mechanism
+    assert ('Use only the frozen mechanism numbers (see exp help run).' in prompt) is has_mechanism
+    assert binding['frozen_mechanisms']==([dict(number=1,mechanism_ref='w001.m1')] if has_mechanism else [])
     if not has_mechanism:
         managed=_managed(6)
         managed.pop('managed_tool')
@@ -381,9 +382,8 @@ def test_first_correction_recipe_uses_only_its_frozen_mechanisms(has_mechanism):
         assert 'exp run --script code/<entry> --mechanism N' not in handoff and '--mechanism N' not in exec_section
         for rendered in (prompt,handoff):
             assert 'Use retained evidence only; this correction has no frozen mechanism for new execution.' in rendered
-            assert 'standalone experiment already prepared elsewhere' not in rendered
-            assert 'task-bound executable on PATH' not in rendered
-            assert 'launcher and code/<entry> paths' not in rendered
+            assert 'Use scid_experiment.exp for managed commands' not in rendered
+            assert 'paths are relative to the task root' not in rendered
     assert 'using --mechanism N when one is frozen; otherwise retained evidence only' in prompt
 
 
@@ -416,10 +416,8 @@ def test_execution_resume_keeps_binding_and_only_fresh_context_repeats_procedure
         assert facts==dict(command=['exp'],lifecycle={},result_protocol='local-result-v1',
             launcher='work/.task-bin/exp',**({'blocking_tool':tool} if tool else {}))
     assert intent['work_repair']['diagnostic'] in prompt
-    # Query is unsupported; bridge receipt recovery remains available.
-    assert 'exp query --call-id' not in prompt
-    assert ('exp resume --submission-ref <Snnn>' in prompt) is (not accepted)
-    assert ('work/research.json' in prompt) is (not accepted)
+    assert 'exp query --call-id' not in prompt and 'exp resume --submission-ref' not in prompt
+    assert ('exp help <command>' in prompt) is (not accepted)
     assert 'write_stdin' not in prompt
 
 
@@ -858,13 +856,10 @@ def test_execution_binding_exposes_supported_run_timeout_only_to_worker():
     assert 'run_timeout' not in binding('W',interface)
     supported=dict(interface,worker_run_max_seconds=6300)
     assert 'run_timeout' not in binding('A',supported)
-    timeout=binding('W',supported)['run_timeout']
-    assert timeout['max_seconds']==6300 and '--timeout-seconds' in timeout['usage']
+    assert binding('W',supported)['run_timeout']==dict(max_seconds=6300)
     current=dict(supported,worker_run_default_timeout_seconds=225)
     assert 'run_timeout' not in binding('A',current)
-    timeout=binding('W',current)['run_timeout']
-    assert timeout['max_seconds']==6300 and timeout['default_timeout_seconds']==225
-    assert '--timeout-seconds' in timeout['usage']
+    assert binding('W',current)['run_timeout']==dict(max_seconds=6300,default_timeout_seconds=225)
 
 
 def _task_container_managed(step):
@@ -872,6 +867,7 @@ def _task_container_managed(step):
     from scidiscovery.research_loop import experiment_client
     from scidiscovery.research_loop.local_experiments import RESULT_SCHEMA
     managed=_managed(step)
+    managed['execution_interface']['executor']='harbor_execution:experiment'
     managed['execution_interface']['result_protocol']=LOCAL_RESULT_PROTOCOL
     item=experiment_client.frozen_code_directory_capability()
     managed['execution_interface']['public_capabilities'].append(dict(key=item.key,kind=item.kind,schema_id=item.schema_id,
@@ -902,37 +898,35 @@ def test_worker_task_container_facts_follow_delivered_execution_binding(backend_
     else:
         binding,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
         assert 'task_container' in binding
-        for token in ('--register','artifacts/result.json','exp fetch'):
+        for token in ('scratch directory outside /app','complete frozen code/ directory',
+                'explicitly registered','listing outputs alone does not register a candidate',
+                'Write observed measurements to artifacts/result.json','Keep whole files out of stdout'):
             assert token in binding['task_container']
         assert binding==native._execution_request_binding(job,intent,managed['execution_interface'],
             managed['managed_command'],managed['managed_launcher'],managed['managed_tool'])
-        assert '--code-dir' not in binding['task_container'] and '--probe' not in binding['task_container']
+        assert '--' not in binding['task_container']
+        assert 'result_declarations' not in binding
     assert PRIVATE_HOST not in prompt
 
 
-@pytest.mark.parametrize('subagents,probe,frozen_code,scope,timeout,expected',[
-    (True,True,True,None,60,(True,True,True)),
-    (False,True,True,None,60,(True,False,True)),
-    (None,True,True,None,60,(True,False,True)),
-    (True,False,True,None,60,(True,True,False)),
-    (True,None,True,None,60,(True,True,False)),
-    (True,True,False,None,60,(False,False,True)),
-    (True,True,True,None,None,(True,True,False)),
-    (True,True,True,'project',60,(False,False,False)),
-    (True,True,True,'correction',60,(True,False,False)),
-    (True,True,True,'author_correction',60,(True,False,False)),
-    (True,True,True,'correction_request',60,(True,False,False)),
-    (True,True,True,'work_repair',60,(True,False,False)),
-    (True,True,True,'no_launcher',60,(True,False,False)),
-    (True,True,True,'no_container',7,(False,False,True)),
+@pytest.mark.parametrize('subagents,frozen_code,scope,expected',[
+    (True,True,None,(True,True)),
+    (False,True,None,(True,False)),
+    (None,True,None,(True,False)),
+    (True,False,None,(False,False)),
+    (True,True,'project',(False,False)),
+    (True,True,'correction',(True,False)),
+    (True,True,'author_correction',(True,False)),
+    (True,True,'correction_request',(True,False)),
+    (True,True,'work_repair',(True,False)),
+    (True,True,'no_launcher',(True,False)),
+    (True,True,'no_container',(False,False)),
 ])
-def test_container_code_and_hints_follow_exact_independent_gates(subagents,probe,frozen_code,scope,timeout,expected):
+def test_container_code_and_subtree_submission_follow_exact_gates(subagents,frozen_code,scope,expected):
     from scidiscovery.research_loop import native
     job=_worker(5,**({'correction':True} if scope=='correction' else {}))
     intent={};managed=_task_container_managed(5);interface=managed['execution_interface']
     if subagents is not None:job['native_subagents']=subagents
-    if probe is not None:interface['worker_debug_probe']=probe
-    if timeout is not None:interface['worker_run_max_seconds']=timeout
     if not frozen_code:interface['public_capabilities'].pop(-2)
     if scope in {'project','author_correction','correction_request'}:job[scope]={'version':1}
     elif scope=='work_repair':intent[scope]=dict(code='retained_gap')
@@ -942,9 +936,8 @@ def test_container_code_and_hints_follow_exact_independent_gates(subagents,probe
         managed['managed_command'],managed['managed_launcher'],managed['managed_tool'])
     text=binding.get('task_container','')
     assert ('frozen code/' in text) is expected[0]
-    assert ('--code-dir code/<route>' in text) is expected[1]
-    assert ('--probe --script code/check.py' in text) is expected[2]
-    if expected[2]:assert f'up to {min(15,timeout)} seconds' in text
+    assert ('Subagents may submit scoped subtree runs directly from the task root.' in text) is expected[1]
+    assert '--' not in text
     assert PRIVATE_HOST not in text
 
 
@@ -957,22 +950,21 @@ def test_container_code_fact_validates_the_frozen_code_capability():
             managed['managed_command'],managed['managed_launcher'],managed['managed_tool'])
 
 
-def test_supported_subtree_and_probe_guidance_follow_execution_delivery():
+def test_supported_subtree_guidance_follows_execution_delivery():
     from scidiscovery.research_loop import native,turn_input
     job=_worker(5,native_subagents=True)
     managed=_task_container_managed(5)
-    managed['execution_interface'].update(worker_debug_probe=True,worker_run_max_seconds=60)
     binding=native._execution_request_binding(job,{},managed['execution_interface'],
         managed['managed_command'],managed['managed_launcher'],managed['managed_tool'])
     prompt,_,_=native.render_scientific_request(job,{}, {},backend_name='codex',instruction_transport='prompt',**managed)
     delivered,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
-    assert delivered==binding and '--probe --script code/check.py' in prompt and '--code-dir code/<route>' in prompt
+    subtree_fact='Subagents may submit scoped subtree runs directly from the task root.'
+    assert delivered==binding and subtree_fact in prompt
     retained,_,_=native.render_scientific_request(job,{},dict(context_mode='same_session',session=dict(thread_id='original')),
         backend_name='codex',instruction_transport='prompt',resume_session_accepted=True,requester_job=job,
         execution_binding_unchanged=True,**managed)
-    assert '--probe --script code/check.py' not in retained and '--code-dir code/<route>' not in retained
-    without_probe=dict(managed['execution_interface'],worker_debug_probe=False)
-    previous=native._execution_request_binding(job,{},without_probe,
+    assert subtree_fact not in retained
+    previous=native._execution_request_binding(dict(job,native_subagents=False),{},managed['execution_interface'],
         managed['managed_command'],managed['managed_launcher'],managed['managed_tool'])
     assert turn_input.digest(binding)!=turn_input.digest(previous)
     assert PRIVATE_HOST not in prompt and PRIVATE_HOST not in retained
@@ -999,6 +991,7 @@ def test_standalone_docker_worker_receives_frozen_code_and_result_contract():
     from scidiscovery.research_loop import native
     managed=_task_container_managed(5)
     interface=managed['execution_interface']
+    interface['executor']='docker_execution:experiment'
     capability=interface['public_capabilities'][-1]
     capability.update(key='docker_container',schema_id='scidiscovery.docker-container.v1')
     capability['public_summary']['cwd']='per_call_scratch'
@@ -1007,6 +1000,28 @@ def test_standalone_docker_worker_receives_frozen_code_and_result_contract():
     assert 'own container scratch directory' in binding['task_container']
     assert 'artifacts/result.json' in binding['task_container']
     assert '/app' not in binding['task_container']
+    assert 'result_declarations' not in binding
+
+
+@pytest.mark.parametrize('container_capability',[False,True])
+def test_local_worker_prompt_keeps_only_local_execution_invariants(container_capability):
+    from scidiscovery.research_loop import native
+    managed=_task_container_managed(5)
+    interface=managed['execution_interface']
+    interface['executor']='local_execution:command'
+    if not container_capability:
+        interface['public_capabilities'].pop()
+    prompt,instruction,_=native.render_scientific_request(_worker(5,native_subagents=True),{}, {},
+        backend_name='codex',instruction_transport='prompt',**managed)
+    binding,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
+    declarations=binding['result_declarations']
+    assert 'independent experiments/<name> directory separate from code/' in declarations
+    assert 'Delivery candidates must be explicitly registered.' in declarations
+    assert 'Write observed measurements to artifacts/result.json.' in declarations
+    assert 'See exp help run and exp help register.' in declarations
+    for text in (prompt,instruction):
+        assert 'container' not in text.lower()
+        assert '/app' not in text and '../candidate' not in text
 
 
 @pytest.mark.parametrize('optional',[None,'future result shape',['artifacts/result.json']])
@@ -1022,7 +1037,7 @@ def test_worker_container_optional_result_hint_ignores_unknown_shapes(optional):
 
 
 @pytest.mark.parametrize('mismatch',['optional_protocol','interface_protocol'])
-def test_worker_container_file_export_hint_requires_matching_local_result_protocol(mismatch):
+def test_worker_container_result_invariants_require_matching_local_result_protocol(mismatch):
     from scidiscovery.research_loop import native
     managed=_task_container_managed(5)
     interface=managed['execution_interface']
@@ -1125,7 +1140,9 @@ def test_same_context_increments_carry_changes_and_reconcilable_unknown_calls():
         reconcile='inputs/history/own/0007/index.json',query='exp')
     assert calls['calls'][1]['query']=='original_entry' and calls['calls'][1]['status']=='running'
     assert (calls['unresolved_calls'],calls['unresolved_omitted'],calls['unresolved_id_access'])==(3,1,'limited')
-    assert 'exp query --call-id <call-id>' in prompt
+    assert binding['lifecycle']['query'] is True
+    assert 'Never resubmit an unresolved call.' in prompt
+    assert 'Reconcile historical calls at their assigned original entries.' in prompt
     # Unchanged static procedure is not repeated on the resumed thread.
     for static in ('Capture freezes code/','--wait-seconds 0','Example JSON','Use capabilities or describe'):
         assert static not in prompt
@@ -1135,7 +1152,9 @@ def test_same_context_increments_carry_changes_and_reconcilable_unknown_calls():
         remaining=dict(previous_consumed_observed_tokens=10),requester_job=job,
         requester_facts_delivered=True,response_rules_delivered=True,execution_binding_unchanged=True,**_managed(5))
     assert '\nExecution: ' not in plain and '\nUnresolved calls: ' in plain and 'Required: ' not in plain
-    assert plain.count('exp query --call-id <call-id>')==1
+    retained,_=json.JSONDecoder().raw_decode(plain.split('\nUnresolved calls: ',1)[1])
+    assert retained==calls
+    assert 'Never resubmit an unresolved call.' in plain
     # A wake refreshes results and reuses the proven binding and handoff meaning.
     wake,_,_=native.render_scientific_request(job,task,dict(thread,execution_wake=dict(observations=[])),
         backend_name='codex',instruction_transport='developer',resume_session_accepted=True,
@@ -1160,15 +1179,17 @@ def test_manual_execution_without_reconciling_tool_offers_no_exp_query():
 
 
 @pytest.mark.parametrize('query',[False,True])
-def test_fresh_managed_worker_learns_recovery_before_any_call(query,monkeypatch):
+def test_fresh_managed_worker_sees_query_capability_and_help_before_any_call(query,monkeypatch):
     from scidiscovery.research_loop import native
     managed=_managed(5)
     managed['execution_interface']=dict(managed['execution_interface'],capabilities=dict(query=query))
     monkeypatch.setattr(native,'read',lambda *args,**kwargs:pytest.fail('Rendering must not acquire recovery records'))
     prompt,_,_=native.render_scientific_request(_worker(5),{}, {},backend_name='codex',
         instruction_transport='developer',**managed)
-    assert ('exp query --call-id <call-id>' in prompt) is query
-    assert 'exp resume --submission-ref <Snnn>' in prompt
+    binding,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
+    assert binding['lifecycle']['query'] is query
+    assert 'exp help <command>' in prompt
+    assert 'exp query --call-id' not in prompt and 'exp resume --submission-ref' not in prompt
     assert PRIVATE_HOST not in prompt
     assert '\nUnresolved calls: ' not in prompt
 
@@ -1191,24 +1212,29 @@ def test_same_node_recovery_retains_scoped_ids_receipts_and_omissions(kind):
     assert (view['unresolved_calls'],view['unresolved_omitted'],view['unresolved_id_access'])==(3,1,'limited')
     assert view['calls'][0]['submission_ref']=='S017' and view['calls'][0]['blocking_submission_ref']=='S019'
     assert view['calls'][1]['query']=='original_entry'
-    assert 'exp resume --submission-ref <Snnn>' in prompt and 'exp query --call-id <call-id>' in prompt
+    assert view['calls'][0]['query']=='exp'
+    assert 'Never resubmit an unresolved call.' in prompt
     assert '\nExecution: ' not in prompt and PRIVATE_HOST not in prompt
 
 
 @pytest.mark.parametrize('facts',[None,dict(unresolved_calls=0,calls=[]),dict(unresolved_calls=1,
     calls=[dict(call_id='0003-other',node='W001',status='unknown')])])
-def test_retained_handle_hint_does_not_treat_frozen_negative_as_live_state(facts):
+def test_same_node_prompt_does_not_invent_unresolved_calls(facts):
     from scidiscovery.research_loop import native
     job=_worker(5)
-    for kind,expected in [('reentry',True),('fragment',True),(None,False)]:
+    for kind in ('reentry','fragment',None):
         intent=dict(context_mode='same_session',session=dict(thread_id='original'),continuation_kind=kind)
         task={} if facts is None else dict(execution_facts=facts)
         prompt,_,_=native.render_scientific_request(job,task,intent,backend_name='codex',
             instruction_transport='developer',resume_session_accepted=True,requester_job=job,
             requester_facts_delivered=True,execution_binding_unchanged=True,**_managed(5))
-        assert ('exp query --call-id <call-id>' in prompt) is expected
-        assert ('exp resume --submission-ref <Snnn>' in prompt) is expected
-        assert ('\nUnresolved calls: ' in prompt) is bool(facts and facts['calls'])
+        assert 'exp query --call-id' not in prompt and 'exp resume --submission-ref' not in prompt
+        if facts and facts['calls']:
+            view,_=json.JSONDecoder().raw_decode(prompt.split('\nUnresolved calls: ',1)[1])
+            assert view['calls']==[dict(facts['calls'][0],query='original_entry')]
+            assert 'Never resubmit an unresolved call.' in prompt
+        else:
+            assert '\nUnresolved calls: ' not in prompt
 
 
 def test_missing_id_and_unsupported_custom_client_use_original_entries():
@@ -1244,22 +1270,26 @@ def test_terminal_wake_suppresses_only_current_original_recovery():
     foreign,_=json.JSONDecoder().raw_decode(mixed.split('\nUnresolved calls: ',1)[1])
     assert foreign['calls']==[dict(call_id='0007-own',node='W001',status='unknown',query='original_entry')]
 
-    for still_uncertain in (render(dict(facts,unresolved_calls=2,unresolved_omitted=1)),
-            render(facts,{'executions':[{'call_id':'0007-own','status':'unknown'}]})):
-        assert 'exp query --call-id' in still_uncertain
-    assert 'exp query --call-id' not in mixed
+    omitted=render(dict(facts,unresolved_calls=2,unresolved_omitted=1))
+    omitted_view,_=json.JSONDecoder().raw_decode(omitted.split('\nUnresolved calls: ',1)[1])
+    assert omitted_view['calls']==[] and omitted_view['unresolved_omitted']==1
+    unknown=render(facts,{'executions':[{'call_id':'0007-own','status':'unknown'}]})
+    unknown_view,_=json.JSONDecoder().raw_decode(unknown.split('\nUnresolved calls: ',1)[1])
+    assert unknown_view['calls']==[dict(facts['calls'][0],query='exp')]
+    for unresolved in (mixed,omitted,unknown):
+        assert 'Never resubmit an unresolved call.' in unresolved
 
 
-@pytest.mark.parametrize('context,omitted_count,route,query,resume',[
-    ('fresh',None,'managed',True,True),
-    ('rebound',0,'managed',True,True),
-    ('same_context',1,'managed',True,True),
-    ('same_context',1,'query_only',True,False),
-    ('same_context',1,'receipt_only',False,True),
-    ('fresh',1,'unavailable',False,False),
-    ('same_context',1,'no_interface',False,False),
+@pytest.mark.parametrize('context,omitted_count,route,query',[
+    ('fresh',None,'managed',True),
+    ('rebound',0,'managed',True),
+    ('same_context',1,'managed',True),
+    ('fresh',1,'query_only',True),
+    ('fresh',1,'receipt_only',False),
+    ('fresh',1,'unavailable',False),
+    ('same_context',1,'no_interface',False),
 ])
-def test_terminal_wake_keeps_new_binding_and_omitted_result_recovery(context,omitted_count,route,query,resume):
+def test_terminal_wake_keeps_binding_and_navigation_to_omitted_results(context,omitted_count,route,query):
     from scidiscovery.research_loop import native
     job=_worker(5)
     facts=dict(unresolved_calls=1,unresolved_omitted=0,
@@ -1275,7 +1305,7 @@ def test_terminal_wake_keeps_new_binding_and_omitted_result_recovery(context,omi
     managed=_managed(5)
     if route in {'query_only','unavailable'}:
         managed.pop('managed_tool');managed.pop('managed_launcher')
-    if route=='receipt_only':
+    if route in {'receipt_only','unavailable'}:
         managed['execution_interface']=dict(managed['execution_interface'],capabilities=dict(query=False))
     if route=='unavailable':managed['managed_command']=['custom']
     if route=='no_interface':managed={}
@@ -1284,12 +1314,16 @@ def test_terminal_wake_keeps_new_binding_and_omitted_result_recovery(context,omi
         wake_results=results,requester_job=job if context!='fresh' else None,
         requester_facts_delivered=context=='same_context',execution_binding_unchanged=context=='same_context',
         **managed)
-    assert ('exp query --call-id <call-id>' in prompt) is query
-    assert ('exp resume --submission-ref <Snnn>' in prompt) is resume
-    # Recovery hints grant nothing and do not invent an unknown call. The
-    # exact visible terminal original is consumed even with omitted results.
+    if context!='same_context':
+        binding,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
+        assert binding['lifecycle']['query'] is query
+        assert ('launcher' in binding) is (route in {'managed','receipt_only'})
+    else:
+        assert '\nExecution: ' not in prompt
+    assert 'Use work/execution-results.json' in prompt
+    assert 'Never rerun an accepted call.' in prompt
     assert '\nUnresolved calls: ' not in prompt and '"status":"unknown"' not in prompt
-    assert json.dumps(result,separators=(',',':')) in prompt
+    assert json.dumps(results,separators=(',',':')) in prompt
 
 
 def test_fresh_prepare_implicitly_freezes_worker_delivery_owner_true(tmp_path):
@@ -1381,15 +1415,19 @@ def test_final_delivery_review_probe_prompt_is_narrow_and_task_relative(backend_
         backend_name=backend_name,instruction_transport=transport,**managed)
     binding,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
     assert binding['review_probe']==dict(max_calls=delivery_review.MAX_PROBE_CALLS,scope='this_review_node',
-        max_seconds=15,candidate='../candidate',candidate_access='read-only',outputs='stdout/stderr only')
+        default_timeout_seconds=60,candidate='../candidate',candidate_access='read-only',outputs='stdout/stderr only')
     assert binding['lifecycle']==dict(query=queryable)
     assert binding['blocking_tool']==dict(server='scid_experiment',tool='exp')
     assert binding['launcher']=='work/.task-bin/exp'
-    assert 'exp run --probe --script code/check.py --candidate <exact-full-frozen-reference> [--timeout-seconds N]' in prompt
+    assert 'code/check.py within original native permissions' in prompt
+    assert 'exact frozen candidate read-only at ../candidate' in prompt
+    assert 'See exp help run for CLI syntax.' in prompt
+    assert 'Override the default timeout with `--timeout-seconds`.' in prompt and 'stdout/stderr only' in prompt
+    assert 'Bundle static hash/schema checks' in prompt and 'post-rework regressions' in prompt
     assert f'a fresh allowance of at most {delivery_review.MAX_PROBE_CALLS} accepted probes for this review step' in prompt
     assert 'independent of prior review rounds' in prompt
     assert 'Never repeat an uncertain run.' in prompt
-    assert ('exp query --call-id <call-id>' in prompt) is queryable
+    assert 'exp query --call-id' not in prompt and 'exp run --probe' not in prompt
     for forbidden in ('scid_experiment.shell','one non-login shell call','--register','--mechanism',
             'standalone experiment already prepared elsewhere','Use capabilities or describe',PRIVATE_HOST):
         assert forbidden not in prompt
@@ -1433,11 +1471,11 @@ def test_extraction_probe_prompt_is_narrow_and_task_relative(backend_name,transp
         backend_name=backend_name,instruction_transport=transport,**managed)
     binding,_=json.JSONDecoder().raw_decode(prompt.split('\nExecution: ',1)[1])
     assert binding==dict(command=['exp'],lifecycle=dict(query=queryable),result_protocol='local-result-v1',
-        extract_probe=dict(max_seconds=60,default_timeout_seconds=30,access='read-only',outputs='stdout/stderr only'),
+        extract_probe=dict(default_timeout_seconds=30,access='read-only',outputs='stdout/stderr only'),
         launcher='work/.task-bin/exp',blocking_tool=dict(server='scid_experiment',tool='exp'))
     assert prompts.load('runtime_protocol','extract_probe_help') in prompt
     assert 'Never repeat an uncertain run.' in prompt
-    assert ('exp query --call-id <call-id>' in prompt) is queryable
+    assert 'exp query --call-id' not in prompt and 'exp run --probe' not in prompt
     for forbidden in ('scid_experiment.shell','--register','--candidate','--mechanism',
             'standalone experiment already prepared elsewhere','Use capabilities or describe',PRIVATE_HOST):
         assert forbidden not in prompt and forbidden not in instruction
@@ -1558,6 +1596,8 @@ def test_final_probe_mcp_lists_exact_narrow_schema_and_refuses_general_execution
     assert 'run --probe --script code/check.py --candidate <exact-full-frozen-reference>' in tools[0]['description']
     assert f'A fresh allowance of at most {delivery_review.MAX_PROBE_CALLS} accepted probes for this review step' in tools[0]['description']
     assert 'independent of prior review rounds' in tools[0]['description']
+    assert 'Default 60s, override with --timeout-seconds N.' in tools[0]['description']
+    assert 'bounded by executor max_seconds and the research deadline' in tools[0]['description']
     assert replies[1]['result']['isError'] is True
     assert replies[2]['result']['isError'] is True
     assert replies[3]['result']['content'][0]['text']==tools[0]['description']
@@ -1602,4 +1642,6 @@ def test_extract_probe_mcp_cli_lists_narrow_tool_and_checks_arguments(tmp_path,m
     for reply in replies[1:3]:
         assert json.loads(reply['content'][0]['text'])==dict(status='known_success')
     assert replies[3]['content'][0]['text']==experiment_tool.EXTRACT_PROBE_TOOL['description']
+    assert 'Default 30s, override with --timeout-seconds N.' in replies[3]['content'][0]['text']
+    assert 'bounded by executor max_seconds and the research deadline' in replies[3]['content'][0]['text']
     assert all(reply['isError'] for reply in replies[4:])

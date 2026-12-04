@@ -471,8 +471,8 @@ def test_fresh_renderer_keeps_assigned_objective_and_execution_guidance_in_stabl
         native_options={} if backend_name=='codex' else None),
         schema_transport='prompt' if backend_name=='codex' else None)
     objective_section='\nOriginal objective (inputs/global/objective.md):\n'+objective
-    launcher_rule='The launcher and code/<entry> paths are relative to the task root.'
-    batch_rule='When the edit and check are known, use one non-login shell call to edit, submit and review.'
+    launcher_rule='paths are relative to the task root'
+    batch_rule='Batch known edits and exp submission in one non-login shell call.'
     prefixes=[];instructions=[]
     for intent in ({},dict(context_mode='new_context')):
         for variant in ('first','second'):

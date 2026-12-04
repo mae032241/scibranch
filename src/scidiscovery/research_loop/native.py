@@ -392,20 +392,21 @@ def _execution_request_binding(job, intent, interface, command, launcher, tool, 
         final_return=False, allow_early_receipt=False):
     """The exact execution instructions this invocation can actually deliver."""
     if interface is None or author or intent.get('output_repair') is not None:return None
-    from . import budget_notice, delivery_review
+    from . import budget_notice, delivery_review, experiments
+    local_executor=interface.get('executor')=='local_execution:command'
     if interface.get('extract_probe_only') is True:
-        if not _extract_probe_intent(job,intent,author=author,final_return=final_return):return None
+        if local_executor or not _extract_probe_intent(job,intent,author=author,final_return=final_return):return None
         binding=dict(command=command,lifecycle=dict(query=interface['capabilities'].get('query') is True),
-            result_protocol=interface['result_protocol'],extract_probe=dict(max_seconds=60,
-                default_timeout_seconds=30,access='read-only',outputs='stdout/stderr only'))
+            result_protocol=interface['result_protocol'],extract_probe=dict(
+                default_timeout_seconds=experiments.PROBE_DEFAULT_TIMEOUT_SECONDS,access='read-only',outputs='stdout/stderr only'))
         if launcher is not None:binding['launcher']='work/.task-bin/exp'
         if tool is not None:binding['blocking_tool']={key:value for key,value in tool.items() if key!='shell_tool'}
         return binding
     if interface.get('reviewer_probe_only') is True:
-        if not _review_probe_intent(job,intent,author=author,final_return=final_return):return None
+        if local_executor or not _review_probe_intent(job,intent,author=author,final_return=final_return):return None
         binding=dict(command=command,lifecycle=dict(query=interface['capabilities'].get('query') is True),
             result_protocol=interface['result_protocol'],review_probe=dict(max_calls=delivery_review.MAX_PROBE_CALLS,
-                scope='this_review_node',max_seconds=15,
+                scope='this_review_node',default_timeout_seconds=experiments.REVIEW_PROBE_DEFAULT_TIMEOUT_SECONDS,
                 candidate='../candidate',candidate_access='read-only',outputs='stdout/stderr only'))
         if launcher is not None:binding['launcher']='work/.task-bin/exp'
         if tool is not None:binding['blocking_tool']={key:value for key,value in tool.items() if key!='shell_tool'}
@@ -424,21 +425,12 @@ def _execution_request_binding(job, intent, interface, command, launcher, tool, 
         ordinary_research_worker=(budget_notice.ordinary_worker(job,intent,author=author,final_return=final_return)
             and worker_research.applicable(job)
             and not job.get('author_correction') and not job.get('correction_request'))
-        if (allow_early_receipt and budget_notice.ordinary_worker(job,intent,author=author,final_return=final_return)
-                and interface['capabilities'].get('query') is True
-                and (tool is not None or launcher is not None or command==['exp'])):
-            binding['early_receipt_usage']=('For independent background runs, submit successively with '
-                '`exp run <args> --wait-seconds 0` and follow each handoff. Retrieve each by returned '
-                '`call_id` with `exp query --call-id <id>`; omit `--wait-seconds` to wait for completion.')
         if 'worker_run_max_seconds' in interface and not empty_correction:
-            binding['run_timeout']=dict(max_seconds=interface['worker_run_max_seconds'],
-                usage='For a short probe, exp run --timeout-seconds N stops the experiment at N seconds. The research deadline can end it earlier.')
+            binding['run_timeout']=dict(max_seconds=interface['worker_run_max_seconds'])
             if 'worker_run_default_timeout_seconds' in interface:
-                binding['run_timeout'].update(default_timeout_seconds=interface['worker_run_default_timeout_seconds'],
-                    usage='Omitting --timeout-seconds uses default_timeout_seconds. Use exp run --timeout-seconds N '
-                    'for a longer or shorter experiment; max_seconds is the separate hard cap. '
-                    'The remaining research deadline can end either limit earlier.')
-        container=next((row.get('public_summary',{}) for row in interface.get('public_capabilities',[])
+                binding['run_timeout']['default_timeout_seconds']=interface['worker_run_default_timeout_seconds']
+        capabilities=() if local_executor else interface.get('public_capabilities',[])
+        container=next((row.get('public_summary',{}) for row in capabilities
             if (row.get('key'),row.get('schema_id')) in {('task_container','scidiscovery.task-container.v1'),
                 ('docker_container','scidiscovery.docker-container.v1')}
             and row.get('kind')=='execution' and row.get('payload_schema_version')==1
@@ -450,35 +442,20 @@ def _execution_request_binding(job, intent, interface, command, launcher, tool, 
             facts.append('Each call runs in its own container scratch directory.')
         if (container.get('code')=='complete_host_frozen_code_directory' and job.get('project') is None
                 and experiment_client.supports_frozen_code_directory(interface)):
-            facts.append('The complete frozen code/ directory, including sibling files, is available.')
+            facts.append('The complete frozen code/ directory is available.')
             if job.get('native_subagents') is True and launcher is not None and ordinary_research_worker:
-                facts.append('Subagents can use `work/.task-bin/exp run --code-dir code/<route> '
-                    '--script code/<route>/entry.py --mechanism <ref>` directly from the task root. '
-                    'This freezes only their subtree and queues the container run.')
-        if (interface.get('worker_debug_probe') is True and 'worker_run_max_seconds' in interface
-                and launcher is not None and job.get('project') is None and ordinary_research_worker):
-            probe_seconds=min(15,interface['worker_run_max_seconds'])
-            facts.append('For temporary debugging use `exp run --probe --script code/check.py` '
-                f'for one file and stdout/stderr, up to {probe_seconds:g} seconds.')
+                facts.append('Subagents may submit scoped subtree runs directly from the task root.')
         optional=container.get('optional_result')
         if (isinstance(optional,dict) and optional.get('path')=='artifacts/result.json'
                 and optional.get('protocol')==interface['result_protocol']==LOCAL_RESULT_PROTOCOL):
-            facts.append('Pass `--register artifacts/<name>` (optional `--candidate-label`, `--metric k=v`) on `exp run` '
-                'to retain and register a delivery candidate, `--retain artifacts/<name>` for an output only, or '
-                '`exp register --call-id <id_or_C001> --artifact artifacts/<name>` after a completed call; '
-                '`artifacts/result.json` also remains accepted. Listing an output alone does not register a candidate. '
-                '`--metric k=v` records a static caller declaration; write observed measurements from execution to result.json. '
-                'Use `exp fetch --source <path> --to code/<name>` to import a public container file into writable code/. '
-                'Keep whole files out of stdout. For inspection, print only relevant symbols, line numbers or short excerpts.')
+            facts.append('Candidates must be explicitly registered to qualify for delivery '
+                '(listing outputs alone does not register a candidate). Write observed measurements to artifacts/result.json. '
+                'Keep whole files out of stdout and print only short relevant excerpts.')
         if facts:binding['task_container']=' '.join(facts)
-        if (interface.get('executor')=='local_execution:command'
-                and interface.get('result_protocol')==LOCAL_RESULT_PROTOCOL):
-            binding['result_declarations']=('Use `--retain artifacts/<name>` for retained output or '
-                '`--register artifacts/<name>` to register a candidate; non-project Local calls require '
-                'an independent `--experiment-dir experiments/<name>` separate from code/. Use `exp register '
-                '--call-id <id_or_C001> --artifact artifacts/<name>` to register an already retained successful '
-                'output without rerunning. `--metric k=v` records a static caller declaration; execution supplies '
-                'observed measurements in artifacts/result.json.')
+        if local_executor and interface.get('result_protocol')==LOCAL_RESULT_PROTOCOL:
+            binding['result_declarations']=('Non-project Local calls require an independent experiments/<name> directory '
+                'separate from code/. Delivery candidates must be explicitly registered. '
+                'Write observed measurements to artifacts/result.json. See exp help run and exp help register.')
     if tool is not None:binding['blocking_tool']=tool
     if launcher is not None:
         from .shared_input_views import EXPERIMENT_BIN
@@ -598,9 +575,11 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
     formal=bool(job.get('formal_review'))
     output_repair=intent.get('output_repair') is not None
     repairs=bool(intent.get('output_repair') or intent.get('work_repair'))
-    review_probe=(execution_interface is not None and execution_interface.get('reviewer_probe_only') is True
+    review_probe=(execution_interface is not None and execution_interface.get('executor')!='local_execution:command'
+        and execution_interface.get('reviewer_probe_only') is True
         and _review_probe_intent(job,intent,author=bool(author),final_return=final_return))
-    extract_probe=(execution_interface is not None and execution_interface.get('extract_probe_only') is True
+    extract_probe=(execution_interface is not None and execution_interface.get('executor')!='local_execution:command'
+        and execution_interface.get('extract_probe_only') is True
         and _extract_probe_intent(job,intent,author=bool(author),final_return=final_return))
     if (execution_interface is not None and (
             execution_interface.get('reviewer_probe_only') is True and not review_probe
@@ -789,18 +768,14 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
                 max_probe_calls=delivery_review.MAX_PROBE_CALLS)
         if extract_probe and binding_introduced:
             execution_help+=' '+prompts.load('runtime_protocol','extract_probe_help')
-        if binding_introduced and (review_probe or extract_probe) and queryable:
-            execution_help+=' Recover an original call with `exp query --call-id <call-id>`.'
         if direct_shell and (not same_context or not execution_binding_unchanged):
             execution_help+=(' For shell commands containing exp run, pass the whole command directly to '
                 'scid_experiment.shell. It waits for shell exit and returns the output.')
-        if not same_context and not (review_probe or extract_probe or empty_correction):
+        if exp_available and not same_context and not (review_probe or extract_probe or empty_correction):
             if managed_tool is not None and not combined_shell:
-                execution_help+=' For a standalone experiment already prepared elsewhere, scid_experiment.exp is an option.'
+                execution_help+=' Use scid_experiment.exp for managed commands. See exp help.'
             elif managed_launcher is not None:
-                execution_help+=' `exp` is the task-bound executable on PATH.'
-            if managed_launcher is not None:
-                execution_help+=' The launcher and code/<entry> paths are relative to the task root.'
+                execution_help+=' `exp` is on PATH (paths are relative to the task root). Run `exp help` or `exp help <command>` for CLI syntax.'
         if brief is not None:execution_prefix+=execution_help
         else:prompt+=execution_help
         if job['role']=='W':
@@ -809,7 +784,7 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
                 if empty_correction:
                     prompt+=' Use retained evidence only; this correction has no frozen mechanism for new execution.'
                 else:
-                    prompt+=' Run with `exp run --script code/<entry> --mechanism N` using the frozen number.'
+                    prompt+=' Use only the frozen mechanism numbers (see exp help run).'
             elif not same_context and worker_research.applicable(job):
                 search=job.get('search') or {}
                 sources=worker_research.initial_sources(dict(breadth=search.get('breadth'),
@@ -822,35 +797,20 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
                 if refs:
                     prompt+=(' Frozen mechanism choices: '
                         +json.dumps(dict(refs=refs,omitted_count=active_count-len(refs)),ensure_ascii=False,separators=(',',':'))
-                        +'. Choose an exact ref with `exp run --script code/<entry> --mechanism <mechanism_ref>` '
-                        '(add `--question ... --criterion ...` to update its experiment question); '
-                        'execution checks its current state. Register a new mechanism in one line with '
-                        '`exp run --script code/<entry> --declare <name> --question "<question>" [--criterion "<criterion>"]`, '
-                        'or use the one-line --revise/--merge/--resume flags (`exp help run`). '
-                        'Retire without execution using `exp research-declare --retire <mechanism_ref>`. '
-                        'Structured declarations use `exp run --script code/<entry> --research work/research.json`.')
+                        +'. Reuse an active ref or declare a new mechanism (see exp help run and exp help research-declare).')
                 else:
-                    prompt+=(' Reuse an existing active mechanism with '
-                        '`exp run --script code/<entry> --mechanism <mechanism_ref>`. '
-                        'For a new mechanism, declare and run in one line: '
-                        '`exp run --script code/<entry> --declare baseline --question "<what to learn>" '
-                        '[--criterion "<what changes your next step>"]`. '
-                        'For revise/merge/retire or structured declarations, use `exp help run` or '
-                        '`exp research-declare`; JSON files use `--research work/research.json`.')
+                    prompt+=' Reuse an active mechanism or declare a new one (see exp help run and exp help research-declare).'
             if bounded_client and not same_context:
                 execution_help=''
                 if combined_shell:
-                    execution_help+=(' When the edit and check are known, use one non-login shell call to edit, submit and review. '
-                        'Submit only after the edit succeeds: `<edits> && work/.task-bin/exp run <assigned arguments>`. '
-                        'Use the assigned mechanism and wait options. In that call, check the terminal receipt or retained '
-                        'output against the criterion and return the call ID and observed result.')
+                    execution_help+=(' Batch known edits and exp submission in one non-login shell call. '
+                        'Submit only after the edits succeed. Use the assigned mechanism and wait options. '
+                        'Check the terminal receipt or retained output against the criterion and return the call ID and observed result.')
                     if allow_early_receipt:
                         execution_help+=' For an early receipt, follow its handoff and review the original call when it finishes.'
                     if not direct_shell:
                         if backend_name=='codex':execution_help+=' Set login:false.'
                         if managed_tool is not None:execution_help+=' If the shell yields, wait on the same session.'
-                    if managed_tool is not None:
-                        execution_help+=' For a standalone experiment already prepared elsewhere, scid_experiment.exp is an option.'
                 else:
                     execution_help+=' Batch known local preparation in one shell call.'
                 if not bridge_available:
@@ -883,30 +843,6 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
                     ' Reconcile these calls at their assigned original entries.')
             if rows or unresolved.get('unresolved_omitted'):
                 prompt+=' Never resubmit an unresolved call.'
-        # Interrupted same-node work can retain live IDs only in its native
-        # context; an earlier frozen task cannot supply those new originals.
-        retained_recovery=(same_context and (prior is None or prior.get('step')==job['step'])
-            and intent.get('continuation_kind') in {'reentry','operator_resume','automatic_recovery','fragment'})
-        introduce=binding_introduced or retained_recovery
-        if intent.get('execution_wake'):
-            # A terminal inline subset does not replace a newly delivered
-            # binding or cover results omitted from the wake packet.
-            introduce=(introduce or not terminal or len(terminal)!=len(wake_rows)
-                or (wake_results or {}).get('omitted_count',0)!=0 or bool(unresolved is not None
-                    and (not rows or unresolved.get('unresolved_omitted',0)!=0)))
-        execution_help=''
-        if job['role']=='W':
-            if queryable and (introduce or any(row['query']=='exp' for row in rows)):
-                execution_help+=' Query a pending or unknown call with `exp query --call-id <call-id>`.'
-            current={'current',f'{job["role"]}{job["step"]:03d}'}
-            if bridge_available and (introduce or any(row.get('node') in current
-                    and (row.get('submission_ref') or row.get('blocking_submission_ref')) for row in rows)):
-                execution_help+=(' For a missing or busy receipt: `exp resume --submission-ref <Snnn>` '
-                    'with its known submission_ref or blocking_submission_ref.')
-        if not same_context and not (review_probe or extract_probe):
-            execution_help+=' Use capabilities or describe when you need an option or error explained.'
-        if brief is not None:execution_prefix+=execution_help
-        else:prompt+=execution_help
     if (job['role']=='W' and not author and not output_repair
             and ('managed_execution_wait' in job or execution_interface is not None or intent.get('execution_wake'))
             and not (execution_interface is not None and (managed_tool is not None or managed_launcher is not None))
@@ -1562,8 +1498,6 @@ def run_native(root: Path, step: int, attempt=0):
         if extract_probe:interface=dict(interface,extract_probe_only=True)
         if 'max_seconds' in worker_options:
             interface=dict(interface,worker_run_max_seconds=worker_options['max_seconds'])
-        if worker_options.get('debug_probe') is True:
-            interface=dict(interface,worker_debug_probe=True)
         if 'default_timeout_seconds' in worker_options:
             interface=dict(interface,worker_run_default_timeout_seconds=worker_options['default_timeout_seconds'])
         from . import experiment_client

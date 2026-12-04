@@ -44,7 +44,8 @@ OBSERVATION_VERSION = 1
 ADMISSION_VERSION = 1
 MAX_BYTES = 256_000
 MAX_ASSET = 32 * 1024 * 1024
-EXTRACT_PROBE_MAX_SECONDS = 60
+PROBE_DEFAULT_TIMEOUT_SECONDS = 30
+REVIEW_PROBE_DEFAULT_TIMEOUT_SECONDS = 60
 ID = re.compile(r'[A-Za-z0-9._-]{1,128}\Z')
 RETIREMENT_KEY = 'original_submission_retirement'
 RETIREMENT_SCHEMA = 'scidiscovery.permanent-submission-retirement.v1'
@@ -379,17 +380,17 @@ def _review_probe_candidate(facts, reference):
         raise CallerError('The --candidate reference must select one exact frozen candidate with an available sealed material binding.') from error
 
 
-def _probe_options(*, parent, new, change, mechanism, code_directory, command_options, extract_probe=False):
+def _probe_options(*, parent, new, change, mechanism, code_directory, command_options, review_probe=False):
     """Validate shared probe flags before preparation or adapter effects."""
     options=dict(command_options or {})
     if (parent is not None or new or change is not None or mechanism is not None
             or code_directory is not None or 'experiment_directory' in options
             or 'result_declaration' in options):
-        raise CallerError('--probe takes a single --script and optional script arguments or shorter timeout; omit code-directory, mechanism and result declarations.')
-    default, maximum = (30, EXTRACT_PROBE_MAX_SECONDS) if extract_probe else (15, 15)
-    timeout=options.setdefault('timeout_seconds',default)
-    if type(timeout) is not int or not 1<=timeout<=maximum:
-        raise CallerError(f'--probe requires an integer timeout from 1 to {maximum} seconds.')
+        raise CallerError('--probe takes a single --script with optional script arguments and timeout. Omit code-directory, mechanism and result declarations.')
+    default = REVIEW_PROBE_DEFAULT_TIMEOUT_SECONDS if review_probe else PROBE_DEFAULT_TIMEOUT_SECONDS
+    timeout = options.setdefault('timeout_seconds', default)
+    if type(timeout) is not int or timeout < 1:
+        raise CallerError('--probe requires a positive integer --timeout-seconds.')
     return options
 
 
@@ -2455,9 +2456,7 @@ def verify_observation(value, original, *, interface=None, context=None, verify_
         _validate_probe_result(completed)
         _validate_probe_result(value.get('public_result',{}))
         timeout=accepted.get('timeout_seconds')
-        extract_probe=accepted.get('extract_probe') is True and accepted.get('scope',{}).get('role')=='E'
-        maximum=EXTRACT_PROBE_MAX_SECONDS if extract_probe else 15
-        if type(timeout) is not int or not 1<=timeout<=maximum:
+        if type(timeout) is not int or timeout < 1:
             raise IntegrityError('Debug probe lost its exact bounded timeout')
         directory=Path(accepted['interface']['config_record']['record_dir'])/'calls'/accepted['call_id']
         if accepted['interface'].get('result_protocol')!=LOCAL_RESULT_PROTOCOL:
@@ -3024,7 +3023,7 @@ def _prepare_descriptor(config, payload, adapter, records, expected_calls, *, cl
     extract_probe=config.get('extract_probe_only') is True
     if debug_probe:
         command_options=_probe_options(parent=parent,new=new,change=change,mechanism=mechanism,
-            code_directory=code_directory,command_options=command_options,extract_probe=extract_probe)
+            code_directory=code_directory,command_options=command_options,review_probe=(review_probe_candidate is not None))
         if not _supports_debug_probe(adapter):
             raise UnsupportedExecution('The selected executor does not support --probe.')
     if config.get('review_probe_only') is True:
@@ -3462,9 +3461,7 @@ def caller_feedback(error):
     return dict(status='caller_error',accepted=False,error=error.error,note=str(error))
 
 
-RESEARCH_FILE_HELP = ('Path to an ordinary task JSON file containing W-first declarations, '
-    'exact mechanism_ref and experiment_question {question,change_criterion}. '
-    'Write the JSON to work/research.json first, then use --research work/research.json; inline JSON is not supported')
+RESEARCH_FILE_HELP = 'Research JSON file path such as work/research.json. See exp help run or exp help research-declare for the format'
 
 
 def research_file_argument(value):
@@ -4832,20 +4829,25 @@ def _cli_parser(*,configuration=True):
     if configuration:parser.add_argument('--config',type=Path,required=True)
     sub=parser.add_subparsers(dest='command',required=True)
     run=sub.add_parser('run');payload=run.add_mutually_exclusive_group(required=True)
-    payload.add_argument('--script',type=Path,help='Script path relative to the task workspace, independently of --experiment-dir');payload.add_argument('--payload',type=Path)
-    run.add_argument('--probe',action='store_true',help='Diagnostic-only single-file container run. W and A probes allow up to 15 seconds. E extraction probes allow up to 60 seconds (default 30). Returns stdout/stderr only')
-    run.add_argument('--candidate',help='Delivery review --probe only: exact full frozen candidate reference, available read-only at ../candidate')
-    run.add_argument('--code-dir',type=Path,help='Current-W: freeze only this code/<branch> subtree, including helpers. --script remains relative to the task workspace; independent of --experiment-dir')
-    run.add_argument('--experiment-dir',type=Path,help='Current-W Local: independent experiments/<name> runtime directory, created if absent; script remains relative to the task workspace. Other executors use their declared invocation; directory code inputs do not enable this runtime option')
+    payload.add_argument('--script',type=Path,help='Task-relative script path, independent of --experiment-dir');payload.add_argument('--payload',type=Path)
+    run.add_argument('--probe',action='store_true',
+        help='Diagnostic-only run of a single --script on a supported executor. Returns stdout/stderr only. '
+        f'Default {PROBE_DEFAULT_TIMEOUT_SECONDS}s for W/E and {REVIEW_PROBE_DEFAULT_TIMEOUT_SECONDS}s for A. '
+        'Override with --timeout-seconds N, bounded by executor max_seconds and the research deadline. '
+        'A requires --candidate. Omit directory, mechanism and result declarations')
+    run.add_argument('--candidate',help='A probe only. Exact full frozen candidate ref, read-only at ../candidate')
+    run.add_argument('--code-dir',type=Path,help='Current W freezes this code/<branch> subtree, including helpers')
+    run.add_argument('--experiment-dir',type=Path,help='Current W on Local only. Independent experiments/<name> runtime directory, created if absent')
     choice=run.add_mutually_exclusive_group();choice.add_argument('--parent-plan');choice.add_argument('--new-plan',action='store_true')
     run.add_argument('--change-intent')
     run.add_argument('--timeout-seconds',type=_positive_timeout_seconds,
-        help='Optional positive integer execution limit on supported executors; capped by configured max_seconds and research deadline. Starts at original dispatch; query/resume never reset it. --wait-seconds controls early receipt only')
+        help='Positive integer execution limit on supported executors, capped by max_seconds and research deadline. '
+        'Measured from original dispatch. Query and resume never reset it. --wait-seconds controls early receipt only')
     run.add_argument('--register',action='append',default=[],help='Retain and register artifacts/<path> as candidate')
     run.add_argument('--retain',action='append',default=[],help='Retain artifacts/<path> output only')
     run.add_argument('--candidate-label',help='Label for one --register candidate')
-    run.add_argument('--candidate-metric',help='Exact observed result.json metric NAME for exactly one --register candidate; cannot select a static --metric value. Multiple candidate bindings require result.json')
-    run.add_argument('--metric',action='append',default=[],help='NAME=VALUE static caller declaration, recorded as cli_declared; execution results must supply observed measurements')
+    run.add_argument('--candidate-metric',help='Observed result.json metric NAME for one --register candidate. Bind multiple candidates in result.json')
+    run.add_argument('--metric',action='append',default=[],help='Static NAME=VALUE declaration recorded as cli_declared. Write measurements to result.json')
     research_choice=run.add_mutually_exclusive_group()
     research_choice.add_argument('--mechanism',help='Existing mechanism_ref or frozen catalog number')
     research_choice.add_argument('--research',action=_ResearchFileArgument,help=RESEARCH_FILE_HELP)
@@ -4854,10 +4856,10 @@ def _cli_parser(*,configuration=True):
     research_choice.add_argument('--merge',help='Merge into new mechanism; needs --from and --question')
     research_choice.add_argument('--resume',help='Resume retired mechanism_ref')
     run.add_argument('--from',dest='predecessors',action='append',default=[],help='Predecessor ref for --merge')
-    run.add_argument('--question',help='Question for --declare/--revise/--merge or --mechanism')
-    run.add_argument('--criterion',help='Change criterion for --question')
+    run.add_argument('--question',help='Question for --declare/--revise/--merge or --mechanism (with --mechanism, --criterion is also required)')
+    run.add_argument('--criterion',help='Change criterion for --question (required when updating --mechanism with --question)')
     run.add_argument('--exploration',action='store_true',help='Mark mechanism exploratory')
-    run.add_argument('arguments',nargs=argparse.REMAINDER,help='When declared by the selected executor, script arguments after --; passed as argv, never shell text')
+    run.add_argument('arguments',nargs=argparse.REMAINDER,help='Pass script arguments as argv after -- on supported executors')
     sub.add_parser('lineage-status')
     declarations=sub.add_parser('research-declare',help='Register or evolve W mechanism identities in one line without submitting an experiment')
     declare_source=declarations.add_mutually_exclusive_group(required=True)
@@ -4882,7 +4884,9 @@ def _cli_parser(*,configuration=True):
     memo_cmd=sub.add_parser('memo',help='Record one immutable scientific memory entry via CLI instead of hand-writing research_memory JSON')
     memo_cmd.add_argument('--kind',required=True,choices=sorted(_MEMO_KINDS),help='finding, negative, open, or next')
     memo_cmd.add_argument('--text',required=True,help='Concise scientific statement or next-step rationale')
-    memo_cmd.add_argument('--ref',action='append',default=[],help='Evidence reference or short handle such as C001 or C001/artifacts/<name> (repeatable)')
+    memo_cmd.add_argument('--ref',action='append',default=[],
+        help='Evidence reference such as C001, C001/artifacts/<name>, artifacts/<name> or inputs/<path>. '
+        'Repeatable and required for finding, negative and open')
     memo_cmd.add_argument('--applicability',help='Tested scope (required when --kind negative)')
     memo_cmd.add_argument('--action',help='Next-step action label (optional when --kind next)')
     memo_cmd.add_argument('--question',help='Optional overall research question update')
@@ -4918,29 +4922,27 @@ def cli_help(command=None):
         question=dict(question='<what this experiment should learn>',change_criterion='<what result changes your next step>')
         result['research_file']=dict(
             path='work/research.json',
-            format='Prefer one-line flags (--declare/--revise/--merge/--resume with --question; --criterion optional for new declarations). '
-                'Use --research work/research.json only for multi-declaration batches (file path only, never inline JSON): '
-                'run with --research requires mechanism_ref and experiment_question with nonempty question/change_criterion strings; '
-                'declarations defaults to []. Run: exp run --script code/<entry> --research work/research.json. '
+            format='Prefer one-line flags for individual declarations. For batches, pass a file path to --research, never inline JSON. '
+                'A run requires mechanism_ref and experiment_question with nonempty question and change_criterion. '
+                'Declarations default to []. Run with exp run --script code/<entry> --research work/research.json. '
                 'Declarations alone use exp research-declare --research work/research.json.',
-            identity='New declare/merge IDs use the current W prefix wNNN. followed by an ASCII letter, '
-                'then ASCII letters, digits, underscore or hyphen. Examples below use the w001. prefix; replace it '
-                'for the current W. revise/retire/resume use existing exact refs. merge retires its nonempty, distinct '
-                'existing predecessors. The run mechanism_ref must be active after declarations.',
+            identity='Replace the example w001. prefix with your current W prefix for new declare/merge IDs. '
+                'Use an ASCII letter first, then ASCII letters, digits, underscores or hyphens. '
+                'Revise, retire and resume use exact existing refs. Merge retires its nonempty, distinct existing predecessors. '
+                'Select a mechanism active after declarations.',
             example=dict(declarations=[dict(action='declare',mechanism_ref='w001.m1',question='<mechanism question>')],
                 mechanism_ref='w001.m1',experiment_question=question),
             question_update=dict(mechanism_ref='w001.m1',experiment_question=question),
-            questions='question_update changes only the experiment question; declaration question describes the mechanism. '
-                'Changing mechanism question requires revise and clears its saved experiment question unless replaced.',
+            questions='question_update changes the experiment question. To change the mechanism question, revise its declaration. '
+                'This clears its saved experiment question unless replaced.',
             declaration_rows=[
                 dict(action='revise',mechanism_ref='w001.m1',question='<revised mechanism question>'),
                 dict(action='merge',mechanism_ref='w001.merged',question='<combined mechanism question>',
                     predecessors=['w001.m1','w001.m2']),
                 dict(action='retire',mechanism_ref='w001.m1'),dict(action='resume',mechanism_ref='w001.m1')],
-            rows='Put these rows in declarations; run must also select the resulting active mechanism_ref and experiment_question. '
-                'declare/revise/merge require question. Optional exploration is boolean (defaults false for those actions); '
-                'predecessors is a list (prior value preserved if omitted). Rows may include experiment_question. '
-                'Use each mechanism_ref at most once per declarations list.')
+            rows='Put these rows in declarations. Declare, revise and merge require question. '
+                'Optional exploration is boolean and defaults to false for those actions. Omitted predecessors keep the prior list. '
+                'Rows may include experiment_question. Use each mechanism_ref at most once per list.')
     return result
 
 

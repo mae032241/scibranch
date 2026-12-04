@@ -387,29 +387,42 @@ def test_code_dir_rejects_invalid_scopes_before_preparation(tmp_path,directory_r
     assert directory_registry['prepared']==[] and e.Records(config).calls()==[]
 
 
+def test_run_help_documents_probe_defaults_and_execution_bounds():
+    usage = ' '.join(e.cli_help('run')['usage'].split())
+    assert 'Diagnostic-only run of a single --script' in usage
+    assert 'Returns stdout/stderr only.' in usage
+    assert 'Default 30s for W/E and 60s for A.' in usage
+    assert 'Override with --timeout-seconds N, bounded by executor max_seconds and the research deadline.' in usage
+    assert 'A requires --candidate' in usage
+    assert 'up to' not in usage
+
+
 @pytest.mark.process_e2e
-def test_short_probe_freezes_one_file_and_does_not_admit_a_research_mechanism(
-        tmp_path, capsys, directory_registry):
+@pytest.mark.parametrize('seconds,expected',[(None,30),(120,120),(15,15)],ids=['default','override','historical'])
+def test_worker_probe_freezes_one_file_and_does_not_admit_a_research_mechanism(
+        tmp_path, capsys, directory_registry, seconds, expected):
     worker_options={}
     root, _, work, code, config, config_path = _case(tmp_path,probe_protocol=True,worker_options=worker_options)
     assert worker_options['debug_probe'] is True
     probe = code/'check.py'
     probe.write_text('print("transient diagnostic")\n')
     ordinary = ['--config', str(config_path), 'run', '--probe', '--script', str(probe)]
-    for extra in (['--timeout-seconds', '16'], ['--mechanism', 'w002.P'],
+    for extra in (['--timeout-seconds', '0'], ['--timeout-seconds', '-1'], ['--timeout-seconds', '1.5'],
+            ['--mechanism', 'w002.P'],
             ['--register', 'artifacts/model.py'], ['--code-dir', str(code)]):
         assert e.main([*ordinary, *extra]) == 2
         assert json.loads(capsys.readouterr().out)['status'] == 'caller_error'
     assert e.Records(config).calls() == []
     assert bridge._arguments(['run','--probe','--script','code/check.py'], work, config) == [
         'run','--probe','--script',str(probe)]
-    assert e.main(ordinary) == 0
+    timeout = [] if seconds is None else ['--timeout-seconds', str(seconds)]
+    assert e.main([*ordinary, *timeout]) == 0
     receipt = json.loads(capsys.readouterr().out)
     assert receipt['debug_probe'] is True
     records = e.Records(config)
     call = receipt['call_id']
     accepted = records.accepted(call)
-    assert accepted['debug_probe'] is True and accepted['timeout_seconds'] == 15
+    assert accepted['debug_probe'] is True and accepted['timeout_seconds'] == expected
     assert 'mechanism_binding' not in accepted and 'result_declaration' not in accepted
     assert accepted['code_version']['selection'] == 'file'
     assert set(code_versions.verify(root, step=2, call_id=call,
@@ -423,6 +436,9 @@ def test_short_probe_freezes_one_file_and_does_not_admit_a_research_mechanism(
     assert queried['call_id'] == call and queried['debug_probe'] is True
     assert len(directory_registry['submitted']) == 1
     directory = records.directory(call)
+    observation = json.loads(e.read(directory/'execution-observation.json'))
+    assert e.verify_observation(observation, lambda item: Path(item['path']),
+        interface=config['execution_interface']) == 'known_success'
     originals = {directory/name: (directory/name).read_bytes() for name in (
         'accepted.json', 'completed.json', 'execution-observation.json')}
     assert e.main(['--config',str(config_path),'run','--script',str(code/'main.py'),
@@ -541,12 +557,14 @@ def test_extraction_probe_cli_has_its_own_timeout_and_admission(tmp_path,monkeyp
             bridge._arguments(arguments,work,config)
         assert e.main([*base,*arguments]) == 2
         assert json.loads(capsys.readouterr().out)['status'] == 'unavailable'
-    assert e.main([*base,*command,'--timeout-seconds','61']) == 2
-    assert '1 to 60 seconds' in json.loads(capsys.readouterr().out)['note']
+    for timeout in ('0','-1','1.5'):
+        assert e.main([*base,*command,'--timeout-seconds',timeout]) == 2
+        refused = json.loads(capsys.readouterr().out)
+        assert refused['status'] == 'caller_error' and refused['accepted'] is False
     assert not e.Records(config).calls()
     assert bridge._arguments(command,work,config)[-1] == str(script)
 
-    for ordinal, seconds in enumerate((45, None, 60, 1, 45, 45, 45), 1):
+    for ordinal, seconds in enumerate((300, None, 60, 1, 45, 45, 45), 1):
         timeout = ['--timeout-seconds',str(seconds)] if seconds is not None else []
         assert e.main([*base,*command,*timeout]) == 0
         response = json.loads(capsys.readouterr().out)
@@ -572,20 +590,24 @@ def test_delivery_review_probe_bridge_binds_candidate_and_limits_original_calls(
     assert options['review_probe'] is True and config['review_probe_only'] is True
     candidate=candidates[0]
     direct=['--config',str(config_path),'run','--probe','--script',str(work/'code/check.py')]
-    for flags in ([],['--candidate','W002-C001'],['--candidate',candidate,'--timeout-seconds','16']):
+    for flags in ([],['--candidate','W002-C001'],
+            *(['--candidate',candidate,'--timeout-seconds',timeout] for timeout in ('0','-1','1.5'))):
         assert e.main([*direct,*flags])!=0
         capsys.readouterr()
         assert e.Records(config).calls()==[]
     command=['run','--probe','--script','code/check.py','--candidate',candidate]
     with bridge.serve(work/bridge.SUBMISSION_DIRECTORY,config_path,work,
             launch=lambda *args:pytest.fail('review probe used host Local execution')):
-        for _ in range(delivery_review.MAX_PROBE_CALLS):
-            response=bridge.client(work/bridge.SUBMISSION_DIRECTORY,command)
+        for ordinal in range(delivery_review.MAX_PROBE_CALLS):
+            seconds = {0: 300, 1: 15}.get(ordinal)
+            timeout = [] if seconds is None else ['--timeout-seconds', str(seconds)]
+            response=bridge.client(work/bridge.SUBMISSION_DIRECTORY,[*command,*timeout])
             assert response['code']==0,response
             call=response['result']['call_id']
             assert response['result']['debug_probe'] is True
             assert 'review_probe_candidate' not in json.dumps(response)
             accepted=e.Records(config).accepted(call)
+            assert accepted['timeout_seconds']==(60 if seconds is None else seconds)
             binding=accepted['review_probe_candidate']
             assert binding['reference']==candidate and Path(binding['path']).is_absolute()
             assert binding['size_bytes']==Path(binding['path']).stat().st_size
@@ -648,7 +670,7 @@ def test_delivery_review_probe_pins_the_existing_short_remaining_cutoff(tmp_path
     dict(parent='candidate'),dict(new=True),dict(change='changed'),dict(mechanism='w002.P'),
     dict(code_directory=Path('/code/P')),dict(command_options={'experiment_directory':'run'}),
     dict(command_options={'result_declaration':{}}),
-    *[dict(command_options={'timeout_seconds':timeout}) for timeout in (True,False,0,-1,16,1.0,'1')],
+    *[dict(command_options={'timeout_seconds':timeout}) for timeout in (True,False,0,-1,1.0,'1')],
 ])
 def test_shared_probe_preparation_rejects_invalid_options_before_any_facts(options):
     # No records, task facts or adapter are available: these are caller errors

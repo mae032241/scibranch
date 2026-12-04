@@ -8,7 +8,7 @@ implementation_selection: null keeps resolved inputs; [] clears; exact ID lists 
 
 ## research_memory_rule
 
-Use `exp memo --kind finding|negative|open|next --text "..." [--supersedes M001]` only for durable cross-step findings, negatives or handoffs (batch multiple calls with `&&`); finding/negative/open need `--ref` (`C001`, `C001/artifacts/<name>`, `artifacts/<name>` or `inputs/...`); negative needs `--applicability`. Memos compile automatically when optional JSON research_memory is omitted/null (empty question without rows/next_step clears). Full memory: /candidate_memory in lineage.indexes.research.
+Use `exp memo` for durable cross-step findings, negatives, open questions or handoffs. Memos compile automatically when optional JSON `research_memory` is omitted or null. An empty question without rows or next_step clears memory. Full memory is at `/candidate_memory` in `lineage.indexes.research`. See exp help memo for CLI options.
 
 ## mechanism_naming_rule
 

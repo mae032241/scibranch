@@ -862,22 +862,24 @@ def test_empty_catalogue_feedback_does_not_expand_other_assessment_scopes(backen
 
 
 @pytest.mark.parametrize('local_result',[True,False])
-def test_worker_candidate_example_matches_optional_local_result_schema_and_registers_exact_artifact(tmp_path,local_result):
+def test_container_candidate_guidance_matches_result_schema_and_registers_exact_artifact(tmp_path,local_result):
     from scidiscovery.operations.execution import LOCAL_RESULT_PROTOCOL
     from scidiscovery.research_loop import experiments as e, generic_results
     from scidiscovery.research_loop.local_experiments import LocalExecution
     protocol=LOCAL_RESULT_PROTOCOL if local_result else 'other-result-v1'
-    interface=dict(capabilities={},result_protocol=protocol,public_capabilities=[dict(key='task_container',
+    interface=dict(executor='harbor_execution:experiment',capabilities={},result_protocol=protocol,
+        public_capabilities=[dict(key='task_container',
         schema_id='scidiscovery.task-container.v1',kind='execution',payload_schema_version=1,
         media_type='application/json',public_summary=dict(optional_result=dict(path='artifacts/result.json',
             protocol=protocol)))])
     binding=native._execution_request_binding(dict(role='W'),{},interface,['exp'],None,None)
     text=binding.get('task_container','')
-    marker='--register artifacts/<name>'
+    marker='Candidates must be explicitly registered to qualify for delivery'
     if not local_result:
         assert marker not in text
         return
-    assert marker in text and '--retain artifacts/<name>' in text
+    assert marker in text and 'listing outputs alone does not register a candidate' in text
+    assert '--' not in text and 'result_declarations' not in binding
     declaration=e._build_cli_result_declaration(registers=['artifacts/package.tar'],retains=[],metrics=[],label=None)
     assert declaration==dict(version=1,metrics=[],outputs=[dict(path='artifacts/package.tar')],
         candidates=[dict(artifact='artifacts/package.tar')])
@@ -893,8 +895,9 @@ def test_local_result_guidance_requires_the_selected_adapter():
     from scidiscovery.operations.execution import LOCAL_RESULT_PROTOCOL
     interface=dict(executor='local_execution:command',capabilities={},result_protocol=LOCAL_RESULT_PROTOCOL)
     binding=native._execution_request_binding(dict(role='W'),{},interface,['exp'],None,None)
-    assert '--register artifacts/<name>' in binding['result_declarations']
-    assert '--experiment-dir' in binding['result_declarations']
+    assert 'explicitly registered' in binding['result_declarations']
+    assert 'independent experiments/<name> directory separate from code/' in binding['result_declarations']
+    assert 'task_container' not in binding
     custom=native._execution_request_binding(dict(role='W'),{},dict(interface,executor='custom:command'),['exp'],None,None)
     assert 'result_declarations' not in custom
 

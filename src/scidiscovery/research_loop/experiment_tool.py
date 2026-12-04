@@ -16,6 +16,7 @@ import threading
 import time
 
 from . import delivery_review, experiment_client
+from .experiments import PROBE_DEFAULT_TIMEOUT_SECONDS, REVIEW_PROBE_DEFAULT_TIMEOUT_SECONDS
 from .worker_execution_bridge import MAX_BYTES, WAIT_SECONDS
 
 
@@ -45,13 +46,17 @@ REVIEW_PROBE_TOOL = dict(TOOL, description=(
     'Use run --probe --script code/check.py --candidate <exact-full-frozen-reference> '
     '[--timeout-seconds N], help, or query --call-id <id>. '
     f'A fresh allowance of at most {delivery_review.MAX_PROBE_CALLS} accepted probes for this review step '
-    '(independent of prior review rounds), each at most 15 seconds, return stdout/stderr only. '
-    'The private container scratch has the read-only candidate at ../candidate.'))
+    '(independent of prior review rounds). Probes return stdout/stderr only. '
+    f'Default {REVIEW_PROBE_DEFAULT_TIMEOUT_SECONDS}s, override with --timeout-seconds N. '
+    'Execution is bounded by executor max_seconds and the research deadline. '
+    'The private execution scratch has the read-only candidate at ../candidate.'))
 EXTRACT_PROBE_TOOL = dict(TOOL, description=(
-    'Inspect original task container files read-only with a temporary extraction script. '
+    'Inspect original task files read-only with a temporary extraction script. '
     'Use run --probe --script code/<entry> [--timeout-seconds N], help, or query --call-id <id>. '
-    'Each probe runs in private container scratch (up to 60 seconds, default 30 seconds), '
-    'reads container files directly in place with no copying or hashing, and returns stdout/stderr only.'))
+    'Each probe runs in private execution scratch, reads original task files directly in place '
+    'with no copying or hashing, and returns stdout/stderr only. '
+    f'Default {PROBE_DEFAULT_TIMEOUT_SECONDS}s, override with --timeout-seconds N. '
+    'Execution is bounded by executor max_seconds and the research deadline.'))
 # Separate native bootstrap diagnostics from stderr authored by the task.
 _SHELL_STARTED = b'scid-workspace-shell-started\n'
 SHELL_MAX_COMMAND_BYTES = 32 * 1024
