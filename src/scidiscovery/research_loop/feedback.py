@@ -71,7 +71,7 @@ def budget_hint(work):
     token_fields = (fields[1], fields[3])
     time_fields = (fields[2], fields[4])
     unlimited_tokens = all(key in value and value[key] is None for key in token_fields)
-    unlimited_time = not final and all(key in value and value[key] is None for key in time_fields)
+    unlimited_time = not final and fields[2] in value and value[fields[2]] is None
     nullable = ((token_fields if unlimited_tokens else (fields[3],) if final else ())
                 + (time_fields if unlimited_time else ()))
     if any(not (key in nullable and key in value and value[key] is None)

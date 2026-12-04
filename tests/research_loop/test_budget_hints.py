@@ -249,6 +249,28 @@ def test_author_advice_uses_verified_attempt_allowance_not_reused_w_cap(advice):
     assert hint['current_work_active_seconds_available']==3
 
 
+def test_unlimited_shared_time_keeps_finite_author_closeout_time_advice(advice):
+    root,_,intent,_,shared,_,publish=advice(max_seconds=None,node_tokens=200)
+    intent.update(continuation_kind='author_closeout')
+    intent['budget_slice'].update(previous_tokens=123,previous_seconds=2.)
+    shared.update(observed_tokens=133,accounted_tokens=133)
+    hint=publish(dict(input_tokens=7,cached_input_tokens=6,output_tokens=3),
+        author_limits=dict(max_observed_tokens=20,max_seconds=8))
+    assert hint['shared_active_seconds_remaining'] is None
+    assert hint['current_work_active_seconds_available']==3
+    result=feedback.budget_hint(c.workspace(root,1))
+    assert result['status']=='observed_advice'
+    assert result['shared_active_seconds_remaining'] is None
+    assert result['current_work_active_seconds_available']==3
+    path=c.workspace(root,1)/'work/budget-status.json'
+    corrupted=dict(hint,shared_active_seconds_remaining=100.,current_work_active_seconds_available=None)
+    path.chmod(0o600);c.write(path,corrupted)
+    assert feedback.budget_hint(c.workspace(root,1))['status']=='unavailable'
+    invalid=dict(hint,current_work_active_seconds_available=-1.)
+    path.chmod(0o600);c.write(path,invalid)
+    assert feedback.budget_hint(c.workspace(root,1))['status']=='unavailable'
+
+
 def test_missing_author_allowance_is_unavailable_and_never_shows_original_w_cap(advice):
     _,_,intent,_,_,_,publish=advice()
     intent.update(continuation_kind='author_closeout')
