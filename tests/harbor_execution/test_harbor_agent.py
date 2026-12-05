@@ -851,7 +851,7 @@ def test_nonzero_host_exit_reports_original_failure_with_confirmed_cleanup(entry
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux subreaper contract")
 def test_deadline_stops_foreground_native_session_and_container(entry, monkeypatch, tmp_path):
     agent, environment, events = _fake_agent(entry, monkeypatch, tmp_path, deadline=True)
-    with pytest.raises((TimeoutError, RuntimeError)):
+    with pytest.raises((TimeoutError, asyncio.TimeoutError, RuntimeError)):
         asyncio.run(agent.run("exact objective", environment, types.SimpleNamespace()))
     assert events == ["container-stopped"]
     receipt = json.loads((agent.private_root / "host-terminal.json").read_text())
