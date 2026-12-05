@@ -9,7 +9,10 @@ import json
 from pathlib import Path
 import sys
 import tarfile
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 import types
 
 import pytest

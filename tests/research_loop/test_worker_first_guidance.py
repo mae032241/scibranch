@@ -441,7 +441,10 @@ def test_output_repair_ignores_new_execution_bindings(accepted):
 
 def test_codex_child_path_contains_only_task_alias_and_known_runtime_paths(tmp_path,monkeypatch):
     import os
-    import tomllib
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        import tomli as tomllib
     from pathlib import Path
     from scidiscovery.research_loop import native
     monkeypatch.setenv('PATH','/private/operator-tools:/private/other-tools')
@@ -464,7 +467,10 @@ def test_codex_child_path_contains_only_task_alias_and_known_runtime_paths(tmp_p
 
 
 def test_codex_tool_path_is_retained_in_actual_launch_and_resume_argv(tmp_path):
-    import tomllib
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        import tomli as tomllib
     backend=backends.Codex(dict(native_launcher_argv=['codex'],native_options=None))
     profile=dict(model='fixture',reasoning_effort='high',service_tier='default')
     path='/task/work/.task-bin:/usr/bin:/bin'
@@ -492,7 +498,10 @@ def test_codex_tool_path_is_retained_in_actual_launch_and_resume_argv(tmp_path):
 
 
 def test_declared_codex_launch_disables_ambient_apps_and_plugins_without_changing_native_grants(tmp_path):
-    import tomllib
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        import tomli as tomllib
     options=dict(workspace='read-only',network=False,web='disabled',subagents=False)
     backend=backends.Codex(dict(native_launcher_argv=['codex'],native_options=options))
     argv=backend.launch(dict(model='fixture'),tmp_path,tmp_path/'pending',tmp_path/'schema','instruction')
@@ -1589,7 +1598,10 @@ def test_native_probe_reuses_selected_runtime_without_widening_permissions(tmp_p
 
 @pytest.mark.parametrize('probe',['review','extract'])
 def test_codex_probe_tool_keeps_native_policy_and_has_no_combined_shell(tmp_path,probe):
-    import tomllib
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        import tomli as tomllib
     options=dict(workspace='workspace-write',network=False,web='disabled',subagents=False)
     backend=backends.Codex(dict(native_launcher_argv=['codex'],native_options=options))
     argv=backend.launch(dict(model='fixture'),tmp_path,tmp_path/'pending',tmp_path/'schema','instruction')

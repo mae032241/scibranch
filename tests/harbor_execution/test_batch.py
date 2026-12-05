@@ -534,7 +534,10 @@ def test_queued_template_change_consumes_accepted_original_at_real_agent_render(
     class Rendered(Exception):
         pass
     async def command(argv, **kwargs):
-        import tomllib
+        try:
+            import tomllib
+        except ModuleNotFoundError:
+            import tomli as tomllib
         if argv[-3:] == ['/bin/sh', '-c', 'cat /proc/sys/kernel/random/boot_id']:
             return entry.boot_id()
         assert argv[-3] == 'config-check'

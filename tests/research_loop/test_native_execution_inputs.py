@@ -208,7 +208,8 @@ def chain(tmp_path, monkeypatch, request):
             return original_seal(root, step)
         except Exception as error:
             if pending_capture_failures:
-                error.add_note('Original pending capture failures: ' + json.dumps(pending_capture_failures, sort_keys=True))
+                if hasattr(error, 'add_note'):
+                    error.add_note('Original pending capture failures: ' + json.dumps(pending_capture_failures, sort_keys=True))
             raise
 
     monkeypatch.setattr(c, 'seal_result', seal)

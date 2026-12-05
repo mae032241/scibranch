@@ -1278,7 +1278,10 @@ def _output_repair_tool(job, session, tool, outcome, *, legacy_argv=None):
     # Legacy managed preparation retained the exact argv. Older launch
     # conditions alone cannot prove that this invocation had the MCP tool.
     if isinstance(legacy_argv,list):
-        import tomllib
+        try:
+            import tomllib
+        except ModuleNotFoundError:
+            import tomli as tomllib
         for index,argument in enumerate(legacy_argv):
             if (index == 0 or legacy_argv[index-1] != '-c' or not isinstance(argument,str)
                     or not argument.startswith('mcp_servers.scid_experiment=')):

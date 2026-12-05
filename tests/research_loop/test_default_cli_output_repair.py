@@ -18,7 +18,11 @@ NATIVE = r'''import json,os,pathlib,sys
 args=sys.argv[1:]
 app_server='app-server' in args
 if app_server:
- import shlex,subprocess,tomllib
+ import shlex,subprocess
+ try:
+  import tomllib
+ except ModuleNotFoundError:
+  import tomli as tomllib
  wire_config={}
  def merge(target,source):
   for key,value in source.items():
@@ -118,7 +122,10 @@ if config.get('output_repair_probe') and role=='W':
    from scidiscovery.research_loop import experiment_tool
    server=wire_config['mcp_servers']['scid_experiment'] if app_server else None
    if server is None:
-    import tomllib
+    try:
+     import tomllib
+    except ModuleNotFoundError:
+     import tomli as tomllib
     server=tomllib.loads(next(arg for arg in args if arg.startswith('mcp_servers.scid_experiment=')))['mcp_servers']['scid_experiment']
    assert '--output-repair' in server['args'] and '--launcher' not in server['args']
    messages=[dict(jsonrpc='2.0',id=1,method='tools/list'),dict(jsonrpc='2.0',id=2,

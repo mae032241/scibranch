@@ -131,7 +131,10 @@ def test_current_project_and_sets_only_declaration_round_trip_without_legacy_roo
     assert b'[skills.sets.tcad]' in markup and b'skill_roots' not in markup
     exported = configuration_form.export_toml(parsed)
     assert json.loads(json.dumps(parsed['document'])) == document
-    import tomllib
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        import tomli as tomllib
     assert tomllib.loads(exported)['project'] == document['project']
     # Existing-instance settings retain frozen project and set originals.
     edit = controls(b'<form action="/control/configuration-update">' + configuration_form.render(draft, edit=True).encode() + b'</form>', 'configuration-update')

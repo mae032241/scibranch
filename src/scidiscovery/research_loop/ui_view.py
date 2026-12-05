@@ -927,7 +927,10 @@ def execution_wait_facts(wait, *, monitoring, stop_reason=None, live=None, waiti
 def waited_text(wait):
     """Elapsed wait from the saved suspension time, for the headline."""
     try:
-        since = datetime.fromisoformat(wait['since'])
+        raw = wait['since']
+        if not isinstance(raw, str):
+            return ''
+        since = datetime.fromisoformat(raw[:-1] + '+00:00' if raw.endswith('Z') else raw)
     except (KeyError, TypeError, ValueError):
         return ''
     return '，已等待 ' + fmt_duration((datetime.now(timezone.utc) - since).total_seconds())

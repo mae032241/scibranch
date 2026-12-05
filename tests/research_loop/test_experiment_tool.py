@@ -4,7 +4,10 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 

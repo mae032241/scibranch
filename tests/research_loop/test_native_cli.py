@@ -503,7 +503,11 @@ def test_actual_native_launch_rechecks_frozen_settings(instance, monkeypatch):
 
 # Only the native metering wire is simulated. Qualification, staged hook
 # invocation, publication, terminal reconciliation and continuation remain real.
-METERING_NATIVE = r'''import json,os,pathlib,shlex,subprocess,sys,time,tomllib
+METERING_NATIVE = r'''import json,os,pathlib,shlex,subprocess,sys,time
+try:
+ import tomllib
+except ModuleNotFoundError:
+ import tomli as tomllib
 args=sys.argv[1:]
 work=pathlib.Path(os.environ['THIN_HWA_WORKSPACE'])
 config={}

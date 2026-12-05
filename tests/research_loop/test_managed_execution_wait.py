@@ -19,7 +19,11 @@ pytestmark = pytest.mark.process_e2e
 
 # Synthetic native transport only: standard launches use the real app-server
 # adapter and declared metadata helper, never header-only session qualification.
-LAUNCHER = r'''import hashlib,json,os,pathlib,subprocess,sys,time,tomllib
+LAUNCHER = r'''import hashlib,json,os,pathlib,subprocess,sys,time
+try:
+ import tomllib
+except ModuleNotFoundError:
+ import tomli as tomllib
 args=sys.argv[1:];app_server='app-server' in args
 work=pathlib.Path(os.environ['THIN_HWA_WORKSPACE'])
 home=pathlib.Path(os.environ['CODEX_HOME'] if app_server else os.environ['THIN_HWA_NATIVE_HOME']);role=os.environ['THIN_HWA_ROLE']

@@ -13,7 +13,11 @@ from test_history_handoff import finish
 
 # This independent local process supplies protocol-shaped native/session events.
 # It never calls a model, backend or solver. Its identities are synthetic.
-LAUNCHER = r'''import hashlib,json,os,pathlib,shlex,subprocess,sys,tomllib,uuid
+LAUNCHER = r'''import hashlib,json,os,pathlib,shlex,subprocess,sys,uuid
+try:
+ import tomllib
+except ModuleNotFoundError:
+ import tomli as tomllib
 work=pathlib.Path(os.environ['THIN_HWA_WORKSPACE']);step=int(work.name)
 args=sys.argv[1:]
 assert args[-2:]==['app-server','--stdio'],args

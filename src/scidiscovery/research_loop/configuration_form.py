@@ -236,7 +236,7 @@ def _typed(value, kind, label, *, path=None):
                 raise ValueError()
             return result
         if kind == 'datetime':
-            return datetime.fromisoformat(value)
+            return datetime.fromisoformat(value[:-1] + '+00:00' if value.endswith(('Z', 'z')) else value)
         if kind == 'date':
             return date.fromisoformat(value)
         if kind == 'time':

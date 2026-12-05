@@ -284,7 +284,8 @@ def run_one(command, environment, limits, output, lock_fd):
             cleanup(save)
             if cleanup_errors:
                 if failure is not None:
-                    failure.add_note("supervisor cleanup/persistence errors: " + ", ".join(type(e).__name__ for e in cleanup_errors))
+                    if hasattr(failure, "add_note"):
+                        failure.add_note("supervisor cleanup/persistence errors: " + ", ".join(type(e).__name__ for e in cleanup_errors))
                 else:
                     raise cleanup_errors[0]
     return result
@@ -396,7 +397,8 @@ def main():
             try:
                 save()
             except BaseException as error:
-                exc.add_note("runner final persistence error: " + type(error).__name__)
+                if hasattr(exc, "add_note"):
+                    exc.add_note("runner final persistence error: " + type(error).__name__)
             raise
     return 0
 

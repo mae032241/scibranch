@@ -10,7 +10,11 @@ from scidiscovery.research_loop import budget, contracts as c, controller, execu
 from test_soft_node_budget import start_clock
 
 
-PAID_H_NATIVE = r'''import json,os,pathlib,shlex,subprocess,sys,tomllib
+PAID_H_NATIVE = r'''import json,os,pathlib,shlex,subprocess,sys
+try:
+ import tomllib
+except ModuleNotFoundError:
+ import tomli as tomllib
 args=sys.argv[1:];work=pathlib.Path(os.environ['THIN_HWA_WORKSPACE']);config={}
 assert os.environ['THIN_HWA_ROLE']=='H'
 def merge(target,update):

@@ -16,7 +16,10 @@ import shutil
 import signal
 import sys
 import time
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 from types import SimpleNamespace
 
 from harbor.environments.docker.docker import DockerEnvironment

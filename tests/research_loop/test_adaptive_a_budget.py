@@ -373,7 +373,10 @@ def test_public_one_unlimited_dimension_with_declared_finite_targets_publishes_a
 
 
 def test_v4_toml_export_roundtrip_omits_only_unset_emergency_count_cap(tmp_path):
-    import tomllib
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        import tomli as tomllib
     from scidiscovery.research_loop import configuration_form, research_config
     root=_prepare_publication_instance(tmp_path)
     selected=c.settings(root)

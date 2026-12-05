@@ -1,5 +1,8 @@
 """Explicit context policy uses current occupancy, without scanning native logs."""
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 
 import pytest
 

@@ -54,10 +54,14 @@ def test_code_control_read_needs_no_draft_export_or_git_content(tmp_path, monkey
     assert path.read_bytes()==saved
 
 
-def test_directory_code_control_keeps_runtime_cwd_separate_from_code_root(tmp_path, monkeypatch):
+@pytest.mark.parametrize('logical_root',['code','code/package'])
+def test_directory_code_control_keeps_runtime_cwd_separate_from_code_root(tmp_path, monkeypatch, logical_root):
     root,config,accepted,path=_code_control(tmp_path,directory=True)
-    directory=c.workspace(root,1)/'experiments/example'
-    accepted.update(experiment_directory=str(directory),cwd=str(directory))
+    work=c.workspace(root,1)
+    directory=work/'experiments/example'
+    accepted['code_version']['logical_root']=logical_root
+    accepted.update(experiment_directory=str(directory),cwd=str(directory),
+        source_script=str(work/logical_root/accepted['code_version']['entry']))
     _saved(path,accepted);saved=path.read_bytes()
     def forbidden(*args,**options):pytest.fail('Control query consumed scientific code')
     monkeypatch.setattr(code_versions,'verify',forbidden)
@@ -66,15 +70,15 @@ def test_directory_code_control_keeps_runtime_cwd_separate_from_code_root(tmp_pa
     assert path.read_bytes()==saved
 
 
-@pytest.mark.parametrize('change',['experiment_as_code','nested_code_root','capability_removed','source_in_cwd'])
+@pytest.mark.parametrize('change',['experiment_as_code','outside_code_root','capability_removed','source_in_cwd'])
 def test_directory_code_control_rejects_changed_code_scope(tmp_path,change):
     root,config,accepted,path=_code_control(tmp_path,directory=True)
     work=c.workspace(root,1)
     directory=work/'experiments/example'
     accepted.update(experiment_directory=str(directory),cwd=str(directory));_saved(path,accepted)
     assert e.Records(config).accepted(accepted['call_id'])==accepted
-    if change in {'experiment_as_code','nested_code_root'}:
-        accepted['code_version']['logical_root']='experiments/example' if change=='experiment_as_code' else 'code/package'
+    if change in {'experiment_as_code','outside_code_root'}:
+        accepted['code_version']['logical_root']='experiments/example' if change=='experiment_as_code' else 'work/code'
         accepted['source_script']=str(work/accepted['code_version']['logical_root']/accepted['code_version']['entry'])
     elif change=='capability_removed':config['execution_interface']['public_capabilities']=[]
     else:accepted['source_script']=str(work/'experiments/example'/accepted['code_version']['entry'])
@@ -109,7 +113,7 @@ def test_code_consumption_requires_configuration_and_checks_git_plus_data(tmp_pa
         seen.append((instance,step,call_id,deepcopy(code_version)))
         assert (instance,step,call_id)==(root,1,accepted['call_id'])
     monkeypatch.setattr(code_versions,'verify',verify)
-    with pytest.raises(e.IntegrityError,match='exact W configuration'):
+    with pytest.raises(e.IntegrityError,match='exact task configuration'):
         e.verify_scientific_inputs(accepted)
     assert seen==[]
     assert e.verify_scientific_inputs(accepted,config=config)==accepted

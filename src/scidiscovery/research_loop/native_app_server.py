@@ -17,7 +17,10 @@ import subprocess
 import sys
 import time
 import tempfile
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 import queue
 import threading
 

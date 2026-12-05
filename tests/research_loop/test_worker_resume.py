@@ -83,7 +83,11 @@ destination.write_text(json.dumps(payload))
 
 # H app-server final-response repair and explicit incomplete-final controls.
 # The legacy producers above retain their exact transport limitations.
-QUALIFIED_H_OUTPUT_REPAIR_NATIVE = r'''import json,os,pathlib,shlex,subprocess,sys,tomllib
+QUALIFIED_H_OUTPUT_REPAIR_NATIVE = r'''import json,os,pathlib,shlex,subprocess,sys
+try:
+ import tomllib
+except ModuleNotFoundError:
+ import tomli as tomllib
 args=sys.argv[1:];work=pathlib.Path(os.environ['THIN_HWA_WORKSPACE']);config={}
 assert os.environ['THIN_HWA_ROLE']=='H'
 kind=(work/'work/output-kind').read_text();assert kind in {'valid','badjson','missingfield','wrongtype','empty','missing-final','unknown'}

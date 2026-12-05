@@ -12,7 +12,10 @@ from pathlib import Path
 import shutil
 import stat
 import sys
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 
 PERMISSION_PROFILE = 'scid-local-attempt'
 

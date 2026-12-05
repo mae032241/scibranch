@@ -8,7 +8,10 @@ import os
 from pathlib import Path
 import sys
 import time
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 import types
 from unittest.mock import AsyncMock
 
@@ -273,7 +276,10 @@ def test_render_preserves_operator_early_receipt_permission_without_inferring_it
 
 
 def test_render_split_preserves_profile_and_roundtrips_original_toml(entry):
-    import tomllib
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        import tomli as tomllib
 
     template = _split_template()
     deadline = dict(boot_id='same-boot', at_boottime=5800.)
@@ -510,7 +516,11 @@ def test_shell_binding_probes_the_selected_original_interpreter(entry, monkeypat
 
 # This fake framework performs no scientific computation and calls no model.
 FAKE_CLI = r'''
-import json, os, pathlib, subprocess, sys, time, tomllib
+import json, os, pathlib, subprocess, sys, time
+try:
+ import tomllib
+except ModuleNotFoundError:
+ import tomli as tomllib
 verb = sys.argv[1]
 if verb in ('config-check', 'prepare'):
     config = tomllib.loads(pathlib.Path(sys.argv[3]).read_text())

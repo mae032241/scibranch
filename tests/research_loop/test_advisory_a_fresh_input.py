@@ -1,6 +1,9 @@
 """New advice opportunities need fresh originals without changing frozen v4."""
 import copy
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 
 import pytest
 

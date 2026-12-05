@@ -602,7 +602,11 @@ def test_pi_new_context_rotates_private_session_store_without_changing_auth_home
 # A standard single-executable Codex entry. It implements only the local wire:
 # the first real turn fails without a resumable metadata binding; the second
 # real turn must start a fresh thread using the same original sentinel home.
-NEW_THREAD_CODEX = r'''import json,os,pathlib,shlex,subprocess,sys,tomllib
+NEW_THREAD_CODEX = r'''import json,os,pathlib,shlex,subprocess,sys
+try:
+ import tomllib
+except ModuleNotFoundError:
+ import tomli as tomllib
 args=sys.argv[1:];work=pathlib.Path(os.environ['THIN_HWA_WORKSPACE'])
 home=pathlib.Path(os.environ['CODEX_HOME'])
 assert (home/'sentinel').read_text()=='original-home-no-credentials'
