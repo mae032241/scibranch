@@ -13,6 +13,10 @@ import time
 
 from . import accepted_budget, budget_limits, contracts, history, originals, delivery_review
 
+CONSULTATION_SOFT_MAX_SECONDS = 300.0
+CONSULTATION_SOFT_MIN_SECONDS = 60.0
+CONSULTATION_SOFT_FRACTION = 0.06
+
 
 def supervision_fraction(*,initial_tokens,initial_seconds,observed_tokens,active_seconds):
     """Consume supplied initial ceilings and observations; unknown is not zero."""
@@ -3050,13 +3054,22 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
                 (remaining is not None and limits['max_tokens'] is not None
                     and remaining<=.1*limits['max_tokens']) if ordinary_w else
                     bool(followup_tokens) and budget_limits.reached(remaining,sum(followup_tokens.values())))):
+        if dimension=='time' and delivery_review.scope(job)=='delivery_review':
+            shared_risk=(shared_seconds is not None and (
+                shared_seconds<=budget_notice.DELIVERY_REVIEW_LOW_TIME_SECONDS
+                or limits['max_seconds'] is not None and shared_seconds<.1*limits['max_seconds']))
+        shared_early=(dimension=='time' and wall_worker and shared_seconds is not None
+            and limits['max_seconds'] is not None and shared_seconds<=.25*limits['max_seconds']
+            and not shared_risk and not shared_reached)
         rework_refusal=(delivery_review.rework_reason(job,seconds_remaining=shared_seconds)
+            if delivery_review.scope(job)=='delivery_review' else None)
+        resume_refusal=(delivery_review.rework_reason(job,seconds_remaining=shared_seconds,action='resume_research')
             if delivery_review.scope(job)=='delivery_review' else None)
         notice=budget_notice.closeout_notice(job,intent,dimension=dimension,
             target_reached=target is not None and used is not None and used>=target,
             target_near=target is not None and used is not None and used>=.8*target,
             target_overrun=target is not None and used is not None and target>0 and used>=2*target,
-            shared_reached=shared_reached,shared_risk=shared_risk,
+            shared_reached=shared_reached,shared_risk=shared_risk,shared_early=shared_early,
             shared_remaining=shared_seconds if dimension=='time' else None,
             shared_expired=dimension=='time' and budget_limits.reached(shared_seconds),
             shared_exhausted=(shared_reached if ordinary_w else
@@ -3065,6 +3078,7 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
             author=author,final_return=final_return is not None,
             wall_deadline=wall_worker,used=used,target=target,
             delivery_rework_closed=rework_refusal is not None,
+            delivery_resume_closed=resume_refusal is not None,
             delivery_rework_time_closed=rework_refusal=='delivery_review_rework_window')
         if notice is not None:notices[dimension]=notice
     progress_notice=budget_notice.worker_progress_notice(job,intent,active_seconds=duration,
@@ -3088,7 +3102,7 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
         notices['investment']=budget_notice.worker_investment_notice()
     if notices:
         hint['closeout_notices']=notices
-    if notices and ordinary_w:
+    if notices and (ordinary_w or delivery_review.scope(job)=='delivery_review'):
         # The current hint owns receipt identity; receipts remain the only
         # delivery record. Soft advice must not consume a later shared warning.
         exhausted=dict(time=budget_limits.reached(shared_seconds),token=budget_limits.reached(remaining))
@@ -3190,6 +3204,13 @@ def publish_review(root,job,intent,limits,meter,*,facts,observed,context_observa
         author=author_closeout.author_intent(intent)
         anchor=intent.get('budget_slice')
         targets=anchor['limits'] if anchor is not None else node_limits(root,job,settings=settings)
+        if (job.get('purpose')=='worker_consultation' and job.get('role') in {'H','A'}
+                and targets is not None and targets.get('max_seconds') is not None):
+            cap=(min(CONSULTATION_SOFT_MAX_SECONDS,
+                max(CONSULTATION_SOFT_MIN_SECONDS,CONSULTATION_SOFT_FRACTION*limits['max_seconds']))
+                if limits.get('max_seconds') is not None else CONSULTATION_SOFT_MAX_SECONDS)
+            if targets['max_seconds']>cap:
+                targets=dict(targets,max_seconds=cap)
         duration=None
         if targets is not None:duration=_advice_duration(intent,limits)
         elif job['role']=='W' and job.get('search'):

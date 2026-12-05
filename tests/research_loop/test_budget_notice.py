@@ -1068,3 +1068,71 @@ def test_worker_shared_time_countdown_is_bounded_and_delivered(tmp_path,remainin
     assert notice.hook_output(tmp_path,0)==dict(hookSpecificOutput=dict(
         hookEventName='PostToolUse',additionalContext=alert['text']))
     assert notice.hook_output(tmp_path,1) is None
+
+
+@pytest.mark.parametrize('remaining,lead',[
+    (104.9,'Shared time <=25% (~104s left).'),
+    (0.,'Shared time <=25% (~0s left).'),
+    (10**100,'Shared time <=25% remaining.'),
+    (1e308,'Shared time <=25% remaining.'),
+    (10**1000,'Shared time <=25% remaining.'),
+    (None,'Shared time <=25% remaining.'),
+    (True,'Shared time <=25% remaining.'),
+    (-1.,'Shared time <=25% remaining.'),
+    (float('inf'),'Shared time <=25% remaining.'),
+    (float('nan'),'Shared time <=25% remaining.')])
+def test_worker_shared_time_early_text_is_bounded_and_has_no_assessor(remaining,lead):
+    text=notice.worker_shared_time_early_text(remaining)
+    assert text==lead+(' Prioritize decisive checks, register your best verified candidate, '
+        'and avoid oversized runs near cutoff. Permissions hold; unknown usage != 0.')
+    assert len(text.encode())<=notice.MAX_NOTICE_BYTES
+    assert 'A' not in text and 'handoff' not in text and 'reviewer' not in text
+    if lead=='Shared time <=25% remaining.':
+        assert text==notice.WORKER_SHARED_TIME_EARLY_TEXT
+
+
+@pytest.mark.parametrize('kind',['worker','delivery_review'])
+def test_shared_time_notice_keys_allow_early_risk_and_exhausted_delivery(tmp_path,kind):
+    job=dict(role='W') if kind=='worker' else dict(role='A',
+        evidence_return=dict(kind='delivery_review',corrections_used=0))
+    for remaining,key in ((239.9,'time-shared-early'),(119.9,'time-shared-risk'),
+            (0.,'time-shared-exhausted')):
+        exhausted=remaining==0
+        alert=notice.closeout_notice(job,{},dimension='time',target_reached=False,
+            shared_reached=exhausted,shared_expired=exhausted,shared_risk=0<remaining<=120,
+            shared_early=remaining>120 and kind=='worker',wall_deadline=True,
+            shared_remaining=remaining,delivery_rework_closed=kind=='delivery_review',
+            delivery_rework_time_closed=kind=='delivery_review')
+        assert notice.notice_key('time',alert,shared_exhausted=exhausted)==key
+        value=dict(scope=notice.SCOPE,updated_at_unix=123.,inflight_usage_unknown=True,
+            shared_observed_tokens_remaining_upper_bound=800,shared_active_seconds_remaining=remaining,
+            target_state='within',notice_keys=key,closeout_notices=dict(time=alert))
+        save(tmp_path,value)
+        assert notice.hook_output(tmp_path,0)['hookSpecificOutput']['additionalContext']==alert['text']
+        assert notice.hook_output(tmp_path,1) is None
+    command=notice.definition(tmp_path,0)['PostToolUse'][0]['hooks'][0]['command']
+    assert 'time-shared-early|' in command
+    legacy=dict(cause='shared',text='Time budget risk. Finish bounded actions.')
+    assert notice.notice_key('time',legacy)=='time-shared-risk'
+
+
+@pytest.mark.parametrize('remaining',[120.,119.99,None,True,-1.,float('nan'),1e308])
+@pytest.mark.parametrize('closed,resume_closed',[(True,True),(False,True),(False,False)])
+def test_delivery_review_low_time_stops_probes_with_bounded_countdown(remaining,closed,resume_closed):
+    alert=notice.closeout_notice(dict(role='A',evidence_return=dict(kind='delivery_review',corrections_used=0)),
+        {},dimension='time',target_reached=False,shared_reached=False,shared_risk=True,
+        shared_remaining=remaining,delivery_rework_closed=closed,delivery_resume_closed=resume_closed)
+    text=alert['text']
+    assert alert['cause']=='shared' and 'Stop new probes' in text
+    assert len(text.encode())<=notice.MAX_NOTICE_BYTES
+    assert notice.notice_key('time',alert)=='time-shared-risk'
+    if remaining in (120.,119.99) and type(remaining) is not bool:
+        assert text.startswith(f'Time budget risk (~{int(remaining)}s left).')
+    else:
+        assert text.startswith('Time budget risk. ')
+    if closed:
+        assert 'deliver or finish JSON now' in text and 'No rework/extra FINAL' in text
+    elif resume_closed:
+        assert 'one bounded continue_w JSON now' in text and 'No resume_research' in text
+    else:
+        assert 'deliver/finish or bounded return JSON now' in text

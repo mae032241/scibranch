@@ -1,6 +1,14 @@
 """Pure immutable pre-delivery scope carried by the existing return binding."""
 KINDS = frozenset({'delivery_review', 'delivery_correction'})
 MAX_PROBE_CALLS = None
+MIN_CORRECTION_SECONDS = 240.0
+CORRECTION_FRACTION = 0.05
+
+
+def correction_window_seconds(window):
+    """Bound a single correction within the frozen research rework window."""
+    return min(window['rework_seconds'], max(MIN_CORRECTION_SECONDS,
+        0. if window['total_seconds'] is None else CORRECTION_FRACTION * window['total_seconds']))
 
 
 def policy(value=None):
@@ -81,7 +89,9 @@ def freeze_state(job, *, sources, selected, limits):
     # Only the immediate W return is a fresh rework admission. Its handoffs and
     # accepted native originals retain existing admission/recovery semantics.
     if rework_parent:
-        state['rework_window_seconds'] = source['job']['delivery_review_state']['window']['rework_seconds']
+        window = source['job']['delivery_review_state']['window']
+        state['rework_window_seconds'] = (correction_window_seconds(window)
+            if source['payload'].get('next_action') == 'continue_w' else window['rework_seconds'])
     return state
 
 
@@ -138,7 +148,7 @@ def validate_state_parent(job, *, sources, selected, first_publication=False):
             raise ValueError('Delivery review state changed its exact parent lineage or policy')
 
 
-def rework_reason(job, *, seconds_remaining=None):
+def rework_reason(job, *, seconds_remaining=None, action=None):
     """One pure gate for schema, fresh output, routing and admission."""
     state = validate_state(job)
     if state is None:
@@ -148,7 +158,20 @@ def rework_reason(job, *, seconds_remaining=None):
             return 'delivery_review_rework_limit'
         window = state['window']
         remaining = window['seconds_remaining'] if seconds_remaining is None else seconds_remaining
-        if remaining is not None and remaining < window['rework_seconds']:
+        bound = binding(job)
+        if action == 'resume_research':
+            if remaining is not None and remaining < window['rework_seconds']:
+                return 'delivery_review_rework_window'
+            return None
+        if action == 'continue_w':
+            if bound is None or bound['corrections_used'] != 0:
+                return 'delivery_review_correction_used'
+            if remaining is not None and remaining < correction_window_seconds(window):
+                return 'delivery_review_rework_window'
+            return None
+        threshold = (correction_window_seconds(window)
+            if bound is not None and bound['corrections_used'] == 0 else window['rework_seconds'])
+        if remaining is not None and remaining < threshold:
             return 'delivery_review_rework_window'
     elif 'rework_window_seconds' in state and seconds_remaining is not None:
         if seconds_remaining < state['rework_window_seconds']:

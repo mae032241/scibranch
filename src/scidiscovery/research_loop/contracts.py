@@ -402,6 +402,8 @@ def response_options(job, *, author_closeout=False):
             and not any(job.get(key) for key in ('engineering_repair','author_correction','correction_request'))),
         delivery_review=(delivery_review.binding(job) or {}).get('corrections_used') if delivery_review.scope(job)=='delivery_review' else None,
         delivery_rework_closed=delivery_review.rework_reason(job) is not None,
+        delivery_resume_closed=(delivery_review.scope(job)=='delivery_review'
+            and delivery_review.rework_reason(job,action='resume_research') is not None),
         delivery_correction=delivery_review.scope(job)=='delivery_correction')
 
 
@@ -476,7 +478,7 @@ def supervision_binding(value, *, step, research_strategy_version=None, supervis
         adaptive_cutoff=dict(value['adaptive_cutoff']),budget_scope=copy.deepcopy(value['budget_scope']))
 
 
-def result_schema(role: str,protocol=CURRENT,comparison=False,*,formal_review=False,review_enabled=False,final_only=False,final_delivery=False,auxiliary_fields=None,final_decline=False,delivery_review=None,delivery_rework_closed=False,delivery_correction=False,worker_consultation_question=False,advisory_assessment=False,worker_evidence_consultation=False,worker_consultation_wait=False,optional_worker_summary=False):
+def result_schema(role: str,protocol=CURRENT,comparison=False,*,formal_review=False,review_enabled=False,final_only=False,final_delivery=False,auxiliary_fields=None,final_decline=False,delivery_review=None,delivery_rework_closed=False,delivery_resume_closed=False,delivery_correction=False,worker_consultation_question=False,advisory_assessment=False,worker_evidence_consultation=False,worker_consultation_wait=False,optional_worker_summary=False):
     """Required transport fields only; authored scientific content stays open."""
     from .protocol import _current
     _current(protocol,'Scientific result schema')
@@ -492,7 +494,8 @@ def result_schema(role: str,protocol=CURRENT,comparison=False,*,formal_review=Fa
         if advisory_assessment:choices=[choice for choice in choices if choice=='continue_w']
         if final_only:choices=(['deliver','finish'] if final_delivery else ['finish']) if final_decline else ['deliver'] if final_delivery else ['finish']
         elif delivery_review is not None:choices=(['deliver','finish'] if delivery_rework_closed else
-            ['deliver','finish','resume_research']+(['continue_w'] if delivery_review==0 else []))
+            ['deliver','finish']+([] if delivery_resume_closed else ['resume_research'])
+            +(['continue_w'] if delivery_review==0 else []))
         properties.update(next_action=dict(type='string',enum=choices),route_reason=dict(type='string'))
         if role=='A' and 'deliver' in choices:
             properties['candidate_recommendation']=dict(type=['string','null'])
@@ -583,6 +586,14 @@ def response_instructions(job):
                 'or research-return ceiling is reached. deliver accepts one exact existing candidate with '
                 'only its ID or listed reference in candidate_recommendation and rationale in route_reason; finish declines every candidate with no recommendation. '
                 'Decide from retained originals and state unmet criteria and limitations truthfully.')
+        elif delivery_review.rework_reason(job,action='resume_research') is not None:
+            fields['delivery_selection']=('Full resume_research is closed by the frozen rework window. '
+                'Choose deliver for one exact existing candidate, finish to decline all candidates, or continue_w '
+                'for one bounded correction. Put only the candidate ID or listed reference in '
+                'candidate_recommendation for deliver and rationale in route_reason; give no recommendation for finish. '
+                'continue_w requires decision_request {decision:candidate|mechanism|compliance,question,change_criterion}; '
+                'both texts nonblank. Use only already-frozen active mechanisms; no declarations or H/A/E. '
+                'Retain unmet criteria and limitations truthfully.')
     elif scoped is not None:
         fields.pop('breadth_response',None)
         fields['stage_response']=(STAGE_INTENT_HEADER
@@ -631,7 +642,7 @@ def scientific_diagnostics(job, payload):
         if payload.get(field) is not None and scientific_field(job,payload,field) is None]
 
 
-def science_payload(path: Path, role: str, protocol=CURRENT, comparison=False,*,formal_review=False,review_enabled=False,final_only=False,final_delivery=False,auxiliary_fields=None,final_decline=False,delivery_review=None,delivery_rework_closed=False,delivery_correction=False,worker_consultation_question=False,advisory_assessment=False,worker_evidence_consultation=False,worker_consultation_wait=False,optional_worker_summary=False,source_evidence=None):
+def science_payload(path: Path, role: str, protocol=CURRENT, comparison=False,*,formal_review=False,review_enabled=False,final_only=False,final_delivery=False,auxiliary_fields=None,final_decline=False,delivery_review=None,delivery_rework_closed=False,delivery_resume_closed=False,delivery_correction=False,worker_consultation_question=False,advisory_assessment=False,worker_evidence_consultation=False,worker_consultation_wait=False,optional_worker_summary=False,source_evidence=None):
     import jsonschema
     from .output_repair import OutputRepairRequired
     original = regular(path)
@@ -642,7 +653,8 @@ def science_payload(path: Path, role: str, protocol=CURRENT, comparison=False,*,
         raise OutputRepairRequired('invalid_json', 'Return one complete valid JSON object matching final_response; repair syntax only, preserving original scientific facts/plans/limits. Reuse prior results only if they exist; no work this repair turn.') from error
     schema=result_schema(role,protocol,comparison,formal_review=formal_review,review_enabled=review_enabled,
         final_only=final_only,final_delivery=final_delivery,auxiliary_fields=auxiliary_fields,
-        final_decline=final_decline,delivery_review=delivery_review,delivery_rework_closed=delivery_rework_closed,delivery_correction=delivery_correction,
+        final_decline=final_decline,delivery_review=delivery_review,delivery_rework_closed=delivery_rework_closed,
+        delivery_resume_closed=delivery_resume_closed,delivery_correction=delivery_correction,
         worker_consultation_question=worker_consultation_question,advisory_assessment=advisory_assessment,
         worker_evidence_consultation=worker_evidence_consultation,worker_consultation_wait=worker_consultation_wait,
         optional_worker_summary=optional_worker_summary)

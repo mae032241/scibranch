@@ -22,6 +22,7 @@ import time
 
 SCOPE = 'advice_only_not_authorization_or_scientific_evidence'
 MAX_NOTICE_BYTES = 200
+DELIVERY_REVIEW_LOW_TIME_SECONDS = 120.0
 WORKER_PROGRESS_TEXT = ('W time handoff due. Reconcile in-flight originals; never replay unknown calls. '
     'Save partial results for a fresh W. Direction supervision follows ledger/control due state.')
 WORKER_CONTEXT_TEXT = ('W context handoff due. Reconcile originals; never replay unknown calls. '
@@ -108,9 +109,9 @@ def _format_node_usage(dimension, used, target):
 
 
 def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, target_near=False,
-        target_overrun=False, shared_risk=False, shared_expired=False, shared_exhausted=False, followup_tokens=None,
+        target_overrun=False, shared_risk=False, shared_early=False, shared_expired=False, shared_exhausted=False, followup_tokens=None,
         author=False, final_return=False, wall_deadline=False, used=None, target=None, shared_remaining=None,
-        delivery_rework_closed=False, delivery_rework_time_closed=None):
+        delivery_rework_closed=False, delivery_rework_time_closed=None, delivery_resume_closed=False):
     """Render only already-loaded observations; unknown usage is never zero."""
     if dimension not in {'token', 'time'}:
         raise ValueError('Unknown budget advice dimension')
@@ -124,10 +125,10 @@ def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, t
         shared_risk = shared_risk and (dimension == 'token' or wall_deadline)
         followup_tokens = None
     # Global exhaustion changes ordinary A's advice, not this dimension's trigger.
-    if not (target_reached or target_near or shared_reached or shared_risk
-            or dimension=='time' and time_rework_closed):
+    if not (target_reached or target_near or shared_reached or shared_risk or shared_early
+            or dimension=='time' and (time_rework_closed or delivery_resume_closed and not delivery_rework_closed)):
         return None
-    cause = 'shared' if shared_reached or shared_risk or ordinary_w and (shared_expired or shared_exhausted) else 'node'
+    cause = 'shared' if shared_reached or shared_risk or ordinary_w and (shared_early or shared_expired or shared_exhausted) else 'node'
     risk = dimension.capitalize()+' budget risk.'
     if intent.get('output_repair'):
         text = (risk+' Finish output repair now; keep science/plans/limits/future action. '
@@ -159,10 +160,30 @@ def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, t
         elif binding['kind']=='delivery_correction':
             text=(risk+' W: save the exact correction/gaps; return for final reassessment. '
                 'No scope expansion/replay; original permissions/budgets hold; unknown usage != 0.')
+        elif dimension=='time' and not exhausted and shared_risk:
+            cause='shared'
+            left=_format_remaining_seconds(shared_remaining)
+            prefix=f'Time budget risk ({left}).' if left else risk
+            if delivery_rework_closed or delivery_rework_time_closed:
+                suffix=(' Stop new probes; conclude from originals and return deliver or finish JSON now. '
+                    'No rework/extra FINAL; permissions hold.')
+            elif delivery_resume_closed and binding.get('corrections_used')==0:
+                suffix=(' Stop new probes; return deliver, finish, or one bounded continue_w JSON now. '
+                    'No resume_research; permissions hold.')
+            else:
+                suffix=(' Stop new probes; return deliver/finish or bounded return JSON now. '
+                    'Permissions hold; unknown usage != 0.')
+            text=prefix+suffix
+            if len(text.encode('utf-8'))>MAX_NOTICE_BYTES:
+                text=risk+suffix
         elif exhausted or delivery_rework_closed or delivery_rework_time_closed:
             cause='shared'
             text=(risk+' A: conclude from originals; exact deliver or reject all with finish. '
                 'No correction/new W/E/extra FINAL; permissions hold; unknown usage != 0.')
+        elif delivery_resume_closed and binding.get('corrections_used')==0:
+            cause='shared'
+            text=(risk+' A: deliver, reject all with finish, or continue_w for one bounded check in remaining budgets. '
+                'resume_research window closed; no grant.')
         elif binding.get('corrections_used')==1:
             text=(risk+' A: deliver, reject all with finish, or resume_research in remaining budgets. '
                 'No second correction/grant; permissions hold; unknown usage != 0.')
@@ -186,6 +207,8 @@ def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, t
                 'Soft targets do not end research; permissions hold; unknown usage != 0.')
     elif ordinary_w and dimension == 'time' and wall_deadline and shared_risk and not shared_reached:
         text = worker_shared_time_near_text(shared_remaining)
+    elif ordinary_w and dimension == 'time' and wall_deadline and shared_early and not shared_reached:
+        text = worker_shared_time_early_text(shared_remaining)
     elif ordinary_w and dimension == 'token' and shared_risk and not shared_reached:
         text = WORKER_SHARED_TOKEN_NEAR_TEXT
     elif (job['role'] == 'W' and not (job.get('purpose') == 'closeout'
@@ -223,6 +246,25 @@ def _finite(value):
         return type(value) in (int, float) and math.isfinite(value) and value >= 0
     except OverflowError:
         return False
+
+
+def _format_remaining_seconds(remaining):
+    return (f'~{int(math.floor(remaining))}s left'
+        if type(remaining) is not bool and _finite(remaining) and remaining >= 0 else None)
+
+
+def worker_shared_time_early_text(remaining=None):
+    """Remind W to balance shared time without changing permissions."""
+    generic_lead = 'Shared time <=25% remaining.'
+    lead = (f'Shared time <=25% (~{int(math.floor(remaining))}s left).'
+        if type(remaining) is not bool and _finite(remaining) and remaining >= 0 else generic_lead)
+    suffix = (' Prioritize decisive checks, register your best verified candidate, and avoid oversized runs near cutoff. '
+        'Permissions hold; unknown usage != 0.')
+    text = lead + suffix
+    return text if len(text.encode('utf-8')) <= MAX_NOTICE_BYTES else generic_lead + suffix
+
+
+WORKER_SHARED_TIME_EARLY_TEXT = worker_shared_time_early_text()
 
 
 def worker_shared_time_near_text(remaining=None):
@@ -376,6 +418,9 @@ def notice_key(dimension, notice, *, shared_exhausted=False, node_level=None):
             if level == 'overrun':
                 return dimension + '-node-overrun'
             return dimension + '-node'
+        if (dimension=='time' and not shared_exhausted
+                and notice['text'].startswith(('Shared time <=25%', 'Time budget risk. A:'))):
+            return 'time-shared-early'
         return dimension + ('-shared-exhausted' if shared_exhausted else '-shared-risk')
     if dimension == 'progress':
         kind = {WORKER_PROGRESS_TEXT: 'time', WORKER_CONTEXT_TEXT: 'context',
@@ -707,7 +752,7 @@ def definition(work, attempt, *, python=None):
     prefixes = ('{"notice_keys":"', '{\n  "notice_keys": "')
     key_prefixes = ' '.join(shlex.quote(prefix) + '*) scid_budget_tail=${scid_budget_payload#'
         + shlex.quote(prefix) + "}; scid_budget_keys=${scid_budget_tail%%'\"'*};;" for prefix in prefixes)
-    known_keys = ('time-node|time-node-near|time-node-overrun|time-shared-risk|time-shared-exhausted|'
+    known_keys = ('time-node|time-node-near|time-node-overrun|time-shared-early|time-shared-risk|time-shared-exhausted|'
         'token-node|token-node-near|token-node-overrun|token-shared-risk|token-shared-exhausted|'
         'review-reflection|review-direction|progress-time|progress-context|'
         'progress-context-unknown|progress-context-near|progress-context-90|investment')

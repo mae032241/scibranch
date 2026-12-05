@@ -631,6 +631,16 @@ def test_b4_rework_window_survives_final_normal_resume_and_rework_limit_notice_f
     assert state4['rework_window_seconds'] == 900.0
     assert delivery_review.rework_reason(dict(job4, delivery_review_state=state4), seconds_remaining=810.0) == 'delivery_review_rework_window'
 
+    sources[2]['payload']['next_action'] = 'continue_w'
+    correction_state = delivery_review.freeze_state(job4, sources=sources,
+        selected=dict(rework_enabled=True), limits=None)
+    assert correction_state['resume_research_used'] == 0
+    assert correction_state['rework_window_seconds'] == 240.0
+    correction = dict(job4, delivery_review_state=correction_state)
+    assert delivery_review.rework_reason(correction, seconds_remaining=810.0) is None
+    assert delivery_review.rework_reason(correction, seconds_remaining=240.0) is None
+    assert delivery_review.rework_reason(correction, seconds_remaining=239.9) == 'delivery_review_rework_window'
+
     # 2. Verify budget_notice does NOT emit spurious Time budget risk on rework_limit,
     #    AND DOES narrow actions to deliver/finish when a real node/token soft target fires!
     job_limit = dict(
@@ -643,7 +653,7 @@ def test_b4_rework_window_survives_final_normal_resume_and_rework_limit_notice_f
     # No soft target + rework_limit (time_closed=False): no spurious time notice
     assert budget_notice.closeout_notice(
         job_limit, intent, dimension='time', target_reached=False, shared_reached=False,
-        delivery_rework_closed=True, delivery_rework_time_closed=False,
+        delivery_rework_closed=True, delivery_rework_time_closed=False, delivery_resume_closed=True,
     ) is None
     # Token soft target hit + rework_limit (closed=True): must forbid resume_research / continue_w!
     notice = budget_notice.closeout_notice(

@@ -903,7 +903,11 @@ def _launch_limit(root, settings, *, role=None, evidence_return=None, has_prior_
     if budget_limits.reached(limits['seconds_remaining']):
         return "wall_limit"
     if role=='W' and rework_job is not None:
-        refusal=delivery_review.rework_reason(rework_job,seconds_remaining=limits['seconds_remaining'])
+        # Before W exists, the retained A and exact return binding identify
+        # which rework window applies. A prepared W carries its own threshold.
+        action=(('continue_w' if (evidence_return or {}).get('kind')=='delivery_correction'
+            else 'resume_research') if delivery_review.scope(rework_job)=='delivery_review' else None)
+        refusal=delivery_review.rework_reason(rework_job,seconds_remaining=limits['seconds_remaining'],action=action)
         if refusal is not None:
             return refusal
     observed = native.usage(root)
@@ -1114,7 +1118,7 @@ def _route(root, step, role, result, job, current_h, current_w, *, audit_unavail
         parents = _parents(current_h,current_w,step)
         if bound['kind']=='delivery_review':
             if result['next_action'] in {'continue_w','resume_research'}:
-                refusal=delivery_review.rework_reason(job)
+                refusal=delivery_review.rework_reason(job,action=result['next_action'])
                 if refusal is not None:
                     raise ValueError('Delivery review rework is closed: '+refusal)
                 parents=_parents(*parents,bound['step'],
