@@ -2139,9 +2139,7 @@ class Records:
 
     def _accepted_document(self,directory):
         """Read one exact accepted identity without loading its scientific originals."""
-        try:value=json.loads(read(directory/'accepted.json'))
-        except (json.JSONDecodeError,UnicodeDecodeError) as error:
-            raise IntegrityError('Accepted execution binding is malformed') from error
+        value=json.loads(read(directory/'accepted.json'))
         if (not isinstance(value,dict) or value.get('call_id')!=directory.name
                 or not isinstance(value.get('scope'),dict) or type(value['scope'].get('step')) is not int
                 or value['scope']!=self.config['scope']):

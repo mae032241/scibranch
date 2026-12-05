@@ -170,9 +170,9 @@ def test_public_run_rejects_sealed_w_config_before_provider_or_reservation(tmp_p
     assert accepted_budget.authority_calls(head, 1) == {}
     checked = []
     require_active = e._require_new_execution
-    def ended(config_):
+    def ended(config_, **kwargs):
         checked.append(config_)
-        return require_active(config_)
+        return require_active(config_, **kwargs)
     def forbidden(*args, **kwargs):
         pytest.fail('Sealed W reached factory/provider, authority allocation or resource reservation')
     monkeypatch.setattr(e, '_require_new_execution', ended)
