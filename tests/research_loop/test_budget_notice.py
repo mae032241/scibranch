@@ -1091,7 +1091,7 @@ def test_worker_shared_time_early_text_is_bounded_and_has_no_assessor(remaining,
         assert text==notice.WORKER_SHARED_TIME_EARLY_TEXT
 
 
-@pytest.mark.parametrize('kind',['worker','delivery_review'])
+@pytest.mark.parametrize('kind',['worker','delivery_review','delivery_review_resume_closed'])
 def test_shared_time_notice_keys_allow_early_risk_and_exhausted_delivery(tmp_path,kind):
     job=dict(role='W') if kind=='worker' else dict(role='A',
         evidence_return=dict(kind='delivery_review',corrections_used=0))
@@ -1099,12 +1099,15 @@ def test_shared_time_notice_keys_allow_early_risk_and_exhausted_delivery(tmp_pat
             (0.,'time-shared-exhausted')):
         if kind == 'delivery_review' and remaining > 0:
             key = 'time-rework-closed' if remaining > 120 else 'time-shared-risk-closed'
+        elif kind == 'delivery_review_resume_closed' and 0 < remaining <= 120:
+            key = 'time-shared-risk-resume-closed'
         exhausted=remaining==0
         alert=notice.closeout_notice(job,{},dimension='time',target_reached=False,
             shared_reached=exhausted,shared_expired=exhausted,shared_risk=0<remaining<=120,
             shared_early=remaining>120 and kind=='worker',wall_deadline=True,
             shared_remaining=remaining,delivery_rework_closed=kind=='delivery_review',
-            delivery_rework_time_closed=kind=='delivery_review')
+            delivery_rework_time_closed=kind=='delivery_review',
+            delivery_resume_closed=kind!='worker')
         assert notice.notice_key('time',alert,shared_exhausted=exhausted)==key
         value=dict(scope=notice.SCOPE,updated_at_unix=123.,inflight_usage_unknown=True,
             shared_observed_tokens_remaining_upper_bound=800,shared_active_seconds_remaining=remaining,
@@ -1115,6 +1118,7 @@ def test_shared_time_notice_keys_allow_early_risk_and_exhausted_delivery(tmp_pat
     command=notice.definition(tmp_path,0)['PostToolUse'][0]['hooks'][0]['command']
     assert 'time-shared-early|' in command
     assert 'time-rework-closed|' in command and 'time-shared-risk-closed|' in command
+    assert 'time-shared-risk-resume-closed|' in command
     legacy=dict(cause='shared',text='Time budget risk. Finish bounded actions.')
     assert notice.notice_key('time',legacy)=='time-shared-risk'
 
@@ -1128,7 +1132,9 @@ def test_delivery_review_low_time_stops_probes_with_bounded_countdown(remaining,
     text=alert['text']
     assert alert['cause']=='shared' and 'Stop new probes' in text
     assert len(text.encode())<=notice.MAX_NOTICE_BYTES
-    assert notice.notice_key('time',alert)==('time-shared-risk-closed' if closed else 'time-shared-risk')
+    expected_key=('time-shared-risk-closed' if closed else
+        'time-shared-risk-resume-closed' if resume_closed else 'time-shared-risk')
+    assert notice.notice_key('time',alert)==expected_key
     if remaining in (120.,119.99) and type(remaining) is not bool:
         assert text.startswith(f'Time budget risk (~{int(remaining)}s left).')
     else:

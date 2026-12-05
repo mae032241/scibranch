@@ -427,6 +427,8 @@ def notice_key(dimension, notice, *, shared_exhausted=False, node_level=None):
                 return 'time-rework-closed'
             if 'Stop new probes; conclude from originals and return deliver or finish JSON now.' in text:
                 return 'time-shared-risk-closed'
+            if 'Stop new probes; return deliver, finish, or one bounded continue_w JSON now.' in text:
+                return 'time-shared-risk-resume-closed'
         return dimension + ('-shared-exhausted' if shared_exhausted else '-shared-risk')
     if dimension == 'progress':
         kind = {WORKER_PROGRESS_TEXT: 'time', WORKER_CONTEXT_TEXT: 'context',
@@ -759,7 +761,7 @@ def definition(work, attempt, *, python=None):
     key_prefixes = ' '.join(shlex.quote(prefix) + '*) scid_budget_tail=${scid_budget_payload#'
         + shlex.quote(prefix) + "}; scid_budget_keys=${scid_budget_tail%%'\"'*};;" for prefix in prefixes)
     known_keys = ('time-node|time-node-near|time-node-overrun|time-shared-early|time-shared-risk|'
-        'time-rework-closed|time-shared-risk-closed|time-shared-exhausted|'
+        'time-rework-closed|time-shared-risk-closed|time-shared-risk-resume-closed|time-shared-exhausted|'
         'token-node|token-node-near|token-node-overrun|token-shared-risk|token-shared-exhausted|'
         'review-reflection|review-direction|progress-time|progress-context|'
         'progress-context-unknown|progress-context-near|progress-context-90|investment')

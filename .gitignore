@@ -10,6 +10,7 @@ dist/
 
 # Local AI-platform configuration and maintenance tools
 .codex/
+.temp/
 /AGENTS.md
 /.agents/
 /.agent/

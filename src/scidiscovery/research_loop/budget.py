@@ -3067,9 +3067,9 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
                     and remaining<=.1*limits['max_tokens']) if ordinary_w else
                     bool(followup_tokens) and budget_limits.reached(remaining,sum(followup_tokens.values())))):
         if dimension=='time' and delivery_review.scope(job)=='delivery_review':
-            shared_risk=(shared_seconds is not None and (
-                shared_seconds<=budget_notice.DELIVERY_REVIEW_LOW_TIME_SECONDS
-                or limits['max_seconds'] is not None and shared_seconds<.1*limits['max_seconds']))
+            low_time=(min(budget_notice.DELIVERY_REVIEW_LOW_TIME_SECONDS,.1*limits['max_seconds'])
+                if limits['max_seconds'] is not None else budget_notice.DELIVERY_REVIEW_LOW_TIME_SECONDS)
+            shared_risk=shared_seconds is not None and shared_seconds<=low_time
         shared_early=(dimension=='time' and wall_worker and shared_seconds is not None
             and limits['max_seconds'] is not None and shared_seconds<=.25*limits['max_seconds']
             and not shared_risk and not shared_reached)

@@ -129,20 +129,24 @@ def test_current_receipts_skip_python_and_preserve_shared_escalation(tmp_path, i
 
 
 @pytest.mark.parametrize('indent', [None, 2])
-@pytest.mark.parametrize('total,stages', [
-    (3600., [(899., 'time-shared-early'), (300., 'time-shared-risk'),
+@pytest.mark.parametrize('total,resume_window,correction_window,stages', [
+    (3600., 900., 240., [(899., 'time-shared-early'), (300., 'time-shared-risk-resume-closed'),
         (239., 'time-shared-risk-closed'), (0., 'time-shared-exhausted')]),
-    (2000., [(899., 'time-shared-early'), (239., 'time-rework-closed'),
+    (2000., 900., 240., [(899., 'time-shared-early'), (239., 'time-rework-closed'),
         (199., 'time-shared-risk-closed'), (0., 'time-shared-exhausted')]),
+    (10000., 700., 500., [(999., 'time-shared-risk'), (699., 'time-shared-risk-resume-closed'),
+        (499., 'time-shared-risk-closed'), (0., 'time-shared-exhausted')]),
 ])
-def test_delivery_rework_transitions_deliver_then_skip_python(tmp_path, indent, total, stages):
+def test_delivery_rework_transitions_deliver_then_skip_python(
+        tmp_path, indent, total, resume_window, correction_window, stages):
     declared, marker = prepare(tmp_path)
     job = dict(role='A', evidence_return=dict(kind='delivery_review', corrections_used=0))
     for index, (remaining, key) in enumerate(stages, 1):
         alert = notice.closeout_notice(job, {}, dimension='time', target_reached=False,
             shared_reached=remaining == 0, shared_expired=remaining == 0,
             shared_risk=0 < remaining < .1 * total, shared_remaining=remaining,
-            delivery_resume_closed=remaining < 900, delivery_rework_closed=remaining < 240)
+            delivery_resume_closed=remaining < resume_window,
+            delivery_rework_closed=remaining < correction_window)
         assert notice.notice_key('time', alert, shared_exhausted=remaining == 0) == key
         value = publish(tmp_path, indent=indent, alert=alert, keys=key, dimension='time')
         assert notice.typed_notice_keys(value, {'time': alert}) == {'time': key}
