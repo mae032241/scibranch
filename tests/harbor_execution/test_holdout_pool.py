@@ -179,18 +179,33 @@ def test_light_verifier_inclusive_resource_boundary_can_overlap_work():
     assert ("long", "work") in active
 
 
-@pytest.mark.parametrize("verifier", [None, {}, {"cpus": 1}, {"memory_mb": 1024}, light_verifier(cpus=5), light_verifier(memory_mb=4097)])
-def test_heavy_or_unknown_verifiers_wait_for_all_work_and_light_scores(verifier):
+@pytest.mark.parametrize("verifier", [None, {}, {"cpus": 1}, {"memory_mb": 1024}])
+def test_unspecified_verifier_resources_can_overlap_work(verifier):
     harness = Harness(durations={("long", "work"): 5})
-    tasks = [task("deferred", verifier=verifier), task("long", verifier=light_verifier())]
+    ordinary = task("ordinary", verifier=verifier)
+    assert _POOL.score_may_overlap(ordinary)
 
-    harness.run(tasks)
+    harness.run([ordinary, task("long")])
+
+    score_starts = [(name, active) for name, phase, active in harness.active_at_start if phase == "score"]
+    assert score_starts == [("ordinary", [("long", "work")]), ("long", [])]
+
+
+@pytest.mark.parametrize(
+    "verifier",
+    [{"cpus": 5}, {"memory_mb": 4097}, light_verifier(cpus=5), light_verifier(memory_mb=4097)],
+)
+def test_explicitly_oversized_verifiers_wait_for_all_work_and_ordinary_scores(verifier):
+    harness = Harness(durations={("long", "work"): 5})
+    deferred = task("deferred", verifier=verifier)
+    assert not _POOL.score_may_overlap(deferred)
+
+    harness.run([deferred, task("long")])
 
     score_order = [name for name, phase, _ in harness.active_at_start if phase == "score"]
     assert score_order == ["long", "deferred"]
     deferred_active = next(active for name, phase, active in harness.active_at_start if (name, phase) == ("deferred", "score"))
     assert deferred_active == []
-
 
 
 @pytest.mark.parametrize(
@@ -211,6 +226,17 @@ def test_light_score_must_fit_combined_host_resources(host_cpus, host_memory_mb,
         for name, phase, active in harness.active_at_start
         if (name, phase) == ("short", "score")
     )
+    assert ("long", "work") not in active
+
+
+@pytest.mark.parametrize(("host_memory_mb", "work_memory_mb"), [(6144, 3072), (2048, 1024)])
+def test_unspecified_verifier_memory_reserves_capacity_and_can_run_alone(host_memory_mb, work_memory_mb):
+    harness = Harness(durations={("long", "work"): 5})
+    tasks = [task("short"), task("long", memory_mb=work_memory_mb)]
+
+    assert harness.run(tasks, host_memory_mb=host_memory_mb) == 0
+
+    active = next(active for name, phase, active in harness.active_at_start if (name, phase) == ("short", "score"))
     assert ("long", "work") not in active
 
 

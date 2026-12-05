@@ -43,8 +43,7 @@ def _resources(task, field, *, optional=False):
 def validate_resources(tasks, host_cpus, host_memory_mb):
     """Reject invalid or individually impossible requests before any launch.
 
-    Unknown verifier dimensions are permitted only because the pool schedules
-    those verifiers alone, after all work and all known light verifiers.
+    Unknown verifier dimensions reserve the ordinary scoring slot's resources.
     """
     host_cpus = _positive(host_cpus, "host cpus")
     host_memory_mb = _positive(host_memory_mb, "host memory_mb")
@@ -61,6 +60,13 @@ def validate_resources(tasks, host_cpus, host_memory_mb):
         if ((cpus is not None and cpus > host_cpus)
                 or (memory is not None and memory > host_memory_mb)):
             raise ValueError(f"Verifier resources exceed the available host: {name}")
+
+
+def score_may_overlap(task):
+    """Allow overlap unless a declared verifier dimension exceeds the slot."""
+    cpus, memory = _resources(task, "verifier", optional=True)
+    return ((cpus is None or cpus <= LIGHT_SCORE_CPUS)
+            and (memory is None or memory <= LIGHT_SCORE_MEMORY_MB))
 
 
 def _completed_result(callback, task, code):
@@ -102,14 +108,14 @@ def run_pool(tasks, *, start, work_done, score_done, publish,
     validate_resources(tasks, host_cpus, host_memory_mb)
     by_name = {task["task"]: task for task in tasks}
     work_resources = {name: _resources(task, "environment") for name, task in by_name.items()}
-    score_resources = {name: _resources(task, "verifier", optional=True)
-                       for name, task in by_name.items()}
-    light_scores = {
-        name for name, (cpus, memory) in score_resources.items()
-        if by_name[name].get("score_may_overlap", True)
-        and cpus is not None and memory is not None
-        and cpus <= LIGHT_SCORE_CPUS and memory <= LIGHT_SCORE_MEMORY_MB
-    }
+    score_resources = {}
+    for name, task in by_name.items():
+        cpus, memory = _resources(task, "verifier", optional=True)
+        score_resources[name] = (
+            cpus if cpus is not None else min(LIGHT_SCORE_CPUS, host_cpus),
+            memory if memory is not None else min(LIGHT_SCORE_MEMORY_MB, host_memory_mb),
+        )
+    light_scores = {name for name, task in by_name.items() if score_may_overlap(task)}
     pending = list(by_name)
     ready = set()
     active_work = {}
@@ -131,8 +137,8 @@ def run_pool(tasks, *, start, work_done, score_done, publish,
         memory = sum(work_resources[name][1] for name in active_work)
         for name in active_score:
             score_cpus, score_memory = score_resources[name]
-            cpus += score_cpus or 0
-            memory += score_memory or 0
+            cpus += score_cpus
+            memory += score_memory
         return cpus, memory
 
     try:
@@ -169,8 +175,8 @@ def run_pool(tasks, *, start, work_done, score_done, publish,
                 report()
                 changed = True
 
-            # Ready light verifiers take precedence over the final serial tail.
-            # Heavy/unknown verifiers cannot start while any work is pending.
+            # Ready ordinary verifiers take precedence over the oversized tail.
+            # Only explicitly oversized verifiers wait until all work finishes.
             if not active_score:
                 light = [name for name in by_name if name in ready and name in light_scores]
                 candidates = light
@@ -179,8 +185,8 @@ def run_pool(tasks, *, start, work_done, score_done, publish,
                 used_cpus, used_memory = usage()
                 for name in candidates:
                     cpus, memory = score_resources[name]
-                    if ((cpus is not None and used_cpus + cpus > host_cpus)
-                            or (memory is not None and used_memory + memory > host_memory_mb)):
+                    if (used_cpus + cpus > host_cpus
+                            or used_memory + memory > host_memory_mb):
                         continue
                     active_score[name] = start(by_name[name], "score")
                     ready.remove(name)

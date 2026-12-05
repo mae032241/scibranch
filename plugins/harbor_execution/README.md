@@ -314,11 +314,14 @@ to bind the rolling scheduler to the run. The prepared `launch.py --check`
 reports the cases eligible for overlapping verification before any work starts.
 
 Work can occupy up to three slots sharing 12 CPUs and 12 GiB of task-container
-memory. As a slot clears, the next case that fits can start. A single verifier
-may run alongside work when Docker can enforce a combined 4 CPU and 4 GiB
-limit for its main container, network sidecar, and pre-start probe. The pool
-also accounts for the Docker host's capacity. A verifier with larger or unknown
-requirements runs alone after the work and eligible verifications finish.
+memory. As a slot clears, the next case that fits can start. Ready verifiers
+share one scoring slot and can run alongside work within the Docker host's
+capacity. If a verifier omits a resource limit, the scheduler reserves up to
+4 CPUs or 4 GiB for the missing dimension and runs the original verifier with
+its original limits. When the existing bounded-score mode is available, Docker
+enforces the 4 CPU and 4 GiB reservation across the verifier and its auxiliaries.
+A verifier explicitly requesting more than 4 CPUs or 4 GiB runs alone after
+the work and ordinary verifications finish.
 The work and score processes record completion independently in `progress.json`.
 
 For a framework batch, `budget.max_seconds` and the accepted template's

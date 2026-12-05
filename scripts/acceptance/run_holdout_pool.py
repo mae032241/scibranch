@@ -79,14 +79,14 @@ def resource_tasks(plan, driver, environment):
                 or list(roles) != task["sessions"]):
             raise ValueError(f"Case differs from the prepared schedule: {task['task']}")
         work, verifier = roles.values()
-        # Old pinned runtimes may declare the verifier main's limit but do not
-        # cap its helpers. Their original single-case score runs in the tail.
-        bounded = job.get("overlap_score_resources")
+        # Bounded execution is available only when the pinned runtime and host
+        # support it. Scheduling eligibility is determined by verifier size.
+        bounded = job.get("overlap_score_resources") or None
         if bounded and (daemon.get("SwapLimit") is not True
                         or bounded["cpus"] > host_cpus or bounded["memory_mb"] > host_memory_mb):
             bounded = None
         tasks.append(dict(task, environment=work, verifier=bounded or verifier,
-                          score_may_overlap=bounded is not None))
+                          bounded_score=bounded is not None))
     return tasks, host_cpus, host_memory_mb
 
 
@@ -109,7 +109,8 @@ def main():
     pool.validate_resources(tasks, cpus, memory)
     if options.check:
         print(json.dumps({"admission": plan["admission"], "checked": len(tasks),
-                          "overlap_eligible": [t["task"] for t in tasks if t["score_may_overlap"]]}))
+                          "overlap_eligible": [t["task"] for t in tasks
+                                               if pool.score_may_overlap(t)]}))
         return 0
     subprocess.run(driver.run_command(runtime, tasks[0], ("--check",)), env=env, check=True, timeout=120)
     driver.require_idle(tasks)
@@ -121,7 +122,7 @@ def main():
         flags = []
         if phase == "score":
             flags = ["--score", "--case", task["task"]]
-            if task["score_may_overlap"]:
+            if task["bounded_score"]:
                 flags.append("--bounded-score")
         with (ROOT / task["batch_config"]).with_name(phase + ".log").open("a") as output:
             return subprocess.Popen(driver.run_command(runtime, task, flags), env=env, stdout=output,
