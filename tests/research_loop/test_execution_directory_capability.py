@@ -17,7 +17,7 @@ from test_native_execution_inputs import research_file
 from scidiscovery.operations.execution import ExecutionInterfaceRegistration, LocalFileDescriptor
 from scidiscovery.operations.runtime_plugins import RuntimePluginContribution, RuntimePluginFactory
 from scidiscovery.research_loop import (accepted_budget, accepted_prefix, author_closeout, budget, candidate_refs, code_versions, contracts as c, controller,
-    delivery, delivery_review, execution, experiment_client, experiments as e, history, local_experiments, protocol, search, stopped_candidates,
+    delivery, delivery_review, execution, experiment_client, experiments as e, history, local_experiments, native, prompts, protocol, search, stopped_candidates,
     submission_ledger, worker_execution_bridge as bridge, worker_research)
 
 
@@ -44,7 +44,7 @@ def directory_registry(monkeypatch, execution_registry):
         def prepare(self,payload,*,preparation_profile,exchange_directory,debug_probe=False,extract_probe=False):
             assert preparation_profile=='research_loop.v1'
             assert exchange_directory==self.records.root
-            if self.config['scope']['role']=='E':
+            if self.config.get('extract_probe_only') is True:
                 assert debug_probe and extract_probe
             state['prepared'].append(payload)
             if state['before_prepare'] is not None:state['before_prepare'](payload)
@@ -391,9 +391,9 @@ def test_run_help_documents_probe_defaults_and_execution_bounds():
     usage = ' '.join(e.cli_help('run')['usage'].split())
     assert 'Diagnostic-only run of a single --script' in usage
     assert 'Returns stdout/stderr only.' in usage
-    assert 'Default 30s for W/E and 60s for A.' in usage
+    assert 'Default 30s for W/E and A consultations; 60s for A delivery review.' in usage
     assert 'Override with --timeout-seconds N, bounded by executor max_seconds and the research deadline.' in usage
-    assert 'A requires --candidate' in usage
+    assert 'A delivery review requires --candidate; extraction and consultation probes omit it.' in usage
     assert 'up to' not in usage
 
 
@@ -535,13 +535,15 @@ def test_delivery_review_probe_quota_is_fresh_on_gate_closed_reassessment(
 
 
 @pytest.mark.parametrize('support',[True,False])
-def test_extraction_probe_cli_has_its_own_timeout_and_admission(tmp_path,monkeypatch,capsys,directory_registry,support):
+@pytest.mark.parametrize('role',['E','A'])
+def test_extraction_probe_cli_has_its_own_timeout_and_admission(tmp_path,monkeypatch,capsys,directory_registry,support,role):
     root,_,_,_,_,_ = _case(tmp_path,probe_protocol=True,extract_probe_support=support)
-    finish(root,2,'W',[1],stage_intent='extract',preserve_native_intent=True)
-    job = c.build_job(root,3,'E',[2],evidence_return=dict(role='W',step=2))
+    finish(root,2,'W',[1],stage_intent='review' if role=='A' else 'extract',preserve_native_intent=True)
+    job = c.build_job(root,3,role,[2],evidence_return=dict(role='W',step=2),
+        **(dict(purpose='worker_consultation') if role=='A' else {}))
     _accept_native_task(root,job)
     work = c.workspace(root,3)
-    script = work/'code/extract.py'
+    script = work/'code/check.py'
     script.parent.mkdir(exist_ok=True)
     script.write_text('print("transient diagnostic")\n')
     config_path = work/'work/experiment-config.json'
@@ -554,16 +556,27 @@ def test_extraction_probe_cli_has_its_own_timeout_and_admission(tmp_path,monkeyp
         return
     assert config['extract_probe_only'] is True and options['extract_probe'] is True
     assert 'review_probe_only' not in config
+    assert 'review_probe' not in options
+    if role=='A':
+        interface=dict(config['execution_interface'],extract_probe_only=True)
+        prompt,instruction,_=native.render_scientific_request(job,{}, {},backend_name='codex',
+            instruction_transport='developer',execution_interface=interface,managed_command=['exp'])
+        assert prompts.load('runtime_protocol','extract_probe_help') in prompt+instruction
+        binding,_=json.JSONDecoder().raw_decode(next(line.removeprefix('Execution: ') for line in prompt.splitlines()
+            if line.startswith('Execution: ')))
+        assert binding['extract_probe']['access']=='read-only'
+        assert binding['extract_probe']['outputs']=='stdout/stderr only'
+        assert 'review_probe' not in binding
     monkeypatch.chdir(work)
     base = ['--config',str(config_path)]
-    command = ['run','--probe','--script','code/extract.py']
+    command = ['run','--probe','--script','code/check.py']
     forbidden = [
-        ['run','--script','code/extract.py'],
+        ['run','--script','code/check.py'],
         [*command,'--candidate','candidate'],
         [*command,'--candidate=candidate'],
         ['register','--call-id','probe-0001','--artifact','artifacts/model.py'],
         ['memo','--kind','finding','--text','not a probe'],
-        ['note','--call-id','probe-0001','--note-id','x','--note-file','code/extract.py'],
+        ['note','--call-id','probe-0001','--note-id','x','--note-file','code/check.py'],
         ['fetch','--source','/root/data/original','--to','code/copied'],
     ]
     for arguments in forbidden:
@@ -585,7 +598,14 @@ def test_extraction_probe_cli_has_its_own_timeout_and_admission(tmp_path,monkeyp
         call = response['call_id']
         assert call.startswith(f'probe-{ordinal:04d}-')
         assert response['debug_probe'] is True
+        e._validate_probe_result(c.read(e.Records(config).directory(call)/'completed.json'))
         accepted = e.Records(config).accepted(call)
+        e.validate_probe_job_eligibility(job,accepted,config['scope'])
+        if role=='A' and ordinal==1:
+            for changed in (dict(accepted,extract_probe=False),dict(accepted,review_probe_candidate={}),
+                    {key:value for key,value in accepted.items() if key!='extract_probe'}):
+                with pytest.raises(ValueError,match='Invalid diagnostic probe original'):
+                    e.validate_probe_job_eligibility(job,changed,config['scope'])
         assert accepted['debug_probe'] is True and accepted['extract_probe'] is True
         assert accepted['timeout_seconds'] == (30 if seconds is None else seconds)
         assert accepted['scope'] == config['scope']
@@ -598,11 +618,65 @@ def test_extraction_probe_cli_has_its_own_timeout_and_admission(tmp_path,monkeyp
     assert json.loads(capsys.readouterr().out)['call_id'] == call
 
 
+@pytest.mark.parametrize('changes',[
+    dict(purpose='formal_review'),dict(purpose='closeout'),dict(purpose='final_only'),
+    dict(purpose=None),dict(purpose='consultation'),dict(formal_review={'path':'review.json'}),
+    dict(final_only=True),dict(final_report={'source_cutoff':2}),dict(project={}),
+    *({key:True} for key in ('engineering_repair','author_correction','correction_request',
+        'delivery_correction','output_repair','author_closeout','work_repair')),
+])
+def test_a_probe_eligibility_rejects_other_purposes_and_repair_modes(changes):
+    job=dict(role='A',purpose='worker_consultation',evidence_return=dict(role='W',step=2))
+    assert e._extract_probe_eligible({},job,{})
+    assert not e._review_probe_eligible({},job,{})
+    blocked=dict(job,**changes)
+    assert not e._extract_probe_eligible({},blocked,{})
+    assert not e._review_probe_eligible({},blocked,{})
+    assert not native._extract_probe_intent(dict(blocked,experiment_mode='local'),{})
+    with pytest.raises(ValueError,match='Invalid diagnostic probe original'):
+        e.validate_probe_job_eligibility(blocked,dict(debug_probe=True,extract_probe=True),dict(role='A'))
+
+
+def test_ordinary_a_without_delivery_review_receives_no_probe_client(tmp_path,directory_registry):
+    root,_,_,_,_,_=_case(tmp_path,probe_protocol=True,extract_probe_support=True)
+    finish(root,2,'W',[1],stage_intent='review',preserve_native_intent=True)
+    job=c.build_job(root,3,'A',[2])
+    _accept_native_task(root,job)
+    path=c.workspace(root,3)/'work/experiment-config.json'
+    options={}
+    config=e.configure(root,3,'directory_fixture:command',
+        dict(directory_inputs=True,probe_protocol=True,extract_probe_support=True),path,worker_options=options)
+    assert config is None
+    assert not path.exists()
+    assert {'extract_probe','review_probe'}.isdisjoint(options)
+
+
+def test_consultation_output_repair_retains_only_original_extract_probe_tool():
+    job=dict(role='A',purpose='worker_consultation',experiment_mode='local')
+    session=dict(thread_id='original-thread')
+    tool=dict(server='scid_experiment',tool='exp',shell_tool='shell')
+    exp_only={key:value for key,value in tool.items() if key!='shell_tool'}
+    expected=dict(exp_only,extract_probe=True)
+    outcome=dict(native_started=True,native_backend='codex',thread_id=session['thread_id'],
+        managed_experiment_tool=expected)
+    assert native._output_repair_tool(job,session,tool,outcome)==expected
+    assert native._output_repair_tool(job,session,tool,dict(outcome,
+        managed_experiment_tool=dict(exp_only,review_probe=True))) is None
+    # Legacy identities are admitted only with the exact extraction-only argv.
+    legacy=dict(outcome,managed_experiment_tool=exp_only)
+    for mode in ('--extract-probe-only','--review-probe-only','--output-repair'):
+        arguments=['--launcher','exp',mode]
+        argv=['codex','-c','mcp_servers.scid_experiment={args='+json.dumps(arguments)+'}']
+        retained=native._output_repair_tool(job,session,tool,legacy,legacy_argv=argv)
+        assert retained==(expected if mode=='--extract-probe-only' else None)
+
+
 @pytest.mark.process_e2e
 def test_delivery_review_probe_bridge_binds_candidate_and_limits_original_calls(tmp_path,capsys,directory_registry):
     assert delivery_review.MAX_PROBE_CALLS is None
     root,_,work,config,config_path,options,candidates=_review_probe_case(tmp_path,capsys)
     assert options['review_probe'] is True and config['review_probe_only'] is True
+    assert 'extract_probe_only' not in config and 'extract_probe' not in options
     candidate=candidates[0]
     direct=['--config',str(config_path),'run','--probe','--script',str(work/'code/check.py')]
     for flags in ([],['--candidate','W002-C001'],
@@ -623,6 +697,9 @@ def test_delivery_review_probe_bridge_binds_candidate_and_limits_original_calls(
             assert response['result']['debug_probe'] is True
             assert 'review_probe_candidate' not in json.dumps(response)
             accepted=e.Records(config).accepted(call)
+            with pytest.raises(ValueError,match='Invalid diagnostic probe original'):
+                e.validate_probe_job_eligibility(c.read(root/'jobs/003.json'),
+                    dict(accepted,extract_probe=True),config['scope'])
             assert accepted['scope']==config['scope']
             assert accepted['timeout_seconds']==(60 if seconds is None else seconds)
             binding=accepted['review_probe_candidate']

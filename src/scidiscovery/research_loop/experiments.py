@@ -292,7 +292,8 @@ def _review_probe_eligible(config, job, intent):
 
 
 def _extract_probe_eligible(config, job, intent):
-    return (job.get('role')=='E' and job.get('project') is None
+    return ((job.get('role')=='E' or (job.get('role')=='A' and job.get('purpose')=='worker_consultation'))
+        and job.get('project') is None
         and config.get('host_execution_authority') is None
         and not any(job.get(key) or intent.get(key) for key in (
             'formal_review','final_only','final_report','engineering_repair','author_correction',
@@ -312,7 +313,7 @@ def validate_probe_job_eligibility(job, accepted, scope):
             or 'result_declaration' in accepted):
         raise ValueError('Invalid diagnostic probe original')
     role = scope.get('role') if isinstance(scope, dict) else None
-    if role != 'E' and 'extract_probe' in accepted:
+    if role not in {'E', 'A'} and 'extract_probe' in accepted:
         raise ValueError('Invalid diagnostic probe original')
     if role == 'W':
         if (not isinstance(job, dict)
@@ -326,7 +327,11 @@ def validate_probe_job_eligibility(job, accepted, scope):
             raise ValueError('Invalid diagnostic probe original')
         worker_research.accepted_binding(accepted, scope)
     elif role == 'A':
-        if (not isinstance(job, dict)
+        if isinstance(job, dict) and job.get('purpose') == 'worker_consultation':
+            if (not _extract_probe_eligible({},job,{}) or accepted.get('extract_probe') is not True
+                    or 'review_probe_candidate' in accepted):
+                raise ValueError('Invalid diagnostic probe original')
+        elif (not isinstance(job, dict)
                 or job.get('role') != 'A'
                 or delivery_review.scope(job) != 'delivery_review'
                 or job.get('project') is not None
@@ -334,7 +339,8 @@ def validate_probe_job_eligibility(job, accepted, scope):
                     'purpose', 'formal_review', 'final_only', 'final_report',
                     'engineering_repair', 'author_correction', 'correction_request',
                     'delivery_correction', 'output_repair', 'author_closeout', 'work_repair'))
-                or not isinstance(accepted.get('review_probe_candidate'), dict)):
+                or not isinstance(accepted.get('review_probe_candidate'), dict)
+                or 'extract_probe' in accepted):
             raise ValueError('Invalid diagnostic probe original')
     elif role == 'E':
         if (not isinstance(job, dict) or not _extract_probe_eligible({},job,{})
@@ -441,7 +447,7 @@ def _require_new_execution(config, *, existing_outputs=False, debug_probe_job=No
     if debug_probe_job is not None:
         if not _probe_eligible(config,debug_probe_job,intent):
             if config.get('extract_probe_only') is True:
-                raise UnsupportedExecution('--probe requires an ordinary active E extraction consultation.')
+                raise UnsupportedExecution('--probe requires an ordinary active E extraction or A consultation.')
             raise UnsupportedExecution('--probe requires an ordinary active W research task.')
     if worker_research.enabled(config) or existing_outputs or _restricted_probe_client(config):
         if (number!=len(intents)-1 or (record/'native-outcome.json').exists()
@@ -1490,11 +1496,12 @@ def configure(root,step,executor,config,output,*,worker_options=None):
         worker_options.pop('review_probe',None)
         worker_options.pop('extract_probe',None)
     if job['role'] in {'A','E'}:
-        eligible = _review_probe_eligible if job['role']=='A' else _extract_probe_eligible
+        use_extract = job['role']=='E' or job.get('purpose')=='worker_consultation'
+        eligible = _extract_probe_eligible if use_extract else _review_probe_eligible
         if (not eligible(value,job,intent) or (record/'native-outcome.json').exists()
                 or (record/'stage-end.json').exists()
                 or (c.host_record(c.workspace(root,step))/'result-identity.json').exists()):return None
-        value['review_probe_only' if job['role']=='A' else 'extract_probe_only']=True
+        value['extract_probe_only' if use_extract else 'review_probe_only']=True
     task_settings=c.settings(root,job)
     value['storage_policy'] = task_settings.get('storage_policy')
     from . import worker_research
@@ -2144,7 +2151,7 @@ class Records:
             raise IntegrityError('Accepted diagnostic probe identity changed')
         if ('extract_probe' in value or self.config.get('extract_probe_only') is True) and (
                 value.get('extract_probe') is not True or self.config.get('extract_probe_only') is not True
-                or value.get('debug_probe') is not True or value['scope'].get('role')!='E'
+                or value.get('debug_probe') is not True or value['scope'].get('role') not in {'E','A'}
                 or 'review_probe_candidate' in value):
             raise IntegrityError('Accepted extraction probe identity changed')
         return value
@@ -4832,10 +4839,10 @@ def _cli_parser(*,configuration=True):
     payload.add_argument('--script',type=Path,help='Task-relative script path, independent of --experiment-dir');payload.add_argument('--payload',type=Path)
     run.add_argument('--probe',action='store_true',
         help='Diagnostic-only run of a single --script on a supported executor. Returns stdout/stderr only. '
-        f'Default {PROBE_DEFAULT_TIMEOUT_SECONDS}s for W/E and {REVIEW_PROBE_DEFAULT_TIMEOUT_SECONDS}s for A. '
+        f'Default {PROBE_DEFAULT_TIMEOUT_SECONDS}s for W/E and A consultations; {REVIEW_PROBE_DEFAULT_TIMEOUT_SECONDS}s for A delivery review. '
         'Override with --timeout-seconds N, bounded by executor max_seconds and the research deadline. '
-        'A requires --candidate. Omit directory, mechanism and result declarations')
-    run.add_argument('--candidate',help='A probe only. Exact full frozen candidate ref, read-only at ../candidate')
+        'A delivery review requires --candidate; extraction and consultation probes omit it. Omit directory, mechanism and result declarations')
+    run.add_argument('--candidate',help='A delivery review probe only. Exact full frozen candidate ref, read-only at ../candidate')
     run.add_argument('--code-dir',type=Path,help='Current W freezes this code/<branch> subtree, including helpers')
     run.add_argument('--experiment-dir',type=Path,help='Current W on Local only. Independent experiments/<name> runtime directory, created if absent')
     choice=run.add_mutually_exclusive_group();choice.add_argument('--parent-plan');choice.add_argument('--new-plan',action='store_true')
@@ -5777,7 +5784,7 @@ def _code_version_binding(config, accepted, *, source=None):
     if role!='W' and not (accepted.get('debug_probe') is True and (
             role=='A' and config.get('review_probe_only') is True
             and isinstance(accepted.get('review_probe_candidate'),dict)
-            or role=='E' and config.get('extract_probe_only') is True
+            or role in {'A','E'} and config.get('extract_probe_only') is True
             and accepted.get('extract_probe') is True and 'review_probe_candidate' not in accepted)):
         raise IntegrityError('Accepted code version requires its exact task configuration')
     if source is None:

@@ -153,13 +153,16 @@ class DockerExecution:
             raise e.IntegrityError("Original debug probe marker changed")
         scope = accepted.get("scope")
         review = "review_probe_candidate" in accepted
-        if ("extract_probe" in accepted or self.config.get("extract_probe_only") is True
-                or accepted.get("debug_probe") is True and isinstance(scope, dict) and scope.get("role") == "E"):
+        extract = ("extract_probe" in accepted or self.config.get("extract_probe_only") is True
+                or accepted.get("debug_probe") is True and isinstance(scope, dict) and scope.get("role") == "E")
+        if extract:
             if (accepted.get("extract_probe") is not True or accepted.get("debug_probe") is not True
-                    or not isinstance(scope, dict) or scope.get("role") != "E"
+                    or not isinstance(scope, dict) or scope.get("role") not in {"E", "A"}
+                    or self.config.get("extract_probe_only") is not True
+                    or not self.supports_extract_probe
                     or review):
                 raise e.IntegrityError("Original extraction probe execution binding changed")
-        if review or accepted.get("debug_probe") is True and isinstance(scope, dict) and scope.get("role") == "A":
+        if review or (accepted.get("debug_probe") is True and isinstance(scope, dict) and scope.get("role") == "A" and not extract):
             if (not review or accepted.get("debug_probe") is not True
                     or not isinstance(scope, dict) or scope.get("role") != "A"
                     or not self.supports_review_probe):

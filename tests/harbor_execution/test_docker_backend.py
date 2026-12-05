@@ -1164,6 +1164,24 @@ def _review_candidate(path):
         size_bytes=path.stat().st_size, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
 
 
+@pytest.mark.parametrize('runner_mode',['python','shell'])
+def test_consultation_extract_probe_original_a_binding(runner_mode):
+    from docker_execution import experiments
+    execution=object.__new__(experiments.DockerExecution)
+    execution.config=dict(scope={'role':'A','step':3},runner_mode=runner_mode,extract_probe_only=True)
+    execution.frozen_interface=None
+    accepted=dict(scope=execution.config['scope'],config_record=execution.config,
+        debug_probe=True,extract_probe=True)
+    assert execution._check_accepted(accepted,None) is accepted
+    for changed in (dict(accepted,review_probe_candidate={}),dict(accepted,extract_probe=False),
+            {key:value for key,value in accepted.items() if key!='extract_probe'}):
+        with pytest.raises(experiments.e.IntegrityError,match='extraction probe execution'):
+            execution._check_accepted(changed,None)
+    del execution.config['extract_probe_only']
+    with pytest.raises(experiments.e.IntegrityError,match='extraction probe execution'):
+        execution._check_accepted(accepted,None)
+
+
 @pytest.mark.parametrize("runner_mode", ["python", "shell"])
 def test_review_probe_capability_and_original_a_binding(tmp_path, runner_mode):
     from docker_execution import experiments

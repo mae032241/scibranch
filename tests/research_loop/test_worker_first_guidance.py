@@ -1532,7 +1532,11 @@ def test_unchanged_probe_turn_does_not_repeat_execution_help(job_factory,probe_f
 
 
 @pytest.mark.parametrize('change,intent,author,final_return',[
-    *[(dict(role=role),{},False,False) for role in ('W','A','H')],
+    *[(dict(role=role),{},False,False) for role in ('W','H')],
+    (dict(role='A',purpose=None),{},False,False),
+    (dict(role='A',purpose='closeout'),{},False,False),
+    (dict(role='A',purpose='formal_review'),{},False,False),
+    (dict(role='A',purpose=None,evidence_return=dict(kind='delivery_review',step=1,corrections_used=0)),{},False,False),
     (dict(project=dict(base_root='/project')),{},False,False),
     (dict(experiment_mode='external'),{},False,False),
     (dict(formal_review=True),{},False,False),

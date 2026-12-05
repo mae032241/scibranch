@@ -1266,7 +1266,9 @@ def _output_repair_tool(job, session, tool, outcome, *, legacy_argv=None):
             or (outcome.get('technical_diagnostic') or {}).get('original_call_state') == 'not_submitted'):
         return None
     exp_only={key:value for key,value in tool.items() if key!='shell_tool'}
-    probe_flag={'A':'review_probe','E':'extract_probe'}.get(role)
+    use_extract=role=='E' or (role=='A' and job.get('purpose')=='worker_consultation')
+    use_review=role=='A' and not use_extract
+    probe_flag='extract_probe' if use_extract else 'review_probe' if use_review else None
     expected=dict(exp_only,**{probe_flag:True}) if probe_flag else exp_only
     if 'managed_experiment_tool' in outcome:
         original=outcome['managed_experiment_tool']
@@ -1293,8 +1295,8 @@ def _output_repair_tool(job, session, tool, outcome, *, legacy_argv=None):
             if (isinstance(server,dict) and server.get('enabled') is not False
                     and isinstance(server.get('args'),list) and '--launcher' in server['args']):
                 flags=server['args']
-                if (('--review-probe-only' in flags) != (role=='A')
-                        or ('--extract-probe-only' in flags) != (role=='E')
+                if (('--review-probe-only' in flags) != use_review
+                        or ('--extract-probe-only' in flags) != use_extract
                         or '--output-repair' in flags):
                     return None
                 if '--workspace-shell' in flags:
@@ -1356,7 +1358,7 @@ def run_native(root: Path, step: int, attempt=0):
                     worker_options=worker_options)
             review_probe=review_probe and worker_options.get('review_probe') is True and experiment_config is not None
             extract_probe=extract_probe and worker_options.get('extract_probe') is True and experiment_config is not None
-            if job['role']=='A' and not review_probe:experiment_config=None
+            if job['role']=='A' and not (review_probe or extract_probe):experiment_config=None
             if job['role']=='E' and not extract_probe:experiment_config=None
     origin_intent=intent
     if attempt:
