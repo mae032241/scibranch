@@ -539,7 +539,12 @@ async def main(argv=None):
     rows = [initial_row(job) for job in jobs]
     publish_summary(root, rows)
     loop, current = asyncio.get_running_loop(), asyncio.current_task()
-    loop.add_signal_handler(signal.SIGTERM, current.cancel)
+    sigterm_received = False
+    def _on_sigterm():
+        nonlocal sigterm_received
+        sigterm_received = True
+        current.cancel()
+    loop.add_signal_handler(signal.SIGTERM, _on_sigterm)
     uncleaned_resources: set[str] = set()
     try:
         for index, job in enumerate(jobs):
@@ -565,7 +570,9 @@ async def main(argv=None):
                 row = summarize(job, terminal)
             except BaseException as error:
                 outer = (isinstance(error, (asyncio.CancelledError, KeyboardInterrupt, SystemExit))
-                    or current.cancelling() > 0 or getattr(error, 'outer_interrupted', False))
+                    or (current.cancelling() > 0 if hasattr(current, 'cancelling') else
+                        bool(getattr(current, '_must_cancel', False) or sigterm_received))
+                    or getattr(error, 'outer_interrupted', False))
                 terminal = dict(returncode=None, outer_interrupted=outer)
                 row = initial_row(job)
                 row.update(status='infra_error', infra_exception=[dict(

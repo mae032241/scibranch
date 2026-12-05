@@ -136,6 +136,10 @@ def retained_rows(outcome):
 
 
 def deny_io(monkeypatch):
+    # Editable installs resolve lazy imports with os.stat; load dependencies before
+    # enforcing zero I/O on the validators themselves.
+    from scidiscovery.research_loop import (accepted_prefix, fork_sources, handoff_state,
+        material_references, research_memory, skill_supply, submission_ledger)
     def forbidden(*a, **kw): pytest.fail('Pure retained validator acquired filesystem/process facts')
     for name in ('open', 'stat', 'lstat', 'resolve', 'read_bytes', 'read_text', 'exists', 'is_file'):
         monkeypatch.setattr(Path, name, forbidden)
