@@ -1,5 +1,6 @@
 {
   "limits": {
-    "minimum_available_bytes": 2147483648
+    "minimum_available_bytes": 2147483648,
+    "observed_tree_rss_stop_bytes": 3221225472
   }
 }
