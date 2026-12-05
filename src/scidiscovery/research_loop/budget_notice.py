@@ -418,9 +418,15 @@ def notice_key(dimension, notice, *, shared_exhausted=False, node_level=None):
             if level == 'overrun':
                 return dimension + '-node-overrun'
             return dimension + '-node'
-        if (dimension=='time' and not shared_exhausted
-                and notice['text'].startswith(('Shared time <=25%', 'Time budget risk. A:'))):
-            return 'time-shared-early'
+        if dimension == 'time' and not shared_exhausted:
+            text = notice['text']
+            if text.startswith(('Shared time <=25%',
+                    'Time budget risk. A: deliver, reject all with finish, or continue_w')):
+                return 'time-shared-early'
+            if text.startswith('Time budget risk. A: conclude from originals; exact deliver or reject all with finish.'):
+                return 'time-rework-closed'
+            if 'Stop new probes; conclude from originals and return deliver or finish JSON now.' in text:
+                return 'time-shared-risk-closed'
         return dimension + ('-shared-exhausted' if shared_exhausted else '-shared-risk')
     if dimension == 'progress':
         kind = {WORKER_PROGRESS_TEXT: 'time', WORKER_CONTEXT_TEXT: 'context',
@@ -752,7 +758,8 @@ def definition(work, attempt, *, python=None):
     prefixes = ('{"notice_keys":"', '{\n  "notice_keys": "')
     key_prefixes = ' '.join(shlex.quote(prefix) + '*) scid_budget_tail=${scid_budget_payload#'
         + shlex.quote(prefix) + "}; scid_budget_keys=${scid_budget_tail%%'\"'*};;" for prefix in prefixes)
-    known_keys = ('time-node|time-node-near|time-node-overrun|time-shared-early|time-shared-risk|time-shared-exhausted|'
+    known_keys = ('time-node|time-node-near|time-node-overrun|time-shared-early|time-shared-risk|'
+        'time-rework-closed|time-shared-risk-closed|time-shared-exhausted|'
         'token-node|token-node-near|token-node-overrun|token-shared-risk|token-shared-exhausted|'
         'review-reflection|review-direction|progress-time|progress-context|'
         'progress-context-unknown|progress-context-near|progress-context-90|investment')

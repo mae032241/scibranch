@@ -148,7 +148,7 @@ def test_disabled_rework_gate_keeps_ordinary_task_and_all_original_review_choice
 
 
 @pytest.mark.parametrize('remaining,total,resume_closed,correction_closed',[
-    (239.,3600.,True,True),(240.,3600.,True,False),
+    (239.,3600.,True,True),(240.,3600.,True,False),(300.,3600.,True,False),
     (899.,3600.,True,False),(900.,3600.,False,False),
     (499.,10000.,True,True),(500.,10000.,True,False),
     (1499.,10000.,True,False),(1500.,10000.,False,False)])
@@ -175,6 +175,11 @@ def test_frozen_rework_windows_are_action_specific_and_replay_without_clock_read
         assert 'continue_w for one bounded check' in notice['text']
         assert 'resume_research window closed' in notice['text']
         assert 'Full resume_research is closed' in c.response_instructions(job)['delivery_selection']
+        contract = c.read(c.workspace(root,3)/'science-task.json')['role_contract']
+        assert contract == job['role_purpose_instruction']
+        assert 'Full resume_research is closed' in contract
+        assert 'Use continue_w only' in contract
+        assert 'use resume_research when' not in contract and 'under resume_research' not in contract
     else:
         assert notice is None
     raw=(root/'jobs/003.json').read_bytes()
@@ -1752,3 +1757,8 @@ def test_used_correction_leaves_only_full_research_window(remaining,choices):
     assert c.result_schema('A',**c.response_options(job))['properties']['next_action']['enum']==choices
     assert delivery_review.rework_reason(job,action='continue_w')=='delivery_review_correction_used'
     assert (delivery_review.rework_reason(job) is None)==(remaining>=900.)
+    if remaining >= 900.:
+        contract = guidance.role_contract(job)
+        assert 'The single continue_w correction has already been used' in contract
+        assert 'use resume_research when' in contract and 'do not request continue_w' in contract
+        assert 'Use continue_w only' not in contract

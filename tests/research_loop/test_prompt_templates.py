@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from importlib import resources
+import hashlib
 from pathlib import Path
 import pytest
 
@@ -208,7 +209,7 @@ def test_rendered_prompts_have_no_unresolved_markers(monkeypatch):
 
     # Exercise delivery_review (closed + initial/reassessment/unknown) and delivery_correction combos.
     monkeypatch.setattr(delivery_review, 'scope', lambda job: job.get('_scope'))
-    monkeypatch.setattr(delivery_review, 'rework_reason', lambda job: job.get('_rework_reason'))
+    monkeypatch.setattr(delivery_review, 'rework_reason', lambda job, **kwargs: job.get('_rework_reason'))
     delivery_cases = [
         ({'role': 'A', '_scope': 'delivery_review', '_rework_reason': 'closed', 'evidence_return': {'step': 2, 'corrections_used': 1}}, None),
         ({'role': 'A', '_scope': 'delivery_review', 'evidence_return': {'step': 1, 'corrections_used': 0}}, 'initial'),
@@ -241,6 +242,43 @@ def test_extract_probe_help_has_no_raw_template_markers():
     assert 'exp run --probe' not in help_text
     assert 'exp query --call-id' not in help_text
     assert '{{' not in help_text and '}}' not in help_text
+
+
+def test_full_open_delivery_review_prompt_is_byte_identical():
+    rendered = prompts.render('role_a', 'contract_delivery_review_open', phase='Frozen phase.',
+        return_routing=prompts.load('role_a', 'delivery_return_routing_full'))
+    # Frozen before extracting the two routing sentences into a runtime slot.
+    assert hashlib.sha256(rendered.encode('utf-8')).hexdigest() == (
+        '25e45f9eb47a04acc5feaf57435d0a94551f2d136eb8a7f8593d0b5448155edf')
+
+
+@pytest.mark.parametrize('remaining,used,stateful,section', [
+    (300., 0, True, 'delivery_return_routing_correction_only'),
+    (900., 0, True, 'delivery_return_routing_full'),
+    (900., 1, True, 'delivery_return_routing_resume_only'),
+    (900., 0, False, 'delivery_return_routing_full'),
+    (900., 1, False, 'delivery_return_routing_resume_only'),
+])
+def test_delivery_review_contract_selects_available_return_routing(remaining, used, stateful, section):
+    job = dict(step=3, role='A', evidence_return=delivery_review.make('delivery_review', 2, used))
+    if stateful:
+        job['delivery_review_state'] = dict(version=1, lineage_known=True, resume_research_used=0,
+            max_resume_research=2, window=dict(seconds_remaining=remaining,
+                total_seconds=3600., rework_seconds=900.))
+    rendered = guidance.role_contract(job, review_phase='unknown')
+    assert rendered == prompts.render('role_a', 'contract_delivery_review_open',
+        phase=guidance.DELIVERY_REVIEW_CURRENT_EVIDENCE, return_routing=prompts.load('role_a', section))
+    assert '{{' not in rendered and '}}' not in rendered
+    if section == 'delivery_return_routing_correction_only':
+        assert 'Full resume_research is closed' in rendered
+        assert 'use resume_research when' not in rendered
+        assert 'under resume_research' not in rendered
+    elif section == 'delivery_return_routing_resume_only':
+        assert 'do not request continue_w' in rendered
+        assert 'Use continue_w only' not in rendered
+        assert 'restrict continue_w decision_request' not in rendered
+    else:
+        assert 'Use continue_w only' in rendered and 'use resume_research when' in rendered
 
 
 def test_generic_templates_are_executor_neutral():

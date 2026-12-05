@@ -18,6 +18,18 @@ CONSULTATION_SOFT_MIN_SECONDS = 60.0
 CONSULTATION_SOFT_FRACTION = 0.06
 
 
+def consultation_soft_limits(job, targets, *, max_seconds=None):
+    """Project advisory soft time target for H/A consultations without mutating anchors."""
+    if (job.get('purpose') == 'worker_consultation' and job.get('role') in {'H', 'A'}
+            and targets is not None and targets.get('max_seconds') is not None):
+        cap = (min(CONSULTATION_SOFT_MAX_SECONDS,
+            max(CONSULTATION_SOFT_MIN_SECONDS, CONSULTATION_SOFT_FRACTION * max_seconds))
+            if max_seconds is not None else CONSULTATION_SOFT_MAX_SECONDS)
+        if targets['max_seconds'] > cap:
+            return dict(targets, max_seconds=cap)
+    return targets
+
+
 def supervision_fraction(*,initial_tokens,initial_seconds,observed_tokens,active_seconds):
     """Consume supplied initial ceilings and observations; unknown is not zero."""
     ratios=[]
@@ -3204,13 +3216,7 @@ def publish_review(root,job,intent,limits,meter,*,facts,observed,context_observa
         author=author_closeout.author_intent(intent)
         anchor=intent.get('budget_slice')
         targets=anchor['limits'] if anchor is not None else node_limits(root,job,settings=settings)
-        if (job.get('purpose')=='worker_consultation' and job.get('role') in {'H','A'}
-                and targets is not None and targets.get('max_seconds') is not None):
-            cap=(min(CONSULTATION_SOFT_MAX_SECONDS,
-                max(CONSULTATION_SOFT_MIN_SECONDS,CONSULTATION_SOFT_FRACTION*limits['max_seconds']))
-                if limits.get('max_seconds') is not None else CONSULTATION_SOFT_MAX_SECONDS)
-            if targets['max_seconds']>cap:
-                targets=dict(targets,max_seconds=cap)
+        targets=consultation_soft_limits(job,targets,max_seconds=limits.get('max_seconds'))
         duration=None
         if targets is not None:duration=_advice_duration(intent,limits)
         elif job['role']=='W' and job.get('search'):

@@ -1097,6 +1097,8 @@ def test_shared_time_notice_keys_allow_early_risk_and_exhausted_delivery(tmp_pat
         evidence_return=dict(kind='delivery_review',corrections_used=0))
     for remaining,key in ((239.9,'time-shared-early'),(119.9,'time-shared-risk'),
             (0.,'time-shared-exhausted')):
+        if kind == 'delivery_review' and remaining > 0:
+            key = 'time-rework-closed' if remaining > 120 else 'time-shared-risk-closed'
         exhausted=remaining==0
         alert=notice.closeout_notice(job,{},dimension='time',target_reached=False,
             shared_reached=exhausted,shared_expired=exhausted,shared_risk=0<remaining<=120,
@@ -1112,6 +1114,7 @@ def test_shared_time_notice_keys_allow_early_risk_and_exhausted_delivery(tmp_pat
         assert notice.hook_output(tmp_path,1) is None
     command=notice.definition(tmp_path,0)['PostToolUse'][0]['hooks'][0]['command']
     assert 'time-shared-early|' in command
+    assert 'time-rework-closed|' in command and 'time-shared-risk-closed|' in command
     legacy=dict(cause='shared',text='Time budget risk. Finish bounded actions.')
     assert notice.notice_key('time',legacy)=='time-shared-risk'
 
@@ -1125,7 +1128,7 @@ def test_delivery_review_low_time_stops_probes_with_bounded_countdown(remaining,
     text=alert['text']
     assert alert['cause']=='shared' and 'Stop new probes' in text
     assert len(text.encode())<=notice.MAX_NOTICE_BYTES
-    assert notice.notice_key('time',alert)=='time-shared-risk'
+    assert notice.notice_key('time',alert)==('time-shared-risk-closed' if closed else 'time-shared-risk')
     if remaining in (120.,119.99) and type(remaining) is not bool:
         assert text.startswith(f'Time budget risk (~{int(remaining)}s left).')
     else:

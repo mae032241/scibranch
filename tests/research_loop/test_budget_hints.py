@@ -923,6 +923,9 @@ def test_wall_worker_early_notice_does_not_consume_later_shared_warnings(advice)
 
 
 @pytest.mark.parametrize('role,purpose,total,target,expected',[
+    ('H','worker_consultation',3600.,900.,216.),
+    ('A','worker_consultation',3600.,900.,216.),
+    ('A','worker_consultation',3600.,120.,120.),
     ('H','worker_consultation',3600.,1200.,216.),
     ('A','worker_consultation',10800.,1200.,300.),
     ('H','worker_consultation',120.,100.,60.),
@@ -953,11 +956,73 @@ def test_consultation_soft_time_target_is_independent_of_frozen_slice(
         assert json.dumps(intent,sort_keys=True)==before
 
 
-@pytest.mark.parametrize('total,early,risk,repeat',[
-    (1200.,239.,120.,119.99),
-    (3600.,360.,359.99,120.),
-    (None,239.,120.,119.99)])
-def test_delivery_review_time_warning_escalates_to_stop_probe_countdown(advice,total,early,risk,repeat):
+@pytest.mark.parametrize('role,purpose,target,expected', [
+    ('H','worker_consultation',900.,216.),
+    ('A','worker_consultation',900.,216.),
+    ('H','worker_consultation',120.,120.),
+    ('A','worker_consultation',120.,120.),
+    ('W','worker_consultation',900.,900.),
+    ('A',None,900.,900.),
+    ('A','delivery_review',900.,900.),
+    ('H',None,900.,900.),
+])
+def test_consultation_soft_limits_is_a_pure_advisory_projection(role,purpose,target,expected):
+    job = dict(role=role, purpose=purpose)
+    targets = dict(max_seconds=target, max_observed_tokens=1000)
+    projected = budget.consultation_soft_limits(job, targets, max_seconds=3600.)
+    assert projected == dict(max_seconds=expected, max_observed_tokens=1000)
+    assert targets == dict(max_seconds=target, max_observed_tokens=1000)
+    assert (projected is targets) == (target == expected)
+    assert budget.consultation_soft_limits(job, None, max_seconds=3600.) is None
+    assert budget.consultation_soft_limits(job, dict(max_seconds=None), max_seconds=3600.) == dict(max_seconds=None)
+
+
+@pytest.mark.process_e2e
+@pytest.mark.parametrize('role', ['H', 'A'])
+def test_consultation_native_startup_matches_runtime_soft_target_without_changing_anchor(tmp_path,role):
+    root = instance(tmp_path, limits=policy(seconds=900), max_seconds=3600)
+    launcher = tmp_path/'native.py'
+    code = launcher.read_text().replace('args=sys.argv[1:];sys.stdin.read()',
+        'args=sys.argv[1:];prompt=sys.stdin.read()')
+    code = code.replace("task=json.loads((work/'science-task.json').read_text())",
+        "(work/'work/prompt.txt').write_text(prompt)\n"
+        "hint=json.loads((work/'work/budget-status.json').read_text())\n"
+        "(work/'work/prelaunch-budget-hint.json').write_text(json.dumps(hint))\n"
+        "task=json.loads((work/'science-task.json').read_text())")
+    code = code.replace("stage_intent='review'", f"stage_intent={'revise_h' if role == 'H' else 'review'!r}")
+    code = code.replace("next_action='finish'", "next_action='continue_w'")
+    launcher.write_text(code)
+    c.build_job(root,1,'W',[])
+    start_clock(root,'consultation startup fixture')
+    native.execute_native(root,1)
+    job = c.build_job(root,2,role,[1],purpose='worker_consultation')
+    native.execute_native(root,2)
+    assert job['purpose'] == 'worker_consultation'
+    work = c.workspace(root,2)
+    prompt = (work/'work/prompt.txt').read_text()
+    payloads = [json.JSONDecoder().raw_decode(line)[0] for line in prompt.splitlines() if line.startswith('{')]
+    status = next(value for value in payloads if 'shared_observed_tokens_remaining' in value)
+    hint = c.read(work/'work/prelaunch-budget-hint.json')
+    intent = c.read(execution.origin(root,2)/'native-intent.json')
+    assert status['node_budget']['max_seconds'] == 216.0
+    assert hint['node_soft_target']['target_seconds'] == status['node_budget']['max_seconds']
+    assert intent['budget_slice']['limits']['max_seconds'] == 900
+    assert budget.node_limits(root,job)['max_seconds'] == 900
+
+
+@pytest.mark.parametrize('total,stages',[
+    (3600.,[(899.,'time-shared-early'),(300.,'time-shared-risk'),
+        (239.,'time-shared-risk-closed')]),
+    (1200.,[(899.,'time-shared-early'),(239.,'time-rework-closed'),
+        (120.,'time-shared-risk-closed'),(119.99,'time-shared-risk-closed')]),
+    (3600.,[(899.,'time-shared-early'),(360.,'time-shared-early'),
+        (359.99,'time-shared-risk'),(300.,'time-shared-risk'),
+        (239.,'time-shared-risk-closed'),(120.,'time-shared-risk-closed')]),
+    (2000.,[(899.,'time-shared-early'),(239.,'time-rework-closed'),
+        (199.,'time-shared-risk-closed')]),
+    (None,[(899.,'time-shared-early'),(239.,'time-rework-closed'),
+        (120.,'time-shared-risk-closed'),(119.99,'time-shared-risk-closed')])])
+def test_delivery_review_time_warning_escalates_to_stop_probe_countdown(advice,total,stages):
     root,job,_,limits,_,_,publish=advice(role='A',max_seconds=total)
     # Preserve this fixture's accepted task anchor; only its loaded advice scope changes.
     job['step']=2
@@ -965,23 +1030,29 @@ def test_delivery_review_time_warning_escalates_to_stop_probe_countdown(advice,t
     job['evidence_return']=delivery_review.make('delivery_review',1,0)
     job['delivery_review_state']=dict(version=1,lineage_known=True,resume_research_used=0,
         max_resume_research=2,window=dict(seconds_remaining=1000.,total_seconds=total,rework_seconds=900.))
-    for seconds,key in ((899.,'time-shared-early'),(early,'time-shared-early'),
-            (risk,'time-shared-risk'),(repeat,'time-shared-risk'),(0.,'time-shared-exhausted')):
+    delivered = set()
+    for seconds,key in [*stages,(0.,'time-shared-exhausted')]:
         limits['seconds_remaining']=seconds
         hint=publish()
         assert hint['notice_keys']==key
         text=hint['closeout_notices']['time']['text']
         assert len(text.encode())<=budget_notice.MAX_NOTICE_BYTES
-        if key=='time-shared-risk':
+        if key in {'time-shared-risk','time-shared-risk-closed'}:
             assert f'Time budget risk (~{int(seconds)}s left).' in text
             assert 'Stop new probes' in text
             if delivery_review.rework_reason(job,seconds_remaining=seconds) is not None:
                 assert 'deliver or finish JSON now' in text
             else:
                 assert 'one bounded continue_w JSON now' in text and 'No resume_research' in text
+        if key in {'time-rework-closed','time-shared-risk-closed','time-shared-exhausted'}:
+            assert 'continue_w' not in text and 'resume_research' not in text
         assert budget_notice.published_notices(hint)==hint['closeout_notices']
         output=budget_notice.hook_output(c.workspace(root,2),0)
-        if seconds in (early,repeat):
+        if key in delivered:
             assert output is None
         else:
             assert output['hookSpecificOutput']['additionalContext']==text
+            delivered.add(key)
+            assert (c.workspace(root,2)/'work'/('.budget-notice-'+key)).is_file()
+        assert budget_notice.hook_output(c.workspace(root,2),1) is None
+    assert len(delivered) == 4

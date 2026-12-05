@@ -1506,14 +1506,16 @@ def run_native(root: Path, step: int, attempt=0):
         shared_observed_tokens_remaining=budget_limits.remaining(limits['max_tokens'],budget.get('accounted_tokens',budget['observed_tokens'])))
     from . import budget_notice
     ordinary_w=budget_notice.ordinary_worker(job,intent,author=is_author,final_return=final_return is not None)
+    node_budget=(control_budget.consultation_soft_limits(job,intent['budget_slice']['limits'],
+        max_seconds=limits.get('max_seconds')) if intent.get('budget_slice') else None)
     if intent.get('budget_slice') and (not ordinary_w or resume_session is None):
-        status['node_budget']=intent['budget_slice']['limits']
+        status['node_budget']=node_budget
     remaining=None
     if attempt:
         remaining=dict(previous_consumed_observed_tokens=intent['budget_slice']['previous_tokens'])
         if not ordinary_w:
-            remaining.update(remaining_observed_tokens=max(0,intent['budget_slice']['limits']['max_observed_tokens']-intent['budget_slice']['previous_tokens']),
-                remaining_active_seconds=max(0.,intent['budget_slice']['limits']['max_seconds']-control_budget._node_duration(root,job,intent,limits)),
+            remaining.update(remaining_observed_tokens=max(0,node_budget['max_observed_tokens']-intent['budget_slice']['previous_tokens']),
+                remaining_active_seconds=max(0.,node_budget['max_seconds']-control_budget._node_duration(root,job,intent,limits)),
                 mode='soft_targets')
     command=None;interface=None;managed_launcher=None;managed_tool=None
     if experiment_config is not None:

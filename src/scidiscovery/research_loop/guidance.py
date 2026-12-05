@@ -119,6 +119,14 @@ def role_contract(job, *, review_phase=None):
             return prompts.load('role_a', 'contract_delivery_review_closed')
         handoff = job.get('assessment_handoff') or {}
         bound = job['evidence_return']  # purpose() already validated this immutable binding.
+        resume_closed = delivery_review.rework_reason(job, action='resume_research') is not None
+        correction_closed = (bound['corrections_used'] != 0
+            or delivery_review.rework_reason(job, action='continue_w') is not None)
+        routing_section = (
+            'delivery_return_routing_correction_only' if resume_closed
+            else 'delivery_return_routing_resume_only' if correction_closed
+            else 'delivery_return_routing_full'
+        )
         if review_phase == 'unknown':
             phase = DELIVERY_REVIEW_CURRENT_EVIDENCE
         elif handoff.get('reassessment') or bound['corrections_used'] == 1 or review_phase == 'reassessment':
@@ -127,7 +135,8 @@ def role_contract(job, *, review_phase=None):
             phase = DELIVERY_HIGH_LEVERAGE_GAPS
         else:
             phase = DELIVERY_REVIEW_CURRENT_EVIDENCE
-        return prompts.render('role_a', 'contract_delivery_review_open', phase=phase)
+        return prompts.render('role_a', 'contract_delivery_review_open', phase=phase,
+            return_routing=prompts.load('role_a', routing_section))
     if scope == 'delivery_correction':
         owner = job.get('worker_delivery_owner') is True
         subagents = job.get('native_subagents') is True
