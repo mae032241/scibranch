@@ -176,7 +176,7 @@ def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, t
             text=prefix+suffix
             if len(text.encode('utf-8'))>MAX_NOTICE_BYTES:
                 text=risk+suffix
-        elif exhausted:
+        elif exhausted or (dimension!='time' and (delivery_rework_closed or delivery_rework_time_closed)):
             cause='shared'
             text=(risk+' A: conclude from originals; exact deliver or reject all with finish. '
                 'No correction/new W/E/extra FINAL; permissions hold; unknown usage != 0.')

@@ -1151,6 +1151,15 @@ def test_closed_rework_window_keeps_independent_review_open(closed_flag,remainin
     assert notice.notice_key('time',alert)=='time-rework-closed'
 
 
+def test_closed_rework_token_target_preserves_token_budget_risk():
+    alert=notice.closeout_notice(dict(role='A',evidence_return=dict(kind='delivery_review',corrections_used=0)),
+        {},dimension='token',target_reached=True,shared_reached=False,
+        delivery_rework_closed=True,delivery_rework_time_closed=False)
+    assert alert['text'].startswith('Token budget risk. A: conclude from originals; exact deliver or reject all with finish.')
+    assert 'resume_research' not in alert['text'] and 'continue_w' not in alert['text']
+    assert notice.notice_key('token',alert)=='token-shared-risk'
+
+
 def test_legacy_rework_closed_hint_retains_key_and_delivery(tmp_path):
     alert=dict(cause='shared',text=('Time budget risk. A: conclude from originals; '
         'exact deliver or reject all with finish. No correction/new W/E/extra FINAL; '
