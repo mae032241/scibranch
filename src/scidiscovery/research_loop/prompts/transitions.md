@@ -126,6 +126,10 @@ Look for conclusions the evidence does not support, counterevidence or alternati
 
 W is asking for a consultation in inputs/parents/{{step}}/conclusion.json.{{request_clause}}{{question_clause}} Answer with fresh competing alternatives beyond W's current line and their cheapest discriminating checks, or say plainly if none exists. {{session_note}}
 
+## worker_consultation_extract
+
+W asked for a bounded factual extraction in inputs/parents/{{step}}/conclusion.json.{{request_clause}}{{question_clause}} Extract the requested facts, exact locations, numbers and units from the named or linked originals without widening scope or interpreting beyond the question. {{session_note}}
+
 ## worker_consultation_default
 
 W is asking for a consultation in inputs/parents/{{step}}/conclusion.json.{{request_clause}}{{question_clause}} Answer the question and requested review scope from the retained evidence and keep its limitations.{{review_clause}} {{session_note}} It is advice, not a formal verdict or a decision for the whole research.
@@ -136,7 +140,7 @@ W is asking for a consultation in inputs/parents/{{step}}/conclusion.json.{{requ
 
 ## extraction_return
 
-The extraction you asked for is in inputs/parents/{{step}}/conclusion.json; your request is in inputs/parents/{{requester_step}}/conclusion.json. The extractor can be wrong. Check the extracted facts for precision against the exact source originals and locations, the requested scope, and the reported numbers and units, and check recall for omissions when the extraction used a lossy or single-pass scan (such as OCR). Assess material omissions where they could affect the next decision. Keep missing evidence, uncertainty and limitations explicit; do not fill gaps or extend claims beyond the sources. Then choose the next step under the original permissions and consumed budgets.
+The extraction you asked for is in inputs/parents/{{step}}/conclusion.json; your request is in inputs/parents/{{requester_step}}/conclusion.json. The extractor can be wrong. Check key decision-relevant numbers, units and boundary items against the exact source originals and locations, verify the requested scope, and check recall for omissions when the extraction used a lossy or single-pass scan (such as OCR). Assess material omissions where they could affect the next decision. Keep missing evidence, uncertainty and limitations explicit; do not fill gaps or extend claims beyond the sources. Then choose the next step under the original permissions and consumed budgets.
 
 ## direction_reflection
 

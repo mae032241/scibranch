@@ -38,7 +38,7 @@ Audit each independent graded output and gate separately so a strong result cann
 
 ## delivery_return_repair_common
 
-Address each decision_request criterion against the original requirement without repeating resolved criteria. Report the concern's status separately from candidate choice: final A's suspicion can be wrong—if direct evidence refutes it, rebut with evidence; if the concern remains open but a proposed revision performs worse than the pre-return candidate on original objectives, keep the stronger candidate and report the concern as unresolved. Keep the exact eligible pre-return candidate intact for comparison under the same evidence standard—registration order confers no scientific preference; weak proxies or unvalidated label tests alone are insufficient. When done,
+Address each decision_request criterion against the original requirement without repeating resolved criteria. Report the concern's status separately from candidate choice: the reviewer's suspicion can be wrong—if direct evidence refutes it, rebut with evidence; if the concern remains open but a proposed revision performs worse than the pre-return candidate on original objectives, keep the stronger candidate and report the concern as unresolved. Keep the exact eligible pre-return candidate intact for comparison under the same evidence standard—registration order confers no scientific preference; weak proxies or unvalidated label tests alone are insufficient. When done,
 
 ## delivery_return_repair
 
@@ -70,7 +70,7 @@ Use subagents only where your backend supports and permits them; otherwise do sm
 
 ## contract_delivery_correction_common
 
-against its exact decision_request criterion, within the remaining original budget and any mechanisms already frozen for it (using --mechanism N when one is frozen; otherwise retained evidence only). Do not declare new mechanisms, widen the research or consult other roles. Report the concern's status separately from candidate choice: final A's suspicion can be wrong—if direct evidence refutes it, rebut with evidence; if the concern remains open without justifying replacement, keep the stronger candidate and report the concern as unresolved. Keep the exact eligible pre-return candidate intact for comparison under the same evidence standard—registration order confers no scientific preference; weak proxies or unvalidated label tests alone are insufficient.
+against its exact decision_request criterion, within the remaining original budget and any mechanisms already frozen for it (using --mechanism N when one is frozen; otherwise retained evidence only). Do not declare new mechanisms, widen the research or consult other roles. Report the concern's status separately from candidate choice: the reviewer's suspicion can be wrong—if direct evidence refutes it, rebut with evidence; if the concern remains open without justifying replacement, keep the stronger candidate and report the concern as unresolved. Keep the exact eligible pre-return candidate intact for comparison under the same evidence standard—registration order confers no scientific preference; weak proxies or unvalidated label tests alone are insufficient.
 
 ## contract_delivery_correction
 

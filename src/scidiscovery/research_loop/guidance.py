@@ -313,6 +313,15 @@ def worker_consultation(step, instruction, *, question, intent, same_session):
             question_clause=question_clause,
             session_note=session_note,
         )
+    if intent == 'extract':
+        return prompts.render(
+            'transitions',
+            'worker_consultation_extract',
+            step=f'{step:03d}',
+            request_clause=request_clause,
+            question_clause=question_clause,
+            session_note=session_note,
+        )
     review_clause = (
         ' ' + prompts.load('transitions', 'worker_consultation_review_note')
         if intent == 'review'
