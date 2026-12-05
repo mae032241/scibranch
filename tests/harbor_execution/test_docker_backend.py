@@ -1042,14 +1042,20 @@ def test_shell_fifo_readers_cannot_retain_slot_before_science_after_supervisor_k
 
 @pytest.mark.process_e2e
 def test_original_shell_science_retains_slot_after_supervisor_sigkill(tmp_path):
-    _, root, marker, _ = _native_queue_call(tmp_path, "shell")
+    _, root, marker, _ = _native_queue_call(tmp_path, "shell", seconds=20.)
     (root / "code/entry.py").write_text(
-        "from pathlib import Path\nimport json, os, sys, time\n"
+        "from pathlib import Path\nimport ctypes, json, os, sys, time\n"
+        # Newer timeout sets PR_SET_PDEATHSIG; clear it to isolate the scientific
+        # process's own fd/9 lock ownership after killing the timeout leader.
+        "if sys.platform == 'linux':\n"
+        "    libc = ctypes.CDLL(None)\n"
+        "    if hasattr(libc, 'prctl'):\n"
+        "        libc.prctl(1, 0, 0, 0, 0)\n"
         "target = Path(sys.argv[1])\n"
         "partial = target.with_suffix('.part')\n"
         "partial.write_text(json.dumps({'pid': os.getpid(), 'pgid': os.getpgrp()}))\n"
         "partial.replace(target)\n"
-        "time.sleep(6)\n")
+        "time.sleep(20)\n")
     supervisor = _start_shell_supervisor(root)
     science_group = None
     try:
