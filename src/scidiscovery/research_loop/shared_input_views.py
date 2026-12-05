@@ -19,6 +19,8 @@ EXPERIMENT_BIN = Path('work/.task-bin')
 # Launch capability bounds, independent of optional storage quotas. No bytes are read.
 ALIAS_MAX_ENTRIES = 100_000
 ALIAS_SECONDS = 15
+MAX_HISTORY_CODE_COMMITS = 512
+HISTORY_CODE_CALL_ID = 'history:code.git'
 _CAPABILITIES = set()
 _CAPABILITY_SCOPE = None
 _UNLOADED_AUTHOR = object()
@@ -600,9 +602,128 @@ def validate_task_from_facts(job, task):
         raise ValueError('Frozen scientific task changed its assessment sources')
 
 
+def parent_code_bundle(root, job, *, producers, max_commits=MAX_HISTORY_CODE_COMMITS, context=None):
+    """Select accepted standalone parent code, with just one expanded tree."""
+    if (job.get('formal_review') or job.get('project') is not None
+            or job.get('role') not in {'A', 'W', 'H'} or not producers):
+        return None
+    if type(max_commits) is not int or max_commits <= 0:
+        raise ValueError('Parent code history limit must be a positive integer')
+    from . import candidate_refs, code_versions, contracts as c, experiments as e, generic_results, history, originals
+    def check():
+        if context is not None:context.remaining_seconds()
+    selected, seen, worker_steps = [], set(), set()
+    for step in sorted(producers, reverse=True):
+        check()
+        if len(selected) >= max_commits:break
+        producer = producers[step]
+        owner, parent_job, seal = producer['owner'], producer['job'], producer['seal']
+        if parent_job.get('project') is not None or seal.get('observations') is None:
+            continue
+        observed = history.validate_observation_original(owner, parent_job, seal, controls_only=True)
+        if observed is None:continue
+        if parent_job.get('role') == 'W':worker_steps.add(step)
+        calls = observed.get('managed_calls', [])
+        entries = []
+        # Bound original reads before resolving them. Newest accepted calls win
+        # the cap; the final projection restores their original call order.
+        for index in range(len(calls) - 1, -1, -1):
+            check()
+            row = calls[index]
+            if row.get('status') == 'not_submitted' or row.get('retirement') is not None:
+                continue
+            call_id = row['call_id']
+            if (step, call_id) in seen:continue
+            seen.add((step, call_id))
+            proof = row['accepted']
+            accepted = c.read(originals.resolve_ref(owner, dict(proof, path=proof['snapshot'])))
+            check()
+            if 'code_version' not in accepted:continue
+            version = code_versions._version(accepted['code_version'])
+            interface = accepted['interface']
+            config = dict(interface['config_record'], execution_interface=interface)
+            e._code_version_binding(config, accepted, source=owner)
+            check()
+            entry = dict(step=step, call_id=call_id, code_version=dict(version),
+                commit=version['commit'], entry=version['entry'], selection=version['selection'],
+                file_entry=version['selection'] == 'file', tag=f'step-{step:03d}/{call_id}',
+                status=row.get('status'), candidates=[])
+            entries.append((step, index, entry))
+            if len(selected) + len(entries) >= max_commits:break
+        if not entries:continue
+        observed_ids = {row['id'] for row in observed.get('candidates', [])}
+        candidates = {}
+        for row in calls:
+            check()
+            if (row.get('status') != 'known_success' or row.get('retirement') is not None):
+                continue
+            registered = candidates.setdefault(row['call_id'], set())
+            for declaration in generic_results.declarations(row):
+                check()
+                try:identity = generic_results.identity(row, declaration)
+                except ValueError:continue
+                if identity in observed_ids:registered.add(identity)
+        # Ordinary archived candidate proofs name the exact output original;
+        # published managed material paths also encode their producer and call.
+        completed_calls, output_calls, snapshot_calls = {}, {}, {}
+        for row in calls:
+            check()
+            completed = row.get('completed')
+            if completed is not None:
+                completed_calls.setdefault(completed.get('path'), []).append((completed, row['call_id']))
+            for output in row.get('outputs', []):
+                check()
+                if 'path' in output:
+                    output_calls.setdefault(output['path'], set()).add(row['call_id'])
+                if 'snapshot' in output:
+                    snapshot_calls.setdefault(output['snapshot'], set()).add(row['call_id'])
+        for candidate in observed.get('candidates', []):
+            check()
+            evidence = candidate.get('evidence', [])
+            call_ids = set()
+            for proof in evidence:
+                check()
+                for completed, call_id in completed_calls.get(proof.get('path'), ()):
+                    check()
+                    if proof == completed:call_ids.add(call_id)
+            names = [candidate.get('implementation')]
+            names.extend(proof.get('path') for proof in evidence)
+            for name in names:
+                check()
+                if not isinstance(name, str):continue
+                parts = originals.managed_material_parts(name)
+                call_ids.update(output_calls.get(name, ()))
+                if parts is not None and parts[0] == step:
+                    call_ids.add(parts[1])
+            if not call_ids:
+                for proof in evidence:
+                    check()
+                    matches = snapshot_calls.get(proof.get('snapshot'), set())
+                    if len(matches) == 1:call_ids.update(matches)
+            for call_id in call_ids:
+                candidates.setdefault(call_id, set()).add(candidate['id'])
+        for _, _, entry in entries:
+            check()
+            identities = candidates.get(entry['call_id'], ())
+            entry['candidates'] = sorted(candidate_refs.origin_candidate(owner.origin_identity, identity)
+                if getattr(owner, 'inherited', False) else identity for identity in identities)
+        selected.extend(entries)
+    if not selected:return None
+    selected.sort(key=lambda item: item[:2])
+    commits = [entry for _, _, entry in selected]
+    candidate_versions = [entry for entry in commits if entry['candidates']]
+    successful = [entry for entry in commits if entry['status'] == 'known_success']
+    worker_successful = [entry for entry in successful if entry['step'] in worker_steps]
+    failed = [entry for entry in commits if entry['status'] == 'known_failed']
+    latest = dict((candidate_versions or worker_successful or successful or failed or commits)[-1])
+    latest['path'] = f'inputs/code/{latest["entry"]}' if latest['file_entry'] else 'inputs/code'
+    check()
+    return dict(latest=latest, history_commits=commits, candidate_versions=candidate_versions)
+
+
 def load_source_facts(root, job, work, *, target_work=None, native=None, input_policy=None,
                       policy=None, include_review=True, include_wake=True,
-                      author_facts=_UNLOADED_AUTHOR, material_sources=None):
+                      author_facts=_UNLOADED_AUTHOR, material_sources=None, context=None):
     """One producer owns this operation's native, wake and author originals."""
     root, work = Path(root), Path(work)
     target = Path(target_work) if target_work is not None else work
@@ -651,6 +772,20 @@ def load_source_facts(root, job, work, *, target_work=None, native=None, input_p
         material_seals={step:row['seal']['materials'] for step,row in producers.items() if 'seal' in row},
         policy=policy if policy is not None else
             (native['input_policy']['policy'] if native['input_policy'] is not None else None))
+    code_producers = {group['list_ref']['step']:producers[group['list_ref']['step']]
+        for group in job.get('material_refs', [])}
+    bundle = (parent_code_bundle(root, job, producers=code_producers, context=context)
+        if author is None and not job.get('formal_review') else None)
+    facts['parent_code_bundle'] = bundle
+    facts['parent_code'] = []
+    facts['parent_code_history'] = None
+    if bundle is not None:
+        latest = bundle['latest']
+        facts['parent_code'].append((latest['step'], latest['call_id'], latest['code_version'],
+            target / latest['path'], latest['file_entry']))
+        facts['parent_code_history'] = dict(view_step=job['step'], destination=target / 'inputs/code.git',
+            head_commit=latest['commit'], entries=[(row['step'], row['call_id'], row['code_version'])
+                for row in bundle['history_commits']])
     if include_review and job.get('formal_review'):
         from . import formal_review, execution_inputs, qualification as q
         bound = formal_review.selected_compiler(root, job['formal_review'])
@@ -671,6 +806,11 @@ def selected_code_from_facts(facts):
     """Select accepted code identities without reading or materializing them."""
     root, target, author = facts['root'], facts['target'], facts['author']
     selected = list(facts['review_code'])
+    selected.extend(facts.get('parent_code', ()))
+    history = facts.get('parent_code_history')
+    if history is not None:
+        spec = dict(kind='history_repo', head_commit=history['head_commit'], entries=history['entries'])
+        selected.append((history['view_step'], HISTORY_CODE_CALL_ID, spec, history['destination'], False))
     if author is not None:
         for row in author['entries']:
             item = row['item']
@@ -689,6 +829,12 @@ def materialize_selected_code(root, selected, *, context=None, exports=None):
     mappings = []
     for step, call_id, version, destination, file_entry in selected:
         if exports is not None:exports.append((step, call_id))
+        if (call_id == HISTORY_CODE_CALL_ID and isinstance(version, dict)
+                and version.get('kind') == 'history_repo'):
+            repo = code_versions.materialize_history_repo(root, view_step=step,
+                entries=version['entries'], head_commit=version['head_commit'], context=context)
+            mappings.append((repo, destination, step, call_id))
+            continue
         export = code_versions.materialize(root, step=step, call_id=call_id,
             code_version=version, context=context)
         mappings.append((export / version['entry'] if file_entry else export, destination, step, call_id))
@@ -697,7 +843,8 @@ def materialize_selected_code(root, selected, *, context=None, exports=None):
 
 def selected_code_mounts(root, job, work, *, target_work=None, context=None, exports=None):
     """Independent code-selection operation; real launches pass source facts."""
-    facts = load_source_facts(root, job, work, target_work=target_work, include_wake=False)
+    facts = load_source_facts(root, job, work, target_work=target_work,
+        include_wake=False, context=context)
     return materialize_selected_code(root, selected_code_from_facts(facts), context=context, exports=exports)
 
 
@@ -738,6 +885,12 @@ def logical_original_from_facts(facts, path, *, code_mounts=()):
     path = Path(path)
     for source, destination in wake_mappings_from_facts(facts):
         if path == destination:return source
+    for step, call_id, _, destination, file_entry in facts.get('parent_code', ()):
+        if (path != destination if file_entry else not path.is_relative_to(destination)):
+            continue
+        for source, target, owner, call in code_mounts:
+            if (target, owner, call) == (destination, step, call_id):
+                return source if file_entry else source / path.relative_to(destination)
     author = facts['author']
     if author is None:return None
     for row in author['entries']:
@@ -766,7 +919,7 @@ def logical_original(root, job, path):
     # Directory selections may resolve any descendant; no unrelated export is
     # created merely because a host asks about another logical original.
     selected.extend(item for item in selected_code_from_facts(facts)
-        if not item[4] and Path(path).is_relative_to(item[3]))
+        if item[1] != HISTORY_CODE_CALL_ID and not item[4] and Path(path).is_relative_to(item[3]))
     code_mounts = materialize_selected_code(root, selected)
     return logical_original_from_facts(facts, path, code_mounts=code_mounts)
 
@@ -869,7 +1022,7 @@ def _load_mount_facts(root, job, work, *, target_work=None, mounts=(), private=F
     """
     work, root = _exact(work), _exact(root)
     target = Path(target_work) if target_work is not None else work
-    sources = (load_source_facts(root, job, work, target_work=target)
+    sources = (load_source_facts(root, job, work, target_work=target, context=context)
         if source_facts is None else source_facts)
     if (sources['root'], sources['job'], sources['work'], sources['target']) != (root, job, work, target):
         raise _unsupported('source facts belong to another task or namespace')
@@ -1270,7 +1423,7 @@ def load_wrap_facts(root, job, work, *, context=None, selected_code=None,
     root, work = Path(root), Path(work)
     program = ensure_capability(context=context)
     holder, ancestors = _private_git_arguments(root)
-    sources = (load_source_facts(root, job, work, policy=policy)
+    sources = (load_source_facts(root, job, work, policy=policy, context=context)
         if source_facts is None else source_facts)
     project = job.get('project')
     project_mounts, worker_policy = [], None

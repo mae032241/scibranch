@@ -6,8 +6,10 @@ checks detect ordinary replacement races; same-user host access is a soft bounda
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+import errno
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -764,3 +766,312 @@ def cleanup_export(root, *, step, call_id, context=None) -> None:
     if not stat.S_ISDIR(info.st_mode):
         raise ValueError('Private export must be a real directory')
     _remove_export(private, context)
+
+
+def _history_tree(parent, name, context, *, remove):
+    """Change permissions or remove a tree through FDs, never following links."""
+    context.remaining_seconds()
+    try:
+        info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        if remove:
+            return
+        raise
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError('Private history view contains a non-regular entry')
+    stack = []
+    try:
+        root = _open_directory(name, dir_fd=parent, expected=(info.st_dev, info.st_ino))
+        try:
+            if remove:
+                os.fchmod(root, 0o700)
+            stack.append((root, os.scandir(root), parent, name))
+        except BaseException:
+            os.close(root)
+            raise
+        while stack:
+            context.remaining_seconds()
+            fd, entries, parent_fd, entry_name = stack[-1]
+            item = next(entries, None)
+            if item is None:
+                opened = os.fstat(fd)
+                current = os.stat(entry_name, dir_fd=parent_fd, follow_symlinks=False)
+                if (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino):
+                    raise ValueError('History repository directory changed')
+                if remove:
+                    os.rmdir(entry_name, dir_fd=parent_fd)
+                else:
+                    os.fchmod(fd, 0o555)
+                entries.close()
+                os.close(fd)
+                stack.pop()
+                continue
+            info = os.stat(item.name, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode):
+                child = _open_directory(item.name, dir_fd=fd,
+                                        expected=(info.st_dev, info.st_ino))
+                try:
+                    if remove:
+                        os.fchmod(child, 0o700)
+                    stack.append((child, os.scandir(child), fd, item.name))
+                except BaseException:
+                    os.close(child)
+                    raise
+            elif stat.S_ISREG(info.st_mode):
+                if remove:
+                    os.unlink(item.name, dir_fd=fd)
+                    continue
+                child = os.open(item.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK |
+                                os.O_CLOEXEC, dir_fd=fd)
+                try:
+                    opened = os.fstat(child)
+                    if not stat.S_ISREG(opened.st_mode) or _signature(opened) != _signature(info):
+                        raise ValueError('History repository file changed')
+                    os.fchmod(child, 0o444)
+                finally:
+                    os.close(child)
+            else:
+                raise ValueError('Private history view contains a non-regular entry')
+    finally:
+        for fd, entries, _, _ in stack:
+            entries.close()
+            os.close(fd)
+
+
+def _history_snapshot(repo_path, context):
+    """Inspect every entry through directory FDs without changing permissions."""
+    context.remaining_seconds()
+    _, anchors = _directory(repo_path)
+    root = _open_directory(repo_path, expected=anchors[repo_path])
+    stack, observed = [], {}
+    try:
+        try:
+            stack.append((root, os.scandir(root), ''))
+        except BaseException:
+            os.close(root)
+            raise
+        while stack:
+            context.remaining_seconds()
+            fd, entries, prefix = stack[-1]
+            info = os.fstat(fd)
+            if stat.S_IMODE(info.st_mode) != 0o555:
+                raise ValueError('History repository directory permissions changed')
+            observed[prefix] = _signature(info)
+            item = next(entries, None)
+            if item is None:
+                entries.close()
+                os.close(fd)
+                stack.pop()
+                continue
+            name = prefix + '/' + item.name if prefix else item.name
+            if name == 'objects/info/alternates':
+                raise ValueError('History repository has alternate objects')
+            info = os.stat(item.name, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode):
+                child = _open_directory(item.name, dir_fd=fd,
+                                        expected=(info.st_dev, info.st_ino))
+                try:
+                    stack.append((child, os.scandir(child), name))
+                except BaseException:
+                    os.close(child)
+                    raise
+            elif stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o444:
+                child = os.open(item.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK |
+                                os.O_CLOEXEC, dir_fd=fd)
+                try:
+                    opened = os.fstat(child)
+                    if _signature(opened) != _signature(info):
+                        raise ValueError('History repository file changed')
+                    observed[name] = _signature(opened)
+                finally:
+                    os.close(child)
+            else:
+                raise ValueError('History repository contains a non-regular or writable entry')
+        _unchanged(anchors)
+        return observed
+    finally:
+        for fd, entries, _ in stack:
+            entries.close()
+            os.close(fd)
+
+
+def _validate_history_repo(repo_path, expected_tags, expected_head, expected_objects, context):
+    """Reuse a history repository only when its exact read-only bindings match."""
+    try:
+        context.remaining_seconds()
+        repo_path, anchors = _directory(repo_path)
+        observed = _history_snapshot(repo_path, context)
+        private = _Private(repo_path.parent, repo_path, '', repo_path, anchors)
+        if _git(private, ('rev-parse', '--show-object-format', '--is-bare-repository'),
+                context=context).splitlines() != [b'sha1', b'true']:
+            raise ValueError('History repository must be bare SHA-1 Git')
+        expected = b''.join(ref.encode('ascii') + b'\0' + commit.encode('ascii') +
+                            b'\0commit\0\n' for ref, commit in sorted(expected_tags.items()))
+        actual = _git(private, ('for-each-ref',
+                      '--format=%(refname)%00%(objectname)%00%(objecttype)%00%(symref)',
+                      'refs/'), output_limit=len(expected), context=context)
+        if actual != expected:
+            raise ValueError('History repository refs changed')
+        if (_git(private, ('rev-parse', '--verify', 'HEAD'), context=context).strip()
+                != expected_head.encode('ascii')
+                or _git(private, ('cat-file', '-t', 'HEAD'), context=context).strip() != b'commit'):
+            raise ValueError('History repository HEAD changed')
+        expected_oids = ''.join(oid + '\n' for oid in sorted(expected_objects)).encode('ascii')
+        actual_oids = _git(private, ('cat-file', '--batch-all-objects', '--batch-check=%(objectname)'),
+                           output_limit=len(expected_oids), context=context)
+        if actual_oids != expected_oids:
+            raise ValueError('History repository objects changed')
+        if _history_snapshot(repo_path, context) != observed:
+            raise ValueError('History repository changed during verification')
+        _unchanged(anchors)
+    except TimeoutError:
+        raise
+    except (OSError, ValueError) as error:
+        raise ValueError('Private history code view differs from the selected commits') from error
+
+
+def materialize_history_repo(root, *, view_step, entries, head_commit=None,
+                             limits=None, context=None) -> Path:
+    """Export only the union of exact verified call objects into one bare Git."""
+    context = Deadline(65, upstream=context)
+    if type(view_step) is not int or view_step < 0:
+        raise ValueError('Code view step must be a nonnegative integer')
+    if not isinstance(entries, Sequence) or isinstance(entries, (str, bytes)) or not entries:
+        raise ValueError('Code history requires a nonempty sequence of calls')
+    context.remaining_seconds()
+    policy, objects, calls, expected_tags = _limits(limits), set(), [], {}
+    # All calls share this repository. Validate it once, keeping per-call ref
+    # validation in _tree without repeating repository Git subprocesses.
+    source = _private(root, view_step, 'history', create=False, context=context)
+    for entry in entries:
+        context.remaining_seconds()
+        if not isinstance(entry, (tuple, list)) or len(entry) != 3:
+            raise ValueError('Invalid code history call')
+        step, call_id, raw_version = entry
+        version = dict(_version(raw_version))
+        private = _private(root, step, call_id, create=False, context=context,
+                           repository=False)
+        _extend(private.anchors, source.anchors)
+        _tree(private, version, policy, context, objects=objects)
+        objects.add(_oid(_git(private, ('rev-parse', version['commit'] + '^{tree}'),
+                              context=context)))
+        objects.add(version['commit'])
+        calls.append((step, call_id, version['commit']))
+        tag = f'refs/tags/step-{step:03d}/{call_id}'
+        if tag in expected_tags and expected_tags[tag] != version['commit']:
+            raise ValueError('Conflicting code history call')
+        expected_tags[tag] = version['commit']
+    if head_commit is None:
+        head_commit = calls[-1][2]
+    if (not isinstance(head_commit, str) or not _HEX.fullmatch(head_commit)
+            or head_commit not in {commit for _, _, commit in calls}):
+        raise ValueError('Code history HEAD must identify an accepted call')
+    anchors = dict(source.anchors)
+    view = source.holder / 'views' / f'{view_step:03d}'
+    _mkdir(view.parent, anchors)
+    _mkdir(view, anchors)
+    parent = _open_directory(view, expected=anchors[view])
+    staging = None
+    try:
+        _unchanged(anchors)
+        repo_path = view / 'code.git'
+        try:
+            repo_path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            _validate_history_repo(repo_path, expected_tags, head_commit, objects, context)
+            return repo_path
+        staging = Path(tempfile.mkdtemp(prefix='.history-', dir=view))
+        stage_anchors = dict(anchors)
+        _extend(stage_anchors, _lineage(staging))
+        target = _Private(source.holder, staging, '', staging, stage_anchors)
+        _git(target, ('init', '--bare', '--quiet', '--object-format=sha1', '--template='),
+             context=context)
+        names = ''.join(oid + '\n' for oid in sorted(objects)).encode('ascii')
+        with tempfile.TemporaryFile(dir=source.holder) as packed:
+            _git(source, ('pack-objects', '--stdout', '--window=0', '--threads=1',
+                 '--no-reuse-object', '--no-reuse-delta'), data=names,
+                 input_limit=len(names), output_limit=None, output_stream=packed,
+                 context=context)
+            packed.seek(0)
+            _git(target, ('index-pack', '--stdin'), data=packed, input_limit=None,
+                 output_limit=128, context=context)
+        updates = b''.join(b'update ' + ref.encode('ascii') + b'\0' +
+                           commit.encode('ascii') + b'\0\0'
+                           for ref, commit in expected_tags.items())
+        updates += b'update HEAD\0' + head_commit.encode('ascii') + b'\0\0'
+        _git(target, ('update-ref', '--no-deref', '--stdin', '-z'), data=updates,
+             input_limit=len(updates), context=context)
+        _git(target, ('pack-refs', '--all'), context=context)
+        _unchanged(stage_anchors)
+        _history_tree(parent, staging.name, context, remove=False)
+        _unchanged(stage_anchors)
+        context.remaining_seconds()
+        # A publisher may have completed while we built our staging repository.
+        # In particular, never replace an already present empty directory.
+        try:
+            repo_path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            _validate_history_repo(repo_path, expected_tags, head_commit, objects, context)
+            _history_tree(parent, staging.name, Deadline(65), remove=True)
+            staging = None
+            return repo_path
+        try:
+            os.rename(staging.name, 'code.git', src_dir_fd=parent, dst_dir_fd=parent)
+        except OSError as error:
+            if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                raise
+            _history_tree(parent, staging.name, Deadline(65), remove=True)
+            staging = None
+            _validate_history_repo(repo_path, expected_tags, head_commit, objects, context)
+            return repo_path
+        staging = None
+        _unchanged(anchors)
+        context.remaining_seconds()
+        return repo_path
+    except BaseException:
+        if staging is not None:
+            # Expired build deadlines must not leave a partial read-only repo.
+            _history_tree(parent, staging.name, Deadline(65), remove=True)
+        raise
+    finally:
+        os.close(parent)
+
+
+def cleanup_history_repo(root, *, view_step, context=None) -> None:
+    """Remove only this view's history repository, without following symlinks."""
+    context = Deadline(65, upstream=context)
+    if type(view_step) is not int or view_step < 0:
+        raise ValueError('Code view step must be a nonnegative integer')
+    _directory(root)
+    try:
+        private = _private(root, view_step, 'history', create=False, context=context,
+                           repository=False)
+        view = private.holder / 'views' / f'{view_step:03d}'
+        for directory in (view.parent, view):
+            _extend(private.anchors, _lineage(directory))
+    except FileNotFoundError:
+        return
+    parent = _open_directory(view, expected=private.anchors[view])
+    try:
+        _unchanged(private.anchors)
+        _history_tree(parent, 'code.git', context, remove=True)
+        _unchanged(private.anchors)
+    finally:
+        os.close(parent)
+    # Keep sibling exports or in-progress staging directories intact.
+    views = _open_directory(view.parent, expected=private.anchors[view.parent])
+    try:
+        _unchanged(private.anchors)
+        try:
+            os.rmdir(view.name, dir_fd=views)
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                raise
+    finally:
+        os.close(views)

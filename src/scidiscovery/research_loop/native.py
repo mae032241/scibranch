@@ -1157,10 +1157,13 @@ def _cleanup_code_exports(root, exports, *, launch_started, process, cleanup, br
     """Only this runner's selected exports, after every actual reader stopped."""
     if not bridge_stopped or (launch_started and (process is None or cleanup != 'observed_group_cleaned')):
         return
-    from . import code_versions, experiments as e
+    from . import code_versions, experiments as e, shared_input_views
     for export_step, call_id in dict.fromkeys(exports):
         try:
-            code_versions.cleanup_export(root, step=export_step, call_id=call_id)
+            if call_id == shared_input_views.HISTORY_CODE_CALL_ID:
+                code_versions.cleanup_history_repo(root, view_step=export_step)
+            else:
+                code_versions.cleanup_export(root, step=export_step, call_id=call_id)
         except (OSError, ValueError) as error:
             e._diagnostic(error, 'Native context code export cleanup failed', config=None)
 
@@ -1831,7 +1834,7 @@ def run_native(root: Path, step: int, attempt=0):
             turn_input_context=backend.begin_turn_input(root,job,work,attempt,
                 task_ref=intent['task_ref'],base=settings)
             view_sources=shared_input_views.load_source_facts(root,job,work,
-                native=native_facts,policy=settings,
+                native=native_facts,policy=settings,context=view_context,
                 include_wake=namespace_launcher is None,author_facts=author_context_facts,
                 material_sources=producer_sources,
                 input_policy=author_context_facts['input_policy'] if author_context_facts is not None else None)

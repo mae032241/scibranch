@@ -1740,7 +1740,7 @@ _TASK_BRIEF_KEYS = ('objective_text','objective_original','global_update_texts')
 _TASK_COMMON_KEYS = ('role','question','global','parents','lineage','execution_facts','research_notes',
     'reading_order','user_guidance','supervision_request','execution_authority','engineering_repair',
     'repair_observation','control_request','control_diagnostics','input_selection_status',
-    'reused_implementations','project','outputs','scratch',*_TASK_RULE_KEYS,*_TASK_BRIEF_KEYS)
+    'reused_implementations','frozen_code','project','outputs','scratch',*_TASK_RULE_KEYS,*_TASK_BRIEF_KEYS)
 
 
 def _task_scenario(job):
@@ -1935,7 +1935,7 @@ def _whitelist_task_view(job, view, *, select_keys=True):
             value=_task_research_notes(value)
             if value is None:continue
             value=_compact_model_view(value)
-        elif key in {'control_diagnostics','reused_implementations'} and not value:
+        elif key in {'control_diagnostics','reused_implementations','frozen_code'} and not value:
             continue
         result[key]=value
     return result
@@ -2003,7 +2003,43 @@ def consultation_view(job):
         return_role='W')
 
 
-def _science_view(job, root, *, parent_sources, policy, qualified_materials, execution_fact_view):
+def _frozen_code_view(root, job, *, producers=None):
+    """Describe the two accepted-code mounts using public candidate handles."""
+    if (root is None or job.get('formal_review') or job.get('project') is not None
+            or job.get('role') not in {'A','W','H'} or not job.get('material_refs')):
+        return None
+    from . import candidate_refs, handoff_state, shared_input_views
+    steps={group['list_ref']['step'] for group in job['material_refs']}
+    if producers is None or not steps.issubset(producers):
+        producers=handoff_state.load_material_sources(root,job['material_refs'],
+            sources={} if producers is None else dict(producers))
+    # Validation caches can also contain direct parents and requester inputs.
+    # Only this job's frozen material producers own the advertised code views.
+    producers={step:producers[step] for step in steps}
+    bundle=shared_input_views.parent_code_bundle(root,job,producers=producers)
+    if bundle is None:return None
+    references=candidate_refs.for_job(job)
+    def public_row(row, *, latest=False):
+        value={key:row[key] for key in ('step','call_id','commit','entry','selection','tag')}
+        candidates=[references[identity] if identity in references else
+            candidate_refs.public_reference(root,job,identity) for identity in row['candidates']]
+        if candidates or not latest:value['candidates']=candidates
+        if latest:value['path']=row['path']
+        return value
+    versions=bundle['candidate_versions']
+    latest=bundle['latest']
+    latest_hint=(f"Latest frozen code is at {latest['path']}." if latest['selection']=='file'
+        else 'Latest frozen code is in inputs/code.')
+    value=dict(latest=public_row(latest,latest=True),history_git='inputs/code.git',
+        commit_count=len(bundle['history_commits']),
+        read_hint=latest_hint+' Inspect any accepted call commit with git --git-dir=inputs/code.git show <commit>:<file> or diff <c1> <c2>.',
+        versions=[public_row(row) for row in versions[-16:]])
+    if len(versions)>16:value['versions_omitted_count']=len(versions)-16
+    return value
+
+
+def _science_view(job, root, *, parent_sources, policy, qualified_materials, execution_fact_view,
+                  material_sources=None):
     from .protocol import require_job_format
     require_job_format(job)
     if job.get('fork_source') is not None:
@@ -2114,6 +2150,7 @@ def _science_view(job, root, *, parent_sources, policy, qualified_materials, exe
         **(dict(research_notes=job['history']['research_notes'])
            if job.get('history',{}).get('research_notes') is not None else {}),
         'reused_implementations':[dict(label=row['label'],path=row['material']['path']) for row in job.get('selected_inputs',[])],
+        'frozen_code': _frozen_code_view(root,job,producers=material_sources),
         'lineage': _role_lineage(job,parents),
         'input_selection_status': job['input_selection_status'], 'control_diagnostics': job['control_diagnostics'],
         **(dict(control_request=request)
@@ -3318,7 +3355,7 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
             shared_originals.link(original,path,size_bytes=len(payload),root=root,
                 policy=policy.get('storage_policy'),context=input_inventory.context)
         head=publish_task(root,job,
-            science_task=_science_view(job,root,parent_sources=parent_views,policy=policy,
+            science_task=_science_view(job,root,parent_sources=parent_views,policy=policy,material_sources=parent_facts,
                 qualified_materials=authority_facts['qualified_materials'],
                 execution_fact_view=job['history'].get('execution_facts')),
             result_schema=result_schema(role,protocol,'selection' in job,**response_options(job)),
