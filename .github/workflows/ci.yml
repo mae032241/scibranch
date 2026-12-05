@@ -41,3 +41,4 @@ jobs:
         with:
           name: tests-${{ matrix.python-version }}
           path: .test-evidence/ci-*
+          include-hidden-files: true

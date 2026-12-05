@@ -30,7 +30,7 @@ def list_guidance(root):
     with budget._ledger_writer(root):
         values = [contracts.read(contracts.regular(path)) for path in sorted((root / 'host-control' / 'guidance').glob('*.json'))]
         for value in values:
-            path = root / 'host-control' / 'guidance-revocations' / f'{value['guidance_id']}.json'
+            path = root / 'host-control' / 'guidance-revocations' / f"{value['guidance_id']}.json"
             if path.exists():
                 value['future_revocation'] = contracts.read(contracts.regular(path))
         return sorted(values, key=lambda row: row.get('sequence', 0))

@@ -152,6 +152,9 @@ def batch(monkeypatch, registered):
         monkeypatch.setattr(package, name, None, raising=False)
         monkeypatch.delattr(package, name)
     module = importlib.import_module('harbor_execution.batch')
+    real_which = module.shutil.which
+    monkeypatch.setattr(module.shutil, 'which',
+        lambda name, *args, **kwargs: '/fixture/codex' if name == 'codex' else real_which(name, *args, **kwargs))
     monkeypatch.setattr(module.Trial, 'create', AsyncMock(side_effect=AssertionError('unexpected original call')))
     return module
 
