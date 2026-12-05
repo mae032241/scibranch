@@ -901,7 +901,7 @@ def test_outer_cancellation_with_unconfirmed_cleanup_still_aborts_batch(
         raise asyncio.CancelledError('outer cancel')
 
     monkeypatch.setattr(batch.Trial, 'create', _mock_trial_creator(created, on_run=interrupt))
-    expected = RuntimeError if cleanup_failure == 'unconfirmed' else TimeoutError
+    expected = RuntimeError if cleanup_failure == 'unconfirmed' else (TimeoutError, asyncio.TimeoutError)
     with pytest.raises(expected):
         asyncio.run(batch.main(['--config', str(path)]))
     assert created == ['trial-first']
@@ -940,7 +940,7 @@ def test_real_cleanup_timeout_retains_cancelled_context_and_continues_independen
                 # wait_for itself creates the CancelledError context; this is
                 # the same exception shape as a timed-out native command.
                 await asyncio.wait_for(asyncio.Event().wait(), timeout=0.001)
-            except TimeoutError as error:
+            except (TimeoutError, asyncio.TimeoutError) as error:
                 timeouts.append(error)
                 timeout_contexts.append(error.__context__)
                 raise

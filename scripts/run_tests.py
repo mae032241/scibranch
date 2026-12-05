@@ -389,6 +389,17 @@ def main():
                 save()
                 print(json.dumps(result), flush=True)
                 if not passed:
+                    try:
+                        log_path = batch_output / "pytest.log"
+                        if log_path.is_file():
+                            with log_path.open("rb") as stream:
+                                stream.seek(0, os.SEEK_END)
+                                stream.seek(max(0, stream.tell() - 16384))
+                                tail = stream.read(16384).decode("utf-8", errors="replace")
+                            print("--- pytest.log tail (last 16 KiB / 80 lines) ---", file=sys.stderr)
+                            print("\n".join(tail.splitlines()[-80:]), file=sys.stderr)
+                    except Exception:
+                        pass
                     return 1
             results["status"] = "passed"
             save()

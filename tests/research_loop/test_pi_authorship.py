@@ -34,12 +34,12 @@ def test_formal_publication_keeps_exact_review_context_and_local_admission_separ
         inputs=[], view={})
     job = dict(formal_review={'path': 'exact-request'}, purpose='formal_review', history=history)
     admitted = dict(prefix=local, purpose='formal_review')
-    deny_io(monkeypatch)
-    accepted_prefix._validate_publication_prefix(job, admitted, local,
-        review_binding=dict(history=copy.deepcopy(history)))
-    with pytest.raises(ValueError, match='admitted accepted prefix'):
-        accepted_prefix._validate_publication_prefix(dict(history=history), admitted, local,
-            review_binding=None)
+    with deny_io(monkeypatch):
+        accepted_prefix._validate_publication_prefix(job, admitted, local,
+            review_binding=dict(history=copy.deepcopy(history)))
+        with pytest.raises(ValueError, match='admitted accepted prefix'):
+            accepted_prefix._validate_publication_prefix(dict(history=history), admitted, local,
+                review_binding=None)
 
 
 @pytest.mark.parametrize('damage', ['missing_binding', 'wrong_history', 'wrong_purpose',
@@ -56,9 +56,9 @@ def test_formal_publication_rejects_unvalidated_or_changed_cut(monkeypatch, dama
     elif damage == 'wrong_purpose': job['purpose'] = None
     elif damage == 'wrong_admitted_purpose': admitted['purpose'] = None
     else: admitted['prefix'] = dict(prefix, branch='borrowed')
-    deny_io(monkeypatch)
-    with pytest.raises(ValueError):
-        accepted_prefix._validate_publication_prefix(job, admitted, prefix, review_binding=binding)
+    with deny_io(monkeypatch):
+        with pytest.raises(ValueError):
+            accepted_prefix._validate_publication_prefix(job, admitted, prefix, review_binding=binding)
 
 
 def digest(value):
@@ -135,18 +135,21 @@ def retained_rows(outcome):
     return row, metadata
 
 
+@contextmanager
 def deny_io(monkeypatch):
     # Editable installs resolve lazy imports with os.stat; load dependencies before
     # enforcing zero I/O on the validators themselves.
     from scidiscovery.research_loop import (accepted_prefix, fork_sources, handoff_state,
         material_references, research_memory, skill_supply, submission_ledger)
     def forbidden(*a, **kw): pytest.fail('Pure retained validator acquired filesystem/process facts')
-    for name in ('open', 'stat', 'lstat', 'resolve', 'read_bytes', 'read_text', 'exists', 'is_file'):
-        monkeypatch.setattr(Path, name, forbidden)
-    for name in ('open', 'stat', 'lstat', 'fstat', 'read', 'readlink', 'scandir', 'listdir', 'access', 'getcwd'):
-        monkeypatch.setattr(os, name, forbidden)
-    monkeypatch.setattr(c, 'read', forbidden)
-    monkeypatch.setattr(subprocess, 'Popen', forbidden)
+    with monkeypatch.context() as guarded:
+        for name in ('open', 'stat', 'lstat', 'resolve', 'read_bytes', 'read_text', 'exists', 'is_file'):
+            guarded.setattr(Path, name, forbidden)
+        for name in ('open', 'stat', 'lstat', 'fstat', 'read', 'readlink', 'scandir', 'listdir', 'access', 'getcwd'):
+            guarded.setattr(os, name, forbidden)
+        guarded.setattr(c, 'read', forbidden)
+        guarded.setattr(subprocess, 'Popen', forbidden)
+        yield guarded
 
 
 def test_fresh_capability_and_retained_false_survive_revision_and_restart(monkeypatch):
@@ -156,19 +159,19 @@ def test_fresh_capability_and_retained_false_survive_revision_and_restart(monkey
     old['native_capabilities']['complete_native_authorship'] = False
     old['goal_id'] = 'old-instance'
     outcome, intent, _, work = compact_pi_facts()
-    deny_io(monkeypatch)
-    for workspace in ('read-only', 'workspace-write'):
-        revised = backends.configuration('pi', ['other-pi'], dict(OPTIONS, workspace=workspace), existing=old)
-        restarted = backends.selected(json.loads(json.dumps(revised)))
-        assert revised['native_capabilities']['complete_native_authorship'] is False
-        assert not restarted.complete_authorship
-        forked = backends.configuration('pi', ['fork-pi'], revised['native_options'], existing=revised)
-        assert not backends.selected(forked).complete_authorship
-        with pytest.raises(ValueError, match='frozen native authorship unsupported'):
-            restarted.acquire_participant_session(outcome, intent, work)
-    assert adapter(goal_id='old-with-no-capabilities').complete_authorship is False
-    assert backends.selected(fresh).complete_authorship is True
-    assert pi.Pi.readonly_capability(settings())['status'] == 'unsupported'
+    with deny_io(monkeypatch):
+        for workspace in ('read-only', 'workspace-write'):
+            revised = backends.configuration('pi', ['other-pi'], dict(OPTIONS, workspace=workspace), existing=old)
+            restarted = backends.selected(json.loads(json.dumps(revised)))
+            assert revised['native_capabilities']['complete_native_authorship'] is False
+            assert not restarted.complete_authorship
+            forked = backends.configuration('pi', ['fork-pi'], revised['native_options'], existing=revised)
+            assert not backends.selected(forked).complete_authorship
+            with pytest.raises(ValueError, match='frozen native authorship unsupported'):
+                restarted.acquire_participant_session(outcome, intent, work)
+        assert adapter(goal_id='old-with-no-capabilities').complete_authorship is False
+        assert backends.selected(fresh).complete_authorship is True
+        assert pi.Pi.readonly_capability(settings())['status'] == 'unsupported'
 
 
 def test_fresh_formal_request_gate_is_distinct_from_retained_unsupported_gate(monkeypatch):
@@ -181,10 +184,10 @@ def test_fresh_formal_request_gate_is_distinct_from_retained_unsupported_gate(mo
         participants=[['fixture', 'author']]))
     frozen = settings()
     monkeypatch.setattr(review.configuration_updates, 'for_job', lambda *a: frozen)
-    deny_io(monkeypatch)
-    assert review._request_value('/instance', [subject], {'role': 'A'})['reason'] is None
-    frozen['native_capabilities'] = dict(complete_native_authorship=False)
-    assert review._request_value('/instance', [subject], {'role': 'A'})['reason'] == 'reviewer_identity_unsupported'
+    with deny_io(monkeypatch):
+        assert review._request_value('/instance', [subject], {'role': 'A'})['reason'] is None
+        frozen['native_capabilities'] = dict(complete_native_authorship=False)
+        assert review._request_value('/instance', [subject], {'role': 'A'})['reason'] == 'reviewer_identity_unsupported'
 
 
 def test_capability_or_session_bound_event_alone_never_qualifies_old_receipt(monkeypatch):
@@ -192,30 +195,30 @@ def test_capability_or_session_bound_event_alone_never_qualifies_old_receipt(mon
     outcome['native_identity'].pop('controlled')
     outcome['native_identity']['participant_scope'] = 'unsupported'
     row, metadata = dict(session={}), dict(session={})
-    deny_io(monkeypatch)
-    assert adapter().complete_authorship
-    with pytest.raises(ValueError): adapter().acquire_participant_session(outcome, intent, work)
-    with pytest.raises(ValueError): pi.Pi.validate_participant_proof(row, metadata, outcome, intent, work)
-    with pytest.raises(ValueError):
-        pi.Pi.validate_participant_event(outcome['native_thread_event'], outcome, intent, work)
+    with deny_io(monkeypatch):
+        assert adapter().complete_authorship
+        with pytest.raises(ValueError): adapter().acquire_participant_session(outcome, intent, work)
+        with pytest.raises(ValueError): pi.Pi.validate_participant_proof(row, metadata, outcome, intent, work)
+        with pytest.raises(ValueError):
+            pi.Pi.validate_participant_event(outcome['native_thread_event'], outcome, intent, work)
 
 
 def test_pure_provider_and_shared_compact_validation_same_actor_not_attempt(monkeypatch):
     outcome, intent, process, work = compact_pi_facts()
     row, metadata = retained_rows(outcome)
-    deny_io(monkeypatch)
-    actor = ('pi_native_session', 'sdk-session')
-    assert adapter().acquire_participant_session(outcome, intent, work) == row['session']
-    assert pi.Pi.validate_participant_proof(row, metadata, outcome, intent, work) == actor
-    pi.Pi.validate_participant_process(outcome, process)
-    assert pi.Pi.validate_participant_event(outcome['native_thread_event'], outcome, intent, work) == actor
-    assert review._metadata_participant(row, metadata, outcome, intent, process, work, row['intent']) == actor
-    # A malformed final still has an author; later output parsing is not native
-    # identity. Attempt, nonce and PID must never manufacture a fresh actor.
-    outcome.update(output_status='invalid_json', raw_ref={'path': 'malformed-original'})
-    assert pi.Pi.validate_participant_proof(row, metadata, outcome, intent, work) == actor
-    assert independence({actor}, {actor}) == 'overlap'
-    assert independence({actor}, {('pi_native_session', 'fresh-sdk-session')}) == 'independent'
+    with deny_io(monkeypatch):
+        actor = ('pi_native_session', 'sdk-session')
+        assert adapter().acquire_participant_session(outcome, intent, work) == row['session']
+        assert pi.Pi.validate_participant_proof(row, metadata, outcome, intent, work) == actor
+        pi.Pi.validate_participant_process(outcome, process)
+        assert pi.Pi.validate_participant_event(outcome['native_thread_event'], outcome, intent, work) == actor
+        assert review._metadata_participant(row, metadata, outcome, intent, process, work, row['intent']) == actor
+        # A malformed final still has an author; later output parsing is not native
+        # identity. Attempt, nonce and PID must never manufacture a fresh actor.
+        outcome.update(output_status='invalid_json', raw_ref={'path': 'malformed-original'})
+        assert pi.Pi.validate_participant_proof(row, metadata, outcome, intent, work) == actor
+        assert independence({actor}, {actor}) == 'overlap'
+        assert independence({actor}, {('pi_native_session', 'fresh-sdk-session')}) == 'independent'
 
 
 @pytest.mark.parametrize('field,replacement', [
@@ -258,8 +261,8 @@ def test_missing_or_borrowed_control_facts_refuse_purely(monkeypatch, field, rep
     for name in parts[:-1]: target = target[name]
     target[parts[-1]] = replacement
     row, metadata = retained_rows(outcome)
-    deny_io(monkeypatch)
-    with pytest.raises(ValueError): pi.Pi.validate_participant_proof(row, metadata, outcome, intent, work)
+    with deny_io(monkeypatch):
+        with pytest.raises(ValueError): pi.Pi.validate_participant_proof(row, metadata, outcome, intent, work)
 
 
 @pytest.mark.parametrize('damage', ['process', 'task', 'event', 'workspace', 'unknown-kind', 'borrowed-metadata'])
@@ -272,17 +275,17 @@ def test_shared_bindings_and_provider_dispatch_do_not_accept_borrowed_identity(m
     elif damage == 'workspace': work = '/other/workspace'
     elif damage == 'unknown-kind': row['proof_kind'] = metadata['kind'] = 'unrecognized_native_v9'
     else: metadata['session']['controlled']['transport']['session_id'] = 'other'
-    deny_io(monkeypatch)
-    with pytest.raises(ValueError):
-        review._metadata_participant(row, metadata, outcome, intent, process, work, row['intent'])
+    with deny_io(monkeypatch):
+        with pytest.raises(ValueError):
+            review._metadata_participant(row, metadata, outcome, intent, process, work, row['intent'])
 
 
 @pytest.mark.parametrize('process', [None, {}, dict(boot_id='borrowed', pid=10, start_ticks=20, pgid=10, sid=10, ppid=9)])
 def test_missing_or_unbound_process_receipt_refuses_without_io(monkeypatch, process):
     outcome, _, _, _ = compact_pi_facts()
-    deny_io(monkeypatch)
-    with pytest.raises(ValueError, match='writer changed'):
-        pi.Pi.validate_participant_process(outcome, process)
+    with deny_io(monkeypatch):
+        with pytest.raises(ValueError, match='writer changed'):
+            pi.Pi.validate_participant_process(outcome, process)
 
 
 def test_native_child_cannot_emit_bridge_reserved_exit_receipt():
@@ -341,17 +344,17 @@ def test_inherited_attempt_inventory_rejects_omitted_tail_even_if_manifest_also_
     proof = dict(attempts=[dict(attempt=n, intent=refs(n)) for n in range(2)])
     seal = dict(raw_ref={'path': base+'/continuations/001/science-output.json'}, execution_ref=dict(
         attempt=1, chain=[{'native-intent.json': q.control_reference('/original', refs(n))} for n in range(2)]))
-    deny_io(monkeypatch)
-    review._inherited_attempt_inventory(source, proof, seal)
-    proof['attempts'].pop()
-    with pytest.raises(ValueError, match='omits a native attempt'):
+    with deny_io(monkeypatch):
         review._inherited_attempt_inventory(source, proof, seal)
-    source.entries.pop()
-    with pytest.raises(ValueError, match='sealed attempt inventory'):
-        review._inherited_attempt_inventory(source, proof, seal)
-    seal['execution_ref'] = dict(attempt=0, chain=seal['execution_ref']['chain'][:1])
-    with pytest.raises(ValueError, match='terminal attempt'):
-        review._inherited_attempt_inventory(source, proof, seal)
+        proof['attempts'].pop()
+        with pytest.raises(ValueError, match='omits a native attempt'):
+            review._inherited_attempt_inventory(source, proof, seal)
+        source.entries.pop()
+        with pytest.raises(ValueError, match='sealed attempt inventory'):
+            review._inherited_attempt_inventory(source, proof, seal)
+        seal['execution_ref'] = dict(attempt=0, chain=seal['execution_ref']['chain'][:1])
+        with pytest.raises(ValueError, match='terminal attempt'):
+            review._inherited_attempt_inventory(source, proof, seal)
 
 
 def test_retained_interrupted_original_cannot_be_promoted_to_complete(monkeypatch):
@@ -369,16 +372,16 @@ def test_retained_interrupted_original_cannot_be_promoted_to_complete(monkeypatc
         base+'native-intent.json': dict(task_ref=job_ref),
         base+'interruption.json': dict(task_ref=job_ref,
             intent_ref=q.control_reference('/original', row['intent']))}
-    deny_io(monkeypatch)
-    # Explicit already-loaded originals stand in for the storage producer;
-    # nothing here invokes live process reconciliation or manufactures proof.
-    monkeypatch.setattr(originals, 'resolve_ref', lambda source, ref: ref['path'])
-    monkeypatch.setattr(c, 'read', lambda path: loaded[path])
-    assert review._inherited_participants(source, dict(step=1), seal) == dict(
-        complete=False, participants=[], reason='native_identity_unavailable')
-    proof['complete'] = True
-    with pytest.raises(ValueError, match='completeness changed'):
-        review._inherited_participants(source, dict(step=1), seal)
+    with deny_io(monkeypatch) as guarded:
+        # Explicit already-loaded originals stand in for the storage producer;
+        # nothing here invokes live process reconciliation or manufactures proof.
+        guarded.setattr(originals, 'resolve_ref', lambda source, ref: ref['path'])
+        guarded.setattr(c, 'read', lambda path: loaded[path])
+        assert review._inherited_participants(source, dict(step=1), seal) == dict(
+            complete=False, participants=[], reason='native_identity_unavailable')
+        proof['complete'] = True
+        with pytest.raises(ValueError, match='completeness changed'):
+            review._inherited_participants(source, dict(step=1), seal)
 
 
 def test_exact_subject_and_not_qualified_pass_refuse_without_io(monkeypatch):
@@ -387,14 +390,14 @@ def test_exact_subject_and_not_qualified_pass_refuse_without_io(monkeypatch):
     receipt = {'path': 'formal-review.json'}
     facts = dict(proof=dict(contract={'path': 'contract'}, status='passed'),
         request=dict(contract={'path': 'contract'}), subject=subject, bound_receipt=receipt)
-    deny_io(monkeypatch)
-    assert review.require_review_from_facts(subject, receipt, facts=facts) == receipt
-    wrong = copy.deepcopy(subject); wrong['material']['source'] = '/same-bytes/other-subject.txt'
-    with pytest.raises(ValueError, match='Exact subject'):
-        review.require_review_from_facts(wrong, receipt, facts=facts)
-    facts['proof'].update(status='not_qualified', verdict='pass', independence='overlap')
-    with pytest.raises(ValueError, match='independent sealed pass'):
-        review.require_review_from_facts(subject, receipt, facts=facts)
+    with deny_io(monkeypatch):
+        assert review.require_review_from_facts(subject, receipt, facts=facts) == receipt
+        wrong = copy.deepcopy(subject); wrong['material']['source'] = '/same-bytes/other-subject.txt'
+        with pytest.raises(ValueError, match='Exact subject'):
+            review.require_review_from_facts(wrong, receipt, facts=facts)
+        facts['proof'].update(status='not_qualified', verdict='pass', independence='overlap')
+        with pytest.raises(ValueError, match='independent sealed pass'):
+            review.require_review_from_facts(subject, receipt, facts=facts)
 
 
 @pytest.mark.parametrize('storage', ['local', 'inherited', 'nested'])
@@ -468,10 +471,10 @@ def test_formal_material_inputs_pass_known_owner_to_request_acquisition(monkeypa
         raise AcquiredRequest
     expected_owner = owner
     monkeypatch.setattr(review, '_request_original', acquire)
-    deny_io(monkeypatch)
-    with pytest.raises(AcquiredRequest):
-        handoff_state.material_inputs(Path('/original'), job, sources=sources, source=owner)
-    assert job['formal_review'] == reference and sources == {}
+    with deny_io(monkeypatch):
+        with pytest.raises(AcquiredRequest):
+            handoff_state.material_inputs(Path('/original'), job, sources=sources, source=owner)
+        assert job['formal_review'] == reference and sources == {}
 
 
 @pytest.mark.parametrize('nested', [False, True])
@@ -548,8 +551,7 @@ def test_formal_fork_retains_requester_inclusive_canonical_prefix(monkeypatch, n
     def parent_state(root, *, head, managed_steps=None):
         assert root == Path('/retained') and head is accepted_head
         return []
-    with monkeypatch.context() as guarded:
-        deny_io(guarded)
+    with deny_io(monkeypatch) as guarded:
         guarded.setattr(fork_sources.files, 'check_path', lambda path: path)
         guarded.setattr(c, 'settings', lambda root: initial)
         guarded.setattr(accepted_budget, 'load', load_head)
@@ -902,8 +904,7 @@ print('readonly-formal-a-ok')
         home.rmdir()
         assert not home.exists()
     assert not session_path.exists()
-    with monkeypatch.context() as pure:
-        deny_io(pure)
+    with deny_io(monkeypatch):
         for row, metadata, outcome, intent, process in retained_facts:
             assert review._metadata_participant(row, metadata, outcome, intent, process,
                 c.workspace(root, 1), q.control_reference(root, row['intent'])) == tuple(author['participants'][0])
@@ -931,8 +932,7 @@ print('readonly-formal-a-ok')
     assert review.participants(child, inherited_job, inherited_seal, source=inherited) == author
     retained = c.read(originals.resolve_ref(inherited, inherited_seal['native_authorship']))
     assert retained == author_proof
-    with monkeypatch.context() as omitted:
-        deny_io(omitted)
+    with deny_io(monkeypatch):
         with pytest.raises(ValueError, match='omits a native attempt'):
             review._inherited_attempt_inventory(inherited,
                 dict(retained, attempts=retained['attempts'][:-1]), inherited_seal)

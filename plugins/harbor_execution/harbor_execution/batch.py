@@ -35,6 +35,7 @@ from .cached_image import (CACHED_COMPOSE, CACHED_COMPOSE_TEXT, cached_construct
     bounded_score_resources, confirm_kernel_probe_cleanup, effective_constructor_config, start_cached_environment)
 from .native_agent import command, native_workspace
 from .batch_summary import initial_row, publish_summary, read_json, summarize, write_json
+from .deferred_verification import sha256_hexdigest
 from .launch_contract import validate_launch_contract, validate_runtime_contract
 
 
@@ -346,7 +347,7 @@ def bind_artifact_receipt(trial, job):
             elif retained.is_file():
                 with retained.open('rb') as stream:
                     entry.update(size_bytes=os.fstat(stream.fileno()).st_size,
-                        sha256=hashlib.file_digest(stream, 'sha256').hexdigest(), status='retained_regular_file')
+                        sha256=sha256_hexdigest(stream), status='retained_regular_file')
             elif retained.is_dir():
                 entry['status'] = 'retained_directory'
             else:

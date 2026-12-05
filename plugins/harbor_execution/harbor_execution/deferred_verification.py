@@ -25,6 +25,15 @@ class OriginalChangedError(ValueError):
     pass
 
 
+def sha256_hexdigest(stream):
+    if hasattr(hashlib, 'file_digest'):
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+    digest = hashlib.sha256()
+    while chunk := stream.read(65536):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
 def file_identity(path):
     path = Path(path)
     if path.is_symlink():
@@ -34,7 +43,7 @@ def file_identity(path):
     try:
         with path.open('rb') as stream:
             return dict(size_bytes=os.fstat(stream.fileno()).st_size,
-                sha256=hashlib.file_digest(stream, 'sha256').hexdigest())
+                sha256=sha256_hexdigest(stream))
     except FileNotFoundError as error:
         raise OriginalMissingError('original is missing: ' + str(path)) from error
 

@@ -1037,7 +1037,7 @@ class SciDiscoveryHarborAgent(BaseAgent):
                     native_boot = await _command([*self.binding["docker_argv"], "exec", "--user", self.binding["user"],
                         self.binding["container_id"], "/bin/sh", "-c", "cat /proc/sys/kernel/random/boot_id"],
                         timeout=transport_timeout(15))
-                except (RuntimeError, TimeoutError):
+                except (RuntimeError, TimeoutError, asyncio.TimeoutError):
                     native_boot = ""
                 if native_boot.strip() == research_deadline["boot_id"]:
                     native_research_deadline = research_deadline
