@@ -1331,7 +1331,7 @@ E 返回后，准确的 W/H/A 请求方结合答案和限制按原权限重新�
 
 ## 可选交付策略与最终收口
 
-在 `[policies.delivery_review]` 显式设置 `rework_enabled = true` 可启用提交前评审的返工门禁。开关在创建实例时确定，省略时沿用原有路由。已启用的实例可为后续评审调整阈值，沿用已经消费的轮数。启用后，阈值默认为 `min_rework_seconds = 900`、`rework_fraction = 0.15`、`max_resume_research = 2`。前两项取较大值作为返工需要的研究剩余秒数，比例以研究总墙钟额度计算。同一研究链用满两次 `resume_research`，或评审时剩余时间低于窗口，A 只能在已留存的候选中选择 `deliver`，或以 `finish` 结束。W 的普通咨询仍沿用原权限。旧实例沿用冻结配置。
+在 `[policies.delivery_review]` 显式设置 `rework_enabled = true` 可启用提交前评审的返工门禁。开关在创建实例时确定，省略时沿用原有路由。已启用的实例可为后续评审调整阈值，沿用已经消费的轮数。启用后，阈值默认为 `min_rework_seconds = 600`、`rework_fraction = 0.10`、`max_resume_research = 2`。前两项取较大值作为返工需要的研究剩余秒数，比例以研究总墙钟额度计算。同一研究链用满两次 `resume_research`，或评审时剩余时间低于窗口，A 只能在已留存的候选中选择 `deliver`，或以 `finish` 结束。W 的普通咨询仍沿用原权限。旧实例沿用冻结配置。
 
 新准备的实例默认在同表冻结 `worker_delivery_owner = true`，由 W 作为交付负责人判断科学工作是否已准备好提交；显式 `false` 保留原提示语义。W 可按需咨询 H/A/E。提交时给出可独立使用的已登记候选、复现关键结论所需的原件及限制。没有可交付候选时，如实说明原因。控制面仍按原路径交给独立 Final A 决定是否交付，返工时 W 可读取该 A 的真实反馈及原件。此开关独立于默认关闭的 `rework_enabled`；既有实例省略或显式 `false` 的冻结配置和提示不因重建或分支自动改写。
 

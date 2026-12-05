@@ -51,7 +51,7 @@ def test_delivery_rework_requires_explicit_opt_in_and_freezes_default_limits(tmp
     settings = research_config.prepare(declaration(tmp_path,
         '\n[policies.delivery_review]\n' + body), validate_only=True)
     assert settings['delivery_review_policy'] == dict(version=1, rework_enabled=enabled,
-        min_rework_seconds=900., rework_fraction=.15, max_resume_research=2,
+        min_rework_seconds=600., rework_fraction=.10, max_resume_research=2,
         worker_delivery_owner=True)
 
 
@@ -97,7 +97,7 @@ def test_delivery_rework_opt_in_must_be_boolean(tmp_path, value):
         research_config.prepare(path, validate_only=True)
 
 
-@pytest.mark.parametrize('field', ['min_rework_seconds = 900', 'rework_fraction = 0.15',
+@pytest.mark.parametrize('field', ['min_rework_seconds = 600', 'rework_fraction = 0.10',
     'max_resume_research = 2'])
 def test_delivery_review_thresholds_require_explicit_rework_selection(tmp_path, field):
     path = declaration(tmp_path, '\n[policies.delivery_review]\n' + field + '\n')

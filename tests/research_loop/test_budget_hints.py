@@ -1039,6 +1039,14 @@ def test_delivery_review_time_warning_escalates_to_stop_probe_countdown(advice,t
             assert f'Time budget risk (~{int(seconds)}s left).' in text
             assert 'Stop new probes' in text
             assert 'deliver or finish JSON now' in text
+        elif key=='time-rework-closed':
+            assert text.startswith('Rework window closed. A: finish independent probes')
+            assert 'Time budget risk' not in text and 'Stop new probes' not in text
+            assert 'compare eligible candidates from originals' in text
+        elif key=='time-shared-exhausted':
+            assert text.startswith('Time budget risk. A: conclude from originals; '
+                'exact deliver or reject all with finish.')
+            assert 'Stop new probes' not in text
         else:
             assert 'Stop new probes' not in text
         if key in {'time-rework-closed','time-shared-risk-closed','time-shared-exhausted'}:

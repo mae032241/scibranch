@@ -176,10 +176,14 @@ def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, t
             text=prefix+suffix
             if len(text.encode('utf-8'))>MAX_NOTICE_BYTES:
                 text=risk+suffix
-        elif exhausted or delivery_rework_closed or delivery_rework_time_closed:
+        elif exhausted:
             cause='shared'
             text=(risk+' A: conclude from originals; exact deliver or reject all with finish. '
                 'No correction/new W/E/extra FINAL; permissions hold; unknown usage != 0.')
+        elif delivery_rework_closed or delivery_rework_time_closed:
+            cause='shared'
+            text=('Rework window closed. A: finish independent probes and compare eligible candidates '
+                'from originals, then deliver or finish. No rework/new W/E; permissions hold.')
         elif delivery_resume_closed and binding.get('corrections_used')==0:
             cause='shared'
             text=(risk+' A: deliver, reject all with finish, or continue_w for one bounded check in remaining budgets. '
@@ -423,7 +427,8 @@ def notice_key(dimension, notice, *, shared_exhausted=False, node_level=None):
             if text.startswith(('Shared time <=25%',
                     'Time budget risk. A: deliver, reject all with finish, or continue_w')):
                 return 'time-shared-early'
-            if text.startswith('Time budget risk. A: conclude from originals; exact deliver or reject all with finish.'):
+            if text.startswith(('Rework window closed. A:',
+                    'Time budget risk. A: conclude from originals; exact deliver or reject all with finish.')):
                 return 'time-rework-closed'
             if 'Stop new probes; conclude from originals and return deliver or finish JSON now.' in text:
                 return 'time-shared-risk-closed'

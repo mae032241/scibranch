@@ -13,7 +13,7 @@ def correction_window_seconds(window):
 
 def policy(value=None):
     """Normalize a finite, domain-independent research rework ceiling."""
-    defaults = dict(version=1, rework_enabled=False, min_rework_seconds=900., rework_fraction=.15,
+    defaults = dict(version=1, rework_enabled=False, min_rework_seconds=600., rework_fraction=.10,
         max_resume_research=2)
     if value is None:
         return defaults

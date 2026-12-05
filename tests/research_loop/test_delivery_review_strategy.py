@@ -149,9 +149,9 @@ def test_disabled_rework_gate_keeps_ordinary_task_and_all_original_review_choice
 
 @pytest.mark.parametrize('remaining,total,resume_closed,correction_closed',[
     (239.,3600.,True,True),(240.,3600.,True,False),(300.,3600.,True,False),
-    (899.,3600.,True,False),(900.,3600.,False,False),
+    (599.,3600.,True,False),(600.,3600.,False,False),
     (499.,10000.,True,True),(500.,10000.,True,False),
-    (1499.,10000.,True,False),(1500.,10000.,False,False)])
+    (999.,10000.,True,False),(1000.,10000.,False,False)])
 def test_frozen_rework_windows_are_action_specific_and_replay_without_clock_read(
         tmp_path,monkeypatch,remaining,total,resume_closed,correction_closed):
     from scidiscovery.research_loop import decision, budget_notice
@@ -161,7 +161,7 @@ def test_frozen_rework_windows_are_action_specific_and_replay_without_clock_read
         dict(snapshot(*args,**kwargs),seconds_remaining=remaining,max_seconds=total))
     job=review(root)
     window=job['delivery_review_state']['window']
-    assert window==dict(seconds_remaining=remaining,total_seconds=total,rework_seconds=max(900.,.15*total))
+    assert window==dict(seconds_remaining=remaining,total_seconds=total,rework_seconds=max(600.,.10*total))
     choices=c.result_schema('A',**c.response_options(job))['properties']['next_action']['enum']
     assert choices==(['deliver','finish']+([] if resume_closed else ['resume_research'])
         +([] if correction_closed else ['continue_w']))
@@ -169,8 +169,10 @@ def test_frozen_rework_windows_are_action_specific_and_replay_without_clock_read
     notice=budget_notice.closeout_notice(job,{},dimension='time',target_reached=False,
         shared_reached=False,delivery_rework_closed=correction_closed,delivery_resume_closed=resume_closed)
     if correction_closed:
-        assert 'exact deliver or reject all with finish' in notice['text']
-        assert 'resume_research' not in notice['text']
+        assert notice['text'].startswith('Rework window closed. A: finish independent probes')
+        assert 'Time budget risk' not in notice['text'] and 'Stop new probes' not in notice['text']
+        assert 'continue_w' not in notice['text'] and 'resume_research' not in notice['text']
+        assert len(notice['text'].encode('utf-8'))<=budget_notice.MAX_NOTICE_BYTES
     elif resume_closed:
         assert 'continue_w for one bounded check' in notice['text']
         assert 'resume_research window closed' in notice['text']
@@ -196,6 +198,28 @@ def test_frozen_rework_windows_are_action_specific_and_replay_without_clock_read
         else:
             assert decision.require_request(job,payload)==REQUEST
             assert controller._route(root,3,'A',payload,job,1,2).role=='W'
+
+
+@pytest.mark.parametrize('total,expected', [(3600.,900.),(10000.,1500.)])
+def test_explicit_legacy_rework_thresholds_freeze_and_validate_unchanged(total,expected):
+    selected=delivery_review.policy(dict(rework_enabled=True,
+        min_rework_seconds=900.,rework_fraction=.15))
+    job=dict(step=2,role='A',direct_refs=[],
+        evidence_return=delivery_review.make('delivery_review',1,0))
+    job['delivery_review_state']=delivery_review.freeze_state(job,sources={},selected=selected,
+        limits=dict(max_seconds=total,seconds_remaining=expected))
+    window=job['delivery_review_state']['window']
+    assert selected['min_rework_seconds']==900. and selected['rework_fraction']==.15
+    assert window==dict(seconds_remaining=expected,total_seconds=total,rework_seconds=expected)
+    before=copy.deepcopy(job)
+    delivery_review.validate_state_parent(job,sources={},selected=selected,first_publication=True)
+    assert delivery_review.rework_reason(job,action='resume_research') is None
+    assert delivery_review.rework_reason(job,seconds_remaining=expected-1,action='resume_research')==(
+        'delivery_review_rework_window')
+    assert job==before
+    with pytest.raises(ValueError,match='parent lineage or policy'):
+        delivery_review.validate_state_parent(job,sources={},
+            selected=delivery_review.policy(dict(rework_enabled=True)))
 
 
 def test_resume_research_count_survives_ordinary_w_and_caps_both_returns(tmp_path):
@@ -244,7 +268,7 @@ def test_first_publication_retains_direct_source_lower_bound_even_when_lineage_u
     parent=dict(step=2,role='A',direct_refs=[dict(path='inputs/parents/001/conclusion.json')],
         evidence_return=delivery_review.make('delivery_review',1,0),
         delivery_review_state=dict(version=1,lineage_known=known,resume_research_used=1,
-            max_resume_research=3,window=dict(seconds_remaining=3600.,total_seconds=3600.,rework_seconds=900.)))
+            max_resume_research=3,window=dict(seconds_remaining=3600.,total_seconds=3600.,rework_seconds=600.)))
     job=dict(step=3,role='W',direct_refs=[dict(path='inputs/parents/002/conclusion.json')])
     sources={2:dict(job=parent,payload=dict(next_action=action))}
     job['delivery_review_state']=delivery_review.freeze_state(job,sources=sources,selected=selected,limits=None)
@@ -312,7 +336,7 @@ def test_final_budget_resume_keeps_exact_a_advice_and_rework_lineage_across_skip
     assert state['version']==1
     assert state['lineage_known'] is True
     assert state['resume_research_used']==int(action=='resume_research')
-    assert state['rework_window_seconds']==(240. if action=='continue_w' else 900.)
+    assert state['rework_window_seconds']==(240. if action=='continue_w' else 600.)
     task=c.read(c.workspace(root,4)/'science-task.json')
     assert worker['worker_continuation']['requester_step']==1
     assert worker['worker_continuation']['advice_step']==2
@@ -334,14 +358,14 @@ def test_rework_admission_is_rechecked_only_for_fresh_w_not_accepted_work_or_han
     assessor=review(root);publish(root,assessor,action=action,request=copy.deepcopy(REQUEST))
     route=controller._route(root,3,'A',handoff_state.read_sealed(root,3),assessor,1,2)
     worker=c.build_job(root,4,'W',list(route.parents),instruction=route.instruction,evidence_return=route.evidence_return)
-    assert worker['delivery_review_state']['rework_window_seconds']==(240. if action=='continue_w' else 900.)
+    assert worker['delivery_review_state']['rework_window_seconds']==(240. if action=='continue_w' else 600.)
     anchor=budget.accept_node(root,worker)
     intent=dict(task_ref=c.record_ref(root/'jobs/004.json'),budget_slice=anchor)
     record=c.host_record(c.workspace(root,4))
     c.write(record/'native-intent.json',intent)
     accepted_budget.accept_native(root,4,record,intent)
     snapshot=budget._snapshot
-    remaining=dict(seconds=899.)
+    remaining=dict(seconds=599.)
     monkeypatch.setattr(budget,'_snapshot',lambda *args,**kwargs:
         dict(snapshot(*args,**kwargs),seconds_remaining=remaining['seconds']))
     if action=='continue_w':
@@ -369,7 +393,7 @@ def test_crossing_window_after_accepted_a_uses_protected_final_without_new_w(tmp
     job=review(root);publish(root,job,action=action,request=copy.deepcopy(REQUEST))
     snapshot=budget.snapshot
     monkeypatch.setattr(budget,'snapshot',lambda *args,**kwargs:
-        dict(snapshot(*args,**kwargs),seconds_remaining=239. if action=='continue_w' else 899.))
+        dict(snapshot(*args,**kwargs),seconds_remaining=239. if action=='continue_w' else 599.))
     calls=[]
     def conclude(root,step,**kwargs):
         final=c.read_job(root/'jobs'/f'{step:03d}.json')
@@ -1605,7 +1629,7 @@ def test_frozen_delivery_review_state_gates_ui_routing_and_admission_consistentl
     publish(window_root, a3_open, action='resume_research', request=copy.deepcopy(REQUEST))
     r4_open = controller._route(window_root, 3, 'A', handoff_state.read_sealed(window_root, 3), a3_open, 1, 2)
     w4_rework = c.build_job(window_root, 4, 'W', list(r4_open.parents), instruction=r4_open.instruction)
-    assert w4_rework['delivery_review_state']['rework_window_seconds'] == 900.
+    assert w4_rework['delivery_review_state']['rework_window_seconds'] == 600.
 
     window_a_root = gated_instance(tmp_path / 'window-a')
     chain(window_a_root)
@@ -1614,7 +1638,7 @@ def test_frozen_delivery_review_state_gates_ui_routing_and_admission_consistentl
         dict(real_snapshot(*args, **kwargs), seconds_remaining=239., max_seconds=3600.))
     a3_closed = review(window_a_root)
     assert a3_closed['delivery_review_state']['window']['seconds_remaining'] == 239.
-    assert a3_closed['delivery_review_state']['window']['rework_seconds'] == 900.
+    assert a3_closed['delivery_review_state']['window']['rework_seconds'] == 600.
 
     # All downstream gates must rely solely on frozen delivery_review_state, never calling freeze_state.
     monkeypatch.setattr(delivery_review, 'freeze_state',
@@ -1635,7 +1659,7 @@ def test_frozen_delivery_review_state_gates_ui_routing_and_admission_consistentl
         with pytest.raises(ValueError, match='rework is closed'):
             controller._route(window_a_root, 3, 'A', dict(next_action=action), a3_closed, 1, 2)
 
-    assert delivery_review.rework_reason(w4_rework, seconds_remaining=899.) == 'delivery_review_rework_window'
+    assert delivery_review.rework_reason(w4_rework, seconds_remaining=599.) == 'delivery_review_rework_window'
     assert budget.node_admission(window_root, w4_rework) == 'delivery_review_rework_window'
     with pytest.raises(budget.NodeBudgetUnavailable, match='delivery_review_rework_window'):
         budget.accept_node(window_root, w4_rework)
@@ -1738,8 +1762,8 @@ def test_frozen_task_recovery_negative_controls_still_fail_closed(tmp_path, monk
         c.load_validated_input_facts(root, work4, a4, base=base, policy=policy, head=head)
 
 
-@pytest.mark.parametrize('total,rework,expected',[(None,900.,240.),(3600.,900.,240.),
-    (10000.,1500.,500.),(3600.,120.,120.),(None,0.,0.)])
+@pytest.mark.parametrize('total,rework,expected',[(None,600.,240.),(3600.,600.,240.),
+    (10000.,1000.,500.),(3600.,120.,120.),(None,0.,0.)])
 def test_correction_window_uses_frozen_total_and_never_exceeds_research_window(total,rework,expected):
     window=dict(seconds_remaining=None,total_seconds=total,rework_seconds=rework)
     before=dict(window)
@@ -1747,17 +1771,17 @@ def test_correction_window_uses_frozen_total_and_never_exceeds_research_window(t
     assert window==before
 
 
-@pytest.mark.parametrize('remaining,choices',[(899.,['deliver','finish']),
+@pytest.mark.parametrize('remaining,choices',[(599.,['deliver','finish']),
     (240.,['deliver','finish']),(239.,['deliver','finish']),
-    (900.,['deliver','finish','resume_research'])])
+    (600.,['deliver','finish','resume_research'])])
 def test_used_correction_leaves_only_full_research_window(remaining,choices):
     job=dict(step=3,role='A',evidence_return=delivery_review.make('delivery_review',2,1),
         delivery_review_state=dict(version=1,lineage_known=True,resume_research_used=0,
-            max_resume_research=2,window=dict(seconds_remaining=remaining,total_seconds=3600.,rework_seconds=900.)))
+            max_resume_research=2,window=dict(seconds_remaining=remaining,total_seconds=3600.,rework_seconds=600.)))
     assert c.result_schema('A',**c.response_options(job))['properties']['next_action']['enum']==choices
     assert delivery_review.rework_reason(job,action='continue_w')=='delivery_review_correction_used'
-    assert (delivery_review.rework_reason(job) is None)==(remaining>=900.)
-    if remaining >= 900.:
+    assert (delivery_review.rework_reason(job) is None)==(remaining>=600.)
+    if remaining >= 600.:
         contract = guidance.role_contract(job)
         assert 'The single continue_w correction has already been used' in contract
         assert 'use resume_research when' in contract and 'do not request continue_w' in contract

@@ -244,18 +244,68 @@ def test_extract_probe_help_has_no_raw_template_markers():
     assert '{{' not in help_text and '}}' not in help_text
 
 
-def test_full_open_delivery_review_prompt_is_byte_identical():
-    rendered = prompts.render('role_a', 'contract_delivery_review_open', phase='Frozen phase.',
-        return_routing=prompts.load('role_a', 'delivery_return_routing_full'))
-    # Frozen before extracting the two routing sentences into a runtime slot.
-    assert hashlib.sha256(rendered.encode('utf-8')).hexdigest() == (
-        '25e45f9eb47a04acc5feaf57435d0a94551f2d136eb8a7f8593d0b5448155edf')
+def test_worker_delivery_validation_requires_individual_probes_and_runtime_tradeoffs():
+    rendered = prompts.load('role_w', 'delivery_validation')
+    for clause in (
+        'Audit each independent graded output and gate separately so a strong result cannot mask a weak or unverified gate.',
+        'While substantial budget remains, inspect individual worst-residual or borderline samples/regimes—not just aggregate metrics—and test rival physical or statistical assumptions on any outlier before calling the work ready.',
+        'Where applicable to the original primary objectives, prioritize decision-changing checks',
+        'run randomized and adversarial stress tests of invariants and constraints across admissible inputs',
+        'When runtime or throughput matters, profile full-workload runtime bottlenecks and tail-versus-median anomalies against the algorithmic or hardware cost floor.',
+        'Where both accuracy and speed are graded, verify the end-to-end runtime target directly and tune accuracy-versus-runtime tradeoffs rather than over-solving tolerances at the expense of wall time.',
+        'do not run a separate whole-package pre-audit before final delivery.',
+    ):
+        assert clause in rendered
+    assert '{{' not in rendered and '}}' not in rendered
+    for guidance_by_role in (guidance.ADVISORY_WORKER_FIRST, guidance.WORKER_DELIVERY_OWNER):
+        assert rendered in guidance_by_role['W']
+
+
+@pytest.mark.parametrize('section', ['contract_delivery_review_open', 'contract_delivery_review_closed'])
+def test_assessor_delivery_review_requires_direct_probes_and_preserves_existing_clauses(section):
+    if section == 'contract_delivery_review_open':
+        rendered = prompts.render('role_a', section, phase='Frozen phase.',
+            return_routing=prompts.load('role_a', 'delivery_return_routing_full'))
+        addition = (" While remaining review time permits, do not skip direct probes on a worst-case/borderline "
+            "individual item or a stated runtime target merely because W's prose calls it supported or unidentifiable.")
+        assert 'state uncovered scopes explicitly.' + addition in rendered
+        for clause in (
+            "Review the exact candidate comprehensively and independently of W's framing",
+            'using direct checks on original inputs, exact code, physical or cross-modal invariants and real runtime where permitted.',
+            'prioritize highest-risk gates and worst slices with cost-proportional stratified sampling',
+            'Separate confirmed findings from suspicions.',
+            'Use continue_w only for a bounded single-check verification',
+            'use resume_research when closing a defect requires new mechanisms',
+            'without prescribing specific algorithms, model families or implementation routes',
+            'Blocked gaps, irreducible hidden-truth uncertainty or unused budget alone do not warrant reopening',
+            'State uncovered scopes, limitations and why no feasible work remains.',
+        ):
+            assert clause in rendered
+        # All original open-review bytes remain unchanged around the exact addition.
+        assert rendered.count(addition) == 1
+        original = rendered.replace(addition, '')
+        assert hashlib.sha256(original.encode('utf-8')).hexdigest() == (
+            '25e45f9eb47a04acc5feaf57435d0a94551f2d136eb8a7f8593d0b5448155edf')
+    else:
+        rendered = prompts.load('role_a', section)
+        for clause in (
+            'The control-plane rework gate is closed. Choose only deliver or finish;',
+            'do not return work, request a correction or start another research round.',
+            'Directly verify every independent requirement, gate and enumerable real-data item or boundary lacking independent verification on the exact candidate bytes',
+            'rather than relying on static inspection alone; do not skip direct probes on worst-case/borderline items or stated runtime targets while review time permits;',
+            'preserve prior verified results on unchanged bytes',
+            're-verify all primary objectives, gates and prior witnesses for regressions where permitted.',
+            'Report achievements, shortcomings, unverified targets and limitations.',
+        ):
+            assert clause in rendered
+    assert guidance.DELIVERY_CANDIDATE_COMPARISON in rendered
+    assert '{{' not in rendered and '}}' not in rendered
 
 
 @pytest.mark.parametrize('remaining,used,stateful,section', [
     (300., 0, True, 'delivery_return_routing_correction_only'),
-    (900., 0, True, 'delivery_return_routing_full'),
-    (900., 1, True, 'delivery_return_routing_resume_only'),
+    (600., 0, True, 'delivery_return_routing_full'),
+    (600., 1, True, 'delivery_return_routing_resume_only'),
     (900., 0, False, 'delivery_return_routing_full'),
     (900., 1, False, 'delivery_return_routing_resume_only'),
 ])
@@ -264,7 +314,7 @@ def test_delivery_review_contract_selects_available_return_routing(remaining, us
     if stateful:
         job['delivery_review_state'] = dict(version=1, lineage_known=True, resume_research_used=0,
             max_resume_research=2, window=dict(seconds_remaining=remaining,
-                total_seconds=3600., rework_seconds=900.))
+                total_seconds=3600., rework_seconds=600.))
     rendered = guidance.role_contract(job, review_phase='unknown')
     assert rendered == prompts.render('role_a', 'contract_delivery_review_open',
         phase=guidance.DELIVERY_REVIEW_CURRENT_EVIDENCE, return_routing=prompts.load('role_a', section))
@@ -333,7 +383,8 @@ def test_role_guidance_headroom():
 
 
 def test_worker_delivery_checks_are_scoped_to_the_primary_objectives():
-    checks = prompts.load('role_w', 'delivery_validation').split('. ')[1]
+    checks = next(clause for clause in prompts.load('role_w', 'delivery_validation').split('. ')
+        if clause.startswith('Where applicable to the original primary objectives'))
     assert checks.startswith('Where applicable to the original primary objectives, prioritize decision-changing checks')
     assert all(check in checks for check in ('holdout and worst-slice generalization',
         'borderline ambiguities', 'single-pass recall', 'full-workload reproducibility', 'within permissions'))

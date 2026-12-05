@@ -148,6 +148,18 @@ def test_delivery_rework_transitions_deliver_then_skip_python(
             delivery_resume_closed=remaining < resume_window,
             delivery_rework_closed=remaining < correction_window)
         assert notice.notice_key('time', alert, shared_exhausted=remaining == 0) == key
+        text = alert['text']
+        assert len(text.encode('utf-8')) <= notice.MAX_NOTICE_BYTES
+        if key == 'time-rework-closed':
+            assert text.startswith('Rework window closed. A: finish independent probes')
+            assert 'Time budget risk' not in text and 'Stop new probes' not in text
+            assert 'continue_w' not in text and 'resume_research' not in text
+        elif key == 'time-shared-exhausted':
+            assert text.startswith('Time budget risk. A: conclude from originals; '
+                'exact deliver or reject all with finish.')
+        elif key == 'time-shared-risk-closed':
+            assert text.startswith(f'Time budget risk (~{int(remaining)}s left). Stop new probes; '
+                'conclude from originals and return deliver or finish JSON now.')
         value = publish(tmp_path, indent=indent, alert=alert, keys=key, dimension='time')
         assert notice.typed_notice_keys(value, {'time': alert}) == {'time': key}
         assert json.loads(run_hook(declared).stdout)['hookSpecificOutput']['additionalContext'] == alert['text']
@@ -155,6 +167,24 @@ def test_delivery_rework_transitions_deliver_then_skip_python(
         assert run_hook(declared).stdout == ''
         assert len(marker.read_text().splitlines()) == index
         assert (tmp_path / 'work' / ('.budget-notice-' + key)).is_file()
+
+
+@pytest.mark.parametrize('indent', [None, 2])
+def test_legacy_rework_closed_hint_delivers_then_skips_python(tmp_path, indent):
+    declared, marker = prepare(tmp_path)
+    alert = dict(cause='shared', text=('Time budget risk. A: conclude from originals; '
+        'exact deliver or reject all with finish. No correction/new W/E/extra FINAL; '
+        'permissions hold; unknown usage != 0.'))
+    key = 'time-rework-closed'
+    value = publish(tmp_path, indent=indent, alert=alert, keys=key, dimension='time')
+    assert notice.notice_key('time', alert) == key
+    assert notice.published_notices(value) == {'time': alert}
+    assert notice.typed_notice_keys(value, {'time': alert}) == {'time': key}
+    assert json.loads(run_hook(declared).stdout)['hookSpecificOutput']['additionalContext'] == alert['text']
+    assert marker.read_text().splitlines() == ['run']
+    assert run_hook(declared).stdout == ''
+    assert marker.read_text().splitlines() == ['run']
+    assert (tmp_path / 'work' / ('.budget-notice-' + key)).is_file()
 
 
 def test_checkpoint_receipt_does_not_consume_later_context_handoff(tmp_path):

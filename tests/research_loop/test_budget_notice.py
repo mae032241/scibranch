@@ -1109,6 +1109,19 @@ def test_shared_time_notice_keys_allow_early_risk_and_exhausted_delivery(tmp_pat
             delivery_rework_time_closed=kind=='delivery_review',
             delivery_resume_closed=kind!='worker')
         assert notice.notice_key('time',alert,shared_exhausted=exhausted)==key
+        if kind=='delivery_review':
+            text=alert['text']
+            assert len(text.encode('utf-8'))<=notice.MAX_NOTICE_BYTES
+            assert 'continue_w' not in text and 'resume_research' not in text
+            if key=='time-rework-closed':
+                assert text.startswith('Rework window closed. A: finish independent probes')
+                assert 'Time budget risk' not in text and 'Stop new probes' not in text
+            elif exhausted:
+                assert text.startswith('Time budget risk. A: conclude from originals; '
+                    'exact deliver or reject all with finish.')
+            else:
+                assert text.startswith('Time budget risk (~119s left). Stop new probes; '
+                    'conclude from originals and return deliver or finish JSON now.')
         value=dict(scope=notice.SCOPE,updated_at_unix=123.,inflight_usage_unknown=True,
             shared_observed_tokens_remaining_upper_bound=800,shared_active_seconds_remaining=remaining,
             target_state='within',notice_keys=key,closeout_notices=dict(time=alert))
@@ -1121,6 +1134,36 @@ def test_shared_time_notice_keys_allow_early_risk_and_exhausted_delivery(tmp_pat
     assert 'time-shared-risk-resume-closed|' in command
     legacy=dict(cause='shared',text='Time budget risk. Finish bounded actions.')
     assert notice.notice_key('time',legacy)=='time-shared-risk'
+
+
+@pytest.mark.parametrize('closed_flag',['delivery_rework_closed','delivery_rework_time_closed'])
+@pytest.mark.parametrize('remaining',[120.01,239.9,900.,1200.])
+def test_closed_rework_window_keeps_independent_review_open(closed_flag,remaining):
+    alert=notice.closeout_notice(dict(role='A',evidence_return=dict(kind='delivery_review',corrections_used=1)),
+        {},dimension='time',target_reached=False,shared_reached=False,
+        shared_remaining=remaining,**{closed_flag:True})
+    text=alert['text']
+    assert text==('Rework window closed. A: finish independent probes and compare eligible candidates '
+        'from originals, then deliver or finish. No rework/new W/E; permissions hold.')
+    assert 'Time budget risk' not in text and 'Stop new probes' not in text
+    assert 'continue_w' not in text and 'resume_research' not in text
+    assert len(text.encode('utf-8'))<=notice.MAX_NOTICE_BYTES
+    assert notice.notice_key('time',alert)=='time-rework-closed'
+
+
+def test_legacy_rework_closed_hint_retains_key_and_delivery(tmp_path):
+    alert=dict(cause='shared',text=('Time budget risk. A: conclude from originals; '
+        'exact deliver or reject all with finish. No correction/new W/E/extra FINAL; '
+        'permissions hold; unknown usage != 0.'))
+    key='time-rework-closed'
+    value=dict(scope=notice.SCOPE,updated_at_unix=123.,inflight_usage_unknown=True,
+        target_state='within',notice_keys=key,closeout_notices=dict(time=alert))
+    assert notice.notice_key('time',alert)==key
+    assert notice.published_notices(value)=={'time':alert}
+    assert notice.typed_notice_keys(value,{'time':alert})=={'time':key}
+    save(tmp_path,value)
+    assert notice.hook_output(tmp_path,0)['hookSpecificOutput']['additionalContext']==alert['text']
+    assert notice.hook_output(tmp_path,1) is None
 
 
 @pytest.mark.parametrize('remaining',[120.,119.99,None,True,-1.,float('nan'),1e308])
