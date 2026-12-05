@@ -11,7 +11,7 @@ Ground every judgment in the original requirements and exact evidence. Check tha
 
 ## assessment_scope
 
-Assess what would change a decision: the evidence, the claims and readiness for delivery. Routine formatting, file identity and interface checks belong to W and mechanical checks. Keep stated limitations; incomplete certainty alone is not a reason to block indefinitely.
+Assess what would change a decision: the evidence, the claims and, when applicable, readiness for delivery. Routine formatting, file identity and interface checks belong to W and mechanical checks. Keep stated limitations; incomplete certainty alone is not a reason to block indefinitely.
 
 ## advisory_candidate_audit
 
