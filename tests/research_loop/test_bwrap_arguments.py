@@ -100,7 +100,8 @@ def test_actual_bwrap_consumes_fd_and_child_receives_only_final_environment(larg
         argument_limit = os.sysconf('SC_ARG_MAX')
         if not 0 < argument_limit <= 4 * 1024 * 1024:
             pytest.skip('This bounded fixture supports ARG_MAX up to 4 MiB')
-        repeated = ['--setenv', 'SCID_ARGS_PADDING', 'x' * 1024]
+        # Keep argument count well below bwrap's MAX_ARGS (9000) when ARG_MAX reaches 4 MiB.
+        repeated = ['--setenv', 'SCID_ARGS_PADDING', 'x' * 8192]
         count = argument_limit // sum(len(item) + 1 for item in repeated) + 1
         arguments.extend(repeated * count)
         assert sum(len(os.fsencode(item)) + 1 for item in arguments) > argument_limit
