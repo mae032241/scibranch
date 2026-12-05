@@ -40,8 +40,6 @@ WORKER_CONTEXT_90_TEXT = ('W context >=90%: prepare a safe checkpoint; compactio
     'Handoff only after current post-compaction occupancy >70%. Reconcile originals; never replay.')
 WORKER_SHARED_TOKEN_NEAR_TEXT = ('Shared cumulative tokens >=90% of configured total. Preserve progress; '
     'continue useful work within original permissions/shared limits. No handoff required; unknown usage != 0.')
-WORKER_SHARED_TIME_NEAR_TEXT = ('Shared time <=10% remaining. The host stops this turn at the research wall deadline. '
-    'Save candidate, evidence and gaps for A handoff. Return scientific JSON before cutoff. Never replay unknown calls.')
 _WORKER_NODE_NEAR_SUFFIX = (
     ' Near node soft target: compare progress vs shared balance; choose useful next work. '
     'No forced handoff/delivery; permissions hold; unknown usage != 0.')
@@ -111,7 +109,7 @@ def _format_node_usage(dimension, used, target):
 
 def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, target_near=False,
         target_overrun=False, shared_risk=False, shared_expired=False, shared_exhausted=False, followup_tokens=None,
-        author=False, final_return=False, wall_deadline=False, used=None, target=None,
+        author=False, final_return=False, wall_deadline=False, used=None, target=None, shared_remaining=None,
         delivery_rework_closed=False, delivery_rework_time_closed=None):
     """Render only already-loaded observations; unknown usage is never zero."""
     if dimension not in {'token', 'time'}:
@@ -187,7 +185,7 @@ def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, t
                 'Choose normal next_action by evidence/shared balance. '
                 'Soft targets do not end research; permissions hold; unknown usage != 0.')
     elif ordinary_w and dimension == 'time' and wall_deadline and shared_risk and not shared_reached:
-        text = WORKER_SHARED_TIME_NEAR_TEXT
+        text = worker_shared_time_near_text(shared_remaining)
     elif ordinary_w and dimension == 'token' and shared_risk and not shared_reached:
         text = WORKER_SHARED_TOKEN_NEAR_TEXT
     elif (job['role'] == 'W' and not (job.get('purpose') == 'closeout'
@@ -225,6 +223,20 @@ def _finite(value):
         return type(value) in (int, float) and math.isfinite(value) and value >= 0
     except OverflowError:
         return False
+
+
+def worker_shared_time_near_text(remaining=None):
+    """Keep wall-deadline advice bounded and never round remaining time up."""
+    generic_lead = 'Shared time <=10% remaining.'
+    lead = (f'Shared time <=10% (~{int(math.floor(remaining))}s left).'
+        if _finite(remaining) and remaining >= 0 else generic_lead)
+    suffix = (' Host stops at wall deadline. Skip heavy checks; save candidate, evidence and gaps '
+        'for A handoff and return scientific JSON now. Never replay unknown calls.')
+    text = lead + suffix
+    return text if len(text.encode('utf-8')) <= MAX_NOTICE_BYTES else generic_lead + suffix
+
+
+WORKER_SHARED_TIME_NEAR_TEXT = worker_shared_time_near_text()
 
 
 def _worker_progress_eligible(job, intent, *, fragment_enabled=False, author=False, final_return=False):

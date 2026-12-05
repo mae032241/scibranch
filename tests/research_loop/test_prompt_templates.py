@@ -249,6 +249,18 @@ def test_generic_templates_are_executor_neutral():
             assert 'container' not in text.lower(), f'{name}#{section}'
 
 
+@pytest.mark.parametrize('section',['contract_protected_closeout','contract_closeout'])
+def test_closeout_contracts_require_full_candidate_result_evidence(section):
+    text=prompts.load('role_a',section)
+    requirement=prompts.load('role_a','closeout_result_evidence')
+    assert text.count(requirement)==1
+    assert "each candidate's retained `result.json`" in text
+    assert "inspect every eligible candidate's `result_path`" in text
+    assert 'full multi-metric results, constraint/safety outcomes and validation scope' in text
+    assert ('do not select solely from a bare `metric` in `delivery-candidates.json` '
+        'while unread `result_path` records exist.') in text
+
+
 def test_delivery_guidance_uses_the_same_evidence_standard_for_a_and_w():
     comparison = guidance.DELIVERY_CANDIDATE_COMPARISON
     assert 'fallback or pre-return candidate intact for comparison' in comparison

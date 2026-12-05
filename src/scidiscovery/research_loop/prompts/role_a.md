@@ -55,7 +55,11 @@ Review the exact candidate comprehensively and independently of W's framing: aud
 
 ## contract_protected_closeout
 
-The research has ended and no new work is possible. Judge only retained evidence; deliver only where delivery is available. {{> role_a#delivery_judgment}}
+The research has ended and no new work is possible. Judge only retained evidence; deliver only where delivery is available. {{> role_a#closeout_result_evidence}} {{> role_a#delivery_judgment}}
+
+## closeout_result_evidence
+
+When candidate records list a `result_path` (such as each candidate's retained `result.json`), inspect every eligible candidate's `result_path` to compare full multi-metric results, constraint/safety outcomes and validation scope before choosing; do not select solely from a bare `metric` in `delivery-candidates.json` while unread `result_path` records exist.
 
 ## contract_formal_review
 
@@ -63,7 +67,7 @@ Judge the exact independent subject and give the requested verdict. Do not edit 
 
 ## contract_closeout
 
-Judge the retained candidates and claims and choose one of the closeout action options. No new exploration is possible. {{> role_a#delivery_judgment}} {{> role_a#assessment_scope}}
+Judge the retained candidates and claims and choose one of the closeout action options. No new exploration is possible. {{> role_a#closeout_result_evidence}} {{> role_a#delivery_judgment}} {{> role_a#assessment_scope}}
 
 ## contract_correction
 

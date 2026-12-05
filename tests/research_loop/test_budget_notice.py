@@ -410,7 +410,10 @@ def test_hook_inventory_and_launch_preserve_native_config_and_only_qualified_byp
         if item=='-c' and args[index+1].startswith('mcp_servers.scid_experiment='))
     declared=notice.definition(tmp_path,0)
     candidate=backend.budget_hook_args(args,declared)
-    import tomllib
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        import tomli as tomllib
     for name in ('PostToolUse','PostModelRequest','PostCompact'):
         hook_config=next(candidate[index+1] for index,item in enumerate(candidate[:-1])
             if item=='-c' and candidate[index+1].startswith('hooks.'+name+'='))
@@ -1035,3 +1038,33 @@ def test_opted_in_worker_shared_time_advice_saves_candidate_and_prepares_a(tmp_p
     assert notice.hook_output(tmp_path,1) is None
     assert notice.closeout_notice(dict(role='W'),{},dimension='time',target_reached=False,
         shared_reached=False,shared_risk=True) is None
+
+
+@pytest.mark.parametrize('remaining,lead',[
+    (104.9,'Shared time <=10% (~104s left).'),
+    (12.0,'Shared time <=10% (~12s left).'),
+    (11.99,'Shared time <=10% (~11s left).'),
+    (0.,'Shared time <=10% (~0s left).'),
+    (10**100,'Shared time <=10% remaining.'),
+    (1e308,'Shared time <=10% remaining.'),
+    (10**1000,'Shared time <=10% remaining.'),
+    (None,'Shared time <=10% remaining.'),
+    (-1.,'Shared time <=10% remaining.'),
+    (float('inf'),'Shared time <=10% remaining.'),
+    (float('nan'),'Shared time <=10% remaining.'),
+])
+def test_worker_shared_time_countdown_is_bounded_and_delivered(tmp_path,remaining,lead):
+    value=published(role='W',dimension='time',target=False,shared_risk=True,
+        wall_deadline=True,shared_remaining=remaining)
+    alert=value['closeout_notices']['time']
+    assert alert==dict(cause='shared',text=notice.worker_shared_time_near_text(remaining))
+    assert alert['text']==lead+(' Host stops at wall deadline. Skip heavy checks; save candidate, '
+        'evidence and gaps for A handoff and return scientific JSON now. Never replay unknown calls.')
+    assert 'Skip heavy checks' in alert['text']
+    assert len(alert['text'].encode('utf-8'))<=notice.MAX_NOTICE_BYTES
+    if lead=='Shared time <=10% remaining.':
+        assert alert['text']==notice.WORKER_SHARED_TIME_NEAR_TEXT
+    save(tmp_path,value)
+    assert notice.hook_output(tmp_path,0)==dict(hookSpecificOutput=dict(
+        hookEventName='PostToolUse',additionalContext=alert['text']))
+    assert notice.hook_output(tmp_path,1) is None

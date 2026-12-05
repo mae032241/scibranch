@@ -3057,6 +3057,7 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
             target_near=target is not None and used is not None and used>=.8*target,
             target_overrun=target is not None and used is not None and target>0 and used>=2*target,
             shared_reached=shared_reached,shared_risk=shared_risk,
+            shared_remaining=shared_seconds if dimension=='time' else None,
             shared_expired=dimension=='time' and budget_limits.reached(shared_seconds),
             shared_exhausted=(shared_reached if ordinary_w else
                 budget_limits.reached(remaining) or budget_limits.reached(shared_seconds)),

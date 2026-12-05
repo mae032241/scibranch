@@ -388,9 +388,10 @@ def test_worker_receipts_keep_each_actual_shared_exhaustion_deliverable(advice,f
     keys=budget_notice.typed_notice_keys(warning,warning['closeout_notices'])
     assert keys[first_exhausted]==first_exhausted+'-shared-exhausted'
     assert keys[other]==other+'-shared-risk'
-    expected=(budget_notice.WORKER_SHARED_TIME_NEAR_TEXT if other=='time'
+    expected=(budget_notice.worker_shared_time_near_text(limits['seconds_remaining']) if other=='time'
         else budget_notice.WORKER_SHARED_TOKEN_NEAR_TEXT)
     assert warning['closeout_notices'][other]==dict(cause='shared',text=expected)
+    assert len(warning['closeout_notices'][other]['text'].encode('utf-8'))<=budget_notice.MAX_NOTICE_BYTES
     assert budget_notice.hook_output(work,4)['hookSpecificOutput']['additionalContext']==expected
     assert budget_notice.hook_output(work,5) is None
     repeated=publish(meter)
@@ -784,7 +785,9 @@ def test_inclusive_ten_percent_time_advice_is_only_for_wall_ordinary_w(
     alert=hint.get('closeout_notices',{}).get('time')
     assert (alert is not None) is expected
     if alert and role=='W':
-        assert alert==dict(cause='shared',text=budget_notice.WORKER_SHARED_TIME_NEAR_TEXT)
+        assert alert==dict(cause='shared',text=budget_notice.worker_shared_time_near_text(remaining))
+        assert f'~{int(remaining)}s left' in alert['text']
+        assert len(alert['text'].encode('utf-8'))<=budget_notice.MAX_NOTICE_BYTES
         assert budget_notice.published_notices(hint)['time']==alert
 
 
