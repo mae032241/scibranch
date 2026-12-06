@@ -32,8 +32,7 @@ def stopped_candidate(tmp_path, monkeypatch, *, fault=None, action='deliver', re
     target = tmp_path / 'delivered'
     target.mkdir()
     root = tmp_path / 'instance'
-    fixture_clock = [budget.clock_stamp()]
-    monkeypatch.setattr(budget, 'clock_stamp', lambda: dict(fixture_clock[0]))
+    start_clock = budget.clock_stamp()
     adapter = generic_delivery.descriptor(target)
     if required_audit:
         # Only the audit-gate test supplies this provider, at the existing leaf
@@ -43,7 +42,7 @@ def stopped_candidate(tmp_path, monkeypatch, *, fault=None, action='deliver', re
         adapter.update(adapter=str(provider), launcher_argv=[sys.executable, str(provider)], capabilities=['audit'])
     controller.prepare(root, objective, public, [sys.executable],
         max_tokens=100000, max_seconds=600, max_steps=8,
-        wall_deadline=dict(boot_id=fixture_clock[0]['boot_id'], at_boottime=fixture_clock[0]['at_boottime'] + 600),
+        wall_deadline=dict(boot_id=start_clock['boot_id'], at_boottime=start_clock['at_boottime'] + 600),
         model='fixture-no-model', reasoning_effort='high', search_policy=None,
         experiment_mode='local', selection_policy=dict(version=2),
         execution_config=dict(executor='local_execution:command',
@@ -119,9 +118,10 @@ def stopped_candidate(tmp_path, monkeypatch, *, fault=None, action='deliver', re
                 + ('time.sleep(30)\n' if followup == 'timeout' else ''))
             later_experiment = work / 'experiments/followup'
             later_experiment.mkdir()
+            followup_timeout = 2 if followup == 'timeout' else 10
             later = e.dispatch(config, later_script, parent=result['call_id'],
                 change='Compare a later implementation with the retained baseline.',
-                command_options=dict(experiment_directory=str(later_experiment), arguments=[], timeout_seconds=1),
+                command_options=dict(experiment_directory=str(later_experiment), arguments=[], timeout_seconds=followup_timeout),
                 mechanism=dict(mechanism_ref='w001.m1', experiment_question=dict(
                     question='Can the later implementation improve the declared observation?',
                     change_criterion='Prefer it only if the completed comparable observation improves.')))
@@ -135,7 +135,7 @@ def stopped_candidate(tmp_path, monkeypatch, *, fault=None, action='deliver', re
             assert terminal['cleanup_confirmed'] is True
             if followup == 'timeout':
                 assert later['status'] == 'known_failed', json.dumps(later, indent=2)
-                assert terminal['deadline_reached'] is True and terminal['timeout_seconds'] == 1
+                assert terminal['deadline_reached'] is True and terminal['timeout_seconds'] == followup_timeout
                 assert e.local_process_error(terminal)['code'] == 'execution_time_limit'
             else:
                 assert later['status'] == 'known_success', json.dumps(later, indent=2)
@@ -146,6 +146,8 @@ def stopped_candidate(tmp_path, monkeypatch, *, fault=None, action='deliver', re
                 followup_observer(dict(config=config, result=later, call=later_call, terminal=terminal))
     finally:
         bridge._LOCAL_LAUNCH.reset(token)
+    fixture_clock = [budget.clock_stamp()]
+    monkeypatch.setattr(budget, 'clock_stamp', lambda: dict(fixture_clock[0]))
     call = e.Records(config).directory(result['call_id'])
     if posthoc:
         before={path:path.read_bytes() for path in

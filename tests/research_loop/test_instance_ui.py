@@ -1768,6 +1768,14 @@ def test_headless_browser_executes_public_progress_poll(tmp_path, monkeypatch):
     node = shutil.which('node')
     if not chrome or not node:
         pytest.skip('Optional local Chrome and Node smoke requires existing executables')
+    # Standard Codex default-resume preparation checks PATH for the launcher;
+    # supply a non-launched fixture executable so CI runners without codex pass.
+    fixture_bin = tmp_path / 'fixture-bin'
+    fixture_bin.mkdir()
+    fixture_codex = fixture_bin / 'codex'
+    fixture_codex.write_text('#!/bin/sh\nexit 1\n')
+    fixture_codex.chmod(0o700)
+    monkeypatch.setenv('PATH', str(fixture_bin) + os.pathsep + os.environ.get('PATH', ''))
     from test_research_config import declaration
     workspace = tmp_path / 'workspace'; workspace.mkdir()
     config = declaration(workspace, '''

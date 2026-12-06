@@ -251,7 +251,7 @@ def from_document(document, *, base):
     return result
 
 
-def normalize(options, *, frozen_skill_selection=None):
+def normalize(options, *, frozen_skill_selection=None, default_resume=True):
     """Apply defaults; an exact fork retains its already expanded Skill names."""
     result = copy.deepcopy(options)
     from .protocol import require_preparation_behavior
@@ -346,7 +346,7 @@ def normalize(options, *, frozen_skill_selection=None):
     if (cadence and result.get('node_budget_policy') is None
             and any(key in result and result[key] is None for key in ('max_tokens', 'max_seconds'))):
         raise ValueError('Unlimited global budgets require explicit finite all-role budget.node_targets')
-    if result.get('resume_policy') is None:
+    if default_resume and result.get('resume_policy') is None:
         defaults=backend.default_resume_policy()
         if defaults is not None:
             result['launcher']=defaults['launcher']
