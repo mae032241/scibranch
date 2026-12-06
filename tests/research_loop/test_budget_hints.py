@@ -15,7 +15,7 @@ from execution_fixtures import execution_registry  # noqa: F401  (autouse local_
 def advice(tmp_path, monkeypatch):
     def make(*, node=True, delivery=False, node_tokens=100, role='H',
             role_targets=None, thinking_target=None, max_tokens=1000, max_seconds=120,
-            fragment_policy=None, wall=False, default_search=False, review_limit=None):
+            fragment_policy=None, wall=False, default_search=False, review_limit=None, rework_policy=None):
         public=tmp_path/'public';public.mkdir();objective=public/'objective.md';objective.write_text('Bounded scientific question.')
         root=tmp_path/'instance'
         reserve=(dict(closeout_a=dict(max_observed_tokens=10,max_seconds=1),inflight_tokens=5,
@@ -31,10 +31,12 @@ def advice(tmp_path, monkeypatch):
             executable.write_text('#!/bin/sh\nexit 97\n')
             executable.chmod(0o700)
             launcher=[str(executable)]
+        review_policy=(dict(rework_enabled=True,max_resume_research=review_limit)
+            if review_limit is not None else rework_policy)
         controller.prepare(root,objective,public,launcher,max_tokens=max_tokens,max_seconds=max_seconds,max_steps=6,
             model='fixture',reasoning_effort='high',node_budget_mode='soft',
-            **(dict(research_strategy_version=3,delivery_review_policy=dict(
-                rework_enabled=True,max_resume_research=review_limit)) if review_limit is not None else {}),
+            **(dict(research_strategy_version=3,delivery_review_policy=review_policy)
+                if review_policy is not None else {}),
             **({} if default_search else dict(search_policy=None)),
             wall_deadline=(dict(boot_id=budget.clock_stamp()['boot_id'],
                 at_boottime=budget.clock_stamp()['at_boottime']+120.) if wall else None),
@@ -919,6 +921,76 @@ def test_wall_worker_shared_time_early_boundary(advice,seconds,expected):
         assert f'~{int(seconds)}s left' in text
         assert 'A' not in text and 'handoff' not in text and 'reviewer' not in text
         assert len(text.encode())<=budget_notice.MAX_NOTICE_BYTES
+
+
+@pytest.mark.parametrize('resume_used',[None,0,1],ids=['unfrozen','initial','resumed'])
+def test_wall_worker_delivery_owner_open_rework_warns_at_fifteen_percent(advice,resume_used):
+    root,job,_,limits,_,_,publish=advice(role='W',wall=True,
+        rework_policy=dict(rework_enabled=True,max_resume_research=2))
+    job['worker_delivery_owner']=True
+    if resume_used is None:
+        job.pop('delivery_review_state',None)
+    else:
+        job['delivery_review_state']=dict(version=1,lineage_known=True,
+            resume_research_used=resume_used,max_resume_research=2)
+        assert delivery_review.validate_state(job) is not None
+    seen_keys=set()
+    for seconds,key in ((30.01,None),(30.,'time-shared-early'),(29.99,'time-shared-early'),
+            (18.01,'time-shared-early'),(18.,'time-shared-risk'),(17.99,'time-shared-risk'),
+            (12.,'time-shared-risk'),(0.,'time-shared-exhausted')):
+        limits['seconds_remaining']=seconds
+        hint=publish()
+        assert hint.get('notice_keys')==key
+        if key is None:
+            assert budget_notice.hook_output(c.workspace(root,1),0) is None
+            continue
+        alert=hint['closeout_notices']['time']
+        text=alert['text']
+        assert alert['cause']=='shared'
+        assert 'A' not in text and all(word not in text.lower() for word in ('handoff','reviewer','rework'))
+        assert len(text.encode('utf-8'))<=budget_notice.MAX_NOTICE_BYTES
+        assert budget_notice.published_notices(hint)==hint['closeout_notices']
+        if key=='time-shared-risk':
+            assert text.startswith('Shared time <=15%')
+            assert text==budget_notice.worker_shared_time_near_text(seconds,worker_delivery_owner=True,percent=15)
+        elif key=='time-shared-early':
+            assert text==budget_notice.worker_shared_time_early_text(seconds)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            assert budget_notice.hook_output(c.workspace(root,1),0)['hookSpecificOutput']['additionalContext']==text
+            assert budget_notice.hook_output(c.workspace(root,1),1) is None
+        else:
+            assert budget_notice.hook_output(c.workspace(root,1),0) is None
+
+
+@pytest.mark.parametrize('enabled,maximum,resume_used,owner',[
+    (False,2,None,True),(False,2,0,True),
+    (True,2,2,True),(True,1,1,True),
+    (True,0,None,True),(True,0,0,True),
+    (True,2,0,False),
+],ids=['disabled-unfrozen','disabled-frozen','slots-used','single-slot-used',
+    'zero-unfrozen','zero-frozen','non-owner'])
+def test_wall_worker_without_open_owner_rework_keeps_ten_percent_risk(
+        advice,enabled,maximum,resume_used,owner):
+    _,job,_,limits,_,_,publish=advice(role='W',wall=True,
+        rework_policy=dict(rework_enabled=enabled,max_resume_research=maximum))
+    job['worker_delivery_owner']=owner
+    if resume_used is None:
+        job.pop('delivery_review_state',None)
+    else:
+        job['delivery_review_state']=dict(version=1,lineage_known=True,
+            resume_research_used=resume_used,max_resume_research=maximum)
+        assert delivery_review.validate_state(job) is not None
+    for seconds,key in ((18.,'time-shared-early'),(12.01,'time-shared-early'),
+            (12.,'time-shared-risk'),(11.99,'time-shared-risk'),(0.,'time-shared-exhausted')):
+        limits['seconds_remaining']=seconds
+        hint=publish()
+        assert hint['notice_keys']==key
+        text=hint['closeout_notices']['time']['text']
+        assert len(text.encode('utf-8'))<=budget_notice.MAX_NOTICE_BYTES
+        if key=='time-shared-risk':
+            assert text.startswith('Shared time <=10%')
+            assert text==budget_notice.worker_shared_time_near_text(seconds,worker_delivery_owner=owner)
 
 
 def test_wall_worker_early_notice_does_not_consume_later_shared_warnings(advice):

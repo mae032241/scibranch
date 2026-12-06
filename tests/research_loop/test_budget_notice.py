@@ -1087,6 +1087,7 @@ def test_worker_shared_time_early_text_is_bounded_and_has_no_assessor(remaining,
         'and avoid oversized runs near cutoff. Permissions hold; unknown usage != 0.')
     assert len(text.encode())<=notice.MAX_NOTICE_BYTES
     assert 'A' not in text and 'handoff' not in text and 'reviewer' not in text
+    assert notice.notice_key('time',dict(cause='shared',text=text),shared_exhausted=False)=='time-shared-early'
     if lead=='Shared time <=25% remaining.':
         assert text==notice.WORKER_SHARED_TIME_EARLY_TEXT
 
@@ -1293,23 +1294,38 @@ def test_delivery_correction_node_time_notice_is_unchanged(exhausted):
     assert len(alert['text'].encode('utf-8'))<=notice.MAX_NOTICE_BYTES
 
 
-@pytest.mark.parametrize('remaining',[0.,120.,9999.,10**100,None,float('nan')])
-def test_worker_delivery_owner_shared_time_near_omits_a_handoff_and_skips_consultations(remaining):
+@pytest.mark.parametrize('percent',[10,15])
+@pytest.mark.parametrize('remaining,countdown',[
+    (0.,0),(.99,0),(11.99,11),(104.9,104),(120.,120),(9999.,9999),
+    (99_999_999.,99_999_999),(100_000_000.,None),
+    (10**100,None),(1e308,None),(10**1000,None),
+    (None,None),(True,None),(False,None),(-1.,None),
+    (float('inf'),None),(float('-inf'),None),(float('nan'),None),('120',None)])
+def test_worker_delivery_owner_shared_time_near_omits_a_handoff_and_skips_consultations(remaining,countdown,percent):
     owner_job=dict(role='W',worker_delivery_owner=True)
     alert=notice.closeout_notice(owner_job,{},dimension='time',target_reached=False,shared_reached=False,
-        shared_risk=True,wall_deadline=True,shared_remaining=remaining)
+        shared_risk=True,wall_deadline=True,shared_remaining=remaining,shared_risk_percent=percent)
     text=alert['text']
     assert alert['cause']=='shared'
-    assert text==notice.worker_shared_time_near_text(remaining,worker_delivery_owner=True)
+    assert text==notice.worker_shared_time_near_text(remaining,worker_delivery_owner=True,percent=percent)
+    lead=(f'Shared time <={percent}% (~{countdown}s left).' if countdown is not None
+        else f'Shared time <={percent}% remaining.')
+    assert text==lead+(' Host stops at wall deadline. Stop new checks/consultations; submit retained candidate, '
+        'evidence and gaps via stage_intent=decision now. Never replay unknown calls.')
     assert len(text.encode('utf-8'))<=notice.MAX_NOTICE_BYTES
-    assert 'for A handoff' not in text
-    assert 'Skip heavy checks/consultations' in text
-    assert 'use stage_intent=decision now' in text
-    assert 'Never replay unknown calls.' in text
+    assert 'A' not in text and all(word not in text.lower() for word in ('handoff','reviewer','rework'))
+    assert notice.notice_key('time',alert,shared_exhausted=False)=='time-shared-risk'
     non_owner=notice.closeout_notice(dict(role='W'),{},dimension='time',target_reached=False,shared_reached=False,
-        shared_risk=True,wall_deadline=True,shared_remaining=remaining)
+        shared_risk=True,wall_deadline=True,shared_remaining=remaining,shared_risk_percent=percent)
     assert 'for A handoff' in non_owner['text']
     assert len(non_owner['text'].encode('utf-8'))<=notice.MAX_NOTICE_BYTES
+
+
+@pytest.mark.parametrize('percent',[None,True,False,0,-1,100,101,10.0,'15'])
+@pytest.mark.parametrize('owner',[False,True])
+def test_worker_shared_time_near_rejects_invalid_percent(percent,owner):
+    with pytest.raises(ValueError):
+        notice.worker_shared_time_near_text(worker_delivery_owner=owner,percent=percent)
 
 
 def test_worker_investment_notice_omits_a_when_review_consultation_disabled():

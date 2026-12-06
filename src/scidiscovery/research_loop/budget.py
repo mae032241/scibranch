@@ -3030,6 +3030,13 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
     ordinary=not (delivery_review.scope(job) is not None or author or final_return is not None or job.get('formal_review') or closeout
         or job.get('final_report') or job.get('final_only') or intent.get('output_repair') or intent.get('work_repair'))
     wall_worker=ordinary_w and settings.get('wall_deadline') is not None
+    rework_policy=settings.get('delivery_review_policy') or {}
+    owner_rework_open=False
+    if wall_worker and job.get('worker_delivery_owner') is True and rework_policy.get('rework_enabled') is True:
+        rework_state=delivery_review.validate_state(job)
+        owner_rework_open=(rework_state['resume_research_used']<rework_state['max_resume_research']
+            if rework_state is not None else rework_policy.get('max_resume_research',0)>0)
+    worker_time_risk_percent=15 if owner_rework_open else 10
     followup_tokens={}
     if ordinary:
         for role in ('W','A') if job['role']=='H' else ():
@@ -3083,7 +3090,7 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
     for dimension,used,target,shared_reached,shared_risk in (
             ('time',duration,targets['max_seconds'] if targets else None,budget_limits.reached(shared_seconds),
                 shared_seconds is not None and limits['max_seconds'] is not None
-                    and (shared_seconds<=.1*limits['max_seconds'] if wall_worker
+                    and (shared_seconds<=(worker_time_risk_percent/100.0)*limits['max_seconds'] if wall_worker
                          else shared_seconds<.1*limits['max_seconds'])),
             ('token',consumed,targets['max_observed_tokens'] if targets else None,budget_limits.reached(remaining),
                 (remaining is not None and limits['max_tokens'] is not None
@@ -3109,6 +3116,7 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
             target_overrun=target is not None and used is not None and target>0 and used>=2*target,
             shared_reached=shared_reached,shared_risk=shared_risk,shared_early=shared_early,
             shared_remaining=shared_seconds if dimension=='time' else None,
+            shared_risk_percent=worker_time_risk_percent if dimension=='time' else 10,
             shared_expired=dimension=='time' and budget_limits.reached(shared_seconds),
             shared_exhausted=(shared_reached if ordinary_w else
                 budget_limits.reached(remaining) or budget_limits.reached(shared_seconds)),

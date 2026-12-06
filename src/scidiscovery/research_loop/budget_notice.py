@@ -113,7 +113,8 @@ def _format_node_usage(dimension, used, target):
 def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, target_near=False,
         target_overrun=False, shared_risk=False, shared_early=False, shared_expired=False, shared_exhausted=False, followup_tokens=None,
         author=False, final_return=False, wall_deadline=False, used=None, target=None, shared_remaining=None,
-        delivery_rework_closed=False, delivery_rework_time_closed=None, delivery_resume_closed=False):
+        delivery_rework_closed=False, delivery_rework_time_closed=None, delivery_resume_closed=False,
+        shared_risk_percent=10):
     """Render only already-loaded observations; unknown usage is never zero."""
     if dimension not in {'token', 'time'}:
         raise ValueError('Unknown budget advice dimension')
@@ -231,7 +232,7 @@ def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, t
                 'Soft targets do not end research; permissions hold; unknown usage != 0.')
     elif ordinary_w and dimension == 'time' and wall_deadline and shared_risk and not shared_reached:
         text = worker_shared_time_near_text(shared_remaining,
-            worker_delivery_owner=job.get('worker_delivery_owner') is True)
+            worker_delivery_owner=job.get('worker_delivery_owner') is True, percent=shared_risk_percent)
     elif ordinary_w and dimension == 'time' and wall_deadline and shared_early and not shared_reached:
         text = worker_shared_time_early_text(shared_remaining)
     elif ordinary_w and dimension == 'token' and shared_risk and not shared_reached:
@@ -292,13 +293,15 @@ def worker_shared_time_early_text(remaining=None):
 WORKER_SHARED_TIME_EARLY_TEXT = worker_shared_time_early_text()
 
 
-def worker_shared_time_near_text(remaining=None, *, worker_delivery_owner=False):
+def worker_shared_time_near_text(remaining=None, *, worker_delivery_owner=False, percent=10):
     """Keep wall-deadline advice bounded and never round remaining time up."""
-    generic_lead = 'Shared time <=10% remaining.'
-    lead = (f'Shared time <=10% (~{int(math.floor(remaining))}s left).'
+    if type(percent) is not int or not 0 < percent < 100:
+        raise ValueError('Shared time risk percent must be an integer between 0 and 100')
+    generic_lead = f'Shared time <={percent}% remaining.'
+    lead = (f'Shared time <={percent}% (~{int(math.floor(remaining))}s left).'
         if _finite(remaining) and remaining >= 0 else generic_lead)
-    suffix = (' Host stops at wall deadline. Skip heavy checks/consultations; save candidate, evidence and gaps; '
-        'use stage_intent=decision now. Never replay unknown calls.'
+    suffix = (' Host stops at wall deadline. Stop new checks/consultations; submit retained candidate, '
+        'evidence and gaps via stage_intent=decision now. Never replay unknown calls.'
         if worker_delivery_owner else
         ' Host stops at wall deadline. Skip heavy checks; save candidate, evidence and gaps '
         'for A handoff and return scientific JSON now. Never replay unknown calls.')
