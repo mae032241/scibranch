@@ -1509,7 +1509,7 @@ def run_native(root: Path, step: int, attempt=0):
         shared_observed_tokens_remaining=budget_limits.remaining(limits['max_tokens'],budget.get('accounted_tokens',budget['observed_tokens'])))
     from . import budget_notice
     ordinary_w=budget_notice.ordinary_worker(job,intent,author=is_author,final_return=final_return is not None)
-    node_budget=(control_budget.consultation_soft_limits(job,intent['budget_slice']['limits'],
+    node_budget=(control_budget.advisory_soft_limits(job,intent['budget_slice']['limits'],
         max_seconds=limits.get('max_seconds')) if intent.get('budget_slice') else None)
     if intent.get('budget_slice') and (not ordinary_w or resume_session is None):
         status['node_budget']=node_budget

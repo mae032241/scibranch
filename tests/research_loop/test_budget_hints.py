@@ -1,9 +1,11 @@
 """Compact dynamic advice preserves original accounting, notices and author time."""
 import json
+import math
 
 import pytest
 
 from scidiscovery.research_loop import accepted_budget, budget, budget_notice, contracts as c, controller, delivery_review, execution, experiments, feedback, native, protocol
+from test_history_handoff import finish
 from test_node_budget import instance, policy, target
 from test_soft_node_budget import start_clock
 from execution_fixtures import execution_registry  # noqa: F401  (autouse local_execution registry)
@@ -13,7 +15,7 @@ from execution_fixtures import execution_registry  # noqa: F401  (autouse local_
 def advice(tmp_path, monkeypatch):
     def make(*, node=True, delivery=False, node_tokens=100, role='H',
             role_targets=None, thinking_target=None, max_tokens=1000, max_seconds=120,
-            fragment_policy=None, wall=False, default_search=False):
+            fragment_policy=None, wall=False, default_search=False, review_limit=None):
         public=tmp_path/'public';public.mkdir();objective=public/'objective.md';objective.write_text('Bounded scientific question.')
         root=tmp_path/'instance'
         reserve=(dict(closeout_a=dict(max_observed_tokens=10,max_seconds=1),inflight_tokens=5,
@@ -31,6 +33,8 @@ def advice(tmp_path, monkeypatch):
             launcher=[str(executable)]
         controller.prepare(root,objective,public,launcher,max_tokens=max_tokens,max_seconds=max_seconds,max_steps=6,
             model='fixture',reasoning_effort='high',node_budget_mode='soft',
+            **(dict(research_strategy_version=3,delivery_review_policy=dict(
+                rework_enabled=True,max_resume_research=review_limit)) if review_limit is not None else {}),
             **({} if default_search else dict(search_policy=None)),
             wall_deadline=(dict(boot_id=budget.clock_stamp()['boot_id'],
                 at_boottime=budget.clock_stamp()['at_boottime']+120.) if wall else None),
@@ -38,10 +42,17 @@ def advice(tmp_path, monkeypatch):
             role_budget_policy=dict(version=1,min_w_share=.65,max_thinking_share=.35,
                 thinking_node_target_tokens=thinking_target) if thinking_target is not None else None,
             worker_fragment_policy=fragment_policy,**fragment_options)
-        job=c.build_job(root,1,role,[]);start_clock(root,'advisory fixture')
+        if review_limit is None:
+            job=c.build_job(root,1,role,[])
+            start_clock(root,'advisory fixture')
+        else:
+            start_clock(root,'advisory fixture')
+            finish(root,1,'W',[],stage_intent='decision')
+            job=c.build_job(root,2,role,[1],evidence_return=delivery_review.make('delivery_review',1,0))
+        step=job['step']
         anchor=budget.accept_node(root,job)
-        intent=dict(task_ref=c.record_ref(root/'jobs/001.json'),**(dict(budget_slice=anchor) if anchor else {}))
-        accepted_budget.accept_native(root,1,execution.origin(root,1),intent)
+        intent=dict(task_ref=c.record_ref(root/'jobs'/f'{step:03d}.json'),**(dict(budget_slice=anchor) if anchor else {}))
+        accepted_budget.accept_native(root,step,execution.origin(root,step),intent)
         limits=budget.snapshot(root)
         if anchor:limits['advance_seconds']=anchor['advance_seconds']+5
         limits['seconds_remaining']=100. if max_seconds is not None else None
@@ -977,6 +988,74 @@ def test_consultation_soft_limits_is_a_pure_advisory_projection(role,purpose,tar
     assert budget.consultation_soft_limits(job, dict(max_seconds=None), max_seconds=3600.) == dict(max_seconds=None)
 
 
+@pytest.mark.parametrize('total,target,expected', [
+    (120.,1200.,120.),
+    (3600.,1200.,288.),
+    (10800.,1200.,600.),
+    (None,1200.,600.),
+    (3600.,120.,120.),
+    (3600.,288.,288.),
+])
+def test_delivery_review_soft_limits_preserve_original_targets_and_job(total,target,expected):
+    job = dict(role='A', step=2, evidence_return=delivery_review.make('delivery_review',1,0))
+    targets = dict(max_seconds=target, max_observed_tokens=1000)
+    original_job = json.dumps(job,sort_keys=True)
+    projected = budget.delivery_review_soft_limits(job,targets,max_seconds=total)
+    assert projected == dict(max_seconds=expected,max_observed_tokens=1000)
+    assert targets == dict(max_seconds=target,max_observed_tokens=1000)
+    assert (projected is targets) == (target == expected)
+    assert json.dumps(job,sort_keys=True) == original_job
+
+
+@pytest.mark.parametrize('job', [
+    dict(role='H'),
+    dict(role='W'),
+    dict(role='A'),
+    dict(role='E'),
+    dict(role='A',purpose='delivery_review'),
+    dict(role='A',purpose='worker_consultation'),
+    dict(role='A',formal_review=True),
+    dict(role='A',final_only=True),
+    dict(role='W',step=2,evidence_return=delivery_review.make('delivery_correction',1,1)),
+])
+def test_delivery_review_soft_limits_require_the_exact_delivery_review_scope(job):
+    targets = dict(max_seconds=1200.,max_observed_tokens=1000)
+    assert budget.delivery_review_soft_limits(job,targets,max_seconds=3600.) is targets
+
+
+@pytest.mark.parametrize('targets', [None, {}, dict(max_seconds=None)])
+def test_delivery_review_soft_limits_do_not_invent_a_finite_target(targets):
+    job = dict(role='A',step=2,evidence_return=delivery_review.make('delivery_review',1,0))
+    assert budget.delivery_review_soft_limits(job,targets,max_seconds=3600.) is targets
+
+
+@pytest.mark.parametrize('role,total,target,expected', [
+    ('H',120.,1200.,60.),
+    ('A',3600.,1200.,216.),
+    ('H',10800.,1200.,300.),
+    ('A',None,1200.,300.),
+    ('A',3600.,120.,120.),
+])
+def test_advisory_soft_limits_preserve_consultation_targets(role,total,target,expected):
+    job = dict(role=role,purpose='worker_consultation')
+    targets = dict(max_seconds=target,max_observed_tokens=1000)
+    assert budget.advisory_soft_limits(job,targets,max_seconds=total) == dict(
+        max_seconds=expected,max_observed_tokens=1000)
+    assert targets == dict(max_seconds=target,max_observed_tokens=1000)
+
+
+def test_advisory_soft_limits_apply_delivery_review_without_changing_consultation_helper():
+    job = dict(role='A',step=2,evidence_return=delivery_review.make('delivery_review',1,0))
+    targets = dict(max_seconds=1200.,max_observed_tokens=1000)
+    assert budget.consultation_soft_limits(job,targets,max_seconds=3600.) is targets
+    assert budget.advisory_soft_limits(job,targets,max_seconds=3600.) == dict(
+        max_seconds=288.,max_observed_tokens=1000)
+    assert targets == dict(max_seconds=1200.,max_observed_tokens=1000)
+    assert budget.advisory_soft_limits(job,None,max_seconds=3600.) is None
+    unlimited = dict(max_seconds=None,max_observed_tokens=1000)
+    assert budget.advisory_soft_limits(job,unlimited,max_seconds=3600.) is unlimited
+
+
 @pytest.mark.process_e2e
 @pytest.mark.parametrize('role', ['H', 'A'])
 def test_consultation_native_startup_matches_runtime_soft_target_without_changing_anchor(tmp_path,role):
@@ -1006,6 +1085,36 @@ def test_consultation_native_startup_matches_runtime_soft_target_without_changin
     hint = c.read(work/'work/prelaunch-budget-hint.json')
     intent = c.read(execution.origin(root,2)/'native-intent.json')
     assert status['node_budget']['max_seconds'] == 216.0
+    assert hint['node_soft_target']['target_seconds'] == status['node_budget']['max_seconds']
+    assert intent['budget_slice']['limits']['max_seconds'] == 900
+    assert budget.node_limits(root,job)['max_seconds'] == 900
+
+
+@pytest.mark.process_e2e
+def test_delivery_review_native_startup_matches_runtime_soft_target_without_changing_anchor(tmp_path):
+    root = instance(tmp_path, limits=policy(seconds=900), max_seconds=3600)
+    launcher = tmp_path/'native.py'
+    code = launcher.read_text().replace('args=sys.argv[1:];sys.stdin.read()',
+        'args=sys.argv[1:];prompt=sys.stdin.read()')
+    code = code.replace("task=json.loads((work/'science-task.json').read_text())",
+        "(work/'work/prompt.txt').write_text(prompt)\n"
+        "hint=json.loads((work/'work/budget-status.json').read_text())\n"
+        "(work/'work/prelaunch-budget-hint.json').write_text(json.dumps(hint))\n"
+        "task=json.loads((work/'science-task.json').read_text())")
+    launcher.write_text(code)
+    c.build_job(root,1,'W',[])
+    start_clock(root,'delivery review startup fixture')
+    native.execute_native(root,1)
+    job = c.build_job(root,2,'A',[1],evidence_return=delivery_review.make('delivery_review',1,0))
+    native.execute_native(root,2)
+    assert delivery_review.scope(job) == 'delivery_review'
+    work = c.workspace(root,2)
+    prompt = (work/'work/prompt.txt').read_text()
+    payloads = [json.JSONDecoder().raw_decode(line)[0] for line in prompt.splitlines() if line.startswith('{')]
+    status = next(value for value in payloads if 'shared_observed_tokens_remaining' in value)
+    hint = c.read(work/'work/prelaunch-budget-hint.json')
+    intent = c.read(execution.origin(root,2)/'native-intent.json')
+    assert status['node_budget']['max_seconds'] == 288.0
     assert hint['node_soft_target']['target_seconds'] == status['node_budget']['max_seconds']
     assert intent['budget_slice']['limits']['max_seconds'] == 900
     assert budget.node_limits(root,job)['max_seconds'] == 900
@@ -1061,6 +1170,78 @@ def test_delivery_review_time_warning_escalates_to_stop_probe_countdown(advice,t
             assert (c.workspace(root,2)/'work'/('.budget-notice-'+key)).is_file()
         assert budget_notice.hook_output(c.workspace(root,2),1) is None
     assert delivered=={key for _,key in [*stages,(0.,'time-shared-exhausted')]}
+
+
+@pytest.mark.parametrize('review_limit,remaining,early_key,action',[
+    (2,9000.,None,'Return via resume_research/continue_w'),
+    (2,750.,'time-shared-early','Return via continue_w'),
+    (0,9000.,None,'from originals via deliver or finish'),
+],ids=['open','resume-closed','limit-closed'])
+def test_delivery_review_projected_node_target_fires_after_shared_window_advice(
+        advice,review_limit,remaining,early_key,action):
+    targets={role:dict(max_seconds=1200.,max_observed_tokens=100) for role in 'HWAE'}
+    root,job,intent,limits,_,_,publish=advice(role='A',role_targets=targets,
+        max_seconds=10800.,review_limit=review_limit)
+    limits['seconds_remaining']=remaining
+    work=c.workspace(root,2)
+    frozen_files={path:path.read_bytes() for path in (root/'jobs/002.json',work/'science-task.json')}
+    frozen_intent=json.dumps(intent,sort_keys=True)
+    anchor=intent['budget_slice']
+    assert budget.node_limits(root,job)==anchor['limits']==targets['A']
+
+    early=publish()
+    assert early.get('notice_keys')==early_key
+    if early_key:
+        assert budget_notice.hook_output(work,0)['hookSpecificOutput']['additionalContext']==early['closeout_notices']['time']['text']
+
+    for duration,state in ((480.,'near'),(600.,'reached')):
+        # Round the sum up by one float step so cancellation preserves the threshold.
+        limits['advance_seconds']=math.nextafter(anchor['advance_seconds']+duration,math.inf)
+        hint=publish()
+        assert hint['target_state']==state
+        assert hint['node_soft_target']['target_seconds']==600.
+        assert hint['node_soft_target']['active_seconds']==pytest.approx(duration)
+        if state=='near':
+            assert hint.get('notice_keys')==early_key
+            assert budget_notice.hook_output(work,0) is None
+            assert not (work/'work/.budget-notice-time-node').exists()
+        else:
+            assert hint['notice_keys']=='time-node'
+            alert=hint['closeout_notices']['time']
+            assert alert['cause']=='node'
+            assert alert['text'].startswith('Time soft target (600s/600s). A: stop routine probes; decide now')
+            assert action in alert['text']
+            assert budget_notice.hook_output(work,0)['hookSpecificOutput']['additionalContext']==alert['text']
+            assert budget_notice.hook_output(work,1) is None
+
+    assert all(path.read_bytes()==original for path,original in frozen_files.items())
+    assert json.dumps(intent,sort_keys=True)==frozen_intent
+    assert budget.node_limits(root,job)==anchor['limits']==targets['A']
+
+
+def test_delivery_review_node_notice_respects_frozen_window_after_live_budget_extension(advice):
+    targets={role:dict(max_seconds=1200.,max_observed_tokens=100) for role in 'HWAE'}
+    root,job,intent,limits,_,_,publish=advice(role='A',role_targets=targets,max_seconds=3600.,review_limit=2)
+    # Freeze the review with 300s remaining (continue_w open, resume_research closed),
+    # then simulate a live budget extension to 900s during the attempt.
+    job['delivery_review_state']['window']['seconds_remaining']=300.
+    assert delivery_review.rework_reason(job) is None
+    assert delivery_review.rework_reason(job,action='resume_research')=='delivery_review_rework_window'
+    limits['seconds_remaining']=900.
+    limits['advance_seconds']=math.nextafter(intent['budget_slice']['advance_seconds']+288.,math.inf)
+    hint=publish()
+    assert hint['notice_keys']=='time-node'
+    text=hint['closeout_notices']['time']['text']
+    assert 'Return via continue_w' in text and 'No resume_research.' in text
+    assert 'resume_research/' not in text
+    # Also verify a fully closed frozen window stays closed after a live budget extension.
+    job['delivery_review_state']['window']['seconds_remaining']=100.
+    assert delivery_review.rework_reason(job)=='delivery_review_rework_window'
+    hint_closed=publish()
+    assert hint_closed['notice_keys']=='time-node'
+    closed_text=hint_closed['closeout_notices']['time']['text']
+    assert 'from originals via deliver or finish. No rework; permissions hold.' in closed_text
+    assert 'continue_w' not in closed_text and 'resume_research' not in closed_text
 
 
 def test_delivery_review_shared_risk_receipts_preserve_each_rework_transition(tmp_path):

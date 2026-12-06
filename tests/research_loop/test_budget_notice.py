@@ -1177,9 +1177,10 @@ def test_legacy_rework_closed_hint_retains_key_and_delivery(tmp_path):
 
 @pytest.mark.parametrize('remaining',[120.,119.99,None,True,-1.,float('nan'),1e308])
 @pytest.mark.parametrize('closed,resume_closed',[(True,True),(False,True),(False,False)])
-def test_delivery_review_low_time_stops_probes_with_bounded_countdown(remaining,closed,resume_closed):
+@pytest.mark.parametrize('target_reached',[False,True])
+def test_delivery_review_low_time_stops_probes_with_bounded_countdown(remaining,closed,resume_closed,target_reached):
     alert=notice.closeout_notice(dict(role='A',evidence_return=dict(kind='delivery_review',corrections_used=0)),
-        {},dimension='time',target_reached=False,shared_reached=False,shared_risk=True,
+        {},dimension='time',target_reached=target_reached,shared_reached=False,shared_risk=True,
         shared_remaining=remaining,delivery_rework_closed=closed,delivery_resume_closed=resume_closed)
     text=alert['text']
     assert alert['cause']=='shared' and 'Stop new probes' in text
@@ -1197,3 +1198,96 @@ def test_delivery_review_low_time_stops_probes_with_bounded_countdown(remaining,
         assert 'one bounded continue_w JSON now' in text and 'No resume_research' in text
     else:
         assert 'deliver/finish or bounded return JSON now' in text
+
+
+@pytest.mark.parametrize('corrections_used',[0,1])
+@pytest.mark.parametrize('used',[480.,599.6])
+def test_delivery_review_near_node_time_target_is_silent(corrections_used,used):
+    job=dict(role='A',evidence_return=dict(kind='delivery_review',corrections_used=corrections_used))
+    assert notice.closeout_notice(job,{},dimension='time',shared_reached=False,
+        target_reached=False,target_near=True,used=used,target=600.) is None
+
+
+@pytest.mark.parametrize('corrections_used,gates,expected',[
+    (0,{},'. Return via resume_research/continue_w for a material gap; else deliver/finish. Permissions hold.'),
+    (1,{},'. Return via resume_research for a material gap; else deliver/finish. Permissions hold.'),
+    (0,dict(delivery_resume_closed=True),
+        '. Return via continue_w for a material gap; else deliver/finish. No resume_research.'),
+    (1,dict(delivery_resume_closed=True),' from originals via deliver or finish. No rework; permissions hold.'),
+    (0,dict(delivery_rework_closed=True,delivery_rework_time_closed=False,delivery_resume_closed=True),
+        ' from originals via deliver or finish. No rework; permissions hold.'),
+    (0,dict(delivery_rework_time_closed=True),' from originals via deliver or finish. No rework; permissions hold.'),
+])
+@pytest.mark.parametrize('early,overrun',[(False,False),(True,True)])
+@pytest.mark.parametrize('used,target',[
+    (600.,600.),(10**10,10**9),(10**11,10**10),(10**100,600.),
+    (None,None),(float('nan'),600.),(True,600.)])
+def test_delivery_review_node_time_target_prompts_neutral_decision(
+        corrections_used,gates,expected,early,overrun,used,target):
+    job=dict(role='A',evidence_return=dict(kind='delivery_review',corrections_used=corrections_used))
+    original=copy.deepcopy(job)
+    alert=notice.closeout_notice(job,{},dimension='time',shared_reached=False,
+        target_reached=True,target_near=True,target_overrun=overrun,shared_early=early,
+        used=used,target=target,**gates)
+    text=alert['text']
+    assert alert['cause']=='node' and notice.notice_key('time',alert)=='time-node'
+    assert len(text.encode('utf-8'))<=notice.MAX_NOTICE_BYTES
+    usage=notice._format_node_usage('time',used,target)
+    if used==10**10:
+        assert usage=='10000000000s/1000000000s' and len(usage)==24
+    prefix=f'Time soft target ({usage}).' if usage else 'Time soft target.'
+    assert text==prefix+' A: stop routine probes; decide now'+expected
+    assert job==original
+
+
+@pytest.mark.parametrize('corrections_used',[0,1])
+@pytest.mark.parametrize('dimension,options,prefix,key',[
+    ('time',dict(shared_risk=True),
+        'Time budget risk. Stop new probes; return deliver/finish or bounded return JSON now.',
+        'time-shared-risk'),
+    ('time',dict(shared_reached=True),
+        'Time budget risk. A: conclude from originals','time-rework-closed'),
+    ('time',dict(shared_expired=True),
+        'Time budget risk. A: conclude from originals','time-rework-closed'),
+    ('time',dict(shared_exhausted=True),
+        'Time budget risk. A: conclude from originals','time-rework-closed'),
+    ('token',{},None,'token-node')])
+def test_delivery_review_node_time_advice_preserves_other_branches(
+        corrections_used,dimension,options,prefix,key):
+    alert=notice.closeout_notice(dict(role='A',evidence_return=dict(
+        kind='delivery_review',corrections_used=corrections_used)),{},dimension=dimension,
+        target_reached=True,**{'shared_reached':False,**options})
+    text=alert['text']
+    assert 'stop routine probes' not in text and 'Time soft target' not in text
+    assert len(text.encode('utf-8'))<=notice.MAX_NOTICE_BYTES
+    if prefix is not None:
+        assert text.startswith(prefix)
+    if key is not None:
+        assert notice.notice_key(dimension,alert)==key
+    if dimension=='token':
+        assert 'A: deliver, reject all with finish' in text
+        assert ('continue_w' in text)==(corrections_used==0)
+    else:
+        assert alert['cause']=='shared'
+
+
+def test_delivery_review_pre_target_resume_closed_keeps_shared_early_key():
+    alert=notice.closeout_notice(dict(role='A',evidence_return=dict(
+        kind='delivery_review',corrections_used=0)),{},dimension='time',
+        target_reached=False,target_near=True,shared_reached=False,delivery_resume_closed=True)
+    assert alert['cause']=='shared' and notice.notice_key('time',alert)=='time-shared-early'
+    assert 'continue_w for one bounded check' in alert['text']
+    assert 'resume_research window closed' in alert['text']
+    assert 'stop routine probes' not in alert['text']
+    assert len(alert['text'].encode('utf-8'))<=notice.MAX_NOTICE_BYTES
+
+
+@pytest.mark.parametrize('exhausted',[False,True])
+def test_delivery_correction_node_time_notice_is_unchanged(exhausted):
+    alert=notice.closeout_notice(dict(role='W',evidence_return=dict(
+        kind='delivery_correction',corrections_used=1)),{},dimension='time',
+        target_reached=True,shared_reached=exhausted)
+    assert alert['text'].startswith('Time budget risk. W: return retained correction/gaps' if exhausted
+        else 'Time budget risk. W: save the exact correction/gaps')
+    assert alert['cause']==('shared' if exhausted else 'node')
+    assert len(alert['text'].encode('utf-8'))<=notice.MAX_NOTICE_BYTES

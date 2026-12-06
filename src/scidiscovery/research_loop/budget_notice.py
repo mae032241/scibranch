@@ -124,8 +124,12 @@ def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, t
         # Shared reminders do not reserve suggested follow-up work.
         shared_risk = shared_risk and (dimension == 'token' or wall_deadline)
         followup_tokens = None
+    review_time = (job.get('role') == 'A' and dimension == 'time'
+        and (job.get('evidence_return') or {}).get('kind') == 'delivery_review')
+    # Approaching a review target alone does not call for a decision.
+    near_trigger = target_near and (not review_time or shared_expired or shared_exhausted)
     # Global exhaustion changes ordinary A's advice, not this dimension's trigger.
-    if not (target_reached or target_near or shared_reached or shared_risk or shared_early
+    if not (target_reached or near_trigger or shared_reached or shared_risk or shared_early
             or dimension=='time' and (time_rework_closed or delivery_resume_closed and not delivery_rework_closed)):
         return None
     cause = 'shared' if shared_reached or shared_risk or ordinary_w and (shared_early or shared_expired or shared_exhausted) else 'node'
@@ -180,6 +184,20 @@ def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, t
             cause='shared'
             text=(risk+' A: conclude from originals; exact deliver or reject all with finish. '
                 'No correction/new W/E/extra FINAL; permissions hold; unknown usage != 0.')
+        elif review_time and target_reached:
+            cause = 'node'
+            usage = _format_node_usage('time', used, target)
+            prefix = f'Time soft target ({usage}).' if usage else 'Time soft target.'
+            lead = prefix + ' A: stop routine probes; decide now'
+            corrections_used = binding.get('corrections_used')
+            if delivery_rework_closed or time_rework_closed or (delivery_resume_closed and corrections_used != 0):
+                text = lead + ' from originals via deliver or finish. No rework; permissions hold.'
+            elif delivery_resume_closed:
+                text = (lead + '. Return via continue_w for a material gap; else deliver/finish. '
+                    'No resume_research.')
+            else:
+                actions = 'resume_research' if corrections_used == 1 else 'resume_research/continue_w'
+                text = lead + '. Return via ' + actions + ' for a material gap; else deliver/finish. Permissions hold.'
         elif delivery_rework_closed or delivery_rework_time_closed:
             cause='shared'
             text=('Rework window closed. A: finish independent probes and compare eligible candidates '

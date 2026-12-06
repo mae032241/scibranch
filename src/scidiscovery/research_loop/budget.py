@@ -16,6 +16,9 @@ from . import accepted_budget, budget_limits, contracts, history, originals, del
 CONSULTATION_SOFT_MAX_SECONDS = 300.0
 CONSULTATION_SOFT_MIN_SECONDS = 60.0
 CONSULTATION_SOFT_FRACTION = 0.06
+DELIVERY_REVIEW_SOFT_MAX_SECONDS = 600.0
+DELIVERY_REVIEW_SOFT_MIN_SECONDS = 180.0
+DELIVERY_REVIEW_SOFT_FRACTION = 0.08
 
 
 def consultation_soft_limits(job, targets, *, max_seconds=None):
@@ -28,6 +31,26 @@ def consultation_soft_limits(job, targets, *, max_seconds=None):
         if targets['max_seconds'] > cap:
             return dict(targets, max_seconds=cap)
     return targets
+
+
+def delivery_review_soft_limits(job, targets, *, max_seconds=None):
+    """Project an advisory review time target without mutating original anchors."""
+    if (delivery_review.scope(job) == 'delivery_review'
+            and targets is not None and targets.get('max_seconds') is not None):
+        if max_seconds is not None and type(max_seconds) in (int, float) and 0 < max_seconds < float('inf'):
+            cap = min(max_seconds, DELIVERY_REVIEW_SOFT_MAX_SECONDS,
+                max(DELIVERY_REVIEW_SOFT_MIN_SECONDS, DELIVERY_REVIEW_SOFT_FRACTION * max_seconds))
+        else:
+            cap = DELIVERY_REVIEW_SOFT_MAX_SECONDS
+        if targets['max_seconds'] > cap:
+            return dict(targets, max_seconds=cap)
+    return targets
+
+
+def advisory_soft_limits(job, targets, *, max_seconds=None):
+    """Project consultation and delivery review advice from original targets."""
+    targets = consultation_soft_limits(job, targets, max_seconds=max_seconds)
+    return delivery_review_soft_limits(job, targets, max_seconds=max_seconds)
 
 
 def supervision_fraction(*,initial_tokens,initial_seconds,observed_tokens,active_seconds):
@@ -3073,10 +3096,13 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
         shared_early=(dimension=='time' and wall_worker and shared_seconds is not None
             and limits['max_seconds'] is not None and shared_seconds<=.25*limits['max_seconds']
             and not shared_risk and not shared_reached)
-        rework_refusal=(delivery_review.rework_reason(job,seconds_remaining=shared_seconds)
-            if delivery_review.scope(job)=='delivery_review' else None)
-        resume_refusal=(delivery_review.rework_reason(job,seconds_remaining=shared_seconds,action='resume_research')
-            if delivery_review.scope(job)=='delivery_review' else None)
+        if delivery_review.scope(job)=='delivery_review':
+            rework_refusal=(delivery_review.rework_reason(job)
+                or delivery_review.rework_reason(job,seconds_remaining=shared_seconds))
+            resume_refusal=(delivery_review.rework_reason(job,action='resume_research')
+                or delivery_review.rework_reason(job,seconds_remaining=shared_seconds,action='resume_research'))
+        else:
+            rework_refusal=resume_refusal=None
         notice=budget_notice.closeout_notice(job,intent,dimension=dimension,
             target_reached=target is not None and used is not None and used>=target,
             target_near=target is not None and used is not None and used>=.8*target,
@@ -3216,7 +3242,7 @@ def publish_review(root,job,intent,limits,meter,*,facts,observed,context_observa
         author=author_closeout.author_intent(intent)
         anchor=intent.get('budget_slice')
         targets=anchor['limits'] if anchor is not None else node_limits(root,job,settings=settings)
-        targets=consultation_soft_limits(job,targets,max_seconds=limits.get('max_seconds'))
+        targets=advisory_soft_limits(job,targets,max_seconds=limits.get('max_seconds'))
         duration=None
         if targets is not None:duration=_advice_duration(intent,limits)
         elif job['role']=='W' and job.get('search'):
