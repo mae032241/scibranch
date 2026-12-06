@@ -382,7 +382,7 @@ class SessionUsage(BasicObservation):
                 started = value.get('pending_started_at')
                 if type(started) not in (int, float) or not 0 < started <= time.monotonic():
                     raise ValueError('Native metadata delivery clock changed')
-                if time.monotonic() - started >= 5:
+                if time.monotonic() - started >= budget_notice.METADATA_HOOK_TIMEOUT_SECONDS:
                     self.delivery_fault = 'native_metadata_delivery_timeout'
                     self.window_fault = self.window_fault or 'context_observation_unavailable'
             if thread is not None:

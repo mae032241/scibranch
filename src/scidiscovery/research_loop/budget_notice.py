@@ -67,6 +67,7 @@ _LEGACY_WORKER_NODE_OVERRUN_SUFFIX = (
     ' >=2x node soft target. Wrap up once current objective or review request is met, '
     'or hand off to a fresh W; no forced stop. Permissions hold; unknown usage != 0.')
 HELPER = '.scid-budget-notice.py'
+METADATA_HOOK_TIMEOUT_SECONDS = 30
 EMPTY_CONFIG = '.scid-budget-notice-empty-config.toml'
 METADATA = '.native-metadata-'
 UNAVAILABLE_REASONS = {'not_preflighted', 'unsupported_backend', 'undeclared_native_permissions',
@@ -612,7 +613,9 @@ def _publish_metadata(path, value):
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         with os.fdopen(fd, 'w') as stream:
             json.dump(value, stream, separators=(',', ':'))
-            stream.flush(); os.fsync(stream.fileno())
+            # Ephemeral same-host IPC relies on atomic os.replace in the page cache;
+            # physical disk fsync must not block hook callbacks under concurrent host I/O.
+            stream.flush()
         os.replace(temporary, path)
     finally:
         try: temporary.unlink()
@@ -812,7 +815,7 @@ def definition(work, attempt, *, python=None):
         'if [ ! -f "$scid_budget_receipt" ] || [ -L "$scid_budget_receipt" ]; then scid_budget_consumed=0; fi; '
         'done; if [ "$scid_budget_consumed" = 1 ]; then exit 0; fi; fi; fi; exec ' + command)
     def handler(argv, *, additional_context=False):
-        hook = dict(type='command', command=argv, timeout=5, **{'async': False})
+        hook = dict(type='command', command=argv, timeout=METADATA_HOOK_TIMEOUT_SECONDS, **{'async': False})
         # Metadata-only events cannot emit context; Codex warns even for zero.
         if additional_context:
             hook['additionalContextLimit'] = 0

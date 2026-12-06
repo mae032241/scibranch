@@ -359,10 +359,11 @@ def test_warning_alone_qualifies_exact_hooks_but_duplicate_does_not(tmp_path):
 def test_metadata_only_hooks_omit_context_limit_and_qualify_native_null(tmp_path):
     declared=notice.definition(tmp_path,0)
     assert declared['PostToolUse'][0]['hooks'][0]['additionalContextLimit']==0
+    assert declared['PostToolUse'][0]['hooks'][0]['timeout']==notice.METADATA_HOOK_TIMEOUT_SECONDS
     for name in ('PostModelRequest','PostCompact'):
         handler=declared[name][0]['hooks'][0]
         assert 'additionalContextLimit' not in handler
-        assert handler['async'] is False and handler['timeout']==5
+        assert handler['async'] is False and handler['timeout']==notice.METADATA_HOOK_TIMEOUT_SECONDS
     candidate=hook_metadata(tmp_path,declared=declared)
     assert {hook['eventName']:hook['additionalContextLimit'] for hook in candidate['data'][0]['hooks']}==dict(
         postToolUse=0,postModelRequest=None,postCompact=None)
@@ -372,6 +373,31 @@ def test_metadata_only_hooks_omit_context_limit_and_qualify_native_null(tmp_path
         next(hook for hook in altered['data'][0]['hooks'] if hook['eventName']==event)['additionalContextLimit']=0
         with pytest.raises(ValueError,match='definition did not qualify'):
             notice.validate_hook_trust(hook_metadata(tmp_path),altered,declared,tmp_path)
+
+
+def test_publish_metadata_atomically_replaces_without_fsync(tmp_path,monkeypatch):
+    path=tmp_path/'metadata.json'
+    previous=dict(version=1,acknowledged=0)
+    value=dict(version=1,acknowledged=1)
+    path.write_text(json.dumps(previous))
+    replace=notice.os.replace
+    replacements=[]
+
+    def fail_fsync(fd):
+        pytest.fail('Ephemeral metadata publication must not call fsync')
+
+    def checked_replace(temporary,destination):
+        assert destination==path and temporary!=path and temporary.parent==path.parent
+        assert notice.read_metadata(path)==previous
+        assert notice.read_metadata(temporary)==value
+        replacements.append(temporary)
+        replace(temporary,destination)
+
+    monkeypatch.setattr(notice.os,'fsync',fail_fsync)
+    monkeypatch.setattr(notice.os,'replace',checked_replace)
+    notice._publish_metadata(path,value)
+    assert notice.read_metadata(path)==value
+    assert len(replacements)==1 and not replacements[0].exists()
 
 
 def test_native_warning_for_old_metadata_context_declaration_remains_unqualified(tmp_path):

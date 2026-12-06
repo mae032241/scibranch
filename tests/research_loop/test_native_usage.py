@@ -332,6 +332,11 @@ def test_timed_out_actual_hook_invocation_cannot_reuse_old_live_coverage(tmp_pat
         process.wait(timeout=2)
         started = budget_notice.read_metadata(receipt)['pending_started_at']
         monkeypatch.setattr(native_usage.time, 'monotonic', lambda: started + 6)
+        awaiting = reader.poll()
+        assert awaiting['context_windows']['coverage'] == 'awaiting'
+        assert awaiting['metadata_delivery']['fault'] is None
+        monkeypatch.setattr(native_usage.time, 'monotonic',
+            lambda: started + budget_notice.METADATA_HOOK_TIMEOUT_SECONDS + 1)
         timed_out = reader.poll()
         assert timed_out['context_windows']['coverage'] == 'unknown'
         assert timed_out['metadata_delivery']['fault'] == 'native_metadata_delivery_timeout'
