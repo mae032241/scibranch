@@ -187,7 +187,7 @@ def confirm_no_held_recovery(root, *, goal_id, step, expected_attempt):
 
 def _confirm_no_replacement_originals(root, goal_id, step, attempt, unknown):
     """Produce exact original facts only while the cleanup writer is fenced."""
-    from . import accepted_budget, continuation, execution
+    from . import accepted_budget, continuation, execution, native_recovery
     task_ref=contracts.record_ref(root/'jobs'/f'{step:03d}.json')
     directory=root/'host-control/operations'
     if directory.resolve()!=directory or directory.exists() and not directory.is_dir():return unknown
@@ -217,13 +217,46 @@ def _confirm_no_replacement_originals(root, goal_id, step, attempt, unknown):
             or accepted['intent'].get('task_ref') != task_ref
             or contracts.read(contracts.regular(record/'native-intent.json')) != accepted['intent']):return unknown
     outcome=contracts.read(contracts.regular(record/'native-outcome.json'))
-    facts=continuation._prelaunch_original_facts(root,step,record,attempt=attempt)
-    continuation._require_never_started(outcome,facts)
-    if not runtime.bound_group_stopped(facts['receipt'],facts['binding']):return unknown
-    watchdog=record/'watchdog-process.json'
-    if watchdog.exists() or watchdog.is_symlink():
-        if not runtime.bound_group_stopped(contracts.read(contracts.regular(watchdog)),facts['binding']):
+    if native_recovery.never_started(outcome):
+        facts=continuation._prelaunch_original_facts(root,step,record,attempt=attempt)
+        continuation._require_never_started(outcome,facts)
+        if not runtime.bound_group_stopped(facts['receipt'],facts['binding']):return unknown
+        watchdog=record/'watchdog-process.json'
+        if watchdog.exists() or watchdog.is_symlink():
+            if not runtime.bound_group_stopped(contracts.read(contracts.regular(watchdog)),facts['binding']):
+                return unknown
+    elif outcome.get('native_started') is True:
+        if (outcome.get('cleanup') != 'observed_group_cleaned'
+                or outcome.get('terminal_observed') is not False
+                or not (type(outcome.get('returncode')) is int and outcome['returncode'] != 0
+                    or isinstance(outcome.get('stop_reason'),str) and bool(outcome['stop_reason']))):
             return unknown
+        binding=task_ref if attempt==0 else contracts.record_ref(record/'native-intent.json')
+        execution_processes=outcome.get('execution_processes')
+        if (not isinstance(execution_processes,dict)
+                or not {'runner-process.json','native-process.json'} <= set(execution_processes)
+                or not set(execution_processes) <= {'runner-process.json','native-process.json',
+                    'watchdog-process.json','bridge-process.json'}):return unknown
+        required_names={'runner-process.json','native-process.json'} | set(execution_processes)
+        for name in ('watchdog-process.json','bridge-process.json'):
+            if (record/name).exists() or (record/name).is_symlink():
+                required_names.add(name)
+        seen_identities=set()
+        for name in sorted(required_names):
+            receipt=contracts.read(contracts.regular(record/name))
+            if (not isinstance(receipt,dict)
+                    or execution_processes.get(name) != contracts.record_ref(record/name)
+                    or receipt.get('task_ref') != binding
+                    or not isinstance(receipt.get('boot_id'),str) or not receipt['boot_id']
+                    or any(type(receipt.get(key)) is not int or receipt[key] <= 0
+                        for key in ('pid','start_ticks','pgid','sid','ppid'))
+                    or not runtime.bound_group_stopped(receipt,binding)):
+                return unknown
+            identity=(receipt['boot_id'],receipt['pid'],receipt['start_ticks'])
+            if identity in seen_identities:return unknown
+            seen_identities.add(identity)
+    else:
+        return unknown
     return dict(unknown,status='held_recovery_stopped',cleanup_confirmed=True,no_replacement=True)
 
 

@@ -582,11 +582,13 @@ def test_pi_new_context_rotates_private_session_store_without_changing_auth_home
         native_home=str(fresh),context_reason='automatic_session_unavailable',automatic_recovery={},
         science_resume=continuation.new_context_brief(None))
     facts=dict(saved=saved,original=source,settings=settings,source_session=None,
-        accepted_anchor=anchor,saved_checkpoint=None)
+        accepted_anchor=anchor,saved_checkpoint=None,
+        source_outcome=dict(native_failure=native_recovery.classify(
+            dict(type='turn.failed',code='invalid_api_key'))))
     with pytest.raises(ValueError,match='explicit original scope'):
-        continuation.validate_reentry(root,dict(step=1),dict(intent,native_home_mode='retained',
+        continuation.validate_reentry_from_facts(root,dict(step=1),dict(intent,native_home_mode='retained',
             native_home=str(old)),old,**facts)
-    continuation.validate_reentry(root,dict(step=1),intent,old,**facts)
+    continuation.validate_reentry_from_facts(root,dict(step=1),intent,old,**facts)
     with pytest.raises(ValueError,match='fresh exact private session'):
         backend.bind_attempt(old,work)
     fresh.mkdir()
@@ -1524,3 +1526,486 @@ def test_repair_projection_consumes_owner_settings_without_private_fallback(
     stopped=dict(native_started=True,terminal_observed=False,cleanup='observed_group_cleaned',
         stop_reason='native_failure_event')
     assert continuation._native_failure_scope(dict(role='H'),dict(budget_slice={}),stopped)
+
+
+def retain_context_failure(root, record, code, *, unknown=False, missing_diagnostic=False):
+    """Publish an abnormal native exit with exact, absent process identities."""
+    from scidiscovery.research_loop.native_usage import stream_binding
+    job=c.read(root/'jobs/001.json')
+    intent=c.read(record/'native-intent.json')
+    binding=execution.identity(root,1,intent.get('attempt',0))
+    for offset,name in enumerate(('runner-process.json','native-process.json')):
+        pid=1_999_990_000+intent.get('attempt',0)*10+offset
+        c.write(record/name,dict(task_ref=binding,boot_id=budget.clock_stamp()['boot_id'],
+            pid=pid,start_ticks=1,pgid=pid,sid=pid,ppid=1))
+    event=dict(type='error',error=dict(code=code))
+    (record/'native.jsonl').write_text(json.dumps(event)+'\n')
+    diagnostic=(dict(phase='event_stream' if unknown else 'turn_completion',
+        code=code if code=='native_turn_stalled' else 'native_execution_stopped',
+        original_call_state='unknown' if unknown else 'terminal',thread_bound=True,turn_bound=True)
+        if code in {'native_turn_stalled','native_session_payload_invalid'} and not missing_diagnostic else None)
+    value=dict(native_started=True,returncode=1,terminal_observed=False,native_activity_observed=True,
+        stop_reason='native_failure_event',cleanup='observed_group_cleaned',thread_id='original-thread',
+        native_failure=native_recovery.classify(event),technical_diagnostic=diagnostic,
+        execution_processes={name:c.record_ref(record/name) for name in ('runner-process.json','native-process.json')},
+        native_stream=stream_binding(record/'native.jsonl'),metering=dict(coverage='unknown'),
+        usage=dict(unknown_steps=[1]),budget_slice=dict(budget.node_report(root,job,intent,
+            dict(input_tokens=0,cached_input_tokens=0,output_tokens=0)),usage_observed=False))
+    c.write(record/'native-outcome.json',value)
+    accepted_budget.accept_terminal(root,1,record,meter=None,unknown=True)
+    return value
+
+
+def context_failure_instance(tmp_path,monkeypatch,code,*,unknown=False,missing_diagnostic=False):
+    """Retain one accepted failure for independent recovery validation."""
+    public=tmp_path/'public';public.mkdir()
+    objective=public/'objective.md';objective.write_text('Continue the same bounded scientific task.')
+    launcher=tmp_path/'fake-codex';launcher.write_text('#!/bin/sh\nexit 0\n');launcher.chmod(0o700)
+    backend=mechanical_recovery_backend(monkeypatch)
+    policy=dict(max_attempts=1,protocol='codex_exec_resume',usage_scope='turn',output_repair=True,
+        automatic_recovery=native_recovery.policy(dict(max_attempts=8,initial_backoff_seconds=0)))
+    root=tmp_path/'instance'
+    controller.prepare(root,objective,public,[str(launcher)],max_tokens=500,max_seconds=120,max_steps=4,
+        model='fixture-no-model',reasoning_effort='high',search_policy=None,native_backend=backend,
+        native_options=dict(workspace='workspace-write',network=False,web='disabled',subagents=False),
+        resume_policy=policy,node_budget_mode='soft',
+        node_budget_policy={role:dict(max_observed_tokens=200,max_seconds=30) for role in 'HWAE'})
+    c.write(root/'host-started.json',budget.clock_stamp())
+    budget.transition(root,'advance','context reset fixture')
+    job=c.build_job(root,1,'H',[]);settings=c.settings(root,job)
+    record=execution.origin(root,1)
+    c.write(record/'science-result.schema.json',c.result_schema('H',settings['handoff_protocol'],**c.response_options(job)))
+    original=dict(step=1,task_ref=c.record_ref(root/'jobs/001.json'),
+        operator_interrupt_version=native.OPERATOR_INTERRUPT_VERSION,**profiles.binding(settings,job),
+        budget_slice=budget.accept_node(root,job))
+    accepted_budget.accept_native(root,1,record,original)
+    retain_context_failure(root,record,code,unknown=unknown,missing_diagnostic=missing_diagnostic)
+    return root,job,record,original,settings
+
+
+@pytest.mark.parametrize('code,unknown,reason',[
+    ('native_turn_stalled',False,'automatic_turn_stalled'),
+    ('native_turn_stalled',True,'automatic_turn_stalled'),
+    ('native_session_payload_invalid',False,'automatic_context_poisoned')])
+@pytest.mark.parametrize('check_current_session',[True,False])
+def test_context_failure_resets_available_session_once_and_validates_reentry_and_automatic(
+        tmp_path,monkeypatch,code,unknown,reason,check_current_session):
+    root,job,record,original,settings=context_failure_instance(tmp_path,monkeypatch,code,unknown=unknown)
+    probes=[]
+    def available(*args):
+        probes.append(args)
+        return dict(thread_id='original-thread')
+    monkeypatch.setattr(continuation,'_automatic_session',available)
+    launched=[]
+    monkeypatch.setattr(runtime,'start',lambda *args:launched.append(args))
+    decision=continuation.automatic_decision(root,1)
+    if unknown:
+        assert decision['action']=='stop' and decision['reason']=='automatic_recovery_original_call_unknown'
+        assert launched==[] and not (record/'continuations/001').exists()
+        return
+    assert probes and decision['action']=='retry' and decision['new_context']==reason
+    assert decision['startup_retry'] is False
+    assert decision['reason']==('native_turn_stalled' if code=='native_turn_stalled' else 'native_context_poisoned')
+    before={name:(record/name).read_bytes() for name in ('native-intent.json','native-outcome.json','native.jsonl')}
+    intent=continuation.automatic_start(root,1,decision)
+    assert launched==[(root,1,1)]
+    assert intent['context_reason']==reason and intent['context_mode']=='new_context'
+    assert intent['explicit_recovery'] is True and intent['recovery_new_context'] is True
+    assert intent['automatic_recovery']['action']=='retry' and intent.get('session') is None
+    assert native_recovery.counters([original,intent])==dict(continues=0,retries=1,wait_seconds=0.)
+    continuation.validate_reentry(root,job,intent,record,
+        saved=c.read(record/'interruption.json'),original=original,settings=settings,
+        source_session=None,accepted_anchor=intent['budget_slice'],
+        saved_checkpoint=continuation.stopped_checkpoint(record))
+    def validate(candidate,prior_record=record,prior_intents=None):
+        continuation.validate_automatic(root,1,candidate,prior_record=prior_record,
+            prior_intents=[original] if prior_intents is None else prior_intents,
+            accepted_intent=None if check_current_session else candidate,
+            check_current_session=check_current_session)
+    validate(intent)
+    for changes in (dict(context_reason='automatic_session_unavailable'),
+            dict(recovery_new_context=False),dict(context_mode='same_session'),
+            dict(continuation_kind='automatic_recovery'),dict(session={'thread_id':'forged-thread'}),
+            dict(native_home=str(tmp_path/'forged-home')),dict(science_resume={'status':'forged'})):
+        with pytest.raises(ValueError):
+            validate(dict(intent,**changes))
+    assert all((record/name).read_bytes()==raw for name,raw in before.items())
+    successor=record/'continuations/001'
+    # Both failure kinds share the single reset allowance, including a cross-kind repeat.
+    repeated=('native_session_payload_invalid' if code=='native_turn_stalled' else 'native_turn_stalled')
+    retain_context_failure(root,successor,repeated)
+    stopped=continuation.automatic_decision(root,1)
+    assert stopped['action']=='stop' and stopped['reason']=='automatic_recovery_context_reset_limit'
+    second=dict(intent,attempt=2,
+        context_reason=('automatic_context_poisoned' if repeated=='native_session_payload_invalid'
+            else 'automatic_turn_stalled'),
+        automatic_recovery=dict(action='retry',reason=('native_context_poisoned'
+            if repeated=='native_session_payload_invalid' else 'native_turn_stalled'),
+            startup_retry=False,source_attempt=1,counters=native_recovery.counters([original,intent]),
+            wait_seconds=0.))
+    with pytest.raises(ValueError,match='original bounded failure'):
+        validate(second,prior_record=successor,prior_intents=[original,intent])
+    assert not (record/'continuations/002').exists()
+
+
+@pytest.mark.parametrize('first',['automatic_turn_stalled','automatic_context_poisoned'])
+@pytest.mark.parametrize('code',['native_turn_stalled','native_session_payload_invalid'])
+def test_context_reset_repeat_stops_for_either_failure_kind(tmp_path,monkeypatch,first,code):
+    root,record=arbiter_instance(tmp_path,monkeypatch)
+    c.write(record/'native-intent.json',dict(budget_slice={},context_reason=first,
+        automatic_recovery=dict(action='retry',wait_seconds=0.)))
+    value=c.native_outcome(record)
+    value.update(native_failure=native_recovery.classify(dict(type='error',error=dict(code=code))),
+        technical_diagnostic=dict(phase='turn_completion',code='native_execution_stopped',
+            original_call_state='terminal',thread_bound=True,turn_bound=True))
+    c.write(record/'native-outcome.json',value)
+    selected=continuation.automatic_decision(root,1)
+    assert selected['action']=='stop' and selected['reason']=='automatic_recovery_context_reset_limit'
+
+
+@pytest.mark.parametrize('code,category,reason',[
+    ('native_turn_stalled','incomplete','automatic_turn_stalled'),
+    ('native_session_payload_invalid','permanent','automatic_context_poisoned')])
+def test_context_reset_obeys_shared_retry_and_wait_limits(code,category,reason):
+    failure=dict(terminal_observed=False,native_failure=native_recovery.classify(dict(type='error',code=code)),
+        technical_diagnostic=dict(phase='turn_completion',code='native_execution_stopped',
+            original_call_state='terminal',thread_bound=True,turn_bound=True))
+    assert failure['native_failure']['category']==category
+    assert failure['native_failure']['codes']==[code]
+    assert native_recovery.context_reset_reason(failure)==reason
+    used=dict(continues=0,retries=0,wait_seconds=0.)
+    def decide(limits,**kwargs):
+        return native_recovery.decision(failure,native_recovery.policy(limits),used,
+            session_available=True,**kwargs)
+    assert decide({},new_context_available=False)['reason']=='automatic_recovery_context_reset_unavailable'
+    assert decide({},new_context_available=True,context_reset_used=True)['reason']=='automatic_recovery_context_reset_limit'
+    assert decide(dict(max_attempts=0),new_context_available=True)['reason']=='automatic_recovery_attempt_limit'
+    assert decide(dict(max_retries=0),new_context_available=True)['reason']=='automatic_recovery_retry_limit'
+    used['wait_seconds']=1.
+    assert decide(dict(initial_backoff_seconds=0,max_backoff_seconds=0,max_wait_seconds=0),
+        new_context_available=True)['reason']=='automatic_recovery_wait_limit'
+    failure['native_failure']['codes'].append('usage_limit_exceeded')
+    assert decide({},new_context_available=True)['reason']=='provider_quota_exhausted'
+
+
+@pytest.mark.parametrize('code',['native_turn_stalled','native_session_payload_invalid'])
+@pytest.mark.parametrize('state',[None,'not_submitted'])
+def test_context_reset_requires_positive_terminal_proof_for_source_and_decisions(
+        tmp_path,monkeypatch,code,state):
+    root,_,record,_,_=context_failure_instance(tmp_path,monkeypatch,code,missing_diagnostic=state is None)
+    value=c.native_outcome(record)
+    if state is not None:
+        value['technical_diagnostic']=dict(phase='event_stream',code='native_execution_stopped',
+            original_call_state=state,thread_bound=True,turn_bound=True)
+        c.write(record/'native-outcome.json',value)
+    assert not native_recovery.recoverable_source(value)
+    used=dict(continues=0,retries=0,wait_seconds=1.)
+    # Missing terminal proof wins over availability, repeated resets and limits.
+    selected=native_recovery.decision(value,
+        native_recovery.policy(dict(max_attempts=0,max_retries=0,
+            initial_backoff_seconds=0,max_backoff_seconds=0,max_wait_seconds=0)),used,
+        session_available=True,new_context_available=False,context_reset_used=True)
+    assert selected['action']=='stop' and selected['reason']=='automatic_recovery_original_call_unknown'
+    monkeypatch.setattr(continuation,'_automatic_session',lambda *args:dict(thread_id='original-thread'))
+    selected=continuation.automatic_decision(root,1)
+    assert selected['action']=='stop' and selected['reason']=='automatic_recovery_original_call_unknown'
+    assert not (record/'continuations/001').exists()
+
+
+def test_unknown_call_stall_stops_and_terminal_stall_resets_once():
+    used=dict(continues=0,retries=0,wait_seconds=0.)
+    limits=native_recovery.policy({})
+    diagnostic=dict(phase='event_stream',code='native_turn_stalled',original_call_state='unknown',
+        thread_bound=True,turn_bound=True)
+    value=dict(terminal_observed=False,cleanup='observed_group_cleaned',stop_reason='native_failure_event',
+        technical_diagnostic=diagnostic,native_failure=None)
+    assert native_recovery.context_reset_reason(value)=='automatic_turn_stalled'
+    selected=native_recovery.decision(value,limits,used,session_available=True,new_context_available=True)
+    assert selected['action']=='stop' and selected['reason']=='automatic_recovery_original_call_unknown'
+    value['native_failure']=native_recovery.classify(dict(type='error',code='native_turn_stalled'))
+    assert not native_recovery.recoverable_source(value)
+    selected=native_recovery.decision(value,limits,used,session_available=True,new_context_available=True)
+    assert selected['action']=='stop' and selected['reason']=='automatic_recovery_original_call_unknown'
+    value['technical_diagnostic']=dict(diagnostic,phase='turn_completion',original_call_state='terminal')
+    assert native_recovery.recoverable_source(value)
+    selected=native_recovery.decision(value,limits,used,session_available=True,new_context_available=True)
+    assert selected['action']=='retry' and selected['new_context']=='automatic_turn_stalled'
+    selected=native_recovery.decision(value,limits,dict(used,retries=1),session_available=True,
+        new_context_available=True,context_reset_used=True)
+    assert selected['action']=='stop' and selected['reason']=='automatic_recovery_context_reset_limit'
+    value['cleanup']='cleanup_unknown'
+    assert not native_recovery.recoverable_source(value)
+    value['technical_diagnostic']=dict(diagnostic,code='native_terminal_unreported')
+    selected=native_recovery.decision(value,limits,used,session_available=True,new_context_available=True)
+    assert selected['action']=='stop' and selected['reason']=='automatic_recovery_original_call_unknown'
+
+
+@pytest.mark.parametrize('check_current_session',[True,False])
+def test_format_fallback_rejects_unknown_original_call_live_and_historically(
+        tmp_path,monkeypatch,check_current_session):
+    root,job,record,original,settings=context_failure_instance(tmp_path,monkeypatch,'invalid_json_schema')
+    value=c.native_outcome(record)
+    value.update(native_format_rejected=True,native_schema_transport='native_flag',
+        native_activity_observed=False)
+    c.write(record/'native-outcome.json',value)
+    session=dict(thread_id='original-thread')
+    monkeypatch.setattr(continuation,'_automatic_session',lambda *args:session)
+    decision=continuation.automatic_decision(root,1)
+    assert decision['action']=='retry' and decision['format_fallback'] is True
+    request={key:decision[key] for key in ('action','reason','source_attempt','counters','startup_retry')}
+    request.update(format_fallback=True,wait_seconds=0.)
+    intent=dict(attempt=1,session=session,automatic_recovery=request)
+    continuation.validate_automatic(root,1,intent,prior_record=record,prior_intents=[original],
+        settings=settings,job=job)
+
+    value['technical_diagnostic']=dict(phase='event_stream',code='native_turn_stalled',
+        original_call_state='unknown',thread_bound=True,turn_bound=True)
+    c.write(record/'native-outcome.json',value)
+    assert continuation.format_source(root,1,record)['format_rejected'] is True
+    monkeypatch.setattr(continuation,'_automatic_session',
+        lambda *args:pytest.fail('Unknown original call probed a replacement session'))
+    selected=continuation.automatic_decision(root,1)
+    assert selected['action']=='stop' and selected['reason']=='automatic_recovery_original_call_unknown'
+    with pytest.raises(ValueError,match='Automatic recovery differs from its original bounded failure'):
+        continuation.validate_automatic(root,1,intent,prior_record=record,prior_intents=[original],
+            settings=settings,job=job,accepted_intent=None if check_current_session else intent,
+            check_current_session=check_current_session)
+
+
+@pytest.mark.parametrize('validation',['wrapper','owner_facts','historical_facts'])
+@pytest.mark.parametrize('code',['native_turn_stalled','native_session_payload_invalid'])
+@pytest.mark.parametrize('defect',['reason_mismatch','unknown_call','missing_outcome',
+    'missing_outcome_session_unavailable_label',
+    'missing_diagnostic','not_submitted','session_unavailable_label'])
+def test_reentry_rejects_forged_or_unknown_context_reset_source(
+        tmp_path,monkeypatch,validation,code,defect):
+    root,job,record,original,settings=context_failure_instance(tmp_path,monkeypatch,code)
+    monkeypatch.setattr(continuation,'_automatic_session',lambda *args:dict(thread_id='original-thread'))
+    monkeypatch.setattr(runtime,'start',lambda *args:None)
+    intent=continuation.automatic_start(root,1,continuation.automatic_decision(root,1))
+    args=dict(saved=c.read(record/'interruption.json'),original=original,settings=settings,
+        source_session=None,accepted_anchor=intent['budget_slice'],
+        saved_checkpoint=continuation.stopped_checkpoint(record))
+    value=c.native_outcome(record)
+    validator=continuation.validate_reentry if validation=='wrapper' else continuation.validate_reentry_from_facts
+    if validation=='owner_facts':
+        args.update(source_outcome=value,prior_paths=[record])
+    elif validation=='historical_facts':
+        args.update(accepted_intent=intent,prior_intents=[original])
+    validator(root,job,intent,record,**args)
+    automatic_args=dict(prior_record=record,prior_intents=[original],settings=settings,job=job,
+        accepted_intent=intent if validation=='historical_facts' else None,
+        check_current_session=validation!='historical_facts')
+    continuation.validate_automatic(root,1,intent,**automatic_args)
+    if defect in {'reason_mismatch','session_unavailable_label'}:
+        other=('automatic_session_unavailable' if defect=='session_unavailable_label' else
+            'automatic_context_poisoned' if intent['context_reason']=='automatic_turn_stalled'
+            else 'automatic_turn_stalled')
+        intent=dict(intent,context_reason=other)
+        if validation=='historical_facts':args['accepted_intent']=intent
+    elif defect in {'unknown_call','missing_diagnostic','not_submitted'}:
+        # Preserve the reset reason so only the lack of terminal proof refuses it.
+        value['technical_diagnostic']=(None if defect=='missing_diagnostic' else
+            dict(phase='event_stream',code='native_terminal_unreported',
+                original_call_state='not_submitted' if defect=='not_submitted' else 'unknown',
+                thread_bound=True,turn_bound=True))
+        assert native_recovery.context_reset_reason(value)==intent['context_reason']
+        c.write(record/'native-outcome.json',value)
+        with pytest.raises(ValueError,match='Automatic recovery source is not an eligible unfinished task'):
+            continuation.validate_automatic(root,1,intent,**automatic_args)
+    else:
+        (record/'native-outcome.json').unlink()
+        if validation=='owner_facts':args['source_outcome']=None
+        if defect=='missing_outcome_session_unavailable_label':
+            intent=dict(intent,context_reason='automatic_session_unavailable')
+            if validation=='historical_facts':args['accepted_intent']=intent
+    with pytest.raises(ValueError,match='Automatic new-context reentry changed its original scope'):
+        validator(root,job,intent,record,**args)
+
+
+@pytest.mark.parametrize('validation',['wrapper','owner_facts','historical_facts'])
+@pytest.mark.parametrize('first_code',['native_turn_stalled','native_session_payload_invalid'])
+@pytest.mark.parametrize('next_code',['native_turn_stalled','native_session_payload_invalid'])
+def test_reentry_rejects_second_context_reset_from_retained_history(
+        tmp_path,monkeypatch,validation,first_code,next_code):
+    root,job,record,original,settings=context_failure_instance(tmp_path,monkeypatch,first_code)
+    monkeypatch.setattr(continuation,'_automatic_session',lambda *args:dict(thread_id='original-thread'))
+    monkeypatch.setattr(runtime,'start',lambda *args:None)
+    intent=continuation.automatic_start(root,1,continuation.automatic_decision(root,1))
+    successor=record/'continuations/001'
+    value=retain_context_failure(root,successor,next_code)
+    saved=c.read(record/'interruption.json')
+    anchor=dict(intent['budget_slice'],advance_seconds=saved['advance_seconds'],
+        previous_tokens=saved['budget_slice']['observed_tokens'],
+        previous_seconds=saved['budget_slice']['advance_seconds'])
+    second=dict(intent,attempt=2,context_reason=native_recovery.context_reset_reason(value),
+        interruption=dict(path=str(successor/'interruption.json')),budget_slice=anchor,
+        native_home=str(root/'native-homes/001/context-002'),
+        automatic_recovery=dict(action='retry',reason=('native_turn_stalled'
+            if next_code=='native_turn_stalled' else 'native_context_poisoned'),
+            source_attempt=1,counters=native_recovery.counters([original,intent]),
+            startup_retry=False,wait_seconds=0.))
+    args=dict(saved=saved,original=intent,settings=settings,source_session=None,
+        accepted_anchor=anchor,saved_checkpoint=continuation.stopped_checkpoint(successor))
+    validator=continuation.validate_reentry if validation=='wrapper' else continuation.validate_reentry_from_facts
+    if validation=='owner_facts':
+        args.update(source_outcome=value,prior_paths=[record,successor])
+    elif validation=='historical_facts':
+        args.update(accepted_intent=second,prior_intents=[original,intent])
+    with pytest.raises(ValueError,match='Automatic new-context reentry changed its original scope'):
+        validator(root,job,second,successor,**args)
+
+
+@pytest.mark.parametrize('code',['native_turn_stalled','native_session_payload_invalid'])
+@pytest.mark.parametrize('state',[None,'not_submitted','terminal'])
+@pytest.mark.parametrize('prior_reset',[False,True])
+def test_format_fallback_cannot_bypass_reset_proof_or_single_reset_cap(
+        tmp_path,monkeypatch,code,state,prior_reset):
+    root,job,record,original,settings=context_failure_instance(tmp_path,monkeypatch,code)
+    session=dict(thread_id='original-thread')
+    monkeypatch.setattr(continuation,'_automatic_session',lambda *args:session)
+    monkeypatch.setattr(runtime,'start',lambda *args:None)
+    history=[original]
+    if prior_reset:
+        first=continuation.automatic_start(root,1,continuation.automatic_decision(root,1))
+        history.append(first)
+        record=record/'continuations/001'
+        retain_context_failure(root,record,code)
+    value=c.native_outcome(record)
+    value.update(native_format_rejected=True,native_schema_transport='native_flag',
+        native_activity_observed=False)
+    value['technical_diagnostic']=(None if state is None else dict(phase='turn_completion',
+        code='native_execution_stopped',original_call_state=state,thread_bound=True,turn_bound=True))
+    c.write(record/'native-outcome.json',value)
+    assert continuation.format_source(root,1,record)['format_rejected'] is True
+    selected=continuation.automatic_decision(root,1)
+    if state!='terminal':
+        assert selected['action']=='stop' and selected['reason']=='automatic_recovery_original_call_unknown'
+    elif prior_reset:
+        assert selected['action']=='stop' and selected['reason']=='automatic_recovery_context_reset_limit'
+    else:
+        assert selected['action']=='retry'
+        assert selected['new_context']==native_recovery.context_reset_reason(value)
+        assert not selected.get('format_fallback')
+    forged=dict(attempt=len(history),session=session,automatic_recovery=dict(action='retry',
+        reason='native_format_unsupported',format_fallback=True,startup_retry=False,
+        source_attempt=len(history)-1,counters=native_recovery.counters(history),wait_seconds=0.))
+    for live in (True,False):
+        with pytest.raises(ValueError,match='Automatic recovery differs from its original bounded failure'):
+            continuation.validate_automatic(root,1,forged,prior_record=record,prior_intents=history,
+                settings=settings,job=job,check_current_session=live,
+                accepted_intent=None if live else forged)
+
+
+def test_live_automatic_validation_probes_session_before_accepting_new_context(tmp_path,monkeypatch):
+    root,job,record,original,settings=context_failure_instance(tmp_path,monkeypatch,'invalid_api_key')
+    unavailable_session(monkeypatch)
+    monkeypatch.setattr(runtime,'start',lambda *args:None)
+    forged=continuation.automatic_start(root,1,continuation.automatic_decision(root,1))
+    assert forged['context_reason']=='automatic_session_unavailable' and 'session' not in forged
+    probes=[]
+    def available(*args):
+        probes.append(args)
+        return dict(thread_id='original-thread')
+    monkeypatch.setattr(continuation,'_automatic_session',available)
+    with pytest.raises(ValueError,match='Automatic recovery changed its original session'):
+        continuation.validate_automatic(root,1,forged,prior_record=record,prior_intents=[original],
+            settings=settings,job=job,check_current_session=True)
+    assert probes
+    # The exact accepted historical admission keeps its original availability facts.
+    monkeypatch.setattr(continuation,'_automatic_session',
+        lambda *args:pytest.fail('Historical new-context admission probed a mutable session'))
+    continuation.validate_automatic(root,1,forged,prior_record=record,prior_intents=[original],
+        settings=settings,job=job,check_current_session=False,accepted_intent=forged)
+
+
+def test_owner_interruption_rejects_unknown_call_even_for_stall(tmp_path):
+    value=dict(technical_diagnostic=dict(phase='event_stream',code='native_turn_stalled',
+        original_call_state='unknown',thread_bound=True,turn_bound=True),
+        native_failure=native_recovery.classify(dict(type='error',code='native_turn_stalled')))
+    with pytest.raises(continuation.ResumeUnavailable,match='unexpected_recovery_original_call_unknown'):
+        continuation._owner_interruption_proof(tmp_path,{},value,budget.clock_stamp())
+
+
+@pytest.mark.parametrize('code',['native_turn_stalled','native_session_payload_invalid'])
+@pytest.mark.parametrize('state',[None,'not_submitted'])
+def test_owner_interruption_requires_terminal_diagnostic_for_context_reset(tmp_path,code,state):
+    value=dict(cleanup='observed_group_cleaned',stop_reason='native_failure_event',
+        native_failure=native_recovery.classify(dict(type='error',code=code)),
+        technical_diagnostic=(None if state is None else dict(phase='event_stream',
+            code='native_execution_stopped',original_call_state=state,thread_bound=True,turn_bound=True)))
+    with pytest.raises(continuation.ResumeUnavailable,match='unexpected_recovery_original_call_unknown'):
+        continuation._owner_interruption_proof(tmp_path,{},value,budget.clock_stamp())
+
+
+@pytest.mark.parametrize('chain_defect',['empty','short','wrong_prior'])
+def test_reentry_rejects_context_reset_history_slice_mismatch(tmp_path,monkeypatch,chain_defect):
+    root,job,record,original,settings=context_failure_instance(tmp_path,monkeypatch,'native_turn_stalled')
+    monkeypatch.setattr(continuation,'_automatic_session',lambda *args:dict(thread_id='original-thread'))
+    monkeypatch.setattr(runtime,'start',lambda *args:None)
+    intent=continuation.automatic_start(root,1,continuation.automatic_decision(root,1))
+    value=c.native_outcome(record)
+    saved=c.read(record/'interruption.json')
+    prior=tmp_path/'noncanonical-prior'
+    candidate=dict(intent,attempt=2,interruption=dict(path=str(prior/'interruption.json')),
+        native_home=str(root/'native-homes/001/context-002'))
+    chain=([] if chain_defect=='empty' else [record] if chain_defect=='short'
+        else [record,record/'continuations/001'])
+    calls=[]
+    monkeypatch.setattr(execution,'records',lambda *args:calls.append(args) or chain)
+    with pytest.raises(ValueError,match='Automatic new-context reentry changed its original scope'):
+        continuation.validate_reentry_from_facts(root,job,candidate,prior,saved=saved,original=original,
+            settings=settings,source_session=None,accepted_anchor=candidate['budget_slice'],
+            source_outcome=value,final_boundary=(False,False))
+    assert calls==[(root,1)]
+
+
+def test_live_work_recovery_validation_probes_unavailable_current_session(tmp_path,monkeypatch):
+    record=execution.origin(tmp_path,1)
+    original=dict(budget_slice={})
+    session=dict(thread_id='original-thread')
+    repair=dict(source_attempt=0,code='worker_delivery_incomplete')
+    settings=dict(resume_policy=dict(automatic_recovery=native_recovery.policy({})))
+    intent=dict(attempt=1,session=session,work_repair=repair,automatic_recovery=dict(
+        action='continue',reason='worker_delivery_incomplete',startup_retry=False,source_attempt=0,
+        counters=dict(continues=0,retries=0,wait_seconds=0.),wait_seconds=0.))
+    monkeypatch.setattr(continuation,'automatic_source',lambda *args:dict(terminal_observed=True))
+    monkeypatch.setattr(continuation,'_accepted_repair_request',lambda *args:repair)
+    probes=[]
+    def unavailable(*args):
+        probes.append(args)
+        raise continuation.ResumeUnavailable('worker_resume_metadata_unavailable')
+    monkeypatch.setattr(continuation,'_automatic_session',unavailable)
+    with pytest.raises(ValueError,match='Automatic recovery differs from its original bounded failure'):
+        continuation.validate_automatic(tmp_path,1,intent,prior_record=record,prior_intents=[original],
+            settings=settings,job=dict(step=1,role='W'),final_boundary=(False,False))
+    assert len(probes)==1 and probes[0][2]==record
+    # Historical acceptance retains the availability granted at admission.
+    monkeypatch.setattr(continuation,'_accepted_automatic_session',lambda *args,**kwargs:session)
+    monkeypatch.setattr(backends,'selected',lambda *args,**kwargs:None)
+    continuation.validate_automatic(tmp_path,1,intent,prior_record=record,prior_intents=[original],
+        settings=settings,job=dict(step=1,role='W'),final_boundary=(False,False),
+        accepted_intent=intent,check_current_session=False)
+    assert len(probes)==1
+
+
+def test_combined_format_failure_retains_context_poisoning_code():
+    schema=native_recovery.classify(dict(type='error',code='invalid_json_schema'))
+    poisoned=native_recovery.classify(dict(type='error',code='native_session_payload_invalid'))
+    combined=native_recovery.combine([schema,poisoned,poisoned])
+    assert combined['category']=='permanent'
+    assert combined['codes']==['invalid_json_schema','native_session_payload_invalid']
+    assert native_recovery.context_reset_reason(dict(native_failure=combined))=='automatic_context_poisoned'
+
+
+def test_diagnostic_only_terminal_stall_is_recoverable_without_weakening_stop_gates():
+    diagnostic=dict(phase='turn_completion',code='native_turn_stalled',original_call_state='terminal',
+        thread_bound=True,turn_bound=True)
+    value=dict(native_failure=None,terminal_observed=False,cleanup='observed_group_cleaned',
+        stop_reason='native_failure_event',technical_diagnostic=diagnostic)
+    assert native_recovery.recoverable_source(value)
+    for changes in (dict(technical_diagnostic=None),dict(terminal_observed=True),
+            dict(cleanup='cleanup_unknown'),dict(stop_reason='operator_interrupt'),
+            *(dict(technical_diagnostic=dict(diagnostic,original_call_state=state))
+                for state in ('unknown','not_submitted'))):
+        assert not native_recovery.recoverable_source(dict(value,**changes))

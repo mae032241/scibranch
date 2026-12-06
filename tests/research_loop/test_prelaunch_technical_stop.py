@@ -693,3 +693,91 @@ def test_no_replacement_confirmation_requires_fenced_originals(tmp_path,monkeypa
     assert result['cleanup_confirmed'] is (situation=='none')
     assert result['no_replacement'] is (situation=='none')
     assert pauses==([] if situation=='busy' else [root])
+
+
+@pytest.mark.parametrize('attempt',[0,1])
+@pytest.mark.parametrize('situation',['clean','running','missing','uncleaned','replacement',
+    'receipt_changed','unbound','watchdog_running','bridge_running','unknown_started',
+    'watchdog_missing','bridge_missing','watchdog_untracked','bridge_untracked',
+    'watchdog_changed','bridge_changed','unknown_failure','unknown_terminal',
+    'unknown_failure_and_terminal','boolean_returncode','empty_stop','nonstring_stop',
+    'duplicate_identity'])
+def test_native_failure_no_replacement_confirmation_requires_stopped_bound_originals(
+        tmp_path,monkeypatch,attempt,situation):
+    from scidiscovery.research_loop import control_operations
+    root,job,record=prelaunch_instance(tmp_path)
+    if attempt:
+        monkeypatch.setattr(runtime,'start',lambda instance,step,number=0:
+            retain_stop(instance,execution.record(instance,step,number),
+                c.read(execution.record(instance,step,number)/'native-intent.json')))
+        monkeypatch.setattr(native,'wait_native',lambda *args,**kwargs:{})
+        continuation.start(root,1,expected_attempt=0)
+        record=execution.record(root,1,attempt)
+    binding=(c.record_ref(root/'jobs/001.json') if attempt==0
+        else c.record_ref(record/'native-intent.json'))
+    for offset,name in enumerate(('runner-process.json','native-process.json',
+            'watchdog-process.json','bridge-process.json')):
+        pid=2_000_000_000+offset
+        c.write(record/name,dict(task_ref=binding,boot_id=budget.clock_stamp()['boot_id'],
+            pid=pid,start_ticks=1,pgid=pid,sid=pid,ppid=1))
+    value=c.native_outcome(record)
+    value.update(native_started=True,returncode=1,terminal_observed=False,
+        cleanup='observed_group_cleaned',stop_reason='native_failure_event',
+        native_failure=native_recovery.classify(dict(type='error',code='native_turn_stalled')),
+        execution_processes={name:c.record_ref(record/name)
+            for name in ('runner-process.json','native-process.json',
+                'watchdog-process.json','bridge-process.json')})
+    if situation=='missing':(record/'native-process.json').unlink()
+    elif situation in {'watchdog_untracked','bridge_untracked'}:
+        name=situation.removesuffix('_untracked')+'-process.json'
+        other='bridge-process.json' if name=='watchdog-process.json' else 'watchdog-process.json'
+        value['execution_processes'].pop(name)
+        value['execution_processes'].pop(other)
+        (record/other).unlink()
+    elif situation in {'watchdog_changed','bridge_changed'}:
+        name=situation.removesuffix('_changed')+'-process.json'
+        value['execution_processes'][name]={}
+    elif situation in {'watchdog_missing','bridge_missing'}:
+        name=situation.removesuffix('_missing')+'-process.json'
+        value['execution_processes'][name]=c.record_ref(record/name)
+        (record/name).unlink()
+    elif situation=='uncleaned':value['cleanup']='cleanup_unknown'
+    elif situation=='unknown_started':value['native_started']=None
+    elif situation in {'unknown_failure','unknown_failure_and_terminal'}:
+        value.update(returncode=None,stop_reason=None)
+        if situation=='unknown_failure_and_terminal':value['terminal_observed']=None
+    elif situation=='unknown_terminal':value['terminal_observed']=None
+    elif situation=='boolean_returncode':value.update(returncode=True,stop_reason=None)
+    elif situation=='empty_stop':value.update(returncode=None,stop_reason='')
+    elif situation=='nonstring_stop':value.update(returncode=None,stop_reason=1)
+    elif situation=='duplicate_identity':
+        # Rebind the file reference too, so duplicate process identity is the veto.
+        c.write(record/'native-process.json',c.read(record/'runner-process.json'))
+        value['execution_processes']['native-process.json']=c.record_ref(record/'native-process.json')
+    elif situation=='receipt_changed':value['execution_processes']['native-process.json']={}
+    elif situation=='unbound':
+        receipt=c.read(record/'native-process.json');receipt['task_ref']={}
+        c.write(record/'native-process.json',receipt)
+        value['execution_processes']['native-process.json']=c.record_ref(record/'native-process.json')
+    elif situation=='replacement':
+        operation_id='a'*32
+        c.write(root/'host-control/operations'/f'{operation_id}.json',dict(operation_id=operation_id,
+            kind='controller',status='failed',action=dict(kind='worker_resume',step=1,
+                expected_attempt=attempt,job_ref=c.record_ref(root/'jobs/001.json'))))
+    c.write(record/'native-outcome.json',value)
+    (root/'host-run.lock').touch()
+    monkeypatch.setattr(instance_control,'request_pause',lambda *_:None)
+    monkeypatch.setattr(runtime,'stop_bound_group',lambda *_:pytest.fail('Read-only confirmation signalled a process'))
+    observed=[]
+    def stopped(receipt,task_ref):
+        assert task_ref==binding and receipt['task_ref']==binding
+        observed.append(receipt['pid'])
+        running={'running':1,'watchdog_running':2,'bridge_running':3}.get(situation)
+        return running is None or receipt['pid']!=2_000_000_000+running
+    monkeypatch.setattr(runtime,'bound_group_stopped',stopped)
+    result=control_operations.confirm_no_held_recovery(root,
+        goal_id=c.settings(root)['goal_id'],step=1,expected_attempt=attempt)
+    assert result['status']==('held_recovery_stopped' if situation=='clean' else 'cleanup_unknown')
+    assert result['cleanup_confirmed'] is (situation=='clean')
+    assert result['no_replacement'] is (situation=='clean')
+    if situation=='clean':assert observed==[2_000_000_000+i for i in (3,1,0,2)]
