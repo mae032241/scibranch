@@ -204,10 +204,17 @@ document.addEventListener('DOMContentLoaded', async () => {
 
 
 @pytest.mark.process_e2e
-def test_workspace_skill_picker_preview_create_freezes_role_selection(tmp_path):
+def test_workspace_skill_picker_preview_create_freezes_role_selection(tmp_path, monkeypatch):
     """Send picker controls through the actual workspace configure/create routes."""
     from scidiscovery.research_loop import contracts
     from test_workspace_ui import controls, form as action_fields, host, login, operator_key, request
+
+    fixture_bin = tmp_path / 'fixture-bin'
+    fixture_bin.mkdir()
+    fixture_codex = fixture_bin / 'codex'
+    fixture_codex.write_text('#!/bin/sh\nexit 1\n')
+    fixture_codex.chmod(0o700)
+    monkeypatch.setenv('PATH', str(fixture_bin) + os.pathsep + os.environ.get('PATH', ''))
 
     workspace = tmp_path / 'workspace'
     workspace.mkdir()
