@@ -27,6 +27,14 @@ def _positive(value, label, *, optional=False):
     return value
 
 
+def admission_config(*, work_memory_mb=WORK_MEMORY_MB):
+    """Return the supported pool limits with a per-run work memory cap."""
+    work_memory_mb = _positive(work_memory_mb, "work pool memory_mb")
+    return dict(work_slots=MAX_WORK, work_cpus=WORK_CPUS, work_memory_mb=work_memory_mb,
+                score_slots=1, overlap_score_cpus=LIGHT_SCORE_CPUS,
+                overlap_score_memory_mb=LIGHT_SCORE_MEMORY_MB)
+
+
 def _resources(task, field, *, optional=False):
     value = task.get(field)
     if value is None and optional:
@@ -40,11 +48,12 @@ def _resources(task, field, *, optional=False):
     )
 
 
-def validate_resources(tasks, host_cpus, host_memory_mb):
+def validate_resources(tasks, host_cpus, host_memory_mb, *, work_memory_mb=WORK_MEMORY_MB):
     """Reject invalid or individually impossible requests before any launch.
 
     Unknown verifier dimensions reserve the ordinary scoring slot's resources.
     """
+    work_memory_mb = admission_config(work_memory_mb=work_memory_mb)["work_memory_mb"]
     host_cpus = _positive(host_cpus, "host cpus")
     host_memory_mb = _positive(host_memory_mb, "host memory_mb")
     names = set()
@@ -54,7 +63,7 @@ def validate_resources(tasks, host_cpus, host_memory_mb):
             raise ValueError("Tasks must have unique, nonempty string names")
         names.add(name)
         cpus, memory = _resources(task, "environment")
-        if cpus > min(WORK_CPUS, host_cpus) or memory > min(WORK_MEMORY_MB, host_memory_mb):
+        if cpus > min(WORK_CPUS, host_cpus) or memory > min(work_memory_mb, host_memory_mb):
             raise ValueError(f"Work resources exceed the available pool or host: {name}")
         cpus, memory = _resources(task, "verifier", optional=True)
         if ((cpus is not None and cpus > host_cpus)
@@ -96,7 +105,7 @@ def _stop_children(processes):
 
 
 def run_pool(tasks, *, start, work_done, score_done, publish,
-             host_cpus, host_memory_mb, sleep=time.sleep):
+             host_cpus, host_memory_mb, work_memory_mb=WORK_MEMORY_MB, sleep=time.sleep):
     """Run each admitted phase once and publish isolated progress snapshots.
 
     ``start(task, phase)`` returns a process with poll/terminate/wait methods.
@@ -105,7 +114,7 @@ def run_pool(tasks, *, start, work_done, score_done, publish,
     cleanup before returning; raising aborts admission and reaps all children.
     """
     tasks = list(tasks)
-    validate_resources(tasks, host_cpus, host_memory_mb)
+    validate_resources(tasks, host_cpus, host_memory_mb, work_memory_mb=work_memory_mb)
     by_name = {task["task"]: task for task in tasks}
     work_resources = {name: _resources(task, "environment") for name, task in by_name.items()}
     score_resources = {}
@@ -201,7 +210,7 @@ def run_pool(tasks, *, start, work_done, score_done, publish,
                 candidate = next((
                     name for name in pending
                     if work_cpus + work_resources[name][0] <= WORK_CPUS
-                    and work_memory + work_resources[name][1] <= WORK_MEMORY_MB
+                    and work_memory + work_resources[name][1] <= work_memory_mb
                     and used_cpus + work_resources[name][0] <= host_cpus
                     and used_memory + work_resources[name][1] <= host_memory_mb
                 ), None)
