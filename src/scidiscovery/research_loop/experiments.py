@@ -1893,8 +1893,11 @@ class Records:
         if worker_research.enabled(self.config):
             # The admission owner observes each exact original once; native
             # polling consumes only its compact derived view.
-            self._research_prior_calls=[self._accepted_document(path) for path in calls
-                if not path.name.startswith('probe-')]
+            try:
+                self._research_prior_calls=[self._accepted_document(path) for path in calls
+                    if not path.name.startswith('probe-')]
+            except (json.JSONDecodeError,UnicodeDecodeError) as error:
+                raise IntegrityError('Accepted execution binding is malformed') from error
             for accepted in self._research_prior_calls:worker_research.call_fact(accepted,self.config['scope'])
             if recovery_admission is not None:
                 # Explicit host recovery owns its original allocation proof;
@@ -1925,9 +1928,12 @@ class Records:
         from . import breadth
         opportunities=breadth.validate(self.config.get('breadth'))
         rows={row['mechanism_ref']:row for row in opportunities['mechanisms']} if opportunities else {}
-        return breadth.admit(opportunities,mechanism,self.config['scope'],
-            [self.accepted(path.name,_validated_breadth=True,_breadth_rows=rows) for path in calls
-                if not path.name.startswith('probe-')])
+        try:
+            prior=[self.accepted(path.name,_validated_breadth=True,_breadth_rows=rows) for path in calls
+                if not path.name.startswith('probe-')]
+        except (json.JSONDecodeError,UnicodeDecodeError) as error:
+            raise IntegrityError('Accepted execution binding is malformed') from error
+        return breadth.admit(opportunities,mechanism,self.config['scope'],prior)
 
     @_configuration_effect
     def preflight(self, *, expected_calls, mechanism=None, review_facts=None, defer_declaration=False, debug_probe=False):
@@ -4117,7 +4123,10 @@ def publish_registration(config, *, call_id, artifact, label=None, metric=None):
                 error='call_outside_current_task')
         if resolved_id.startswith('probe-'):
             raise CallerError('Debug probes retain logs only; run a scientific experiment to register a candidate.')
-        accepted = records.accepted(resolved_id)
+        try:
+            accepted = records.accepted(resolved_id)
+        except (json.JSONDecodeError, UnicodeDecodeError) as error:
+            raise IntegrityError('Accepted execution binding is malformed') from error
         directory = records.directory(resolved_id)
         if generic_results.protocol(accepted['interface']) != LOCAL_RESULT_PROTOCOL:
             raise CallerError('Post-hoc candidate registration requires a local-result-v1 call.')
@@ -4993,7 +5002,9 @@ def main(argv=None):
             # Establish the original before local capability/loading preflight.
             # Only entering the provider operation can make its reply uncertain.
             args.call_id=resolve_call_id(Records(config),args.call_id)
-            accepted=Records(config).accepted(args.call_id)
+            try:accepted=Records(config).accepted(args.call_id)
+            except (json.JSONDecodeError,UnicodeDecodeError) as error:
+                raise IntegrityError('Accepted execution binding is malformed') from error
             accepted_call_id=args.call_id
             original_operation_started=False
         if args.command=='note':
@@ -5003,7 +5014,9 @@ def main(argv=None):
             args.call_id=resolve_call_id(Records(config),args.call_id)
             if args.call_id.startswith('probe-'):
                 raise CallerError('Debug probes retain logs only; attach research notes to a scientific experiment call.')
-            accepted_note=Records(config).accepted(args.call_id)
+            try:accepted_note=Records(config).accepted(args.call_id)
+            except (json.JSONDecodeError,UnicodeDecodeError) as error:
+                raise IntegrityError('Accepted execution binding is malformed') from error
             facts=experiment_client.load_client_facts(config)
             try:
                 reference=experiment_client._observe_input_reference(config,args.note_file,facts=facts)
@@ -5214,8 +5227,10 @@ def main(argv=None):
                         preaccept_unknown=any(row['call_id']==call_id and not row['resolved']
                             for row in preparation_recovery.retained_preparations(root,records.root,context=storage.Deadline(65)))
                 if not (approval or preaccept_unknown) or directory.exists():
-                    accepted=records.accepted(call_id)
                     accepted_call_id=call_id
+                    try:accepted=records.accepted(call_id)
+                    except (json.JSONDecodeError,UnicodeDecodeError) as error:
+                        raise IntegrityError('Accepted execution binding is malformed') from error
                     observation=records.directory(call_id)/'execution-observation.json'
             if observation is not None and observation.exists() and result.get('status')!='integrity_error':
                 observed=json.loads(read(observation))
