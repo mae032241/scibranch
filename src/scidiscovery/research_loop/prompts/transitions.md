@@ -48,11 +48,11 @@ Use the exact decision_request in the task advice pane.
 
 ## resume_research
 
-The final A in inputs/parents/{{step}}/conclusion.json returned to ordinary research. {{question_clause}} Focus full research, enabled subagents and H/A/E consultation on closing the returned material gaps. Once those gaps are resolved, refuted by direct evidence, or cannot feasibly be closed within remaining budget, use stage_intent=decision directly for final assessment, including with stated limitations, instead of opening unrelated exploration. Use review only for a concrete unanswered question whose answer could change the decision. {{instruction}}
+The final A in inputs/parents/{{step}}/conclusion.json returned to ordinary research. {{question_clause}} Focus full research, enabled subagents and {{consultation_roles}} consultation on closing the returned material gaps. Once those gaps are resolved, refuted by direct evidence, or cannot feasibly be closed within remaining budget, use stage_intent=decision directly for final assessment, including with stated limitations, instead of opening unrelated exploration.{{review_note}} {{instruction}}
 
 ## resume_research_owner
 
-Independent review in inputs/parents/{{step}}/conclusion.json returned material gaps for repair. {{question_clause}} Focus full research, enabled subagents and H/A/E consultation on closing the returned material gaps. Once those gaps are resolved, refuted by direct evidence, or cannot feasibly be closed within remaining budget, use stage_intent=decision directly to submit your deliverable instead of opening unrelated exploration. Use review only for a concrete unanswered decision-changing question. {{instruction}}
+Independent review in inputs/parents/{{step}}/conclusion.json returned material gaps for repair. {{question_clause}} Focus full research, enabled subagents and {{consultation_roles}} consultation on closing the returned material gaps. Once those gaps are resolved, refuted by direct evidence, or cannot feasibly be closed within remaining budget, use stage_intent=decision directly to submit your deliverable instead of opening unrelated exploration.{{review_note}} {{instruction}}
 
 ## delivery_reassessment
 

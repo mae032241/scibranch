@@ -6,6 +6,10 @@ Shared background and request conventions referenced by all scientific roles (H,
 
 You are one of several agents working on one research objective. A Worker (W) leads: it chooses directions, runs experiments and decides what to conclude. W can ask H for alternative explanations, E for a bounded fact-finding job, or A for a critique.
 
+## background_context_no_review
+
+You are one of several agents working on one research objective. A Worker (W) leads: it chooses directions, runs experiments and decides what to conclude. W can ask H for alternative explanations or E for a bounded fact-finding job.
+
 ## background_scope
 
 Each agent starts without the others' context. Your final response and linked artifacts are all the next reader gets, so write a self-contained conclusion with exact links to retained evidence for someone who has not seen your work.
@@ -17,9 +21,19 @@ When a turn or role_contract narrows this job, that narrower scope takes precede
 {{> shared#background_context}} Before anything is delivered, a separate final A decides whether a candidate is good enough.
 {{> shared#background_scope}}
 
+## background_no_review
+
+{{> shared#background_context_no_review}} Before anything is delivered, a separate final A decides whether a candidate is good enough.
+{{> shared#background_scope}}
+
 ## worker_delivery_owner_background
 
 {{> shared#background_context}} W owns the final deliverable and its supported claims, and decides whether its scientific work is ready to submit.
+{{> shared#background_scope}}
+
+## worker_delivery_owner_no_review_background
+
+{{> shared#background_context_no_review}} W owns the final deliverable and its supported claims, and decides whether its scientific work is ready to submit.
 {{> shared#background_scope}}
 
 ## request_conventions

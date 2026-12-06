@@ -1291,3 +1291,33 @@ def test_delivery_correction_node_time_notice_is_unchanged(exhausted):
         else 'Time budget risk. W: save the exact correction/gaps')
     assert alert['cause']==('shared' if exhausted else 'node')
     assert len(alert['text'].encode('utf-8'))<=notice.MAX_NOTICE_BYTES
+
+
+@pytest.mark.parametrize('remaining',[0.,120.,9999.,10**100,None,float('nan')])
+def test_worker_delivery_owner_shared_time_near_omits_a_handoff_and_skips_consultations(remaining):
+    owner_job=dict(role='W',worker_delivery_owner=True)
+    alert=notice.closeout_notice(owner_job,{},dimension='time',target_reached=False,shared_reached=False,
+        shared_risk=True,wall_deadline=True,shared_remaining=remaining)
+    text=alert['text']
+    assert alert['cause']=='shared'
+    assert text==notice.worker_shared_time_near_text(remaining,worker_delivery_owner=True)
+    assert len(text.encode('utf-8'))<=notice.MAX_NOTICE_BYTES
+    assert 'for A handoff' not in text
+    assert 'Skip heavy checks/consultations' in text
+    assert 'use stage_intent=decision now' in text
+    assert 'Never replay unknown calls.' in text
+    non_owner=notice.closeout_notice(dict(role='W'),{},dimension='time',target_reached=False,shared_reached=False,
+        shared_risk=True,wall_deadline=True,shared_remaining=remaining)
+    assert 'for A handoff' in non_owner['text']
+    assert len(non_owner['text'].encode('utf-8'))<=notice.MAX_NOTICE_BYTES
+
+
+def test_worker_investment_notice_omits_a_when_review_consultation_disabled():
+    no_review=notice.worker_investment_notice(worker_review_consultation=False)
+    assert no_review['cause']=='node'
+    assert 'H/A' not in no_review['text'] and 'continuation or H.' in no_review['text']
+    assert len(no_review['text'].encode('utf-8'))<=notice.MAX_NOTICE_BYTES
+    hint=dict(scope=notice.SCOPE,updated_at_unix=123.,inflight_usage_unknown=True,target_state='within',
+        research_investment=dict(mode='notice',due=True),closeout_notices=dict(investment=no_review))
+    assert notice.published_notices(hint)==dict(investment=no_review)
+    assert notice.notice_key('investment',no_review)=='investment'

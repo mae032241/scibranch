@@ -50,9 +50,12 @@ def test_new_instances_leave_delivery_rework_disabled_by_default(tmp_path, entry
 def test_delivery_rework_requires_explicit_opt_in_and_freezes_default_limits(tmp_path, body, enabled):
     settings = research_config.prepare(declaration(tmp_path,
         '\n[policies.delivery_review]\n' + body), validate_only=True)
-    assert settings['delivery_review_policy'] == dict(version=1, rework_enabled=enabled,
+    expected = dict(version=1, rework_enabled=enabled,
         min_rework_seconds=600., rework_fraction=.10, max_resume_research=2,
         worker_delivery_owner=True)
+    if enabled:
+        expected['worker_review_consultation'] = False
+    assert settings['delivery_review_policy'] == expected
 
 
 def test_delivery_review_limits_roundtrip_and_pending_revision(tmp_path):
@@ -60,7 +63,7 @@ def test_delivery_review_limits_roundtrip_and_pending_revision(tmp_path):
     path = declaration(tmp_path, '\n[policies.delivery_review]\n'
         'rework_enabled = true\nmin_rework_seconds = 120\nrework_fraction = 0.2\nmax_resume_research = 3\n')
     declared = dict(version=1, rework_enabled=True, min_rework_seconds=120, rework_fraction=.2,
-        max_resume_research=3, worker_delivery_owner=True)
+        max_resume_research=3, worker_delivery_owner=True, worker_review_consultation=False)
     frozen = research_config.prepare(path)
     root = tmp_path / 'instance'
     original = (root / 'settings.json').read_bytes()
@@ -182,14 +185,20 @@ def test_worker_delivery_owner_and_rework_are_independent_selections(tmp_path, r
     root = tmp_path / 'instance'
     assert settings['delivery_review_policy']['rework_enabled'] is rework
     assert settings['delivery_review_policy']['worker_delivery_owner'] is owner
-    assert settings['role_guidance']['W'] == guidance.role_instruction(
-        dict(role='W', worker_delivery_owner=owner))
+    expected_w = dict(role='W', worker_delivery_owner=owner)
+    if rework and owner:
+        assert settings['delivery_review_policy']['worker_review_consultation'] is False
+        expected_w['worker_review_consultation'] = False
+    else:
+        assert 'worker_review_consultation' not in settings['delivery_review_policy']
+    assert settings['role_guidance']['W'] == guidance.role_instruction(expected_w)
     for role in 'HAE':
         assert settings['role_guidance'][role] == guidance.ADVISORY_WORKER_FIRST[role]
     assert research_config.to_document(root)['policies']['delivery_review'] == settings['delivery_review_policy']
     job = c.build_job(root, 1, 'W', [])
     assert ('delivery_review_state' in job) is rework
     assert job.get('worker_delivery_owner', False) is owner
+    assert job.get('worker_review_consultation', True) is (not (rework and owner))
 
 
 def test_worker_delivery_owner_alone_keeps_rework_disabled(tmp_path):
@@ -208,6 +217,28 @@ def test_worker_delivery_owner_requires_boolean(tmp_path, value):
     with pytest.raises(ValueError, match='delivery review policy'):
         research_config.prepare(path)
     assert not (tmp_path / 'instance').exists()
+
+
+@pytest.mark.parametrize('value', ['0', '"false"', '[]'])
+def test_worker_review_consultation_requires_boolean(tmp_path, value):
+    path = declaration(tmp_path,
+        '\n[policies.delivery_review]\nrework_enabled = true\nworker_review_consultation = ' + value + '\n')
+    with pytest.raises(ValueError, match='delivery review policy'):
+        research_config.prepare(path)
+    assert not (tmp_path / 'instance').exists()
+
+
+@pytest.mark.parametrize('explicit', [False, True])
+def test_worker_review_consultation_explicit_selection_roundtrips(tmp_path, explicit):
+    from scidiscovery.research_loop import guidance
+    path = declaration(tmp_path, '\n[policies.delivery_review]\n'
+        f'rework_enabled = true\nworker_review_consultation = {str(explicit).lower()}\n')
+    settings = research_config.prepare(path, validate_only=True)
+    assert settings['delivery_review_policy']['worker_review_consultation'] is explicit
+    expected_w = dict(role='W', worker_delivery_owner=True)
+    if not explicit:
+        expected_w['worker_review_consultation'] = False
+    assert settings['role_guidance']['W'] == guidance.role_instruction(expected_w)
 
 
 def test_worker_delivery_owner_revision_roundtrip_preserves_old_jobs(tmp_path):

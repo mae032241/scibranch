@@ -37,6 +37,8 @@ WORKER_REFLECTION_TEXT = ('W reflection opportunity: reconcile existing original
     'Save question, clues and evidence; return for independent A. No progress verdict; original permissions hold.')
 WORKER_INVESTMENT_TEXT = ('Repeated calls under this mechanism: inspect retained evidence and choose continuation or H/A. '
     'Counts measure effort, not scientific stagnation. Original permissions and budgets hold.')
+WORKER_INVESTMENT_NO_REVIEW_TEXT = ('Repeated calls under this mechanism: inspect retained evidence and choose continuation or H. '
+    'Counts measure effort, not scientific stagnation. Original permissions and budgets hold.')
 WORKER_CONTEXT_90_TEXT = ('W context >=90%: prepare a safe checkpoint; compaction may continue. '
     'Handoff only after current post-compaction occupancy >70%. Reconcile originals; never replay.')
 WORKER_SHARED_TOKEN_NEAR_TEXT = ('Shared cumulative tokens >=90% of configured total. Preserve progress; '
@@ -228,7 +230,8 @@ def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, t
                 'Choose normal next_action by evidence/shared balance. '
                 'Soft targets do not end research; permissions hold; unknown usage != 0.')
     elif ordinary_w and dimension == 'time' and wall_deadline and shared_risk and not shared_reached:
-        text = worker_shared_time_near_text(shared_remaining)
+        text = worker_shared_time_near_text(shared_remaining,
+            worker_delivery_owner=job.get('worker_delivery_owner') is True)
     elif ordinary_w and dimension == 'time' and wall_deadline and shared_early and not shared_reached:
         text = worker_shared_time_early_text(shared_remaining)
     elif ordinary_w and dimension == 'token' and shared_risk and not shared_reached:
@@ -289,12 +292,15 @@ def worker_shared_time_early_text(remaining=None):
 WORKER_SHARED_TIME_EARLY_TEXT = worker_shared_time_early_text()
 
 
-def worker_shared_time_near_text(remaining=None):
+def worker_shared_time_near_text(remaining=None, *, worker_delivery_owner=False):
     """Keep wall-deadline advice bounded and never round remaining time up."""
     generic_lead = 'Shared time <=10% remaining.'
     lead = (f'Shared time <=10% (~{int(math.floor(remaining))}s left).'
         if _finite(remaining) and remaining >= 0 else generic_lead)
-    suffix = (' Host stops at wall deadline. Skip heavy checks; save candidate, evidence and gaps '
+    suffix = (' Host stops at wall deadline. Skip heavy checks/consultations; save candidate, evidence and gaps; '
+        'use stage_intent=decision now. Never replay unknown calls.'
+        if worker_delivery_owner else
+        ' Host stops at wall deadline. Skip heavy checks; save candidate, evidence and gaps '
         'for A handoff and return scientific JSON now. Never replay unknown calls.')
     text = lead + suffix
     return text if len(text.encode('utf-8')) <= MAX_NOTICE_BYTES else generic_lead + suffix
@@ -415,9 +421,10 @@ def worker_direction_notice(review):
     return dict(cause='node',text=text)
 
 
-def worker_investment_notice():
+def worker_investment_notice(*, worker_review_consultation=True):
     """A bounded advisory checkpoint; it neither stops work nor requests A."""
-    return dict(cause='node',text=WORKER_INVESTMENT_TEXT)
+    return dict(cause='node',
+        text=WORKER_INVESTMENT_TEXT if worker_review_consultation else WORKER_INVESTMENT_NO_REVIEW_TEXT)
 
 
 def _node_notice_level(notice):
@@ -509,7 +516,7 @@ def published_notices(value):
                 and _node_notice_level(notice) == 'overrun'
                 and value.get('target_state') != 'reached'):
             return None
-        if dimension=='investment' and (notice!=worker_investment_notice()
+        if dimension=='investment' and (notice not in (worker_investment_notice(), worker_investment_notice(worker_review_consultation=False))
                 or not isinstance(value.get('research_investment'),dict)
                 or value['research_investment'].get('mode')!='notice'
                 or value['research_investment'].get('due') is not True):

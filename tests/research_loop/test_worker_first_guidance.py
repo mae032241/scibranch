@@ -1687,3 +1687,101 @@ def test_extract_probe_mcp_cli_lists_narrow_tool_and_checks_arguments(tmp_path,m
     assert 'Default 30s, override with --timeout-seconds N.' in replies[3]['content'][0]['text']
     assert 'bounded by executor max_seconds and the research deadline' in replies[3]['content'][0]['text']
     assert all(reply['isError'] for reply in replies[4:])
+
+
+def test_rework_owner_disables_mid_research_review_by_default_and_preserves_opt_in(tmp_path):
+    from scidiscovery.research_loop import accepted_budget, controller, delivery_review, guidance
+    from scidiscovery.research_loop.output_repair import OutputRepairRequired
+    from test_history_handoff import finish
+
+    public = tmp_path / 'public'; public.mkdir()
+    objective = public / 'objective'; objective.write_text('Produce a supported reusable scientific result.')
+    root = tmp_path / 'default_off'
+    controller.prepare(root, objective, public, ['fake'], max_tokens=100000, max_seconds=3600, max_steps=8,
+        model='fake', reasoning_effort='high', search_policy=None,
+        delivery_review_policy=dict(rework_enabled=True))
+    settings = c.settings(root)
+    assert settings['delivery_review_policy']['worker_delivery_owner'] is True
+    assert settings['delivery_review_policy']['worker_review_consultation'] is False
+    w1 = c.build_job(root, 1, 'W', [])
+    assert w1['worker_delivery_owner'] is True
+    assert w1['worker_review_consultation'] is False
+    assert w1['native_role_instruction'] == guidance.WORKER_DELIVERY_OWNER_NO_REVIEW['W']
+
+    options = c.response_options(w1)
+    assert options['worker_review_consultation'] is False
+    schema = c.result_schema('W', **options)
+    assert schema['properties']['stage_intent']['enum'] == ['continue', 'handoff', 'revise_h', 'extract', 'decision']
+    stage_response = c.response_instructions(w1)['stage_response']
+    assert 'review=scoped A advice;' not in stage_response
+    assert 'revise_h/extract require a nonblank consultation_question.' in stage_response
+
+    out = tmp_path / 'review-output.json'
+    c.write(out, dict(summary='Attempt review', scientific_result='Question', limitations=[],
+        stage_intent='review', consultation_question='Critique this claim.'))
+    with pytest.raises(OutputRepairRequired, match='expected one of continue, handoff, revise_h, extract, decision'):
+        c.science_payload(out, 'W', **options)
+    finish(root, 1, 'W', [], stage_intent='decision')
+    with pytest.raises(ValueError, match='Worker review consultation is disabled'):
+        controller._route(root, 1, 'W', dict(stage_intent='review', consultation_question='Critique this claim.',
+            scientific_result='Question', summary='Attempt review', limitations=[]), w1, None, None)
+
+    # Tampering with frozen worker_review_consultation fails closed.
+    work1 = c.workspace(root, 1)
+    head = accepted_budget.read(root)
+    for bad in ('missing', True, 'false'):
+        mutated = dict(w1)
+        if bad == 'missing':
+            mutated.pop('worker_review_consultation')
+        else:
+            mutated['worker_review_consultation'] = bad
+        with pytest.raises(ValueError, match='Worker review consultation differs'):
+            c.load_validated_input_facts(root, work1, mutated, base=settings, policy=settings, head=head)
+
+    # _validate_worker_consultation rejects A consultation from a review-disabled W requester.
+    crafted_a = dict(step=2, role='A', purpose='worker_consultation',
+        direct_refs=[dict(path='inputs/parents/001/conclusion.json')],
+        evidence_return=dict(role='W', step=1), consultation_question='Critique this claim.')
+    with pytest.raises(ValueError, match='original question or research scope'):
+        c._validate_worker_consultation(crafted_a, dict(job=w1, payload=dict(
+            stage_intent='review', consultation_question='Critique this claim.')))
+
+    # Resume-research transition omits review guidance when worker_review_consultation is False.
+    req = dict(decision='candidate', question='Check worst outlier', change_criterion='Residual within bound')
+    resumed = guidance.resume_research(2, req, 'Focus on worst outlier.',
+        include_request=False, worker_delivery_owner=True, worker_review_consultation=False)
+    assert 'H/E consultation' in resumed and 'H/A/E' not in resumed
+    assert 'Use review only' not in resumed
+
+    # Explicit opt-in keeps mid-research A consultation available.
+    opt_root = tmp_path / 'explicit_on'
+    controller.prepare(opt_root, objective, public, ['fake'], max_tokens=100000, max_seconds=3600, max_steps=8,
+        model='fake', reasoning_effort='high', search_policy=None,
+        delivery_review_policy=dict(rework_enabled=True, worker_review_consultation=True))
+    w_on = c.build_job(opt_root, 1, 'W', [])
+    assert 'worker_review_consultation' not in w_on
+    assert 'review' in c.result_schema('W', **c.response_options(w_on))['properties']['stage_intent']['enum']
+    assert 'review=scoped A advice;' in c.response_instructions(w_on)['stage_response']
+    assert w_on['native_role_instruction'] == guidance.WORKER_DELIVERY_OWNER['W']
+
+    # Historical job without worker_review_consultation keeps 'review' enabled.
+    legacy_w = dict(role='W', step=1, worker_delivery_owner=True)
+    assert c.response_options(legacy_w)['worker_review_consultation'] is True
+    assert 'review' in c.result_schema('W', **c.response_options(legacy_w))['properties']['stage_intent']['enum']
+
+    # Live revision disabling worker_review_consultation between A and resumed W aligns transition and schema.
+    from scidiscovery.research_loop import configuration_updates, research_config
+    finish(opt_root, 1, 'W', [], stage_intent='decision')
+    a2 = c.build_job(opt_root, 2, 'A', [1], evidence_return=delivery_review.make('delivery_review', 1, 0))
+    finish(opt_root, 2, 'A', [1], action='resume_research')
+    doc = research_config.to_document(opt_root)
+    doc['policies']['delivery_review']['worker_review_consultation'] = False
+    configuration_updates.submit(opt_root, doc, expected_revision=0)
+    routed = controller._route(opt_root, 2, 'A', dict(next_action='resume_research',
+        route_reason='Investigate worst outlier.', decision_request=req), a2, None, 1)
+    assert routed.role == 'W'
+    assert 'H/E consultation' in routed.instruction and 'H/A/E' not in routed.instruction
+    assert 'Use review only' not in routed.instruction
+    w3 = c.build_job(opt_root, 3, 'W', routed.parents, instruction=routed.instruction)
+    assert w3['worker_review_consultation'] is False
+    assert 'review' not in c.result_schema('W', **c.response_options(w3))['properties']['stage_intent']['enum']
