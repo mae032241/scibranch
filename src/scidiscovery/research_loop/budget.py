@@ -3137,7 +3137,8 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
     if investment is not None and (investment.get('due') is True or review.get('investment_notice')):
         hint['research_investment']=investment
     if review.get('investment_notice'):
-        notices['investment']=budget_notice.worker_investment_notice()
+        notices['investment']=budget_notice.worker_investment_notice(
+            worker_review_consultation=job.get('worker_review_consultation') is not False)
     if notices:
         hint['closeout_notices']=notices
     if notices and (ordinary_w or delivery_review.scope(job)=='delivery_review'):

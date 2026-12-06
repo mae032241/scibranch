@@ -40,15 +40,33 @@ WORKER_DELIVERY_OWNER = dict(
     ADVISORY_WORKER_FIRST,
     W=prompts.load('role_w', 'delivery_owner_instruction'),
 )
+ADVISORY_WORKER_FIRST_NO_REVIEW = dict(
+    ADVISORY_WORKER_FIRST,
+    W=prompts.load('role_w', 'instruction_no_review'),
+)
+WORKER_DELIVERY_OWNER_NO_REVIEW = dict(
+    ADVISORY_WORKER_FIRST,
+    W=prompts.load('role_w', 'delivery_owner_no_review_instruction'),
+)
 
 
 def is_builtin_worker_instruction(text):
-    return isinstance(text, str) and text in (ADVISORY_WORKER_FIRST['W'], WORKER_DELIVERY_OWNER['W'])
+    return isinstance(text, str) and text in (
+        ADVISORY_WORKER_FIRST['W'],
+        WORKER_DELIVERY_OWNER['W'],
+        ADVISORY_WORKER_FIRST_NO_REVIEW['W'],
+        WORKER_DELIVERY_OWNER_NO_REVIEW['W'],
+    )
 
 
 def role_instruction(job):
     """Select defaults from an already-frozen arm; callers preserve authored text."""
-    selected = WORKER_DELIVERY_OWNER if job.get('worker_delivery_owner') is True else ADVISORY_WORKER_FIRST
+    owner = job.get('worker_delivery_owner') is True
+    no_review = job.get('worker_review_consultation') is False
+    if owner:
+        selected = WORKER_DELIVERY_OWNER_NO_REVIEW if no_review else WORKER_DELIVERY_OWNER
+    else:
+        selected = ADVISORY_WORKER_FIRST_NO_REVIEW if no_review else ADVISORY_WORKER_FIRST
     return selected[job['role']]
 
 
@@ -209,7 +227,7 @@ def delivery_correction(step, request, instruction, *, include_request=True, wor
     )
 
 
-def resume_research(step, request, instruction, *, include_request=True, worker_delivery_owner=False):
+def resume_research(step, request, instruction, *, include_request=True, worker_delivery_owner=False, worker_review_consultation=True):
     question_clause = (
         prompts.render(
             'transitions',
@@ -221,11 +239,20 @@ def resume_research(step, request, instruction, *, include_request=True, worker_
         else prompts.load('transitions', 'resume_research_question_fallback')
     )
     section = 'resume_research_owner' if worker_delivery_owner else 'resume_research'
+    consultation_roles = 'H/A/E' if worker_review_consultation else 'H/E'
+    review_note = (
+        '' if not worker_review_consultation else
+        ' Use review only for a concrete unanswered decision-changing question.'
+        if worker_delivery_owner else
+        ' Use review only for a concrete unanswered question whose answer could change the decision.'
+    )
     return prompts.render(
         'transitions',
         section,
         step=f'{step:03d}',
         question_clause=question_clause,
+        consultation_roles=consultation_roles,
+        review_note=review_note,
         instruction=instruction,
     )
 

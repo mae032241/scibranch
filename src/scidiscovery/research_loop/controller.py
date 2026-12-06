@@ -296,6 +296,8 @@ def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str],
         if delivery_review_policy is not None or _existing_settings is None else None)
     if _existing_settings is None:
         review_limits.setdefault('worker_delivery_owner', True)
+        if review_limits.get('rework_enabled') is True and review_limits.get('worker_delivery_owner') is True:
+            review_limits.setdefault('worker_review_consultation', False)
     previous_review_limits = (_existing_settings or {}).get('delivery_review_policy') or {}
     if (_existing_settings is not None
             and (review_limits or {}).get('rework_enabled', False)
@@ -309,11 +311,16 @@ def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str],
     literal_guidance = role_guidance
     owner_selected = (review_limits or {}).get('worker_delivery_owner') is True
     previous_owner = previous_review_limits.get('worker_delivery_owner') is True
+    review_consult_selected = (review_limits or {}).get('worker_review_consultation') is not False
+    previous_review_consult = previous_review_limits.get('worker_review_consultation') is not False
     if (isinstance(literal_guidance, dict)
-            and (_existing_settings is None or owner_selected != previous_owner)
+            and (_existing_settings is None or owner_selected != previous_owner
+                or review_consult_selected != previous_review_consult)
             and guidance.is_builtin_worker_instruction(literal_guidance.get('W'))):
-        literal_guidance = dict(literal_guidance,
-            W=guidance.role_instruction(dict(role='W', worker_delivery_owner=owner_selected)))
+        w_job = dict(role='W', worker_delivery_owner=owner_selected)
+        if not review_consult_selected:
+            w_job['worker_review_consultation'] = False
+        literal_guidance = dict(literal_guidance, W=guidance.role_instruction(w_job))
     advice = guidance.policy(literal_guidance) if literal_guidance is not None else None
     search_limits = search.policy(search_policy) if search_policy is not None else None
     correction_limits = correction.policy(correction_policy) if correction_policy is not None else None
@@ -1123,18 +1130,27 @@ def _route(root, step, role, result, job, current_h, current_w, *, audit_unavail
                     raise ValueError('Delivery review rework is closed: '+refusal)
                 parents=_parents(*parents,bound['step'],
                     *[int(Path(ref['path']).parts[2]) for ref in job.get('direct_refs',[])])
+                from . import configuration_updates
+                has_settings = (Path(root) / 'settings.json').exists()
+                next_review = (configuration_updates.for_new_job(root, step + 1).get('delivery_review_policy') or {}
+                    if has_settings else {})
+                next_owner = (next_review.get('worker_delivery_owner') is True
+                    if has_settings else job.get('worker_delivery_owner') is True)
+                next_consult = (next_review.get('worker_review_consultation') is not False
+                    if has_settings else job.get('worker_review_consultation') is not False)
                 if result['next_action']=='resume_research':
                     return Route(role='W',parents=parents,
                         instruction=guidance.resume_research(step,result['decision_request'],instruction,
                             include_request=False,
-                            worker_delivery_owner=job.get('worker_delivery_owner') is True),
+                            worker_delivery_owner=next_owner,
+                            worker_review_consultation=next_consult),
                         current_h=current_h,current_w=current_w)
                 if bound['corrections_used']!=0:
                     raise ValueError('Delivery correction allowance is consumed')
                 return Route(role='W',parents=parents,
                     instruction=guidance.delivery_correction(step,result['decision_request'],instruction,
                         include_request=False,
-                        worker_delivery_owner=job.get('worker_delivery_owner') is True),
+                        worker_delivery_owner=next_owner),
                     evidence_return=delivery_review.make('delivery_correction',step,1),
                     current_h=current_h,current_w=current_w)
             return Route(role=None,current_h=current_h,current_w=current_w)
@@ -1195,6 +1211,8 @@ def _route(root, step, role, result, job, current_h, current_w, *, audit_unavail
             return Route(role='W',parents=_parents(current_h,step),instruction=guidance.worker_handoff(step,instruction),
                 current_h=current_h,current_w=current_w)
         if intent in {'revise_h','review','extract'}:
+            if intent == 'review' and job.get('worker_review_consultation') is False:
+                raise ValueError('Worker review consultation is disabled for this task')
             consultation=result.get('consultation_question')
             if not isinstance(consultation,str) or not consultation.strip():
                 raise ValueError('W consultation requires its explicit decision-changing information question')

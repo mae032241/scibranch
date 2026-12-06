@@ -145,6 +145,8 @@ def test_rendered_prompts_have_no_unresolved_markers(monkeypatch):
         guidance.delivery_correction(3, req, 'Check it.', include_request=False, worker_delivery_owner=True),
         guidance.resume_research(4, req, 'Resume.', include_request=True, worker_delivery_owner=False),
         guidance.resume_research(4, req, 'Resume.', include_request=False, worker_delivery_owner=True),
+        guidance.resume_research(4, req, 'Resume.', include_request=True, worker_delivery_owner=False, worker_review_consultation=False),
+        guidance.resume_research(4, req, 'Resume.', include_request=False, worker_delivery_owner=True, worker_review_consultation=False),
         guidance.delivery_reassessment('Reassess.'),
         guidance.pre_delivery_assessment('Assess.', ordinary_request=False),
         guidance.pre_delivery_assessment('Assess.', ordinary_request=True),
@@ -489,9 +491,20 @@ def test_worker_consultation_is_stall_conditioned_and_avoids_whole_package_pre_a
 
 
 def test_role_guidance_headroom():
-    for role_guidance in (guidance.ADVISORY_WORKER_FIRST, guidance.WORKER_DELIVERY_OWNER):
+    for role_guidance in (
+        guidance.ADVISORY_WORKER_FIRST,
+        guidance.WORKER_DELIVERY_OWNER,
+        guidance.ADVISORY_WORKER_FIRST_NO_REVIEW,
+        guidance.WORKER_DELIVERY_OWNER_NO_REVIEW,
+    ):
         checked = guidance.policy(role_guidance)
         assert sum(len(text.encode('utf-8')) for text in checked.values()) <= guidance.MAX_BYTES - 1024
+    no_review_owner = guidance.WORKER_DELIVERY_OWNER_NO_REVIEW['W']
+    assert 'or A for a critique' not in no_review_owner
+    assert 'Ask A for scoped critique' not in no_review_owner
+    assert 'independent reviewer (A)' not in no_review_owner
+    assert 'final A' not in no_review_owner
+    assert 'revise_h' in no_review_owner and 'Ask E for large extractions' in no_review_owner
 
 
 def test_worker_delivery_checks_are_scoped_to_the_primary_objectives():

@@ -17,7 +17,7 @@ def policy(value=None):
         max_resume_research=2)
     if value is None:
         return defaults
-    if not isinstance(value, dict) or set(value) - set(defaults) - {'worker_delivery_owner'}:
+    if not isinstance(value, dict) or set(value) - set(defaults) - {'worker_delivery_owner', 'worker_review_consultation'}:
         raise ValueError('Invalid delivery review policy')
     if ('rework_enabled' not in value
             and set(value) & {'min_rework_seconds', 'rework_fraction', 'max_resume_research'}):
@@ -30,7 +30,8 @@ def policy(value=None):
             or type(selected['rework_fraction']) not in (int, float)
             or not 0 <= selected['rework_fraction'] <= 1
             or type(selected['max_resume_research']) is not int or selected['max_resume_research'] < 0
-            or 'worker_delivery_owner' in selected and type(selected['worker_delivery_owner']) is not bool):
+            or 'worker_delivery_owner' in selected and type(selected['worker_delivery_owner']) is not bool
+            or 'worker_review_consultation' in selected and type(selected['worker_review_consultation']) is not bool):
         raise ValueError('Invalid delivery review policy')
     return selected
 

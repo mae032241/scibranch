@@ -400,6 +400,7 @@ def response_options(job, *, author_closeout=False):
             and job.get('worker_consultation_action')=='wait'),
         worker_evidence_consultation=(guidance.purpose(job)=='research' and delivery_review.scope(job) is None
             and not any(job.get(key) for key in ('engineering_repair','author_correction','correction_request'))),
+        worker_review_consultation=job.get('worker_review_consultation', True) is True,
         delivery_review=(delivery_review.binding(job) or {}).get('corrections_used') if delivery_review.scope(job)=='delivery_review' else None,
         delivery_rework_closed=delivery_review.rework_reason(job) is not None,
         delivery_resume_closed=(delivery_review.scope(job)=='delivery_review'
@@ -478,7 +479,7 @@ def supervision_binding(value, *, step, research_strategy_version=None, supervis
         adaptive_cutoff=dict(value['adaptive_cutoff']),budget_scope=copy.deepcopy(value['budget_scope']))
 
 
-def result_schema(role: str,protocol=CURRENT,comparison=False,*,formal_review=False,review_enabled=False,final_only=False,final_delivery=False,auxiliary_fields=None,final_decline=False,delivery_review=None,delivery_rework_closed=False,delivery_resume_closed=False,delivery_correction=False,worker_consultation_question=False,advisory_assessment=False,worker_evidence_consultation=False,worker_consultation_wait=False,optional_worker_summary=False):
+def result_schema(role: str,protocol=CURRENT,comparison=False,*,formal_review=False,review_enabled=False,final_only=False,final_delivery=False,auxiliary_fields=None,final_decline=False,delivery_review=None,delivery_rework_closed=False,delivery_resume_closed=False,delivery_correction=False,worker_consultation_question=False,advisory_assessment=False,worker_evidence_consultation=False,worker_review_consultation=True,worker_consultation_wait=False,optional_worker_summary=False):
     """Required transport fields only; authored scientific content stays open."""
     from .protocol import _current
     _current(protocol,'Scientific result schema')
@@ -500,7 +501,7 @@ def result_schema(role: str,protocol=CURRENT,comparison=False,*,formal_review=Fa
         if role=='A' and 'deliver' in choices:
             properties['candidate_recommendation']=dict(type=['string','null'])
     if role=='W':
-        properties['stage_intent']=dict(type='string',enum=['continue','handoff','decision'] if delivery_correction else ['continue','handoff','revise_h','review',*(['extract'] if worker_evidence_consultation else []),'decision'])
+        properties['stage_intent']=dict(type='string',enum=['continue','handoff','decision'] if delivery_correction else ['continue','handoff','revise_h',*(['review'] if worker_review_consultation else []),*(['extract'] if worker_evidence_consultation else []),'decision'])
         if delivery_correction:properties['search_plan']=dict(type='null')
         if worker_evidence_consultation:
             properties['consultation_question']=dict(type=['string','null'])
@@ -543,13 +544,17 @@ def response_instructions(job):
         navigation=implementation_navigation(job)
         if navigation:fields['implementation_navigation']=navigation
         context=(job.get('worker_fragment_policy') or {}).get('context')
-        ordinary_research=response_options(job)['worker_evidence_consultation']
+        options=response_options(job)
+        ordinary_research=options['worker_evidence_consultation']
+        review_consult=options['worker_review_consultation']
+        consult_intents='/'.join(('revise_h',*(['review'] if review_consult else []),*(['extract'] if ordinary_research else [])))
         fields['stage_response']=(STAGE_INTENT_HEADER
-            +'continue=keep working; handoff=new W from research_memory; revise_h=ask H; review=scoped A advice; '
+            +'continue=keep working; handoff=new W from research_memory; revise_h=ask H; '
+            +('review=scoped A advice; ' if review_consult else '')
             +('extract=ask E; ' if ordinary_research else '')
             +('decision=submit your final deliverable. ' if job.get('worker_delivery_owner') is True
                 else 'decision=final A before delivery. ')
-            +('revise_h/review/extract' if ordinary_research else 'revise_h/review')
+            +consult_intents
             +' require a nonblank consultation_question. Replies return as advice.\n'
             +IMPLEMENTATION_REUSE+'\n'+RESEARCH_MEMORY_RULE+'\n'
             'Continuation context: '+(context if isinstance(context,str) else json.dumps(context,ensure_ascii=False,separators=(',',':'))
@@ -642,7 +647,7 @@ def scientific_diagnostics(job, payload):
         if payload.get(field) is not None and scientific_field(job,payload,field) is None]
 
 
-def science_payload(path: Path, role: str, protocol=CURRENT, comparison=False,*,formal_review=False,review_enabled=False,final_only=False,final_delivery=False,auxiliary_fields=None,final_decline=False,delivery_review=None,delivery_rework_closed=False,delivery_resume_closed=False,delivery_correction=False,worker_consultation_question=False,advisory_assessment=False,worker_evidence_consultation=False,worker_consultation_wait=False,optional_worker_summary=False,source_evidence=None):
+def science_payload(path: Path, role: str, protocol=CURRENT, comparison=False,*,formal_review=False,review_enabled=False,final_only=False,final_delivery=False,auxiliary_fields=None,final_decline=False,delivery_review=None,delivery_rework_closed=False,delivery_resume_closed=False,delivery_correction=False,worker_consultation_question=False,advisory_assessment=False,worker_evidence_consultation=False,worker_review_consultation=True,worker_consultation_wait=False,optional_worker_summary=False,source_evidence=None):
     import jsonschema
     from .output_repair import OutputRepairRequired
     original = regular(path)
@@ -656,7 +661,7 @@ def science_payload(path: Path, role: str, protocol=CURRENT, comparison=False,*,
         final_decline=final_decline,delivery_review=delivery_review,delivery_rework_closed=delivery_rework_closed,
         delivery_resume_closed=delivery_resume_closed,delivery_correction=delivery_correction,
         worker_consultation_question=worker_consultation_question,advisory_assessment=advisory_assessment,
-        worker_evidence_consultation=worker_evidence_consultation,worker_consultation_wait=worker_consultation_wait,
+        worker_evidence_consultation=worker_evidence_consultation,worker_review_consultation=worker_review_consultation,worker_consultation_wait=worker_consultation_wait,
         optional_worker_summary=optional_worker_summary)
     if (isinstance(value,dict) and 'deliver' in schema['properties'].get('next_action',{}).get('enum',[])
             and (final_only and final_delivery or delivery_review is not None)
@@ -681,8 +686,9 @@ def science_payload(path: Path, role: str, protocol=CURRENT, comparison=False,*,
     if worker_consultation_question and role=='W' and value.get('stage_intent') in {'revise_h','review','extract'}:
         question=value.get('consultation_question')
         if not isinstance(question,str) or not question.strip():
+            roles='H/A/E' if worker_review_consultation else 'H/E'
             raise OutputRepairRequired('consultation_question_missing',
-                'Correct consultation_question: give the concrete nonblank question for H/A/E using retained candidates, originals and unresolved gaps; no new experiments.')
+                f'Correct consultation_question: give the concrete nonblank question for {roles} using retained candidates, originals and unresolved gaps; no new experiments.')
     return value
 
 
@@ -1987,6 +1993,7 @@ def _validate_worker_consultation(job, requester):
     if (not isinstance(question,str) or not question.strip() or job.get('consultation_question')!=question
             or any(source.get(key) or job.get(key) for key in ('final_only','final_report','formal_review',
                 'engineering_repair','author_correction','correction_request'))
+            or job['role']=='A' and source.get('worker_review_consultation') is False
             or source.get('purpose') is not None or source.get('evidence_return') is not None):
         raise ValueError('Worker consultation changed its original question or research scope')
 
@@ -3141,6 +3148,8 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
         job['execution_config_record']=policy['execution_config']
     if ((policy.get('delivery_review_policy') or {}).get('worker_delivery_owner') is True):
         job['worker_delivery_owner']=True
+    if ((policy.get('delivery_review_policy') or {}).get('worker_review_consultation') is False):
+        job['worker_review_consultation']=False
     advice = policy.get('role_guidance', {}).get(role)
     if advice is not None:
         job['role_guidance'] = advice
@@ -3994,6 +4003,13 @@ def validate_worker_delivery_owner(job, policy):
         raise ValueError('Worker delivery owner differs from its frozen configuration policy')
 
 
+def validate_worker_review_consultation(job, policy):
+    review_disabled=(policy.get('delivery_review_policy') or {}).get('worker_review_consultation') is False
+    if (('worker_review_consultation' in job) != review_disabled
+            or review_disabled and job['worker_review_consultation'] is not False):
+        raise ValueError('Worker review consultation differs from its frozen configuration policy')
+
+
 def load_validated_input_facts(root,work,job,*,base,policy,head,sources=None):
     from .protocol import require_job_format, require_settings_format
     require_job_format(job)
@@ -4040,6 +4056,7 @@ def load_validated_input_facts(root,work,job,*,base,policy,head,sources=None):
     delivery_review.validate_parent(job,sources)
     delivery_review.validate_state_parent(job,sources=sources,selected=policy.get('delivery_review_policy'))
     validate_worker_delivery_owner(job,policy)
+    validate_worker_review_consultation(job,policy)
     inputs=qualification.input_facts(root,job,base=base,head=head,sources=sources,
         review_binding=review_binding)
     document=qualification.validate_inputs_from_facts(root,job,facts=inputs)

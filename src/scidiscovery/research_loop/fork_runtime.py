@@ -246,6 +246,7 @@ def _load_selected_base_facts(root, selected, *, base, policy, head, bind_inputs
     delivery_review.validate_parent(job,sources)
     delivery_review.validate_state_parent(job,sources=sources,selected=review_policy)
     c.validate_worker_delivery_owner(job,selected['settings'])
+    c.validate_worker_review_consultation(job,selected['settings'])
     if policy.get('execution_authority_policy') is not None:
         for reference in job['direct_refs']:
             step = int(Path(reference['path']).parts[2])
