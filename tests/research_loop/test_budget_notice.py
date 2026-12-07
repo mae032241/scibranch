@@ -1320,7 +1320,7 @@ def test_delivery_correction_node_time_notice_is_unchanged(exhausted):
     assert len(alert['text'].encode('utf-8'))<=notice.MAX_NOTICE_BYTES
 
 
-@pytest.mark.parametrize('percent',[10,15])
+@pytest.mark.parametrize('percent',[10,30])
 @pytest.mark.parametrize('remaining,countdown',[
     (0.,0),(.99,0),(11.99,11),(104.9,104),(120.,120),(9999.,9999),
     (99_999_999.,99_999_999),(100_000_000.,None),

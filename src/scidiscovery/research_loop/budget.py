@@ -16,9 +16,9 @@ from . import accepted_budget, budget_limits, contracts, history, originals, del
 CONSULTATION_SOFT_MAX_SECONDS = 300.0
 CONSULTATION_SOFT_MIN_SECONDS = 60.0
 CONSULTATION_SOFT_FRACTION = 0.06
-DELIVERY_REVIEW_SOFT_MAX_SECONDS = 600.0
+DELIVERY_REVIEW_SOFT_MAX_SECONDS = 1800.0
 DELIVERY_REVIEW_SOFT_MIN_SECONDS = 180.0
-DELIVERY_REVIEW_SOFT_FRACTION = 0.08
+DELIVERY_REVIEW_SOFT_FRACTION = 0.15
 
 
 def consultation_soft_limits(job, targets, *, max_seconds=None):
@@ -3031,12 +3031,13 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
         or job.get('final_report') or job.get('final_only') or intent.get('output_repair') or intent.get('work_repair'))
     wall_worker=ordinary_w and settings.get('wall_deadline') is not None
     rework_policy=settings.get('delivery_review_policy') or {}
-    owner_rework_open=False
+    owner_initial_rework_open=False
     if wall_worker and job.get('worker_delivery_owner') is True and rework_policy.get('rework_enabled') is True:
         rework_state=delivery_review.validate_state(job)
-        owner_rework_open=(rework_state['resume_research_used']<rework_state['max_resume_research']
+        owner_initial_rework_open=(
+            rework_state['resume_research_used']==0 and rework_state['max_resume_research']>0
             if rework_state is not None else rework_policy.get('max_resume_research',0)>0)
-    worker_time_risk_percent=15 if owner_rework_open else 10
+    worker_time_risk_percent=30 if owner_initial_rework_open else 10
     followup_tokens={}
     if ordinary:
         for role in ('W','A') if job['role']=='H' else ():

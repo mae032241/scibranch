@@ -923,8 +923,8 @@ def test_wall_worker_shared_time_early_boundary(advice,seconds,expected):
         assert len(text.encode())<=budget_notice.MAX_NOTICE_BYTES
 
 
-@pytest.mark.parametrize('resume_used',[None,0,1],ids=['unfrozen','initial','resumed'])
-def test_wall_worker_delivery_owner_open_rework_warns_at_fifteen_percent(advice,resume_used):
+@pytest.mark.parametrize('resume_used',[None,0],ids=['unfrozen','initial'])
+def test_wall_worker_delivery_owner_initial_rework_warns_at_thirty_percent(advice,resume_used):
     root,job,_,limits,_,_,publish=advice(role='W',wall=True,
         rework_policy=dict(rework_enabled=True,max_resume_research=2))
     job['worker_delivery_owner']=True
@@ -935,8 +935,8 @@ def test_wall_worker_delivery_owner_open_rework_warns_at_fifteen_percent(advice,
             resume_research_used=resume_used,max_resume_research=2)
         assert delivery_review.validate_state(job) is not None
     seen_keys=set()
-    for seconds,key in ((30.01,None),(30.,'time-shared-early'),(29.99,'time-shared-early'),
-            (18.01,'time-shared-early'),(18.,'time-shared-risk'),(17.99,'time-shared-risk'),
+    for seconds,key in ((36.01,None),(36.,'time-shared-risk'),(35.99,'time-shared-risk'),
+            (30.,'time-shared-risk'),(18.,'time-shared-risk'),
             (12.,'time-shared-risk'),(0.,'time-shared-exhausted')):
         limits['seconds_remaining']=seconds
         hint=publish()
@@ -951,10 +951,8 @@ def test_wall_worker_delivery_owner_open_rework_warns_at_fifteen_percent(advice,
         assert len(text.encode('utf-8'))<=budget_notice.MAX_NOTICE_BYTES
         assert budget_notice.published_notices(hint)==hint['closeout_notices']
         if key=='time-shared-risk':
-            assert text.startswith('Shared time <=15%')
-            assert text==budget_notice.worker_shared_time_near_text(seconds,worker_delivery_owner=True,percent=15)
-        elif key=='time-shared-early':
-            assert text==budget_notice.worker_shared_time_early_text(seconds)
+            assert text.startswith('Shared time <=30%')
+            assert text==budget_notice.worker_shared_time_near_text(seconds,worker_delivery_owner=True,percent=30)
         if key not in seen_keys:
             seen_keys.add(key)
             assert budget_notice.hook_output(c.workspace(root,1),0)['hookSpecificOutput']['additionalContext']==text
@@ -965,12 +963,12 @@ def test_wall_worker_delivery_owner_open_rework_warns_at_fifteen_percent(advice,
 
 @pytest.mark.parametrize('enabled,maximum,resume_used,owner',[
     (False,2,None,True),(False,2,0,True),
-    (True,2,2,True),(True,1,1,True),
+    (True,2,1,True),(True,2,2,True),(True,1,1,True),
     (True,0,None,True),(True,0,0,True),
     (True,2,0,False),
-],ids=['disabled-unfrozen','disabled-frozen','slots-used','single-slot-used',
+],ids=['disabled-unfrozen','disabled-frozen','resumed-rework','slots-used','single-slot-used',
     'zero-unfrozen','zero-frozen','non-owner'])
-def test_wall_worker_without_open_owner_rework_keeps_ten_percent_risk(
+def test_wall_worker_without_initial_owner_rework_keeps_ten_percent_risk(
         advice,enabled,maximum,resume_used,owner):
     _,job,_,limits,_,_,publish=advice(role='W',wall=True,
         rework_policy=dict(rework_enabled=enabled,max_resume_research=maximum))
@@ -981,11 +979,14 @@ def test_wall_worker_without_open_owner_rework_keeps_ten_percent_risk(
         job['delivery_review_state']=dict(version=1,lineage_known=True,
             resume_research_used=resume_used,max_resume_research=maximum)
         assert delivery_review.validate_state(job) is not None
-    for seconds,key in ((18.,'time-shared-early'),(12.01,'time-shared-early'),
-            (12.,'time-shared-risk'),(11.99,'time-shared-risk'),(0.,'time-shared-exhausted')):
+    for seconds,key in ((36.,None),(30.,'time-shared-early'),(18.,'time-shared-early'),
+            (12.01,'time-shared-early'),(12.,'time-shared-risk'),(11.99,'time-shared-risk'),
+            (0.,'time-shared-exhausted')):
         limits['seconds_remaining']=seconds
         hint=publish()
-        assert hint['notice_keys']==key
+        assert hint.get('notice_keys')==key
+        if key is None:
+            continue
         text=hint['closeout_notices']['time']['text']
         assert len(text.encode('utf-8'))<=budget_notice.MAX_NOTICE_BYTES
         if key=='time-shared-risk':
@@ -1062,11 +1063,12 @@ def test_consultation_soft_limits_is_a_pure_advisory_projection(role,purpose,tar
 
 @pytest.mark.parametrize('total,target,expected', [
     (120.,1200.,120.),
-    (3600.,1200.,288.),
-    (10800.,1200.,600.),
-    (None,1200.,600.),
+    (3600.,1200.,540.),
+    (10800.,2400.,1620.),
+    (14400.,2400.,1800.),
+    (None,2400.,1800.),
     (3600.,120.,120.),
-    (3600.,288.,288.),
+    (3600.,540.,540.),
 ])
 def test_delivery_review_soft_limits_preserve_original_targets_and_job(total,target,expected):
     job = dict(role='A', step=2, evidence_return=delivery_review.make('delivery_review',1,0))
@@ -1121,7 +1123,7 @@ def test_advisory_soft_limits_apply_delivery_review_without_changing_consultatio
     targets = dict(max_seconds=1200.,max_observed_tokens=1000)
     assert budget.consultation_soft_limits(job,targets,max_seconds=3600.) is targets
     assert budget.advisory_soft_limits(job,targets,max_seconds=3600.) == dict(
-        max_seconds=288.,max_observed_tokens=1000)
+        max_seconds=540.,max_observed_tokens=1000)
     assert targets == dict(max_seconds=1200.,max_observed_tokens=1000)
     assert budget.advisory_soft_limits(job,None,max_seconds=3600.) is None
     unlimited = dict(max_seconds=None,max_observed_tokens=1000)
@@ -1186,7 +1188,7 @@ def test_delivery_review_native_startup_matches_runtime_soft_target_without_chan
     status = next(value for value in payloads if 'shared_observed_tokens_remaining' in value)
     hint = c.read(work/'work/prelaunch-budget-hint.json')
     intent = c.read(execution.origin(root,2)/'native-intent.json')
-    assert status['node_budget']['max_seconds'] == 288.0
+    assert status['node_budget']['max_seconds'] == 540.0
     assert hint['node_soft_target']['target_seconds'] == status['node_budget']['max_seconds']
     assert intent['budget_slice']['limits']['max_seconds'] == 900
     assert budget.node_limits(root,job)['max_seconds'] == 900
@@ -1251,7 +1253,7 @@ def test_delivery_review_time_warning_escalates_to_stop_probe_countdown(advice,t
 ],ids=['open','resume-closed','limit-closed'])
 def test_delivery_review_projected_node_target_fires_after_shared_window_advice(
         advice,review_limit,remaining,early_key,action):
-    targets={role:dict(max_seconds=1200.,max_observed_tokens=100) for role in 'HWAE'}
+    targets={role:dict(max_seconds=2400.,max_observed_tokens=100) for role in 'HWAE'}
     root,job,intent,limits,_,_,publish=advice(role='A',role_targets=targets,
         max_seconds=10800.,review_limit=review_limit)
     limits['seconds_remaining']=remaining
@@ -1266,12 +1268,12 @@ def test_delivery_review_projected_node_target_fires_after_shared_window_advice(
     if early_key:
         assert budget_notice.hook_output(work,0)['hookSpecificOutput']['additionalContext']==early['closeout_notices']['time']['text']
 
-    for duration,state in ((480.,'near'),(600.,'reached')):
+    for duration,state in ((1296.,'near'),(1620.,'reached')):
         # Round the sum up by one float step so cancellation preserves the threshold.
         limits['advance_seconds']=math.nextafter(anchor['advance_seconds']+duration,math.inf)
         hint=publish()
         assert hint['target_state']==state
-        assert hint['node_soft_target']['target_seconds']==600.
+        assert hint['node_soft_target']['target_seconds']==1620.
         assert hint['node_soft_target']['active_seconds']==pytest.approx(duration)
         if state=='near':
             assert hint.get('notice_keys')==early_key
@@ -1281,7 +1283,7 @@ def test_delivery_review_projected_node_target_fires_after_shared_window_advice(
             assert hint['notice_keys']=='time-node'
             alert=hint['closeout_notices']['time']
             assert alert['cause']=='node'
-            assert alert['text'].startswith('Time soft target (600s/600s). A: stop routine probes; decide now')
+            assert alert['text'].startswith('Time soft target (1620s/1620s). A: stop routine probes; decide now')
             assert action in alert['text']
             assert budget_notice.hook_output(work,0)['hookSpecificOutput']['additionalContext']==alert['text']
             assert budget_notice.hook_output(work,1) is None
@@ -1300,7 +1302,7 @@ def test_delivery_review_node_notice_respects_frozen_window_after_live_budget_ex
     assert delivery_review.rework_reason(job) is None
     assert delivery_review.rework_reason(job,action='resume_research')=='delivery_review_rework_window'
     limits['seconds_remaining']=900.
-    limits['advance_seconds']=math.nextafter(intent['budget_slice']['advance_seconds']+288.,math.inf)
+    limits['advance_seconds']=math.nextafter(intent['budget_slice']['advance_seconds']+540.,math.inf)
     hint=publish()
     assert hint['notice_keys']=='time-node'
     text=hint['closeout_notices']['time']['text']

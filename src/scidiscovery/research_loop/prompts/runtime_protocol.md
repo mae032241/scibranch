@@ -36,7 +36,7 @@ Close out the retained scientific work from completed original evidence. Report 
 
 ## review_probe_help
 
-Write your temporary reviewer script at code/<entry> within original native permissions. Probes run in private execution scratch. See Execution for limits, default timeout, candidate location and read-only/output bounds. Override the default timeout with `--timeout-seconds`. Bundle static hash/schema/coverage checks in one probe, then focus probes on top primary-objective failure modes, exact equation or physical invariants, worst slices, full representative runtime bottlenecks and post-rework regressions on original or admissible inputs—never invent pseudo-target benchmarks to grade or rank candidates. Do not modify original task files. No registration or general execution. Never repeat an uncertain run. See exp help run for CLI syntax.
+Write your temporary reviewer script at code/<entry> within original native permissions. Probes run in private execution scratch. See Execution for limits, default timeout, candidate location and read-only/output bounds. Override the default timeout with `--timeout-seconds`. Bundle lightweight schema and invariant checks in one probe, then focus probes on top primary-objective failure modes, exact equation or physical invariants, worst slices, full representative runtime bottlenecks and post-rework regressions on original or admissible inputs—never invent pseudo-target benchmarks to grade or rank candidates. Do not modify original task files. No registration or general execution. Never repeat an uncertain run. See exp help run for CLI syntax.
 
 ## extract_probe_help
 

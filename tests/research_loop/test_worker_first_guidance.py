@@ -1451,7 +1451,8 @@ def test_final_delivery_review_probe_prompt_is_narrow_and_task_relative(backend_
     assert 'See Execution for limits, default timeout, candidate location and read-only/output bounds.' in prompt
     assert 'See exp help run for CLI syntax.' in prompt
     assert 'Override the default timeout with `--timeout-seconds`.' in prompt and 'stdout/stderr only' in prompt
-    assert 'Bundle static hash/schema/coverage checks in one probe' in prompt and 'post-rework regressions' in prompt
+    assert 'Bundle lightweight schema and invariant checks in one probe' in prompt and 'post-rework regressions' in prompt
+    assert 'static hash' not in prompt
     assert 'focus probes on top primary-objective failure modes' in prompt
     assert 'verify every independent requirement, enumerable real-data items and boundary cases' not in prompt
     assert 'never invent pseudo-target benchmarks to grade or rank candidates' in prompt

@@ -298,14 +298,21 @@ def test_assessor_delivery_review_requires_direct_probes_and_preserves_existing_
 
 def test_assessor_distinguishes_pseudo_target_success_from_material_negative_evidence():
     instruction = prompts.load('role_a', 'instruction')
-    assert ('Never certify success, score, rank, pick a winner or reject a candidate using fabricated '
-        'pseudo-targets or proxy benchmarks;') in instruction
+    falsification = (
+        'Original-data holdout or cross-validation failures, physical or residual breakdowns, '
+        'cross-modal conflicts and validation leakage can falsify claims and justify return;'
+    )
+    guardrail = (
+        'do not certify success, score, rank, pick a winner or reject a candidate using fabricated '
+        'pseudo-targets or proxy benchmarks.'
+    )
+    assert falsification in instruction and guardrail in instruction
+    assert instruction.index(falsification) < instruction.index(guardrail)
     assert 'select or reject candidates using synthetic or source-resampled' not in instruction
     for evidence in (
         "W's validation",
-        'original-data holdout or cross-validation failures, physical or residual breakdowns, cross-modal conflicts '
-        'and validation leakage can falsify claims and justify return.',
         'invariants on original or admissible inputs',
+        'Cite deciding evidence.',
     ):
         assert evidence in instruction
 
@@ -327,28 +334,42 @@ def test_assessor_returns_feasible_primary_gaps_before_accepting_limitations():
     ):
         assert text.count(clause) == 1
         assert clause not in phase
-    assert ('On initial review, do not accept a material feasible gap merely because '
-        'the candidate beats an earlier baseline or lists it in `limitations`.') == phase
+    for phase_clause in (
+        'Beating a baseline never closes an open primary or runtime gap.',
+        'real-data discrepancies',
+        'slice/boundary errors',
+        'recall gaps',
+        'timed-out core probes',
+        'logic/code flaws or runtime bottlenecks',
+        'via `limitations`',
+        'deliver with limitations only once feasible checks/rework are exhausted or blocked',
+    ):
+        assert phase_clause in phase
+    assert 'unquantified reproduction mismatches' not in phase
     raw = prompts.sections('role_a')[section]
     assert '{{> role_a#delivery_judgment}}' not in raw
     assert '{{return_routing}}' in raw and '{{phase}}' in raw
 
 
 @pytest.mark.parametrize('section', ['contract_delivery_review_open', 'contract_delivery_review_closed'])
-def test_assessor_batches_review_then_probes_top_scientific_risks(section):
+def test_assessor_audits_full_scope_from_first_principles_and_probes_top_risks(section):
     strategy = prompts.load('role_a', 'delivery_review_strategy')
     text = (prompts.render('role_a', section, phase='Frozen phase.',
         return_routing=prompts.load('role_a', 'delivery_return_routing_full'))
         if section == 'contract_delivery_review_open' else prompts.load('role_a', section))
     assert text.count(strategy) == 1
     for clause in (
-        'Batch routine schema, reproduction, coverage and invariant checks in one script.',
-        'Focus probes on the top two or three risks.',
-        'worst-slice or outlier residuals',
-        'audit frozen code and history (`inputs/code`, `inputs/code.git`)',
-        'full representative end-to-end timing for runtime targets',
+        'Audit every independent requirement and enumerable real-data item/regime (including omitted/settled ones)',
+        "from first principles—scrutinize W's modeling assumptions and result logic rather than re-running W's tests",
+        'Inspect frozen code/history (`inputs/code`, `inputs/code.git`), retained logs and physical/math invariants',
+        'batch lightweight schema and invariant checks in one script',
+        'worst/borderline outliers',
+        'unexplained reversals',
+        'full end-to-end runtime',
+        "never skip worst/borderline or runtime probes on W's prose alone",
     ):
         assert clause in strategy
+    assert 'exact-byte reproduction' not in strategy
 
 
 @pytest.mark.parametrize('section', [
