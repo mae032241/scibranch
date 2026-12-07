@@ -694,7 +694,9 @@ def test_real_v3_final_correction_seals_without_loading_live_research(tmp_path,m
 
 def test_h_consultation_keeps_requesting_worker_binding():
     question='What flips the label?'
-    for same_session,reply_target in ((True,'Your reply goes back to the same W session.'),
+    for same_session,reply_target in ((True,
+                'Your reply normally returns to the same W session, though it may fall back to a new W context; '
+                'keep your conclusion, evidence links and limits self-contained.'),
             (False,'Your reply goes to a new W that has not seen this exchange.')):
         h_consult=guidance.worker_consultation(1,'Need rival hypotheses.',question=question,
             intent='revise_h',same_session=same_session)
