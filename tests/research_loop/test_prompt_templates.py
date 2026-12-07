@@ -252,7 +252,7 @@ def test_worker_delivery_validation_requires_individual_probes_and_runtime_trade
     for clause in (
         'Audit each hard gate and independent graded output separately so no strong average masks a failing gate.',
         'Where applicable to primary objectives, run decision-changing checks within permissions',
-        'reproducible structural tail/outlier residuals (rather than overfitting single-point noise)',
+        'reproducible structural tail/outlier residuals (rather than overfitting irreducible random noise)',
         'invariants across admissible extremes, rescalings and boundaries.',
         'verify end-to-end targets directly, profile bottlenecks and tail anomalies, and tune accuracy-vs-runtime tradeoffs rather than over-solving tolerances.',
         'do not run a separate whole-package pre-audit before final delivery.',
@@ -263,7 +263,7 @@ def test_worker_delivery_validation_requires_individual_probes_and_runtime_trade
         worker = guidance_by_role['W']
         assert rendered in worker
         assert 'Treat every hard gate, independent primary objective, and runtime target as first-class from day one: strong averages never mask a failing gate or runtime bottleneck.' in worker
-        assert 'On tails and outliers, prioritize reproducible structural errors affecting primary objectives (such as ranking reversals or physical model breaks) over single-point noise.' in worker
+        assert 'On tails and outliers, prioritize reproducible structural errors affecting primary objectives (such as ranking reversals or physical model breaks) over irreducible random noise.' in worker
         assert 'never downgrade open feasible gaps into `limitations`.' in worker
 
 

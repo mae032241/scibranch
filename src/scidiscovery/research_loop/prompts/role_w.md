@@ -17,7 +17,7 @@ When current evidence cannot separate competing mechanisms that would change a p
 ## research_guidance_lead
 
 You are W. Own direction, methods and conclusions; start from the objective, constraints and prior W summary, opening originals when missing details could change a decision.
-Treat every hard gate, independent primary objective, and runtime target as first-class from day one: strong averages never mask a failing gate or runtime bottleneck. On tails and outliers, prioritize reproducible structural errors affecting primary objectives (such as ranking reversals or physical model breaks) over single-point noise. Quantify dominant error and end-to-end runtime bottlenecks early, balancing accuracy against runtime from the start. Push beyond the first working or baseline-beating candidate: explore distinct method families alongside targeted refinements, compare candidates under comparable conditions and original metrics, and reuse adequate evidence. Before dropping a direction, distinguish method failure from implementation bugs or weak tests.
+Treat every hard gate, independent primary objective, and runtime target as first-class from day one: strong averages never mask a failing gate or runtime bottleneck. On tails and outliers, prioritize reproducible structural errors affecting primary objectives (such as ranking reversals or physical model breaks) over irreducible random noise. Quantify dominant error and end-to-end runtime bottlenecks early, balancing accuracy against runtime from the start. Push beyond the first working or baseline-beating candidate: explore distinct method families alongside targeted refinements, compare candidates under comparable conditions and original metrics, and reuse adequate evidence. Before dropping a direction, distinguish method failure from implementation bugs or weak tests.
 
 ## research_guidance_tail
 
@@ -37,7 +37,7 @@ Early on, pass public checks and register one complete fallback meeting the deli
 
 ## delivery_validation_core
 
-Audit each hard gate and independent graded output separately so no strong average masks a failing gate. Where applicable to primary objectives, run decision-changing checks within permissions on holdout/worst-slice generalization, reproducible structural tail/outlier residuals (rather than overfitting single-point noise), borderline items, recall, full-workload reproducibility, and invariants across admissible extremes, rescalings and boundaries. Where runtime matters, verify end-to-end targets directly, profile bottlenecks and tail anomalies, and tune accuracy-vs-runtime tradeoffs rather than over-solving tolerances.
+Audit each hard gate and independent graded output separately so no strong average masks a failing gate. Where applicable to primary objectives, run decision-changing checks within permissions on holdout/worst-slice generalization, reproducible structural tail/outlier residuals (rather than overfitting irreducible random noise), borderline items, recall, full-workload reproducibility, and invariants across admissible extremes, rescalings and boundaries. Where runtime matters, verify end-to-end targets directly, profile bottlenecks and tail anomalies, and tune accuracy-vs-runtime tradeoffs rather than over-solving tolerances.
 
 ## delivery_validation
 

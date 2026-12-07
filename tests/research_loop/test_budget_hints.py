@@ -1088,22 +1088,26 @@ def test_delivery_review_soft_limits_preserve_original_targets_and_job(total,tar
     assert json.dumps(job,sort_keys=True) == original_job
 
 
-@pytest.mark.parametrize('total,target,start_remaining,rework_seconds,resume_used,max_resume,expected', [
-    (3600.,1200.,1080.,600.,0,2,420.),
-    (6300.,2400.,1575.,630.,0,2,885.),
-    (10800.,2400.,900.,1080.,0,2,840.),
-    (10800.,2400.,900.,600.,2,2,840.),
-    (3600.,1200.,700.,600.,0,2,180.),
-    (3600.,1200.,300.,600.,0,2,240.),
-    (3600.,1200.,100.,600.,0,2,40.),
-    (3600.,1200.,30.,600.,0,2,0.),
-    (3600.,1200.,3000.,600.,0,2,540.),
-],ids=['3600-open-headroom','6300-open-headroom','10800-late-window-closed',
-    '10800-late-slots-closed','3600-open-min-floor','3600-resume-closed-margin',
-    '3600-all-closed-margin','3600-below-margin','3600-abundant-headroom'])
+@pytest.mark.parametrize('total,target,start_remaining,rework_seconds,corrections_used,resume_used,max_resume,expected', [
+    (3600.,1200.,1080.,600.,0,0,2,420.),
+    (6300.,2400.,1575.,630.,0,0,2,885.),
+    (10800.,2400.,1000.,1080.,0,0,2,400.),
+    (10800.,2400.,900.,1080.,0,0,2,300.),
+    (10800.,2400.,900.,1080.,1,0,2,840.),
+    (10800.,2400.,900.,600.,0,2,2,840.),
+    (3600.,1200.,700.,600.,0,0,2,60.),
+    (3600.,1200.,300.,600.,0,0,2,60.),
+    (3600.,1200.,300.,600.,1,0,2,240.),
+    (3600.,1200.,100.,600.,0,0,2,40.),
+    (3600.,1200.,30.,600.,0,0,2,0.),
+    (3600.,1200.,3000.,600.,0,0,2,540.),
+],ids=['3600-open-headroom','6300-open-headroom','10800-correction-only-1000',
+    '10800-correction-only-900','10800-late-window-all-closed',
+    '10800-late-slots-closed','3600-tight-rework-60-floor','3600-tight-correction-60-floor',
+    '3600-correction-used-margin','3600-all-closed-margin','3600-below-margin','3600-abundant-headroom'])
 def test_delivery_review_soft_limits_clamp_to_frozen_window_and_rework_headroom(
-        total,target,start_remaining,rework_seconds,resume_used,max_resume,expected):
-    job = dict(role='A',step=2,evidence_return=delivery_review.make('delivery_review',1,0),
+        total,target,start_remaining,rework_seconds,corrections_used,resume_used,max_resume,expected):
+    job = dict(role='A',step=2,evidence_return=delivery_review.make('delivery_review',1,corrections_used),
         delivery_review_state=dict(version=1,lineage_known=True,
             resume_research_used=resume_used,max_resume_research=max_resume,
             window=dict(seconds_remaining=start_remaining,total_seconds=total,
@@ -1340,7 +1344,7 @@ def test_delivery_review_node_notice_respects_frozen_window_after_live_budget_ex
     limits['advance_seconds']=math.nextafter(intent['budget_slice']['advance_seconds']+540.,math.inf)
     hint=publish()
     assert hint['notice_keys']=='time-node'
-    assert hint['node_soft_target']['target_seconds']==240.
+    assert hint['node_soft_target']['target_seconds']==60.
     text=hint['closeout_notices']['time']['text']
     assert 'Return via continue_w' in text and 'No resume_research.' in text
     assert 'resume_research/' not in text

@@ -65,7 +65,7 @@ def test_actual_prepared_worker_and_a_views_deliver_current_advice_and_exact_dom
                 assert 'ask an independent reviewer (A) for scoped critique' in rendered
                 assert 'strong averages never mask a failing gate or runtime bottleneck.' in rendered
                 assert 'prioritize reproducible structural errors affecting primary objectives' in rendered
-                assert 'over single-point noise.' in rendered
+                assert 'over irreducible random noise.' in rendered
                 assert 'container' not in rendered.lower()
     assert 'delivery_selection' not in judge_view
     if domain:

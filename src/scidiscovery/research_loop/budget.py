@@ -18,6 +18,7 @@ CONSULTATION_SOFT_MIN_SECONDS = 60.0
 CONSULTATION_SOFT_FRACTION = 0.06
 DELIVERY_REVIEW_SOFT_MAX_SECONDS = 1800.0
 DELIVERY_REVIEW_SOFT_MIN_SECONDS = 180.0
+DELIVERY_REVIEW_TIGHT_MIN_SECONDS = 60.0
 DELIVERY_REVIEW_SOFT_FRACTION = 0.15
 DELIVERY_REVIEW_SOFT_MARGIN_SECONDS = 60.0
 
@@ -48,11 +49,14 @@ def delivery_review_soft_limits(job, targets, *, max_seconds=None):
         start_remaining = window.get('seconds_remaining') if isinstance(window, dict) else None
         if type(start_remaining) in (int, float) and 0 <= start_remaining < float('inf'):
             cap = min(cap, max(0.0, start_remaining - DELIVERY_REVIEW_SOFT_MARGIN_SECONDS))
+            open_window = None
             if delivery_review.rework_reason(job, action='resume_research') is None:
-                rework_seconds = window.get('rework_seconds')
-                if type(rework_seconds) in (int, float) and 0 <= rework_seconds < float('inf'):
-                    rework_headroom = start_remaining - rework_seconds - DELIVERY_REVIEW_SOFT_MARGIN_SECONDS
-                    cap = min(cap, max(DELIVERY_REVIEW_SOFT_MIN_SECONDS, rework_headroom))
+                open_window = window.get('rework_seconds')
+            elif delivery_review.rework_reason(job, action='continue_w') is None:
+                open_window = delivery_review.correction_window_seconds(window)
+            if type(open_window) in (int, float) and 0 <= open_window < float('inf'):
+                headroom = start_remaining - open_window - DELIVERY_REVIEW_SOFT_MARGIN_SECONDS
+                cap = min(cap, max(DELIVERY_REVIEW_TIGHT_MIN_SECONDS, headroom))
         if targets['max_seconds'] > cap:
             return dict(targets, max_seconds=cap)
     return targets
