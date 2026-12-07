@@ -880,10 +880,16 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
         advice_step=continuity.get('advice_step')
         if type(advice_step) is int and 0<advice_step<job['step']:
             path=f'inputs/parents/{advice_step:03d}/conclusion.json'
-            advice=next((parent for parent in task.get('parents',[])
-                if parent.get('conclusion')==path and parent.get('relation')=='consultation_advice'
-                and any(isinstance(parent.get(key),str) and parent[key].strip()
-                    for key in ('scientific_result','summary'))),None)
+            advice_parent=next((parent for parent in task.get('parents',[])
+                if parent.get('conclusion')==path),None)
+            advice=(advice_parent if advice_parent is not None
+                and advice_parent.get('relation')=='consultation_advice'
+                and any(isinstance(advice_parent.get(key),str) and advice_parent[key].strip()
+                    for key in ('scientific_result','summary')) else None)
+            if (same_context and not repairs and not author and not final_return
+                    and advice_parent is not None and advice_parent.get('role')=='E'):
+                prompt+=(' Verify key decision-relevant numbers, units, scope and boundary items against exact source originals, '
+                    'and check recall for omissions after any lossy or single-pass scan (such as OCR); keep missing evidence explicit.')
             if advice is None:
                 prompt+=f' Read the new advice in {path}.'
             elif same_context or brief is None:

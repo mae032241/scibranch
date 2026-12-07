@@ -943,6 +943,38 @@ def test_same_thread_historical_consultation_without_inline_advice_keeps_origina
     assert 'Consultation advice:' not in prompt
 
 
+@pytest.mark.parametrize('role',['H','A','E'])
+@pytest.mark.parametrize('inline',[True,False],ids=['inline','path-only'])
+def test_same_session_extraction_return_reminds_w_to_verify_without_changing_static_prefix(role,inline):
+    original='inputs/parents/002/conclusion.json'
+    job=dict(role='W',step=3,handoff_protocol=c.HANDOFF_PROTOCOL,scientific_response_fields=[],
+        research_strategy_version=3,worker_continuation=dict(advice_step=2))
+    parent=dict(conclusion=original,role=role)
+    if inline:
+        parent.update(relation='consultation_advice',scientific_result='Extracted table values.')
+    task=dict(parents=[parent])
+    intent=dict(context_mode='same_session',worker_continuation=dict(version=1,requester_step=1,
+        advice_step=2,mode='resume_requested'))
+    prompt,instruction,_=native.render_scientific_request(job,task,intent,
+        backend_name='codex',instruction_transport='developer')
+    check='Verify key decision-relevant numbers, units, scope and boundary items against exact source originals'
+    recall='check recall for omissions after any lossy or single-pass scan (such as OCR)'
+    assert (check in prompt)==(role=='E')
+    assert (recall in prompt)==(role=='E')
+    assert check not in instruction and recall not in instruction
+    if role=='E':
+        fresh_prompt,fresh_instruction,_=native.render_scientific_request(job,task,
+            dict(context_mode='new_context',worker_continuation=dict(version=1,requester_step=1,
+                advice_step=2,mode='new_context')),
+            backend_name='codex',instruction_transport='developer')
+        assert fresh_instruction==instruction
+        assert check not in fresh_prompt
+        repair_prompt,_,_=native.render_scientific_request(job,task,
+            dict(intent,output_repair=dict(code='bad_json',diagnostic='fix')),
+            backend_name='codex',instruction_transport='developer')
+        assert check not in repair_prompt
+
+
 def _unsubmitted_consultation_outcome(session):
     return dict(stop_reason='native_launch_failed',native_started=False,returncode=None,
         terminal_observed=False,native_activity_observed=False,native_thread_event=None,
