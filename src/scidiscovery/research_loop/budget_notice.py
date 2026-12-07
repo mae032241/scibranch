@@ -115,7 +115,7 @@ def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, t
         target_overrun=False, shared_risk=False, shared_early=False, shared_expired=False, shared_exhausted=False, followup_tokens=None,
         author=False, final_return=False, wall_deadline=False, used=None, target=None, shared_remaining=None,
         delivery_rework_closed=False, delivery_rework_time_closed=None, delivery_resume_closed=False,
-        shared_risk_percent=10):
+        shared_risk_percent=10, shared_early_percent=25):
     """Render only already-loaded observations; unknown usage is never zero."""
     if dimension not in {'token', 'time'}:
         raise ValueError('Unknown budget advice dimension')
@@ -235,7 +235,7 @@ def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, t
         text = worker_shared_time_near_text(shared_remaining,
             worker_delivery_owner=job.get('worker_delivery_owner') is True, percent=shared_risk_percent)
     elif ordinary_w and dimension == 'time' and wall_deadline and shared_early and not shared_reached:
-        text = worker_shared_time_early_text(shared_remaining)
+        text = worker_shared_time_early_text(shared_remaining, percent=shared_early_percent)
     elif ordinary_w and dimension == 'token' and shared_risk and not shared_reached:
         text = WORKER_SHARED_TOKEN_NEAR_TEXT
     elif (job['role'] == 'W' and not (job.get('purpose') == 'closeout'
@@ -280,10 +280,12 @@ def _format_remaining_seconds(remaining):
         if type(remaining) is not bool and _finite(remaining) and remaining >= 0 else None)
 
 
-def worker_shared_time_early_text(remaining=None):
+def worker_shared_time_early_text(remaining=None, *, percent=25):
     """Remind W to balance shared time without changing permissions."""
-    generic_lead = 'Shared time <=25% remaining.'
-    lead = (f'Shared time <=25% (~{int(math.floor(remaining))}s left).'
+    if type(percent) is not int or not 0 < percent < 100:
+        raise ValueError('Shared time early percent must be an integer between 0 and 100')
+    generic_lead = f'Shared time <={percent}% remaining.'
+    lead = (f'Shared time <={percent}% (~{int(math.floor(remaining))}s left).'
         if type(remaining) is not bool and _finite(remaining) and remaining >= 0 else generic_lead)
     suffix = (' Prioritize decisive checks, register your best verified candidate, and avoid oversized runs near cutoff. '
         'Permissions hold; unknown usage != 0.')
@@ -453,8 +455,8 @@ def notice_key(dimension, notice, *, shared_exhausted=False, node_level=None):
             return dimension + '-node'
         if dimension == 'time' and not shared_exhausted:
             text = notice['text']
-            if text.startswith(('Shared time <=25%',
-                    'Time budget risk. A: deliver, reject all with finish, or continue_w')):
+            if (text.startswith('Time budget risk. A: deliver, reject all with finish, or continue_w')
+                    or text.startswith('Shared time <=') and 'Prioritize decisive checks,' in text):
                 return 'time-shared-early'
             if text.startswith(('Rework window closed. A:',
                     'Time budget risk. A: conclude from originals; exact deliver or reject all with finish.')):

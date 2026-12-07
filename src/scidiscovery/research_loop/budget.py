@@ -19,6 +19,7 @@ CONSULTATION_SOFT_FRACTION = 0.06
 DELIVERY_REVIEW_SOFT_MAX_SECONDS = 1800.0
 DELIVERY_REVIEW_SOFT_MIN_SECONDS = 180.0
 DELIVERY_REVIEW_SOFT_FRACTION = 0.15
+DELIVERY_REVIEW_SOFT_MARGIN_SECONDS = 60.0
 
 
 def consultation_soft_limits(job, targets, *, max_seconds=None):
@@ -42,6 +43,16 @@ def delivery_review_soft_limits(job, targets, *, max_seconds=None):
                 max(DELIVERY_REVIEW_SOFT_MIN_SECONDS, DELIVERY_REVIEW_SOFT_FRACTION * max_seconds))
         else:
             cap = DELIVERY_REVIEW_SOFT_MAX_SECONDS
+        state = delivery_review.validate_state(job)
+        window = state.get('window') if state is not None else None
+        start_remaining = window.get('seconds_remaining') if isinstance(window, dict) else None
+        if type(start_remaining) in (int, float) and 0 <= start_remaining < float('inf'):
+            cap = min(cap, max(0.0, start_remaining - DELIVERY_REVIEW_SOFT_MARGIN_SECONDS))
+            if delivery_review.rework_reason(job, action='resume_research') is None:
+                rework_seconds = window.get('rework_seconds')
+                if type(rework_seconds) in (int, float) and 0 <= rework_seconds < float('inf'):
+                    rework_headroom = start_remaining - rework_seconds - DELIVERY_REVIEW_SOFT_MARGIN_SECONDS
+                    cap = min(cap, max(DELIVERY_REVIEW_SOFT_MIN_SECONDS, rework_headroom))
         if targets['max_seconds'] > cap:
             return dict(targets, max_seconds=cap)
     return targets
@@ -3037,7 +3048,8 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
         owner_initial_rework_open=(
             rework_state['resume_research_used']==0 and rework_state['max_resume_research']>0
             if rework_state is not None else rework_policy.get('max_resume_research',0)>0)
-    worker_time_risk_percent=30 if owner_initial_rework_open else 10
+    worker_time_risk_percent=25 if owner_initial_rework_open else 10
+    worker_time_early_percent=35 if owner_initial_rework_open else 25
     followup_tokens={}
     if ordinary:
         for role in ('W','A') if job['role']=='H' else ():
@@ -3102,7 +3114,7 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
                 if limits['max_seconds'] is not None else budget_notice.DELIVERY_REVIEW_LOW_TIME_SECONDS)
             shared_risk=shared_seconds is not None and shared_seconds<=low_time
         shared_early=(dimension=='time' and wall_worker and shared_seconds is not None
-            and limits['max_seconds'] is not None and shared_seconds<=.25*limits['max_seconds']
+            and limits['max_seconds'] is not None and shared_seconds<=(worker_time_early_percent/100.0)*limits['max_seconds']
             and not shared_risk and not shared_reached)
         if delivery_review.scope(job)=='delivery_review':
             rework_refusal=(delivery_review.rework_reason(job)
@@ -3118,6 +3130,7 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
             shared_reached=shared_reached,shared_risk=shared_risk,shared_early=shared_early,
             shared_remaining=shared_seconds if dimension=='time' else None,
             shared_risk_percent=worker_time_risk_percent if dimension=='time' else 10,
+            shared_early_percent=worker_time_early_percent if dimension=='time' else 25,
             shared_expired=dimension=='time' and budget_limits.reached(shared_seconds),
             shared_exhausted=(shared_reached if ordinary_w else
                 budget_limits.reached(remaining) or budget_limits.reached(shared_seconds)),

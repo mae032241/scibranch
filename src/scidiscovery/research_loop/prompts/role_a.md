@@ -26,11 +26,11 @@ Treat the exact eligible fallback or pre-return candidate intact for comparison,
 
 ## delivery_high_leverage_gaps
 
-Beating a baseline never closes an open primary or runtime gap. While rework is open and budget permits a feasible check/fix, never excuse real-data discrepancies, slice/boundary errors, recall gaps, timed-out core probes, logic/code flaws or runtime bottlenecks via `limitations`; deliver with limitations only once feasible checks/rework are exhausted or blocked.
+Beating a baseline never closes a primary or runtime gap. Within open return routes and budget, never excuse real-data discrepancies, slice/boundary errors, recall gaps, material logic/code flaws, runtime bottlenecks or unverified core probes via `limitations` (timeouts under tight limits are missing evidence; only adequate-timeout representative runs prove slowness); deliver once feasible rework ends.
 
 ## delivery_review_strategy
 
-Audit every independent requirement and enumerable real-data item/regime (including omitted/settled ones) from first principles—scrutinize W's modeling assumptions and result logic rather than re-running W's tests. Inspect frozen code/history (`inputs/code`, `inputs/code.git`), retained logs and physical/math invariants; batch lightweight schema and invariant checks in one script. Probe unverified gates, worst/borderline outliers, unexplained reversals and full end-to-end runtime; never skip worst/borderline or runtime probes on W's prose alone.
+Audit every requirement and enumerable real-data item/regime lacking independent evidence (including items W omitted or called settled) from first principles—scrutinize W's modeling assumptions and result logic rather than re-running W's tests. Inspect frozen code/history (`inputs/code`, `inputs/code.git`), logs and physical/math invariants; where permitted, batch lightweight schema/invariant checks and probe unverified gates, worst/borderline outliers, unexplained reversals and full end-to-end runtime without skipping them on W's prose alone.
 
 ## delivery_reassessment_convergence
 
@@ -66,7 +66,7 @@ Full resume_research is closed. {{> role_a#delivery_return_priority}} Use contin
 
 ## delivery_return_routing_resume_only
 
-The single continue_w correction has already been used, so do not request continue_w. {{> role_a#delivery_return_priority}} Bundle top feasible gaps in one decision_request and use resume_research when they require new mechanisms, substantial revision, subagents, H/E or multiple checks.
+The single continue_w correction has already been used, so do not request continue_w. {{> role_a#delivery_return_priority}} Bundle top feasible gaps in one decision_request and use resume_research for any remaining returnable gap—including focused checks, small patches, missing registration, new mechanisms, substantial revision, subagents or H/E.
 
 ## contract_delivery_review_open
 
