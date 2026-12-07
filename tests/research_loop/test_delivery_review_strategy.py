@@ -1784,5 +1784,5 @@ def test_used_correction_leaves_only_full_research_window(remaining,choices):
     if remaining >= 600.:
         contract = guidance.role_contract(job)
         assert 'The single continue_w correction has already been used' in contract
-        assert 'use resume_research when' in contract and 'do not request continue_w' in contract
+        assert 'use resume_research for any remaining returnable gap' in contract and 'do not request continue_w' in contract
         assert 'Use continue_w only' not in contract
