@@ -3196,7 +3196,9 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
         temporary='.budget-hint-'+os.urandom(12).hex()+'.tmp'
         item=os.open(temporary,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600,dir_fd=fd)
         with os.fdopen(item,'wb') as stream:
-            stream.write(data);stream.flush();os.fsync(stream.fileno());os.fchmod(stream.fileno(),0o400)
+            # Ephemeral same-host advisory hint relies on atomic os.replace in the page cache;
+            # physical disk fsync must not block synchronous metadata hook callbacks under I/O load.
+            stream.write(data);stream.flush();os.fchmod(stream.fileno(),0o400)
         current=os.stat(directory,follow_symlinks=False)
         if (current.st_dev,current.st_ino)!=(identity.st_dev,identity.st_ino):return
         os.replace(temporary,'budget-status.json',src_dir_fd=fd,dst_dir_fd=fd);temporary=None

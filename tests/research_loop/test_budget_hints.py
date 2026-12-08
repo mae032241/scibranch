@@ -1396,3 +1396,31 @@ def test_delivery_review_shared_risk_receipts_preserve_each_rework_transition(tm
     assert 'deliver or finish JSON now' in delivered[2] and 'No rework/extra FINAL' in delivered[2]
     assert 'exact deliver or reject all with finish' in delivered[3]
     assert len(set(delivered))==4
+
+
+def test_write_node_hint_atomically_replaces_without_fsync(advice,monkeypatch):
+    root,job,_,_,_,_,publish=advice(role='W')
+    hint_path=c.workspace(root,job['step'])/'work/budget-status.json'
+    real_fsync=budget.os.fsync
+    replace=budget.os.replace
+    replacements=[]
+    hint_fsyncs=[]
+
+    def checked_fsync(fd):
+        target=budget.os.readlink(f'/proc/self/fd/{fd}')
+        if '.budget-hint-' in target or target.endswith('/budget-status.json'):
+            hint_fsyncs.append(target)
+        return real_fsync(fd)
+
+    def checked_replace(src,dst,**kwargs):
+        if dst=='budget-status.json':
+            replacements.append(src)
+        return replace(src,dst,**kwargs)
+
+    monkeypatch.setattr(budget.os,'fsync',checked_fsync)
+    monkeypatch.setattr(budget.os,'replace',checked_replace)
+    hint=publish()
+    assert hint['scope']==budget_notice.SCOPE
+    assert hint_fsyncs==[]
+    assert len(replacements)==1
+    assert hint_path.is_file() and (hint_path.stat().st_mode & 0o777)==0o400
