@@ -93,6 +93,13 @@ for line in sys.stdin:
         pass
     elif kind == 'get_commands':
         data = dict(commands=[])
+        if mode == 'premature_null_settled_with_commands':
+            sys.stdout.write(
+                json.dumps(dict(type='response', id=cmd['id'], command=kind, success=True, data=data)) + '\n'
+                + json.dumps(dict(type='agent_settled', aborted=None)) + '\n'
+            )
+            sys.stdout.flush()
+            continue
     elif kind == 'get_session_stats':
         data = dict(sessionFile=str(path), sessionId='exact-session', contextUsage=dict(tokens=10, contextWindow=100))
     elif kind == 'prompt':
@@ -855,4 +862,39 @@ def test_pi_recheck_prefix_failure_reports_not_submitted_with_zero_prompt_bytes(
     diagnostics = [e['diagnostic'] for e in events if e.get('type') == 'transport.diagnostic']
     assert diagnostics == [dict(
         phase='rpc_response', code='native_io_error',
+        original_call_state='not_submitted', thread_bound=True, turn_bound=False)]
+
+
+@pytest.mark.process_e2e
+def test_pi_premature_null_settled_before_prompt_write_reports_not_submitted(tmp_path, monkeypatch):
+    peer = tmp_path / 'fake_pi.py'
+    peer.write_text(FAKE_PI_STALL_PEER)
+    session = tmp_path / 'sessions' / 'pi-session.jsonl'
+    session.parent.mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('PI_STALL_MODE', 'premature_null_settled_with_commands')
+
+    written_to_stdin = bytearray()
+    real_write = pi_transport.os.write
+    child_stdin_fd = []
+
+    def tracking_write(fd, data):
+        if child_stdin_fd and fd == child_stdin_fd[0]:
+            written_to_stdin.extend(data)
+        return real_write(fd, data)
+
+    def fake_popen(child, **kwargs):
+        proc = subprocess.Popen([sys.executable, str(peer), *child[1:]], **kwargs)
+        child_stdin_fd.append(proc.stdin.fileno())
+        return proc
+
+    monkeypatch.setattr(pi_transport.os, 'write', tracking_write)
+    events = []
+    rc = pi_transport.run(_transport_argv(session), 'Prompt never written', events.append, popen=fake_popen)
+    assert rc == 1
+    sent = [json.loads(line) for line in written_to_stdin.decode('utf-8').splitlines() if line]
+    assert not any(cmd.get('type') == 'prompt' for cmd in sent)
+    diagnostics = [e['diagnostic'] for e in events if e.get('type') == 'transport.diagnostic']
+    assert diagnostics == [dict(
+        phase='rpc_response', code='terminal_status_unavailable',
         original_call_state='not_submitted', thread_bound=True, turn_bound=False)]

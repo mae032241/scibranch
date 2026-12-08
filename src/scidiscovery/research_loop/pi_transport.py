@@ -1020,7 +1020,10 @@ def run(argv, prompt, emit, *, popen=subprocess.Popen, clock=time.monotonic,
     except (OSError, ValueError, TypeError, UnicodeError, RecursionError, subprocess.TimeoutExpired) as error:
         fault(error)
         if invalid_settlement:
-            emit(_stall_diagnostic('turn_completion', 'terminal_status_unavailable', 'unknown',
+            emit(_stall_diagnostic(
+                'turn_completion' if prompt_submitted else 'rpc_response',
+                'terminal_status_unavailable',
+                'unknown' if prompt_submitted else 'not_submitted',
                 thread_bound=binding.session_id is not None, turn_bound=binding.accepted))
         elif stall.stalled:
             emit(_stall_diagnostic('event_stream', 'native_turn_stalled', 'unknown',
