@@ -28,10 +28,10 @@ def _protocol_adapter():
 
 
 def test_stall_defaults_and_interval_parser_are_shared_across_transports(monkeypatch):
-    assert native_app_server.DEFAULT_STALL_SECONDS == native_stall.DEFAULT_STALL_SECONDS == 480.0
-    assert pi_transport.DEFAULT_STALL_SECONDS == native_stall.DEFAULT_STALL_SECONDS == 480.0
-    assert native_app_server.DEFAULT_STALL_GRACE_SECONDS == native_stall.DEFAULT_STALL_GRACE_SECONDS == 10.0
-    assert pi_transport.DEFAULT_STALL_GRACE_SECONDS == native_stall.DEFAULT_STALL_GRACE_SECONDS == 10.0
+    assert native_app_server.DEFAULT_STALL_SECONDS == native_stall.DEFAULT_STALL_SECONDS == 600.0
+    assert pi_transport.DEFAULT_STALL_SECONDS == native_stall.DEFAULT_STALL_SECONDS == 600.0
+    assert native_app_server.DEFAULT_STALL_GRACE_SECONDS == native_stall.DEFAULT_STALL_GRACE_SECONDS == 30.0
+    assert pi_transport.DEFAULT_STALL_GRACE_SECONDS == native_stall.DEFAULT_STALL_GRACE_SECONDS == 30.0
 
     monkeypatch.setenv(native_stall.STALL_SECONDS_ENV, '12.5')
     monkeypatch.setenv(native_stall.STALL_GRACE_SECONDS_ENV, '3.5')
