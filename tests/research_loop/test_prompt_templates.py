@@ -563,6 +563,22 @@ def test_empty_delivery_catalogue_routes_incomplete_work_to_resume_research_befo
     assert 'container' not in text.lower()
 
 
+def test_extractor_guidance_requires_scope_coverage_check_and_source_reinspection():
+    text = prompts.load('role_e', 'instruction')
+    assert 'Verify coverage against the requested scope' in text
+    assert 'record which pages, sections, or objects were checked' in text
+    assert 'go back to the original source (including visual inspection where needed) for low-text or missed items' in text
+    assert 'any remaining unreadable, truncated, or lossy/single-pass range' in text
+
+
+def test_worker_guidance_requires_public_metric_margins_worst_slice_and_full_workload_route_comparison():
+    for guidance_by_role in (guidance.ADVISORY_WORKER_FIRST, guidance.WORKER_DELIVERY_OWNER):
+        worker = guidance_by_role['W']
+        assert 'when a runtime gap is large, compare a distinct method route early on a representative full workload' in worker
+        assert 'retaining target, measured value, margin, and worst slice' in worker
+        assert 'publicly reproducible primary metrics' in worker
+
+
 def test_pyproject_packages_markdown_prompt_data():
     data = tomllib.loads((REPO_ROOT / 'pyproject.toml').read_text(encoding='utf-8'))
     package_data = data['tool']['setuptools']['package-data']
