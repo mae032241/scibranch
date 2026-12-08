@@ -245,7 +245,7 @@ class TransportFault(ValueError): pass
 # Exceptions from JSON, the provider, paths or settings never supply public prose.
 FAULT_CODES = frozenset({
     'duplicate_settlement', 'invalid_launcher', 'invalid_resume_proof', 'invalid_rpc_record',
-    'invalid_stall_setting',
+    'invalid_settlement_status', 'invalid_stall_setting',
     'model_binding_mismatch', 'pi_observer_proof_invalid', 'pi_observer_source_unavailable',
     'pi_observer_start_invalid', 'pi_observer_start_or_source_missing', 'prompt_not_started',
     'request_limit', 'resource_binding_invalid', 'resource_binding_mismatch',
@@ -611,6 +611,7 @@ class Binding:
         if not self.prompt_sent: raise TransportFault('work_before_model_binding')
         if kind == 'agent_settled':
             if self.settled is not None: raise TransportFault('duplicate_settlement')
+            if type(value.get('aborted')) is not bool: raise TransportFault('invalid_settlement_status')
             self.settled = value
             return self.command('get_state') if self.accepted else None
         if kind == 'queue_update':
@@ -752,6 +753,9 @@ def run(argv, prompt, emit, *, popen=subprocess.Popen, clock=time.monotonic,
         observation=observation, resource_mode=mode)
     process = popen(child, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     failed = emitted_header = closing = stdout_eof = stall_aborted = False
+    invalid_settlement = prompt_submitted = False
+    stdin_written = 0
+    prompt_start_byte = None
     buffered = []
     framing = LFRecords()
     pending = framing.pending
@@ -779,21 +783,31 @@ def run(argv, prompt, emit, *, popen=subprocess.Popen, clock=time.monotonic,
             published_context = dict(context.value)
 
     def send(command):
-        nonlocal outgoing, context_deadline
+        nonlocal outgoing, context_deadline, prompt_start_byte
         if command is not None and not stdout_eof:
             if command['type'] == 'get_session_stats': context_deadline = clock() + CONTEXT_SECONDS
+            if command['type'] == 'prompt' and prompt_start_byte is None:
+                prompt_start_byte = stdin_written + len(outgoing)
             outgoing.extend((json.dumps(command, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8'))
             if len(outgoing) > REQUEST_BYTES + LINE_BYTES: raise TransportFault('rpc_write_limit')
+
+    def write_stdin(limit=65536):
+        nonlocal stdin_written, prompt_submitted
+        count = os.write(process.stdin.fileno(), outgoing[:limit])
+        if count > 0:
+            del outgoing[:count]
+            stdin_written += count
+            if prompt_start_byte is not None and stdin_written > prompt_start_byte:
+                prompt_submitted = True
+        return count
 
     def flush_stdin():
         if stdout_eof or not outgoing:
             return
         try:
             while outgoing:
-                count = os.write(process.stdin.fileno(), outgoing[:65536])
-                if count <= 0:
+                if write_stdin(65536) <= 0:
                     break
-                del outgoing[:count]
         except (BlockingIOError, BrokenPipeError, OSError):
             pass
 
@@ -834,9 +848,8 @@ def run(argv, prompt, emit, *, popen=subprocess.Popen, clock=time.monotonic,
                 for key, _ in ready:
                     if key.fileobj is process.stdin:
                         if stdout_eof: continue
-                        try: count = os.write(process.stdin.fileno(), outgoing[:65536])
+                        try: write_stdin(65536)
                         except BlockingIOError: continue
-                        del outgoing[:count]
                         if not outgoing: selector.unregister(process.stdin)
                         continue
                     try: chunk = os.read(process.stdout.fileno(), 65536)
@@ -875,6 +888,7 @@ def run(argv, prompt, emit, *, popen=subprocess.Popen, clock=time.monotonic,
                                     was_accepted = binding.accepted
                                     command = binding.response(value)
                                     if binding.accepted and not was_accepted:
+                                        prompt_submitted = True
                                         stall.start(clock())
                                     if command is not None and command['type'] == 'prompt':
                                         deadline = clock() + HANDSHAKE_SECONDS
@@ -917,6 +931,8 @@ def run(argv, prompt, emit, *, popen=subprocess.Popen, clock=time.monotonic,
                                 else:
                                     deadline = deadline or clock() + HANDSHAKE_SECONDS
                         except (ValueError, TypeError, UnicodeError, RecursionError) as error:
+                            if isinstance(error, TransportFault) and error.args == ('invalid_settlement_status',):
+                                invalid_settlement = True
                             fault(error)
                             if not retained and value is not None and value['type'] in ACCOUNTING_EVENTS: emit(value)
                     if not failed and not stall.stalled:
@@ -1003,15 +1019,24 @@ def run(argv, prompt, emit, *, popen=subprocess.Popen, clock=time.monotonic,
         return 0
     except (OSError, ValueError, TypeError, UnicodeError, RecursionError, subprocess.TimeoutExpired) as error:
         fault(error)
-        if stall.stalled:
+        if invalid_settlement:
+            emit(_stall_diagnostic('turn_completion', 'terminal_status_unavailable', 'unknown',
+                thread_bound=binding.session_id is not None, turn_bound=binding.accepted))
+        elif stall.stalled:
             emit(_stall_diagnostic('event_stream', 'native_turn_stalled', 'unknown',
                 thread_bound=binding.session_id is not None, turn_bound=binding.accepted))
-        elif binding.prompt_sent:
+        elif prompt_submitted:
             emit(_stall_diagnostic(
                 'turn_response' if not binding.accepted else 'event_stream',
                 'rpc_response_unavailable' if not binding.accepted else 'native_terminal_unreported',
                 'unknown',
                 thread_bound=binding.session_id is not None, turn_bound=binding.accepted))
+        else:
+            emit(_stall_diagnostic(
+                'rpc_response' if binding.session_id is not None else 'initialization_response',
+                'native_io_error' if isinstance(error, OSError) else 'launch_binding_mismatch',
+                'not_submitted',
+                thread_bound=binding.session_id is not None, turn_bound=False))
         return 1
     finally:
         if inputs is not None: inputs.finish()

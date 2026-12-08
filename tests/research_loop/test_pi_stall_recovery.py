@@ -166,7 +166,16 @@ for line in sys.stdin:
     if kind == 'prompt':
         emit(dict(type='agent_start'))
         emit(dict(type='turn_start'))
-        if mode == 'retry_then_stall':
+        if mode == 'non_stalled_null_aborted':
+            msg = dict(role='assistant', api='fixture', provider='fixture', model='exact-model',
+                timestamp=1, thinkingLevel='high', content=[dict(type='text', text=final)],
+                stopReason='stop', usage=usage)
+            append(dict(type='message', id='msg', parentId='user', timestamp=stamp, message=msg))
+            emit(dict(type='message_end', message=msg))
+            emit(dict(type='agent_end'))
+            emit(dict(type='agent_settled', aborted=None))
+            settled = True
+        elif mode == 'retry_then_stall':
             emit(dict(type='auto_retry_start'))
             # Wait for abort_retry + abort
         elif mode == 'open_tool_then_complete':
@@ -264,6 +273,21 @@ def test_pi_transport_rejects_native_spoofed_transport_diagnostic():
             original_call_state='terminal', thread_bound=True, turn_bound=True)))
 
 
+@pytest.mark.parametrize('payload', [
+    dict(type='agent_settled', aborted=None),
+    dict(type='agent_settled'),
+    dict(type='agent_settled', aborted='false'),
+    dict(type='agent_settled', aborted=0),
+])
+def test_pi_binding_rejects_non_bool_agent_settled_aborted(payload):
+    binding = pi_transport.Binding('fixture', 'exact-model', 'high', '/tmp/pi-session.jsonl', 'Prompt')
+    binding.prompt_sent = True
+    binding.accepted = True
+    with pytest.raises(pi_transport.TransportFault, match='^invalid_settlement_status$'):
+        binding.event(payload)
+    assert binding.settled is None
+
+
 def test_pi_backend_projects_valid_transport_diagnostic_and_fails_invalid():
     backend = adapter()
     valid = dict(phase='turn_completion', code='native_turn_stalled',
@@ -343,8 +367,9 @@ def test_pi_transport_stall_lifecycle_modes(tmp_path, monkeypatch, mode):
         assert diagnostics[0] == dict(
             phase='turn_completion', code='terminal_status_unavailable',
             original_call_state='unknown', thread_bound=True, turn_bound=True)
+        assert any(e == dict(type='pi_transport_fault', code='invalid_settlement_status') for e in events)
         assert not any((e.get('error') or {}).get('code') == 'native_turn_stalled' for e in errors)
-        assert events[-1] == dict(type='agent_settled', aborted=None)
+        assert not any(e.get('type') == 'agent_settled' for e in events)
 
 
 def test_pi_observation_metadata_timeout_matches_shared_30s_threshold(tmp_path):
@@ -358,7 +383,7 @@ def test_pi_observation_metadata_timeout_matches_shared_30s_threshold(tmp_path):
         pi_observation.extension_source(meter.workspace, observer.proof))
 
 
-def _run_pi_stall_controller_case(tmp_path, monkeypatch, *, attempt_modes):
+def _run_pi_stall_controller_case(tmp_path, monkeypatch, *, attempt_modes, stall_seconds='0.15', grace_seconds='0.5'):
     require_namespace()
     root = tmp_path / 'instance'
     agent = tmp_path / 'fixture-agent'
@@ -400,8 +425,8 @@ def _run_pi_stall_controller_case(tmp_path, monkeypatch, *, attempt_modes):
     )
     launcher.chmod(0o755)
     monkeypatch.setenv('PI_CODING_AGENT_DIR', str(agent))
-    monkeypatch.setenv('SCID_NATIVE_STALL_SECONDS', '0.15')
-    monkeypatch.setenv('SCID_NATIVE_STALL_GRACE_SECONDS', '0.5')
+    monkeypatch.setenv('SCID_NATIVE_STALL_SECONDS', str(stall_seconds))
+    monkeypatch.setenv('SCID_NATIVE_STALL_GRACE_SECONDS', str(grace_seconds))
 
     resume = dict(pi.DEFAULT_RESUME_POLICY, automatic_recovery=native_recovery.policy(dict(
         max_attempts=4, max_retries=4, max_continues=4, initial_backoff_seconds=0,
@@ -755,3 +780,79 @@ def test_pi_delayed_idle_after_settled_does_not_busy_spin_select_zero(tmp_path, 
     assert diagnostics == [dict(
         phase='turn_completion', code='native_turn_stalled',
         original_call_state='terminal', thread_bound=True, turn_bound=True)]
+
+
+@pytest.mark.process_e2e
+def test_pi_non_stalled_null_aborted_settlement_fails_closed_without_retry(tmp_path, monkeypatch):
+    root, proc = _run_pi_stall_controller_case(
+        tmp_path, monkeypatch,
+        attempt_modes=['non_stalled_null_aborted', 'open_tool_then_complete'],
+        stall_seconds='0',
+    )
+    assert proc.returncode != 0
+    records = execution.records(root, 1)
+    assert len(records) == 1
+    first_outcome = c.read(records[0] / 'native-outcome.json')
+    assert first_outcome['technical_diagnostic']['phase'] == 'turn_completion'
+    assert first_outcome['technical_diagnostic']['code'] == 'terminal_status_unavailable'
+    assert first_outcome['technical_diagnostic']['original_call_state'] == 'unknown'
+    decision = continuation.automatic_decision(root, 1)
+    assert decision['action'] == 'stop'
+    assert decision['reason'] == 'automatic_recovery_original_call_unknown'
+
+
+@pytest.mark.process_e2e
+def test_pi_recheck_prefix_failure_reports_not_submitted_with_zero_prompt_bytes(tmp_path, monkeypatch):
+    from scidiscovery.research_loop import pi_sessions
+    peer = tmp_path / 'fake_pi.py'
+    peer.write_text(FAKE_PI_STALL_PEER)
+    home = tmp_path / 'home'
+    session_path = home / 'sessions' / 'pi-session.jsonl'
+    session_path.parent.mkdir(parents=True)
+    header = dict(type='session', version=3, id='exact-session', timestamp=STAMP, cwd=str(tmp_path))
+    session_path.write_text(json.dumps(header) + '\n')
+    resume_proof = dict(
+        backend='pi', home=str(home), workspace=str(tmp_path), path=str(session_path),
+        thread_id='exact-session', profile=dict(PROFILE),
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('PI_STALL_MODE', 'open_tool_then_complete')
+
+    def fail_recheck(original, *, phase='prelaunch'):
+        raise OSError('injected prefix read failure')
+
+    monkeypatch.setattr(pi_sessions, 'recheck_prefix', fail_recheck)
+
+    written_to_stdin = bytearray()
+    real_write = pi_transport.os.write
+    child_stdin_fd = []
+
+    def tracking_write(fd, data):
+        if child_stdin_fd and fd == child_stdin_fd[0]:
+            written_to_stdin.extend(data)
+        return real_write(fd, data)
+
+    def fake_popen(child, **kwargs):
+        proc = subprocess.Popen([sys.executable, str(peer), *child[1:]], **kwargs)
+        child_stdin_fd.append(proc.stdin.fileno())
+        return proc
+
+    monkeypatch.setattr(pi_transport.os, 'write', tracking_write)
+    argv = [
+        '--resource-policy', json.dumps(pi_transport.resource_policy('closed')),
+        '--resource-proof', '[]',
+        '--resume-proof', json.dumps(resume_proof),
+        '--', '/installed/pi', '--mode', 'rpc', *pi.RESOURCE_FLAGS,
+        '--tools', 'read,bash,edit,write,grep,find,ls',
+        '--session', str(session_path), '--session-dir', str(session_path.parent),
+        '--provider', 'fixture', '--model', 'exact-model', '--thinking', 'high',
+    ]
+    events = []
+    rc = pi_transport.run(argv, 'Prompt that must never be written', events.append, popen=fake_popen)
+    assert rc == 1
+    sent = [json.loads(line) for line in written_to_stdin.decode('utf-8').splitlines() if line]
+    assert not any(cmd.get('type') == 'prompt' for cmd in sent)
+    diagnostics = [e['diagnostic'] for e in events if e.get('type') == 'transport.diagnostic']
+    assert diagnostics == [dict(
+        phase='rpc_response', code='native_io_error',
+        original_call_state='not_submitted', thread_bound=True, turn_bound=False)]
