@@ -549,6 +549,20 @@ def test_worker_delivery_checks_are_scoped_to_the_primary_objectives():
         assert checks in guidance_by_role['W']
 
 
+def test_empty_delivery_catalogue_routes_incomplete_work_to_resume_research_before_finish():
+    text = prompts.load('role_a', 'empty_delivery_catalogue')
+    assert text == guidance.EMPTY_DELIVERY_CATALOGUE
+    for clause in (
+        'If only declaration is missing, ask W to register exact retained bytes in a permitted packaging-only call',
+        'If no usable deliverable exists yet because primary work is incomplete and resume_research is open '
+        'with remaining budget to plausibly finish or materially advance it, return via resume_research '
+        'with the exact remaining gaps rather than choosing finish prematurely.',
+        'Choose finish only when nothing is responsibly deliverable and no feasible completion or registration route remains.',
+    ):
+        assert clause in text
+    assert 'container' not in text.lower()
+
+
 def test_pyproject_packages_markdown_prompt_data():
     data = tomllib.loads((REPO_ROOT / 'pyproject.toml').read_text(encoding='utf-8'))
     package_data = data['tool']['setuptools']['package-data']
