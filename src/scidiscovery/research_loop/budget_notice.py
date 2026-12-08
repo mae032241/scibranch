@@ -755,7 +755,7 @@ def update_delivery(path, nonce, sequence, *, fault=None):
         os.close(lock)
 
 
-def deliver_metadata(path, nonce, event, *, timeout=5):
+def deliver_metadata(path, nonce, event, *, timeout=METADATA_HOOK_TIMEOUT_SECONDS):
     """Native->parent two-phase receipt. NEVER wait while holding the lock.
 
     The source supplies a compact observation, not authorization. Acceptance and

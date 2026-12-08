@@ -1160,6 +1160,10 @@ class Pi(Backend):
     def event_selector(self, *, source): return PiEventSelector()
     def event(self, value):
         from .pi_observation import BOUND
+        if value.get('type') == 'transport.diagnostic':
+            from .native_usage import transport_diagnostic
+            selected = transport_diagnostic(value.get('diagnostic'))
+            return dict(transport_diagnostic=selected) if selected is not None else self.engine.failure()
         if value.get('type') == 'turn.input':
             # This frame is emitted only by the bridge; native stdout frames
             # with this type are rejected before forwarding. Retained proof

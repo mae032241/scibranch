@@ -350,7 +350,7 @@ class Observation:
             if type(started) not in (int, float) or not 0 < started <= time.monotonic():
                 raise ValueError('pi_metadata_clock_invalid')
             pending_started = started
-            if time.monotonic() - started >= 5:
+            if time.monotonic() - started >= budget_notice.METADATA_HOOK_TIMEOUT_SECONDS:
                 self.fail('native_metadata_delivery_timeout')
                 budget_notice.update_delivery(self.path, self.proof['nonce'], value['sequence'], fault=self.fault)
                 return
@@ -366,7 +366,7 @@ class Observation:
                 # identity independently of full stopped-writer proof. A failed
                 # rehash still cannot publish or acknowledge this delivery.
                 raise ValueError('pi_metadata_original_invalid')
-            if time.monotonic() - started >= 5:
+            if time.monotonic() - started >= budget_notice.METADATA_HOOK_TIMEOUT_SECONDS:
                 self.fail('native_metadata_delivery_timeout')
                 budget_notice.update_delivery(self.path, self.proof['nonce'], value['sequence'], fault=self.fault)
                 return
@@ -505,7 +505,7 @@ export default function (pi) {
   const hash = text => createHash("sha256").update(text, "utf8").digest("hex");
   const invoke = (args, input) => execFileSync(binding.python,
     [binding.helper, "--work", binding.work, "--attempt", "0", ...args],
-    { input, encoding: "utf8", timeout: 6500, maxBuffer: 4096,
+    { input, encoding: "utf8", timeout: ''' + str((budget_notice.METADATA_HOOK_TIMEOUT_SECONDS + 5) * 1000) + ''', maxBuffer: 4096,
       stdio: [input === undefined ? "ignore" : "pipe", "pipe", "ignore"] });
   const send = (kind, ctx, extra = {}) => {
     const sm = ctx.sessionManager;

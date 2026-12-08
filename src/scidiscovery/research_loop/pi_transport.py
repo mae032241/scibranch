@@ -5,6 +5,7 @@ accepted prompt, exact idle state, orderly stdin close, drain and clean exit.
 No credential/config copying and no retry of an uncertain prompt.
 """
 import json
+import math
 import os
 from pathlib import Path
 import selectors
@@ -17,11 +18,175 @@ from .pi_sessions import (CONTEXT_EVENT, LINE_BYTES, LFRecords, context_boundary
 
 HANDSHAKE_SECONDS = 15
 SHUTDOWN_SECONDS = 5
+DEFAULT_STALL_SECONDS = 480.0
+DEFAULT_STALL_GRACE_SECONDS = 10.0
 # Prompt/handoff control limit, never a native event or session quota.
 REQUEST_BYTES = 64 * 1024 * 1024
 CONTEXT_SECONDS = 2
 ACCOUNTING_EVENTS = frozenset({'message_end', 'message_update', 'compaction_start', 'compaction_end', 'entry_appended'})
 CONTROLLED_EXIT = 'pi.controlled_exit'
+STALL_COMMAND_IDS = frozenset({'stall-clear-queue', 'stall-abort-retry', 'stall-abort'})
+
+
+def _stall_setting(value, name, default):
+    raw = os.environ.get(name) if value is None else value
+    if raw is None or raw == '':
+        return float(default)
+    if isinstance(raw, bool):
+        raise TransportFault('invalid_stall_setting')
+    try:
+        parsed = float(raw)
+    except (TypeError, ValueError):
+        raise TransportFault('invalid_stall_setting') from None
+    if not math.isfinite(parsed) or parsed < 0:
+        raise TransportFault('invalid_stall_setting')
+    return parsed
+
+
+def _valid_tool_call_id(value):
+    return (isinstance(value, str) and 1 <= len(value) <= 256
+        and all(32 <= ord(char) != 127 for char in value))
+
+
+def _stall_diagnostic(phase, code, original_call_state, *, thread_bound, turn_bound):
+    return dict(type='transport.diagnostic', diagnostic=dict(
+        phase=phase, code=code, original_call_state=original_call_state,
+        thread_bound=bool(thread_bound), turn_bound=bool(turn_bound)))
+
+
+class StallMonitor:
+    """Bounded no-progress detector for active Pi RPC turns; paused during open tools or compaction."""
+    def __init__(self, *, stall_seconds=DEFAULT_STALL_SECONDS, grace_seconds=DEFAULT_STALL_GRACE_SECONDS):
+        self.stall_seconds = float(stall_seconds)
+        self.grace_seconds = float(grace_seconds)
+        self.open_tools = set()
+        self.compacting = False
+        self.retrying = False
+        self.progress_limited = False
+        self.last_progress_at = None
+        self.stall_requested_at = None
+        self.stalled = False
+        self.turn_error = False
+        self.saw_quota_error = False
+        self.last_assistant_stop_reason = None
+
+    def start(self, now):
+        self.last_progress_at = now
+
+    def has_open_work(self):
+        return bool(self.open_tools) or self.compacting
+
+    def _note_error(self, source):
+        from . import native_recovery
+        from .pi_backend import failure_projection
+        self.turn_error = True
+        try:
+            failure = failure_projection(source if isinstance(source, dict) else {}, event_type='error')
+        except (ValueError, TypeError, RecursionError):
+            return
+        if native_recovery.provider_quota_exhausted(failure):
+            self.saw_quota_error = True
+
+    def observe(self, value, now):
+        kind = value.get('type')
+        if not isinstance(kind, str):
+            return
+        if kind == 'tool_execution_start':
+            call = value.get('toolCallId')
+            if not _valid_tool_call_id(call) or call in self.open_tools or len(self.open_tools) >= 256:
+                self.progress_limited = True
+                self.open_tools.clear()
+                return
+            self.open_tools.add(call)
+            self.last_progress_at = now
+            return
+        if kind == 'tool_execution_update':
+            call = value.get('toolCallId')
+            if isinstance(call, str) and call in self.open_tools:
+                self.last_progress_at = now
+            return
+        if kind == 'tool_execution_end':
+            call = value.get('toolCallId')
+            if not _valid_tool_call_id(call) or call not in self.open_tools and value.get('isError') is not True:
+                self.progress_limited = True
+                self.open_tools.clear()
+                return
+            self.open_tools.discard(call)
+            self.last_progress_at = now
+            return
+        if kind == 'compaction_start':
+            if self.compacting:
+                self.progress_limited = True
+                return
+            self.compacting = True
+            self.last_progress_at = now
+            return
+        if kind == 'compaction_end':
+            if not self.compacting:
+                self.progress_limited = True
+                return
+            self.compacting = False
+            self.last_progress_at = now
+            if value.get('aborted') is not False or value.get('errorMessage'):
+                self._note_error(value)
+            return
+        if kind == 'auto_retry_start':
+            self.retrying = True
+            self.turn_error = False
+            self.last_progress_at = now
+            return
+        if kind == 'auto_retry_end':
+            self.retrying = False
+            self.last_progress_at = now
+            if value.get('success') is not True:
+                self._note_error(value)
+            return
+        if kind == 'message_end':
+            self.last_progress_at = now
+            message = value.get('message')
+            if isinstance(message, dict) and message.get('role') == 'assistant':
+                reason = message.get('stopReason')
+                self.last_assistant_stop_reason = reason if isinstance(reason, str) else None
+                if reason == 'stop':
+                    if not self.retrying:
+                        self.turn_error = False
+                elif reason in {'error', 'failed'}:
+                    self._note_error(message)
+            return
+        if kind == 'message_update':
+            self.last_progress_at = now
+            update = value.get('assistantMessageEvent')
+            if isinstance(update, dict) and update.get('type') == 'error':
+                if update.get('reason') != 'aborted':
+                    self._note_error(update.get('error') if isinstance(update.get('error'), dict) else {})
+            return
+        if kind in {'error', 'turn_failed', 'turn.failed'}:
+            self._note_error(value)
+            return
+        if kind in {'agent_start', 'turn_start', 'turn_end', 'agent_end', 'message_start',
+                'entry_appended', 'summarization_retry_scheduled',
+                'summarization_retry_attempt_start', 'summarization_retry_finished'}:
+            self.last_progress_at = now
+
+    def check(self, now, *, accepted, settled, failed, closing, session_id):
+        if settled is not None or failed or closing:
+            return 'continue'
+        if self.stall_requested_at is not None:
+            return 'abort' if now - self.stall_requested_at >= self.grace_seconds else 'continue'
+        if not (self.stall_seconds > 0 and accepted and session_id is not None
+                and not self.progress_limited and not self.has_open_work()
+                and self.last_progress_at is not None):
+            return 'continue'
+        if now - self.last_progress_at >= self.stall_seconds:
+            self.stall_requested_at = now
+            self.stalled = True
+            return 'interrupt'
+        return 'continue'
+
+    def completed_cleanly(self, settled):
+        return (isinstance(settled, dict) and settled.get('aborted') is False
+            and self.last_assistant_stop_reason == 'stop'
+            and not self.turn_error and not self.saw_quota_error)
 
 
 class TurnInputs:
@@ -67,6 +232,7 @@ class TransportFault(ValueError): pass
 # Exceptions from JSON, the provider, paths or settings never supply public prose.
 FAULT_CODES = frozenset({
     'duplicate_settlement', 'invalid_launcher', 'invalid_resume_proof', 'invalid_rpc_record',
+    'invalid_stall_setting',
     'model_binding_mismatch', 'pi_observer_proof_invalid', 'pi_observer_source_unavailable',
     'pi_observer_start_invalid', 'pi_observer_start_or_source_missing', 'prompt_not_started',
     'request_limit', 'resource_binding_invalid', 'resource_binding_mismatch',
@@ -427,7 +593,7 @@ class Binding:
                 raise TransportFault('pi_observer_start_invalid')
             self.observer_start = validate_start(value, self.observation, session=self.session_id)
             return None
-        if kind in {CONTEXT_EVENT, BOUND, CONTROLLED_EXIT, 'turn.input', 'pi_transport_fault', 'session', 'pi.session_bound'}: raise TransportFault('invalid_rpc_record')
+        if kind in {CONTEXT_EVENT, BOUND, CONTROLLED_EXIT, 'turn.input', 'pi_transport_fault', 'session', 'pi.session_bound', 'transport.diagnostic'}: raise TransportFault('invalid_rpc_record')
         if kind == 'thinking_level_changed' and not self.prompt_sent: return None
         if not self.prompt_sent: raise TransportFault('work_before_model_binding')
         if kind == 'agent_settled':
@@ -520,7 +686,16 @@ def _arguments(argv, *, observation=None, resource_mode='closed'):
     return child, provider, model, thinking, str(path), tuple(skills)
 
 
-def run(argv, prompt, emit, *, popen=subprocess.Popen, clock=time.monotonic):
+def run(argv, prompt, emit, *, popen=subprocess.Popen, clock=time.monotonic,
+        stall_seconds=None, stall_grace_seconds=None):
+    try:
+        stall_seconds = _stall_setting(stall_seconds, 'SCID_NATIVE_STALL_SECONDS', DEFAULT_STALL_SECONDS)
+        stall_grace_seconds = _stall_setting(stall_grace_seconds, 'SCID_NATIVE_STALL_GRACE_SECONDS', DEFAULT_STALL_GRACE_SECONDS)
+    except TransportFault as error:
+        emit(_stall_diagnostic('launch_or_declaration', 'launch_option_unsupported', 'not_submitted',
+            thread_bound=False, turn_bound=False))
+        emit(fault_event(error))
+        return 1
     original = session = runtime_policy = observation = None
     resources = ()
     if argv and argv[0] == '--resource-policy':
@@ -541,6 +716,7 @@ def run(argv, prompt, emit, *, popen=subprocess.Popen, clock=time.monotonic):
     if skills != tuple(row['path'] for row in resources):
         raise TransportFault('resource_binding_mismatch')
     context = ContextRequests(); published_context = dict(status='unavailable')
+    stall = StallMonitor(stall_seconds=stall_seconds, grace_seconds=stall_grace_seconds)
     from .turn_input import Inbox
     inputs = TurnInputs(Inbox(os.environ['SCID_TURN_INPUT']), lambda value: publish(value)) if os.environ.get('SCID_TURN_INPUT') else None
     try:
@@ -562,7 +738,7 @@ def run(argv, prompt, emit, *, popen=subprocess.Popen, clock=time.monotonic):
         expected_session=session['thread_id'] if session is not None else None, resources=resources,
         observation=observation, resource_mode=mode)
     process = popen(child, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-    failed = emitted_header = closing = stdout_eof = False
+    failed = emitted_header = closing = stdout_eof = stall_aborted = False
     buffered = []
     framing = LFRecords()
     pending = framing.pending
@@ -620,7 +796,18 @@ def run(argv, prompt, emit, *, popen=subprocess.Popen, clock=time.monotonic):
                 if context_deadline is not None and clock() >= context_deadline and not failed:
                     context.expire(); context_deadline = None; publish_context()
                 if deadline is not None and clock() >= deadline: raise TransportFault('rpc_metadata_or_shutdown_timeout')
-                for key, _ in selector.select(.1):
+                if (stall.stall_requested_at is not None and stall.check(clock(), accepted=binding.accepted,
+                        settled=binding.settled, failed=failed, closing=closing,
+                        session_id=binding.session_id) == 'abort'):
+                    stall_aborted = True; break
+                wait_timeout = (min(.1, max(0.0, stall.grace_seconds - (clock() - stall.stall_requested_at)))
+                    if stall.stall_requested_at is not None and not closing else .1)
+                ready = selector.select(wait_timeout)
+                if (stall.stall_requested_at is not None and stall.check(clock(), accepted=binding.accepted,
+                        settled=binding.settled, failed=failed, closing=closing,
+                        session_id=binding.session_id) == 'abort'):
+                    stall_aborted = True; break
+                for key, _ in ready:
                     if key.fileobj is process.stdin:
                         if stdout_eof: continue
                         try: count = os.write(process.stdin.fileno(), outgoing[:65536])
@@ -634,6 +821,8 @@ def run(argv, prompt, emit, *, popen=subprocess.Popen, clock=time.monotonic):
                         stdout_eof = True; selector.unregister(process.stdout)
                         context.stop(); context_deadline = None; outgoing.clear()
                         if process.stdin in [item.fileobj for item in selector.get_map().values()]: selector.unregister(process.stdin)
+                        if stall.stalled and not binding.idle and not failed:
+                            stall_aborted = True; break
                         if pending: fault(TransportFault('incomplete_rpc_record'))
                         if not binding.idle: fault()
                         continue
@@ -650,13 +839,19 @@ def run(argv, prompt, emit, *, popen=subprocess.Popen, clock=time.monotonic):
                                 if value['type'] in ACCOUNTING_EVENTS: emit(value)
                                 continue
                             if value['type'] == 'response':
-                                if inputs is not None and inputs.response(value, binding):
+                                if value.get('id') in STALL_COMMAND_IDS:
+                                    if value.get('id') == 'stall-clear-queue' and value.get('success') is True:
+                                        binding.queued_steering.clear()
+                                elif inputs is not None and inputs.response(value, binding):
                                     pass
                                 elif context.response(value, binding.session_id, path, time.time()):
                                     if context.pending is None: context_deadline = None
                                     publish_context()
                                 else:
+                                    was_accepted = binding.accepted
                                     command = binding.response(value)
+                                    if binding.accepted and not was_accepted:
+                                        stall.start(clock())
                                     if command is not None and command['type'] == 'prompt':
                                         if original is not None:
                                             from .pi_sessions import recheck_prefix
@@ -681,8 +876,10 @@ def run(argv, prompt, emit, *, popen=subprocess.Popen, clock=time.monotonic):
                             else:
                                 from .pi_observation import START
                                 if value['type'] == START: raise TransportFault('pi_observer_start_invalid')
-                                if value['type'] == 'agent_settled': send(context.request(enabled=binding.prompt_sent))
+                                if value['type'] == 'agent_settled' and not stall.stalled:
+                                    send(context.request(enabled=binding.prompt_sent))
                                 send(binding.event(value))
+                                stall.observe(value, clock())
                                 context.boundary(value); publish_context(); header()
                                 from .pi_observation import START
                                 if value['type'] not in {'agent_settled', START}:
@@ -693,9 +890,23 @@ def run(argv, prompt, emit, *, popen=subprocess.Popen, clock=time.monotonic):
                         except (ValueError, TypeError, UnicodeError, RecursionError) as error:
                             fault(error)
                             if not retained and value is not None and value['type'] in ACCOUNTING_EVENTS: emit(value)
-                    if not failed: send(context.request(enabled=binding.prompt_sent and binding.settled is None))
+                    if not failed and not stall.stalled:
+                        send(context.request(enabled=binding.prompt_sent and binding.settled is None))
+                if stall_aborted:
+                    break
+                if not failed and not closing:
+                    action = stall.check(clock(), accepted=binding.accepted, settled=binding.settled,
+                        failed=failed, closing=closing, session_id=binding.session_id)
+                    if action == 'interrupt':
+                        if binding.queued_steering or inputs is not None and (inputs.pending or inputs.accepted):
+                            send(dict(id='stall-clear-queue', type='clear_queue'))
+                        if stall.retrying:
+                            send(dict(id='stall-abort-retry', type='abort_retry'))
+                        send(dict(id='stall-abort', type='abort'))
+                    elif action == 'abort':
+                        stall_aborted = True; break
                 if not failed and not emitted_header: header()
-                if inputs is not None and not failed and not closing:
+                if inputs is not None and not failed and not closing and not stall.stalled:
                     for command in inputs.commands(binding): send(command)
                 if outgoing and not closing and process.stdin not in [key.fileobj for key in selector.get_map().values()]:
                     selector.register(process.stdin, selectors.EVENT_WRITE)
@@ -704,10 +915,35 @@ def run(argv, prompt, emit, *, popen=subprocess.Popen, clock=time.monotonic):
                     if process.stdin in [key.fileobj for key in selector.get_map().values()]: selector.unregister(process.stdin)
                     process.stdin.close()
                     deadline = clock() + SHUTDOWN_SECONDS
+            if stall_aborted:
+                if not emitted_header:
+                    try: header()
+                    except (OSError, ValueError, TypeError, UnicodeError, RecursionError): pass
+                emit(_stall_diagnostic('event_stream', 'native_turn_stalled', 'unknown',
+                    thread_bound=binding.session_id is not None, turn_bound=binding.accepted))
+                emit(dict(type='error', error=dict(
+                    message='Native turn stalled without observable model or tool progress',
+                    code='native_turn_stalled')))
+                print('Pi RPC transport diagnostic: native_turn_stalled', file=sys.stderr)
+                return 1
             process.wait(timeout=SHUTDOWN_SECONDS)
         header(final=True)
         if not emitted_header or failed: raise TransportFault('unverified_rpc_transport')
         settled = binding.finish(process.returncode)
+        if stall.stalled and not stall.completed_cleanly(settled):
+            if stall.saw_quota_error or settled.get('aborted') is False and stall.turn_error:
+                emit(_stall_diagnostic('turn_completion', 'native_execution_stopped', 'terminal',
+                    thread_bound=True, turn_bound=True))
+                emit(settled)
+                return 1
+            emit(_stall_diagnostic('turn_completion', 'native_turn_stalled', 'terminal',
+                thread_bound=True, turn_bound=True))
+            emit(dict(type='error', error=dict(
+                message='Native turn stalled without observable model or tool progress',
+                code='native_turn_stalled')))
+            emit(settled)
+            print('Pi RPC transport diagnostic: native_turn_stalled', file=sys.stderr)
+            return 1
         emit(settled)
         if binding.observer_bound:
             # Bridge-owned receipt, never accepted from native stdout. Inventory
@@ -728,7 +964,11 @@ def run(argv, prompt, emit, *, popen=subprocess.Popen, clock=time.monotonic):
             emit(receipt)
         return 0
     except (OSError, ValueError, TypeError, UnicodeError, RecursionError, subprocess.TimeoutExpired) as error:
-        fault(error); return 1
+        fault(error)
+        if stall.stalled:
+            emit(_stall_diagnostic('event_stream', 'native_turn_stalled', 'unknown',
+                thread_bound=binding.session_id is not None, turn_bound=binding.accepted))
+        return 1
     finally:
         if inputs is not None: inputs.finish()
         if not process.stdin.closed: process.stdin.close()

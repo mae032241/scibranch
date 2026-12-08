@@ -644,7 +644,7 @@ def test_pending_watermark_callback_and_timeout_faults_are_sticky_keep_debit(tmp
         meter.metadata_callback = fail
     elif fault == 'missing-callback': meter.metadata_callback = None
     pending(observer, event(meter), sequence=2 if fault == 'gap' else 1,
-        started=0 if fault == 'invalid-clock' else time.monotonic() - 6 if fault == 'timeout' else None)
+        started=0 if fault == 'invalid-clock' else time.monotonic() - (budget_notice.METADATA_HOOK_TIMEOUT_SECONDS + 1) if fault == 'timeout' else None)
     if fault in {'regressed-ack', 'wrong-nonce'}:
         value = budget_notice.read_metadata(observer.path)
         value['acknowledged' if fault == 'regressed-ack' else 'nonce'] = -1 if fault == 'regressed-ack' else 'f' * 64
@@ -820,7 +820,7 @@ def test_terminal_source_specific_completion_rejects_missing_pending_late(tmp_pa
     # Missing terminal cannot be satisfied by response/RPC/tool counts.
     if mode == 'pending':
         value = budget_notice.read_metadata(observer.path)
-        value['pending_started_at'] = time.monotonic() - 6
+        value['pending_started_at'] = time.monotonic() - (budget_notice.METADATA_HOOK_TIMEOUT_SECONDS + 1)
         budget_notice._publish_metadata(observer.path, value)
     backend.finish_observation(meter, required=True)
     assert observer.fault and native_usage.metadata_stop(meter.snapshot(), required=True, terminal=True)
@@ -1333,23 +1333,24 @@ def test_installed_pi_real_delivery_timeout_waits_without_lock_then_aborts_no_ne
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
         fcntl.flock(descriptor, fcntl.LOCK_EX)
         def unlock():
-            try: release.wait(6)
+            try: release.wait(budget_notice.METADATA_HOOK_TIMEOUT_SECONDS + 2)
             finally:
                 fcntl.flock(descriptor, fcntl.LOCK_UN); os.close(descriptor)
         thread = threading.Thread(target=unlock, daemon=True); holders.append(thread); thread.start()
     with native_peer('{not-reached}', on_first_request=hold_review) as (url, requests, errors):
         configure_installed_pi_fixture(agent, url)
-        value = options(tmp_path, launcher=[launcher], max_tokens=10000, max_seconds=25, max_steps=3,
+        budget_window = budget_notice.METADATA_HOOK_TIMEOUT_SECONDS + 20
+        value = options(tmp_path, launcher=[launcher], max_tokens=10000, max_seconds=budget_window, max_steps=3,
             experiment_mode='local', native_options=dict(OPTIONS, workspace='workspace-write'),
             resume_policy=dict(RESUME), worker_fragment_policy=dict(context='same_session', max_context_windows=1),
-            node_budget_policy={role: dict(max_observed_tokens=1000, max_seconds=25) for role in 'HWAE'})
+            node_budget_policy={role: dict(max_observed_tokens=1000, max_seconds=budget_window) for role in 'HWAE'})
         value['public_root'].mkdir(); value['objective'].write_text('Finite real metadata timeout fixture.')
         research_config.prepare(**value); c.build_job(root, 1, 'W', [])
         c.write(root / 'host-started.json', budget.clock_stamp()); budget.transition(root, 'advance', 'pi_real_timeout_fixture')
         result = None
         collector_stderr = None
         try:
-            result = collect_separately(root, timeout=45)
+            result = collect_separately(root, timeout=budget_notice.METADATA_HOOK_TIMEOUT_SECONDS + 35)
             collector_stderr = result.stderr
         except subprocess.TimeoutExpired as error:
             collector_stderr = error.stderr
