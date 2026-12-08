@@ -223,6 +223,9 @@ def test_plan_uses_maintained_two_mode_dependencies_and_original_resources(batch
         assert jobs[0]['framework_contract']['runtime_total_seconds'] == 1800
         assert config.agent.kwargs['config_template_text'] == template.read_text()
         assert jobs[0]['framework_contract']['permissions']['effective'] == document['profile']['native_permissions']
+        assert jobs[0]['framework_contract']['role_profiles'] == {
+            role: {key: document['profile'][key] for key in ('model', 'reasoning_effort', 'service_tier')}
+            for role in 'HWAE'}
     batch.Trial.create.assert_not_awaited()
 
 
@@ -247,7 +250,7 @@ def test_framework_plan_binds_explicit_worker_guidance_text(batch, tmp_path, cap
 
 
 @pytest.mark.parametrize('subagents', [None, False, True])
-def test_framework_plan_admits_only_pinned_worker_subagents_overlay(batch, tmp_path, capsys, subagents):
+def test_framework_plan_admits_pinned_worker_subagents_overlay(batch, tmp_path, capsys, subagents):
     path, template = _document(tmp_path)
     if subagents is not None:
         template.write_text(template.read_text() + '\n[agent.roles.W]\nsubagents = '
@@ -262,24 +265,56 @@ def test_framework_plan_admits_only_pinned_worker_subagents_overlay(batch, tmp_p
     assert contract['worker_subagents'] is (subagents if subagents is not None else False)
     assert contract['permissions']['effective'] == document['profile']['native_permissions']
     assert contract['permissions']['effective']['subagents'] is False
+    assert contract['role_profiles']['W'] == dict(
+        model='gpt-6.1-sol', reasoning_effort='high', service_tier='default')
     assert template.read_bytes() == original
     assert planned['jobs'][0]['config']['agent']['kwargs']['config_template_text'].encode() == original
     batch.Trial.create.assert_not_awaited()
 
 
+def test_framework_plan_selects_core_role_profiles_and_inherits_worker(batch, tmp_path, capsys):
+    path, template = _document(tmp_path)
+    template.write_text(template.read_text() + ''.join(
+        '\n[agent.roles.' + role + ']\nmodel = "gpt-6.1-terra"\nreasoning_effort = "max"\n'
+        for role in 'HAE'))
+    document = json.loads(path.read_text())
+    document['source_hashes'][str(template)] = hashlib.sha256(template.read_bytes()).hexdigest()
+    path.write_text(json.dumps(document))
+    originals = path.read_bytes(), template.read_bytes()
+    assert asyncio.run(batch.main(['--config', str(path), '--plan'])) == 0
+    planned = json.loads(capsys.readouterr().out)
+    contract = planned['jobs'][0]['framework_contract']
+    assert contract['profile'] == dict(model='gpt-6.1-sol', reasoning_effort='high', service_tier='default')
+    assert contract['role_profiles'] == {
+        role: dict(model='gpt-6.1-sol' if role == 'W' else 'gpt-6.1-terra',
+            reasoning_effort='high' if role == 'W' else 'max', service_tier='default')
+        for role in 'HWAE'}
+    assert contract['worker_subagents'] is False
+    assert contract['permissions']['effective'] == document['profile']['native_permissions']
+    assert (path.read_bytes(), template.read_bytes()) == originals
+    assert planned['jobs'][0]['config']['agent']['kwargs']['config_template_text'].encode() == originals[1]
+    batch.Trial.create.assert_not_awaited()
+
+
 @pytest.mark.parametrize('overlay', [
-    '[agent.roles]',
-    '[agent.roles.W]',
     '[agent.roles.W]\nsubagents = 1',
     '[agent.roles.W]\nsubagents = "true"',
-    '[agent.roles.W]\nsubagents = true\nmodel = "gpt-6.1-sol"',
     '[agent.roles.W]\nsubagents = true\nnetwork = true',
-    '[agent.roles.H]\nsubagents = true',
-    '[agent.roles.W]\nsubagents = true\n[agent.roles.H]\nsubagents = false',
-    '[agent.workers]',
-    '[agent.native]',
+    '[agent.roles.X]\nmodel = "gpt-6.1-sol"',
 ])
-def test_framework_plan_rejects_other_role_or_profile_additions(batch, tmp_path, overlay):
+def test_framework_plan_uses_core_role_validation(batch, tmp_path, overlay):
+    path, template = _document(tmp_path)
+    template.write_text(template.read_text() + '\n' + overlay + '\n')
+    document = json.loads(path.read_text())
+    document['source_hashes'][str(template)] = hashlib.sha256(template.read_bytes()).hexdigest()
+    path.write_text(json.dumps(document))
+    with pytest.raises(ValueError, match='Role profile|Native subagents'):
+        batch.load_plan(path)
+    batch.Trial.create.assert_not_awaited()
+
+
+@pytest.mark.parametrize('overlay', ['[agent.workers]', '[agent.native]'])
+def test_framework_plan_rejects_other_agent_additions(batch, tmp_path, overlay):
     path, template = _document(tmp_path)
     template.write_text(template.read_text() + '\n' + overlay + '\n')
     document = json.loads(path.read_text())
