@@ -1006,6 +1006,12 @@ def run(argv, prompt, emit, *, popen=subprocess.Popen, clock=time.monotonic,
         if stall.stalled:
             emit(_stall_diagnostic('event_stream', 'native_turn_stalled', 'unknown',
                 thread_bound=binding.session_id is not None, turn_bound=binding.accepted))
+        elif binding.prompt_sent:
+            emit(_stall_diagnostic(
+                'turn_response' if not binding.accepted else 'event_stream',
+                'rpc_response_unavailable' if not binding.accepted else 'native_terminal_unreported',
+                'unknown',
+                thread_bound=binding.session_id is not None, turn_bound=binding.accepted))
         return 1
     finally:
         if inputs is not None: inputs.finish()

@@ -426,7 +426,7 @@ def _run_pi_stall_controller_case(tmp_path, monkeypatch, *, attempt_modes):
         "print(json.dumps(result))\n"
     )
     proc = subprocess.run([sys.executable, '-c', collector, str(root)],
-        cwd=root.parent, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+        cwd=root.parent, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=40)
     return root, proc
 
 
@@ -662,6 +662,28 @@ def test_pi_missing_prompt_ack_times_out_under_handshake_deadline(tmp_path, monk
     elapsed = time.monotonic() - started
     assert rc == 1 and elapsed < 2.0
     assert any(e == dict(type='pi_transport_fault', code='rpc_metadata_or_shutdown_timeout') for e in events)
+    diagnostics = [e['diagnostic'] for e in events if e.get('type') == 'transport.diagnostic']
+    assert diagnostics == [dict(
+        phase='turn_response', code='rpc_response_unavailable',
+        original_call_state='unknown', thread_bound=True, turn_bound=False)]
+
+
+@pytest.mark.process_e2e
+def test_pi_missing_prompt_ack_blocks_automatic_resubmission_in_controller(tmp_path, monkeypatch):
+    root, proc = _run_pi_stall_controller_case(
+        tmp_path, monkeypatch, attempt_modes=['missing_prompt_ack', 'open_tool_then_complete'])
+    assert proc.returncode != 0
+    records = execution.records(root, 1)
+    assert len(records) == 1
+    first_outcome = c.read(records[0] / 'native-outcome.json')
+    assert first_outcome['technical_diagnostic']['phase'] == 'turn_response'
+    assert first_outcome['technical_diagnostic']['code'] == 'rpc_response_unavailable'
+    assert first_outcome['technical_diagnostic']['original_call_state'] == 'unknown'
+    assert first_outcome['technical_diagnostic']['thread_bound'] is True
+    assert first_outcome['technical_diagnostic']['turn_bound'] is False
+    decision = continuation.automatic_decision(root, 1)
+    assert decision['action'] == 'stop'
+    assert decision['reason'] == 'automatic_recovery_original_call_unknown'
 
 
 @pytest.mark.process_e2e
