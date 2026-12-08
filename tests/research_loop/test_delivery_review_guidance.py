@@ -812,9 +812,29 @@ def test_exact_empty_pre_delivery_catalogue_explains_registration_gap_without_ch
 @pytest.mark.parametrize('count',[None,False,0.0,-1,1,'0','missing'])
 def test_empty_preview_does_not_establish_empty_catalogue(count):
     job=empty_catalogue_job()
-    if count=='missing':job['history']['view']['candidates'].pop('candidate_count')
+    if count=='missing':
+        job['history']['view']['candidates'].pop('candidate_count')
+        job['history']['view']['candidates'].pop('count')
     else:job['history']['view']['candidates']['candidate_count']=count
     assert native._empty_delivery_catalogue_view(job,dict(delivery_comparison=dict(rows=[]))) is None
+
+
+def test_empty_catalogue_recognizes_compacted_count_zero_from_real_build_job():
+    job=empty_catalogue_job()
+    # contracts.build_job compacts redundant candidate_count when candidate_count == count.
+    job['history']['view']['candidates']=dict(count=0,coverage=None,candidate_facts=[],candidate_facts_omitted_count=0)
+    task={**c.response_instructions(job),'global':dict(objective=job['global_materials'][0]['path'])}
+    view=native._empty_delivery_catalogue_view(job,task)
+    assert view==dict(registered_candidate_count=0,declared_delivery=job['configured_delivery'],
+        guidance=guidance.EMPTY_DELIVERY_CATALOGUE)
+    prompt,instruction,_=native.render_scientific_request(job,task,{},backend_name='codex',
+        instruction_transport='developer')
+    assert (prompt+'\n'+instruction).count(guidance.EMPTY_DELIVERY_CATALOGUE)==1
+    assert 'return via resume_research with the exact remaining gaps' in prompt
+    for bad in (None,False,0.0,-1,1,'0'):
+        bad_job=empty_catalogue_job()
+        bad_job['history']['view']['candidates']=dict(count=bad,coverage=None)
+        assert native._empty_delivery_catalogue_view(bad_job,{}) is None
 
 
 def test_empty_catalogue_uses_bound_count_and_preserves_unavailable_or_conflicting_evidence():

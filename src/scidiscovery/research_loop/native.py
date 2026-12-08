@@ -544,7 +544,8 @@ def _empty_delivery_catalogue_view(job, task):
     # The frozen public-history count describes registered observations, even
     # with partial scientific coverage. Empty preview rows alone prove nothing.
     count=(selection['candidate_count'] if 'candidate_count' in selection
-        else candidates.get('candidate_count'))
+        else candidates['candidate_count'] if 'candidate_count' in candidates
+        else candidates.get('count'))
     comparison=task.get('delivery_comparison')
     if (type(count) is not int or count!=0
             or isinstance(comparison,dict) and comparison.get('rows')):
