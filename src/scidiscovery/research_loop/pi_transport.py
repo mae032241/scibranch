@@ -5,7 +5,6 @@ accepted prompt, exact idle state, orderly stdin close, drain and clean exit.
 No credential/config copying and no retry of an uncertain prompt.
 """
 import json
-import math
 import os
 from pathlib import Path
 import selectors
@@ -13,13 +12,17 @@ import subprocess
 import sys
 import time
 
+from .native_stall import (
+    DEFAULT_STALL_SECONDS, DEFAULT_STALL_GRACE_SECONDS,
+    STALL_SECONDS_ENV, STALL_GRACE_SECONDS_ENV,
+    StallClock, diagnostic_event as _stall_diagnostic,
+    parse_stall_interval, stall_error_event as _stall_error_event,
+)
 from .pi_sessions import (CONTEXT_EVENT, LINE_BYTES, LFRecords, context_boundary, decode,
     exact_path, session_context, validate_header)
 
 HANDSHAKE_SECONDS = 15
 SHUTDOWN_SECONDS = 5
-DEFAULT_STALL_SECONDS = 480.0
-DEFAULT_STALL_GRACE_SECONDS = 10.0
 # Prompt/handoff control limit, never a native event or session quota.
 REQUEST_BYTES = 64 * 1024 * 1024
 CONTEXT_SECONDS = 2
@@ -29,18 +32,10 @@ STALL_COMMAND_IDS = frozenset({'stall-clear-queue', 'stall-abort-retry', 'stall-
 
 
 def _stall_setting(value, name, default):
-    raw = os.environ.get(name) if value is None else value
-    if raw is None or raw == '':
-        return float(default)
-    if isinstance(raw, bool):
-        raise TransportFault('invalid_stall_setting')
     try:
-        parsed = float(raw)
-    except (TypeError, ValueError):
+        return parse_stall_interval(value, name, default)
+    except ValueError:
         raise TransportFault('invalid_stall_setting') from None
-    if not math.isfinite(parsed) or parsed < 0:
-        raise TransportFault('invalid_stall_setting')
-    return parsed
 
 
 def _valid_tool_call_id(value):
@@ -48,33 +43,50 @@ def _valid_tool_call_id(value):
         and all(32 <= ord(char) != 127 for char in value))
 
 
-def _stall_diagnostic(phase, code, original_call_state, *, thread_bound, turn_bound):
-    return dict(type='transport.diagnostic', diagnostic=dict(
-        phase=phase, code=code, original_call_state=original_call_state,
-        thread_bound=bool(thread_bound), turn_bound=bool(turn_bound)))
-
-
 class StallMonitor:
     """Bounded no-progress detector for active Pi RPC turns; paused during open tools or compaction."""
     def __init__(self, *, stall_seconds=DEFAULT_STALL_SECONDS, grace_seconds=DEFAULT_STALL_GRACE_SECONDS):
-        self.stall_seconds = float(stall_seconds)
-        self.grace_seconds = float(grace_seconds)
+        self._clock = StallClock(stall_seconds=stall_seconds, grace_seconds=grace_seconds)
         self.open_tools = set()
         self.compacting = False
         self.retrying = False
         self.progress_limited = False
-        self.last_progress_at = None
-        self.stall_requested_at = None
-        self.stalled = False
         self.turn_error = False
         self.saw_quota_error = False
         self.last_assistant_stop_reason = None
 
+    @property
+    def stall_seconds(self):
+        return self._clock.stall_seconds
+
+    @property
+    def grace_seconds(self):
+        return self._clock.grace_seconds
+
+    @property
+    def last_progress_at(self):
+        return self._clock.last_progress_at
+
+    @last_progress_at.setter
+    def last_progress_at(self, value):
+        self._clock.last_progress_at = value
+
+    @property
+    def stall_requested_at(self):
+        return self._clock.stall_requested_at
+
+    @property
+    def stalled(self):
+        return self._clock.stalled
+
     def start(self, now):
-        self.last_progress_at = now
+        self._clock.touch(now)
 
     def has_open_work(self):
         return bool(self.open_tools) or self.compacting
+
+    def wait_timeout(self, now, *, default=0.1, active=True):
+        return self._clock.wait_timeout(now, default=default, active=active)
 
     def _note_error(self, source):
         from . import native_recovery
@@ -171,17 +183,9 @@ class StallMonitor:
     def check(self, now, *, accepted, settled, failed, closing, session_id):
         if settled is not None or failed or closing:
             return 'continue'
-        if self.stall_requested_at is not None:
-            return 'abort' if now - self.stall_requested_at >= self.grace_seconds else 'continue'
-        if not (self.stall_seconds > 0 and accepted and session_id is not None
-                and not self.progress_limited and not self.has_open_work()
-                and self.last_progress_at is not None):
-            return 'continue'
-        if now - self.last_progress_at >= self.stall_seconds:
-            self.stall_requested_at = now
-            self.stalled = True
-            return 'interrupt'
-        return 'continue'
+        active = bool(accepted and session_id is not None
+            and not self.progress_limited and not self.has_open_work())
+        return self._clock.check(now, active=active)
 
     def completed_cleanly(self, settled):
         return (isinstance(settled, dict) and settled.get('aborted') is False
@@ -689,8 +693,8 @@ def _arguments(argv, *, observation=None, resource_mode='closed'):
 def run(argv, prompt, emit, *, popen=subprocess.Popen, clock=time.monotonic,
         stall_seconds=None, stall_grace_seconds=None):
     try:
-        stall_seconds = _stall_setting(stall_seconds, 'SCID_NATIVE_STALL_SECONDS', DEFAULT_STALL_SECONDS)
-        stall_grace_seconds = _stall_setting(stall_grace_seconds, 'SCID_NATIVE_STALL_GRACE_SECONDS', DEFAULT_STALL_GRACE_SECONDS)
+        stall_seconds = _stall_setting(stall_seconds, STALL_SECONDS_ENV, DEFAULT_STALL_SECONDS)
+        stall_grace_seconds = _stall_setting(stall_grace_seconds, STALL_GRACE_SECONDS_ENV, DEFAULT_STALL_GRACE_SECONDS)
     except TransportFault as error:
         emit(_stall_diagnostic('launch_or_declaration', 'launch_option_unsupported', 'not_submitted',
             thread_bound=False, turn_bound=False))
@@ -800,8 +804,7 @@ def run(argv, prompt, emit, *, popen=subprocess.Popen, clock=time.monotonic,
                         settled=binding.settled, failed=failed, closing=closing,
                         session_id=binding.session_id) == 'abort'):
                     stall_aborted = True; break
-                wait_timeout = (min(.1, max(0.0, stall.grace_seconds - (clock() - stall.stall_requested_at)))
-                    if stall.stall_requested_at is not None and not closing else .1)
+                wait_timeout = stall.wait_timeout(clock(), default=.1, active=not closing)
                 ready = selector.select(wait_timeout)
                 if (stall.stall_requested_at is not None and stall.check(clock(), accepted=binding.accepted,
                         settled=binding.settled, failed=failed, closing=closing,
@@ -921,9 +924,7 @@ def run(argv, prompt, emit, *, popen=subprocess.Popen, clock=time.monotonic,
                     except (OSError, ValueError, TypeError, UnicodeError, RecursionError): pass
                 emit(_stall_diagnostic('event_stream', 'native_turn_stalled', 'unknown',
                     thread_bound=binding.session_id is not None, turn_bound=binding.accepted))
-                emit(dict(type='error', error=dict(
-                    message='Native turn stalled without observable model or tool progress',
-                    code='native_turn_stalled')))
+                emit(_stall_error_event())
                 print('Pi RPC transport diagnostic: native_turn_stalled', file=sys.stderr)
                 return 1
             process.wait(timeout=SHUTDOWN_SECONDS)
@@ -938,9 +939,7 @@ def run(argv, prompt, emit, *, popen=subprocess.Popen, clock=time.monotonic,
                 return 1
             emit(_stall_diagnostic('turn_completion', 'native_turn_stalled', 'terminal',
                 thread_bound=True, turn_bound=True))
-            emit(dict(type='error', error=dict(
-                message='Native turn stalled without observable model or tool progress',
-                code='native_turn_stalled')))
+            emit(_stall_error_event())
             emit(settled)
             print('Pi RPC transport diagnostic: native_turn_stalled', file=sys.stderr)
             return 1

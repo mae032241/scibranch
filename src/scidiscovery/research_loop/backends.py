@@ -126,6 +126,11 @@ class Backend(ABC):
     def meter(self, home, work, session=None, *, context_state=None):
         """Return a provider-owned opaque collector; control must not inspect its attributes."""
         ...
+    @staticmethod
+    def project_transport_diagnostic(value):
+        selected = transport_diagnostic(value.get('diagnostic'))
+        return dict(transport_diagnostic=selected) if selected is not None else None
+
     @abstractmethod
     def event(self, value):
         """Normalize owned protocol facts, optionally including ``progress``.
@@ -1113,8 +1118,7 @@ class Codex(Backend):
                 return dict(progress_limited=True)
             return dict(activity=True, progress=dict(progress))
         if kind=='transport.diagnostic':
-            selected=transport_diagnostic(value.get('diagnostic'))
-            return dict(transport_diagnostic=selected) if selected is not None else {}
+            return Backend.project_transport_diagnostic(value) or {}
         item=value.get('item')
         if kind=='tool' or isinstance(item,dict) and item.get('type') in {'command_execution','mcp_tool_call','web_search','file_change'}:
             return dict(activity=True,tool_action=True)
@@ -1757,8 +1761,7 @@ class Protocol(Backend):
     def event(self, value):
         kind=value.get('type')
         if kind=='transport.diagnostic':
-            selected=transport_diagnostic(value.get('diagnostic'))
-            return dict(transport_diagnostic=selected) if selected is not None else {}
+            return Backend.project_transport_diagnostic(value) or {}
         if kind=='opaque.activity':return dict(activity=True)
         if kind=='tool':return dict(activity=True,tool_action=True)
         if kind=='session':return dict(session=value.get('session_id'))

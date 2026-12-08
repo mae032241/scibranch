@@ -27,11 +27,21 @@ import threading
 
 try:
     from .turn_input import Inbox, ENV as INPUT_ENV
+    from .native_stall import (
+        DEFAULT_STALL_SECONDS, DEFAULT_STALL_GRACE_SECONDS,
+        STALL_SECONDS_ENV, STALL_GRACE_SECONDS_ENV,
+        StallClock, diagnostic_event as _diagnostic_event,
+        parse_stall_interval as _stall_setting, stall_error_event as _stall_error_event,
+    )
 except ImportError:  # This owned shim is also launched by exact script path.
     from turn_input import Inbox, ENV as INPUT_ENV
+    from native_stall import (
+        DEFAULT_STALL_SECONDS, DEFAULT_STALL_GRACE_SECONDS,
+        STALL_SECONDS_ENV, STALL_GRACE_SECONDS_ENV,
+        StallClock, diagnostic_event as _diagnostic_event,
+        parse_stall_interval as _stall_setting, stall_error_event as _stall_error_event,
+    )
 
-DEFAULT_STALL_SECONDS = 480.0
-DEFAULT_STALL_GRACE_SECONDS = 10.0
 MAX_EVENT = 65536
 MAX_HEADER = 2048
 IDENTITY = re.compile(r'[A-Za-z0-9_-]{1,256}\Z')
@@ -74,12 +84,6 @@ def _bounded_provider_message(raw):
     try:message=json.loads(raw)
     except (ValueError,RecursionError):return None
     return message if isinstance(message,str) and len(message)<=16384 else None
-
-
-def _stall_setting(value, name, default):
-    value=float(os.environ.get(name, default) if value is None else value)
-    if not math.isfinite(value) or value<0:raise ValueError('Native stall interval must be finite and nonnegative')
-    return value
 
 
 def effective_service_tier(requested,reported):
@@ -724,10 +728,32 @@ class Transport:
         self.active_compactions = set()
         self.progress_limited = False
         self.pending_approvals = set()
-        self.last_progress_at = None
-        self.stall_requested_at = None
-        self.stalled = False
+        self._stall = StallClock()
         self.stall_emitted = False
+
+    @property
+    def last_progress_at(self):
+        return self._stall.last_progress_at
+
+    @last_progress_at.setter
+    def last_progress_at(self, value):
+        self._stall.last_progress_at = value
+
+    @property
+    def stall_requested_at(self):
+        return self._stall.stall_requested_at
+
+    @stall_requested_at.setter
+    def stall_requested_at(self, value):
+        self._stall.stall_requested_at = value
+
+    @property
+    def stalled(self):
+        return self._stall.stalled
+
+    @stalled.setter
+    def stalled(self, value):
+        self._stall.stalled = value
 
     @property
     def waiting_for_approval(self):
@@ -812,20 +838,16 @@ class Transport:
 
     def check_stall(self, now, *, stall_seconds, grace_seconds):
         if self.finished:return 'continue'
-        if self.stall_requested_at is not None:
-            return 'abort' if now-self.stall_requested_at>=grace_seconds else 'continue'
-        if not (stall_seconds and stall_seconds>0 and self.stage>=4
-                and self.thread is not None and self.turn is not None
-                and not self.progress_limited and not self.waiting_for_approval
-                and not self.multi_agent and not self.has_open_tool() and self.last_progress_at is not None):
-            return 'continue'
-        if now-self.last_progress_at>=stall_seconds:
-            self.stall_requested_at=now;self.stalled=True
+        active = bool(self.stage>=4 and self.thread is not None and self.turn is not None
+            and not self.progress_limited and not self.waiting_for_approval
+            and not self.multi_agent and not self.has_open_tool())
+        action = self._stall.check(now, active=active, stall_seconds=stall_seconds, grace_seconds=grace_seconds)
+        if action == 'interrupt':
             try:self.send(dict(id='interrupt-stall',method='turn/interrupt',
                 params=dict(threadId=self.thread,turnId=self.turn)))
             except (OSError,ValueError):return 'abort'
             return 'interrupt_sent'
-        return 'continue'
+        return action
 
     def queue_input(self, request):
         """Append advice to the exact existing turn, without another model call."""
@@ -1163,12 +1185,10 @@ class Transport:
         if self.final is not None:self.final.close();self.final=None
 
     def diagnostic(self, phase, code, *, error=None):
-        selected=dict(phase=phase,code=code,
-            original_call_state='terminal' if self.finished else
-                'unknown' if self.turn_submission_possible else 'not_submitted',
-            thread_bound=self.thread is not None,turn_bound=self.turn is not None)
-        if error is not None:selected['public_error']=exception_diagnostic(error)
-        self.emit(dict(type='transport.diagnostic',diagnostic=selected))
+        self.emit(_diagnostic_event(phase, code,
+            'terminal' if self.finished else 'unknown' if self.turn_submission_possible else 'not_submitted',
+            thread_bound=self.thread is not None, turn_bound=self.turn is not None,
+            public_error=exception_diagnostic(error) if error is not None else None))
 
     def _bind_turn(self, turn):
         if not isinstance(turn, dict): raise ValueError('Native turn metadata unavailable')
@@ -1182,8 +1202,8 @@ class Transport:
 
 def run(argv, prompt, *, output=sys.stdout, input_path=None, stall_seconds=None, stall_grace_seconds=None):
     try:
-        stall_seconds=_stall_setting(stall_seconds,'SCID_NATIVE_STALL_SECONDS',DEFAULT_STALL_SECONDS)
-        stall_grace_seconds=_stall_setting(stall_grace_seconds,'SCID_NATIVE_STALL_GRACE_SECONDS',DEFAULT_STALL_GRACE_SECONDS)
+        stall_seconds=_stall_setting(stall_seconds,STALL_SECONDS_ENV,DEFAULT_STALL_SECONDS)
+        stall_grace_seconds=_stall_setting(stall_grace_seconds,STALL_GRACE_SECONDS_ENV,DEFAULT_STALL_GRACE_SECONDS)
         d = invocation(argv)
     except Exception as error:
         error._scid_never_submitted=True
@@ -1223,8 +1243,7 @@ def run(argv, prompt, *, output=sys.stdout, input_path=None, stall_seconds=None,
                 for request in inbox.requests(transport.thread, transport.turn):
                     transport.queue_input(request)
             phase='event_projection'
-            wait_timeout = (min(.1,max(0.0,stall_grace_seconds-(time.monotonic()-transport.stall_requested_at)))
-                if transport.stall_requested_at is not None else .1)
+            wait_timeout = transport._stall.wait_timeout(time.monotonic(), default=.1, grace_seconds=stall_grace_seconds)
             try: message, reader_error = messages.get(timeout=wait_timeout)
             except queue.Empty: continue
             if transport.stall_requested_at is not None and transport.check_stall(time.monotonic(),stall_seconds=stall_seconds,
@@ -1246,8 +1265,7 @@ def run(argv, prompt, *, output=sys.stdout, input_path=None, stall_seconds=None,
         if transport.stalled and not transport.completed:
             if not transport.stall_emitted:
                 transport.diagnostic('turn_completion' if transport.finished else 'event_stream','native_turn_stalled')
-                emit(dict(type='error',error=dict(message='Native turn stalled without observable model or tool progress',
-                    code='native_turn_stalled')))
+                emit(_stall_error_event())
             print('Native app-server transport diagnostic: native_turn_stalled',file=sys.stderr)
             return 1
         if not transport.finished:
