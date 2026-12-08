@@ -76,6 +76,8 @@ for line in sys.stdin:
     commands.append((cmd.get('id'), kind))
     data = None
     if kind == 'get_state':
+        if settled and mode == 'delayed_idle_after_settled':
+            time.sleep(0.35)
         data = dict(
             isStreaming=False,
             isCompacting=False,
@@ -94,21 +96,49 @@ for line in sys.stdin:
     elif kind == 'get_session_stats':
         data = dict(sessionFile=str(path), sessionId='exact-session', contextUsage=dict(tokens=10, contextWindow=100))
     elif kind == 'prompt':
-        append(dict(type='session', version=3, id='exact-session', timestamp=stamp, cwd=str(work)))
-        append(dict(type='message', id='user', parentId=None, timestamp=stamp,
-            message=dict(role='user', content=cmd['message'], timestamp=0)))
+        resumed = path.exists()
+        if not resumed:
+            append(dict(type='session', version=3, id='exact-session', timestamp=stamp, cwd=str(work)))
+            append(dict(type='message', id='user', parentId=None, timestamp=stamp,
+                message=dict(role='user', content=cmd['message'], timestamp=0)))
+        else:
+            append(dict(type='message', id='user-2', parentId='msg', timestamp=stamp,
+                message=dict(role='user', content=cmd['message'], timestamp=2)))
+        if mode == 'missing_prompt_ack':
+            emit(dict(type='agent_start'))
+            continue
         data = dict(disposition='started')
     elif kind in {'clear_queue', 'abort_retry'}:
         data = dict(steering=[], followUp=[]) if kind == 'clear_queue' else None
     elif kind == 'abort':
+        record = os.environ.get('PI_STALL_COMMAND_LOG')
+        if record:
+            pathlib.Path(record).write_text(json.dumps(commands))
         emit(dict(type='response', id=cmd['id'], command='abort', success=True))
-        if mode == 'graceful_abort':
+        if mode in {'graceful_abort', 'delayed_idle_after_settled'}:
             msg = dict(role='assistant', api='fixture', provider='fixture', model='exact-model',
                 timestamp=1, thinkingLevel='high', content=[], stopReason='aborted', usage=usage)
             append(dict(type='message', id='msg', parentId='user', timestamp=stamp, message=msg))
             emit(dict(type='message_end', message=msg))
             emit(dict(type='agent_end'))
             emit(dict(type='agent_settled', aborted=True))
+            settled = True
+        elif mode == 'null_aborted_settled':
+            msg = dict(role='assistant', api='fixture', provider='fixture', model='exact-model',
+                timestamp=1, thinkingLevel='high', content=[], stopReason='aborted', usage=usage)
+            append(dict(type='message', id='msg', parentId='user', timestamp=stamp, message=msg))
+            emit(dict(type='message_end', message=msg))
+            emit(dict(type='agent_end'))
+            emit(dict(type='agent_settled', aborted=None))
+            settled = True
+        elif mode == 'length_races_abort':
+            msg = dict(role='assistant', api='fixture', provider='fixture', model='exact-model',
+                timestamp=1, thinkingLevel='high', content=[dict(type='text', text='partial')],
+                stopReason='length', usage=usage)
+            append(dict(type='message', id='msg', parentId='user', timestamp=stamp, message=msg))
+            emit(dict(type='message_end', message=msg))
+            emit(dict(type='agent_end'))
+            emit(dict(type='agent_settled', aborted=False))
             settled = True
         elif mode == 'complete_races_abort':
             msg = dict(role='assistant', api='fixture', provider='fixture', model='exact-model',
@@ -143,10 +173,12 @@ for line in sys.stdin:
             emit(dict(type='tool_execution_start', toolCallId='call-1', toolName='bash'))
             time.sleep(0.35)
             emit(dict(type='tool_execution_end', toolCallId='call-1', toolName='bash', isError=False))
+            msg_id = 'msg-2' if path.read_text().count('"id": "msg"') else 'msg'
+            parent_id = 'user-2' if msg_id == 'msg-2' else 'user'
             msg = dict(role='assistant', api='fixture', provider='fixture', model='exact-model',
-                timestamp=1, thinkingLevel='high', content=[dict(type='text', text=final)],
-                stopReason='stop', usage=usage)
-            append(dict(type='message', id='msg', parentId='user', timestamp=stamp, message=msg))
+                timestamp=3 if msg_id == 'msg-2' else 1, thinkingLevel='high',
+                content=[dict(type='text', text=final)], stopReason='stop', usage=usage)
+            append(dict(type='message', id=msg_id, parentId=parent_id, timestamp=stamp, message=msg))
             emit(dict(type='message_end', message=msg))
             emit(dict(type='agent_end'))
             emit(dict(type='agent_settled', aborted=False))
@@ -246,7 +278,8 @@ def test_pi_backend_projects_valid_transport_diagnostic_and_fails_invalid():
 
 @pytest.mark.process_e2e
 @pytest.mark.parametrize('mode', ['graceful_abort', 'retry_then_stall', 'ignore_abort',
-    'complete_races_abort', 'quota_races_abort', 'open_tool_then_complete'])
+    'complete_races_abort', 'quota_races_abort', 'open_tool_then_complete',
+    'null_aborted_settled', 'length_races_abort'])
 def test_pi_transport_stall_lifecycle_modes(tmp_path, monkeypatch, mode):
     peer = tmp_path / 'fake_pi.py'
     peer.write_text(FAKE_PI_STALL_PEER)
@@ -296,7 +329,7 @@ def test_pi_transport_stall_lifecycle_modes(tmp_path, monkeypatch, mode):
         if mode == 'open_tool_then_complete':
             commands = json.loads(cmd_log.read_text())
             assert not any(kind == 'abort' for _, kind in commands)
-    elif mode == 'quota_races_abort':
+    elif mode in {'quota_races_abort', 'length_races_abort'}:
         assert rc == 1
         assert len(diagnostics) == 1
         assert diagnostics[0] == dict(
@@ -304,6 +337,14 @@ def test_pi_transport_stall_lifecycle_modes(tmp_path, monkeypatch, mode):
             original_call_state='terminal', thread_bound=True, turn_bound=True)
         assert not any((e.get('error') or {}).get('code') == 'native_turn_stalled' for e in errors)
         assert events[-1] == dict(type='agent_settled', aborted=False)
+    elif mode == 'null_aborted_settled':
+        assert rc == 1
+        assert len(diagnostics) == 1
+        assert diagnostics[0] == dict(
+            phase='turn_completion', code='terminal_status_unavailable',
+            original_call_state='unknown', thread_bound=True, turn_bound=True)
+        assert not any((e.get('error') or {}).get('code') == 'native_turn_stalled' for e in errors)
+        assert events[-1] == dict(type='agent_settled', aborted=None)
 
 
 def test_pi_observation_metadata_timeout_matches_shared_30s_threshold(tmp_path):
@@ -553,3 +594,142 @@ def test_installed_pi_hung_provider_stalls_aborts_and_resets_once(tmp_path, monk
         assert second_intent['context_reason'] == 'automatic_turn_stalled'
         assert c.read(records[1] / 'science-output.json')['scientific_result'] == (
             'Completed after single new-context stall reset.')
+
+
+def test_pi_stall_monitor_clears_stale_length_reason_on_new_assistant_message():
+    monitor = pi_transport.StallMonitor(stall_seconds=10.0, grace_seconds=2.0)
+    monitor.start(0.0)
+    monitor.observe(dict(type='message_end', message=dict(role='assistant', stopReason='length')), 1.0)
+    assert monitor.last_assistant_stop_reason == 'length'
+    monitor.observe(dict(type='message_start', message=dict(role='assistant')), 2.0)
+    assert monitor.last_assistant_stop_reason is None
+
+
+@pytest.mark.process_e2e
+def test_pi_null_aborted_settlement_fails_closed_without_second_model_call(tmp_path, monkeypatch):
+    root, proc = _run_pi_stall_controller_case(
+        tmp_path, monkeypatch, attempt_modes=['null_aborted_settled', 'open_tool_then_complete'])
+    assert proc.returncode != 0
+    records = execution.records(root, 1)
+    assert len(records) == 1
+    first_outcome = c.read(records[0] / 'native-outcome.json')
+    assert first_outcome['technical_diagnostic']['code'] == 'terminal_status_unavailable'
+    assert first_outcome['technical_diagnostic']['original_call_state'] == 'unknown'
+    decision = continuation.automatic_decision(root, 1)
+    assert decision['action'] == 'stop'
+    assert decision['reason'] == 'automatic_recovery_original_call_unknown'
+
+
+@pytest.mark.process_e2e
+def test_pi_length_limit_racing_abort_resumes_same_session_without_burning_stall_reset(tmp_path, monkeypatch):
+    root, proc = _run_pi_stall_controller_case(
+        tmp_path, monkeypatch, attempt_modes=['length_races_abort', 'open_tool_then_complete'])
+    assert proc.returncode == 0, proc.stderr.decode(errors='replace')
+    records = execution.records(root, 1)
+    assert len(records) == 2
+    first_outcome = c.read(records[0] / 'native-outcome.json')
+    assert first_outcome['technical_diagnostic']['code'] == 'native_execution_stopped'
+    assert first_outcome['technical_diagnostic']['original_call_state'] == 'terminal'
+    assert 'native_turn_stalled' not in (first_outcome.get('native_failure') or {}).get('codes', [])
+    second_intent = c.read(records[1] / 'native-intent.json')
+    assert second_intent['continuation_kind'] == 'automatic_recovery'
+    assert second_intent.get('context_mode') != 'new_context'
+    assert second_intent['session'] == first_outcome['native_identity']['session']
+    assert second_intent.get('context_reason') is None
+    assert second_intent['automatic_recovery']['action'] == 'continue'
+    assert c.read(records[1] / 'science-output.json')['scientific_result'] == 'Completed cleanly.'
+
+
+@pytest.mark.process_e2e
+def test_pi_missing_prompt_ack_times_out_under_handshake_deadline(tmp_path, monkeypatch):
+    peer = tmp_path / 'fake_pi.py'
+    peer.write_text(FAKE_PI_STALL_PEER)
+    session = tmp_path / 'sessions' / 'pi-session.jsonl'
+    session.parent.mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('PI_STALL_MODE', 'missing_prompt_ack')
+    monkeypatch.setattr(pi_transport, 'HANDSHAKE_SECONDS', 0.25)
+
+    def fake_popen(child, **kwargs):
+        return subprocess.Popen([sys.executable, str(peer), *child[1:]], **kwargs)
+
+    events = []
+    started = time.monotonic()
+    rc = pi_transport.run(
+        _transport_argv(session), 'Prompt', events.append,
+        popen=fake_popen, stall_seconds=60.0, stall_grace_seconds=5.0,
+    )
+    elapsed = time.monotonic() - started
+    assert rc == 1 and elapsed < 2.0
+    assert any(e == dict(type='pi_transport_fault', code='rpc_metadata_or_shutdown_timeout') for e in events)
+
+
+@pytest.mark.process_e2e
+def test_pi_zero_grace_flushes_abort_before_exiting(tmp_path, monkeypatch):
+    peer = tmp_path / 'fake_pi.py'
+    peer.write_text(FAKE_PI_STALL_PEER)
+    session = tmp_path / 'sessions' / 'pi-session.jsonl'
+    session.parent.mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('PI_STALL_MODE', 'ignore_abort')
+
+    written_to_stdin = bytearray()
+    real_write = pi_transport.os.write
+    child_stdin_fd = []
+
+    def tracking_write(fd, data):
+        if child_stdin_fd and fd == child_stdin_fd[0]:
+            written_to_stdin.extend(data)
+        return real_write(fd, data)
+
+    def fake_popen(child, **kwargs):
+        proc = subprocess.Popen([sys.executable, str(peer), *child[1:]], **kwargs)
+        child_stdin_fd.append(proc.stdin.fileno())
+        return proc
+
+    monkeypatch.setattr(pi_transport.os, 'write', tracking_write)
+    events = []
+    rc = pi_transport.run(
+        _transport_argv(session), 'Prompt', events.append,
+        popen=fake_popen, stall_seconds=0.15, stall_grace_seconds=0.0,
+    )
+    assert rc == 1
+    sent = [json.loads(line) for line in written_to_stdin.decode('utf-8').splitlines() if line]
+    assert dict(id='stall-abort', type='abort') in sent
+
+
+@pytest.mark.process_e2e
+def test_pi_delayed_idle_after_settled_does_not_busy_spin_select_zero(tmp_path, monkeypatch):
+    import selectors
+    peer = tmp_path / 'fake_pi.py'
+    peer.write_text(FAKE_PI_STALL_PEER)
+    session = tmp_path / 'sessions' / 'pi-session.jsonl'
+    session.parent.mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('PI_STALL_MODE', 'delayed_idle_after_settled')
+
+    zero_timeouts = []
+    real_selector_cls = selectors.DefaultSelector
+
+    class RecordingSelector(real_selector_cls):
+        def select(self, timeout=None):
+            if timeout == 0:
+                zero_timeouts.append(timeout)
+            return super().select(timeout)
+
+    monkeypatch.setattr(pi_transport.selectors, 'DefaultSelector', RecordingSelector)
+
+    def fake_popen(child, **kwargs):
+        return subprocess.Popen([sys.executable, str(peer), *child[1:]], **kwargs)
+
+    events = []
+    rc = pi_transport.run(
+        _transport_argv(session), 'Prompt', events.append,
+        popen=fake_popen, stall_seconds=0.15, stall_grace_seconds=0.1,
+    )
+    assert rc == 1
+    assert len(zero_timeouts) <= 1, f'busy-spun with select(0.0) {len(zero_timeouts)} times'
+    diagnostics = [e['diagnostic'] for e in events if e.get('type') == 'transport.diagnostic']
+    assert diagnostics == [dict(
+        phase='turn_completion', code='native_turn_stalled',
+        original_call_state='terminal', thread_bound=True, turn_bound=True)]

@@ -139,12 +139,15 @@ class StallMonitor:
                 return
             self.compacting = False
             self.last_progress_at = now
+            if value.get('willRetry') is True:
+                self.last_assistant_stop_reason = None
             if value.get('aborted') is not False or value.get('errorMessage'):
                 self._note_error(value)
             return
         if kind == 'auto_retry_start':
             self.retrying = True
             self.turn_error = False
+            self.last_assistant_stop_reason = None
             self.last_progress_at = now
             return
         if kind == 'auto_retry_end':
@@ -175,7 +178,13 @@ class StallMonitor:
         if kind in {'error', 'turn_failed', 'turn.failed'}:
             self._note_error(value)
             return
-        if kind in {'agent_start', 'turn_start', 'turn_end', 'agent_end', 'message_start',
+        if kind == 'message_start':
+            self.last_progress_at = now
+            message = value.get('message')
+            if isinstance(message, dict) and message.get('role') == 'assistant':
+                self.last_assistant_stop_reason = None
+            return
+        if kind in {'agent_start', 'turn_start', 'turn_end', 'agent_end',
                 'entry_appended', 'summarization_retry_scheduled',
                 'summarization_retry_attempt_start', 'summarization_retry_finished'}:
             self.last_progress_at = now
@@ -776,6 +785,18 @@ def run(argv, prompt, emit, *, popen=subprocess.Popen, clock=time.monotonic,
             outgoing.extend((json.dumps(command, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8'))
             if len(outgoing) > REQUEST_BYTES + LINE_BYTES: raise TransportFault('rpc_write_limit')
 
+    def flush_stdin():
+        if stdout_eof or not outgoing:
+            return
+        try:
+            while outgoing:
+                count = os.write(process.stdin.fileno(), outgoing[:65536])
+                if count <= 0:
+                    break
+                del outgoing[:count]
+        except (BlockingIOError, BrokenPipeError, OSError):
+            pass
+
     def header(*, final=False):
         nonlocal emitted_header
         if binding.session_id is None or emitted_header and not final: return
@@ -804,7 +825,7 @@ def run(argv, prompt, emit, *, popen=subprocess.Popen, clock=time.monotonic,
                         settled=binding.settled, failed=failed, closing=closing,
                         session_id=binding.session_id) == 'abort'):
                     stall_aborted = True; break
-                wait_timeout = stall.wait_timeout(clock(), default=.1, active=not closing)
+                wait_timeout = stall.wait_timeout(clock(), default=.1, active=not closing and binding.settled is None)
                 ready = selector.select(wait_timeout)
                 if (stall.stall_requested_at is not None and stall.check(clock(), accepted=binding.accepted,
                         settled=binding.settled, failed=failed, closing=closing,
@@ -856,6 +877,7 @@ def run(argv, prompt, emit, *, popen=subprocess.Popen, clock=time.monotonic,
                                     if binding.accepted and not was_accepted:
                                         stall.start(clock())
                                     if command is not None and command['type'] == 'prompt':
+                                        deadline = clock() + HANDSHAKE_SECONDS
                                         if original is not None:
                                             from .pi_sessions import recheck_prefix
                                             # The SDK owns mutable context. Recheck stable
@@ -888,8 +910,12 @@ def run(argv, prompt, emit, *, popen=subprocess.Popen, clock=time.monotonic,
                                 if value['type'] not in {'agent_settled', START}:
                                     retained = True; publish(value)
                             if binding.prompt_sent and not closing:
-                                deadline = ((deadline or clock() + HANDSHAKE_SECONDS)
-                                    if binding.settled is not None else None)
+                                if binding.settled is not None:
+                                    deadline = deadline or clock() + HANDSHAKE_SECONDS
+                                elif binding.accepted:
+                                    deadline = None
+                                else:
+                                    deadline = deadline or clock() + HANDSHAKE_SECONDS
                         except (ValueError, TypeError, UnicodeError, RecursionError) as error:
                             fault(error)
                             if not retained and value is not None and value['type'] in ACCOUNTING_EVENTS: emit(value)
@@ -906,6 +932,7 @@ def run(argv, prompt, emit, *, popen=subprocess.Popen, clock=time.monotonic,
                         if stall.retrying:
                             send(dict(id='stall-abort-retry', type='abort_retry'))
                         send(dict(id='stall-abort', type='abort'))
+                        flush_stdin()
                     elif action == 'abort':
                         stall_aborted = True; break
                 if not failed and not emitted_header: header()
@@ -932,8 +959,20 @@ def run(argv, prompt, emit, *, popen=subprocess.Popen, clock=time.monotonic,
         if not emitted_header or failed: raise TransportFault('unverified_rpc_transport')
         settled = binding.finish(process.returncode)
         if stall.stalled and not stall.completed_cleanly(settled):
-            if stall.saw_quota_error or settled.get('aborted') is False and stall.turn_error:
+            aborted = settled.get('aborted') if isinstance(settled, dict) else None
+            if type(aborted) is not bool:
+                emit(_stall_diagnostic('turn_completion', 'terminal_status_unavailable', 'unknown',
+                    thread_bound=True, turn_bound=True))
+                emit(settled)
+                return 1
+            if stall.saw_quota_error or (aborted is False and (
+                    stall.turn_error or stall.last_assistant_stop_reason == 'length')):
                 emit(_stall_diagnostic('turn_completion', 'native_execution_stopped', 'terminal',
+                    thread_bound=True, turn_bound=True))
+                emit(settled)
+                return 1
+            if aborted is False and stall.last_assistant_stop_reason != 'aborted':
+                emit(_stall_diagnostic('turn_completion', 'terminal_status_unavailable', 'unknown',
                     thread_bound=True, turn_bound=True))
                 emit(settled)
                 return 1
