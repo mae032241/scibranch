@@ -104,6 +104,32 @@ def test_readonly_local_projection_refuses_before_runtime_or_write_grants(monkey
             work=Path('/work'),home=Path('/session'),job=dict(role='W'),settings=value,resume_position=None)
 
 
+@pytest.mark.parametrize('role,workspace,launcher,expected', [
+    ('A','workspace-write',True,True), ('E','workspace-write',True,True),
+    ('A','workspace-write',False,False), ('E','workspace-write',False,False),
+    ('A','read-only',True,False), ('E','read-only',True,False),
+    ('H','workspace-write',True,False), ('W','workspace-write',False,True)])
+def test_native_namespace_code_draft_grant(tmp_path,monkeypatch,role,workspace,launcher,expected):
+    root=tmp_path/'instance';work=c.workspace(root,1);work.mkdir(parents=True)
+    home=root/'native-homes/001';(home/'sessions').mkdir(parents=True)
+    agent=tmp_path/'agent';agent.mkdir()
+    monkeypatch.setenv('PI_CODING_AGENT_DIR',str(agent))
+    monkeypatch.setattr(views,'ensure_capability',lambda **kw:'bwrap')
+    monkeypatch.setattr(views,'load_pi_mount_facts',lambda *a,**kw:dict(mappings={}))
+    policy=settings(native_options=dict(OPTIONS,workspace=workspace))
+    native=dict(experiment_launcher=work/views.EXPERIMENT_BIN/'exp') if launcher else {}
+    facts=pi_namespace.load_facts(root,dict(role=role),work,policy=policy,native_home=home,
+        native_argv=[sys.executable],context=None,selected_code=[],source_facts=dict(policy=policy,native=native))
+    code=work/'code'
+    assert code.is_dir() is expected
+    args=pi_namespace.arguments_from_facts(facts)
+    if expected:
+        index=args.index(str(code))
+        assert args[index-1:index+2]==['--bind',str(code),str(code)]
+    else:
+        assert str(code) not in args
+
+
 @pytest.mark.parametrize('workspace',['read-only','workspace-write'])
 def test_project_policy_is_pure_and_never_translates_pi_to_codex(workspace,monkeypatch):
     value=settings(native_options=dict(OPTIONS,workspace=workspace))

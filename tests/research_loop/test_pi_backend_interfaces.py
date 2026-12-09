@@ -299,6 +299,7 @@ def failed_controlled_exit(tmp_path, *, diagnostic='fetch failed'):
 
 
 @pytest.mark.parametrize('diagnostic,category', [('fetch failed', 'temporary'),
+    ('fetch failed: other side closed (UND_ERR_SOCKET)', 'temporary'),
     ('401: {"type":"invalid_api_key"}', 'permanent'), ('unqualified native diagnostic', 'unknown')])
 def test_settled_failed_controlled_exit_keeps_failure_without_completion_or_authorship(
         tmp_path, monkeypatch, diagnostic, category):

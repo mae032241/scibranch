@@ -666,7 +666,8 @@ def _arguments(argv, *, observation=None, resource_mode='closed'):
         return child[child.index(flag) + 1]
     if option('--mode') != 'rpc': raise TransportFault('invalid_launcher')
     provider, model, thinking = option('--provider'), option('--model'), option('--thinking')
-    from .pi_backend import validate_profile, RESOURCE_FLAGS, resource_flags
+    from .pi_backend import validate_profile, RESOURCE_FLAGS, resource_flags, TOOL_BATCHING_GUIDANCE
+    from . import pi_tools
     flags = resource_flags(resource_mode)
     validate_profile(dict(model=provider + '/' + model, reasoning_effort=thinking))
     if (any(child.count(flag) != 1 for flag in flags)
@@ -677,8 +678,9 @@ def _arguments(argv, *, observation=None, resource_mode='closed'):
     path = exact_path(option('--session'))
     if option('--session-dir') != str(path.parent): raise TransportFault('invalid_launcher')
     skills = []
-    singles = {'--mode', '--tools', '--session', '--session-dir', '--provider', '--model', '--thinking'}
-    seen = set(); index = 1
+    singles = {'--mode', '--tools', '--append-system-prompt', '--session', '--session-dir', '--provider', '--model', '--thinking'}
+    allowed_tools_ext = pi_tools.extension_path(observation['extension']) if observation is not None else None
+    seen = set(); seen_extensions = set(); index = 1
     while index < len(child):
         flag = child[index]; index += 1
         if flag in flags: continue
@@ -686,7 +688,17 @@ def _arguments(argv, *, observation=None, resource_mode='closed'):
             raise TransportFault('invalid_launcher')
         value = child[index]; index += 1
         if flag == '--extension':
-            if observation is None or value != observation['extension'] or flag in seen:
+            if observation is None or value in seen_extensions:
+                raise TransportFault('invalid_launcher')
+            if value == observation['extension']:
+                seen_extensions.add(value)
+                seen.add(flag)
+            elif value == allowed_tools_ext:
+                seen_extensions.add(value)
+            else:
+                raise TransportFault('invalid_launcher')
+        elif flag == '--append-system-prompt':
+            if flag in seen or value != TOOL_BATCHING_GUIDANCE:
                 raise TransportFault('invalid_launcher')
             seen.add(flag)
         elif flag == '--skill':
