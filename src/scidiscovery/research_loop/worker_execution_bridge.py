@@ -2620,6 +2620,37 @@ def _preview_kind(name):
     return 'text'
 
 
+def _compact_result_preview(work,path,size_bytes,limit):
+    """Compact redundant outputs path arrays in result.json previews without touching disk."""
+    if not isinstance(size_bytes,int) or size_bytes<=0 or size_bytes>65536:
+        return None
+    full=_read_preview(work,path,size_bytes,size_bytes,tail=False)
+    if full is None or full[1]:
+        return None
+    try:
+        parsed=json.loads(full[0])
+    except ValueError:
+        return None
+    if not isinstance(parsed,dict) or not isinstance(parsed.get('outputs'),list):
+        return None
+    outputs_list=parsed['outputs']
+    if len(outputs_list)<=3 and len(_encoded(outputs_list))<=200:
+        return None
+    compacted={key:val for key,val in parsed.items() if key!='outputs'}
+    compacted['outputs_count']=len(outputs_list)
+    text=json.dumps(compacted,ensure_ascii=False,separators=(',',':'))
+    encoded=text.encode('utf-8')
+    if len(encoded)<=limit:
+        return text,True
+    cut=encoded[:limit]
+    while cut:
+        try:
+            return cut.decode('utf-8'),True
+        except UnicodeDecodeError:
+            cut=cut[:-1]
+    return None
+
+
 def _output_previews(outputs,read,render,*,failed=False,max_bytes=OUTPUT_PREVIEW_BYTES):
     """Shared, serialized-byte-bounded handoff of verified public text slices."""
     candidates=[];previews=[];remaining=min(2200,max(0,max_bytes))-2;attempts=0
@@ -2635,7 +2666,7 @@ def _output_previews(outputs,read,render,*,failed=False,max_bytes=OUTPUT_PREVIEW
         attempts+=1;tail=kind!='result'
         limit=min(1400 if kind=='stdout' and not has_result else
             1100 if kind=='result' or failed and kind=='stderr' else
-            900 if kind=='stdout' else 400,remaining)
+            1200 if kind=='stdout' else 400,remaining)
         observed=read(item,limit,tail)
         if observed is None:continue
         text,truncated=observed;preview=render(item,text,truncated)
@@ -2660,8 +2691,14 @@ def _output_previews(outputs,read,render,*,failed=False,max_bytes=OUTPUT_PREVIEW
 
 def _stdout_preview(work,output_dir,outputs,*,failed=False,max_bytes=OUTPUT_PREVIEW_BYTES):
     """Result prefixes and log tails, using the shared legal-text rule."""
-    return _output_previews(outputs,
-        lambda item,limit,tail:_read_preview(work,Path(output_dir)/item['name'],item['size_bytes'],limit,tail=tail),
+    def _read_item(item,limit,tail):
+        rel=Path(output_dir)/item['name']
+        if _preview_kind(item['name'])=='result' and not tail:
+            compacted=_compact_result_preview(work,rel,item['size_bytes'],limit)
+            if compacted is not None:
+                return compacted
+        return _read_preview(work,rel,item['size_bytes'],limit,tail=tail)
+    return _output_previews(outputs,_read_item,
         lambda item,text,truncated:dict(name=item['name'],text=text,truncated=truncated),
         failed=failed,max_bytes=max_bytes)
 
