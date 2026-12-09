@@ -1139,21 +1139,25 @@ class Transport:
                 raise ValueError('Native turn metadata unavailable')
             self._bind_turn(turn)
             if turn.get('status') == 'completed':
-                if self.final is None: raise ValueError('Native final assistant message unavailable')
-                descriptor=os.open(self.declaration['pending'],os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
-                with os.fdopen(descriptor,'wb') as stream:
-                    self.final.stream.seek(0)
-                    while True:
-                        data=self.final.stream.read(65536)
-                        if not data:break
-                        stream.write(data)
-                    stream.flush();os.fsync(stream.fileno())
-                self.final.close();self.final=None
-                # This event is an explicit real native terminal. Billing usage
-                # remains owned by request hooks, never inferred from context.
-                self.emit(dict(type='turn.completed', native_terminal=True))
+                if self.final is None or self.final.size == 0:
+                    if self.final is not None:self.final.close();self.final=None
+                    self.emit(dict(type='turn.incomplete',error=dict(code='final_unavailable',
+                        message='Native final assistant message unavailable')))
+                else:
+                    descriptor=os.open(self.declaration['pending'],os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
+                    with os.fdopen(descriptor,'wb') as stream:
+                        self.final.stream.seek(0)
+                        while True:
+                            data=self.final.stream.read(65536)
+                            if not data:break
+                            stream.write(data)
+                        stream.flush();os.fsync(stream.fileno())
+                    self.final.close();self.final=None
+                    # This event is an explicit real native terminal. Billing usage
+                    # remains owned by request hooks, never inferred from context.
+                    self.emit(dict(type='turn.completed', native_terminal=True))
+                    self.completed = True
                 self.finished = True
-                self.completed = True
             elif turn.get('status') in ('failed', 'interrupted'):
                 error=dict(message='Native turn '+turn['status'])
                 code=_provider_error_code(turn.get('error'))

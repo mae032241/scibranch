@@ -396,18 +396,22 @@ def test_terminal_requires_genuine_completed_turn_and_public_final(tmp_path):
     assert events[-1]==dict(type='turn.completed',native_terminal=True)
 
 
-@pytest.mark.parametrize('status,category,action',[
-    ('failed','unknown','retry'),('interrupted','incomplete','continue')])
-@pytest.mark.parametrize('quota',[False,True])
+@pytest.mark.parametrize('status,category,action,quota,final_text',[
+    ('failed','unknown','retry',False,None),('failed','unknown','retry',True,None),
+    ('interrupted','incomplete','continue',False,None),('interrupted','incomplete','continue',True,None),
+    ('completed','incomplete','continue',False,None),('completed','incomplete','continue',False,'')])
 def test_native_terminal_status_uses_its_finite_recovery_allowance(
-        tmp_path,monkeypatch,status,category,action,quota):
+        tmp_path,monkeypatch,status,category,action,quota,final_text):
     """The real shim projects a typed terminal before the ordinary arbiter."""
     d=declaration(tmp_path);output=io.StringIO()
     terminal=dict(id='turn-one',status=status,
         error=dict(codexErrorInfo='usageLimitExceeded' if quota else None,
             message='SECRET_NATIVE_BODY',additionalDetails='SECRET_DETAIL'))
-    rows=[dict(id=1,result={}),started(d),dict(id=3,result=dict(turn=dict(id='turn-one'))),
-        dict(method='turn/completed',params=dict(threadId='thread-one',turn=terminal))]
+    rows=[dict(id=1,result={}),started(d),dict(id=3,result=dict(turn=dict(id='turn-one')))]
+    if final_text is not None:
+        rows.append(dict(method='item/completed',params=dict(threadId='thread-one',turnId='turn-one',
+            item=dict(type='agentMessage',id='msg-one',text=final_text,phase='final_answer'))))
+    rows.append(dict(method='turn/completed',params=dict(threadId='thread-one',turn=terminal)))
     class Process:
         def __init__(self):
             self.stdin=io.BytesIO()
@@ -421,8 +425,9 @@ def test_native_terminal_status_uses_its_finite_recovery_allowance(
     monkeypatch.setattr(rpc.subprocess,'Popen',launch)
     assert rpc.run([],'Private prompt',output=output)==1
     events=[json.loads(line) for line in output.getvalue().splitlines()]
-    assert events[-2]['type']=='turn.'+status
+    assert events[-2]['type']=='turn.'+('incomplete' if status=='completed' else status)
     failure=backends.Codex.event(None,events[-2])['failure']
+    if status=='completed':assert events[-2]['error']['code']=='final_unavailable'
     diagnostic=backends.Codex.event(None,events[-1])['transport_diagnostic']
     assert diagnostic['original_call_state']=='terminal'
     assert diagnostic['code']=='native_execution_stopped'
@@ -571,8 +576,6 @@ def test_fixed_projection_failures_reach_transport_with_safe_reason(tmp_path,mon
 
 @pytest.mark.parametrize('wire,code,phase',[
     (b'{"method":"error","params":null}\n','notification_metadata_invalid','native_notification'),
-    (b'{"method":"turn/completed","params":{"threadId":"thread-one","turn":{"id":"turn-one",'
-        b'"status":"completed"}}}\n','final_unavailable','turn_completion'),
     (b'{"method":"error","params":{"threadId":{}}}\n','metadata_scalar_invalid','event_projection'),
     (b'{"id":1,"result":{},"result":{}}\n','metadata_key_invalid','event_projection'),
     (b'{"id":1,"result":{bad:1}}\n','metadata_object_invalid','event_projection'),
