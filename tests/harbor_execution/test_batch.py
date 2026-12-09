@@ -189,7 +189,7 @@ def _cached_host(batch, monkeypatch, document):
     monkeypatch.setattr(batch.DockerEnvironment, 'runtime',
         lambda: SimpleNamespace(engine=['docker']), raising=False)
     monkeypatch.setattr(batch.shutil, 'which', lambda name: '/fixture/' + name)
-    monkeypatch.setattr(batch, 'native_home_blockers', lambda: [])
+    monkeypatch.setattr(batch, 'native_home_blockers', lambda backend='codex': [])
     monkeypatch.setattr(batch.DockerEnvironment, '_EGRESS_CONTROL_KERNEL_PROBE_IMAGE',
         document['kernel_probe_image'], raising=False)
     async def inspect(argv, **kwargs):
@@ -199,6 +199,153 @@ def _cached_host(batch, monkeypatch, document):
     monkeypatch.setattr(batch, 'command', AsyncMock(side_effect=inspect))
     monkeypatch.setattr(batch, 'project_resources',
         AsyncMock(return_value=dict(containers=[], networks=[], volumes=[])))
+
+
+def _pi_document(tmp_path, resource_mode=None):
+    path, template = _document(tmp_path)
+    text = (template.read_text().replace('backend = "codex"', 'backend = "pi"')
+        .replace('launcher = ["codex"]', 'launcher = ["pi"]')
+        .replace('model = "gpt-6.1-sol"', 'model = "openai-codex/gpt-6.1-sol"')
+        .replace('reasoning_effort = "high"', 'reasoning_effort = "medium"')
+        .replace('service_tier = "default"\n', '').replace('network = false', 'network = true'))
+    if resource_mode is not None:
+        text += '\n[agent.native]\nresource_mode = ' + json.dumps(resource_mode) + '\n'
+    if resource_mode == 'configured':
+        text = text.replace('web = "disabled"', 'web = "live"')
+    text += ''.join('\n[agent.roles.' + role + ']\nreasoning_effort = "high"\n' for role in 'HA')
+    template.write_text(text)
+    document = json.loads(path.read_text())
+    document['profile'] = dict(backend='pi', model='openai-codex/gpt-6.1-sol', reasoning_effort='medium',
+        native_permissions=dict(workspace='workspace-write', network=True,
+            web='live' if resource_mode == 'configured' else 'disabled', subagents=False))
+    document['source_hashes'][str(template)] = hashlib.sha256(template.read_bytes()).hexdigest()
+    path.write_text(json.dumps(document))
+    return path, template
+
+
+@pytest.mark.parametrize('resource_mode', [None, 'closed', 'configured'])
+def test_framework_pi_plan_uses_core_profiles_and_exact_original_bindings(batch, monkeypatch, tmp_path, resource_mode):
+    path, template = _pi_document(tmp_path, resource_mode)
+    originals = path.read_bytes(), template.read_bytes()
+    monkeypatch.setattr(batch.shutil, 'which', Mock(side_effect=AssertionError('plan must not discover a launcher')))
+    document, jobs = batch.load_plan(path)
+    job, = jobs
+    contract = job['framework_contract']
+    assert contract['backend'] == 'pi'
+    assert contract['profile'] == dict(model='openai-codex/gpt-6.1-sol', reasoning_effort='medium')
+    assert contract['role_profiles'] == {
+        role: dict(model='openai-codex/gpt-6.1-sol', reasoning_effort='high' if role in 'HA' else 'medium',
+            service_tier=None) for role in 'HWAE'}
+    assert contract['permissions']['requested'] == document['profile']['native_permissions']
+    assert contract['permissions']['effective'] == dict(document['profile']['native_permissions'],
+        subagents=None if resource_mode == 'configured' else False)
+    assert contract['worker_subagents'] is False
+    assert contract['budget']['max_seconds'] == 1200 and contract['budget']['max_tokens'] == 1000000
+    assert job['config'].agent.model_name == 'openai-codex/gpt-6.1-sol'
+    assert job['config'].agent.kwargs['config_template_text'].encode() == originals[1]
+    assert [role['original_config']['cpus'] for role in job['roles'].values()] == [2, 1]
+    assert [role['image'] for role in job['roles'].values()] == ['sha256:' + 'a' * 64, 'sha256:' + 'b' * 64]
+    assert (path.read_bytes(), template.read_bytes()) == originals
+    batch.Trial.create.assert_not_awaited()
+
+
+@pytest.mark.parametrize('before,after', [
+    ('backend = "pi"', 'backend = "codex"'),
+    ('launcher = ["pi"]', 'launcher = ["/fixture/pi"]'),
+    ('launcher = ["pi"]', 'launcher = ["pi", "--offline"]'),
+    ('reasoning_effort = "medium"', 'reasoning_effort = "high"'),
+    ('network = true', 'network = false'),
+    ('subagents = false', 'subagents = true'),
+])
+def test_framework_pi_plan_refuses_template_binding_changes(batch, tmp_path, before, after):
+    path, template = _pi_document(tmp_path)
+    template.write_text(template.read_text().replace(before, after))
+    document = json.loads(path.read_text())
+    document['source_hashes'][str(template)] = hashlib.sha256(template.read_bytes()).hexdigest()
+    path.write_text(json.dumps(document))
+    with pytest.raises(ValueError, match='exact Backend profile or permissions'):
+        batch.load_plan(path)
+    batch.Trial.create.assert_not_awaited()
+
+
+@pytest.mark.parametrize('change', ['model', 'thinking', 'service_tier', 'network', 'web',
+    'subagents', 'resource_mode', 'configured_web', 'role_thinking', 'role_subagents', 'native_mode'])
+def test_framework_pi_plan_reuses_core_declaration_admission(batch, tmp_path, change):
+    path, template = _pi_document(tmp_path)
+    document = json.loads(path.read_text())
+    text = template.read_text()
+    if change == 'model':
+        document['profile']['model'] = 'gpt-6.1-sol'
+        text = text.replace('openai-codex/gpt-6.1-sol', 'gpt-6.1-sol')
+    elif change == 'thinking':
+        document['profile']['reasoning_effort'] = 'unsupported'
+        text = text.replace('reasoning_effort = "medium"', 'reasoning_effort = "unsupported"')
+    elif change == 'service_tier':
+        document['profile']['service_tier'] = 'default'
+    elif change in ('network', 'web', 'subagents'):
+        before, after, value = dict(network=('network = true', 'network = false', False),
+            web=('web = "disabled"', 'web = "live"', 'live'),
+            subagents=('subagents = false', 'subagents = true', True))[change]
+        text = text.replace(before, after)
+        document['profile']['native_permissions'][change] = value
+    elif change in ('resource_mode', 'configured_web'):
+        text += '\n[agent.native]\nresource_mode = "' + ('unknown' if change == 'resource_mode' else 'configured') + '"\n'
+    elif change == 'role_thinking':
+        text += '\n[agent.roles.E]\nreasoning_effort = "unsupported"\n'
+    elif change == 'role_subagents':
+        text += '\n[agent.roles.W]\nsubagents = true\n'
+    else:
+        document['mode'] = 'native'
+    template.write_text(text)
+    document['source_hashes'][str(template)] = hashlib.sha256(template.read_bytes()).hexdigest()
+    path.write_text(json.dumps(document))
+    with pytest.raises(ValueError, match='Pi|Native subagents|unsupported batch profile'):
+        batch.load_plan(path)
+    batch.Trial.create.assert_not_awaited()
+
+
+def test_pi_native_home_admission_preserves_original_directory_and_codex_default(batch, monkeypatch, tmp_path):
+    pi_home, codex_home = tmp_path / 'original-pi-agent', tmp_path / 'original-codex-home'
+    pi_home.mkdir()
+    codex_home.mkdir()
+    monkeypatch.setenv('PI_CODING_AGENT_DIR', str(pi_home))
+    monkeypatch.setenv('CODEX_HOME', str(codex_home))
+    monkeypatch.setattr(batch.os, 'access', lambda path, mode: path == codex_home)
+    assert batch.native_home_blockers() == []
+    assert batch.native_home_blockers('pi') == [
+        'original native Pi agent directory must be writable in the launching host terminal: ' + str(pi_home)]
+    assert list(pi_home.iterdir()) == [] and list(codex_home.iterdir()) == []
+    assert os.environ['PI_CODING_AGENT_DIR'] == str(pi_home)
+
+
+def test_pi_preflight_requires_pi_and_docker_and_distinguishes_host_admission(batch, monkeypatch, tmp_path):
+    path, _ = _pi_document(tmp_path, 'configured')
+    document, jobs = batch.load_plan(path)
+    _cached_host(batch, monkeypatch, document)
+    observed = []
+    def which(name):
+        observed.append(name)
+        return '/fixture/' + name if name in ('pi', 'docker') else None
+    monkeypatch.setattr(batch.shutil, 'which', which)
+    admission = Mock(return_value=['original Pi agent directory is read-only'])
+    monkeypatch.setattr(batch, 'native_home_blockers', admission)
+    checked = asyncio.run(batch.preflight(document, jobs, check_native_home=False))
+    assert checked['ready'] is True and checked['launch_ready'] is False
+    assert checked['native_home_checked'] is False
+    assert checked['remaining_launch_prerequisites'] == ['original_native_home_writable']
+    assert observed == ['pi', 'docker']
+    admission.assert_not_called()
+    transports = batch.command.await_count
+    blocked = asyncio.run(batch.preflight(document, jobs))
+    assert blocked['ready'] is False and blocked['native_home_checked'] is True
+    admission.assert_called_once_with('pi')
+    assert batch.command.await_count == transports
+    admission.return_value = []
+    assert asyncio.run(batch.preflight(document, jobs))['launch_ready'] is True
+    monkeypatch.setattr(batch.shutil, 'which', lambda name: '/fixture/docker' if name == 'docker' else None)
+    with pytest.raises(RuntimeError, match='original launcher must exist: pi'):
+        asyncio.run(batch.preflight(document, jobs))
+    batch.Trial.create.assert_not_awaited()
 
 
 @pytest.mark.parametrize('mode', ['native', 'framework'])
@@ -539,7 +686,7 @@ def test_framework_check_reports_remaining_home_admission_and_launch_refuses_bef
     assert checked['scientific_model_qualified'] is False
     home.assert_not_called()
     transports = batch.command.await_count
-    monkeypatch.setattr(batch, 'native_home_blockers', lambda: ['original native home is read-only'])
+    monkeypatch.setattr(batch, 'native_home_blockers', lambda backend='codex': ['original native home is read-only'])
     assert asyncio.run(batch.main(['--config', str(path)])) == 2
     blocked = json.loads(capsys.readouterr().out)
     assert blocked['ready'] is False and blocked['launch_ready'] is False
@@ -702,7 +849,7 @@ def test_native_transport_closure_preserves_profile_paths_and_unknown_no_replay(
 def test_readonly_original_native_home_stops_before_any_transport(batch, monkeypatch, tmp_path):
     path, _ = _document(tmp_path, 'native')
     document, jobs = batch.load_plan(path)
-    monkeypatch.setattr(batch, 'native_home_blockers', lambda: ['original native home is read-only'])
+    monkeypatch.setattr(batch, 'native_home_blockers', lambda backend: ['original native home is read-only'])
     monkeypatch.setattr(batch, 'command', AsyncMock(side_effect=AssertionError('no transport before host admission')))
     checked = asyncio.run(batch.preflight(document, jobs))
     assert checked['ready'] is False
@@ -1560,3 +1707,43 @@ def test_installed_harbor_directory_tar_upload_and_tamper_detection(monkeypatch,
         assert (receiver / 'nested/value.bin').read_bytes() == b'exact nested transport\x00'
     finally:
         handler.upload_artifacts = original_upload
+
+
+def test_preflight_blocks_mixed_codex_and_pi_role_when_pi_native_home_or_launcher_unavailable(batch, monkeypatch, tmp_path):
+    path, template = _document(tmp_path)
+    wrapper = str(tmp_path / 'pi-wrapper')
+    template.write_text(
+        template.read_text()
+        + '\n[agent.roles.A]\nlauncher = ' + json.dumps([wrapper]) + '\nbackend = "pi"\nmodel = "openai-codex/gpt-6.1-sol"\nreasoning_effort = "high"\n'
+        + '[agent.roles.A.permissions]\nnetwork = true\n',
+        encoding='utf-8',
+    )
+    document = json.loads(path.read_text())
+    document['source_hashes'][str(template)] = hashlib.sha256(template.read_bytes()).hexdigest()
+    path.write_text(json.dumps(document))
+
+    monkeypatch.setattr('shutil.which', lambda name, *a, **kw: f'/fixture/{name}' if name in {'codex', 'pi', 'docker'} else None)
+    loaded_doc, jobs = batch.load_plan(path)
+    assert jobs[0]['framework_contract']['backend'] == 'codex'
+    assert jobs[0]['framework_contract']['role_backends']['A'] == 'pi'
+
+    _cached_host(batch, monkeypatch, loaded_doc)
+    monkeypatch.setattr(
+        batch,
+        'native_home_blockers',
+        lambda backend='codex': (['original native Pi agent directory must be writable'] if backend == 'pi' else []),
+    )
+    blocked = asyncio.run(batch.preflight(loaded_doc, jobs, check_native_home=True))
+    assert blocked['ready'] is False
+    assert blocked['launch_ready'] is False
+    assert any('Pi agent directory' in item for item in blocked['blockers'])
+
+    monkeypatch.setattr(batch, 'native_home_blockers', lambda backend='codex': [])
+    monkeypatch.setattr(batch.shutil, 'which', lambda name: '/fixture/' + name if name in {'/fixture/codex', 'pi', 'docker'} else None)
+    with pytest.raises(RuntimeError, match='pi-wrapper'):
+        asyncio.run(batch.preflight(loaded_doc, jobs, check_native_home=True))
+
+    monkeypatch.setattr(batch.shutil, 'which', lambda name: name if name in {'/fixture/codex', wrapper, 'docker'} else None)
+    ready = asyncio.run(batch.preflight(loaded_doc, jobs, check_native_home=True))
+    assert ready['ready'] is True
+    assert ready['launch_ready'] is True
