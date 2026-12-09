@@ -3139,6 +3139,8 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
         job['skill_binding'] = skill_binding
     if policy.get('role_profiles') is not None:
         job['native_profile'] = profiles.selected(policy, role)
+    if policy.get('role_backends') is not None:
+        job['native_backend'] = profiles.selected_backend(policy, role)
     if 'subagents' in (policy.get('role_profiles') or {}).get(role,{}):
         job['native_subagents']=policy['role_profiles'][role]['subagents']
         profiles.native_subagents(policy,job)
@@ -4251,7 +4253,7 @@ def _seal_result(root,step,*,inventory):
     if (type(outcome.get('returncode')) is not int or outcome['returncode'] != 0
             or outcome.get('stop_reason')
             or (final is not None or budget.final_a_usage_unknown(final, outcome['usage']))
-                and not budget.native_completion_known(outcome, policy)):
+                and not budget.native_completion_known(outcome, policy, job=job)):
         raise IncompleteNativeTurnError('Terminal scientific output is unverified or changed',
             inventory=inventory, record=native_record, outcome=outcome)
     from . import author_closeout

@@ -2080,7 +2080,8 @@ def _final_a_return_from_facts(root, job, intent, *, policy, events):
     expected_anchor = dict(accepted['anchor'], final_return=marker) if accepted is not None else None
     if reentry and accepted is not None:
         if intent.get('output_repair') is not None:
-            limits = policy.get('resume_policy') or {}
+            from . import backends
+            limits = backends.role_settings(policy, job=job).get('resume_policy') or {}
             number = intent.get('attempt')
             if type(number) is not int or number < 1 or not limits.get('output_repair', False):
                 raise ValueError('Final A return has no bounded output repair authorization')
@@ -2111,15 +2112,17 @@ def _final_a_return_from_facts(root, job, intent, *, policy, events):
         head_state = events.state if isinstance(events, accepted_budget.AcceptedEvents) else None
         acc_row = (accepted_budget.native_attempt(root, job['step'], cur_record, head=head_state)
             if (head_state is not None or (Path(root) / accepted_budget.HEAD).exists()) and cur_record.exists() else None)
+        from . import backends
         continuation.validate_automatic(root,job['step'],intent,prior_record=prior_paths[-1],
             prior_intents=[contracts.read(contracts.regular(path/'native-intent.json')) for path in prior_paths],
             accepted_intent=acc_row['intent'] if acc_row is not None else None,
-            settings=policy,job=job)
+            settings=backends.role_settings(policy, job=job),job=job)
         expected_anchor.update({key:intent['budget_slice'].get(key) for key in
             ('boot_id','advance_seconds','previous_tokens','previous_seconds')})
     if repair and accepted is not None:
         number=intent.get('attempt')
-        limits=policy.get('resume_policy') or {}
+        from . import backends
+        limits=backends.role_settings(policy, job=job).get('resume_policy') or {}
         if (type(number) is not int or number < 1
                 or not limits.get('output_repair',False)):
             raise ValueError('Final A return has no bounded output repair authorization')
@@ -2232,7 +2235,7 @@ def final_a_receipt(accepted, intent, meter, shared):
     return receipt
 
 
-def native_completion_known(outcome, settings=None):
+def native_completion_known(outcome, settings=None, *, role=None, job=None):
     """Execution completion is independent of token-accounting coverage."""
     if settings is None:
         # Older callers can recognize only the original Codex evidence shape;
@@ -2240,7 +2243,7 @@ def native_completion_known(outcome, settings=None):
         expected_backend, terminal_source = 'codex', 'turn.completed'
     else:
         from . import backends
-        backend = backends.selected(settings)
+        backend = backends.selected(backends.role_settings(settings, role=role, job=job))
         expected_backend, terminal_source = backend.name, backend.terminal_source
     return (type(outcome.get('returncode')) is int and outcome['returncode'] == 0
             and not outcome.get('stop_reason') and outcome.get('cleanup') == 'observed_group_cleaned'
@@ -2273,7 +2276,7 @@ def _validate_final_a_receipt_from_facts(intent, outcome, *, policy, meter, acce
     if accepted is not None and outcome.get('returncode') == 0 and not outcome.get('stop_reason'):
         from .native_usage import tokens
         observation = outcome.get('metering') or {}
-        if (check_completion and not native_completion_known(outcome, policy)
+        if (check_completion and not native_completion_known(outcome, policy, role='A')
                 or meter is not None and (tokens(meter) != meter or observation.get('tokens') != meter)
                 or observation.get('coverage') == 'terminal' and meter is None):
             raise ValueError('Final A completion lacks a known terminal execution or cleanup')
@@ -2427,7 +2430,7 @@ def _attempt_consumption_from_facts(root,job,receipts,*,policy,limits,task_ref,
         anchor = intent.get('budget_slice', {})
         from . import native_recovery
         if (meter is None and not interrupted and not native_recovery.never_started(original)
-                and not native_completion_known(dict(original,stop_reason=None),policy)):
+                and not native_completion_known(dict(original,stop_reason=None),policy,job=job)):
             from . import continuation
             successor = receipts[number+1][1] if number+1<len(receipts) else automatic_successor or operator_successor or {}
             automatic = ((automatic_recovery is not None and number == len(receipts) - 1)
@@ -2435,9 +2438,9 @@ def _attempt_consumption_from_facts(root,job,receipts,*,policy,limits,task_ref,
             from . import native_recovery
             negotiation = ((automatic_recovery or {}).get('format_fallback') is True and number == len(receipts)-1
                 or (successor.get('automatic_recovery') or {}).get('format_fallback') is True)
-            eligible = (continuation._format_source_from_facts(path,policy=policy,intent=intent,outcome=original) is not None if negotiation else
+            eligible = (continuation._format_source_from_facts(path,policy=policy,intent=intent,outcome=original,job=job) is not None if negotiation else
                 automatic and native_recovery.recoverable_source(
-                    continuation._automatic_source_from_facts(path,policy=policy,intent=intent,outcome=original)))
+                    continuation._automatic_source_from_facts(path,policy=policy,intent=intent,outcome=original,job=job)))
             explicit = operator_resume if number == len(receipts)-1 else None
             if successor.get('continuation_kind') == 'operator_resume':
                 explicit = successor.get('operator_resume')

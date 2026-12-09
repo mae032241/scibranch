@@ -70,6 +70,9 @@ def read(root, step, *, attempt=0, cursor=None, limit_bytes=65536, tail=False):
             or job.get('role') not in ('H', 'W', 'A', 'E')
             or job.get('job_ref') != dict(path=str(root / 'jobs' / f'{step:03d}.json'))):
         raise ValueError('Exact progress node accepted identity changed')
+    from . import configuration_updates
+    step_settings = configuration_updates.policy_for_job(root, contracts.read_accepted_job(root, step, head=head), base=settings, head=head)
+    clean = public_output.cleaner(root, step_settings)
     binding = [settings['goal_id'], step, attempt]
     previous = _decode(cursor, binding) if cursor is not None else None
     record = execution.origin(root, step)
@@ -177,7 +180,7 @@ def read(root, step, *, attempt=0, cursor=None, limit_bytes=65536, tail=False):
                 consumed = len(data)
                 omitted = int(not skipping)
                 skipping = True
-            backend = backends.selected(settings)
+            backend = backends.selected(backends.role_settings(step_settings, role=job['role']))
             malformed = 0
             for line in complete:
                 try:

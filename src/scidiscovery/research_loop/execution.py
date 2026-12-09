@@ -145,14 +145,16 @@ def validate_records(root, step):
         _skill_intent(root, step, c.read(c.regular(first / 'native-intent.json')))
     if not directory.exists():return result
     if directory.resolve() != directory:raise ValueError('Native continuation directory changed')
-    settings = configuration_updates.for_step(root, step)
+    job = c.read_job(root / 'jobs' / f'{step:03d}.json')
+    from . import backends
+    raw_settings = configuration_updates.for_step(root, step)
+    settings = backends.role_settings(raw_settings, job=job)
     repair_limit = (settings.get('resume_policy') or {}).get('max_attempts', 0)
     automatic = (settings.get('resume_policy') or {}).get('automatic_recovery')
     if automatic is not None:
         from . import native_recovery
         automatic = native_recovery.policy(automatic)
     automatic_limit = automatic['max_continues'] + automatic['max_retries'] if automatic and automatic['enabled'] else 0
-    job = c.read_job(root / 'jobs' / f'{step:03d}.json')
     from . import checkpoint
     fragments = checkpoint.enabled(root, job)
     from . import continuation
@@ -406,7 +408,12 @@ def home(root, step, attempt=0):
     current = record(root, step, attempt)
     intent = c.read(c.regular(current / 'native-intent.json'))
     base = root / 'native-homes' / f'{step:03d}'
-    policy=configuration_updates.for_step(root, step).get('resume_policy') or {}
+    step_settings = configuration_updates.for_step(root, step)
+    if step_settings.get('role_backends'):
+        from . import backends
+        step_job = c.read(c.regular(root / 'jobs' / f'{step:03d}.json'))
+        step_settings = backends.role_settings(step_settings, job=step_job)
+    policy=step_settings.get('resume_policy') or {}
     inherited=Path(policy['native_home']) if policy.get('output_only') and policy.get('native_home') else None
     selected = home_from_intent(root, step, intent=intent, policy=policy)
     if (selected.resolve() != selected or selected != base and selected != inherited and
@@ -496,7 +503,7 @@ def validate_repair_sources_from_facts(job,intents,*,receipts,sources,policy):
                 or request.get('raw_ref')!=outcome.get('raw_ref') or interrupted
                 or type(outcome.get('returncode')) is not int or outcome['returncode']!=0
                 or outcome.get('stop_reason')
-                or outcome['usage']['unknown_steps'] and not budget.native_completion_known(outcome,policy)):
+                or outcome['usage']['unknown_steps'] and not budget.native_completion_known(outcome,policy,job=job)):
             raise ValueError('Accepted repair changed its exact completed source')
         source=sources[number]
         if outcome.get('output_status')=='missing':

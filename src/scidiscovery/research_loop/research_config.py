@@ -96,6 +96,86 @@ def load(path):
     return from_document(read_declaration(path), base=path.parent)
 
 
+def _normalize_launcher(launcher, base, label):
+    if not isinstance(launcher, list) or not launcher or any(not isinstance(arg, str) or not arg.strip() for arg in launcher):
+        raise ValueError(f'{label} must be a nonempty argv array')
+    launcher = list(launcher)
+    # Only a path-like executable is relative to the declaration. Other
+    # argv elements are native arguments, not guessed filesystem paths.
+    if '/' in launcher[0] or launcher[0].startswith('~'):
+        # Preserve the invoked entry point; its resolved target is frozen
+        # separately by the provider's launcher contract.
+        launcher[0] = str((Path(base) / Path(launcher[0]).expanduser()).absolute())
+    return launcher
+
+
+def _normalize_profile_table(table, *, default_backend, base, label, workers=None):
+    if not isinstance(table, dict):
+        return table
+    result = {}
+    for key, row in table.items():
+        if not isinstance(row, dict):
+            result[key] = row
+            continue
+        item = copy.deepcopy(row)
+        inherited_backend = (workers.get(item.get('worker'), {}).get('backend')
+                             if isinstance(workers, dict) and isinstance(item.get('worker'), str)
+                             and isinstance(workers.get(item.get('worker')), dict) else None)
+        role_backend = item.get('backend') or inherited_backend or default_backend
+        if 'backend' in item:
+            if not isinstance(item['backend'], str) or not item['backend'].strip():
+                raise ValueError(f'{label}.{key}.backend must be a nonempty string')
+            backends.provider(item['backend'])
+        if 'launcher' in item:
+            item['launcher'] = _normalize_launcher(item['launcher'], base, f'{label}.{key}.launcher')
+        if 'permissions' in item:
+            if isinstance(item['permissions'], dict) and 'subagents' in item['permissions']:
+                raise ValueError(f'{label}.{key}.permissions.subagents is unsupported; declare {label}.{key}.subagents instead')
+            item['permissions'] = _table(item['permissions'],
+                {'workspace', 'network', 'web'}, f'{label}.{key}.permissions')
+        if 'native' in item:
+            item['native'] = backends.provider(role_backend).declaration_options(
+                item['native'], base=base)
+        result[key] = item
+    return result
+
+
+def _role_declaration_settings(result, role, row, *, base_backend, base_launcher, base_options, role_launcher):
+    role_backend = row.get('backend', base_backend)
+    same_backend = role_backend == base_backend
+    permission_keys = ('workspace', 'network', 'web', 'subagents')
+    base_perms = ({k: base_options[k] for k in permission_keys if k in base_options}
+                  if isinstance(base_options, dict) else {})
+    base_extra = ({k: v for k, v in base_options.items() if k not in permission_keys}
+                  if isinstance(base_options, dict) else {})
+    role_perms = {**base_perms, **(row.get('permissions') or {})}
+    if 'subagents' in row:
+        role_perms['subagents'] = row['subagents']
+    role_extra = ({**base_extra, **(row.get('native') or {})} if same_backend
+                  else dict(row.get('native') or {}))
+    role_opts = {**role_extra, **role_perms}
+    role_decl = dict(result,
+        native_backend=role_backend,
+        launcher=list(role_launcher),
+        native_launcher_argv=list(role_launcher),
+        native_options=role_opts,
+        model=row['model'],
+        reasoning_effort=row.get('reasoning_effort'),
+        service_tier=row.get('service_tier'),
+        role_profiles={role: row},
+        worker_profiles=None)
+    if role_decl.get('resume_policy') is not None and not same_backend:
+        role_defaults = backends.provider(role_backend).resume_policy_defaults()
+        if role_defaults is not None:
+            protocol_defaults = {k: copy.deepcopy(v) for k, v in role_defaults.items() if k in ('protocol', 'usage_scope')}
+            shared = {k: copy.deepcopy(v) for k, v in role_decl['resume_policy'].items()
+                      if k in ('max_attempts', 'output_repair', 'output_only', 'execution_wake', 'automatic_recovery')}
+            role_decl['resume_policy'] = {**protocol_defaults, **shared}
+        else:
+            role_decl['resume_policy'] = None
+    return role_decl
+
+
 def from_document(document, *, base):
     """Decode an in-memory declaration using the same semantics as a TOML file.
 
@@ -142,20 +222,15 @@ def from_document(document, *, base):
     result['native_backend'] = agent.get('backend', backends.DEFAULT_BACKEND)
     launcher = agent.get('launcher')
     if launcher is not None:
-        if not isinstance(launcher, list) or not launcher or any(not isinstance(arg, str) or not arg.strip() for arg in launcher):
-            raise ValueError('agent.launcher must be a nonempty argv array')
-        launcher = list(launcher)
-        # Only a path-like executable is relative to the declaration. Other
-        # argv elements are native arguments, not guessed filesystem paths.
-        if '/' in launcher[0] or launcher[0].startswith('~'):
-            # Preserve the invoked entry point; its resolved target is frozen
-            # separately by the provider's launcher contract.
-            launcher[0] = str((Path(base) / Path(launcher[0]).expanduser()).absolute())
+        launcher = _normalize_launcher(launcher, base, 'agent.launcher')
     result['launcher'] = launcher
-    if 'roles' in agent:
-        result['role_profiles'] = agent['roles']
     if 'workers' in agent:
-        result['worker_profiles'] = agent['workers']
+        result['worker_profiles'] = _normalize_profile_table(
+            agent['workers'], default_backend=result['native_backend'], base=base, label='agent.workers')
+    if 'roles' in agent:
+        result['role_profiles'] = _normalize_profile_table(
+            agent['roles'], default_backend=result['native_backend'], base=base, label='agent.roles',
+            workers=result.get('worker_profiles'))
     if 'skills' in document:
         result['skills'] = copy.deepcopy(_table(document['skills'], {'sets'}, 'skills'))
     options = backends.provider(result['native_backend']).declaration_options(
@@ -342,26 +417,62 @@ def normalize(options, *, frozen_skill_selection=None, default_resume=True):
                     if key in selected_adapter and selected_adapter[key]!=value:
                         raise ValueError('Explicit delivery adapter conflicts with the selected execution provider')
                     selected_adapter.setdefault(key,copy.deepcopy(value))
-    cadence=backend.supports_resume and backend.default_experiment_mode()=='local'
-    if (cadence and result.get('node_budget_policy') is None
-            and any(key in result and result[key] is None for key in ('max_tokens', 'max_seconds'))):
-        raise ValueError('Unlimited global budgets require explicit finite all-role budget.node_targets')
     if default_resume and result.get('resume_policy') is None:
         defaults=backend.default_resume_policy()
         if defaults is not None:
             result['launcher']=defaults['launcher']
             result['resume_policy']=defaults['policy']
-    if cadence:
+    w_backend_adapter = backend
+    if result.get('role_profiles') is not None or result.get('worker_profiles') is not None:
+        from . import profiles as role_profiles_mod
+        normalized_roles = role_profiles_mod.normalize(
+            result.get('role_profiles') or {},
+            dict(model=result['model'], reasoning_effort=result.get('reasoning_effort'),
+                 service_tier=result.get('service_tier'), native_backend=backend_name),
+            result.get('worker_profiles'),
+            (result.get('skills') or {}).get('sets'))
+        for role, row in normalized_roles.items():
+            if not any(key in row for key in role_profiles_mod.BACKEND_FIELDS):
+                continue
+            role_backend = row.get('backend', backend_name)
+            same_backend = role_backend == backend_name
+            role_provider = backends.provider(role_backend)
+            role_launcher = row.get('launcher')
+            if role_launcher is None:
+                role_launcher = result['launcher'] if same_backend else role_provider.default_launcher()
+            role_decl = _role_declaration_settings(result, role, row,
+                base_backend=backend_name, base_launcher=result['launcher'],
+                base_options=result['native_options'], role_launcher=role_launcher)
+            role_adapter = backends.selected(role_decl)
+            if (default_resume and result.get('resume_policy') is not None
+                    and role_adapter.supports_resume
+                    and not Path(role_launcher[0]).is_absolute()):
+                role_defaults = role_adapter.default_resume_policy()
+                if role_defaults is not None:
+                    role_launcher = role_defaults['launcher']
+                    role_decl['launcher'] = list(role_launcher)
+                    role_decl['native_launcher_argv'] = list(role_launcher)
+                    result.setdefault('role_profiles', {}).setdefault(role, {})['launcher'] = list(role_launcher)
+                    role_adapter = backends.selected(role_decl)
+            if role == 'W':
+                w_backend_adapter = role_adapter
+            role_provider.validate_declaration(role_decl)
+    global_cadence=backend.supports_resume and backend.default_experiment_mode()=='local'
+    w_cadence=w_backend_adapter.supports_resume and w_backend_adapter.default_experiment_mode()=='local'
+    if ((w_cadence or global_cadence) and result.get('node_budget_policy') is None
+            and any(key in result and result[key] is None for key in ('max_tokens', 'max_seconds'))):
+        raise ValueError('Unlimited global budgets require explicit finite all-role budget.node_targets')
+    if w_cadence and (global_cadence or result.get('resume_policy') is not None):
         # Ordinary W fragments have their own full-task authorization. JSON
         # repairs keep the narrower output-only policy, including after a
         # caller explicitly selects a different fragment context strategy.
         result.setdefault('worker_fragment_policy', dict(context='same_session'))
         if result['worker_fragment_policy'] is not None:
             result['worker_fragment_policy'].setdefault('max_context_windows', 1)
-        if result.get('resume_policy') is not None and result.get('node_budget_policy') is None:
-            result['node_budget_policy'] = {role: dict(max_observed_tokens=result['max_tokens'],
-                max_seconds=result['max_seconds']) for role in 'HWAE'}
-            result['node_budget_policy_origin'] = 'default'
+    if (w_cadence or global_cadence) and result.get('resume_policy') is not None and result.get('node_budget_policy') is None:
+        result['node_budget_policy'] = {role: dict(max_observed_tokens=result['max_tokens'],
+            max_seconds=result['max_seconds']) for role in 'HWAE'}
+        result['node_budget_policy_origin'] = 'default'
     if result.get('worker_fragment_policy') is not None:
         result['worker_fragment_policy'].setdefault('context_handoff_version',2)
     return result
@@ -379,12 +490,15 @@ def prepare(config=None, *, validate_only=False, **options):
 def _worker_capabilities(settings, *, scope):
     """Project the validated W settings through the native invocation selector."""
     from . import profiles
+    w_settings = backends.role_settings(settings, 'W')
     job = dict(role='W', native_profile=profiles.selected(settings, 'W'))
+    if settings.get('role_backends') is not None:
+        job['native_backend'] = w_settings.get('native_backend', backends.DEFAULT_BACKEND)
     worker = (settings.get('role_profiles') or {}).get('W', {})
     if 'subagents' in worker:
         job['native_subagents'] = worker['subagents']
-    backend = backends.selected(settings).for_job(job)
-    permissions = backend.permissions(settings)
+    backend = backends.selected(w_settings).for_job(job)
+    permissions = backend.permissions(w_settings)
     subagents = permissions['effective']['subagents']
     return dict(scope=scope, role='W', backend=backend.name, profile=job['native_profile'],
         native_permissions=permissions, native_subagents=backend.subagent_capability(),
@@ -569,6 +683,32 @@ def validate_update(root, document, *, base=None):
         # Normalized plugin settings are already frozen; config_file-only
         # plugins must not require their source declaration for a model edit.
         options['execution_config'] = copy.deepcopy(previous.get('execution_config'))
+    if (options.get('resume_policy') is not None
+            and (options.get('role_profiles') is not None or options.get('worker_profiles') is not None)):
+        from . import profiles as role_profiles_mod
+        base_backend = options.get('native_backend', backends.DEFAULT_BACKEND)
+        base_launcher = options.get('launcher') or previous.get('native_launcher_argv') or backends.provider(base_backend).default_launcher()
+        norm_roles = role_profiles_mod.normalize(
+            options.get('role_profiles') or {},
+            dict(model=options['model'], reasoning_effort=options.get('reasoning_effort'),
+                 service_tier=options.get('service_tier'), native_backend=base_backend),
+            options.get('worker_profiles'),
+            (options.get('skills') or {}).get('sets'))
+        for role, row in norm_roles.items():
+            if not any(key in row for key in role_profiles_mod.BACKEND_FIELDS):
+                continue
+            role_backend = row.get('backend', base_backend)
+            role_provider = backends.provider(role_backend)
+            role_launcher = row.get('launcher') or (base_launcher if role_backend == base_backend else role_provider.default_launcher())
+            if not Path(role_launcher[0]).is_absolute():
+                role_decl = _role_declaration_settings(options, role, row,
+                    base_backend=base_backend, base_launcher=base_launcher,
+                    base_options=options.get('native_options') or {}, role_launcher=role_launcher)
+                role_adapter = backends.selected(role_decl)
+                if role_adapter.supports_resume:
+                    role_defaults = role_adapter.default_resume_policy()
+                    if role_defaults is not None:
+                        options.setdefault('role_profiles', {}).setdefault(role, {})['launcher'] = list(role_defaults['launcher'])
     settings = controller.prepare(**options, validate_only=True, _existing_settings=previous)
     if (candidate.get('permissions', {}) == baseline.get('permissions', {})
             and candidate.get('agent', {}).get('native', {}) == baseline.get('agent', {}).get('native', {})

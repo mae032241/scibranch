@@ -10,7 +10,7 @@ FROZEN_TASK_SETTINGS = (
     'selection_policy', 'decision_contract_version',
     'selection_protocol', 'node_budget_mode', 'experiment_mode', 'allow_early_receipt', 'execution_config', 'history_observer',
     'delivery_policy', 'delivery_review_policy', 'resume_policy', 'model', 'reasoning_effort', 'service_tier', 'role_profiles',
-    'native_backend', 'native_options', 'native_launcher_argv', 'max_output_item_bytes', 'max_output_total_bytes',
+    'native_backend', 'native_options', 'native_launcher_argv', 'role_backends', 'max_output_item_bytes', 'max_output_total_bytes',
     'final_a_completion_policy', 'storage_policy',
     'skills', 'worker_profiles', 'role_profile_declarations', 'project',
     'supervision_policy', 'supervision_budget_basis',

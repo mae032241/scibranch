@@ -22,6 +22,16 @@ def cleaner(root, settings=None):
     try:home=backends.provider(settings.get('native_backend',backends.DEFAULT_BACKEND)).default_home()
     except ValueError:home=None
     if home is not None:private.add(str(home))
+    if isinstance(settings.get('role_backends'), dict):
+        for role_cfg in settings['role_backends'].values():
+            if not isinstance(role_cfg, dict):
+                continue
+            try:
+                role_home = backends.provider(role_cfg.get('native_backend', backends.DEFAULT_BACKEND)).default_home()
+            except ValueError:
+                role_home = None
+            if role_home is not None:
+                private.add(str(role_home))
     for value in ((settings.get('resume_policy') or {}).get('native_home'),
                   (settings.get('ui') or {}).get('approval_secret_file')):
         if isinstance(value, str) and value:
@@ -38,7 +48,8 @@ def cleaner(root, settings=None):
             for item in value: collect(item)
         elif isinstance(value, str) and value.startswith('/'):
             private.add(value)
-    for key in ('resume_policy', 'ui', 'native_options', 'native_launcher_argv', 'history_observer', 'delivery_policy'):
+    for key in ('resume_policy', 'ui', 'native_options', 'native_launcher_argv', 'history_observer', 'delivery_policy',
+                'role_backends', 'role_profiles', 'worker_profiles', 'role_profile_declarations'):
         collect(settings.get(key))
     private = sorted(private, key=len, reverse=True)
 
@@ -88,9 +99,30 @@ def settings_view(settings):
             'node_budget_policy', 'role_budget_policy', 'search_policy', 'correction_policy',
             'experiment_mode', 'portfolio_policy', 'max_output_item_bytes', 'max_output_total_bytes')
     value = {key: settings[key] for key in keys if key in settings}
+    if isinstance(value.get('role_profiles'), dict):
+        value['role_profiles'] = {
+            role: {k: v for k, v in row.items() if k not in {'launcher', 'native'}} if isinstance(row, dict) else row
+            for role, row in value['role_profiles'].items()}
     options = value.get('native_options')
     if isinstance(options, dict):
         value['native_options'] = backends.selected(settings).public_options(options)
+    if isinstance(settings.get('role_backends'), dict):
+        public_roles = {}
+        for role, cfg in settings['role_backends'].items():
+            if not isinstance(cfg, dict):
+                continue
+            scoped = backends.role_settings(settings, role)
+            entry = dict(native_backend=cfg.get('native_backend', backends.DEFAULT_BACKEND),
+                native_permissions=backends.permission_summary(scoped))
+            if isinstance(cfg.get('native_options'), dict):
+                entry['native_options'] = backends.selected(scoped).public_options(cfg['native_options'])
+            role_caps = cfg.get('native_capabilities')
+            if isinstance(role_caps, dict):
+                entry['native_capabilities'] = {k: role_caps[k] for k in
+                    ('response_schema_transport', 'session_resume', 'complete_native_authorship') if k in role_caps}
+            public_roles[role] = entry
+        if public_roles:
+            value['role_backends'] = public_roles
     value['ui'] = {key: item for key, item in settings.get('ui', {}).items() if key in {'port', 'open_browser'}}
     value['ui']['approval_secret_source_configured'] = bool(settings.get('ui', {}).get('approval_secret_file'))
     value['native_permissions'] = backends.permission_summary(settings)

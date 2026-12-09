@@ -90,6 +90,7 @@ def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str],
         worker_fragment_policy=worker_fragment_policy)
     from . import backends as agent_backends
     agent_backends.provider(native_backend).validate_declaration(dict(
+        native_backend=native_backend,
         model=model, reasoning_effort=reasoning_effort, service_tier=service_tier,
         native_options=native_options, native_launcher_argv=launcher,
         role_profiles=role_profiles, worker_profiles=worker_profiles, skills=skills,
@@ -152,6 +153,18 @@ def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str],
     backend_home=(resume_policy or {}).get('native_home')
     if backend_home is None:backend_home=agent_backends.provider(native_backend).default_home()
     native_homes=[] if backend_home is None else [Path(backend_home).absolute()]
+    for table in (role_profiles, worker_profiles):
+        if isinstance(table, dict):
+            for entry in table.values():
+                if isinstance(entry, dict) and isinstance(entry.get('backend'), str):
+                    try:
+                        extra_home = agent_backends.provider(entry['backend']).default_home()
+                    except ValueError:
+                        extra_home = None
+                    if extra_home is not None:
+                        extra_path = Path(extra_home).absolute()
+                        if extra_path not in native_homes:
+                            native_homes.append(extra_path)
     frozen_project = project_layout.prepare(project,
         protected=[root.absolute(), identity_root, public_root.absolute(), public_identity,
                    *native_homes, *[Path(path) for path in
@@ -198,27 +211,70 @@ def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str],
         if name is not None and not isinstance(name,str):
             raise ValueError('Role profile references an unknown named Worker')
         inherited=(worker_profiles or {}).get(name,{}) if name is not None else {}
-        if 'subagents' not in worker and isinstance(inherited,dict) and 'subagents' in inherited:
-            worker['subagents']=inherited['subagents']
-        capable=agent_backends.selected(backend_settings).subagent_capability().get('status')=='supported'
-        if capable or 'subagents' in worker:
-            if 'subagents' not in worker:
-                worker['subagents']=((native_options or {})['subagents']
-                    if 'subagents' in (native_options or {}) else True)
-            if worker['subagents'] is True and not capable:
+        if 'subagents' in worker and type(worker['subagents']) is not bool:
+            raise ValueError('Native subagents profile declaration must be boolean')
+        if isinstance(inherited, dict) and 'subagents' in inherited and type(inherited['subagents']) is not bool:
+            raise ValueError('Native subagents profile declaration must be boolean')
+        for src in (inherited, worker):
+            if isinstance(src, dict) and isinstance(src.get('permissions'), dict) and 'subagents' in src['permissions']:
+                raise ValueError('Role profile permissions.subagents is unsupported; declare subagents directly on the profile')
+        declared_w_sub = (worker['subagents'] if 'subagents' in worker
+                          else (inherited['subagents'] if isinstance(inherited, dict) and 'subagents' in inherited else None))
+        w_has_override = any(
+            key in worker or (isinstance(inherited, dict) and key in inherited)
+            for key in profiles.BACKEND_FIELDS)
+        w_perms = {
+            **({k: v for k, v in (native_options or {}).items() if k in profiles.PERMISSION_FIELDS}),
+            **(inherited.get('permissions') or {} if isinstance(inherited, dict) else {}),
+            **(worker.get('permissions') or {}),
+        }
+        if declared_w_sub is not None:
+            w_perms['subagents'] = declared_w_sub
+        if w_has_override:
+            w_backend_name = worker.get('backend') or (inherited.get('backend') if isinstance(inherited, dict) else None) or native_backend
+            same_w_backend = w_backend_name == native_backend
+            w_launcher = worker.get('launcher') or (inherited.get('launcher') if isinstance(inherited, dict) else None)
+            if w_launcher is None:
+                w_launcher = launcher if same_w_backend else agent_backends.provider(w_backend_name).default_launcher()
+            base_extra = ({k: v for k, v in (native_options or {}).items() if k not in profiles.PERMISSION_FIELDS}
+                          if same_w_backend else {})
+            w_native = {
+                **base_extra,
+                **(inherited.get('native') or {} if isinstance(inherited, dict) else {}),
+                **(worker.get('native') or {}),
+            }
+            w_cfg = agent_backends.configuration(w_backend_name, w_launcher, {**w_native, **w_perms})
+            capable = agent_backends.selected(w_cfg).subagent_capability().get('status') == 'supported'
+        else:
+            capable=agent_backends.selected(backend_settings).subagent_capability().get('status')=='supported'
+        if capable or declared_w_sub is not None:
+            effective_w_sub = (declared_w_sub if declared_w_sub is not None
+                               else (w_perms['subagents'] if 'subagents' in w_perms else True))
+            if effective_w_sub is True and not capable:
                 raise ValueError('The selected Backend does not support W subagents')
-            declared_roles['W']=worker
-            role_profiles=declared_roles
-        elif (native_options or {}).get('subagents') is True:
+            if declared_w_sub is None:
+                worker['subagents'] = effective_w_sub
+                declared_roles['W'] = worker
+                role_profiles = declared_roles
+        elif w_perms.get('subagents') is True:
             raise ValueError('The selected Backend does not support subagents')
+    prelim_skill_sets = (skill_supply.configuration(skills)['sets'] if skills is not None else {})
+    frozen_profiles = profiles.normalize(role_profiles if role_profiles is not None else {}, dict(model=model, reasoning_effort=reasoning_effort,
+        service_tier=service_tier, native_backend=native_backend), worker_profiles, prelim_skill_sets) if role_profiles is not None or worker_profiles is not None else None
+    role_backends = agent_backends.role_configurations(backend_settings, frozen_profiles, existing=_existing_settings)
+    if frozen_project is not None:
+        for role_cfg in role_backends.values():
+            agent_backends.selected(role_cfg).project_policy(role_cfg)
     frozen_skills = skill_supply.prepare(skills, backend=native_backend,
         launcher=launcher, existing=_existing_settings,
-        role_profiles=role_profiles, worker_profiles=worker_profiles)
-    frozen_profiles = profiles.normalize(role_profiles if role_profiles is not None else {}, dict(model=model, reasoning_effort=reasoning_effort,
-        service_tier=service_tier), worker_profiles, (frozen_skills or {}).get('sets', {})) if role_profiles is not None or worker_profiles is not None else None
-    if (frozen_profiles is not None and any(row.get('subagents') is True for row in frozen_profiles.values())
-            and agent_backends.selected(backend_settings).subagent_capability().get('status')!='supported'):
-        raise ValueError('The selected Backend does not support declared role subagents')
+        role_profiles=role_profiles, worker_profiles=worker_profiles,
+        role_backends=role_backends)
+    if frozen_profiles is not None:
+        for role_name, row in frozen_profiles.items():
+            if row.get('subagents') is True:
+                role_cfg = role_backends.get(role_name, backend_settings)
+                if agent_backends.selected(role_cfg).subagent_capability().get('status') != 'supported':
+                    raise ValueError('The selected Backend does not support declared role subagents')
     if (not isinstance(launcher, list) or not launcher
             or not all(isinstance(item, str) and item.strip() for item in launcher)):
         raise ValueError("An explicit native launcher argument list is required")
@@ -328,13 +384,37 @@ def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str],
         raise ValueError('Correction requires the frozen search policy')
     node_limits = budget.node_policy(node_budget_policy) if node_budget_policy is not None else None
     resume_limits = continuation.policy(resume_policy, launcher, backend=native_backend) if resume_policy is not None else None
+    if resume_limits is not None and role_backends:
+        for role_name, role_cfg in role_backends.items():
+            role_backend = role_cfg['native_backend']
+            role_adapter = agent_backends.selected(role_cfg)
+            if role_backend == native_backend and role_cfg['native_launcher_argv'] == launcher:
+                role_cfg['resume_policy'] = resume_limits
+            elif not role_adapter.supports_resume or (role_backend == 'codex' and not role_adapter.standard):
+                role_cfg['resume_policy'] = None
+            else:
+                shared_keys = ('max_attempts', 'output_repair', 'output_only', 'execution_wake', 'automatic_recovery')
+                protocol_defaults = {k: v for k, v in (agent_backends.provider(role_backend).resume_policy_defaults() or {}).items()
+                                     if k in ('protocol', 'usage_scope')}
+                role_resume_raw = {**protocol_defaults,
+                                   **{k: resume_policy[k] for k in shared_keys if k in resume_policy}}
+                if role_backend == native_backend and 'native_home' in resume_policy:
+                    role_resume_raw['native_home'] = resume_policy['native_home']
+                elif role_backend == 'codex' and role_resume_raw.get('output_only'):
+                    codex_home = agent_backends.provider('codex').default_home()
+                    if codex_home is not None and Path(codex_home).is_absolute():
+                        role_resume_raw['native_home'] = str(Path(codex_home).resolve())
+                role_cfg['resume_policy'] = continuation.policy(
+                    role_resume_raw, role_cfg['native_launcher_argv'], backend=role_backend)
     fragment_limits = checkpoint.policy(worker_fragment_policy) if worker_fragment_policy is not None else None
     if fragment_limits is not None:
         fragment_limits.setdefault('context_handoff_version',2)
+        w_backend_settings = role_backends.get('W', backend_settings)
         if ('max_context_windows' in fragment_limits
-                and agent_backends.selected(backend_settings).observation_capability('compactions').get('status')!='supported'):
+                and agent_backends.selected(w_backend_settings).observation_capability('compactions').get('status')!='supported'):
             raise ValueError('W context-window observation requires supported native compaction observation')
-        if resume_limits is None or node_limits is None:
+        w_resume_limits = w_backend_settings['resume_policy'] if 'resume_policy' in w_backend_settings else resume_limits
+        if w_resume_limits is None or node_limits is None:
             raise ValueError('W fragments require frozen turn-scoped launcher and original node budgets')
         if 'stage_intent' not in contracts.result_schema('W', contracts.HANDOFF_PROTOCOL)['properties']:
             raise ValueError('W fragments require the complete stage-intent schema; protocol13 is not enabled')
@@ -381,6 +461,8 @@ def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str],
                 settings[key] = _existing_settings[key]
     budget.waiting_is_free(settings)
     settings.update(backend_settings)
+    if role_backends:
+        settings['role_backends'] = role_backends
     if frozen_project is not None:
         settings['project'] = frozen_project
     if ui is not None:
@@ -469,6 +551,15 @@ def prepare(root: Path, objective: Path, public_root: Path, launcher: list[str],
     from .protocol import require_current_behavior
     require_current_behavior(settings)
     agent_backends.selected(backend_settings).validate_preparation(settings)
+    for role_name, role_cfg in role_backends.items():
+        role_row = (frozen_profiles or {}).get(role_name, {})
+        role_scoped = {**settings, **role_cfg,
+            'model': role_row.get('model', model),
+            'reasoning_effort': role_row.get('reasoning_effort'),
+            'service_tier': role_row.get('service_tier'),
+            'role_profiles': {role_name: role_row},
+            'worker_profiles': None}
+        agent_backends.selected(role_cfg).validate_preparation(role_scoped)
     if validate_only:
         if _existing_settings is not None:
             skill_supply.validate(root, settings)
@@ -1264,14 +1355,20 @@ def _terminal_success(root, record):
     try:
         outcome = contracts.native_outcome(record)
         final = None
+        job = None
         if outcome.get('final_a_completion') is not None:
             step = int(record.parents[1].name) if record.parent.name == 'continuations' else int(record.name)
             job = contracts.read(root / 'jobs' / f'{step:03d}.json')
             intent = contracts.read(record / 'native-intent.json')
             final = budget.validate_final_a_receipt(root, job, intent, outcome)
+        unknown_usage = budget.final_a_usage_unknown(final, outcome['usage'])
+        if unknown_usage and job is None:
+            step = int(record.parents[1].name) if record.parent.name == 'continuations' else int(record.name)
+            job = contracts.read(root / 'jobs' / f'{step:03d}.json')
         if (type(outcome.get('returncode')) is not int or outcome['returncode'] != 0
                 or outcome.get('stop_reason')
-                or budget.final_a_usage_unknown(final, outcome['usage']) and not budget.native_completion_known(outcome, contracts.settings(root))):
+                or unknown_usage and not budget.native_completion_known(
+                    outcome, configuration_updates.for_job(root, job) if job is not None else contracts.settings(root), job=job)):
             return False
         raw, pending = record / 'science-output.json', record / 'result.pending.json'
         if outcome.get('output_status') == 'missing':
