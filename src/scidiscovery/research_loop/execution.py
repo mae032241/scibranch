@@ -481,7 +481,7 @@ def terminal_receipts_for_inventory(root,job,inventory,*,original_outcome,meter)
 
 def validate_repair_sources_from_facts(job,intents,*,receipts,sources,policy):
     """Bind accepted repairs to their exact sources, without replaying science."""
-    from . import budget
+    from . import budget, native_recovery
     for number,intent in enumerate(intents[1:],1):
         request=intent.get('work_repair') or intent.get('output_repair')
         if request is None:continue
@@ -525,9 +525,7 @@ def validate_repair_sources_from_facts(job,intents,*,receipts,sources,policy):
                 mid_req=mid_intent.get('work_repair') or mid_intent.get('output_repair')
                 if (mid_req!=request or ('work_repair' in mid_intent)!=('work_repair' in intent)
                         or ('output_repair' in mid_intent)!=('output_repair' in intent)
-                        or (not mid_interrupted and (mid_outcome.get('terminal_observed') is True
-                            or (mid_outcome.get('terminal_observed') is not False
-                                and mid_outcome.get('returncode')==0 and not mid_outcome.get('stop_reason'))))):
+                        or not mid_interrupted and native_recovery.completed_outcome(mid_outcome)):
                     raise ValueError('Accepted inherited repair changed its exact intermediate chain')
 
 

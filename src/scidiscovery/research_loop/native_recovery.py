@@ -331,13 +331,34 @@ def context_reset_reason(outcome):
     return None
 
 
+def completed_report_missing(outcome):
+    """The native owner confirmed completion but received no scientific report."""
+    from .native_usage import transport_diagnostic
+    if not isinstance(outcome,dict):return False
+    diagnostic=transport_diagnostic(outcome.get('technical_diagnostic'))
+    return (outcome.get('terminal_observed') is True
+        and type(outcome.get('returncode')) is int and outcome['returncode']==0
+        and outcome.get('output_status') in {'missing','report_missing'}
+        and not outcome.get('stop_reason') and outcome.get('native_failure') is None
+        and outcome.get('cleanup')=='observed_group_cleaned'
+        and (diagnostic is None or diagnostic['original_call_state']=='terminal'))
+
+
+def completed_outcome(outcome):
+    """A finished report boundary, retaining the historical terminal fallback."""
+    return not completed_report_missing(outcome) and (
+        outcome.get('terminal_observed') is True or (
+            outcome.get('terminal_observed') is not False
+            and outcome.get('returncode') == 0 and not outcome.get('stop_reason')))
+
+
 def recoverable_source(outcome):
     from .native_usage import transport_diagnostic
     diagnostic=transport_diagnostic(outcome.get('technical_diagnostic')) if isinstance(outcome,dict) else None
     if isinstance(outcome,dict) and context_reset_reason(outcome) is not None:
         if diagnostic is None or diagnostic['original_call_state']!='terminal':return False
     if diagnostic is not None and diagnostic['original_call_state']=='unknown':return False
-    return (isinstance(outcome, dict) and outcome.get('terminal_observed') is False
+    return completed_report_missing(outcome) or (isinstance(outcome, dict) and outcome.get('terminal_observed') is False
         and ((outcome.get('native_failure') or {}).get('category') in {'temporary','incomplete','permanent','unknown'}
             or diagnostic is not None and diagnostic.get('code')=='native_turn_stalled'
                 and diagnostic['original_call_state']=='terminal')
@@ -434,8 +455,10 @@ def decision(outcome, limits, used, *, session_available, activity_observed=Fals
     result = dict(action='stop', reason='automatic_recovery_unknown_failure', counters=dict(used))
     if not limits['enabled']:return dict(result, action='none', reason='automatic_recovery_disabled')
     failure = outcome.get('native_failure')
-    if outcome.get('terminal_observed') is True:
+    report_missing=completed_report_missing(outcome)
+    if outcome.get('terminal_observed') is True and not report_missing:
         return dict(result, action='none', reason='automatic_recovery_completed_turn')
+    if report_missing:failure=dict(category='incomplete',retry_after_seconds=None)
     if provider_quota_exhausted(failure):
         return dict(result, reason='provider_quota_exhausted')
     from .native_usage import transport_diagnostic
@@ -486,7 +509,7 @@ def decision(outcome, limits, used, *, session_available, activity_observed=Fals
         return dict(result, reason='automatic_recovery_retry_after_limit')
     if used['wait_seconds'] + delay > limits['max_wait_seconds']:
         return dict(result, reason='automatic_recovery_wait_limit')
-    result = dict(result, action=action, reason='native_' + category, delay_seconds=delay,
+    result = dict(result, action=action, reason='native_report_missing' if report_missing else 'native_' + category, delay_seconds=delay,
                 startup_retry=startup, retry_after_seconds=failure.get('retry_after_seconds'))
     if fresh:result['new_context'] = 'automatic_session_unavailable'
     return result

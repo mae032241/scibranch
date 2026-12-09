@@ -1149,13 +1149,15 @@ def _unavailable_consultation_route(root, settings, completed, last, *, job, rec
         unavailable_ref=dict(path=str(record/'consultation-unavailable.json')),
         route=dict(role='W',parents=parents,instruction=instruction,evidence_return=None,
             correction_request=None,author_correction=None),supervision_request=None)
+    failed_keys=('native_started','terminal_observed','cleanup','stop_reason')
+    if native_recovery.completed_report_missing(outcome):failed_keys+=('returncode','output_status')
     receipt=dict(version=1,step=job['step'],job_ref=contracts.record_ref(root/'jobs'/f'{job["step"]:03d}.json'),
         native_intent_ref=contracts.record_ref(record/'native-intent.json'),
         outcome_ref=contracts.file_ref(record/'native-outcome.json'),
         requester_step=completed,requester_seal_ref=route['source']['seal_ref'],reason=reason,
         counters=dict(retries=schedule['retry_count'],continues=schedule['continue_count'],
-            wait_seconds=schedule['service_wait_seconds']),stopped_writer=stopped_writer,failed_outcome={key:outcome.get(key) for key in
-            ('native_started','terminal_observed','cleanup','stop_reason')},route=route)
+            wait_seconds=schedule['service_wait_seconds']),stopped_writer=stopped_writer,
+        failed_outcome={key:outcome.get(key) for key in failed_keys},route=route)
     accepted_budget.close_unavailable_consultation(root,base=head.base,job=job,record=record,
         intent=original,outcome=outcome,stopped_writer=stopped_writer,receipt=receipt)
     contracts.write(root/'host-history/controller-route.json',route)

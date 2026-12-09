@@ -227,9 +227,10 @@ def _confirm_no_replacement_originals(root, goal_id, step, attempt, unknown):
                 return unknown
     elif outcome.get('native_started') is True:
         if (outcome.get('cleanup') != 'observed_group_cleaned'
-                or outcome.get('terminal_observed') is not False
-                or not (type(outcome.get('returncode')) is int and outcome['returncode'] != 0
-                    or isinstance(outcome.get('stop_reason'),str) and bool(outcome['stop_reason']))):
+                or not (native_recovery.completed_report_missing(outcome)
+                    or outcome.get('terminal_observed') is False
+                        and (type(outcome.get('returncode')) is int and outcome['returncode'] != 0
+                            or isinstance(outcome.get('stop_reason'),str) and bool(outcome['stop_reason'])))):
             return unknown
         binding=task_ref if attempt==0 else contracts.record_ref(record/'native-intent.json')
         execution_processes=outcome.get('execution_processes')

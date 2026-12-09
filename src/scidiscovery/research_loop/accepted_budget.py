@@ -827,6 +827,7 @@ def accept_job_from_facts(root, step, job, *, facts, guidance_current, seal=None
 
 def _validate_unavailable_transition(state,event):
     """A control close cannot edit scientific acceptance or consumed accounting."""
+    from . import native_recovery
     current=state.current_job
     receipt=event.get('receipt')
     if (current is None or current['status']!='terminal' or state['current_native'] is not None
@@ -861,9 +862,11 @@ def _validate_unavailable_transition(state,event):
             or route.get('current_w')!=receipt['requester_step']
             or (route.get('route') or {}).get('parents')!=list(dict.fromkeys(
                 step for step in (state['search']['last_h'],receipt['requester_step']) if step is not None))
-            or failed.get('native_started') is not True or failed.get('terminal_observed') is not False
+            or failed.get('native_started') is not True
+            or not (failed.get('terminal_observed') is False
+                    and failed.get('stop_reason') in {None,'native_failure_event'}
+                or native_recovery.completed_report_missing(failed))
             or failed.get('cleanup')!='observed_group_cleaned'
-            or failed.get('stop_reason') not in {None,'native_failure_event'}
             or outcome_ref.get('path')!=str(Path(state['logical_root'])/current['native_record']/'native-outcome.json')
             or type(outcome_ref.get('size_bytes')) is not int or outcome_ref['size_bytes']<=0
             or stopped_writer.get('status')!='stopped' or stopped_writer.get('groups_absent') is not True
@@ -908,7 +911,7 @@ def load_unavailable_consultation(head, job):
 
 def close_unavailable_consultation(root, *, base, job, record, intent, outcome, stopped_writer, receipt):
     """Close optional advice under its original ledger, without scientific output."""
-    from . import budget, continuation
+    from . import budget, continuation, native_recovery
     root=Path(root);record=Path(record)
     with budget._ledger_writer_from_base(root,base=base):
         state=recover(root,load(root,base=base))
@@ -917,8 +920,11 @@ def close_unavailable_consultation(root, *, base, job, record, intent, outcome, 
                 raise ValueError('Unavailable consultation replay changed its original receipt')
             return state
         source=native_attempt(root,job['step'],record,head=state)
+        failed_keys=('native_started','terminal_observed','cleanup','stop_reason')
+        if native_recovery.completed_report_missing(outcome):failed_keys+=('returncode','output_status')
         if (source is None or source['status']!='closed' or source['intent']!=intent
                 or not continuation._native_failure_scope(job,intent,outcome)
+                or receipt.get('failed_outcome')!={key:outcome.get(key) for key in failed_keys}
                 or stopped_writer!=receipt.get('stopped_writer')
                 or stopped_writer.get('status')!='stopped' or stopped_writer.get('groups_absent') is not True
                 or (receipt.get('outcome_ref') or {}).get('path')!=str(record/'native-outcome.json')):

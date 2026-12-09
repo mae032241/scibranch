@@ -28,7 +28,7 @@ from . import prompts
 from .guidance import role_contract, purpose, REQUEST_CONVENTIONS
 from .contracts import (ACTIONS, actions, ROLE_INSTRUCTIONS, record_ref, file_ref, host_record, read,
                         seal_result, workspace, write, NATIVE_TASK_INSTRUCTION, decode_scientific_output,
-                        native_outcome)
+                        native_outcome, MissingScientificReportError)
 
 
 RESUME_INSTRUCTION = prompts.load('runtime_protocol', 'resume_instruction')
@@ -858,6 +858,10 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
         else:prompt+=execution_help
     recovery=(intent.get('continuation_kind')=='operator_resume'
         or intent.get('continuation_kind')=='reentry' and intent.get('explicit_recovery'))
+    if (intent.get('automatic_recovery') or {}).get('reason')=='native_report_missing':
+        prompt+=(' The previous turn did not provide the required scientific report. '
+            'Inspect retained work, candidates and completed results; finish only the remaining work '
+            'under the current task and permissions, then submit the required scientific JSON object.')
     if remaining is not None:
         prompt+='\n'+json.dumps(remaining,separators=(',',':'))
         if not repairs and not recovery:
@@ -1112,6 +1116,13 @@ def wait_native(root: Path, step: int, *, _reentry_started=False, inventory=None
                 decision = continuation.automatic_decision(root, step,inventory=inventory)
                 if decision['action'] in {'continue','retry'}:
                     raise continuation.AutomaticRecoveryRequired(decision,inventory=inventory)
+                if (decision['action']=='stop'
+                    and decision['reason'] in {'automatic_recovery_attempt_limit','automatic_recovery_retry_limit',
+                        'automatic_recovery_continue_limit','automatic_recovery_wait_limit'}
+                    and job.get('purpose')=='worker_consultation' and job.get('role') in {'H','A','E'}
+                    and native_recovery.completed_report_missing(inventory.native_outcome)):
+                    raise c.IncompleteNativeTurnError('Optional consultation exhausted recovery without a scientific report',
+                        inventory=inventory,record=record,outcome=inventory.native_outcome)
             try:result = continuation.seal_or_repair(root, step,inventory=inventory)
             except managed_wait.ExecutionWaiting:
                 continue
@@ -2346,10 +2357,15 @@ def run_native(root: Path, step: int, attempt=0):
     os.replace(pending, raw)
     outcome['raw_ref'] = file_ref(raw)
     try:
-        _, normalization = decode_scientific_output(raw.read_text(encoding='utf-8'))
+        original_text = raw.read_text(encoding='utf-8')
+        _, normalization = decode_scientific_output(original_text)
         if normalization is not None:
             outcome['scientific_output_normalization'] = normalization
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except MissingScientificReportError:
+        outcome['output_status'] = 'report_missing'
+    except json.JSONDecodeError:
+        pass  # A JSON report attempt remains eligible for syntax/layout repair.
+    except UnicodeDecodeError:
         pass  # Preserve the original for the existing bounded output-repair gate.
     finally:
         write(record / 'native-outcome.json', outcome)

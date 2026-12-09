@@ -234,6 +234,10 @@ def _native_outcome(record,outcome,*,meter,original_record=None,output_path=None
     except (ValueError,TypeError,KeyError,UnicodeError,RecursionError):return outcome
 
 
+class MissingScientificReportError(json.JSONDecodeError):
+    """The authored final contains no JSON report attempt."""
+
+
 def decode_scientific_output(text: str):
     """Parse one authored object, allowing only an outer BOM or whole JSON fence."""
     text = text.strip()
@@ -245,7 +249,13 @@ def decode_scientific_output(text: str):
     if fenced is not None:
         text = fenced[1]
         normalization.append('fenced')
-    value = json.loads(text)
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError as error:
+        if (text.startswith(('{', '[')) or fenced is not None
+                or re.search(r'(?m)^[ \t]*(?:```json[ \t]*\r?$|\{)', text)):
+            raise
+        raise MissingScientificReportError(error.msg, error.doc, error.pos) from error
     if not isinstance(value, dict):
         raise json.JSONDecodeError('Scientific output must be one JSON object', text, 0)
     return value, '+'.join(normalization) or None

@@ -405,10 +405,11 @@ def technical_stop_from_facts(job, outcome, *, recovery_available=False,
 
 def _native_failure_scope(job, intent, outcome):
     """A failed accepted task retains its role and narrow recovery scope."""
+    from . import native_recovery
     return (isinstance(intent,dict) and isinstance(outcome,dict)
         and job.get('role') in {'H','W','A','E'}
         and outcome.get('native_started') is True
-        and outcome.get('terminal_observed') is False
+        and (outcome.get('terminal_observed') is False or native_recovery.completed_report_missing(outcome))
         and outcome.get('cleanup')=='observed_group_cleaned'
         and outcome.get('stop_reason') in {None,'native_failure_event'}
         and isinstance(intent.get('budget_slice'),dict))
@@ -552,7 +553,7 @@ def technical_stop_facts(root, job, record, outcome):
     if (outcome.get('stop_reason') not in native_recovery.PRELAUNCH_REASONS
             and not quota_candidate
             and not (outcome.get('native_started') is True
-                and outcome.get('terminal_observed') is False
+                and (outcome.get('terminal_observed') is False or native_recovery.completed_report_missing(outcome))
                 and outcome.get('cleanup')=='observed_group_cleaned'
                 and outcome.get('stop_reason') in {None,'native_failure_event'})):
         return None,None
@@ -912,14 +913,12 @@ def _final_boundary_same_scope(root, step, job, original, *, final_barrier=_UNSE
 
 
 def _completed_outcome(record):
+    from . import native_recovery
     outcome_path = Path(record) / 'native-outcome.json'
     if not outcome_path.exists():
         return False
     outcome = c.native_outcome(record)
-    return outcome.get('terminal_observed') is True or (
-        outcome.get('terminal_observed') is not False
-        and outcome.get('returncode') == 0 and not outcome.get('stop_reason')
-    )
+    return native_recovery.completed_outcome(outcome)
 
 
 def _valid_inherited_repair(root, step, paths, original, *, prior_intents=None):
@@ -1271,7 +1270,8 @@ def automatic_decision(root, step, *, inventory=None):
         return dict(base, reason='automatic_recovery_original_not_terminal')
     job = c.read(c.regular(root / 'jobs' / f'{step:03d}.json'))
     outcome = c.native_outcome(last)
-    completed = outcome.get('terminal_observed') is True
+    report_missing = native_recovery.completed_report_missing(outcome)
+    completed = outcome.get('terminal_observed') is True and not report_missing
     if not completed and native_recovery.provider_quota_exhausted(outcome.get('native_failure')):
         return stop('provider_quota_exhausted')
     work_request = None
@@ -1285,7 +1285,7 @@ def automatic_decision(root, step, *, inventory=None):
                 return dict(base, reason='worker_fragment_review_requested')
     original = c.read(c.regular(last / 'native-intent.json'))
     format_outcome = (format_source(root, step, last)
-        if not completed and (last / 'native.jsonl').exists() else None)
+        if not completed and not report_missing and (last / 'native.jsonl').exists() else None)
     if author_closeout.author_intent(original):
         try:
             author_closeout.validate_intent(root, job, original)
@@ -1297,6 +1297,8 @@ def automatic_decision(root, step, *, inventory=None):
     boundary, same_scope = _final_boundary_same_scope(root, step, job, original)
     if boundary and not same_scope:
         return stop('automatic_recovery_final_boundary')
+    if report_missing and (same_scope or original.get('output_repair') is not None):
+        return dict(base, reason='automatic_recovery_completed_turn')
     if (root / 'pause.request').exists():return stop('worker_resume_paused_or_closeout')
     from . import correction
     if correction.gate(root, step - 1) is not None:return stop('worker_resume_correction_paused')
@@ -1407,13 +1409,16 @@ def validate_automatic(root, step, intent, *, prior_record=None, prior_intents=N
         else _final_boundary_same_scope(root, step, job, prior_intent))
     if boundary and not same_scope:
         raise ValueError('Automatic recovery source is outside the active final boundary')
+    report_missing = native_recovery.completed_report_missing(outcome)
+    if report_missing and (same_scope or prior_intent.get('output_repair') is not None):
+        raise ValueError('Automatic recovery source is not an eligible unfinished task')
     first = execution.origin(root, step)
     if prior_paths is None:
         prior_paths = [first] if len(prior_intents) == 1 and prior_record == first else [
             first, *(first / 'continuations' / f'{i:03d}' for i in range(1, len(prior_intents)))]
         if len(prior_paths) != len(prior_intents) or prior_paths[-1] != prior_record:
             prior_paths = execution.records(root, step)[:len(prior_intents)]
-    completed = outcome.get('terminal_observed') is True
+    completed = outcome.get('terminal_observed') is True and not report_missing
     work_request = None
     if completed and intent.get('work_repair') is not None:
         work_request = _accepted_repair_request(root, step, intent, prior_record)
@@ -1840,7 +1845,8 @@ def interruption(root, job, record):
         unsubmitted=_owner_unsubmitted_outcome(outcome,intent=source)
         if (outcome.get('cleanup')!='observed_group_cleaned' and not unsubmitted
                 or outcome.get('stop_reason')=='cleanup_unknown'
-                or outcome.get('returncode')==0 and outcome.get('terminal_observed') is True and not outcome.get('stop_reason')):
+                or outcome.get('returncode')==0 and outcome.get('terminal_observed') is True
+                    and not outcome.get('stop_reason') and not native_recovery.completed_report_missing(outcome)):
             raise ValueError('Interrupted cleanup has no qualified failed original')
     retained_meter=saved.get('retained_meter')
     if retained_meter is not None:
@@ -2169,9 +2175,11 @@ def _reenter_locked(root, step, *, explicit=False, expected_attempt=None, native
     state = runtime.node_state(root, step)
     original_outcome=(c.native_outcome(prior)
         if (prior/'native-outcome.json').exists() or (prior/'native-outcome.json').is_symlink() else None)
+    from . import native_recovery
     completed=bool(original_outcome and original_outcome.get('returncode')==0
         and original_outcome.get('terminal_observed') is True and not original_outcome.get('stop_reason')
-        and original_outcome.get('cleanup')=='observed_group_cleaned')
+        and original_outcome.get('cleanup')=='observed_group_cleaned'
+        and not native_recovery.completed_report_missing(original_outcome))
     if state in {'running','sealed','waiting','unstarted'} or state=='terminal' and (not explicit or completed):
         return c.read(c.regular(prior / 'native-intent.json'))
     if state != 'interrupted' and not explicit:
@@ -3023,6 +3031,7 @@ def _start_operator_resume(root, step, *, expected_attempt, native_intent_ref, n
 
 
 def start(root, step, *, inventory=None, expected_attempt=None, after_interrupt=False, native_intent_ref=None, new_context=False):
+    from . import native_recovery
     from .protocol import require_current
     require_current(root)
     from . import contracts as _contracts
@@ -3042,7 +3051,8 @@ def start(root, step, *, inventory=None, expected_attempt=None, after_interrupt=
                 return native.wait_native(root,step,_reentry_started=execution.record(root,step)!=before)
             source_outcome=c.native_outcome(source)
             if (source_outcome.get('returncode')==0 and source_outcome.get('terminal_observed') is True
-                    and not source_outcome.get('stop_reason') and source_outcome.get('cleanup')=='observed_group_cleaned'):
+                    and not source_outcome.get('stop_reason') and source_outcome.get('cleanup')=='observed_group_cleaned'
+                    and not native_recovery.completed_report_missing(source_outcome)):
                 return native.wait_native(root,step)
             if source_outcome.get('stop_reason') not in {'operator_interrupt','provider_quota_exhausted'}:
                 before=paths[-1]

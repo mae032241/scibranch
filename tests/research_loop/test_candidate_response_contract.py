@@ -19,6 +19,20 @@ def response(candidate=None, implementations=None):
         search_review=None,progress_assessment=None,decision_request=None,portfolio_review=None)
 
 
+@pytest.mark.parametrize('text,missing',[
+    ('1. The retained x_{max} observation and Python {"candidate": value} need comparison.',True),
+    ('"The retained x_{max} observation needs comparison." I will continue.',True),
+    ('[1, 2]',False),('null',False),('{"summary":',False),
+    ('```json\n{"summary":\n```',False),
+    ('The report follows.\n```json\n{"summary":\n```',False),
+    ('The report follows.\n{"summary": "retained"}',False),
+])
+def test_reportless_prose_is_distinct_from_json_report_repair(text,missing):
+    with pytest.raises(json.JSONDecodeError) as caught:
+        c.decode_scientific_output(text)
+    assert isinstance(caught.value,c.MissingScientificReportError) is missing
+
+
 @pytest.mark.parametrize('recommendation', [None, 'W002-C001', 'W002-I004', 'W002-C999', 'local-'+'a'*64])
 def test_candidate_schema_leaves_membership_to_the_consuming_action(tmp_path, recommendation):
     schema = c.result_schema('A', advisory_assessment=True)

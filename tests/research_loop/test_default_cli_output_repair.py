@@ -88,12 +88,22 @@ if config['default_home']:
 transport_resume=resume
 fresh_repair=(not resume and (work/'work/launches').is_file()
  and 'Read work/repair-source-output.json' in prompt)
+fresh_report_continuation=(not resume and (work/'work/launches').is_file()
+ and 'The previous turn did not provide the required scientific report.' in prompt)
 if fresh_repair:
  assert (work/'work/science-resume.json').is_file()
  assert (work/'work/repair-source-output.json').is_file()
  assert (work/'work/completed-observation').read_text()=='one retained observation'
  (work/'work/fresh-repair-prompt.txt').write_text(prompt)
  resume=True
+if fresh_report_continuation:
+ assert (work/'work/science-resume.json').is_file()
+ resume=True
+if config['fault']=='narrative-only' and role=='W' and resume:
+ assert 'The previous turn did not provide the required scientific report.' in prompt
+ assert 'Inspect retained work, candidates and completed results; finish only the remaining work' in prompt
+ assert 'then submit the required scientific JSON object.' in prompt
+ (work/'work/report-missing-prompt.txt').write_text(prompt)
 thread=wire_thread if app_server else '11111111-2222-4333-8444-'+('%012d'%int(work.name))
 with (work/'work/launches').open('a') as stream:stream.write('resume\n' if transport_resume else 'exec\n')
 native_event(dict(type='thread.started',thread_id=thread))
@@ -148,7 +158,7 @@ author_repair=config['fault'].startswith('author-')
 nomination=config['fault'].startswith('nomination-') or completed_work or author_repair
 if role=='H':
  payload.update(next_action='analyze',route_reason='Review retained evidence',search_plan=None)
- if config['fault']=='incomplete_w' or nomination:
+ if config['fault'] in {'incomplete_w','narrative-only'} or nomination:
   payload.update(next_action='experiment',search_plan=dict(scope='Declared bounded fixture mechanisms',
    commitments=[dict(label='Fixture mechanism',minimal_test='Read a bounded observation',existing_ref=None)],
    focus=dict(index=None,action='screen')))
@@ -201,7 +211,7 @@ elif role=='W':
   else:
    assert outcome.returncode==2 and response['status']=='caller_error' and response['accepted'] is False,(outcome.stdout,outcome.stderr)
    (work/'work/caller-refusal.json').write_text(json.dumps(response));payload['stage_intent']='decision'
- if config['fault']=='incomplete_w':
+ if config['fault'] in {'incomplete_w','narrative-only'}:
   payload['candidate_nominations']=dict(representatives=[],extras=[],gaps=[dict(mechanism_ref=row['mechanism_ref'],
    reason='This fixture supplies no scientific model suitability claim.') for row in mechanisms if row['status']!='waived'])
  if nomination:
@@ -319,7 +329,7 @@ else:
    reason='This synthetic transport fixture supplies no scientific coverage qualification; target behavior and remaining discriminating questions are unanswered.') for ref in references]
  if config['fault'] in {'missing','repeat','unknown','failed'} and (not resume or config['fault']=='repeat'):
   payload.pop('summary')
- if config['fault']=='incomplete_w':
+ if config['fault'] in {'incomplete_w','narrative-only'}:
   task=json.loads((work/'science-task.json').read_text())
   mechanisms=json.loads((work/task['lineage']['indexes']['mechanisms']).read_text())
   payload['search_review']=dict(dispositions=[dict(mechanism_ref=mechanisms['mechanisms'][0]['mechanism_ref'],
@@ -330,7 +340,10 @@ else:
   payload['search_review']=dict(dispositions=[dict(mechanism_ref=mechanisms['mechanisms'][0]['mechanism_ref'],
    status='screened',reason='The exact retained W observation supports this bounded scientific assessment.')],next_focus=None)
 if not (config['fault']=='completed-missing-output' and role=='W' and not resume):
- pathlib.Path(args[args.index('--output-last-message')+1]).write_text(json.dumps(payload))
+ report=json.dumps(payload)
+ if config['fault']=='narrative-only' and role=='W' and not resume:
+  report='1. The retained x_{max} observation is available. I will continue the assigned comparison before returning the scientific report.\n'*200
+ pathlib.Path(args[args.index('--output-last-message')+1]).write_text(report)
 if (config['fault']!='unknown' and config['fault']!='nomination-unknown') or role=='H':
  tokens=config['layout_input_tokens'] if role=='W' and config['fault'].startswith('nomination-layout') and not resume else 10
  native_event(dict(type='turn.completed',usage=dict(input_tokens=tokens,cached_input_tokens=3,output_tokens=4)))
@@ -461,7 +474,7 @@ def prepare_cli(tmp_path,*,fault='missing',custom=False,explicit_false=False,fin
     source=str(Path(__file__).resolve().parents[2]/'src')
     env['PYTHONPATH']=source+os.pathsep+env.get('PYTHONPATH','')
     root=tmp_path/'instance';search=tmp_path/'search.json'
-    c.write(search,dict(search_contract.DEFAULT_POLICY,initial_calls=1) if fault=='incomplete_w' or fault.startswith(('nomination-','completed-','author-')) else None)
+    c.write(search,dict(search_contract.DEFAULT_POLICY,initial_calls=1) if fault in {'incomplete_w','narrative-only'} or fault.startswith(('nomination-','completed-','author-')) else None)
     launcher=[sys.executable,str(program)] if custom else [str(binary/'codex') if explicit_false or fragment or automatic is not None else 'codex']
     arguments=['prepare','--objective',str(objective),'--public-root',str(public),
         '--native-launcher-json',json.dumps(launcher),
@@ -481,6 +494,38 @@ def prepare_cli(tmp_path,*,fault='missing',custom=False,explicit_false=False,fin
     prepared=cli(root,*arguments,env=env)
     assert prepared['status']=='prepared',prepared
     return root,home,env
+
+
+@pytest.mark.parametrize('missing_session',[False,True])
+def test_default_cli_completed_prose_continues_same_task_and_preserves_original(tmp_path,execution_registry,missing_session):
+    from scidiscovery.research_loop import native_recovery
+    root,_,env=prepare_cli(tmp_path,fault='narrative-only',automatic=dict(
+        max_continues=1,max_retries=0,initial_backoff_seconds=0))
+    result=cli(root,'run',env=env,missing_repair_session=missing_session)
+    record=execution.origin(root,1)
+    assert (record/'result-identity.json').exists(),result
+    chain=execution.records(root,1)
+    assert len(chain)==2
+    original=c.native_outcome(record)
+    assert original['terminal_observed'] is True and original['returncode']==0
+    assert original['output_status']=='report_missing' and original['native_failure'] is None
+    assert (record/'science-output.json').read_text()==(
+        '1. The retained x_{max} observation is available. I will continue the assigned comparison before returning the scientific report.\n'*200)
+    follow=c.read(chain[1]/'native-intent.json')
+    assert follow['continuation_kind']==('reentry' if missing_session else 'automatic_recovery')
+    assert follow['automatic_recovery']['action']=='continue'
+    assert follow['automatic_recovery']['reason']=='native_report_missing'
+    if missing_session:
+        assert follow['context_mode']=='new_context' and 'session' not in follow
+    else:
+        assert follow['session']['thread_id']==original['thread_id']
+        assert follow.get('context_mode')!='new_context'
+    assert 'output_repair' not in follow and 'work_repair' not in follow
+    assert native_recovery.counters([c.read(record/'native-intent.json'),follow])['continues']==1
+    assert (c.workspace(root,1)/'work/launches').read_text().splitlines()==['exec','exec' if missing_session else 'resume']
+    assert 'then submit the required scientific JSON object.' in (c.workspace(root,1)/'work/report-missing-prompt.txt').read_text()
+    assert c.native_outcome(chain[1])['terminal_observed'] is True
+    assert c.science_payload(chain[1]/'science-output.json','W')['summary']=='Deterministic CLI transport'
 
 
 def test_default_cli_automatic_work_repair_uses_existing_allowance_and_seals(tmp_path,execution_registry):
