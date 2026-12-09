@@ -2570,7 +2570,7 @@ def _stdout_outputs(result,work):
     return outputs
 
 
-def _read_preview(work,relative,size_bytes,max_bytes,*,tail=False):
+def _read_preview(work,relative,size_bytes,max_bytes,*,tail=False,read_limit=2200):
     """Optionally read one bounded ordinary public file, without following links."""
     fd=None
     try:
@@ -2580,7 +2580,7 @@ def _read_preview(work,relative,size_bytes,max_bytes,*,tail=False):
                 or relative.as_posix()!=raw_relative or '\\' in raw_relative
                 or any(part in {'','.','..'} for part in relative.parts)
                 or type(size_bytes) is not int or size_bytes<0
-                or type(max_bytes) is not int or not 0<max_bytes<=2200):return None
+                or type(max_bytes) is not int or not 0<max_bytes<=read_limit):return None
         fd=os.open(work,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_NONBLOCK)
         for part in relative.parts[:-1]:
             child=os.open(part,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
@@ -2622,24 +2622,22 @@ def _preview_kind(name):
 
 def _compact_result_preview(work,path,size_bytes,limit):
     """Compact redundant outputs path arrays in result.json previews without touching disk."""
-    if not isinstance(size_bytes,int) or size_bytes<=0 or size_bytes>65536:
-        return None
-    full=_read_preview(work,path,size_bytes,size_bytes,tail=False)
+    full=_read_preview(work,path,size_bytes,size_bytes,read_limit=65536)
     if full is None or full[1]:
         return None
     try:
         parsed=json.loads(full[0])
-    except ValueError:
+        if not isinstance(parsed,dict) or not isinstance(parsed.get('outputs'),list):
+            return None
+        outputs_list=parsed['outputs']
+        if len(outputs_list)<=3 and len(_encoded(outputs_list))<=200:
+            return None
+        compacted={key:val for key,val in parsed.items() if key!='outputs'}
+        compacted['outputs_count']=len(outputs_list)
+        text=json.dumps(compacted,ensure_ascii=False,allow_nan=False,separators=(',',':'))
+        encoded=text.encode('utf-8')
+    except (ValueError,RecursionError):
         return None
-    if not isinstance(parsed,dict) or not isinstance(parsed.get('outputs'),list):
-        return None
-    outputs_list=parsed['outputs']
-    if len(outputs_list)<=3 and len(_encoded(outputs_list))<=200:
-        return None
-    compacted={key:val for key,val in parsed.items() if key!='outputs'}
-    compacted['outputs_count']=len(outputs_list)
-    text=json.dumps(compacted,ensure_ascii=False,separators=(',',':'))
-    encoded=text.encode('utf-8')
     if len(encoded)<=limit:
         return text,True
     cut=encoded[:limit]

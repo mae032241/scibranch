@@ -55,6 +55,9 @@ function resolveInside(rootReal, cwd, rawPath) {
     probe = path.join(probe, part);
     try {
       const st = fs.lstatSync(probe);
+      if (probe === candidate && st.isDirectory()) {
+        throw new Error(`Patch target is a directory: ${rawPath}`);
+      }
       if (st.isSymbolicLink()) {
         const target = fs.realpathSync(probe);
         const trel = path.relative(rootReal, target);
@@ -218,7 +221,7 @@ export default function (pi) {
     name: "apply_patch",
     label: "Apply Patch",
     description:
-      "Create, update, move, or delete one or more workspace files atomically in a single call using Codex apply_patch format.",
+      "Create, update, move, or delete workspace files in one call using Codex apply_patch format. Changes are applied in order after validation.",
     promptSnippet: "Create, update, move, or delete multiple files in one call using *** Begin Patch ... *** End Patch",
     promptGuidelines: [
       "Prefer apply_patch when creating or updating multiple files or making targeted multi-hunk edits in one turn.",
@@ -280,13 +283,20 @@ export default function (pi) {
           }
         }
       }
+      const applied = [];
       for (const action of actions) {
-        if (action.kind === "write") {
-          fs.mkdirSync(path.dirname(action.abs), { recursive: true });
-          fs.writeFileSync(action.abs, action.content, "utf8");
-        } else if (action.kind === "delete") {
-          fs.unlinkSync(action.abs);
+        const label = `${action.kind} ${path.relative(rootReal, action.abs)}`;
+        try {
+          if (action.kind === "write") {
+            fs.mkdirSync(path.dirname(action.abs), { recursive: true });
+            fs.writeFileSync(action.abs, action.content, "utf8");
+          } else if (action.kind === "delete") {
+            fs.unlinkSync(action.abs);
+          }
+        } catch (error) {
+          throw new Error(`Failed to ${label}: ${error.message}\nCompleted actions:\n${applied.join("\n") || "(none)"}`);
         }
+        applied.push(label);
       }
       return {
         content: [{ type: "text", text: "Success. Updated the following files:\n" + summary.join("\n") }],

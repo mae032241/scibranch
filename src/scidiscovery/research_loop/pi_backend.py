@@ -33,16 +33,19 @@ DEFAULT_RESUME_POLICY = dict(max_attempts=2, protocol='pi_rpc_v1', usage_scope='
     output_repair=True, output_only=True, execution_wake=True)
 PARTICIPANT_SCOPE = 'pi_controlled_session_v1'
 PARTICIPANT_PROOF = 'pi_controlled_native_v1'
+BASE_TOOLS = 'read,bash,edit,write,grep,find,ls'
+PATCH_TOOLS = BASE_TOOLS + ',apply_patch'
 TOOL_BATCHING_GUIDANCE = (
     'Minimize model round-trips on Pi: '
     '(1) Issue multiple independent tool calls in a single assistant turn whenever reading multiple files '
     '(such as parent conclusions, stdout/stderr, or metrics), writing companion scripts, or running independent checks. '
-    '(2) Prefer apply_patch to create or update multiple files in one call, and prefer edit (batching disjoint hunks '
+    '(2) When available, prefer apply_patch to create or update multiple files in one call, and prefer edit (batching disjoint hunks '
     'in edits[]) over rewriting whole files with write. '
     '(3) When creating or updating small scripts to run immediately, combine writing, running exp run, and printing key metrics '
     'into fewer turns, and read output_preview before opening log files. '
     '(4) Group closely related diagnostics or ablations into one script and one exp run when they share inputs.'
 )
+LEGACY_TOOL_BATCHING_GUIDANCE = TOOL_BATCHING_GUIDANCE.replace('When available, prefer apply_patch', 'Prefer apply_patch')
 CATALOG_TIMEOUT_SECONDS = 5
 CATALOG_MAX_BYTES = 1_000_000
 CATALOG_THINKING_ORDER = ('off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
@@ -185,6 +188,7 @@ def _controlled_transport(value, launch, session, prompt_hash):
         raise ValueError('pi_authorship_launch_changed')
     child, provider, model, thinking, path, skills = _arguments(['--', *argv], observation=observer, resource_mode=mode)
     if (child[0] != launch['launcher'] or path != session['path']
+            or child[child.index('--tools') + 1] == PATCH_TOOLS and tools_source is None
             or dict(model=provider + '/' + model, reasoning_effort=thinking, service_tier=None) != session['profile']
             or skills != tuple(row['path'] for row in resource_proof(launch['resources']))):
         raise ValueError('pi_authorship_launch_changed')
@@ -1141,7 +1145,7 @@ class Pi(Backend):
         provider, model = profile['model'].split('/', 1)
         self._args = [sys.executable, '-m', 'scidiscovery.research_loop.pi_transport', '--', *self.launcher,
             '--mode', 'rpc', *resource_flags(self.settings['native_options'].get('resource_mode', 'closed')),
-            '--tools', 'read,bash,edit,write,grep,find,ls',
+            '--tools', BASE_TOOLS,
             '--append-system-prompt', TOOL_BATCHING_GUIDANCE,
             '--session', self._binding['path'], '--session-dir', str(Path(self._binding['path']).parent),
             '--provider', provider, '--model', model, '--thinking', profile['reasoning_effort']]

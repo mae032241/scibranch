@@ -376,10 +376,12 @@ def wrap_from_facts(facts, argv):
         tools_ext = facts.get('tools_extension')
         if tools_ext is not None:
             from . import pi_tools
+            from .pi_backend import PATCH_TOOLS
             tools_path = Path(tools_ext)
-            if (str(tools_path) != pi_tools.extension_path(observation['extension'])
+            if (facts.get('readonly', True) or str(tools_path) != pi_tools.extension_path(observation['extension'])
                     or facts.get('tools_sources') != (tools_path,)):
                 raise _unsupported('controlled tool extension differs from readonly source facts')
+            command[command.index('--tools') + 1] = PATCH_TOOLS
             command.extend(['--extension', str(tools_path)])
     command[len(prefix):len(prefix)] = ['--resource-policy', json.dumps(facts['resource_policy'],
         ensure_ascii=True, separators=(',', ':')), '--resource-proof', json.dumps(list(resources),
