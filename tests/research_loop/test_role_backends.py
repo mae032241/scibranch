@@ -80,13 +80,11 @@ def test_mixed_codex_and_pi_roles_normalize_prepare_and_freeze(tmp_path, monkeyp
             'reasoning_effort': 'high',
             'permissions': {'network': True},
         },
-        'A': {
-            'backend': 'pi',
-            'model': 'google/gemini-3-pro',
-            'reasoning_effort': 'medium',
-            'permissions': {'network': True},
-        },
+        'A': {'worker': 'advisor'},
     }
+    doc['agent']['workers'] = {'advisor': {
+        'backend': 'pi', 'model': 'google/gemini-3-pro',
+        'reasoning_effort': 'medium', 'permissions': {'network': True}}}
 
     parsed = research_config.from_document(doc, base=tmp_path)
     normalized = research_config.normalize(parsed, default_resume=True)
@@ -128,6 +126,7 @@ def test_mixed_codex_and_pi_roles_normalize_prepare_and_freeze(tmp_path, monkeyp
     reconstructed = research_config.to_document(tmp_path / 'instance', settings)
     assert reconstructed['agent']['roles']['H']['backend'] == 'pi'
     assert reconstructed['agent']['roles']['H']['permissions'] == {'network': True}
+    assert reconstructed['agent']['roles']['A']['worker'] == 'advisor'
 
 
 def _install_fake_launchers(tmp_path: Path, monkeypatch):
@@ -593,6 +592,41 @@ def test_terminal_success_uses_step_role_backend_for_unknown_usage_step(tmp_path
         usage=dict(unknown_steps=[1]), raw_ref=dict(path=str(raw), size_bytes=raw.stat().st_size),
     ))
     assert controller._terminal_success(root, rec) is True
+
+
+def test_terminal_technical_restart_validates_retained_codex_role_home(tmp_path, monkeypatch):
+    from scidiscovery.research_loop import execution
+    from test_prelaunch_technical_stop import stopped_outcome
+
+    job = dict(step=1, role='H')
+    home = str(tmp_path / 'codex-home')
+    policy = dict(native_backend='pi', resume_policy=dict(protocol='pi_rpc_v1', output_only=True),
+        role_backends={'H': dict(native_backend='codex', resume_policy=dict(
+            protocol='codex_exec_resume', output_only=True, native_home=home))})
+    first = execution.origin(tmp_path, 1)
+    current = first / 'continuations/001'
+    first.mkdir(parents=True)
+    original = stopped_outcome()
+    contracts.write(first / 'native-outcome.json', original)
+    restart = dict(attempt=1, continuation_kind='technical_restart', context_mode='new_context',
+        native_home_mode='retained', native_home=home, technical_restart=dict(source_attempt=0,
+            outcome_ref=contracts.record_ref(first / 'native-outcome.json')))
+    identity = dict(boot_id='boot', pid=1, start_ticks=1, pgid=1, sid=1, ppid=1)
+    task_ref = dict(path=str(tmp_path / 'jobs/001.json'))
+    facts = dict(stream=dict(size_bytes=0), native_process_present=False, unexpected_activity=False,
+        receipt=dict(identity, task_ref=task_ref), binding=task_ref, running=False)
+    processes = {name: dict(identity, task_ref=dict(path=str(current / 'native-intent.json')))
+        for name in ('runner-process.json', 'native-process.json')}
+    outcome = dict(execution_processes={name: dict(path=str(current / name)) for name in processes})
+    receipts = [(first, {}, original, None, False), (current, restart, outcome, None, False)]
+
+    def check_budget(root, accepted_job, accepted_receipts, **kwargs):
+        assert kwargs['policy'] is policy and accepted_receipts is receipts
+    monkeypatch.setattr(budget, 'node_limits', lambda root, job, *, settings: None)
+    monkeypatch.setattr(budget, '_attempt_consumption_from_facts', check_budget)
+    execution._accept_current_terminal_from_facts(tmp_path, job, [first, current], [{}, restart], outcome,
+        processes=processes, receipts=receipts, policy=policy, payload=None, task_ref=task_ref,
+        technical_facts=[facts])
 
 
 def test_role_and_worker_permissions_subagents_rejected_in_favor_of_single_profile_subagents_field(tmp_path, monkeypatch):

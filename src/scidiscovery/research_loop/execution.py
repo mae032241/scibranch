@@ -559,13 +559,14 @@ def _accept_current_terminal_from_facts(root,job,chain,intents,outcome,*,process
     from . import budget
     budget._attempt_consumption_from_facts(root,job,receipts,policy=policy,
         limits=budget.node_limits(root,job,settings=policy),task_ref=task_ref)
-    from . import author_closeout, continuation
+    from . import author_closeout, backends, continuation
+    resume_policy = backends.role_settings(policy, job=job).get('resume_policy') or {}
     for number,intent in enumerate(intents[1:],1):
         if intent.get('continuation_kind')=='technical_restart':
             continuation.validate_technical_restart(root,job,intent,
                 prior_paths=chain[:number],prior_intents=intents[:number],
                 outcomes=[item[2] for item in receipts[:number]],
-                original_facts=technical_facts[:number],policy=policy.get('resume_policy') or {})
+                original_facts=technical_facts[:number],policy=resume_policy)
     if any(author_closeout.author_intent(intent) for intent in intents[1:]) and payload is not None:
         # records() already validated every author intent, permit, projection,
         # call inventory and code digest in this very invocation. Check the one

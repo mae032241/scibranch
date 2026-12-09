@@ -162,7 +162,7 @@ def _role_declaration_settings(result, role, row, *, base_backend, base_launcher
         model=row['model'],
         reasoning_effort=row.get('reasoning_effort'),
         service_tier=row.get('service_tier'),
-        role_profiles={role: row},
+        role_profiles={role: {key: value for key, value in row.items() if key != 'worker'}},
         worker_profiles=None)
     if role_decl.get('resume_policy') is not None and not same_backend:
         role_defaults = backends.provider(role_backend).resume_policy_defaults()
