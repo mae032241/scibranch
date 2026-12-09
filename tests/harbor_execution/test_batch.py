@@ -225,6 +225,7 @@ def _pi_document(tmp_path, resource_mode=None):
 
 @pytest.mark.parametrize('resource_mode', [None, 'closed', 'configured'])
 def test_framework_pi_plan_uses_core_profiles_and_exact_original_bindings(batch, monkeypatch, tmp_path, resource_mode):
+    from scidiscovery.research_loop import backends
     path, template = _pi_document(tmp_path, resource_mode)
     originals = path.read_bytes(), template.read_bytes()
     monkeypatch.setattr(batch.shutil, 'which', Mock(side_effect=AssertionError('plan must not discover a launcher')))
@@ -241,11 +242,33 @@ def test_framework_pi_plan_uses_core_profiles_and_exact_original_bindings(batch,
         subagents=None if resource_mode == 'configured' else False)
     assert contract['worker_subagents'] is False
     assert contract['budget']['max_seconds'] == 1200 and contract['budget']['max_tokens'] == 1000000
+    assert contract['node_targets'] == {
+        role: dict(max_observed_tokens=1000000, max_seconds=1200) for role in 'HWAE'}
+    monkeypatch.setattr(batch.shutil, 'which', lambda name: '/fixture/pi')
+    pi = backends.selected(dict(native_backend='pi', native_launcher_argv=['pi']))
+    assert contract['resume_policy'] == pi.default_resume_policy()['policy']
     assert job['config'].agent.model_name == 'openai-codex/gpt-6.1-sol'
     assert job['config'].agent.kwargs['config_template_text'].encode() == originals[1]
     assert [role['original_config']['cpus'] for role in job['roles'].values()] == [2, 1]
     assert [role['image'] for role in job['roles'].values()] == ['sha256:' + 'a' * 64, 'sha256:' + 'b' * 64]
     assert (path.read_bytes(), template.read_bytes()) == originals
+    batch.Trial.create.assert_not_awaited()
+
+
+def test_framework_pi_plan_admits_codex_worker_subagents_and_preserves_explicit_resume(batch, monkeypatch, tmp_path):
+    path, template = _pi_document(tmp_path)
+    template.write_text(template.read_text() + '\n[agent.roles.W]\nbackend = "codex"\n'
+        'model = "gpt-6.1-sol"\nsubagents = true\n[policies.resume]\nmax_attempts = 1\n')
+    document = json.loads(path.read_text())
+    document['source_hashes'][str(template)] = hashlib.sha256(template.read_bytes()).hexdigest()
+    path.write_text(json.dumps(document))
+    monkeypatch.setattr(batch.shutil, 'which', Mock(side_effect=AssertionError('plan must not discover a launcher')))
+    _, jobs = batch.load_plan(path)
+    contract = jobs[0]['framework_contract']
+    assert contract['role_backends']['W'] == 'codex'
+    assert contract['role_launchers']['W'] == ['codex']
+    assert contract['worker_subagents'] is True
+    assert contract['resume_policy'] == dict(protocol='pi_rpc_v1', usage_scope='turn', max_attempts=1)
     batch.Trial.create.assert_not_awaited()
 
 

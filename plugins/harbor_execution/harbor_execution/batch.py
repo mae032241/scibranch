@@ -76,8 +76,12 @@ def framework_configuration(document, case, config, template):
             or execution.get('python_argv') != shape['argv']
             or execution.get('runner_mode', 'python') != shape['runtime']):
         raise ValueError('framework experiment deadline or original task runtime differs')
-    normalized = research_config.normalize(research_config.from_document(parsed, base=private),
-        default_resume=backend != 'pi')
+    declaration = research_config.from_document(parsed, base=private)
+    if backend == 'pi' and 'resume_policy' not in declaration:
+        from scidiscovery.research_loop import native_recovery
+        declaration['resume_policy'] = dict(backends.provider(backend).resume_policy_defaults(),
+            automatic_recovery=native_recovery.policy({}))
+    normalized = research_config.normalize(declaration, default_resume=backend != 'pi')
     settings = dict(native_backend=normalized['native_backend'],
         native_launcher_argv=normalized['launcher'], native_options=normalized['native_options'])
     permissions = backends.permission_summary(settings)
@@ -93,11 +97,13 @@ def framework_configuration(document, case, config, template):
         role: row.get('launcher') or (normalized['launcher'] if role_backends[role] == backend
             else backends.provider(role_backends[role]).default_launcher())
         for role, row in normalized_roles_full.items()}
-    normalized_roles = normalized.get('role_profiles', {})
-    if (backend == 'pi' and any(row.get('subagents') is True for row in normalized_roles.values())
-            and backends.selected(settings).subagent_capability()['status'] == 'unsupported'):
-        raise ValueError('Native subagents are unsupported by the selected Backend')
-    worker_subagents = normalized_roles.get('W', {}).get('subagents',
+    for role, row in normalized_roles_full.items():
+        if row.get('subagents') is True:
+            adapter = backends.selected(dict(native_backend=role_backends[role],
+                native_launcher_argv=role_launchers[role]))
+            if adapter.subagent_capability()['status'] == 'unsupported':
+                raise ValueError(f'Native subagents are unsupported by the selected Backend for {role}')
+    worker_subagents = normalized_roles_full['W'].get('subagents',
         normalized['native_options']['subagents'])
     expected_options = {**agent.get('native', {}), **profile['native_permissions']}
     if (normalized['native_backend'] != backend
