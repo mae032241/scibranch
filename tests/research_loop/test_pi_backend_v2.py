@@ -511,6 +511,25 @@ def test_exact_final_text_and_strict_lf_jsonl_selector(tmp_path):
     assert selector.feed(b'{}', final=True) == [dict(type='pi_transport_fault')]
 
 
+@pytest.mark.parametrize('final', [None, ''])
+def test_settled_without_final_continues_original_session(tmp_path, final):
+    from scidiscovery.research_loop import native_recovery
+    backend = bind_engine(tmp_path)
+    if final is not None:
+        backend.event(dict(type='message_end', message=message(final)))
+    settled = backend.event(dict(type='agent_settled', aborted=False))
+    assert settled['failed'] is True and not settled.get('completed')
+    failure = settled['failure']
+    assert failure['category'] == 'incomplete' and failure['event_type'] == 'turn.incomplete'
+    assert failure['codes'] == ['final_unavailable']
+    assert backend.engine.final is None and backend.engine.failed is False
+    selected = native_recovery.decision(dict(terminal_observed=False, native_failure=failure,
+        thread_id='exact-session', metering=dict(coverage='unknown')), native_recovery.policy({}),
+        dict(continues=0, retries=0, wait_seconds=0.), session_available=True, new_context_available=True)
+    assert selected['action'] == 'continue' and selected['reason'] == 'native_incomplete'
+    assert selected['startup_retry'] is False and 'new_context' not in selected
+
+
 @pytest.mark.parametrize('first', [dict(type='error', code='invalid_api_key'), dict(type='error', message='unqualified prose')])
 def test_unrelated_clean_completion_cannot_erase_permanent_unknown_failure(tmp_path, first):
     backend = bind_engine(tmp_path)
@@ -534,8 +553,11 @@ def test_original_provider_diagnostics_keep_permanent_unknown_veto(text, categor
 
 
 @pytest.mark.parametrize('field', ['errorMessage', 'finalError'])
-def test_exact_native_fetch_failure_has_common_connection_fact_without_rejection_authority(field):
-    source = {field: 'fetch failed'}
+@pytest.mark.parametrize('text', ['fetch failed', 'fetch failed: read ECONNRESET (ECONNRESET)',
+    'fetch failed: Connect Timeout Error (UND_ERR_CONNECT_TIMEOUT)',
+    'fetch failed: other side closed (UND_ERR_SOCKET)'])
+def test_exact_native_fetch_failure_has_common_connection_fact_without_rejection_authority(field, text):
+    source = {field: text}
     original = copy.deepcopy(source)
     failure = pi.failure_projection(source)
     assert failure['category'] == 'temporary'
@@ -547,14 +569,15 @@ def test_exact_native_fetch_failure_has_common_connection_fact_without_rejection
     assert permanent['codes'] == ['connection_error', 'invalid_api_key']
     assert pi.failure_projection(dict(source, accepted=False))['not_accepted'] is True
     assert pi.failure_projection(dict(source, accepted=True))['not_accepted'] is False
+    assert pi.failure_projection(dict(message=text))['category'] == 'unknown'
 
 
-@pytest.mark.parametrize('text', ['Reported: fetch failed', 'fetch failed\n', 'fetch failed: private request'])
+@pytest.mark.parametrize('text', ['Reported: fetch failed', 'fetch failed\n', 'fetch failed: private request',
+    'fetch failed: private request (OTHER_CODE)', 'WebSocket error'])
 def test_fetch_failure_translation_does_not_classify_prose_or_another_backend(text):
     from scidiscovery.research_loop import native_recovery
     assert pi.failure_projection(dict(errorMessage=text))['category'] == 'unknown'
     assert native_recovery.classify(dict(type='error', message='fetch failed'))['category'] == 'unknown'
-    assert pi.failure_projection(dict(message='fetch failed'))['category'] == 'unknown'
 
 
 def test_native_fetch_failure_is_not_inferred_from_scientific_text(tmp_path):

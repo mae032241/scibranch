@@ -8,6 +8,7 @@ remain opaque; only allowlisted lifecycle identities may be projected.
 from __future__ import annotations
 
 import json
+import math
 import codecs
 import hashlib
 import os
@@ -26,8 +27,20 @@ import threading
 
 try:
     from .turn_input import Inbox, ENV as INPUT_ENV
+    from .native_stall import (
+        DEFAULT_STALL_SECONDS, DEFAULT_STALL_GRACE_SECONDS,
+        STALL_SECONDS_ENV, STALL_GRACE_SECONDS_ENV,
+        StallClock, diagnostic_event as _diagnostic_event,
+        parse_stall_interval as _stall_setting, stall_error_event as _stall_error_event,
+    )
 except ImportError:  # This owned shim is also launched by exact script path.
     from turn_input import Inbox, ENV as INPUT_ENV
+    from native_stall import (
+        DEFAULT_STALL_SECONDS, DEFAULT_STALL_GRACE_SECONDS,
+        STALL_SECONDS_ENV, STALL_GRACE_SECONDS_ENV,
+        StallClock, diagnostic_event as _diagnostic_event,
+        parse_stall_interval as _stall_setting, stall_error_event as _stall_error_event,
+    )
 
 MAX_EVENT = 65536
 MAX_HEADER = 2048
@@ -36,12 +49,41 @@ SCOPE = 'codex_app_server_single_agent_v1'
 _STRING = re.compile(rb'"(?:[^"\\]|\\.)*"')
 _SCALAR = re.compile(rb'(?:-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true|false|null)')
 _STRING_BOUNDARY=re.compile(rb'["\\\x00-\x1f]')
-# Deliberately narrow: unsupported items do not imply observable tool waits.
+# Only these item types may emit public progress frames.
 PROGRESS_ITEMS = {'commandExecution': 'tool', 'mcpToolCall': 'tool',
     'reasoning': 'model', 'agentMessage': 'model'}
 PROGRESS_DELTAS = {'item/commandExecution/outputDelta': 'commandExecution',
     'item/reasoning/summaryTextDelta': 'reasoning', 'item/reasoning/summaryPartAdded': 'reasoning',
     'item/reasoning/textDelta': 'reasoning', 'item/agentMessage/delta': 'agentMessage'}
+
+
+def _provider_error_code(error_obj):
+    """Project allowlisted provider facts without publishing provider prose."""
+    if not isinstance(error_obj, dict):return None
+    if error_obj.get('codexErrorInfo') == 'usageLimitExceeded':return 'usage_limit_exceeded'
+    message=error_obj.get('message')
+    if not isinstance(message,str) or len(message)>16384 or not message.lstrip().startswith('{'):
+        return None
+    try:envelope=json.loads(message)
+    except (ValueError,RecursionError):return None
+    if not isinstance(envelope,dict):return None
+    inner=envelope.get('error') if isinstance(envelope.get('error'),dict) else {}
+    detail=inner.get('message')
+    if (envelope.get('status')==400 and inner.get('type')=='invalid_request_error'
+            and isinstance(detail,str)
+            and (isinstance(inner['param'],str) and inner['param'].startswith('input[')
+                if inner.get('param') is not None else detail.startswith("Invalid 'input["))
+            and ('string too long' in detail or inner.get('code')=='string_above_max_length')):
+        return 'native_session_payload_invalid'
+    return None
+
+
+def _bounded_provider_message(raw):
+    # Ordinary error prose stays opaque, including in the JSON decoder.
+    if len(raw)>MAX_EVENT or re.match(rb'"(?:[ \t]|\\[nrt])*\{',raw) is None:return None
+    try:message=json.loads(raw)
+    except (ValueError,RecursionError):return None
+    return message if isinstance(message,str) and len(message)<=16384 else None
 
 
 def effective_service_tier(requested,reported):
@@ -112,7 +154,7 @@ def assistant_message(stream,prefix):
 def terminal_message(stream,prefix):
     """Select terminal controls while opaque hydrated items remain raw bytes."""
     return _stream_message(stream,prefix,dict(method=True,params=dict(threadId=True,
-        turn=dict(id=True,status=True,error=dict(codexErrorInfo='quota')))))
+        turn=dict(id=True,status=True,error=dict(codexErrorInfo='quota',message='provider_message')))))
 
 
 def _stream_message(stream,prefix,shape,*,optional=False):
@@ -206,6 +248,15 @@ def _stream_message(stream,prefix,shape,*,optional=False):
         if depth>32:raise ValueError('Native assistant metadata nesting invalid')
         reader.whitespace();tag=reader.peek()
         if selected is None:skip_value();return None
+        if selected=='provider_message':
+            if tag!=34:skip_value();return None
+            raw=bytearray();oversized=False
+            def collect(data):
+                nonlocal oversized
+                if len(raw)+len(data)>MAX_EVENT:oversized=True;raw.clear()
+                if not oversized:raw.extend(data)
+            skip_string(collect)
+            return None if oversized else _bounded_provider_message(bytes(raw))
         if selected=='quota':
             if tag!=34:skip_value();return None
             info=string(metadata=True)
@@ -251,7 +302,8 @@ def _stream_message(stream,prefix,shape,*,optional=False):
                     child=('spool' if output.get('type')=='agentMessage' else
                         'deferred' if 'type' not in output else None)
                 found=value(child,depth+1)
-                if output is not None and child is not None:output[key]=found
+                if (output is not None and child is not None
+                        and (child!='provider_message' or found is not None)):output[key]=found
                 if (output is not None and selected.get('text')=='assistant'
                         and key=='type' and found in ('agentMessage','contextCompaction')):
                     strict_item=True
@@ -282,7 +334,12 @@ def _stream_message(stream,prefix,shape,*,optional=False):
             if len(raw)>256:raise ValueError('Native assistant scalar invalid')
         if not raw:raise ValueError('Native assistant scalar missing')
         if selected is True:
-            try:return json.loads(raw)
+            try:
+                if raw==b'true':return True
+                if raw==b'false':return False
+                if raw==b'null':return None
+                if _SCALAR.fullmatch(raw) is None:raise ValueError('Native assistant scalar invalid')
+                return int(raw) if re.fullmatch(rb'-?[0-9]+',raw) else float(raw)
             except ValueError as error:
                 if not optional or strict_item:raise
                 metadata_errors.append(error)
@@ -307,26 +364,27 @@ def _stream_message(stream,prefix,shape,*,optional=False):
             except OSError:pass
 
 
-def metadata_json(line):
+def metadata_json(line, *, server_request=False):
     """Decode only declared public/control leaves; opaque leaves stay bytes.
 
     Framing advances past unselected JSON values without decoding strings or
     constructing their objects. In particular thread previews, error prose, extra
     data, and instruction paths are never interpreted or retained.
     """
-    # Official v2 TurnError: retain only the typed hard-limit enum. Native
-    # message/additionalDetails and object error variants remain opaque.
-    turn_error = dict(codexErrorInfo='quota')
+    # Official v2 TurnError: retain the hard-limit enum and bounded JSON error
+    # envelopes. Ordinary prose, additionalDetails and object variants stay opaque.
+    turn_error = dict(codexErrorInfo='quota',message='provider_message')
     turn = dict(id=True, status=True, items='empty', error=turn_error)
     thread = dict(id=True, turns='empty')
     policy = dict(type=True, networkAccess=True, writableRoots='strings',
         excludeSlashTmp=True, excludeTmpdirEnvVar=True)
     result = dict(thread=thread, turn=turn, turnId=True, cwd=True, model=True, approvalPolicy=True,
         sandbox=policy, reasoningEffort=True, serviceTier=True)
-    params = dict(threadId=True, turnId=True, turn=turn, error=turn_error,
+    params = dict(threadId=True, turnId=True, requestId=True, turn=turn, error=turn_error,
         tokenUsage=dict(last=dict(totalTokens=True), modelContextWindow=True),
         item=dict(id=True, type=True, text=True, phase=True))
-    shape = dict(id=True, result=result, method=True, params=params, error=dict(code=True))
+    shape = (dict(id=True,method=True) if server_request else
+        dict(id=True, result=result, method=True, params=params, error=dict(code=True)))
     position = 0
 
     def whitespace():
@@ -362,7 +420,8 @@ def metadata_json(line):
                 position += 1
                 child = selected.get(key) if output is not None else None
                 found = value(child, depth + 1)
-                if output is not None and child is not None: output[key] = found
+                if (output is not None and child is not None
+                        and (child!='provider_message' or found is not None)): output[key] = found
                 whitespace()
                 if position >= len(line): raise ValueError('Native metadata incomplete')
                 delimiter = line[position]; position += 1
@@ -388,6 +447,7 @@ def metadata_json(line):
         match = (_STRING if tag == 34 else _SCALAR).match(line, position)
         if match is None: raise ValueError('Native metadata scalar invalid')
         position = match.end()
+        if selected == 'provider_message':return _bounded_provider_message(line[start:position])
         if selected == 'present': return True
         if selected == 'quota':
             return 'usageLimitExceeded' if line[start:position]==b'"usageLimitExceeded"' else None
@@ -463,30 +523,115 @@ def invocation(argv):
         trusted_hook_bypass=trusted)
 
 
-def selected_line(line):
-    """Select typed controls/public assistant items before decoding their body.
+SERVER_APPROVAL_METHODS = frozenset({
+    'item/commandExecution/requestApproval',
+    'item/fileChange/requestApproval',
+    'item/tool/requestUserInput',
+})
 
-    Item and delta methods carry arbitrary native tool/input/output bodies and
-    are never decoded. The native terminal contract has an empty items array;
-    unexpected hydrated terminal items fail closed instead of being inspected.
-    """
-    header = line[:MAX_HEADER]
-    method = re.match(rb'^\s*\{\s*"method"\s*:\s*"([A-Za-z0-9_/]+)"', header)
-    response = re.match(rb'^\s*\{\s*"id"\s*:\s*(?:[123]|"input-[0-9a-f]{32}")\s*,', header)
-    if response:
-        return len(line) <= MAX_EVENT
-    if method is None:
-        return False
-    name = method[1].decode('ascii')
-    if name in {'thread/tokenUsage/updated', 'turn/started', 'turn/completed', 'error'}:
-        if name in {'turn/started','turn/completed'}:return True
-        return len(line) <= MAX_EVENT
-    if name == 'item/completed':
-        item = re.search(rb'"item"\s*:\s*\{\s*"type"\s*:\s*"([A-Za-z]+)"', header)
-        # Some producer versions serialize the item id before its tag.
-        if item is None:
-            item = re.search(rb'"item"\s*:\s*\{\s*"id"\s*:\s*"[A-Za-z0-9_-]{1,256}"\s*,\s*"type"\s*:\s*"([A-Za-z]+)"', header)
-        return item is not None and (item[1]==b'agentMessage' or item[1]==b'contextCompaction' and len(line)<=MAX_EVENT)
+
+def _control_string(raw):
+    """Decode a JSON control string with at most 256 UTF-8 output bytes."""
+    if len(raw)>1538 or len(raw)<2 or raw[:1]!=b'"' or raw[-1:]!=b'"':return None
+    output=bytearray();position=1
+    simple={34:b'"',92:b'\\',47:b'/',98:b'\b',102:b'\f',110:b'\n',114:b'\r',116:b'\t'}
+    try:
+        while position<len(raw)-1:
+            tag=raw[position];position+=1
+            if tag==92:
+                escape=raw[position];position+=1
+                if escape in simple:output.extend(simple[escape])
+                elif escape==117:
+                    def hex4():
+                        nonlocal position
+                        part=raw[position:position+4];position+=4
+                        if not re.fullmatch(rb'[0-9a-fA-F]{4}',part):raise ValueError
+                        return int(part,16)
+                    code=hex4()
+                    if 0xD800<=code<=0xDBFF:
+                        if raw[position:position+2]!=b'\\u':return None
+                        position+=2;low=hex4()
+                        if not 0xDC00<=low<=0xDFFF:return None
+                        code=0x10000+((code-0xD800)<<10)+low-0xDC00
+                    elif 0xDC00<=code<=0xDFFF:return None
+                    output.extend(chr(code).encode('utf-8'))
+                else:return None
+            elif tag<32 or tag==34:return None
+            else:output.append(tag)
+            if len(output)>256:return None
+        return output.decode('utf-8') if position==len(raw)-1 else None
+    except (ValueError,IndexError,UnicodeError):return None
+
+
+def _top_level_controls(line, limit=MAX_HEADER):
+    """Scan top-level controls within an explicit byte bound; skip bodies."""
+    header=line[:limit]
+    controls={};depth=0;position=0
+    while position<len(header):
+        tag=header[position]
+        if tag==34:
+            start=position;position+=1
+            while position<len(header) and header[position]!=34:
+                position+=2 if header[position]==92 else 1
+            if position>=len(header):break
+            position+=1
+            key=header[start:position]
+            if depth==1 and key in (b'"id"',b'"method"'):
+                rest=header[position:]
+                match=re.match(rb'\s*:\s*("(?:[^"\\\x00-\x1f]|\\.)*"|-?[0-9]+)(?=\s*[,}])',rest)
+                if re.match(rb'\s*:',rest):
+                    if key in controls:return {b'"method"':b''}
+                    controls[key]=match[1] if match else b''
+            continue
+        if tag in (123,91):depth+=1
+        elif tag in (125,93):
+            depth-=1
+            if depth<=0:break
+        elif depth==0 and tag not in (32,9,10,13):break
+        position+=1
+    return controls
+
+
+def _control_method(controls):
+    raw=controls.get(b'"method"',b'')
+    return _control_string(raw)
+
+
+def _control_id(controls):
+    raw=controls.get(b'"id"',b'')
+    if raw.startswith(b'"'):return _control_string(raw)
+    try:return int(raw) if len(raw)<=256 else None
+    except ValueError:return None
+
+
+def _server_request_id(line):
+    controls=_top_level_controls(line)
+    request_id=_control_id(controls)
+    if _control_method(controls) not in SERVER_APPROVAL_METHODS or request_id is None:return False,None
+    return True,request_id
+
+
+def _server_request_line(line):
+    return _server_request_id(line)[0]
+
+
+def selected_line(line):
+    """Route bounded controls by top-level method regardless of field order."""
+    controls=_top_level_controls(line,limit=len(line) if len(line)<=MAX_EVENT else MAX_HEADER)
+    name=_control_method(controls)
+    if name in SERVER_APPROVAL_METHODS:return len(line)<=MAX_EVENT and _control_id(controls) is not None
+    if b'"method"' not in controls:
+        request_id=_control_id(controls)
+        return (len(line)<=MAX_EVENT and (type(request_id) is int and request_id in (1,2,3)
+            or isinstance(request_id,str) and (request_id=='interrupt-stall'
+                or re.fullmatch(r'input-[0-9a-f]{32}',request_id) is not None)))
+    if name in {'turn/started','turn/completed'}:return True
+    if name in {'thread/tokenUsage/updated','error','serverRequest/resolved'}:return len(line)<=MAX_EVENT
+    if name=='item/completed':
+        header=line[:MAX_HEADER]
+        item=re.search(rb'"item"\s*:\s*\{\s*"(?:type"\s*:\s*"([A-Za-z]+)|id"\s*:\s*"[A-Za-z0-9_-]{1,256}"\s*,\s*"type"\s*:\s*"([A-Za-z]+))"',header)
+        kind=(item[1] or item[2]) if item is not None else None
+        return kind==b'agentMessage' or kind==b'contextCompaction' and len(line)<=MAX_EVENT
     return False
 
 
@@ -495,24 +640,35 @@ def native_lines(stream):
     while True:
         prefix=stream.readline(MAX_HEADER)
         if not prefix:return
-        method=re.match(rb'^\s*\{\s*"method"\s*:\s*"item/completed"',prefix)
-        lifecycle = re.match(rb'^\s*\{\s*"method"\s*:\s*"item/(?:started|completed)"', prefix)
-        delta = re.match(rb'^\s*\{\s*"method"\s*:\s*"([A-Za-z0-9_/]+)"', prefix)
-        delta = delta if delta is not None and delta[1].decode('ascii') in PROGRESS_DELTAS else None
-        if lifecycle is not None or delta is not None:
+        controls=_top_level_controls(prefix)
+        name=_control_method(controls)
+        if name in SERVER_APPROVAL_METHODS:
+            request_id=_control_id(controls)
+            # Approval bodies are opaque, even when larger than MAX_EVENT.
+            if request_id is not None:_LineReader(stream,prefix).drain()
+            else:
+                projected=_stream_message(stream,prefix,dict(id=True,method=True),optional=True)
+                request_id=projected.get('id') if isinstance(projected,dict) else None
+                if Transport._approval_key(request_id) is None:request_id=None
+            yield dict(method='scidiscovery/approvalRequest',params=dict(requestId=request_id))
+            continue
+        method=name=='item/completed'
+        lifecycle=name in ('item/started','item/completed')
+        delta=name in PROGRESS_DELTAS
+        if lifecycle or delta:
             # The selected shape never decodes arguments, output, deltas or
             # reasoning text, including bodies larger than MAX_EVENT. Only
             # exact params.item.type can select the assistant text decoder.
             projected = _stream_message(stream, prefix, dict(method=True,
                 params=dict(threadId=True, turnId=True, itemId=True,
                     item=dict(id=True, type=True, status=True, phase=True,
-                        text='assistant' if method is not None else None))), optional=True)
+                        text='assistant' if method else None))), optional=True)
             params = projected.get('params') if isinstance(projected,dict) else None
             item = params.get('item') if isinstance(params,dict) else None
             identifiers = ((params.get('threadId'),params.get('turnId'),
-                params.get('itemId') if delta is not None else item.get('id'))
-                if isinstance(params,dict) and (delta is not None or isinstance(item,dict)) else ())
-            if (method is not None and isinstance(item,dict)
+                params.get('itemId') if delta else item.get('id'))
+                if isinstance(params,dict) and (delta or isinstance(item,dict)) else ())
+            if (method and isinstance(item,dict)
                     and item.get('type') in ('agentMessage','contextCompaction')):
                 # A genuine control remains strict even when its type followed
                 # opaque fields outside the header selection window.
@@ -521,13 +677,17 @@ def native_lines(stream):
                 yield projected
             elif projected is None:
                 yield dict(method='scidiscovery/progressDropped',params={})
+            elif (lifecycle and not method and isinstance(params,dict) and isinstance(params.get('threadId'),str)
+                    and IDENTITY.fullmatch(params['threadId'])):
+                yield dict(method='scidiscovery/progressDropped',params=dict(threadId=params['threadId']))
             continue
-        terminal=re.match(rb'^\s*\{\s*"method"\s*:\s*"turn/(?:started|completed)"',prefix)
-        if terminal is not None:
+        if name in ('turn/started','turn/completed'):
             yield terminal_message(stream,prefix)
             continue
-        selected=selected_line(prefix)
-        line=prefix if selected else b''
+        # A control may follow a bounded opaque params field. Retain at most
+        # MAX_EVENT bytes before routing the complete top-level controls.
+        selected=True
+        line=prefix
         part=prefix
         while part and not part.endswith(b'\n'):
             part=stream.readline(65536)
@@ -535,6 +695,17 @@ def native_lines(stream):
                 if len(line)+len(part)>MAX_EVENT:selected=False;line=b''
                 else:line+=part
         if selected:
+            controls=_top_level_controls(line,limit=len(line))
+            name=_control_method(controls)
+            if name in SERVER_APPROVAL_METHODS:
+                yield dict(method='scidiscovery/approvalRequest',params=dict(requestId=_control_id(controls)))
+                continue
+            if b'"method"' in controls and name not in {'thread/tokenUsage/updated','turn/started',
+                    'turn/completed','error','serverRequest/resolved'}:continue
+            if not selected_line(line):continue
+            if name in ('turn/started','turn/completed'):
+                yield terminal_message(stream,line)
+                continue
             value=metadata_json(line)
             if not isinstance(value, dict): raise ValueError('Native RPC shape invalid')
             yield value
@@ -553,6 +724,46 @@ class Transport:
         self.input_pending = {}
         self.input_seen = set()
         self.progress_items = {}
+        self.active_other_items = set()
+        self.active_compactions = set()
+        self.progress_limited = False
+        self.pending_approvals = set()
+        self._stall = StallClock()
+        self.stall_emitted = False
+
+    @property
+    def last_progress_at(self):
+        return self._stall.last_progress_at
+
+    @last_progress_at.setter
+    def last_progress_at(self, value):
+        self._stall.last_progress_at = value
+
+    @property
+    def stall_requested_at(self):
+        return self._stall.stall_requested_at
+
+    @stall_requested_at.setter
+    def stall_requested_at(self, value):
+        self._stall.stall_requested_at = value
+
+    @property
+    def stalled(self):
+        return self._stall.stalled
+
+    @stalled.setter
+    def stalled(self, value):
+        self._stall.stalled = value
+
+    @property
+    def waiting_for_approval(self):
+        return bool(self.pending_approvals)
+
+    @staticmethod
+    def _approval_key(value):
+        if type(value) is int:return ('int',value)
+        if isinstance(value,str) and 1 <= len(value) <= 256:return ('str',value)
+        return None
 
     def _progress(self, method, params):
         """Optional matched lifecycle; never a completion or timeout decision."""
@@ -567,16 +778,35 @@ class Transport:
         if method == 'item/started':
             item_type=item.get('type')
             phase = PROGRESS_ITEMS.get(item_type) if isinstance(item_type,str) else None
+            if isinstance(item_type,str) and item_type not in PROGRESS_ITEMS:
+                active=(self.active_compactions if item_type=='contextCompaction' else self.active_other_items)
+                if len(active) >= 256 and item_id not in active:
+                    self.progress_limited = True
+                    self.progress_items.clear()
+                    self.active_other_items.clear()
+                    self.active_compactions.clear()
+                    self.emit(dict(type='native.progress_limited'))
+                else:
+                    active.add(item_id)
+                    self.last_progress_at = time.monotonic()
+                return
             if phase is None or item_id in self.progress_items:
                 return
             if len(self.progress_items) >= 256:
+                self.progress_limited = True
                 self.emit(dict(type='native.progress_limited'))
                 self.progress_items.clear()
+                self.active_other_items.clear()
+                self.active_compactions.clear()
                 return
             if phase == 'tool' and item.get('status') != 'inProgress': return
             self.progress_items[item_id] = item['type']
             state = 'started'
         else:
+            if method == 'item/completed' and item_id in self.active_other_items:
+                self.active_other_items.remove(item_id)
+                self.last_progress_at = time.monotonic()
+                return
             item_type = self.progress_items.get(item_id)
             if item_type is None:
                 return
@@ -588,6 +818,9 @@ class Transport:
                     # A matching completion with unusable type metadata cannot
                     # leave the previously observed interval running forever.
                     self.progress_items.clear()
+                    self.active_other_items.clear()
+                    self.active_compactions.clear()
+                    self.progress_limited = True
                     self.emit(dict(type='native.progress_limited'))
                     return
                 # item/completed is the lifecycle fact. Optional status enums
@@ -595,8 +828,26 @@ class Transport:
                 del self.progress_items[item_id]
                 state = 'completed'
             phase = PROGRESS_ITEMS[item_type]
+        self.last_progress_at = time.monotonic()
         self.emit(dict(type='native.progress', progress=dict(phase=phase, state=state,
             thread_id=self.thread, turn_id=self.turn, item_id=item_id)))
+
+    def has_open_tool(self):
+        return (any(PROGRESS_ITEMS.get(item_type)=='tool' for item_type in self.progress_items.values())
+            or bool(self.active_other_items) or bool(self.active_compactions))
+
+    def check_stall(self, now, *, stall_seconds, grace_seconds):
+        if self.finished:return 'continue'
+        active = bool(self.stage>=4 and self.thread is not None and self.turn is not None
+            and not self.progress_limited and not self.waiting_for_approval
+            and not self.multi_agent and not self.has_open_tool())
+        action = self._stall.check(now, active=active, stall_seconds=stall_seconds, grace_seconds=grace_seconds)
+        if action == 'interrupt':
+            try:self.send(dict(id='interrupt-stall',method='turn/interrupt',
+                params=dict(threadId=self.thread,turnId=self.turn)))
+            except (OSError,ValueError):return 'abort'
+            return 'interrupt_sent'
+        return action
 
     def queue_input(self, request):
         """Append advice to the exact existing turn, without another model call."""
@@ -682,9 +933,39 @@ class Transport:
         return mismatches
 
     def receive(self, message, prompt):
-        if message.get('method')=='scidiscovery/progressDropped':
-            if self.progress_items:
+        if (message.get('method') == 'scidiscovery/approvalRequest'
+                or isinstance(message.get('method'), str)
+                and message['method'] in SERVER_APPROVAL_METHODS
+                and 'result' not in message and 'error' not in message):
+            params=message.get('params')
+            request_id=(params.get('requestId') if isinstance(params,dict) else None)
+            if request_id is None:request_id=message.get('id')
+            key=self._approval_key(request_id) or ('unidentified',None)
+            if len(self.pending_approvals) >= 256 and key not in self.pending_approvals:
+                self.progress_limited = True
                 self.progress_items.clear()
+                self.active_other_items.clear()
+                self.active_compactions.clear()
+                self.emit(dict(type='native.progress_limited'))
+            else:self.pending_approvals.add(key)
+            return
+        if message.get('id')=='interrupt-stall':return
+        if message.get('type')=='native.progress_limited':
+            self.progress_limited = True
+            self.progress_items.clear()
+            self.active_other_items.clear()
+            self.active_compactions.clear()
+            return
+        if message.get('method')=='scidiscovery/progressDropped':
+            params=message.get('params')
+            thread=params.get('threadId') if isinstance(params,dict) else None
+            if (self.multi_agent and self.thread is not None and isinstance(thread,str)
+                    and IDENTITY.fullmatch(thread) and thread!=self.thread):return
+            self.progress_limited = True
+            if self.progress_items or self.active_other_items or self.active_compactions:
+                self.progress_items.clear()
+                self.active_other_items.clear()
+                self.active_compactions.clear()
                 self.emit(dict(type='native.progress_limited'))
             return
         if 'id' in message:
@@ -695,6 +976,7 @@ class Transport:
                     return
                 result = message.get('result')
                 if isinstance(result, dict) and result.get('turnId') == self.turn == request['binding']['turn']:
+                    self.last_progress_at = time.monotonic()
                     self.emit(Inbox.receipt(request, 'accepted'))
                 else:
                     error = message.get('error')
@@ -769,6 +1051,7 @@ class Transport:
             else:
                 self._bind_turn(result.get('turn'))
                 self.stage = 4
+                self.last_progress_at = time.monotonic()
             return
         params = message.get('params')
         if not isinstance(params, dict): raise ValueError('Native notification metadata invalid')
@@ -779,6 +1062,14 @@ class Transport:
             # owned root thread can supply its errors, lifecycle or evidence.
             return
         method = message.get('method')
+        if method == 'serverRequest/resolved':
+            if params.get('threadId') is not None and params.get('threadId') != self.thread:
+                raise ValueError('Native notification thread changed')
+            key=self._approval_key(params.get('requestId'))
+            if key is not None:self.pending_approvals.discard(key)
+            elif params.get('requestId') is None:self.pending_approvals.discard(('unidentified',None))
+            self.last_progress_at = time.monotonic()
+            return
         item = params.get('item')
         if method == 'item/started' or method in PROGRESS_DELTAS:
             self._progress(method, params)
@@ -793,10 +1084,12 @@ class Transport:
             # Error strings can contain request/tool bodies. Keep only the
             # typed fact and preserve the real terminal as the completion gate.
             error=dict(message='Native app-server error')
-            if (self.thread is not None and self.turn is not None
-                    and params.get('threadId')==self.thread and params.get('turnId')==self.turn
-                    and (params.get('error') or {}).get('codexErrorInfo')=='usageLimitExceeded'):
-                error['code']='usage_limit_exceeded'
+            matched=(self.thread is not None and self.turn is not None
+                and params.get('threadId')==self.thread and params.get('turnId')==self.turn)
+            code=_provider_error_code(params.get('error')) if matched else None
+            if self.stalled and code!='usage_limit_exceeded':return
+            if code is not None:
+                error['code']=code
             self.emit(dict(type='error', error=error))
             return
         if params.get('threadId') != self.thread:
@@ -814,6 +1107,7 @@ class Transport:
             if reported_turn != self.turn:
                 raise ValueError('Native notification turn changed')
         if method == 'thread/tokenUsage/updated':
+            self.last_progress_at = time.monotonic()
             usage = params.get('tokenUsage')
             last = usage.get('last') if isinstance(usage, dict) else None
             used = last.get('totalTokens') if isinstance(last, dict) else None
@@ -825,7 +1119,12 @@ class Transport:
             item = params.get('item')
             if not isinstance(item, dict): raise ValueError('Native public item invalid')
             if item.get('type') == 'agentMessage': self._progress(method, params)
+            self.last_progress_at = time.monotonic()
             if item.get('type') == 'contextCompaction':
+                item_id = item.get('id')
+                if isinstance(item_id, str):
+                    self.active_compactions.discard(item_id)
+                else:self.active_compactions.clear()
                 self.emit(dict(type='context.compacted'))
             elif item.get('type') == 'agentMessage' and isinstance(item.get('text'), str):
                 spool=AssistantSpool()
@@ -836,31 +1135,44 @@ class Transport:
             elif item.get('type')=='agentMessage':raise ValueError('Native assistant text unavailable')
         elif method == 'turn/completed':
             turn = params.get('turn')
+            if self.stage < 4 or self.turn is None:
+                raise ValueError('Native turn metadata unavailable')
             self._bind_turn(turn)
             if turn.get('status') == 'completed':
-                if self.final is None: raise ValueError('Native final assistant message unavailable')
-                descriptor=os.open(self.declaration['pending'],os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
-                with os.fdopen(descriptor,'wb') as stream:
-                    self.final.stream.seek(0)
-                    while True:
-                        data=self.final.stream.read(65536)
-                        if not data:break
-                        stream.write(data)
-                    stream.flush();os.fsync(stream.fileno())
-                self.final.close();self.final=None
-                # This event is an explicit real native terminal. Billing usage
-                # remains owned by request hooks, never inferred from context.
-                self.emit(dict(type='turn.completed', native_terminal=True))
+                if self.final is None or self.final.size == 0:
+                    if self.final is not None:self.final.close();self.final=None
+                    self.emit(dict(type='turn.incomplete',error=dict(code='final_unavailable',
+                        message='Native final assistant message unavailable')))
+                else:
+                    descriptor=os.open(self.declaration['pending'],os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
+                    with os.fdopen(descriptor,'wb') as stream:
+                        self.final.stream.seek(0)
+                        while True:
+                            data=self.final.stream.read(65536)
+                            if not data:break
+                            stream.write(data)
+                        stream.flush();os.fsync(stream.fileno())
+                    self.final.close();self.final=None
+                    # This event is an explicit real native terminal. Billing usage
+                    # remains owned by request hooks, never inferred from context.
+                    self.emit(dict(type='turn.completed', native_terminal=True))
+                    self.completed = True
                 self.finished = True
-                self.completed = True
             elif turn.get('status') in ('failed', 'interrupted'):
                 error=dict(message='Native turn '+turn['status'])
-                if (turn.get('error') or {}).get('codexErrorInfo')=='usageLimitExceeded':
-                    error['code']='usage_limit_exceeded'
+                code=_provider_error_code(turn.get('error'))
+                if self.stalled:
+                    self.finished = True
+                    quota=code=='usage_limit_exceeded'
+                    self.diagnostic('turn_completion','native_execution_stopped' if quota else 'native_turn_stalled')
+                    if code is None:code='native_turn_stalled'
+                if code is not None:error['code']=code
                 self.emit(dict(type='turn.'+turn['status'], error=error))
+                if self.stalled:self.stall_emitted = True
                 self.finished = True
             else:
                 raise ValueError('Native terminal status unavailable')
+            self.pending_approvals.clear()
 
     def _assistant(self,item,spool):
         final=item.get('phase') in (None,'final_answer')
@@ -877,24 +1189,26 @@ class Transport:
         if self.final is not None:self.final.close();self.final=None
 
     def diagnostic(self, phase, code, *, error=None):
-        selected=dict(phase=phase,code=code,
-            original_call_state='terminal' if self.finished else
-                'unknown' if self.turn_submission_possible else 'not_submitted',
-            thread_bound=self.thread is not None,turn_bound=self.turn is not None)
-        if error is not None:selected['public_error']=exception_diagnostic(error)
-        self.emit(dict(type='transport.diagnostic',diagnostic=selected))
+        self.emit(_diagnostic_event(phase, code,
+            'terminal' if self.finished else 'unknown' if self.turn_submission_possible else 'not_submitted',
+            thread_bound=self.thread is not None, turn_bound=self.turn is not None,
+            public_error=exception_diagnostic(error) if error is not None else None))
 
     def _bind_turn(self, turn):
         if not isinstance(turn, dict): raise ValueError('Native turn metadata unavailable')
         current = identity(turn.get('id'))
         if self.turn is not None and current != self.turn: raise ValueError('Native turn changed')
+        self.last_progress_at = time.monotonic()
         if self.turn is None:
             self.turn = current
             self.emit(dict(type='turn.started', turn_id=current))
 
 
-def run(argv, prompt, *, output=sys.stdout, input_path=None):
-    try:d = invocation(argv)
+def run(argv, prompt, *, output=sys.stdout, input_path=None, stall_seconds=None, stall_grace_seconds=None):
+    try:
+        stall_seconds=_stall_setting(stall_seconds,STALL_SECONDS_ENV,DEFAULT_STALL_SECONDS)
+        stall_grace_seconds=_stall_setting(stall_grace_seconds,STALL_GRACE_SECONDS_ENV,DEFAULT_STALL_GRACE_SECONDS)
+        d = invocation(argv)
     except Exception as error:
         error._scid_never_submitted=True
         raise
@@ -927,12 +1241,17 @@ def run(argv, prompt, *, output=sys.stdout, input_path=None):
         reader = threading.Thread(target=read_messages, daemon=True)
         reader.start()
         while True:
+            if transport.check_stall(time.monotonic(),stall_seconds=stall_seconds,
+                    grace_seconds=stall_grace_seconds)=='abort':break
             if inbox is not None and transport.stage >= 4 and not transport.finished:
                 for request in inbox.requests(transport.thread, transport.turn):
                     transport.queue_input(request)
             phase='event_projection'
-            try: message, reader_error = messages.get(timeout=.1)
+            wait_timeout = transport._stall.wait_timeout(time.monotonic(), default=.1, grace_seconds=stall_grace_seconds)
+            try: message, reader_error = messages.get(timeout=wait_timeout)
             except queue.Empty: continue
+            if transport.stall_requested_at is not None and transport.check_stall(time.monotonic(),stall_seconds=stall_seconds,
+                    grace_seconds=stall_grace_seconds)=='abort':break
             if reader_error is not None:
                 raise reader_error
             if message is None:
@@ -947,6 +1266,12 @@ def run(argv, prompt, *, output=sys.stdout, input_path=None):
                 spool=item.get('text')
                 if isinstance(spool,AssistantSpool) and spool is not transport.final:spool.close()
             if transport.finished: break
+        if transport.stalled and not transport.completed:
+            if not transport.stall_emitted:
+                transport.diagnostic('turn_completion' if transport.finished else 'event_stream','native_turn_stalled')
+                emit(_stall_error_event())
+            print('Native app-server transport diagnostic: native_turn_stalled',file=sys.stderr)
+            return 1
         if not transport.finished:
             transport.diagnostic('event_stream','native_terminal_unreported')
             print('Native app-server transport diagnostic: '+json.dumps(dict(error_stage='event_stream',
@@ -1020,6 +1345,7 @@ def diagnostic_code(error):
         'App-server transport requires the standard Codex launcher':'standard_launcher_required',
         'Native option has no value':'launch_option_value_missing',
         'Unsupported native app-server launch option':'launch_option_unsupported',
+        'Native stall interval must be finite and nonnegative':'launch_option_unsupported',
         'Native app-server launch declaration unavailable':'launch_declaration_unavailable',
         'Native resume identity unavailable':'resume_identity_unavailable',
         'Native RPC shape invalid':'rpc_shape_invalid',

@@ -28,7 +28,7 @@ from . import prompts
 from .guidance import role_contract, purpose, REQUEST_CONVENTIONS
 from .contracts import (ACTIONS, actions, ROLE_INSTRUCTIONS, record_ref, file_ref, host_record, read,
                         seal_result, workspace, write, NATIVE_TASK_INSTRUCTION, decode_scientific_output,
-                        native_outcome)
+                        native_outcome, MissingScientificReportError)
 
 
 RESUME_INSTRUCTION = prompts.load('runtime_protocol', 'resume_instruction')
@@ -544,7 +544,8 @@ def _empty_delivery_catalogue_view(job, task):
     # The frozen public-history count describes registered observations, even
     # with partial scientific coverage. Empty preview rows alone prove nothing.
     count=(selection['candidate_count'] if 'candidate_count' in selection
-        else candidates.get('candidate_count'))
+        else candidates['candidate_count'] if 'candidate_count' in candidates
+        else candidates.get('count'))
     comparison=task.get('delivery_comparison')
     if (type(count) is not int or count!=0
             or isinstance(comparison,dict) and comparison.get('rows')):
@@ -857,6 +858,10 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
         else:prompt+=execution_help
     recovery=(intent.get('continuation_kind')=='operator_resume'
         or intent.get('continuation_kind')=='reentry' and intent.get('explicit_recovery'))
+    if (intent.get('automatic_recovery') or {}).get('reason')=='native_report_missing':
+        prompt+=(' The previous turn did not provide the required scientific report. '
+            'Inspect retained work, candidates and completed results; finish only the remaining work '
+            'under the current task and permissions, then submit the required scientific JSON object.')
     if remaining is not None:
         prompt+='\n'+json.dumps(remaining,separators=(',',':'))
         if not repairs and not recovery:
@@ -880,10 +885,16 @@ def render_scientific_request(job, task, intent, *, backend_name, instruction_tr
         advice_step=continuity.get('advice_step')
         if type(advice_step) is int and 0<advice_step<job['step']:
             path=f'inputs/parents/{advice_step:03d}/conclusion.json'
-            advice=next((parent for parent in task.get('parents',[])
-                if parent.get('conclusion')==path and parent.get('relation')=='consultation_advice'
-                and any(isinstance(parent.get(key),str) and parent[key].strip()
-                    for key in ('scientific_result','summary'))),None)
+            advice_parent=next((parent for parent in task.get('parents',[])
+                if parent.get('conclusion')==path),None)
+            advice=(advice_parent if advice_parent is not None
+                and advice_parent.get('relation')=='consultation_advice'
+                and any(isinstance(advice_parent.get(key),str) and advice_parent[key].strip()
+                    for key in ('scientific_result','summary')) else None)
+            if (same_context and not repairs and not author and not final_return
+                    and advice_parent is not None and advice_parent.get('role')=='E'):
+                prompt+=(' Verify key decision-relevant numbers, units, scope and boundary items against exact source originals, '
+                    'and check recall for omissions after any lossy or single-pass scan (such as OCR); keep missing evidence explicit.')
             if advice is None:
                 prompt+=f' Read the new advice in {path}.'
             elif same_context or brief is None:
@@ -1032,8 +1043,9 @@ def execute_native(root: Path, step: int, *, final_report=None):
     record.mkdir(parents=True, exist_ok=True)
     job_path = root / "jobs" / f"{step:03d}.json"
     profile_binding = profiles.binding(settings, job)
-    initial_backend=backends.selected(settings).for_job(job)
-    initial_backend.project_skills(root,settings,job)
+    role_settings = backends.role_settings(settings, job=job)
+    initial_backend=backends.selected(role_settings).for_job(job)
+    initial_backend.project_skills(root,role_settings,job)
     initial_backend.validate_profile(profile_binding.get('native_profile') or profiles.selected(settings,job['role']))
     node_anchor = control_budget.accept_node(root, job, final_report=final_report)
     if not control_budget.task_step_available(root, step) and not (node_anchor or {}).get('final_return'):
@@ -1047,7 +1059,7 @@ def execute_native(root: Path, step: int, *, final_report=None):
         **(dict(budget_slice=node_anchor) if node_anchor is not None else {}))
     if job.get('worker_continuation') is not None:
         from . import continuation
-        intent.update(continuation.consultation_launch(root,job,settings=settings,
+        intent.update(continuation.consultation_launch(root,job,settings=role_settings,
             backend=initial_backend,profile=profile_binding['native_profile']))
     from . import accepted_budget
     accepted_budget.accept_native(root,step,record,intent)
@@ -1104,6 +1116,13 @@ def wait_native(root: Path, step: int, *, _reentry_started=False, inventory=None
                 decision = continuation.automatic_decision(root, step,inventory=inventory)
                 if decision['action'] in {'continue','retry'}:
                     raise continuation.AutomaticRecoveryRequired(decision,inventory=inventory)
+                if (decision['action']=='stop'
+                    and decision.get('reason') in {'automatic_recovery_attempt_limit','automatic_recovery_retry_limit',
+                        'automatic_recovery_continue_limit','automatic_recovery_wait_limit'}
+                    and job.get('purpose')=='worker_consultation' and job.get('role') in {'H','A','E'}
+                    and native_recovery.completed_report_missing(inventory.native_outcome)):
+                    raise c.IncompleteNativeTurnError('Optional consultation exhausted recovery without a scientific report',
+                        inventory=inventory,record=record,outcome=inventory.native_outcome)
             try:result = continuation.seal_or_repair(root, step,inventory=inventory)
             except managed_wait.ExecutionWaiting:
                 continue
@@ -1323,10 +1342,11 @@ def run_native(root: Path, step: int, attempt=0):
     interrupt = interrupt_binding(record, step, attempt, intent)
     final_return = control_budget.final_a_return(root, job, intent)
     profile = profiles.validate_intent(settings, job, intent)
-    initial_backend=backends.selected(settings)
+    role_settings = backends.role_settings(settings, job=job)
+    initial_backend=backends.selected(role_settings)
     initial_backend.validate_profile(profile)
-    initial_backend.project_skills(root,settings,job)
-    namespace_launcher=initial_backend.namespace_launcher(settings)
+    initial_backend.project_skills(root,role_settings,job)
+    namespace_launcher=initial_backend.namespace_launcher(role_settings)
     if job.get('experiment_mode') != settings.get('experiment_mode'):
         raise ValueError('Frozen experiment mode changed')
     experiment_config=None
@@ -1334,7 +1354,7 @@ def run_native(root: Path, step: int, attempt=0):
     output_repair=intent.get('output_repair') is not None
     review_probe=_review_probe_intent(job,intent,author=is_author,final_return=final_return is not None)
     extract_probe=_extract_probe_intent(job,intent,author=is_author,final_return=final_return is not None)
-    if (review_probe or extract_probe) and initial_backend.permissions(settings).get('effective',{}).get('workspace') not in {
+    if (review_probe or extract_probe) and initial_backend.permissions(role_settings).get('effective',{}).get('workspace') not in {
             'workspace-write','danger-full-access'}:
         review_probe=False;extract_probe=False
     # Retained outputs and the original client remain available for reading;
@@ -1371,7 +1391,7 @@ def run_native(root: Path, step: int, attempt=0):
     search_intent = dict(intent, search_slice=intent['budget_slice']) if intent.get('budget_slice') is not None and job.get('search') and job['role'] == 'W' else intent
     pending = record / 'result.pending.json'
     schema_path = execution.origin(root, step) / 'science-result.schema.json'
-    backend = backends.selected(settings, schema_transport=execution.schema_transport(root, step, attempt))
+    backend = backends.selected(role_settings, schema_transport=execution.schema_transport(root, step, attempt))
     backend = backend.for_job(job)
     notice_channel=backend.initial_notice(namespace_launcher)
     notice_helper=None
@@ -1379,7 +1399,7 @@ def run_native(root: Path, step: int, attempt=0):
     resume_position = None
     resume_session=None
     consultation_context=None
-    if settings.get('resume_policy') is not None:
+    if role_settings.get('resume_policy') is not None:
         from . import continuation
         continuation.validate_launcher(root, step)
     startup_retry = bool((intent.get('automatic_recovery') or {}).get('startup_retry'))
@@ -1406,7 +1426,7 @@ def run_native(root: Path, step: int, attempt=0):
         if accepted is None:
             raise ValueError('Automatic recovery has no accepted budget original')
         continuation.validate_automatic(root, step, intent,
-            accepted_intent=accepted['intent'], settings=settings, job=job,
+            accepted_intent=accepted['intent'], settings=role_settings, job=job,
             check_current_session=False)
     if intent.get('continuation_kind') == 'operator_resume':
         from . import continuation
@@ -1424,17 +1444,17 @@ def run_native(root: Path, step: int, attempt=0):
             interrupt=read(_contracts.regular(prior/'interrupt.request')),
             saved_checkpoint=(continuation.stopped_checkpoint(prior)
                 if intent.get('context_mode')=='new_context' else None),
-            accepted_intent=accepted_intent,policy=settings.get('resume_policy') or {})
+            accepted_intent=accepted_intent,policy=role_settings.get('resume_policy') or {})
     if not attempt and job.get('worker_continuation') is not None:
         from . import continuation
-        consultation_context=continuation.consultation_intent(job,intent,settings=settings,backend=backend)
+        consultation_context=continuation.consultation_intent(job,intent,settings=role_settings,backend=backend)
         resume_session=consultation_context.get('session')
         if resume_session is not None:
             # Refresh only mutable native identity at the actual launch boundary.
             # The accepted intent already owns source/advice seal qualification.
             source_work=workspace(root,job['worker_continuation']['requester_step'])
             resume_home=execution.home(root,step,attempt)
-            _resume_session_preflight(root,job,record,intent,settings,
+            _resume_session_preflight(root,job,record,intent,role_settings,
                 lambda: backend.validate_resume_session(resume_session,source_work,resume_home),direct=True)
     if attempt and intent.get('context_mode') != 'new_context' and not startup_retry and quota_source is None:
         if not backend.supports_resume:
@@ -1442,19 +1462,19 @@ def run_native(root: Path, step: int, attempt=0):
             raise ResumeUnavailable('worker_resume_unsupported_backend')
         from .contracts import regular
         if intent.get('continuation_kind') not in {'operator_resume', 'automatic_recovery'}:
-            _resume_session_preflight(root,job,record,intent,settings,
+            _resume_session_preflight(root,job,record,intent,role_settings,
                 lambda: continuation.validate_repair(root, step, intent))
         session = intent['session']
         resume_home=execution.home(root,step,attempt)
         from . import continuation
         resume_source_work=continuation.consultation_resume_workspace(root,step,intent=intent)
-        _resume_session_preflight(root,job,record,intent,settings,
+        _resume_session_preflight(root,job,record,intent,role_settings,
             lambda: backend.validate_resume_session(session,resume_source_work,resume_home),
             direct=True)
         resume_session=session
     elif attempt and intent.get('continuation_kind') == 'repair':
         from . import continuation
-        _resume_session_preflight(root,job,record,intent,settings,
+        _resume_session_preflight(root,job,record,intent,role_settings,
             lambda: continuation.validate_repair(root, step, intent))
     repair_tool=None
     instruction_source=None
@@ -1666,10 +1686,10 @@ def run_native(root: Path, step: int, attempt=0):
         args,resume_position=backend.resume(args,profile,work,pending,schema_path,resume_session)
     env = {**os.environ, 'THIN_HWA_ROLE': job['role'], 'THIN_HWA_WORKSPACE': str(work),
            'THIN_HWA_NATIVE_HOME': str(home), 'THIN_HWA_JOB_MANIFEST': str(job_path)}
-    backend.apply_home(env,home,isolated=settings.get('resume_policy') is not None)
+    backend.apply_home(env,home,isolated=role_settings.get('resume_policy') is not None)
     if managed_launcher is not None:
         env['PATH']=tool_path
-    meter_home=backend.actual_home(env,work,home,isolated=settings.get('resume_policy') is not None)
+    meter_home=backend.actual_home(env,work,home,isolated=role_settings.get('resume_policy') is not None)
     process = None
     progress_observation = progress_summary = None
     process_id = None
@@ -1817,7 +1837,7 @@ def run_native(root: Path, step: int, attempt=0):
                     native_started=False, usage=usage(root), thread_id=None,
                     limitation='Budget stopped the original intent before native submission.'))
                 return
-            if settings.get('resume_policy') is not None:
+            if role_settings.get('resume_policy') is not None:
                 continuation.validate_task(root, step)
             control_budget.write_node_hint(root,job,intent,limits,meter,facts=advice_facts,observed=observed,
                 author_limits=author_limits,author_start_seconds=author_start_seconds,author_start_tokens=author_start_tokens,
@@ -1843,7 +1863,7 @@ def run_native(root: Path, step: int, attempt=0):
             if experiment_config is not None and not is_author:
                 from . import worker_execution_bridge
                 args,launch=backend.prepare_execution(root,step,record,work,meter_home,args,
-                    resume_position=resume_position,job=job,intent=intent,settings=settings,
+                    resume_position=resume_position,job=job,intent=intent,settings=role_settings,
                     source_facts=view_sources,selected_code=selected_code,material_sources=producer_sources)
                 scientific_lifetime.enter_context(worker_execution_bridge.serve(
                     work/worker_execution_bridge.SUBMISSION_DIRECTORY,work/'work/experiment-config.json',work,
@@ -1851,7 +1871,7 @@ def run_native(root: Path, step: int, attempt=0):
                     cancelled=observe_interrupt))
             if namespace_launcher is None:
                 view_facts=backend.load_launch_facts(root,job,work,home=meter_home,args=args,context=view_context,
-                    selected_code=selected_code,source_facts=view_sources,policy=settings)
+                    selected_code=selected_code,source_facts=view_sources,policy=role_settings)
                 if notice_helper is not None:
                     def notice_diagnostic(message):
                         err.write(message);err.flush()
@@ -2215,7 +2235,7 @@ def run_native(root: Path, step: int, attempt=0):
           native_backend=backend.name,
           managed_experiment_tool=original_tool,
           native_schema_transport=backend.active_schema_transport,
-          native_permissions=backend.permissions(settings),
+          native_permissions=backend.permissions(role_settings),
           budget_notification=notice_channel,
           metering=backend.snapshot_observation(live_meter) if process is None else observation,
           limitation='Observed token metadata only; running requests and reporting delay are unmeasured.')
@@ -2272,7 +2292,7 @@ def run_native(root: Path, step: int, attempt=0):
                 stop=outcome['stop_reason']='native_consultation_identity_unverified'
         outcome['worker_continuation']=continuation.consultation_outcome(planned,
             resumed=resume_session is not None,verified=verified)
-    if (attempt or settings.get('resume_policy') is not None or is_author) and process is not None:
+    if (attempt or role_settings.get('resume_policy') is not None or is_author) and process is not None:
         outcome['execution_processes'] = {name: record_ref(record / name) for name in ('runner-process.json', 'native-process.json')}
     if intent.get('budget_slice') is not None:
         try:
@@ -2337,10 +2357,15 @@ def run_native(root: Path, step: int, attempt=0):
     os.replace(pending, raw)
     outcome['raw_ref'] = file_ref(raw)
     try:
-        _, normalization = decode_scientific_output(raw.read_text(encoding='utf-8'))
+        original_text = raw.read_text(encoding='utf-8')
+        _, normalization = decode_scientific_output(original_text)
         if normalization is not None:
             outcome['scientific_output_normalization'] = normalization
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except MissingScientificReportError:
+        outcome['output_status'] = 'report_missing'
+    except json.JSONDecodeError:
+        pass  # A JSON report attempt remains eligible for syntax/layout repair.
+    except UnicodeDecodeError:
         pass  # Preserve the original for the existing bounded output-repair gate.
     finally:
         write(record / 'native-outcome.json', outcome)

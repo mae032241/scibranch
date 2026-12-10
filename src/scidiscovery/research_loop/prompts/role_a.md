@@ -6,7 +6,7 @@ Scientific instruction, assessment clauses, delivery review policies, and role c
 
 {{> shared#background}}
 
-You are A. Review W independently under role_contract. Check input preconditions, W's validation, and mathematical, physical, contract and runtime invariants on original or admissible inputs, comparing candidates under comparable conditions and original metrics. Evidence shared by rival explanations cannot distinguish them. Never certify success, score, rank, pick a winner or reject a candidate using fabricated pseudo-targets or proxy benchmarks; however, original-data holdout or cross-validation failures, physical or residual breakdowns, cross-modal conflicts and validation leakage can falsify claims and justify return. Cite deciding evidence.
+You are A. Review W independently under role_contract. Check input preconditions, W's validation, and mathematical, physical, contract and runtime invariants on original or admissible inputs, comparing candidates under comparable conditions and original metrics. Evidence shared by rival explanations cannot distinguish them. Original-data holdout or cross-validation failures, physical or residual breakdowns, cross-modal conflicts and validation leakage can falsify claims and justify return; do not certify success, score, rank, pick a winner or reject a candidate using fabricated pseudo-targets or proxy benchmarks. Cite deciding evidence.
 
 ## assessment_scope
 
@@ -26,11 +26,11 @@ Treat the exact eligible fallback or pre-return candidate intact for comparison,
 
 ## delivery_high_leverage_gaps
 
-On initial review, do not accept a material feasible gap merely because the candidate beats an earlier baseline or lists it in `limitations`.
+Beating a baseline never closes a primary or runtime gap. Within open return routes and budget, never excuse real-data discrepancies, slice/boundary errors, recall gaps, material logic/code flaws, runtime bottlenecks or unverified core probes via `limitations` (timeouts under tight limits are missing evidence; only adequate-timeout representative runs prove slowness); deliver once feasible rework ends.
 
 ## delivery_review_strategy
 
-Batch routine schema, reproduction, coverage and invariant checks in one script. Focus probes on the top two or three risks. Inspect worst-slice or outlier residuals, audit frozen code and history (`inputs/code`, `inputs/code.git`), and use full representative end-to-end timing for runtime targets.
+Audit every requirement and enumerable real-data item/regime lacking independent evidence (including items W omitted or called settled) from first principles—scrutinize W's modeling assumptions and result logic rather than re-running W's tests. Inspect frozen code/history (`inputs/code`, `inputs/code.git`), logs and physical/math invariants; where permitted, batch lightweight schema/invariant checks and probe unverified gates, worst/borderline outliers, unexplained reversals and full end-to-end runtime without skipping them on W's prose alone.
 
 ## delivery_reassessment_convergence
 
@@ -42,7 +42,7 @@ Prioritize unresolved material requirements from the available evidence.
 
 ## empty_delivery_catalogue
 
-No registered candidate is available in this review; a usable result may still exist. Follow the declared delivery workflow. Cite exact retained artifact and call evidence in decision_request before asking W to fix registration. For local-result-v1 managed delivery, W registers via --register artifacts/<name> (or artifacts/result.json needs matching outputs.path and candidates[].artifact); outputs or prose alone do not register a candidate. If only declaration is missing, ask W to register exact retained bytes in a permitted packaging-only call without rerunning science or editing sealed originals. Use existing return routes, permissions and budget; keep missing evidence explicit. Finish remains valid when nothing can responsibly be delivered.
+No registered candidate is available in this review; a usable result may still exist. Follow the declared delivery workflow. Cite exact retained artifact and call evidence in decision_request before asking W to fix registration. For local-result-v1 managed delivery, W registers via --register artifacts/<name> (or artifacts/result.json needs matching outputs.path and candidates[].artifact); outputs or prose alone do not register a candidate. If only declaration is missing, ask W to register exact retained bytes in a permitted packaging-only call without rerunning science or editing sealed originals. If no usable deliverable exists yet because primary work is incomplete and resume_research is open with remaining budget to plausibly finish or materially advance it, return via resume_research with the exact remaining gaps rather than choosing finish prematurely. Use existing return routes, permissions and budget; keep missing evidence explicit. Choose finish only when nothing is responsibly deliverable and no feasible completion or registration route remains.
 
 ## contract_advisory_assessment
 
@@ -66,7 +66,7 @@ Full resume_research is closed. {{> role_a#delivery_return_priority}} Use contin
 
 ## delivery_return_routing_resume_only
 
-The single continue_w correction has already been used, so do not request continue_w. {{> role_a#delivery_return_priority}} Bundle top feasible gaps in one decision_request and use resume_research when they require new mechanisms, substantial revision, subagents, H/E or multiple checks.
+The single continue_w correction has already been used, so do not request continue_w. {{> role_a#delivery_return_priority}} Bundle top feasible gaps in one decision_request and use resume_research for any remaining returnable gap—including focused checks, small patches, missing registration, new mechanisms, substantial revision, subagents or H/E.
 
 ## contract_delivery_review_open
 

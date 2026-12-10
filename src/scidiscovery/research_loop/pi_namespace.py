@@ -164,7 +164,7 @@ def _load_execution_mounts(root,job,work,*,context,source_facts,selected_code,mo
 
 
 def load_facts(root, job, work, *, policy, native_home, native_argv, context,
-        selected_code, source_facts, observation=None):
+        selected_code, source_facts, observation=None, tools_extension=None):
     from . import shared_input_views as views
     from .pi_backend import validate_configuration, validate_launcher
     options = validate_configuration(policy.get('native_options'))
@@ -244,13 +244,16 @@ def load_facts(root, job, work, *, policy, native_home, native_argv, context,
         if path.exists() or path.is_symlink():
             protected.append(_ordinary(path, directory=False))
     code_writes=[];project_mounts=[];base_facts=None
-    writable=job.get('role')=='W' and policy['native_options']['workspace']=='workspace-write'
+    workspace_write=options['workspace']=='workspace-write'
+    writable=workspace_write and job['role']=='W'
+    probe_writable=(workspace_write and project is None and job['role'] in {'A','E'}
+        and source_facts['native'].get('experiment_launcher') is not None)
     if project is not None:
         project_boundary(project,root=root,work=work,protected=[home,auth,*[p for p,_ in runtime]])
         base_facts=views.load_project_base_facts(project,writable=writable,context=context)
         project_mounts=views.project_arguments(project,work,artifacts=work/'artifacts',
             writable=writable,context=context,base_facts=base_facts)
-    if writable:
+    if writable or probe_writable:
         from . import project_layout
         code=views._exact(project_layout.code_roots(project,work)['root'])
         code.mkdir(mode=0o700,exist_ok=True);_ordinary(code,directory=True)
@@ -264,6 +267,7 @@ def load_facts(root, job, work, *, policy, native_home, native_argv, context,
     originals=views.load_execution_original_facts(root,job,work,native=source_facts['native'],
         base_facts=base_facts) if 'step' in job else {}
     observer_sources = ()
+    tools_sources = ()
     if observation is not None:
         from .pi_transport import observation_proof
         observation = observation_proof(observation)
@@ -272,6 +276,14 @@ def load_facts(root, job, work, *, policy, native_home, native_argv, context,
             raise _unsupported('observer differs from the exact session/work binding')
         observer_sources = (_ordinary(observation['extension'], directory=False),)
         originals['protected_sources'] = (*originals.get('protected_sources', ()), *observer_sources)
+        if tools_extension is not None:
+            from . import pi_tools
+            if str(tools_extension) != pi_tools.extension_path(observation['extension']):
+                raise _unsupported('controlled tool extension differs from the exact session binding')
+            tools_sources = (_ordinary(tools_extension, directory=False),)
+            originals['protected_sources'] = (*originals.get('protected_sources', ()), *tools_sources)
+    elif tools_extension is not None:
+        raise _unsupported('controlled tool extension requires an observer binding')
     mappings = views.load_pi_mount_facts(root, job, work,
         context=context, selected_code=selected_code, source_facts=source_facts,
         mounts=resources['mounts'], protected_paths=protected,**originals)
@@ -287,6 +299,7 @@ def load_facts(root, job, work, *, policy, native_home, native_argv, context,
         readonly=policy['native_options']['workspace'] == 'read-only',
         code_writes=code_writes,project_mounts=project_mounts, resources=resources['resources'],
         resource_policy=resource_policy, observer_sources=observer_sources,
+        tools_sources=tools_sources,
         launcher=launcher, launcher_argument=native_argv[0],
         rpc_prefix=(sys.executable, '-m', 'scidiscovery.research_loop.pi_transport'))
 
@@ -309,6 +322,7 @@ def arguments_from_facts(facts):
     args += facts.get('project_mounts',[])
     for path in (facts['sessions'], facts['auth']): args += ['--bind', str(path), str(path)]
     for path in facts.get('observer_sources', ()): args += ['--ro-bind', str(path), str(path)]
+    for path in facts.get('tools_sources', ()): args += ['--ro-bind', str(path), str(path)]
     return args
 
 
@@ -359,6 +373,16 @@ def wrap_from_facts(facts, argv):
         command[len(prefix):len(prefix)] = ['--observation-proof', json.dumps(observation,
             ensure_ascii=True, separators=(',', ':'))]
         command.extend(['--extension', str(extension)])
+        tools_ext = facts.get('tools_extension')
+        if tools_ext is not None:
+            from . import pi_tools
+            from .pi_backend import PATCH_TOOLS
+            tools_path = Path(tools_ext)
+            if (facts.get('readonly', True) or str(tools_path) != pi_tools.extension_path(observation['extension'])
+                    or facts.get('tools_sources') != (tools_path,)):
+                raise _unsupported('controlled tool extension differs from readonly source facts')
+            command[command.index('--tools') + 1] = PATCH_TOOLS
+            command.extend(['--extension', str(tools_path)])
     command[len(prefix):len(prefix)] = ['--resource-policy', json.dumps(facts['resource_policy'],
         ensure_ascii=True, separators=(',', ':')), '--resource-proof', json.dumps(list(resources),
         ensure_ascii=True, separators=(',', ':'))]

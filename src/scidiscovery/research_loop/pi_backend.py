@@ -33,6 +33,46 @@ DEFAULT_RESUME_POLICY = dict(max_attempts=2, protocol='pi_rpc_v1', usage_scope='
     output_repair=True, output_only=True, execution_wake=True)
 PARTICIPANT_SCOPE = 'pi_controlled_session_v1'
 PARTICIPANT_PROOF = 'pi_controlled_native_v1'
+BASE_TOOLS = 'read,bash,edit,write,grep,find,ls'
+PATCH_TOOLS = BASE_TOOLS + ',apply_patch'
+_TOOL_BATCHING_GUIDANCE_V1 = (
+    'Minimize model round-trips on Pi: '
+    '(1) Issue multiple independent tool calls in a single assistant turn whenever reading multiple files '
+    '(such as parent conclusions, stdout/stderr, or metrics), writing companion scripts, or running independent checks. '
+    '(2) Prefer apply_patch to create or update multiple files in one call, and prefer edit (batching disjoint hunks '
+    'in edits[]) over rewriting whole files with write. '
+    '(3) When creating or updating small scripts to run immediately, combine writing, running exp run, and printing key metrics '
+    'into fewer turns, and read output_preview before opening log files. '
+    '(4) Group closely related diagnostics or ablations into one script and one exp run when they share inputs.'
+)
+_TOOL_BATCHING_GUIDANCE_V2 = _TOOL_BATCHING_GUIDANCE_V1.replace(
+    'Prefer apply_patch', 'When available, prefer apply_patch'
+)
+_TOOL_BATCHING_GUIDANCE_V3 = (
+    'Minimize model round-trips on Pi: '
+    '(1) When creating a script to run immediately (e.g., code/*.py with python or exp run), write it via a heredoc '
+    "(cat <<'EOF' > code/script.py ... EOF) and run it in ONE bash call instead of splitting write and bash across two turns. "
+    '(2) Issue multiple independent tool calls in a single assistant turn whenever reading multiple files '
+    '(parent conclusions, stdout/stderr, metrics) or editing/creating multiple independent files in parallel. '
+    '(3) For multi-file or multi-hunk edits without immediate execution, use apply_patch (when available) or batch disjoint hunks in edit.edits[]. '
+    '(4) Group closely related diagnostics or ablations into one script and one exp run when they share inputs, and read output_preview before opening log files.'
+)
+TOOL_BATCHING_GUIDANCE = (
+    'Minimize model round-trips on Pi: '
+    '(1) When the current role and task permit writing and execution, create a short script via a heredoc and run it '
+    "through the task's declared execution entry in ONE bash call instead of splitting write and bash across two turns. "
+    '(2) Issue multiple independent tool calls in a single assistant turn whenever reading multiple files '
+    '(parent conclusions, stdout/stderr, metrics) or, when writing is permitted, editing/creating multiple independent files in parallel. '
+    '(3) When writing is permitted, use apply_patch (when available) or batch disjoint hunks in edit.edits[] for multi-file or multi-hunk edits. '
+    "(4) When execution is permitted, group closely related diagnostics or ablations into one script and one run through the task's declared execution entry when they share inputs, and read output_preview before opening log files."
+)
+LEGACY_TOOL_BATCHING_GUIDANCE = _TOOL_BATCHING_GUIDANCE_V1
+ALLOWED_TOOL_BATCHING_GUIDANCES = (
+    TOOL_BATCHING_GUIDANCE,
+    _TOOL_BATCHING_GUIDANCE_V3,
+    _TOOL_BATCHING_GUIDANCE_V2,
+    _TOOL_BATCHING_GUIDANCE_V1,
+)
 CATALOG_TIMEOUT_SECONDS = 5
 CATALOG_MAX_BYTES = 1_000_000
 CATALOG_THINKING_ORDER = ('off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
@@ -113,11 +153,20 @@ def _controlled_transport(value, launch, session, prompt_hash):
     """Pure bridge receipt validation; no executable/session/source probes."""
     from .pi_transport import CONTROLLED_EXIT, _arguments, observation_proof, runtime_resource_mode, resource_proof
     from .pi_observation import validate_start, START, command_proof
+    from . import pi_tools
     observer = observation_proof(launch['observer'])
     mode = runtime_resource_mode(launch['resource_policy'])
     kind = 'pi_cli_closed_resources_v1' if mode == 'closed' else 'pi_cli_configured_extensions_v1'
     source = launch['observer_source']
-    if (set(launch) != {'kind', 'launcher', 'resource_policy', 'resources', 'observer', 'observer_source', 'source_readonly'}
+    tools_source = launch.get('tools_source')
+    if tools_source is not None:
+        if (not isinstance(tools_source, dict) or set(tools_source) != {'version', 'path', 'sha256', 'size_bytes'}
+                or type(tools_source.get('version')) is not int or tools_source['version'] != 1
+                or tools_source.get('path') != pi_tools.extension_path(observer['extension'])
+                or not _hash(tools_source.get('sha256')) or type(tools_source.get('size_bytes')) is not int
+                or tools_source['size_bytes'] <= 0):
+            raise ValueError('pi_authorship_transport_incomplete')
+    if (set(launch) - {'tools_source'} != {'kind', 'launcher', 'resource_policy', 'resources', 'observer', 'observer_source', 'source_readonly'}
             or launch.get('kind') != kind or launch.get('source_readonly') is not True
             or not isinstance(source, dict) or set(source) != {'version', 'path', 'sha256', 'size_bytes'}
             or type(source.get('version')) is not int or source['version'] != 1
@@ -166,6 +215,7 @@ def _controlled_transport(value, launch, session, prompt_hash):
         raise ValueError('pi_authorship_launch_changed')
     child, provider, model, thinking, path, skills = _arguments(['--', *argv], observation=observer, resource_mode=mode)
     if (child[0] != launch['launcher'] or path != session['path']
+            or child[child.index('--tools') + 1] == PATCH_TOOLS and tools_source is None
             or dict(model=provider + '/' + model, reasoning_effort=thinking, service_tier=None) != session['profile']
             or skills != tuple(row['path'] for row in resource_proof(launch['resources']))):
         raise ValueError('pi_authorship_launch_changed')
@@ -383,14 +433,17 @@ def validate_settings(settings, *, require_profile=False, prepared=False):
         rows = ((settings.get('role_profiles') or {}) if prepared else
             profiles.normalize(settings.get('role_profiles') or {}, settings,
                 settings.get('worker_profiles'), (settings.get('skills') or {}).get('sets', {})))
+        global_backend = settings.get('_global_native_backend', settings.get('native_backend', 'pi'))
         for row in rows.values():
-            validate_profile(row)
+            if row.get('backend', global_backend) == 'pi':
+                validate_profile(row)
             name = row.get('skill_set')
             if name is not None and (not isinstance(name, str)
                     or name not in (settings.get('skills') or {}).get('sets', {})):
                 raise ValueError('Pi role references an unknown Skill set')
         for worker in (settings.get('worker_profiles') or {}).values():
-            validate_profile({**{k: settings.get(k) for k in profiles.FIELDS}, **worker})
+            if worker.get('backend', global_backend) == 'pi':
+                validate_profile({**{k: settings.get(k) for k in profiles.FIELDS}, **worker})
             name = worker.get('skill_set')
             if name is not None and (not isinstance(name, str)
                     or name not in (settings.get('skills') or {}).get('sets', {})):
@@ -523,7 +576,9 @@ def failure_projection(source, *, reason=None, event_type=None):
     # Exact native SDK diagnostics only: an assistant/tool's ordinary text is
     # never inspected, and a connection failure proves no request rejection.
     if (not rejected and kind in {'error', 'turn.failed'}
-            and any(source.get(key) == 'fetch failed' for key in ('errorMessage', 'finalError'))):
+            and any(isinstance(text, str)
+                and re.fullmatch(r'fetch failed(?:: [^\r\n]+ \((?:ECONNRESET|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET)\))?', text)
+                for text in (source.get('errorMessage'), source.get('finalError')))):
         connection = recovery.classify(dict(type=kind, code='connection_error'))
         failure = dict(failure, category=recovery.combine([failure, connection])['category'],
             codes=sorted(set(failure['codes']) | {'connection_error'}),
@@ -791,8 +846,10 @@ class PiEvents:
             if self.summarizing: self.usage.unknown('pi_summary_usage_unknown'); return self.failure()
             if (value.get('aborted') is False and self.session is not None and self.final is None
                     and self.failures and not self.open_message and not self.tools and not self.compacting): return dict(failed=True)
-            if (value.get('aborted') is not False or self.failed or self.session is None or self.final is None
+            if (value.get('aborted') is not False or self.failed or self.session is None
                     or self.open_message or self.tools or self.compacting): return self.failure()
+            if self.final is None or self.final == '':
+                return self.failure(dict(code='final_unavailable'), kind='turn.incomplete', fatal=False)
             return dict(completed=True, result_text=self.final)
         if kind in {'error', 'auto_retry_end'}:
             if kind == 'auto_retry_end' and value.get('success') is True:
@@ -875,7 +932,7 @@ class Pi(Backend):
         self._args = None; self._session = self._resume_original = None
         self._observation_proof = None
         self._observer_staged = False
-        self._observer_source = self._launch_evidence = self._controlled_exit = None
+        self._observer_source = self._tools_source = self._launch_evidence = self._controlled_exit = None
         self._job = None
         self._notice_channel = None
         self._notice_writable = False
@@ -1115,7 +1172,8 @@ class Pi(Backend):
         provider, model = profile['model'].split('/', 1)
         self._args = [sys.executable, '-m', 'scidiscovery.research_loop.pi_transport', '--', *self.launcher,
             '--mode', 'rpc', *resource_flags(self.settings['native_options'].get('resource_mode', 'closed')),
-            '--tools', 'read,bash,edit,write,grep,find,ls',
+            '--tools', BASE_TOOLS,
+            '--append-system-prompt', TOOL_BATCHING_GUIDANCE,
             '--session', self._binding['path'], '--session-dir', str(Path(self._binding['path']).parent),
             '--provider', provider, '--model', model, '--thinking', profile['reasoning_effort']]
         return list(self._args)
@@ -1139,6 +1197,12 @@ class Pi(Backend):
         return request
     def transport_args(self, args): return list(args)
     def for_job(self, job):
+        if 'native_subagents' in job:
+            value = job['native_subagents']
+            if type(value) is not bool:
+                raise ValueError('Frozen native subagent permission must be boolean')
+            if value:
+                raise ValueError('Frozen native subagent permission is unsupported')
         self._job = job
         return self
     def apply_home(self, env, home, *, isolated):
@@ -1160,6 +1224,9 @@ class Pi(Backend):
     def event_selector(self, *, source): return PiEventSelector()
     def event(self, value):
         from .pi_observation import BOUND
+        if value.get('type') == 'transport.diagnostic':
+            projected = Backend.project_transport_diagnostic(value)
+            return projected if projected is not None else self.engine.failure()
         if value.get('type') == 'turn.input':
             # This frame is emitted only by the bridge; native stdout frames
             # with this type are rejected before forwarding. Retained proof
@@ -1241,12 +1308,15 @@ class Pi(Backend):
         return dict(status='unavailable', reason='not_preflighted' if namespace_launcher is None else 'unsupported_namespace')
     def stage_notice(self, work):
         from .pi_observation import stage, extension_source
+        from . import pi_tools
         if self._observation_proof is None or str(work) != self._binding['workspace']:
             raise ValueError('Pi observer requires the owner-bound attempt')
         helper = stage(work, self._observation_proof)
         original = extension_source(work, self._observation_proof).encode('utf-8')
         self._observer_source = dict(version=1, path=self._observation_proof['extension'],
             sha256=hashlib.sha256(original).hexdigest(), size_bytes=len(original))
+        self._tools_source = (pi_tools.stage(self._observation_proof)
+            if (self.settings.get('native_options') or {}).get('workspace') == 'workspace-write' else None)
         self._observer_staged = True
         return helper
     def load_launch_facts(self, root, job, work, *, home, args, context, selected_code, source_facts, policy):
@@ -1256,7 +1326,8 @@ class Pi(Backend):
             raise ValueError('Pi accepted launch argv/home/work changed')
         return pi_namespace.load_facts(root, job, work, policy=policy, native_home=home,
             native_argv=self.launcher, context=context, selected_code=selected_code, source_facts=source_facts,
-            observation=self._observation_proof if self._observer_staged else None)
+            observation=self._observation_proof if self._observer_staged else None,
+            tools_extension=self._tools_source['path'] if self._tools_source is not None else None)
     def wrap_launch(self, args, view_facts):
         from . import pi_namespace
         if list(args) != self._args: raise ValueError('Pi accepted launch argv changed')
@@ -1267,12 +1338,16 @@ class Pi(Backend):
         if mode != self.settings['native_options'].get('resource_mode', 'closed'):
             raise ValueError('Pi launch resource profile changed from its frozen declaration')
         if self._observer_staged:
-            view_facts = dict(view_facts, observation=dict(self._observation_proof))
+            extra_view = dict(observation=dict(self._observation_proof))
+            if self._tools_source is not None:
+                extra_view['tools_extension'] = self._tools_source['path']
+            view_facts = dict(view_facts, **extra_view)
             self._launch_evidence = dict(kind=('pi_cli_closed_resources_v1' if mode == 'closed'
                 else 'pi_cli_configured_extensions_v1'),
                 launcher=str(view_facts['launcher']), resource_policy=copy.deepcopy(view_facts['resource_policy']),
                 resources=[dict(row) for row in view_facts['resources']],
-                observer=dict(self._observation_proof), observer_source=dict(self._observer_source), source_readonly=True)
+                observer=dict(self._observation_proof), observer_source=dict(self._observer_source), source_readonly=True,
+                **(dict(tools_source=dict(self._tools_source)) if self._tools_source is not None else {}))
         self._notice_writable = not view_facts.get('readonly', True) and self._observer_staged
         channel = dict(status='unavailable', reason='not_preflighted' if self._notice_writable else 'helper_unavailable')
         self._notice_channel = channel
@@ -1287,13 +1362,15 @@ class Pi(Backend):
         if (list(args)!=self._args or self._binding is None
                 or (str(home),str(work))!=(self._binding['home'],self._binding['workspace'])):
             raise ValueError('Pi Local differs from its owner-bound native attempt')
+        private_meta = (tuple(self._observation_proof[k] for k in ('metadata', 'path'))
+            + ((self._tools_source['path'],) if self._tools_source is not None else ())
+            if self._observer_staged else ())
         return native_execution.prepare_from_facts(root,step,record,work,home,args,
             resume_position=resume_position,job=job,intent=intent,settings=settings,
             source_facts=source_facts,selected_code=selected_code,material_sources=material_sources,
             projection=pi_namespace.execution_projection(
                 observer_source=self._observation_proof['extension'] if self._observer_staged else None,
-                private_metadata_sources=tuple(self._observation_proof[k] for k in ('metadata', 'path'))
-                    if self._observer_staged else ()))
+                private_metadata_sources=private_meta))
     def validate_resume_session(self, session, workspace, home):
         from .pi_sessions import load_resume_original
         # This is the operation owner's explicit acquisition boundary. Binding,

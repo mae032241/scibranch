@@ -18,4 +18,4 @@ Short new mechanism names auto-prefix with mechanism_identity (ASCII letter, the
 
 Standing W rules. research_memory, whenever stage_response offers it: {{> w_contracts#research_memory_rule}}
 Mechanism IDs, whenever mechanism_identity is given: {{> w_contracts#mechanism_naming_rule}}
-Handoff: keep new or changed work a successor needs in artifacts/. Cite existing notes, scripts and packages at their assigned paths and experiments by exact call ID and frozen code version. Put managed experiment scripts in code/ and temporary files in work/. Include all files required for a standalone deliverable.
+Handoff: keep new or changed work a successor needs in artifacts/. Cite existing notes, scripts and packages at their assigned paths and experiments by exact call ID and frozen code version. Put managed experiment scripts in code/ and temporary files in work/. Copy sealed sources into a writable directory with `cp --no-preserve=mode` (or `cp`, then `chmod u+w` on the copy). Include all files required for a standalone deliverable.

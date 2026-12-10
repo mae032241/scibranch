@@ -23,14 +23,17 @@ def binding(path):
     return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
 
 
-def freeze_scheduler(root, plan):
+def freeze_scheduler(root, plan, *, work_memory_mb=12288):
     """Bind the pool to a new prepared schedule, before its manifest is sealed."""
+    pool_source = Path(__file__).with_name("holdout_pool.py")
+    pool = load_module(binding(pool_source), "holdout_pool_freeze")
+    admission = pool.admission_config(work_memory_mb=work_memory_mb)
     tasks = [task for wave in plan["waves"] for task in wave["tasks"]]
     if any(task.get("defer_verification") is not True for task in tasks):
         raise ValueError("Rolling work needs separate scoring on every case")
     pool_path = root / "holdout_pool.py"
     runner_path = root / "run_holdout_pool.py"
-    shutil.copyfile(Path(__file__).with_name("holdout_pool.py"), pool_path)
+    shutil.copyfile(pool_source, pool_path)
     shutil.copyfile(Path(__file__), runner_path)
     plan["single_case_driver"] = plan["scheduler"]
     plan["scheduler"] = binding(runner_path)
@@ -38,8 +41,7 @@ def freeze_scheduler(root, plan):
     for key in ("waves", "disjoint_waves", "scoring", "require_cleanup_between_waves"):
         plan.pop(key, None)
     plan["tasks"] = tasks
-    plan["admission"] = dict(work_slots=3, work_cpus=12, work_memory_mb=12288,
-                             score_slots=1, overlap_score_cpus=4, overlap_score_memory_mb=4096)
+    plan["admission"] = admission
 
 
 def load_module(entry, name):
@@ -101,12 +103,17 @@ def main():
         print(json.dumps(plan, indent=2))
         return 0
     pool = load_module(plan["pool_module"], "holdout_pool")
+    admission = plan["admission"]
+    if (not isinstance(admission, dict)
+            or admission != pool.admission_config(work_memory_mb=admission.get("work_memory_mb"))):
+        raise ValueError("Frozen admission limits differ from the supported pool configuration")
+    work_memory_mb = admission["work_memory_mb"]
     driver = load_module(plan["single_case_driver"], "holdout_case_driver")
     driver.ROOT = ROOT
     runtime = plan["runtime"]
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(runtime["pythonpath"]), PYTHONDONTWRITEBYTECODE="1")
     tasks, cpus, memory = resource_tasks(plan, driver, env)
-    pool.validate_resources(tasks, cpus, memory)
+    pool.validate_resources(tasks, cpus, memory, work_memory_mb=work_memory_mb)
     if options.check:
         print(json.dumps({"admission": plan["admission"], "checked": len(tasks),
                           "overlap_eligible": [t["task"] for t in tasks
@@ -141,7 +148,7 @@ def main():
 
     return pool.run_pool(tasks, start=start, work_done=work_done, score_done=score_done,
                          publish=lambda progress: driver.write_json(ROOT / "progress.json", progress),
-                         host_cpus=cpus, host_memory_mb=memory)
+                         host_cpus=cpus, host_memory_mb=memory, work_memory_mb=work_memory_mb)
 
 
 def interrupt(_signum, _frame):

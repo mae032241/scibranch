@@ -145,12 +145,19 @@ def catalog():
         errors=sorted(errors, key=lambda row: row['name']))
 
 
-def _selected(sets, role_profiles=None, worker_profiles=None):
+def _selected_by_role(sets, role_profiles=None, worker_profiles=None, *, backend=None):
     from . import profiles
-    rows = profiles.normalize(role_profiles or {}, dict(model='selection', reasoning_effort=None,
-        service_tier=None), worker_profiles, sets)
-    return sorted({item for row in rows.values() if row.get('skill_set') is not None
-        for item in sets[row['skill_set']]['items']})
+    defaults = dict(model='selection', reasoning_effort=None, service_tier=None)
+    if backend is not None:
+        defaults['native_backend'] = backend
+    rows = profiles.normalize(role_profiles or {}, defaults, worker_profiles, sets)
+    return {role: list(sets[row['skill_set']]['items'])
+            for role, row in rows.items() if row.get('skill_set') is not None}
+
+
+def _selected(sets, role_profiles=None, worker_profiles=None, *, backend=None):
+    by_role = _selected_by_role(sets, role_profiles, worker_profiles, backend=backend)
+    return sorted({item for items in by_role.values() for item in items})
 
 
 def _launcher_module(launcher):
@@ -260,15 +267,16 @@ def _current_binding(declared):
             or 'manifest' in declared):
         raise ValueError('Unsupported frozen Skill binding; only version 3 installation sources '
             'are supported; create a new instance')
-    if (set(declared) - {'version', 'root', 'sets', 'launcher'} or 'sets' not in declared
+    if (set(declared) - {'version', 'root', 'sets', 'launcher', 'role_launchers'} or 'sets' not in declared
             or not isinstance(declared.get('root'), str) or not Path(declared['root']).is_absolute()
+            or ('role_launchers' in declared and not isinstance(declared['role_launchers'], dict))
             or configuration(dict(sets=declared['sets']))['sets'] != declared['sets']):
         raise ValueError('Frozen Skill source binding changed')
     return declared
 
 
 def prepare(value, *, backend, launcher, existing=None,
-            role_profiles=None, worker_profiles=None):
+            role_profiles=None, worker_profiles=None, role_backends=None):
     old = existing.get('skills') if existing is not None else None
     if old is not None:
         _current_binding(old)
@@ -279,13 +287,27 @@ def prepare(value, *, backend, launcher, existing=None,
         return dict(old) if old is not None else None
     if not declared['sets'] and value is None:
         return None
-    items = _selected(declared['sets'], role_profiles, worker_profiles)
+    by_role = _selected_by_role(declared['sets'], role_profiles, worker_profiles, backend=backend)
+    items = sorted({item for role_items in by_role.values() for item in role_items})
     source = source_root()
     result = dict(version=3, root=str(source), sets=declared['sets'])
-    if items:
+    overrides = role_backends or {}
+    default_selected = any(role not in overrides for role in by_role)
+    if default_selected:
         result['launcher'] = _launcher_contract(backend, launcher)
-    for item in items:
-        _selected_metadata(source / item, backend)
+    role_launchers = {}
+    for role, role_items in by_role.items():
+        if role in overrides:
+            role_cfg = overrides[role]
+            role_backend = role_cfg['native_backend']
+            role_launchers[role] = _launcher_contract(role_backend, role_cfg['native_launcher_argv'])
+            for item in role_items:
+                _selected_metadata(source / item, role_backend)
+        else:
+            for item in role_items:
+                _selected_metadata(source / item, backend)
+    if role_launchers:
+        result['role_launchers'] = role_launchers
     return result
 
 
@@ -294,15 +316,30 @@ def validate(root, settings):
     if declared is None:
         return None
     _current_binding(declared)
+    default_backend = settings.get('_global_native_backend', settings.get('native_backend', _default_backend()))
+    default_launcher = settings.get('_global_native_launcher_argv', settings['native_launcher_argv'])
     if declared.get('launcher') is not None:
-        _launcher_contract(settings.get('native_backend', _default_backend()), settings['native_launcher_argv'], declared['launcher'])
-    items = _selected(declared['sets'], settings.get('role_profiles'), settings.get('worker_profiles'))
-    if items and declared.get('launcher') is None:
-        # A profile edit may select a previously unused set, but cannot evade the
-        # existing backend/launcher contract established for native discovery.
-        _launcher_contract(settings.get('native_backend', _default_backend()), settings['native_launcher_argv'])
-    for item in items:
-        _selected_metadata(Path(declared['root']) / item, settings.get('native_backend', _default_backend()))
+        _launcher_contract(default_backend, default_launcher, declared['launcher'])
+    overrides = settings.get('role_backends') or {}
+    role_launchers = declared.get('role_launchers') or {}
+    for role, retained in role_launchers.items():
+        role_cfg = overrides.get(role)
+        _launcher_contract(role_cfg['native_backend'] if role_cfg else default_backend,
+            role_cfg['native_launcher_argv'] if role_cfg else default_launcher, retained)
+    by_role = _selected_by_role(declared['sets'], settings.get('role_profiles'),
+        settings.get('worker_profiles'), backend=default_backend)
+    for role, role_items in by_role.items():
+        role_cfg = overrides.get(role)
+        role_backend = role_cfg['native_backend'] if role_cfg else default_backend
+        if role in overrides:
+            if role not in role_launchers:
+                _launcher_contract(role_backend, role_cfg['native_launcher_argv'])
+        elif declared.get('launcher') is None:
+            # A profile edit may select a previously unused set, but cannot evade the
+            # existing backend/launcher contract established for native discovery.
+            _launcher_contract(default_backend, default_launcher)
+        for item in role_items:
+            _selected_metadata(Path(declared['root']) / item, role_backend)
     return declared
 
 
@@ -358,10 +395,16 @@ def load_selected_resources(root, settings, job, *, rebuild=False):
     admission. No Python YAML prediction, snapshot, registry or catalog scan.
     """
     targets = selected_paths(settings, job)
+    from . import backends
+    role_cfg = backends.role_settings(settings, job=job)
+    role_backend = role_cfg.get('native_backend', _default_backend())
     if targets:
-        _launcher_contract(settings.get('native_backend', _default_backend()),
-            settings['native_launcher_argv'], settings['skills'].get('launcher'))
-    resources = tuple(dict(_selected_metadata(path, settings.get('native_backend', _default_backend())),
+        skills_cfg = settings['skills']
+        retained = ((skills_cfg.get('role_launchers') or {}).get(job['role'])
+                    if job['role'] in (settings.get('role_backends') or {})
+                    else skills_cfg.get('launcher'))
+        _launcher_contract(role_backend, role_cfg['native_launcher_argv'], retained)
+    resources = tuple(dict(_selected_metadata(path, role_backend),
         path=str(path / 'SKILL.md')) for path in (targets or {}).values())
     project_from_targets(root, job, targets, rebuild=rebuild)
     projection = c.workspace(Path(root), job['step']) / '.agents/skills'

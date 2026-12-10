@@ -234,6 +234,10 @@ def _native_outcome(record,outcome,*,meter,original_record=None,output_path=None
     except (ValueError,TypeError,KeyError,UnicodeError,RecursionError):return outcome
 
 
+class MissingScientificReportError(json.JSONDecodeError):
+    """The authored final contains no JSON report attempt."""
+
+
 def decode_scientific_output(text: str):
     """Parse one authored object, allowing only an outer BOM or whole JSON fence."""
     text = text.strip()
@@ -245,7 +249,13 @@ def decode_scientific_output(text: str):
     if fenced is not None:
         text = fenced[1]
         normalization.append('fenced')
-    value = json.loads(text)
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError as error:
+        if (text.startswith(('{', '[')) or fenced is not None
+                or re.search(r'(?m)^[ \t]*(?:```json[ \t]*\r?$|\{)', text)):
+            raise
+        raise MissingScientificReportError(error.msg, error.doc, error.pos) from error
     if not isinstance(value, dict):
         raise json.JSONDecodeError('Scientific output must be one JSON object', text, 0)
     return value, '+'.join(normalization) or None
@@ -3139,6 +3149,8 @@ def build_job(root: Path, step: int, role: str, parents: list[int], instruction=
         job['skill_binding'] = skill_binding
     if policy.get('role_profiles') is not None:
         job['native_profile'] = profiles.selected(policy, role)
+    if policy.get('role_backends') is not None:
+        job['native_backend'] = profiles.selected_backend(policy, role)
     if 'subagents' in (policy.get('role_profiles') or {}).get(role,{}):
         job['native_subagents']=policy['role_profiles'][role]['subagents']
         profiles.native_subagents(policy,job)
@@ -4251,7 +4263,7 @@ def _seal_result(root,step,*,inventory):
     if (type(outcome.get('returncode')) is not int or outcome['returncode'] != 0
             or outcome.get('stop_reason')
             or (final is not None or budget.final_a_usage_unknown(final, outcome['usage']))
-                and not budget.native_completion_known(outcome, policy)):
+                and not budget.native_completion_known(outcome, policy, job=job)):
         raise IncompleteNativeTurnError('Terminal scientific output is unverified or changed',
             inventory=inventory, record=native_record, outcome=outcome)
     from . import author_closeout

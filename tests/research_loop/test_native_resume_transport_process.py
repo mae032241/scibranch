@@ -384,9 +384,15 @@ def test_native_owner_real_rpc_outcome_controls_automatic_handoff_without_replay
     assert 'PRIVATE_PROVIDER_BODY' not in json.dumps(outcome)
     if mode not in {'stage-1','stage-2'}:
         assert continuation._pending_consultation_handoff(initial,outcome) is None
-        if mode!='delivered':assert not native_recovery.recoverable_source(outcome)
         decision=continuation.automatic_decision(root,3)
-        assert decision['action'] not in {'retry','continue'}
+        if mode=='delivered':
+            # Completed turn without a final assistant message emits recoverable turn.incomplete
+            # after positive delivery; any continuation must not replay the consultation handoff.
+            assert outcome['native_failure']['category']=='incomplete'
+            assert decision['action']=='continue'
+        else:
+            assert not native_recovery.recoverable_source(outcome)
+            assert decision['action'] not in {'retry','continue'}
         assert not (record/'continuations').exists() and request_methods(requests)==methods
     else:
         assert outcome['native_failure']['submission_stage']==int(mode[-1])

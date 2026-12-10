@@ -67,6 +67,7 @@ _LEGACY_WORKER_NODE_OVERRUN_SUFFIX = (
     ' >=2x node soft target. Wrap up once current objective or review request is met, '
     'or hand off to a fresh W; no forced stop. Permissions hold; unknown usage != 0.')
 HELPER = '.scid-budget-notice.py'
+METADATA_HOOK_TIMEOUT_SECONDS = 30
 EMPTY_CONFIG = '.scid-budget-notice-empty-config.toml'
 METADATA = '.native-metadata-'
 UNAVAILABLE_REASONS = {'not_preflighted', 'unsupported_backend', 'undeclared_native_permissions',
@@ -113,7 +114,8 @@ def _format_node_usage(dimension, used, target):
 def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, target_near=False,
         target_overrun=False, shared_risk=False, shared_early=False, shared_expired=False, shared_exhausted=False, followup_tokens=None,
         author=False, final_return=False, wall_deadline=False, used=None, target=None, shared_remaining=None,
-        delivery_rework_closed=False, delivery_rework_time_closed=None, delivery_resume_closed=False):
+        delivery_rework_closed=False, delivery_rework_time_closed=None, delivery_resume_closed=False,
+        shared_risk_percent=10, shared_early_percent=25):
     """Render only already-loaded observations; unknown usage is never zero."""
     if dimension not in {'token', 'time'}:
         raise ValueError('Unknown budget advice dimension')
@@ -231,9 +233,9 @@ def closeout_notice(job, intent, *, dimension, target_reached, shared_reached, t
                 'Soft targets do not end research; permissions hold; unknown usage != 0.')
     elif ordinary_w and dimension == 'time' and wall_deadline and shared_risk and not shared_reached:
         text = worker_shared_time_near_text(shared_remaining,
-            worker_delivery_owner=job.get('worker_delivery_owner') is True)
+            worker_delivery_owner=job.get('worker_delivery_owner') is True, percent=shared_risk_percent)
     elif ordinary_w and dimension == 'time' and wall_deadline and shared_early and not shared_reached:
-        text = worker_shared_time_early_text(shared_remaining)
+        text = worker_shared_time_early_text(shared_remaining, percent=shared_early_percent)
     elif ordinary_w and dimension == 'token' and shared_risk and not shared_reached:
         text = WORKER_SHARED_TOKEN_NEAR_TEXT
     elif (job['role'] == 'W' and not (job.get('purpose') == 'closeout'
@@ -278,10 +280,12 @@ def _format_remaining_seconds(remaining):
         if type(remaining) is not bool and _finite(remaining) and remaining >= 0 else None)
 
 
-def worker_shared_time_early_text(remaining=None):
+def worker_shared_time_early_text(remaining=None, *, percent=25):
     """Remind W to balance shared time without changing permissions."""
-    generic_lead = 'Shared time <=25% remaining.'
-    lead = (f'Shared time <=25% (~{int(math.floor(remaining))}s left).'
+    if type(percent) is not int or not 0 < percent < 100:
+        raise ValueError('Shared time early percent must be an integer between 0 and 100')
+    generic_lead = f'Shared time <={percent}% remaining.'
+    lead = (f'Shared time <={percent}% (~{int(math.floor(remaining))}s left).'
         if type(remaining) is not bool and _finite(remaining) and remaining >= 0 else generic_lead)
     suffix = (' Prioritize decisive checks, register your best verified candidate, and avoid oversized runs near cutoff. '
         'Permissions hold; unknown usage != 0.')
@@ -292,13 +296,15 @@ def worker_shared_time_early_text(remaining=None):
 WORKER_SHARED_TIME_EARLY_TEXT = worker_shared_time_early_text()
 
 
-def worker_shared_time_near_text(remaining=None, *, worker_delivery_owner=False):
+def worker_shared_time_near_text(remaining=None, *, worker_delivery_owner=False, percent=10):
     """Keep wall-deadline advice bounded and never round remaining time up."""
-    generic_lead = 'Shared time <=10% remaining.'
-    lead = (f'Shared time <=10% (~{int(math.floor(remaining))}s left).'
+    if type(percent) is not int or not 0 < percent < 100:
+        raise ValueError('Shared time risk percent must be an integer between 0 and 100')
+    generic_lead = f'Shared time <={percent}% remaining.'
+    lead = (f'Shared time <={percent}% (~{int(math.floor(remaining))}s left).'
         if _finite(remaining) and remaining >= 0 else generic_lead)
-    suffix = (' Host stops at wall deadline. Skip heavy checks/consultations; save candidate, evidence and gaps; '
-        'use stage_intent=decision now. Never replay unknown calls.'
+    suffix = (' Host stops at wall deadline. Stop new checks/consultations; submit retained candidate, '
+        'evidence and gaps via stage_intent=decision now. Never replay unknown calls.'
         if worker_delivery_owner else
         ' Host stops at wall deadline. Skip heavy checks; save candidate, evidence and gaps '
         'for A handoff and return scientific JSON now. Never replay unknown calls.')
@@ -449,8 +455,8 @@ def notice_key(dimension, notice, *, shared_exhausted=False, node_level=None):
             return dimension + '-node'
         if dimension == 'time' and not shared_exhausted:
             text = notice['text']
-            if text.startswith(('Shared time <=25%',
-                    'Time budget risk. A: deliver, reject all with finish, or continue_w')):
+            if (text.startswith('Time budget risk. A: deliver, reject all with finish, or continue_w')
+                    or text.startswith('Shared time <=') and 'Prioritize decisive checks,' in text):
                 return 'time-shared-early'
             if text.startswith(('Rework window closed. A:',
                     'Time budget risk. A: conclude from originals; exact deliver or reject all with finish.')):
@@ -609,7 +615,9 @@ def _publish_metadata(path, value):
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         with os.fdopen(fd, 'w') as stream:
             json.dump(value, stream, separators=(',', ':'))
-            stream.flush(); os.fsync(stream.fileno())
+            # Ephemeral same-host IPC relies on atomic os.replace in the page cache;
+            # physical disk fsync must not block hook callbacks under concurrent host I/O.
+            stream.flush()
         os.replace(temporary, path)
     finally:
         try: temporary.unlink()
@@ -747,7 +755,7 @@ def update_delivery(path, nonce, sequence, *, fault=None):
         os.close(lock)
 
 
-def deliver_metadata(path, nonce, event, *, timeout=5):
+def deliver_metadata(path, nonce, event, *, timeout=METADATA_HOOK_TIMEOUT_SECONDS):
     """Native->parent two-phase receipt. NEVER wait while holding the lock.
 
     The source supplies a compact observation, not authorization. Acceptance and
@@ -809,7 +817,7 @@ def definition(work, attempt, *, python=None):
         'if [ ! -f "$scid_budget_receipt" ] || [ -L "$scid_budget_receipt" ]; then scid_budget_consumed=0; fi; '
         'done; if [ "$scid_budget_consumed" = 1 ]; then exit 0; fi; fi; fi; exec ' + command)
     def handler(argv, *, additional_context=False):
-        hook = dict(type='command', command=argv, timeout=5, **{'async': False})
+        hook = dict(type='command', command=argv, timeout=METADATA_HOOK_TIMEOUT_SECONDS, **{'async': False})
         # Metadata-only events cannot emit context; Codex warns even for zero.
         if additional_context:
             hook['additionalContextLimit'] = 0

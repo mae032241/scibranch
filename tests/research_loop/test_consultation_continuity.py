@@ -301,7 +301,7 @@ def test_resume_request_is_not_reported_as_observed_continuity(resumed,verified,
     assert planned['mode']=='resume_requested'
 
 
-def _failed_optional_advice(tmp_path,role,*,unknown_cost=False,diagnostic_state=None):
+def _failed_optional_advice(tmp_path,role,*,unknown_cost=False,diagnostic_state=None,missing_report=False):
     from unittest.mock import patch
     from scidiscovery.research_loop import accepted_budget,budget,controller
     from test_history_handoff import finish
@@ -327,6 +327,8 @@ def _failed_optional_advice(tmp_path,role,*,unknown_cost=False,diagnostic_state=
     accepted_budget.accept_native(root,2,record,intent)
     outcome=dict(native_started=True,terminal_observed=False,returncode=1,
         cleanup='observed_group_cleaned',stop_reason='native_failure_event')
+    if missing_report:
+        outcome.update(terminal_observed=True,returncode=0,output_status='missing',stop_reason=None)
     if diagnostic_state is not None:
         outcome['technical_diagnostic']=dict(phase='turn_completion',code='native_execution_stopped',
             original_call_state=diagnostic_state,thread_bound=True,turn_bound=True)
@@ -354,10 +356,11 @@ def _optional_close_facts(root,record):
 
 @pytest.mark.parametrize('role',['H','A','E'])
 @pytest.mark.parametrize('crash_before_route_cache',[False,True])
+@pytest.mark.parametrize('missing_report',[False,True])
 def test_unavailable_optional_advice_returns_w_across_gap_and_cold_retry(
-        tmp_path,monkeypatch,role,crash_before_route_cache):
+        tmp_path,monkeypatch,role,crash_before_route_cache,missing_report):
     from scidiscovery.research_loop import accepted_budget,controller
-    root,settings,job,record,worker=_failed_optional_advice(tmp_path,role)
+    root,settings,job,record,worker=_failed_optional_advice(tmp_path,role,missing_report=missing_report)
     before=accepted_budget.read(root)
     frozen={path:path.read_bytes() for path in (record/'native-intent.json',record/'native-outcome.json',
         root/'native-evidence/001/result-identity.json',root/'native-evidence/001/result.json')}
@@ -386,6 +389,11 @@ def test_unavailable_optional_advice_returns_w_across_gap_and_cold_retry(
     for field in ('usage','role_usage','prepared_count','dispatch_count','continuation_count','prefix','search'):
         assert closed[field]==before[field]
     assert receipt['counters']==decision['counters']
+    if missing_report:
+        assert receipt['failed_outcome']==dict(native_started=True,terminal_observed=True,
+            cleanup='observed_group_cleaned',stop_reason=None,returncode=0,output_status='missing')
+    else:
+        assert set(receipt['failed_outcome'])=={'native_started','terminal_observed','cleanup','stop_reason'}
     calls=[]
     def hold(root,step,**kwargs):
         calls.append(step)
@@ -478,10 +486,13 @@ def test_exhausted_advice_with_live_bridge_group_cannot_close_or_dispatch_w(tmp_
 
 @pytest.mark.parametrize('role',['H','A','E'])
 @pytest.mark.parametrize('diagnostic_state',[None,'terminal'])
-def test_exhausted_advice_routes_to_w_in_same_controller_run(tmp_path,monkeypatch,role,diagnostic_state):
+@pytest.mark.parametrize('missing_report',[False,True])
+def test_exhausted_advice_routes_to_w_in_same_controller_run(
+        tmp_path,monkeypatch,role,diagnostic_state,missing_report):
     """Real accepted routing uses provider stubs and explicit owner facts."""
     from scidiscovery.research_loop import accepted_budget,controller
-    root,settings,job,record,worker=_failed_optional_advice(tmp_path,role,diagnostic_state=diagnostic_state)
+    root,settings,job,record,worker=_failed_optional_advice(tmp_path,role,
+        diagnostic_state=diagnostic_state,missing_report=missing_report)
     before=accepted_budget.read(root)
     originals={path:path.read_bytes() for path in (record/'native-intent.json',record/'native-outcome.json',
         root/'native-evidence/001/result-identity.json',root/'native-evidence/001/result.json')}
@@ -489,10 +500,33 @@ def test_exhausted_advice_routes_to_w_in_same_controller_run(tmp_path,monkeypatc
         pending_step=2,pending_role=role,repair_scope='worker_attempt',supported_actions=[])
     def owner(root,job,record,outcome):
         return stopped,_optional_close_facts(root,record)['source_facts']
+    native_call=controller._native_call
+    if missing_report:
+        source_outcome=c.native_outcome(record)
+        inventory=c.CurrentInventory(root,job,record,0,[],{},native_outcome=source_outcome,
+            policy=dict(settings,resume_policy=dict(settings.get('resume_policy') or {},output_repair=True)))
+        decisions=[]
+        decision=dict(action='stop',reason=stopped['reason'],source_record=str(record))
+        def exhausted(*args,inventory,**kwargs):
+            assert inventory.native_outcome==source_outcome
+            assert native.native_recovery.completed_report_missing(inventory.native_outcome)
+            assert inventory.policy['resume_policy']['output_repair'] is True
+            decisions.append(inventory)
+            return decision
+        monkeypatch.setattr(c,'accept_current_inventory',lambda *_:inventory)
+        monkeypatch.setattr(native.runtime,'node_state',lambda *_:'terminal')
+        monkeypatch.setattr(continuation,'automatic_decision',exhausted)
+        def no_repair(*args,**kwargs):
+            pytest.fail('Exhausted optional advice must return to W before output repair')
+        monkeypatch.setattr(continuation,'seal_or_repair',no_repair)
+        monkeypatch.setattr(controller,'_recovery_state',lambda *args:
+            (record/'automatic-recovery.json',dict(_optional_close_facts(root,record)['source_facts']['schedule'])))
     calls=[]
     def provider(root,step,**kwargs):
         calls.append(step)
-        if step==2:raise controller._AutomaticRecoveryUnavailable('automatic_recovery_attempt_limit')
+        if step==2:
+            if missing_report:return native_call(root,step)
+            raise controller._AutomaticRecoveryUnavailable('automatic_recovery_attempt_limit')
         assert step==3
         raise RuntimeError('Provider stub stops after W admission')
     monkeypatch.setattr(continuation,'technical_stop_facts',owner)
@@ -502,6 +536,10 @@ def test_exhausted_advice_routes_to_w_in_same_controller_run(tmp_path,monkeypatc
     assert c.read(root/'jobs/003.json')['role']=='W'
     assert (record/'consultation-unavailable.json').exists()
     assert not (record/'result-identity.json').exists()
+    if missing_report:
+        assert decisions==[inventory,inventory]
+        assert c.read(record/'automatic-recovery.json')['limitation']==stopped['reason']
+        assert c.read(record/'native-outcome.json')['terminal_observed'] is True
     after=accepted_budget.read(root)
     for field in ('usage','role_usage','dispatch_count','continuation_count','prefix','search'):
         assert after[field]==before[field]
@@ -941,6 +979,38 @@ def test_same_thread_historical_consultation_without_inline_advice_keeps_origina
         instruction_transport='prompt')
     assert f'Read the new advice in {original}.' in prompt
     assert 'Consultation advice:' not in prompt
+
+
+@pytest.mark.parametrize('role',['H','A','E'])
+@pytest.mark.parametrize('inline',[True,False],ids=['inline','path-only'])
+def test_same_session_extraction_return_reminds_w_to_verify_without_changing_static_prefix(role,inline):
+    original='inputs/parents/002/conclusion.json'
+    job=dict(role='W',step=3,handoff_protocol=c.HANDOFF_PROTOCOL,scientific_response_fields=[],
+        research_strategy_version=3,worker_continuation=dict(advice_step=2))
+    parent=dict(conclusion=original,role=role)
+    if inline:
+        parent.update(relation='consultation_advice',scientific_result='Extracted table values.')
+    task=dict(parents=[parent])
+    intent=dict(context_mode='same_session',worker_continuation=dict(version=1,requester_step=1,
+        advice_step=2,mode='resume_requested'))
+    prompt,instruction,_=native.render_scientific_request(job,task,intent,
+        backend_name='codex',instruction_transport='developer')
+    check='Verify key decision-relevant numbers, units, scope and boundary items against exact source originals'
+    recall='check recall for omissions after any lossy or single-pass scan (such as OCR)'
+    assert (check in prompt)==(role=='E')
+    assert (recall in prompt)==(role=='E')
+    assert check not in instruction and recall not in instruction
+    if role=='E':
+        fresh_prompt,fresh_instruction,_=native.render_scientific_request(job,task,
+            dict(context_mode='new_context',worker_continuation=dict(version=1,requester_step=1,
+                advice_step=2,mode='new_context')),
+            backend_name='codex',instruction_transport='developer')
+        assert fresh_instruction==instruction
+        assert check not in fresh_prompt
+        repair_prompt,_,_=native.render_scientific_request(job,task,
+            dict(intent,output_repair=dict(code='bad_json',diagnostic='fix')),
+            backend_name='codex',instruction_transport='developer')
+        assert check not in repair_prompt
 
 
 def _unsubmitted_consultation_outcome(session):

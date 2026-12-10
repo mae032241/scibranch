@@ -309,14 +309,16 @@ INSTALLED_OBSERVER = r'''#!/usr/bin/env python3
 import hashlib,json,os,pathlib,subprocess,sys,threading
 args=sys.argv[1:];agent=pathlib.Path(os.environ['PI_CODING_AGENT_DIR'])
 extensions=[pathlib.Path(args[i+1]) for i,arg in enumerate(args[:-1]) if arg=='--extension']
-assert len(extensions)==1
-extension=extensions[0];original=extension.read_bytes();info=extension.stat()
-assert info.st_nlink==1 and info.st_mode & 0o777==0o400
-for action in (lambda:extension.write_bytes(b'ILLEGAL'),lambda:extension.chmod(0o600)):
- try:action()
- except OSError:pass
- else:raise AssertionError('mutable controlled observer')
-assert extension.read_bytes()==original
+assert 1<=len(extensions)<=2
+for ext in extensions:
+ orig=ext.read_bytes();st=ext.stat()
+ assert st.st_nlink==1 and st.st_mode & 0o777==0o400
+ for action in (lambda e=ext:e.write_bytes(b'ILLEGAL'),lambda e=ext:e.chmod(0o600)):
+  try:action()
+  except OSError:pass
+  else:raise AssertionError('mutable controlled extension')
+ assert ext.read_bytes()==orig
+extension=extensions[0];original=extension.read_bytes()
 (agent/'observer-source.json').write_text(json.dumps(dict(path=str(extension),
  sha256=hashlib.sha256(original).hexdigest(),readonly_mount_verified=True)))
 manuals=[pathlib.Path(args[i+1]) for i,arg in enumerate(args[:-1]) if arg=='--skill']

@@ -494,11 +494,11 @@ def require_output_clarification(science,result):
 
 def authorize_exit(root,job,record,reason):
     """Freeze a host exception from original policy/receipts, never a Worker hint."""
-    from . import budget,continuation,experiments,native
+    from . import backends,budget,continuation,experiments,native
     paths=execution.records(root,job['step']);number=paths.index(record)
     value=dict(reason=reason,job_ref=c.record_ref(root/'jobs'/f'{job["step"]:03d}.json'),
         source_attempt=number,outcome_ref=c.record_ref(c.regular(record/'native-outcome.json')))
-    policy=configuration_updates.for_job(root, job).get('resume_policy')
+    policy=backends.role_settings(configuration_updates.for_job(root, job), job=job).get('resume_policy')
     intents=[c.read(path/'native-intent.json') for path in paths[:number+1]]
     repairs=sum(intent.get('continuation_kind','repair')=='repair' for intent in intents[1:])
     if (reason=='worker_resume_unsupported' and policy is None
@@ -544,12 +544,12 @@ def authorize_exit(root,job,record,reason):
 
 def validate_exit(root,job,record,value):
     """A hand-written stage-end reason is insufficient to bypass ordinary review."""
-    from . import budget
+    from . import backends,budget
     number=execution.records(root,job['step']).index(record)
     if (not isinstance(value,dict) or value.get('job_ref')!=c.record_ref(root/'jobs'/f'{job["step"]:03d}.json')
             or value.get('source_attempt')!=number or value.get('outcome_ref')!=c.record_ref(c.regular(record/'native-outcome.json'))):
         raise history.ObserverIntegrityError('Worker exit differs from original attempt')
-    policy=configuration_updates.for_job(root, job).get('resume_policy');kind=value.get('kind');reason=value['reason']
+    policy=backends.role_settings(configuration_updates.for_job(root, job), job=job).get('resume_policy');kind=value.get('kind');reason=value['reason']
     if kind=='resume_policy':
         unsupported=reason=='worker_resume_unsupported' and policy is None
         output_only=reason=='worker_resume_output_only' and policy is not None and policy.get('output_only') is True

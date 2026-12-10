@@ -20,8 +20,8 @@ class ExecutionWaiting(Exception):
 
 def capability(root,job):
     """Describe frozen wake permission without claiming a usable native session."""
-    from . import continuation
-    limits=c.settings(Path(root),job).get('resume_policy')
+    from . import backends, continuation
+    limits=backends.role_settings(c.settings(Path(root),job),job=job).get('resume_policy')
     allowed=continuation.wake_allowed(limits)
     return dict(wake_authorized=allowed,
         unavailable_reason=None if allowed else ('worker_resume_unsupported' if limits is None else 'worker_execution_wake_unauthorized'),
@@ -121,8 +121,9 @@ def handoff(config,result,command,call_id=None):
         root=experiment_client.root_for_configuration(config,allow_standalone=True)
         wake=False
         if root is not None and external is not None:
+            from . import backends
             step=original['scope']['step'];job=c.read(c.regular(root/'jobs'/f'{step:03d}.json'))
-            limits=c.settings(root,job).get('resume_policy')
+            limits=backends.role_settings(c.settings(root,job),job=job).get('resume_policy')
             current=execution.record(root,step)
             intent=c.read(c.regular(current/'native-intent.json'))
             if (job['role']=='W' and continuation.wake_allowed(limits)
@@ -207,7 +208,7 @@ def before_seal(root,job,record,*,inventory):
     raw=record/'science-output.json'
     if outcome.get('output_status')=='missing' or not raw.is_file() or raw.is_symlink():return
     if (type(outcome.get('returncode')) is not int or outcome.get('returncode')!=0 or outcome.get('stop_reason')
-            or outcome.get('usage',{}).get('unknown_steps') and not budget.native_completion_known(outcome, configuration_updates.for_job(root, job))
+            or outcome.get('usage',{}).get('unknown_steps') and not budget.native_completion_known(outcome, configuration_updates.for_job(root, job), job=job)
             or outcome.get('raw_ref')!=c.file_ref(c.regular(record/'science-output.json'))):return
     # The owner already accepted this ending against the exact stopped native
     # originals. Its observation cutoff stays frozen across seal reentry; a

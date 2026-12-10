@@ -303,3 +303,115 @@ def test_oversized_work_is_rejected_before_any_child_starts(resources):
         harness.run([task("fits"), task("oversized", **resources)], host_cpus=8, host_memory_mb=8192)
 
     assert harness.processes == []
+
+
+@pytest.mark.parametrize("work_memory_mb", [None, True, 0, -1, float("inf"), float("nan"), "16384"])
+def test_invalid_work_memory_cap_is_rejected_before_any_child_starts(work_memory_mb):
+    harness = Harness()
+
+    with pytest.raises(ValueError, match="work pool memory_mb"):
+        harness.run([task("fits")], work_memory_mb=work_memory_mb)
+
+    assert harness.processes == []
+
+
+def test_custom_work_memory_cap_controls_individual_and_combined_admission():
+    oversized = task("large", memory_mb=14336)
+    with pytest.raises(ValueError, match="Work resources exceed"):
+        Harness().run([oversized], host_memory_mb=32768)
+    assert Harness().run([oversized], host_memory_mb=32768, work_memory_mb=16384) == 0
+
+    tasks = [task(str(index), memory_mb=8192) for index in range(3)]
+    for cap, expected in [(12288, 1), (16384, 2)]:
+        harness = Harness()
+        assert harness.run(tasks, host_memory_mb=32768, work_memory_mb=cap) == 0
+        peak = max(1 + sum(phase == "work" for _, phase in active)
+                   for _, started_phase, active in harness.active_at_start
+                   if started_phase == "work")
+        assert peak == expected
+
+
+def load_runner():
+    path = _MODULE_PATH.with_name("run_holdout_pool.py")
+    spec = importlib.util.spec_from_file_location("_holdout_runner_under_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("work_memory_mb", [12288, 16384])
+def test_freeze_scheduler_records_selected_work_memory_cap(tmp_path, work_memory_mb):
+    runner = load_runner()
+    plan = {"waves": [{"tasks": [{"task": "case", "defer_verification": True}]}],
+            "scheduler": {"path": "driver", "sha256": "original"}}
+
+    if work_memory_mb == 12288:
+        runner.freeze_scheduler(tmp_path, plan)
+    else:
+        runner.freeze_scheduler(tmp_path, plan, work_memory_mb=work_memory_mb)
+
+    assert plan["admission"] == _POOL.admission_config(work_memory_mb=work_memory_mb)
+    assert plan["single_case_driver"] == {"path": "driver", "sha256": "original"}
+    assert plan["pool_module"] == runner.binding(tmp_path / "holdout_pool.py")
+    assert plan["scheduler"] == runner.binding(tmp_path / "run_holdout_pool.py")
+
+
+def test_freeze_scheduler_rejects_invalid_cap_before_mutation(tmp_path):
+    runner = load_runner()
+    plan = {"waves": [{"tasks": []}], "scheduler": {"path": "driver"}}
+    original = copy.deepcopy(plan)
+
+    with pytest.raises(ValueError, match="work pool memory_mb"):
+        runner.freeze_scheduler(tmp_path, plan, work_memory_mb=0)
+
+    assert plan == original
+    assert not (tmp_path / "holdout_pool.py").exists()
+
+
+@pytest.mark.parametrize("check_only", [True, False])
+def test_runner_uses_frozen_cap_for_check_and_execution(tmp_path, monkeypatch, check_only):
+    import json
+    from types import SimpleNamespace
+
+    runner = load_runner()
+    plan = {"admission": _POOL.admission_config(work_memory_mb=16384),
+            "pool_module": {"path": "pool"}, "single_case_driver": {"path": "driver"},
+            "runtime": {"pythonpath": []}}
+    (tmp_path / "schedule.json").write_text(json.dumps(plan))
+    tasks = [task("large", memory_mb=14336)]
+    calls = []
+    driver = SimpleNamespace(
+        run_command=lambda *args: ["ignored"], require_idle=lambda tasks: None,
+        digest=lambda path: "digest",
+    )
+
+    def execute(items, **kwargs):
+        calls.append((items, kwargs["work_memory_mb"]))
+        return 0
+
+    pool = SimpleNamespace(admission_config=_POOL.admission_config,
+                           validate_resources=_POOL.validate_resources,
+                           score_may_overlap=_POOL.score_may_overlap, run_pool=execute)
+    monkeypatch.setattr(runner, "ROOT", tmp_path)
+    monkeypatch.setattr(runner, "load_module", lambda entry, name: pool if name == "holdout_pool" else driver)
+    monkeypatch.setattr(runner, "resource_tasks", lambda *args: (tasks, 16, 32768))
+    monkeypatch.setattr(runner.subprocess, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(sys, "argv", ["run_holdout_pool.py", *(["--check"] if check_only else [])])
+
+    assert runner.main() == 0
+    assert calls == ([] if check_only else [(tasks, 16384)])
+
+
+def test_runner_rejects_inconsistent_frozen_admission_before_resource_checks(tmp_path, monkeypatch):
+    import json
+
+    runner = load_runner()
+    admission = _POOL.admission_config(work_memory_mb=16384)
+    admission["work_slots"] = 4
+    (tmp_path / "schedule.json").write_text(json.dumps({"admission": admission, "pool_module": {}}))
+    monkeypatch.setattr(runner, "ROOT", tmp_path)
+    monkeypatch.setattr(runner, "load_module", lambda *args: _POOL)
+    monkeypatch.setattr(sys, "argv", ["run_holdout_pool.py", "--check"])
+
+    with pytest.raises(ValueError, match="Frozen admission limits differ"):
+        runner.main()

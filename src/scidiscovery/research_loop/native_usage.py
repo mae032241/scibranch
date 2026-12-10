@@ -27,7 +27,7 @@ TRANSPORT_PHASES = frozenset({'launch_or_declaration', 'initialization_submit',
 TRANSPORT_CODES = frozenset({'terminal_status_unavailable', 'final_unavailable',
     'assistant_text_unavailable', 'turn_identity_changed', 'thread_identity_changed',
     'launch_binding_mismatch', 'rpc_response_unavailable', 'metadata_scalar_invalid',
-    'native_io_error', 'native_projection_invalid', 'native_terminal_unreported',
+    'native_io_error', 'native_projection_invalid', 'native_terminal_unreported', 'native_turn_stalled',
     'native_metadata_unavailable', 'native_metadata_unsupported', 'native_execution_stopped',
     'assistant_item_incomplete', 'opaque_string_framing_invalid', 'opaque_string_framing_incomplete',
     'opaque_string_control_invalid', 'opaque_container_framing_incomplete', 'assistant_string_invalid',
@@ -382,7 +382,7 @@ class SessionUsage(BasicObservation):
                 started = value.get('pending_started_at')
                 if type(started) not in (int, float) or not 0 < started <= time.monotonic():
                     raise ValueError('Native metadata delivery clock changed')
-                if time.monotonic() - started >= 5:
+                if time.monotonic() - started >= budget_notice.METADATA_HOOK_TIMEOUT_SECONDS:
                     self.delivery_fault = 'native_metadata_delivery_timeout'
                     self.window_fault = self.window_fault or 'context_observation_unavailable'
             if thread is not None:

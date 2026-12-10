@@ -396,18 +396,22 @@ def test_terminal_requires_genuine_completed_turn_and_public_final(tmp_path):
     assert events[-1]==dict(type='turn.completed',native_terminal=True)
 
 
-@pytest.mark.parametrize('status,category,action',[
-    ('failed','unknown','retry'),('interrupted','incomplete','continue')])
-@pytest.mark.parametrize('quota',[False,True])
+@pytest.mark.parametrize('status,category,action,quota,final_text',[
+    ('failed','unknown','retry',False,None),('failed','unknown','retry',True,None),
+    ('interrupted','incomplete','continue',False,None),('interrupted','incomplete','continue',True,None),
+    ('completed','incomplete','continue',False,None),('completed','incomplete','continue',False,'')])
 def test_native_terminal_status_uses_its_finite_recovery_allowance(
-        tmp_path,monkeypatch,status,category,action,quota):
+        tmp_path,monkeypatch,status,category,action,quota,final_text):
     """The real shim projects a typed terminal before the ordinary arbiter."""
     d=declaration(tmp_path);output=io.StringIO()
     terminal=dict(id='turn-one',status=status,
         error=dict(codexErrorInfo='usageLimitExceeded' if quota else None,
             message='SECRET_NATIVE_BODY',additionalDetails='SECRET_DETAIL'))
-    rows=[dict(id=1,result={}),started(d),dict(id=3,result=dict(turn=dict(id='turn-one'))),
-        dict(method='turn/completed',params=dict(threadId='thread-one',turn=terminal))]
+    rows=[dict(id=1,result={}),started(d),dict(id=3,result=dict(turn=dict(id='turn-one')))]
+    if final_text is not None:
+        rows.append(dict(method='item/completed',params=dict(threadId='thread-one',turnId='turn-one',
+            item=dict(type='agentMessage',id='msg-one',text=final_text,phase='final_answer'))))
+    rows.append(dict(method='turn/completed',params=dict(threadId='thread-one',turn=terminal)))
     class Process:
         def __init__(self):
             self.stdin=io.BytesIO()
@@ -421,8 +425,9 @@ def test_native_terminal_status_uses_its_finite_recovery_allowance(
     monkeypatch.setattr(rpc.subprocess,'Popen',launch)
     assert rpc.run([],'Private prompt',output=output)==1
     events=[json.loads(line) for line in output.getvalue().splitlines()]
-    assert events[-2]['type']=='turn.'+status
+    assert events[-2]['type']=='turn.'+('incomplete' if status=='completed' else status)
     failure=backends.Codex.event(None,events[-2])['failure']
+    if status=='completed':assert events[-2]['error']['code']=='final_unavailable'
     diagnostic=backends.Codex.event(None,events[-1])['transport_diagnostic']
     assert diagnostic['original_call_state']=='terminal'
     assert diagnostic['code']=='native_execution_stopped'
@@ -571,8 +576,6 @@ def test_fixed_projection_failures_reach_transport_with_safe_reason(tmp_path,mon
 
 @pytest.mark.parametrize('wire,code,phase',[
     (b'{"method":"error","params":null}\n','notification_metadata_invalid','native_notification'),
-    (b'{"method":"turn/completed","params":{"threadId":"thread-one","turn":{"id":"turn-one",'
-        b'"status":"completed"}}}\n','final_unavailable','turn_completion'),
     (b'{"method":"error","params":{"threadId":{}}}\n','metadata_scalar_invalid','event_projection'),
     (b'{"id":1,"result":{},"result":{}}\n','metadata_key_invalid','event_projection'),
     (b'{"id":1,"result":{bad:1}}\n','metadata_object_invalid','event_projection'),
@@ -1278,6 +1281,25 @@ def test_wire_compaction_without_id_and_with_tracked_id_remains_authoritative(tm
     transport.close()
 
 
+def test_completed_wire_compaction_releases_active_item_and_reenables_stall(tmp_path):
+    transport,_,events,sent=ready(tmp_path)
+    def compact(method):
+        row=dict(method=method,params=dict(threadId=transport.thread,turnId=transport.turn,
+            item=dict(type='contextCompaction',id='compact-one')))
+        for selected in rpc.native_lines(io.BytesIO((json.dumps(row)+'\n').encode())):
+            transport.receive(selected,'Private prompt')
+    compact('item/started')
+    assert transport.active_compactions=={'compact-one'} and not transport.active_other_items and transport.has_open_tool()
+    assert transport.check_stall(transport.last_progress_at+100,stall_seconds=.15,grace_seconds=.15)=='continue'
+    assert not any(request['method']=='turn/interrupt' for request in sent)
+    compact('item/completed')
+    assert events[-1]==dict(type='context.compacted')
+    assert transport.active_compactions==set() and not transport.has_open_tool()
+    assert not transport.progress_limited
+    assert transport.check_stall(transport.last_progress_at+.16,stall_seconds=.15,grace_seconds=.15)=='interrupt_sent'
+    assert sent[-1]['method']=='turn/interrupt'
+
+
 @pytest.mark.parametrize('field,value,error',[
     ('threadId','foreign-thread','thread changed'),
     ('turnId','foreign-turn','turn changed'),
@@ -1404,3 +1426,737 @@ def test_optional_compact_progress_loss_preserves_following_terminal(row):
     assert events[0]==dict(type='native.progress_limited')
     assert backends.Codex.event(None,events[0])==dict(progress_limited=True)
     assert backends.Codex.event(None,events[1])['completed'] is True
+
+
+@pytest.mark.parametrize('mode', ['interrupted', 'unresponsive', 'mcpToolCall',
+    'commandExecution', 'progressDropped', 'approval'])
+def test_stall_interrupt_and_uncertain_progress_fail_closed(tmp_path, monkeypatch, mode):
+    """A local stdio peer exercises the real reader, timeout and child cleanup."""
+    import sys
+    d=declaration(tmp_path)
+    log=tmp_path/'requests.jsonl'
+    script='''import json,sys,time
+mode,log,thread_response=json.loads(sys.argv[1])
+def emit(value):print(json.dumps(value),flush=True)
+def receive():
+    value=json.loads(sys.stdin.readline())
+    with open(log,'a') as stream:stream.write(json.dumps(value)+'\\n')
+    return value
+assert receive()['method']=='initialize'
+emit(dict(id=1,result={}))
+assert receive()['method']=='initialized'
+assert receive()['method']=='thread/start'
+emit(thread_response)
+assert receive()['method']=='turn/start'
+emit(dict(id=3,result=dict(turn=dict(id='turn-one'))))
+params=dict(threadId='thread-one',turnId='turn-one')
+if mode in ('interrupted','unresponsive'):
+    request=receive()
+    assert request==dict(id='interrupt-stall',method='turn/interrupt',params=params)
+    if mode=='unresponsive':time.sleep(30)
+    else:
+        emit(dict(id='interrupt-stall',result={}))
+        emit(dict(method='turn/completed',params=dict(threadId='thread-one',
+            turn=dict(id='turn-one',status='interrupted'))))
+else:
+    if mode in ('mcpToolCall','commandExecution'):
+        emit(dict(method='item/started',params=dict(params,
+            item=dict(id='tool-one',type=mode,status='inProgress',arguments='PRIVATE_TOOL_BODY'))))
+    elif mode=='progressDropped':
+        emit(dict(method='item/started',params=dict(params,item=dict(id={},type='mcpToolCall'))))
+    else:
+        emit(dict(id=99,method='item/tool/requestUserInput',params=dict(params,
+            questions=[dict(question='PRIVATE_APPROVAL_BODY')])) )
+    time.sleep(.45)
+    if mode in ('mcpToolCall','commandExecution'):
+        emit(dict(method='item/completed',params=dict(params,item=dict(id='tool-one',type=mode,status='completed'))))
+    emit(dict(method='item/completed',params=dict(params,
+        item=dict(id='final-one',type='agentMessage',phase='final_answer',text='{}'))))
+    emit(dict(method='turn/completed',params=dict(threadId='thread-one',
+        turn=dict(id='turn-one',status='completed'))))
+'''
+    d['command']=[sys.executable,'-u','-c',script,json.dumps([mode,str(log),started(d)])]
+    monkeypatch.setattr(rpc,'invocation',lambda _:d)
+    popen=rpc.subprocess.Popen
+    children=[]
+    def launch(*args,**kwargs):
+        child=popen(*args,**kwargs);children.append(child);return child
+    monkeypatch.setattr(rpc.subprocess,'Popen',launch)
+    output=io.StringIO()
+    before=time.monotonic()
+    result=rpc.run([], 'Private prompt', output=output,stall_seconds=.15,stall_grace_seconds=.15)
+    assert time.monotonic()-before<5
+    assert len(children)==1 and children[0].poll() is not None
+    requests=[json.loads(line) for line in log.read_text().splitlines()]
+    events=[json.loads(line) for line in output.getvalue().splitlines()]
+    stalled=mode in ('interrupted','unresponsive')
+    assert result==(1 if stalled else 0)
+    assert [request['method'] for request in requests].count('turn/interrupt')==int(stalled)
+    if stalled:
+        assert events[-1]['error']['code']=='native_turn_stalled'
+        assert events[-2]['type']=='transport.diagnostic'
+        diagnostic=events[-2]['diagnostic']
+        assert diagnostic['code']=='native_turn_stalled'
+        assert diagnostic['phase']==('event_stream' if mode=='unresponsive' else 'turn_completion')
+        assert diagnostic['original_call_state']==('unknown' if mode=='unresponsive' else 'terminal')
+        assert native_usage.transport_diagnostic(diagnostic)['code']=='native_turn_stalled'
+        if mode=='interrupted':
+            failures=[i for i,event in enumerate(events)
+                if event['type'] in {'error','turn.failed','turn.interrupted'}]
+            assert failures==[len(events)-1]
+            assert events[failures[0]-1]['type']=='transport.diagnostic'
+            assert events[failures[0]]['type']=='turn.interrupted'
+            assert events[failures[0]]['error']['code']=='native_turn_stalled'
+        assert not d['pending'].exists()
+    else:
+        assert events[-1]['type']=='turn.completed' and d['pending'].read_text()=='{}'
+    assert 'PRIVATE_' not in output.getvalue()
+
+
+@pytest.mark.parametrize('phase',['notification','terminal'])
+def test_poisoned_payload_projects_only_allowlisted_failure_code(tmp_path,phase):
+    transport,d,events,_=ready(tmp_path)
+    detail="Invalid 'input[104].arguments': string too long. PRIVATE_PAYLOAD"
+    error=dict(message=json.dumps(dict(status=400,error=dict(type='invalid_request_error',message=detail))))
+    message=(dict(method='error',params=dict(threadId=transport.thread,turnId=transport.turn,error=error))
+        if phase=='notification' else dict(method='turn/completed',params=dict(threadId=transport.thread,
+            turn=dict(id=transport.turn,status='failed',error=error))))
+    for selected in rpc.native_lines(io.BytesIO((json.dumps(message)+'\n').encode())):
+        transport.receive(selected,'Private prompt')
+    assert events[-1]['error']['code']=='native_session_payload_invalid'
+    failure=backends.Codex.event(None,events[-1])['failure']
+    assert failure['category']=='permanent' and failure['codes']==['native_session_payload_invalid']
+    assert detail not in json.dumps(events) and 'PRIVATE_PAYLOAD' not in json.dumps(events)
+    assert not d['pending'].exists()
+
+
+@pytest.mark.parametrize('method',['item/commandExecution/requestApproval',
+    'item/fileChange/requestApproval','item/tool/requestUserInput'])
+@pytest.mark.parametrize('id_first',[True,False])
+@pytest.mark.parametrize('request_id',[2,'approval-one','approval:7',-5])
+def test_server_requests_keep_only_bounded_control_metadata(tmp_path,method,id_first,request_id):
+    transport,_,events,_=ready(tmp_path)
+    fields=(dict(id=request_id,method=method) if id_first else dict(method=method,id=request_id))
+    message=dict(fields,params=dict(body='PRIVATE_APPROVAL_BODY'))
+    wire=(json.dumps(message)+'\n').encode()
+    assert rpc.selected_line(wire)
+    selected=list(rpc.native_lines(io.BytesIO(wire)))
+    assert selected==[dict(method='scidiscovery/approvalRequest',params=dict(requestId=request_id))]
+    transport.receive(selected[0],'Private prompt')
+    assert transport.waiting_for_approval
+    assert transport.pending_approvals=={('int' if type(request_id) is int else 'str',request_id)}
+    assert transport.check_stall(time.monotonic()+100,stall_seconds=.15,grace_seconds=.15)=='continue'
+    assert 'PRIVATE_APPROVAL_BODY' not in json.dumps(events)
+    assert not rpc.selected_line((json.dumps(dict(fields,params=dict(body='X'*rpc.MAX_EVENT)))+'\n').encode())
+
+
+@pytest.mark.parametrize('id_first',[True,False])
+@pytest.mark.parametrize('request_id',[2,'approval-one'])
+def test_oversized_approval_request_stays_opaque_and_suppresses_stall(tmp_path,monkeypatch,id_first,request_id):
+    transport,_,events,sent=ready(tmp_path)
+    method='item/fileChange/requestApproval'
+    fields=(dict(id=request_id,method=method) if id_first else dict(method=method,id=request_id))
+    wire=(json.dumps(dict(fields,params=dict(body='X'*70000)))+'\n').encode()
+    assert len(wire)>rpc.MAX_EVENT
+    def forbidden(*args,**kwargs):pytest.fail('Opaque approval body was decoded')
+    messages=rpc.native_lines(io.BytesIO(wire+b'{"id":"interrupt-stall","result":{}}\n'))
+    with monkeypatch.context() as opaque:
+        opaque.setattr(rpc,'metadata_json',forbidden)
+        opaque.setattr(rpc.json,'loads',forbidden)
+        selected=[next(messages)]
+    selected.extend(messages)
+    assert selected==[dict(method='scidiscovery/approvalRequest',params=dict(requestId=request_id)),
+        dict(id='interrupt-stall',result={})]
+    for message in selected:transport.receive(message,'Private prompt')
+    assert transport.waiting_for_approval
+    assert transport.check_stall(transport.last_progress_at+100,stall_seconds=.15,grace_seconds=.15)=='continue'
+    assert not any(request['method']=='turn/interrupt' for request in sent)
+    assert not any(event['type']=='native.progress' for event in events)
+
+
+@pytest.mark.parametrize('item_type',['fileChange','webSearch'])
+def test_active_unsupported_item_suppresses_stall_without_public_progress(tmp_path,item_type):
+    transport,declaration,events,sent=ready(tmp_path)
+    def item(method):
+        row=dict(method=method,params=dict(threadId=transport.thread,turnId=transport.turn,
+            item=dict(id='other-one',type=item_type,body='PRIVATE_TOOL_BODY'*10000)))
+        for selected in rpc.native_lines(io.BytesIO((json.dumps(row)+'\n').encode())):
+            transport.receive(selected,'Private prompt')
+    item('item/started')
+    assert transport.active_other_items=={'other-one'} and transport.has_open_tool()
+    assert transport.check_stall(transport.last_progress_at+100,stall_seconds=.15,grace_seconds=.15)=='continue'
+    assert not any(request['method']=='turn/interrupt' for request in sent)
+    item('item/completed')
+    assert transport.active_other_items==set() and not transport.has_open_tool()
+    assert not any(event['type']=='native.progress' for event in events)
+    assert 'PRIVATE_TOOL_BODY' not in json.dumps(events)
+    transport.receive(dict(method='item/completed',params=dict(threadId=transport.thread,turnId=transport.turn,
+        item=dict(type='agentMessage',text='Exact final',phase='final_answer'))),'Private prompt')
+    transport.receive(dict(method='turn/completed',params=dict(threadId=transport.thread,
+        turn=dict(id=transport.turn,status='completed'))),'Private prompt')
+    assert transport.completed and declaration['pending'].read_bytes()==b'Exact final'
+
+
+@pytest.mark.parametrize('progress_kind',['item_started','item_completed','delta','other_started',
+    'other_completed','assistant_completed','compaction','token_usage','turn_started','turn_accepted','steer_accepted',
+    'resolved_mismatch','resolved_missing','resolved_invalid'])
+def test_id_tracked_approval_survives_unrelated_progress_and_resolution(tmp_path,progress_kind):
+    transport,_,_,sent=ready(tmp_path)
+    params=dict(threadId=transport.thread,turnId=transport.turn)
+    item_type='fileChange' if progress_kind.startswith('other_') else 'reasoning'
+    item=dict(id='progress-one',type=item_type)
+    if progress_kind in {'item_completed','other_completed','delta'}:
+        transport.receive(dict(method='item/started',params=dict(params,item=item)),'Private prompt')
+    if progress_kind=='steer_accepted':
+        request=dict(input_id='a'*32,payload='Continue.',
+            payload_sha256=hashlib.sha256(b'Continue.').hexdigest(),
+            binding=dict(channel_id='b'*32,thread=transport.thread,turn=transport.turn))
+        transport.queue_input(request)
+        acknowledgement=dict(id=sent[-1]['id'],result=dict(turnId=transport.turn))
+    elif progress_kind=='turn_accepted':
+        transport.stage=3
+        acknowledgement=dict(id=3,result=dict(turn=dict(id=transport.turn,items=[],status='inProgress')))
+    transport.receive(dict(id='approval-1',method='item/fileChange/requestApproval',params={}), 'Private prompt')
+    assert transport.waiting_for_approval
+    assert transport.check_stall(transport.last_progress_at+100,stall_seconds=.15,grace_seconds=.15)=='continue'
+    transport.receive(dict(method='item/started',params=dict(params,threadId='foreign-thread',item=item)),
+        'Private prompt')
+    assert transport.waiting_for_approval
+    if progress_kind.endswith('_accepted'):
+        message=acknowledgement
+    elif progress_kind=='turn_started':
+        message=dict(method='turn/started',params=dict(threadId=transport.thread,
+            turn=dict(id=transport.turn,items=[],status='inProgress')))
+    elif progress_kind=='token_usage':
+        message=dict(method='thread/tokenUsage/updated',params=dict(params,
+            tokenUsage=dict(last=dict(totalTokens=42),modelContextWindow=100)))
+    elif progress_kind.startswith('resolved_'):
+        resolved=dict(threadId=transport.thread)
+        if progress_kind=='resolved_mismatch':resolved['requestId']='different-approval'
+        elif progress_kind=='resolved_invalid':resolved['requestId']=True
+        message=dict(method='serverRequest/resolved',params=resolved)
+    elif progress_kind in {'assistant_completed','compaction'}:
+        message=dict(method='item/completed',params=dict(params,item=dict(id='public-one',
+            type='agentMessage' if progress_kind=='assistant_completed' else 'contextCompaction',
+            text='Continuing.',phase='commentary')))
+    elif progress_kind=='delta':
+        message=dict(method='item/reasoning/textDelta',params=dict(params,itemId=item['id']))
+    else:
+        method='item/started' if progress_kind.endswith('_started') else 'item/completed'
+        message=dict(method=method,params=dict(params,item=item))
+    transport.receive(message,'Private prompt')
+    assert transport.waiting_for_approval
+    assert transport.pending_approvals=={('str','approval-1')}
+    if progress_kind=='other_started':
+        transport.receive(dict(method='item/completed',params=dict(params,item=item)),'Private prompt')
+    assert not transport.has_open_tool()
+    assert transport.check_stall(transport.last_progress_at+100,stall_seconds=.15,grace_seconds=.15)=='continue'
+    assert not any(request['method']=='turn/interrupt' for request in sent)
+    transport.close()
+
+
+@pytest.mark.parametrize('first_id',['approval-1','2'])
+def test_concurrent_approvals_wait_for_each_matching_resolution(tmp_path,monkeypatch,first_id):
+    transport,_,_,sent=ready(tmp_path)
+    before=transport.last_progress_at
+    for request_id in (first_id,2):
+        row=dict(id=request_id,method='item/fileChange/requestApproval',params=dict(body='PRIVATE_APPROVAL_BODY'))
+        for selected in rpc.native_lines(io.BytesIO((json.dumps(row)+'\n').encode())):
+            transport.receive(selected,'Private prompt')
+    assert transport.pending_approvals=={('str',first_id),('int',2)}
+    now=before+100
+    monkeypatch.setattr(rpc.time,'monotonic',lambda:now)
+    def resolve(request_id):
+        row=dict(method='serverRequest/resolved',params=dict(requestId=request_id))
+        for selected in rpc.native_lines(io.BytesIO((json.dumps(row)+'\n').encode())):
+            transport.receive(selected,'Private prompt')
+    resolve(first_id)
+    assert transport.waiting_for_approval and transport.pending_approvals=={('int',2)}
+    assert transport.last_progress_at==now
+    assert transport.check_stall(now+100,stall_seconds=.15,grace_seconds=.15)=='continue'
+    assert not any(request['method']=='turn/interrupt' for request in sent)
+    now+=101
+    resolve(2)
+    assert not transport.waiting_for_approval and transport.pending_approvals==set()
+    assert transport.last_progress_at==now
+    assert transport.check_stall(now+.14,stall_seconds=.15,grace_seconds=.15)=='continue'
+    assert transport.check_stall(now+.16,stall_seconds=.15,grace_seconds=.15)=='interrupt_sent'
+    assert sent[-1]['method']=='turn/interrupt'
+
+
+@pytest.mark.parametrize('value',['-1','nan','inf'])
+def test_stall_configuration_rejects_unbounded_intervals(monkeypatch,value):
+    monkeypatch.setenv('SCID_NATIVE_STALL_SECONDS',value)
+    with pytest.raises(ValueError,match='finite and nonnegative'):
+        rpc._stall_setting(None,'SCID_NATIVE_STALL_SECONDS',rpc.DEFAULT_STALL_SECONDS)
+
+
+@pytest.mark.parametrize('late_event',['tool','approval','progress_dropped','multi_agent'])
+def test_stall_interrupt_grace_deadline_survives_late_events(tmp_path,late_event):
+    transport,_,_,sent=ready(tmp_path)
+    now=transport.last_progress_at+.16
+    assert transport.check_stall(now,stall_seconds=.15,grace_seconds=.15)=='interrupt_sent'
+    if late_event=='tool':
+        transport.receive(dict(method='item/started',params=dict(threadId=transport.thread,
+            turnId=transport.turn,item=dict(id='late-tool',type='mcpToolCall',status='inProgress'))),
+            'Private prompt')
+        assert transport.has_open_tool()
+    elif late_event=='approval':
+        transport.receive(dict(method='scidiscovery/approvalRequest',params={}), 'Private prompt')
+        assert transport.waiting_for_approval
+    elif late_event=='progress_dropped':
+        transport.receive(dict(method='scidiscovery/progressDropped',params={}), 'Private prompt')
+        assert transport.progress_limited
+    else:
+        transport.multi_agent=True
+    assert transport.check_stall(now+.14,stall_seconds=.15,grace_seconds=.15)=='continue'
+    assert transport.check_stall(now+.16,stall_seconds=.15,grace_seconds=.15)=='abort'
+    assert [request['method'] for request in sent].count('turn/interrupt')==1
+    transport.finished=True
+    assert transport.check_stall(now+.17,stall_seconds=.15,grace_seconds=.15)=='continue'
+
+
+def test_multi_agent_turn_is_exempt_from_stall_interrupt(tmp_path):
+    transport,_,_,sent=ready(tmp_path,multi_agent=True)
+    for elapsed in (.16,100,1000):
+        assert transport.check_stall(transport.last_progress_at+elapsed,
+            stall_seconds=.15,grace_seconds=.15)=='continue'
+    assert transport.stall_requested_at is None and not transport.stalled
+    assert not any(request['method']=='turn/interrupt' for request in sent)
+
+
+@pytest.mark.parametrize('with_thread',[True,False])
+@pytest.mark.parametrize('request_id',[2,'approval-one'])
+def test_server_request_resolved_clears_approval_wait_and_restarts_stall_clock(
+        tmp_path,monkeypatch,with_thread,request_id):
+    transport,_,_,sent=ready(tmp_path)
+    before=transport.last_progress_at
+    transport.receive(dict(method='scidiscovery/approvalRequest',params=dict(requestId=request_id)), 'Private prompt')
+    assert transport.waiting_for_approval
+    assert transport.check_stall(before+100,stall_seconds=.15,grace_seconds=.15)=='continue'
+    now=before+101
+    monkeypatch.setattr(rpc.time,'monotonic',lambda:now)
+    params=dict(requestId=request_id)
+    if with_thread:params['threadId']=transport.thread
+    message=dict(method='serverRequest/resolved',params=params)
+    wire=(json.dumps(message)+'\n').encode()
+    assert rpc.selected_line(wire)
+    assert not rpc.selected_line((json.dumps(dict(message,params=dict(body='X'*rpc.MAX_EVENT)))+'\n').encode())
+    selected=list(rpc.native_lines(io.BytesIO(wire)))
+    assert selected==[message]
+    transport.receive(selected[0],'Private prompt')
+    assert not transport.waiting_for_approval and transport.last_progress_at==now
+    assert transport.check_stall(now+.14,stall_seconds=.15,grace_seconds=.15)=='continue'
+    assert transport.check_stall(now+.16,stall_seconds=.15,grace_seconds=.15)=='interrupt_sent'
+    assert sent[-1]['method']=='turn/interrupt'
+
+
+@pytest.mark.parametrize('request_id',[None,True,False,'','x'*257,1.0,{},[]])
+def test_unidentified_approval_resolution_keeps_id_tracked_requests(tmp_path,request_id):
+    transport,_,_,_=ready(tmp_path)
+    transport.receive(dict(id=request_id,method='item/fileChange/requestApproval',params={}), 'Private prompt')
+    transport.receive(dict(method='scidiscovery/approvalRequest',params=dict(requestId='approval-1')), 'Private prompt')
+    assert transport.pending_approvals=={('unidentified',None),('str','approval-1')}
+    # Invalid resolution IDs cannot stand in for missing IDs or tracked IDs.
+    if request_id is not None:
+        transport.receive(dict(method='serverRequest/resolved',params=dict(requestId=request_id)), 'Private prompt')
+        assert transport.pending_approvals=={('unidentified',None),('str','approval-1')}
+    transport.receive(dict(method='serverRequest/resolved',params={}), 'Private prompt')
+    assert transport.waiting_for_approval and transport.pending_approvals=={('str','approval-1')}
+
+
+def test_pending_approvals_are_bounded_and_duplicate_ids_do_not_overflow(tmp_path):
+    transport,_,events,_=ready(tmp_path)
+    def approval(request_id):
+        transport.receive(dict(id=request_id,method='item/fileChange/requestApproval',params={}), 'Private prompt')
+    for request_id in range(256):approval(request_id)
+    assert len(transport.pending_approvals)==256 and not transport.progress_limited
+    approval(0)
+    assert len(transport.pending_approvals)==256 and not transport.progress_limited
+    approval('overflow')
+    assert len(transport.pending_approvals)==256 and ('str','overflow') not in transport.pending_approvals
+    assert transport.progress_limited and events[-1]==dict(type='native.progress_limited')
+    for request_id in range(256):
+        transport.receive(dict(method='serverRequest/resolved',params=dict(requestId=request_id)), 'Private prompt')
+    assert not transport.waiting_for_approval
+    # Lost approval coverage remains conservative after all retained IDs resolve.
+    assert transport.check_stall(transport.last_progress_at+100,stall_seconds=.15,grace_seconds=.15)=='continue'
+
+
+@pytest.mark.parametrize('status',['completed','failed','interrupted','inProgress'])
+def test_only_valid_terminal_completion_clears_pending_approvals(tmp_path,status):
+    transport,_,_,_=ready(tmp_path)
+    transport.receive(dict(id='approval-1',method='item/fileChange/requestApproval',params={}), 'Private prompt')
+    transport.receive(dict(method='scidiscovery/approvalRequest',params={}), 'Private prompt')
+    params=dict(threadId=transport.thread,turnId=transport.turn)
+    if status=='completed':
+        transport.receive(dict(method='item/completed',params=dict(params,
+            item=dict(type='agentMessage',phase='final_answer',text='{}'))), 'Private prompt')
+        assert transport.waiting_for_approval
+    message=dict(method='turn/completed',params=dict(threadId=transport.thread,
+        turn=dict(id=transport.turn,status=status)))
+    if status=='inProgress':
+        with pytest.raises(ValueError,match='Native terminal status unavailable'):
+            transport.receive(message,'Private prompt')
+        assert not transport.finished and transport.waiting_for_approval
+        assert transport.pending_approvals=={('str','approval-1'),('unidentified',None)}
+    else:
+        transport.receive(message,'Private prompt')
+        assert transport.finished and not transport.waiting_for_approval
+        assert transport.pending_approvals==set()
+
+
+def test_server_request_resolved_rejects_foreign_thread(tmp_path):
+    transport,_,_,_=ready(tmp_path)
+    transport.receive(dict(method='scidiscovery/approvalRequest',params={}), 'Private prompt')
+    before=transport.last_progress_at
+    with pytest.raises(ValueError,match='Native notification thread changed'):
+        transport.receive(dict(method='serverRequest/resolved',params=dict(threadId='foreign-thread')),
+            'Private prompt')
+    assert transport.waiting_for_approval and transport.last_progress_at==before
+
+
+def test_stall_disabled_and_progress_refresh(tmp_path):
+    transport,_,_,sent=ready(tmp_path)
+    before=transport.last_progress_at
+    assert transport.check_stall(before+1000,stall_seconds=0,grace_seconds=.15)=='continue'
+    transport.receive(dict(method='item/started',params=dict(threadId=transport.thread,turnId=transport.turn,
+        item=dict(id='reason-one',type='reasoning'))),'Private prompt')
+    assert transport.last_progress_at>=before
+    now=transport.last_progress_at+.16
+    assert transport.check_stall(now,stall_seconds=.15,grace_seconds=.15)=='interrupt_sent'
+    assert sent[-1]['method']=='turn/interrupt'
+    assert transport.check_stall(now+.16,stall_seconds=.15,grace_seconds=.15)=='abort'
+
+
+@pytest.mark.parametrize('message',[
+    'Private ordinary provider prose', '{invalid JSON',
+    json.dumps(dict(status=400,error=dict(type='invalid_request_error',message='Other invalid input'))),
+    json.dumps(dict(status=400,error=dict(type='invalid_request_error',
+        message="Invalid 'input[104].arguments': string too long")))+' '*16384,
+])
+def test_other_or_unbounded_provider_messages_do_not_project_poison_code(message):
+    assert rpc._provider_error_code(dict(message=message)) is None
+
+
+def test_stall_settings_allow_env_overrides_and_explicit_disable(monkeypatch):
+    monkeypatch.setenv('SCID_NATIVE_STALL_SECONDS','1.5')
+    monkeypatch.setenv('SCID_NATIVE_STALL_GRACE_SECONDS','2.5')
+    assert rpc._stall_setting(None,'SCID_NATIVE_STALL_SECONDS',rpc.DEFAULT_STALL_SECONDS)==1.5
+    assert rpc._stall_setting(None,'SCID_NATIVE_STALL_GRACE_SECONDS',rpc.DEFAULT_STALL_GRACE_SECONDS)==2.5
+    assert rpc._stall_setting(0,'SCID_NATIVE_STALL_SECONDS',rpc.DEFAULT_STALL_SECONDS)==0
+
+
+def test_resumed_unacknowledged_turn_cannot_bind_delayed_poisoned_completion(tmp_path):
+    events=[]
+    d=declaration(tmp_path,resumed='thread-one')
+    transport=rpc.Transport(d,emit=events.append,send=lambda _:None)
+    transport.initialize()
+    transport.receive(dict(id=1,result={}), 'Private prompt')
+    transport.receive(started(d), 'Private prompt')
+    assert transport.stage==3 and transport.turn is None
+    payload=dict(message=json.dumps(dict(status=400,error=dict(type='invalid_request_error',
+        message="Invalid 'input[104].arguments': string too long. PRIVATE_PAYLOAD"))))
+    with pytest.raises(ValueError,match='^Native turn metadata unavailable$') as caught:
+        transport.receive(dict(method='turn/completed',params=dict(threadId='thread-one',
+            turn=dict(id='previous-turn',status='failed',error=payload))), 'Private prompt')
+    assert transport.turn is None and transport.finished is False
+    transport.diagnostic('turn_completion',rpc.diagnostic_code(caught.value),error=caught.value)
+    assert events[-1]['diagnostic']['original_call_state']=='unknown'
+    assert not any(event['type'] in {'turn.started','turn.failed'} for event in events)
+    assert 'PRIVATE_PAYLOAD' not in json.dumps(events)
+
+
+@pytest.mark.parametrize('status',[None,500,400])
+@pytest.mark.parametrize('target',['detail','param','unrelated'])
+@pytest.mark.parametrize('length_code',[False,True])
+def test_payload_invalid_requires_http_400_and_oversized_input(status,target,length_code):
+    inner=dict(type='invalid_request_error',message=(
+        "Invalid 'input[2].arguments': " if target=='detail' else 'Invalid field: ')+
+        ('length exceeded' if length_code else 'string too long'))
+    if target=='param':inner['param']='input[2].arguments'
+    elif target=='unrelated':inner['param']='metadata.description'
+    if length_code:inner['code']='string_above_max_length'
+    envelope=dict(error=inner)
+    if status is not None:envelope['status']=status
+    expected='native_session_payload_invalid' if status==400 and target!='unrelated' else None
+    assert rpc._provider_error_code(dict(message=json.dumps(envelope)))==expected
+
+
+@pytest.mark.parametrize('request_id',['approval:7',-5,2])
+@pytest.mark.parametrize('layout',['jsonrpc_first','params_between','method_last'])
+def test_approval_controls_scan_top_level_keys_without_decoding_body(monkeypatch,request_id,layout):
+    method='item/commandExecution/requestApproval'
+    if layout=='jsonrpc_first':
+        message=dict(jsonrpc='2.0',id=request_id,method=method,params=dict(body='PRIVATE_BODY'))
+    elif layout=='params_between':
+        message=dict(id=request_id,params={},method=method)
+    else:
+        message=dict(id=request_id,params=dict(method='nested/decoy',body='PRIVATE_BODY'),method=method)
+    wire=(json.dumps(message)+'\n').encode()
+    assert rpc.selected_line(wire)
+    def forbidden(*args,**kwargs):pytest.fail('Approval body was decoded')
+    monkeypatch.setattr(rpc.json,'loads',forbidden)
+    monkeypatch.setattr(rpc,'metadata_json',forbidden)
+    assert list(rpc.native_lines(io.BytesIO(wire)))==[
+        dict(method='scidiscovery/approvalRequest',params=dict(requestId=request_id))]
+
+
+def test_nested_method_is_never_an_approval_or_top_level_response_method():
+    nested=b'{"id":2,"params":{"method":"item/commandExecution/requestApproval"}}\n'
+    assert rpc._server_request_id(nested)==(False,None)
+    assert rpc.selected_line(nested)
+    request=b'{"id":2,"params":{},"method":"unknown/request"}\n'
+    assert not rpc.selected_line(request)
+
+
+def test_run_rechecks_stall_deadline_before_accepting_queued_terminal(tmp_path,monkeypatch):
+    d=declaration(tmp_path)
+    now=[100.0]
+    waits=[]
+    responses=[dict(id=1,result={}),started(d),dict(id=3,result=dict(turn=dict(id='turn-one')))]
+    class Messages:
+        def get(self,*,timeout):
+            waits.append(timeout)
+            if responses:return responses.pop(0),None
+            if len(waits)==4:
+                now[0]=100.2
+                raise rpc.queue.Empty
+            if len(waits)==5:
+                now[0]=100.3
+                raise rpc.queue.Empty
+            # This terminal arrives while the final bounded wait crosses grace.
+            assert timeout==pytest.approx(.05)
+            now[0]=100.351
+            return dict(method='turn/completed',params=dict(threadId='thread-one',
+                turn=dict(id='turn-one',status='interrupted'))),None
+    class Reader:
+        def __init__(self,**kwargs):pass
+        def start(self):pass
+    class Process:
+        stdin=io.BytesIO()
+        stdout=io.BytesIO()
+        def poll(self):return 0
+        def wait(self,**kwargs):return 0
+    monkeypatch.setattr(rpc,'invocation',lambda _:d)
+    monkeypatch.setattr(rpc.subprocess,'Popen',lambda *args,**kwargs:Process())
+    monkeypatch.setattr(rpc.threading,'Thread',Reader)
+    monkeypatch.setattr(rpc.queue,'Queue',Messages)
+    monkeypatch.setattr(rpc.time,'monotonic',lambda:now[0])
+    output=io.StringIO()
+    assert rpc.run([], 'Private prompt',output=output,stall_seconds=.15,stall_grace_seconds=.15)==1
+    events=[json.loads(line) for line in output.getvalue().splitlines()]
+    assert len(waits)==6 and all(0<=wait<=.1 for wait in waits)
+    assert events[-2]['diagnostic']['code']=='native_turn_stalled'
+    assert events[-2]['diagnostic']['original_call_state']=='unknown'
+    assert not any(event['type'] in {'turn.interrupted','turn.completed','turn.failed'} for event in events)
+    assert not d['pending'].exists()
+
+
+@pytest.mark.parametrize('status',['failed','interrupted'])
+@pytest.mark.parametrize('code',[None,'usageLimitExceeded','payload'])
+def test_stalled_terminal_retains_provider_code_and_quota_stop(tmp_path,status,code):
+    transport,_,events,_=ready(tmp_path)
+    transport.stalled=True
+    error=(dict(codexErrorInfo=code) if code!='payload' else dict(message=json.dumps(dict(
+        status=400,error=dict(type='invalid_request_error',
+            message="Invalid 'input[0]': string too long")))))
+    transport.receive(dict(method='turn/completed',params=dict(threadId=transport.thread,
+        turn=dict(id=transport.turn,status=status,error=error))),'Private prompt')
+    expected={'usageLimitExceeded':'usage_limit_exceeded','payload':'native_session_payload_invalid'}.get(
+        code,'native_turn_stalled')
+    assert events[-1]['error']['code']==expected
+    assert events[-2]['diagnostic']['code']==(
+        'native_execution_stopped' if code=='usageLimitExceeded' else 'native_turn_stalled')
+    assert transport.finished and transport.stall_emitted
+    if code=='usageLimitExceeded':
+        failure=backends.Codex.event(None,events[-1])['failure']
+        assert native_recovery.provider_quota_exhausted(failure)
+        decision=native_recovery.decision(dict(native_failure=failure,terminal_observed=False),
+            native_recovery.policy({}),native_recovery.counters([]),session_available=True)
+        assert decision['reason']=='provider_quota_exhausted' and decision['action']=='stop'
+
+
+@pytest.mark.parametrize('matched',[True,False])
+@pytest.mark.parametrize('quota',[True,False])
+def test_stalled_error_notification_emits_only_matching_quota(tmp_path,matched,quota):
+    transport,_,events,_=ready(tmp_path)
+    transport.stalled=True
+    before=len(events)
+    transport.receive(dict(method='error',params=dict(threadId=transport.thread,
+        turnId=transport.turn if matched else 'foreign-turn',
+        error=dict(codexErrorInfo='usageLimitExceeded' if quota else 'other'))),'Private prompt')
+    assert len(events)==before+int(matched and quota)
+    if matched and quota:assert events[-1]['error']['code']=='usage_limit_exceeded'
+
+
+@pytest.mark.parametrize('request_id',[41,'job"key','job\\key','α🙂'])
+@pytest.mark.parametrize('layout',['method_params_id','id_params_method'])
+def test_approval_controls_after_long_params_never_decode_opaque_body(monkeypatch,request_id,layout):
+    method='item/tool/requestUserInput'
+    body=dict(body='PRIVATE_APPROVAL_BODY'*200)
+    message=(dict(method=method,params=body,id=request_id) if layout=='method_params_id'
+        else dict(id=request_id,params=body,method=method))
+    wire=(json.dumps(message)+'\n').encode()
+    assert rpc.MAX_HEADER<len(wire)<rpc.MAX_EVENT and rpc.selected_line(wire)
+    def forbidden(*args,**kwargs):pytest.fail('Opaque approval was decoded')
+    monkeypatch.setattr(rpc.json,'loads',forbidden)
+    monkeypatch.setattr(rpc,'metadata_json',forbidden)
+    assert list(rpc.native_lines(io.BytesIO(wire)))==[
+        dict(method='scidiscovery/approvalRequest',params=dict(requestId=request_id))]
+
+
+@pytest.mark.parametrize('name',['turn/started','turn/completed','thread/tokenUsage/updated',
+    'error','serverRequest/resolved'])
+def test_jsonrpc_first_control_routing_and_event_bounds(name):
+    message=dict(jsonrpc='2.0',method=name,params=dict(threadId='thread-one',
+        turn=dict(id='turn-one',status='interrupted'),requestId=2))
+    wire=(json.dumps(message)+'\n').encode()
+    assert rpc.selected_line(wire)
+    assert list(rpc.native_lines(io.BytesIO(wire)))[0]['method']==name
+    large=(json.dumps(dict(message,params=dict(opaque='X'*rpc.MAX_EVENT)))+'\n').encode()
+    assert rpc.selected_line(large)==(name in {'turn/started','turn/completed'})
+
+
+def test_unknown_method_after_long_params_cannot_borrow_rpc_id(monkeypatch):
+    wire=(json.dumps(dict(id=2,params=dict(body='PRIVATE_BODY'*300),method='unknown/request'))+'\n').encode()
+    assert not rpc.selected_line(wire)
+    monkeypatch.setattr(rpc,'metadata_json',lambda *args,**kwargs:pytest.fail('Unknown method decoded'))
+    assert list(rpc.native_lines(io.BytesIO(wire)))==[]
+
+
+def test_stream_metadata_scalars_do_not_use_json_decoder(monkeypatch):
+    monkeypatch.setattr(rpc.json,'loads',lambda *args,**kwargs:pytest.fail('Stream scalar decoded by json'))
+    raw=b'{"id":41,"method":"job\\\"key","params":{"opaque":"PRIVATE_BODY"}}\n'
+    assert rpc._stream_message(io.BytesIO(raw),b'',dict(id=True,method=True))==dict(id=41,method='job"key')
+    assert rpc._control_string(b'"\\ud83d\\ude42"')=='🙂'
+    assert rpc._control_string(b'"'+b'\\u0078'*257+b'"') is None
+
+
+@pytest.mark.parametrize('raw,expected',[
+    (b'"quote\\\"slash\\\\solidus\\/"','quote"slash\\solidus/'),
+    (b'"\\b\\f\\n\\r\\t"','\b\f\n\r\t'),
+    (b'"\\q"',None),(b'"bad\x01"',None),(b'"\\u12zz"',None),
+    (b'"\\udc00"',None),(b'"\\ud800"',None),(b'"\\ud800\\u0041"',None),
+    (b'"\xff"',None),
+])
+def test_control_string_escape_decoder_is_bounded_and_strict(raw,expected):
+    assert rpc._control_string(raw)==expected
+
+
+def test_jsonrpc_first_resolution_matches_escaped_approval_id(tmp_path):
+    transport,_,_,_=ready(tmp_path)
+    request_id='job"key'
+    transport.receive(dict(method='scidiscovery/approvalRequest',params=dict(requestId=request_id)),'Private prompt')
+    wire=(json.dumps(dict(jsonrpc='2.0',method='serverRequest/resolved',
+        params=dict(threadId=transport.thread,requestId=request_id)))+'\n').encode()
+    for selected in rpc.native_lines(io.BytesIO(wire)):transport.receive(selected,'Private prompt')
+    assert not transport.waiting_for_approval
+
+
+def test_compaction_completion_without_id_releases_only_compaction_intervals(tmp_path):
+    transport,_,events,_=ready(tmp_path)
+    params=dict(threadId=transport.thread,turnId=transport.turn)
+    for kind,item_id in [('contextCompaction','compact-one'),('contextCompaction','compact-two'),
+            ('fileChange','file-one')]:
+        transport.receive(dict(method='item/started',params=dict(params,item=dict(type=kind,id=item_id))), 'Private prompt')
+    assert transport.active_compactions=={'compact-one','compact-two'}
+    transport.receive(dict(method='item/completed',params=dict(params,item=dict(type='contextCompaction'))),'Private prompt')
+    assert not transport.active_compactions and transport.active_other_items=={'file-one'}
+    assert transport.has_open_tool() and events[-1]==dict(type='context.compacted')
+    transport.receive(dict(method='item/completed',params=dict(params,item=dict(type='fileChange',id='file-one'))),'Private prompt')
+    assert not transport.has_open_tool()
+    assert transport.check_stall(transport.last_progress_at+.16,stall_seconds=.15,grace_seconds=.15)=='interrupt_sent'
+
+
+@pytest.mark.parametrize('overflow',['compaction','other','progress','approval','dropped'])
+def test_tracking_loss_clears_all_active_sets(tmp_path,overflow):
+    transport,_,events,_=ready(tmp_path)
+    transport.active_compactions.add('compact-one')
+    transport.active_other_items.add('other-one')
+    transport.progress_items['reason-one']='reasoning'
+    params=dict(threadId=transport.thread,turnId=transport.turn)
+    if overflow in ('compaction','other','progress'):
+        target=(transport.active_compactions if overflow=='compaction' else transport.active_other_items
+            if overflow=='other' else transport.progress_items)
+        for index in range(256):
+            if isinstance(target,dict):target[str(index)]='reasoning'
+            else:target.add(str(index))
+        kind={'compaction':'contextCompaction','other':'fileChange','progress':'reasoning'}[overflow]
+        message=dict(method='item/started',params=dict(params,item=dict(id='overflow',type=kind)))
+    elif overflow=='approval':
+        transport.pending_approvals={('int',index) for index in range(256)}
+        message=dict(method='scidiscovery/approvalRequest',params=dict(requestId='overflow'))
+    else:message=dict(method='scidiscovery/progressDropped',params=params)
+    transport.receive(message,'Private prompt')
+    assert transport.progress_limited
+    assert not transport.active_compactions and not transport.active_other_items and not transport.progress_items
+    assert events[-1]==dict(type='native.progress_limited')
+
+
+@pytest.mark.parametrize('multi_agent',[False,True])
+@pytest.mark.parametrize('item_id',['tool:1','invalid/id'])
+def test_invalid_wire_item_identity_marks_loss_and_foreign_agent_is_ignored(tmp_path,multi_agent,item_id):
+    transport,_,events,_=ready(tmp_path,multi_agent=multi_agent)
+    transport.active_compactions.add('compact-one')
+    wire=(json.dumps(dict(method='item/started',params=dict(threadId='child-thread',
+        turnId='child-turn',item=dict(id=item_id,type='fileChange'))))+'\n').encode()
+    selected=list(rpc.native_lines(io.BytesIO(wire)))
+    assert selected==[dict(method='scidiscovery/progressDropped',params=dict(threadId='child-thread'))]
+    transport.receive(selected[0],'Private prompt')
+    assert transport.progress_limited is (not multi_agent)
+    assert transport.active_compactions==({'compact-one'} if multi_agent else set())
+    assert (events[-1]['type']=='native.progress_limited') is (not multi_agent)
+
+
+@pytest.mark.parametrize('param',[False,0,[],{},'metadata.description','input'])
+def test_payload_invalid_param_when_present_must_identify_input(param):
+    error=dict(status=400,error=dict(type='invalid_request_error',param=param,
+        message="Invalid 'input[0]': string too long",code='string_above_max_length'))
+    assert rpc._provider_error_code(dict(message=json.dumps(error))) is None
+
+
+def test_payload_invalid_null_param_uses_message_prefix():
+    error=dict(status=400,error=dict(type='invalid_request_error',param=None,
+        message="Invalid 'input[0]': string too long"))
+    assert rpc._provider_error_code(dict(message=json.dumps(error)))=='native_session_payload_invalid'
+
+
+@pytest.mark.parametrize('detail',["Prefix Invalid 'input[0]': string too long",0,None,[]])
+def test_payload_invalid_without_param_requires_message_prefix(detail):
+    error=dict(status=400,error=dict(type='invalid_request_error',message=detail,
+        code='string_above_max_length'))
+    assert rpc._provider_error_code(dict(message=json.dumps(error))) is None
+
+
+@pytest.mark.parametrize('activity',['tool','approval'])
+def test_queued_activity_crossing_stall_interval_is_processed_before_new_interrupt(tmp_path,monkeypatch,activity):
+    d=declaration(tmp_path);now=[100.0];sent=[]
+    responses=[dict(id=1,result={}),started(d),dict(id=3,result=dict(turn=dict(id='turn-one')))]
+    params=dict(threadId='thread-one',turnId='turn-one')
+    active=(dict(method='item/started',params=dict(params,item=dict(id='tool-one',type='mcpToolCall',status='inProgress')))
+        if activity=='tool' else dict(method='scidiscovery/approvalRequest',params=dict(requestId=41)))
+    responses.extend([active,dict(method='item/completed',params=dict(params,
+        item=dict(type='agentMessage',text='{}',phase='final_answer'))),
+        dict(method='turn/completed',params=dict(threadId='thread-one',turn=dict(id='turn-one',status='completed')))])
+    class Messages:
+        def get(self,*,timeout):
+            if len(responses)==3:now[0]=100.2
+            return responses.pop(0),None
+    class Reader:
+        def __init__(self,**kwargs):pass
+        def start(self):pass
+    class Input(io.BytesIO):
+        def write(self,data):sent.append(json.loads(data));return super().write(data)
+    class Process:
+        stdin=Input();stdout=io.BytesIO()
+        def poll(self):return 0
+        def wait(self,**kwargs):return 0
+    monkeypatch.setattr(rpc,'invocation',lambda _:d)
+    monkeypatch.setattr(rpc.subprocess,'Popen',lambda *args,**kwargs:Process())
+    monkeypatch.setattr(rpc.threading,'Thread',Reader)
+    monkeypatch.setattr(rpc.queue,'Queue',Messages)
+    monkeypatch.setattr(rpc.time,'monotonic',lambda:now[0])
+    assert rpc.run([],'Private prompt',output=io.StringIO(),stall_seconds=.15,stall_grace_seconds=.15)==0
+    assert not any(message.get('method')=='turn/interrupt' for message in sent)
+    assert d['pending'].read_text()=='{}'

@@ -126,6 +126,11 @@ class Backend(ABC):
     def meter(self, home, work, session=None, *, context_state=None):
         """Return a provider-owned opaque collector; control must not inspect its attributes."""
         ...
+    @staticmethod
+    def project_transport_diagnostic(value):
+        selected = transport_diagnostic(value.get('diagnostic'))
+        return dict(transport_diagnostic=selected) if selected is not None else None
+
     @abstractmethod
     def event(self, value):
         """Normalize owned protocol facts, optionally including ``progress``.
@@ -417,11 +422,74 @@ def _codex_permissions(settings):
     return dict(requested=requested,effective=effective,enforcement=enforcement,limitations=limitations)
 
 
-def selected(settings, *, schema_transport=None):
-    backend=settings.get('native_backend','codex')
+def role_settings(settings, role=None, *, job=None):
+    """Overlay one role's frozen backend configuration when per-role backends are declared."""
+    effective_role = role if role is not None else (job.get('role') if isinstance(job, dict) else None)
+    overrides = settings.get('role_backends') if isinstance(settings, dict) else None
+    if effective_role is None or not isinstance(overrides, dict) or effective_role not in overrides:
+        return settings
+    scoped = {**settings, **overrides[effective_role]}
+    scoped['_global_native_backend'] = settings.get('_global_native_backend', settings.get('native_backend', DEFAULT_BACKEND))
+    if '_global_profile_defaults' in settings:
+        scoped['_global_profile_defaults'] = settings['_global_profile_defaults']
+    elif 'model' in settings:
+        scoped['_global_profile_defaults'] = {
+            'model': settings['model'],
+            'reasoning_effort': settings.get('reasoning_effort'),
+            'service_tier': settings.get('service_tier'),
+        }
+    if 'native_launcher_argv' in settings:
+        scoped['_global_native_launcher_argv'] = settings.get('_global_native_launcher_argv', settings['native_launcher_argv'])
+    role_row = (settings.get('role_profiles') or {}).get(effective_role)
+    if isinstance(role_row, dict) and 'model' in role_row:
+        scoped['model'] = role_row['model']
+        scoped['reasoning_effort'] = role_row.get('reasoning_effort')
+        scoped['service_tier'] = role_row.get('service_tier')
+    return scoped
+
+
+def role_configurations(base_settings, normalized_profiles, *, existing=None):
+    """Freeze per-role backend configurations only for roles declaring backend overrides."""
+    if not normalized_profiles:
+        return {}
+    base_backend = base_settings.get('native_backend', DEFAULT_BACKEND)
+    base_opts = base_settings.get('native_options')
+    permission_keys = ('workspace', 'network', 'web', 'subagents')
+    base_perms = ({key: base_opts[key] for key in permission_keys if key in base_opts}
+                  if isinstance(base_opts, dict) else {})
+    base_extra = ({key: value for key, value in base_opts.items() if key not in permission_keys}
+                  if isinstance(base_opts, dict) else {})
+    existing_roles = (existing.get('role_backends') or {}) if isinstance(existing, dict) else {}
+    result = {}
+    for role, row in normalized_profiles.items():
+        if not any(key in row for key in ('backend', 'launcher', 'native', 'permissions')):
+            continue
+        role_backend = row.get('backend', base_backend)
+        same_backend = role_backend == base_backend
+        role_launcher = row.get('launcher')
+        if role_launcher is None:
+            role_launcher = (base_settings['native_launcher_argv'] if same_backend
+                             else provider(role_backend).default_launcher())
+        role_perms = {**base_perms, **(row.get('permissions') or {})}
+        if 'subagents' in row:
+            role_perms['subagents'] = row['subagents']
+        role_extra = ({**base_extra, **(row.get('native') or {})} if same_backend
+                      else dict(row.get('native') or {}))
+        role_opts = (None if same_backend and base_opts is None and 'native' not in row and 'permissions' not in row
+                     else {**role_extra, **role_perms})
+        existing_role = existing_roles.get(role)
+        if existing_role is None and isinstance(existing, dict) and same_backend:
+            existing_role = existing
+        result[role] = configuration(role_backend, role_launcher, role_opts, existing=existing_role)
+    return result
+
+
+def selected(settings, *, schema_transport=None, role=None, job=None):
+    scoped = role_settings(settings, role=role, job=job)
+    backend=scoped.get('native_backend','codex')
     try:selected_provider=provider(backend)
     except ValueError as error:raise ValueError('Unsupported frozen native backend') from error
-    return selected_provider(settings,schema_transport=schema_transport)
+    return selected_provider(scoped,schema_transport=schema_transport)
 
 
 def _toml(value):
@@ -1113,8 +1181,7 @@ class Codex(Backend):
                 return dict(progress_limited=True)
             return dict(activity=True, progress=dict(progress))
         if kind=='transport.diagnostic':
-            selected=transport_diagnostic(value.get('diagnostic'))
-            return dict(transport_diagnostic=selected) if selected is not None else {}
+            return Backend.project_transport_diagnostic(value) or {}
         item=value.get('item')
         if kind=='tool' or isinstance(item,dict) and item.get('type') in {'command_execution','mcp_tool_call','web_search','file_change'}:
             return dict(activity=True,tool_action=True)
@@ -1757,8 +1824,7 @@ class Protocol(Backend):
     def event(self, value):
         kind=value.get('type')
         if kind=='transport.diagnostic':
-            selected=transport_diagnostic(value.get('diagnostic'))
-            return dict(transport_diagnostic=selected) if selected is not None else {}
+            return Backend.project_transport_diagnostic(value) or {}
         if kind=='opaque.activity':return dict(activity=True)
         if kind=='tool':return dict(activity=True,tool_action=True)
         if kind=='session':return dict(session=value.get('session_id'))

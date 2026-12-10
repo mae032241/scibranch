@@ -65,7 +65,7 @@ def capture_participants(root, job):
     """Retain actual native identity, never inferred from role or subject inputs."""
     root = Path(root).resolve()
     from . import backends, continuation
-    adapter = backends.selected(configuration_updates.for_job(root, job)).for_job(job)
+    adapter = backends.selected(backends.role_settings(configuration_updates.for_job(root, job), job=job)).for_job(job)
     rows, participants, complete = [], set(), True
     for number, record in enumerate(execution.records(root, job['step'])):
         if not (record / 'native-outcome.json').exists():
@@ -489,7 +489,7 @@ def _request_value(root, selected, job):
     subject = _subject(root, selected)
     identity = authors(root, subject['producer_step']) if subject else dict(complete=False, participants=[])
     from . import backends
-    backend = backends.selected(configuration_updates.for_job(root, job)).for_job(job)
+    backend = backends.selected(backends.role_settings(configuration_updates.for_job(root, job), job=job)).for_job(job)
     reason = ('formal_review_subject_missing_or_ambiguous' if subject is None else
               'subject_authorship_unsupported' if not identity['complete'] else
               'reviewer_identity_unsupported' if not backend.complete_authorship else None)
@@ -643,7 +643,7 @@ def unavailable_attempts(root, step, *, before_step=None):
 def choice_constraints(root, job, references=None):
     """Freeze existing failures, not a retry allowance or a second history store."""
     from . import backends
-    backend=backends.selected(configuration_updates.for_job(root, job)).for_job(job)
+    backend=backends.selected(backends.role_settings(configuration_updates.for_job(root, job), job=job)).for_job(job)
     if references is None:
         paths=sorted((Path(root)/'native-evidence').glob('*/formal-review-unavailable.json'),key=lambda path:int(path.parent.name))
         references=[q._ref(root,path) for path in paths if int(path.parent.name)<job['step']]

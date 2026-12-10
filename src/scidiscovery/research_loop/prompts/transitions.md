@@ -112,7 +112,7 @@ What W wants to know: {{question}}
 
 ## worker_consultation_same_session
 
-Your reply goes back to the same W session.
+Your reply normally returns to the same W session, though it may fall back to a new W context; keep your conclusion, evidence links and limits self-contained.
 
 ## worker_consultation_new_session
 

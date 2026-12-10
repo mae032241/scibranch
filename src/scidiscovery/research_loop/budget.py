@@ -16,9 +16,11 @@ from . import accepted_budget, budget_limits, contracts, history, originals, del
 CONSULTATION_SOFT_MAX_SECONDS = 300.0
 CONSULTATION_SOFT_MIN_SECONDS = 60.0
 CONSULTATION_SOFT_FRACTION = 0.06
-DELIVERY_REVIEW_SOFT_MAX_SECONDS = 600.0
+DELIVERY_REVIEW_SOFT_MAX_SECONDS = 1800.0
 DELIVERY_REVIEW_SOFT_MIN_SECONDS = 180.0
-DELIVERY_REVIEW_SOFT_FRACTION = 0.08
+DELIVERY_REVIEW_TIGHT_MIN_SECONDS = 60.0
+DELIVERY_REVIEW_SOFT_FRACTION = 0.15
+DELIVERY_REVIEW_SOFT_MARGIN_SECONDS = 60.0
 
 
 def consultation_soft_limits(job, targets, *, max_seconds=None):
@@ -42,6 +44,19 @@ def delivery_review_soft_limits(job, targets, *, max_seconds=None):
                 max(DELIVERY_REVIEW_SOFT_MIN_SECONDS, DELIVERY_REVIEW_SOFT_FRACTION * max_seconds))
         else:
             cap = DELIVERY_REVIEW_SOFT_MAX_SECONDS
+        state = delivery_review.validate_state(job)
+        window = state.get('window') if state is not None else None
+        start_remaining = window.get('seconds_remaining') if isinstance(window, dict) else None
+        if type(start_remaining) in (int, float) and 0 <= start_remaining < float('inf'):
+            cap = min(cap, max(0.0, start_remaining - DELIVERY_REVIEW_SOFT_MARGIN_SECONDS))
+            open_window = None
+            if delivery_review.rework_reason(job, action='resume_research') is None:
+                open_window = window.get('rework_seconds')
+            elif delivery_review.rework_reason(job, action='continue_w') is None:
+                open_window = delivery_review.correction_window_seconds(window)
+            if type(open_window) in (int, float) and 0 <= open_window < float('inf'):
+                headroom = start_remaining - open_window - DELIVERY_REVIEW_SOFT_MARGIN_SECONDS
+                cap = min(cap, max(DELIVERY_REVIEW_TIGHT_MIN_SECONDS, headroom))
         if targets['max_seconds'] > cap:
             return dict(targets, max_seconds=cap)
     return targets
@@ -2065,7 +2080,8 @@ def _final_a_return_from_facts(root, job, intent, *, policy, events):
     expected_anchor = dict(accepted['anchor'], final_return=marker) if accepted is not None else None
     if reentry and accepted is not None:
         if intent.get('output_repair') is not None:
-            limits = policy.get('resume_policy') or {}
+            from . import backends
+            limits = backends.role_settings(policy, job=job).get('resume_policy') or {}
             number = intent.get('attempt')
             if type(number) is not int or number < 1 or not limits.get('output_repair', False):
                 raise ValueError('Final A return has no bounded output repair authorization')
@@ -2096,15 +2112,17 @@ def _final_a_return_from_facts(root, job, intent, *, policy, events):
         head_state = events.state if isinstance(events, accepted_budget.AcceptedEvents) else None
         acc_row = (accepted_budget.native_attempt(root, job['step'], cur_record, head=head_state)
             if (head_state is not None or (Path(root) / accepted_budget.HEAD).exists()) and cur_record.exists() else None)
+        from . import backends
         continuation.validate_automatic(root,job['step'],intent,prior_record=prior_paths[-1],
             prior_intents=[contracts.read(contracts.regular(path/'native-intent.json')) for path in prior_paths],
             accepted_intent=acc_row['intent'] if acc_row is not None else None,
-            settings=policy,job=job)
+            settings=backends.role_settings(policy, job=job),job=job)
         expected_anchor.update({key:intent['budget_slice'].get(key) for key in
             ('boot_id','advance_seconds','previous_tokens','previous_seconds')})
     if repair and accepted is not None:
         number=intent.get('attempt')
-        limits=policy.get('resume_policy') or {}
+        from . import backends
+        limits=backends.role_settings(policy, job=job).get('resume_policy') or {}
         if (type(number) is not int or number < 1
                 or not limits.get('output_repair',False)):
             raise ValueError('Final A return has no bounded output repair authorization')
@@ -2217,7 +2235,7 @@ def final_a_receipt(accepted, intent, meter, shared):
     return receipt
 
 
-def native_completion_known(outcome, settings=None):
+def native_completion_known(outcome, settings=None, *, role=None, job=None):
     """Execution completion is independent of token-accounting coverage."""
     if settings is None:
         # Older callers can recognize only the original Codex evidence shape;
@@ -2225,7 +2243,7 @@ def native_completion_known(outcome, settings=None):
         expected_backend, terminal_source = 'codex', 'turn.completed'
     else:
         from . import backends
-        backend = backends.selected(settings)
+        backend = backends.selected(backends.role_settings(settings, role=role, job=job))
         expected_backend, terminal_source = backend.name, backend.terminal_source
     return (type(outcome.get('returncode')) is int and outcome['returncode'] == 0
             and not outcome.get('stop_reason') and outcome.get('cleanup') == 'observed_group_cleaned'
@@ -2258,7 +2276,7 @@ def _validate_final_a_receipt_from_facts(intent, outcome, *, policy, meter, acce
     if accepted is not None and outcome.get('returncode') == 0 and not outcome.get('stop_reason'):
         from .native_usage import tokens
         observation = outcome.get('metering') or {}
-        if (check_completion and not native_completion_known(outcome, policy)
+        if (check_completion and not native_completion_known(outcome, policy, role='A')
                 or meter is not None and (tokens(meter) != meter or observation.get('tokens') != meter)
                 or observation.get('coverage') == 'terminal' and meter is None):
             raise ValueError('Final A completion lacks a known terminal execution or cleanup')
@@ -2412,7 +2430,7 @@ def _attempt_consumption_from_facts(root,job,receipts,*,policy,limits,task_ref,
         anchor = intent.get('budget_slice', {})
         from . import native_recovery
         if (meter is None and not interrupted and not native_recovery.never_started(original)
-                and not native_completion_known(dict(original,stop_reason=None),policy)):
+                and not native_completion_known(dict(original,stop_reason=None),policy,job=job)):
             from . import continuation
             successor = receipts[number+1][1] if number+1<len(receipts) else automatic_successor or operator_successor or {}
             automatic = ((automatic_recovery is not None and number == len(receipts) - 1)
@@ -2420,9 +2438,9 @@ def _attempt_consumption_from_facts(root,job,receipts,*,policy,limits,task_ref,
             from . import native_recovery
             negotiation = ((automatic_recovery or {}).get('format_fallback') is True and number == len(receipts)-1
                 or (successor.get('automatic_recovery') or {}).get('format_fallback') is True)
-            eligible = (continuation._format_source_from_facts(path,policy=policy,intent=intent,outcome=original) is not None if negotiation else
+            eligible = (continuation._format_source_from_facts(path,policy=policy,intent=intent,outcome=original,job=job) is not None if negotiation else
                 automatic and native_recovery.recoverable_source(
-                    continuation._automatic_source_from_facts(path,policy=policy,intent=intent,outcome=original)))
+                    continuation._automatic_source_from_facts(path,policy=policy,intent=intent,outcome=original,job=job)))
             explicit = operator_resume if number == len(receipts)-1 else None
             if successor.get('continuation_kind') == 'operator_resume':
                 explicit = successor.get('operator_resume')
@@ -3030,6 +3048,15 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
     ordinary=not (delivery_review.scope(job) is not None or author or final_return is not None or job.get('formal_review') or closeout
         or job.get('final_report') or job.get('final_only') or intent.get('output_repair') or intent.get('work_repair'))
     wall_worker=ordinary_w and settings.get('wall_deadline') is not None
+    rework_policy=settings.get('delivery_review_policy') or {}
+    owner_initial_rework_open=False
+    if wall_worker and job.get('worker_delivery_owner') is True and rework_policy.get('rework_enabled') is True:
+        rework_state=delivery_review.validate_state(job)
+        owner_initial_rework_open=(
+            rework_state['resume_research_used']==0 and rework_state['max_resume_research']>0
+            if rework_state is not None else rework_policy.get('max_resume_research',0)>0)
+    worker_time_risk_percent=25 if owner_initial_rework_open else 10
+    worker_time_early_percent=35 if owner_initial_rework_open else 25
     followup_tokens={}
     if ordinary:
         for role in ('W','A') if job['role']=='H' else ():
@@ -3083,7 +3110,7 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
     for dimension,used,target,shared_reached,shared_risk in (
             ('time',duration,targets['max_seconds'] if targets else None,budget_limits.reached(shared_seconds),
                 shared_seconds is not None and limits['max_seconds'] is not None
-                    and (shared_seconds<=.1*limits['max_seconds'] if wall_worker
+                    and (shared_seconds<=(worker_time_risk_percent/100.0)*limits['max_seconds'] if wall_worker
                          else shared_seconds<.1*limits['max_seconds'])),
             ('token',consumed,targets['max_observed_tokens'] if targets else None,budget_limits.reached(remaining),
                 (remaining is not None and limits['max_tokens'] is not None
@@ -3094,7 +3121,7 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
                 if limits['max_seconds'] is not None else budget_notice.DELIVERY_REVIEW_LOW_TIME_SECONDS)
             shared_risk=shared_seconds is not None and shared_seconds<=low_time
         shared_early=(dimension=='time' and wall_worker and shared_seconds is not None
-            and limits['max_seconds'] is not None and shared_seconds<=.25*limits['max_seconds']
+            and limits['max_seconds'] is not None and shared_seconds<=(worker_time_early_percent/100.0)*limits['max_seconds']
             and not shared_risk and not shared_reached)
         if delivery_review.scope(job)=='delivery_review':
             rework_refusal=(delivery_review.rework_reason(job)
@@ -3109,6 +3136,8 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
             target_overrun=target is not None and used is not None and target>0 and used>=2*target,
             shared_reached=shared_reached,shared_risk=shared_risk,shared_early=shared_early,
             shared_remaining=shared_seconds if dimension=='time' else None,
+            shared_risk_percent=worker_time_risk_percent if dimension=='time' else 10,
+            shared_early_percent=worker_time_early_percent if dimension=='time' else 25,
             shared_expired=dimension=='time' and budget_limits.reached(shared_seconds),
             shared_exhausted=(shared_reached if ordinary_w else
                 budget_limits.reached(remaining) or budget_limits.reached(shared_seconds)),
@@ -3170,7 +3199,9 @@ def write_node_hint(root, job, intent, limits, meter, *, facts, observed, author
         temporary='.budget-hint-'+os.urandom(12).hex()+'.tmp'
         item=os.open(temporary,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600,dir_fd=fd)
         with os.fdopen(item,'wb') as stream:
-            stream.write(data);stream.flush();os.fsync(stream.fileno());os.fchmod(stream.fileno(),0o400)
+            # Ephemeral same-host advisory hint relies on atomic os.replace in the page cache;
+            # physical disk fsync must not block synchronous metadata hook callbacks under I/O load.
+            stream.write(data);stream.flush();os.fchmod(stream.fileno(),0o400)
         current=os.stat(directory,follow_symlinks=False)
         if (current.st_dev,current.st_ino)!=(identity.st_dev,identity.st_ino):return
         os.replace(temporary,'budget-status.json',src_dir_fd=fd,dst_dir_fd=fd);temporary=None

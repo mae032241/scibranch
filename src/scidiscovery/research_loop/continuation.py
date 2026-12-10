@@ -6,12 +6,24 @@ import time
 from pathlib import Path
 
 from . import configuration_updates
-from . import budget, budget_limits, contracts as c, execution, native, runtime, checkpoint
+from . import budget, budget_limits, contracts as c, execution, native, native_usage, runtime, checkpoint
 from .output_repair import OutputRepairRequired, WorkRepairRequired
 
 
 class ResumeUnavailable(ValueError):
     pass
+
+
+def _step_settings(root, step, *, policy=None, job=None):
+    """Resolve one step's frozen backend settings overlay when per-role backends are declared."""
+    from . import backends
+    if policy is None:
+        policy = configuration_updates.for_step(root, step)
+    if not policy.get('role_backends'):
+        return policy
+    if job is None:
+        job = c.read(c.regular(Path(root) / 'jobs' / f'{step:03d}.json'))
+    return backends.role_settings(policy, job=job)
 
 
 # Bounded carryover for pre-delivery A `resume_research` thread reuse.
@@ -393,10 +405,11 @@ def technical_stop_from_facts(job, outcome, *, recovery_available=False,
 
 def _native_failure_scope(job, intent, outcome):
     """A failed accepted task retains its role and narrow recovery scope."""
+    from . import native_recovery
     return (isinstance(intent,dict) and isinstance(outcome,dict)
         and job.get('role') in {'H','W','A','E'}
         and outcome.get('native_started') is True
-        and outcome.get('terminal_observed') is False
+        and (outcome.get('terminal_observed') is False or native_recovery.completed_report_missing(outcome))
         and outcome.get('cleanup')=='observed_group_cleaned'
         and outcome.get('stop_reason') in {None,'native_failure_event'}
         and isinstance(intent.get('budget_slice'),dict))
@@ -500,7 +513,7 @@ def _technical_restart_gate(root, job, paths, intents, outcomes, *, head, settin
     if any((execution.origin(root,later)/'native-intent.json').exists()
             for later in fork_runtime.local_steps(root,include_native=True) if later > job['step']):
         raise ResumeUnavailable('worker_resume_successor_present')
-    capability=backends.selected(settings).recovery_capability('technical_restart')
+    capability=backends.selected(backends.role_settings(settings, job=job)).recovery_capability('technical_restart')
     if capability.get('status') != 'supported':
         raise ResumeUnavailable('technical_restart_unsupported_backend')
     original_facts=[]
@@ -540,7 +553,7 @@ def technical_stop_facts(root, job, record, outcome):
     if (outcome.get('stop_reason') not in native_recovery.PRELAUNCH_REASONS
             and not quota_candidate
             and not (outcome.get('native_started') is True
-                and outcome.get('terminal_observed') is False
+                and (outcome.get('terminal_observed') is False or native_recovery.completed_report_missing(outcome))
                 and outcome.get('cleanup')=='observed_group_cleaned'
                 and outcome.get('stop_reason') in {None,'native_failure_event'})):
         return None,None
@@ -582,17 +595,18 @@ def technical_stop_facts(root, job, record, outcome):
                 execution.identity(root,job['step'],attempt),outcome,budget.clock_stamp(),
                 intent=original,accepted_meter=accepted[-1][1].get('meter'))
             profiles.validate_intent(policy,job,original)
-            backend=backends.selected(policy).for_job(job)
+            role_policy=backends.role_settings(policy,job=job)
+            backend=backends.selected(role_policy).for_job(job)
             # A missing resumable session selects fresh context; it is not
             # permission to freeze this already accepted task's recovery.
             try:
                 facts['session']=_automatic_session_from_facts(root,job['step'],outcome,
-                    original=original,policy=policy)
+                    original=original,policy=role_policy)
                 session_available=backend.supports_resume
                 if quota_refused and not _special_reentry_scope(job,original):
                     used=sum(item.get('continuation_kind') in {'repair','operator_resume'}
                         and item.get('session') is not None for item in intents)
-                    session_available=session_available and used < (policy.get('resume_policy') or {}).get('max_attempts',0)
+                    session_available=session_available and used < (role_policy.get('resume_policy') or {}).get('max_attempts',0)
             except (ResumeUnavailable,OSError,ValueError,KeyError,TypeError):
                 facts['session']=None
             limits=budget.snapshot(root)
@@ -661,16 +675,18 @@ def _start_technical_restart(root, step, paths, *, outcome, expected_attempt):
     anchor=budget.accept_continuation(root,job,paths)
     number=len(paths)
     record=execution.origin(root,step)/'continuations'/f'{number:03d}'
+    from . import backends as _backends
+    role_settings = _backends.role_settings(settings, job=job)
     intent=dict(step=step,attempt=number,continuation_kind='technical_restart',
         operator_interrupt_version=native.OPERATOR_INTERRUPT_VERSION,
         context_mode='new_context',**execution.fresh_context_home(root,step,number,
-            policy=settings.get('resume_policy') or {}),
+            policy=role_settings.get('resume_policy') or {}),
         **binding,task_ref=c.record_ref(root/'jobs'/f'{step:03d}.json'),
         root_intent_ref=c.record_ref(paths[0]/'native-intent.json'),previous=execution.proof(paths[-1]),
         budget_slice=anchor,technical_restart=dict(source_attempt=number-1,
             outcome_ref=c.record_ref(paths[-1]/'native-outcome.json')))
     validate_technical_restart(root,job,intent,prior_paths=paths,prior_intents=intents,
-        outcomes=outcomes,original_facts=original_facts,policy=settings.get('resume_policy') or {})
+        outcomes=outcomes,original_facts=original_facts,policy=role_settings.get('resume_policy') or {})
     record.mkdir(parents=True,exist_ok=True)
     accepted_budget.accept_native(root,step,record,intent)
     # run_native repeats the backend's real capability/permission preflight in
@@ -688,7 +704,7 @@ def automatic_source(root, step, record):
     agree with the original process outcome.
     """
     from . import backends
-    policy = configuration_updates.for_step(root, step)
+    policy = _step_settings(root, step)
     backend = backends.selected(policy)
     if backend.recovery_capability('automatic_recovery').get('status') != 'supported':
         raise ResumeUnavailable('automatic_recovery_unsupported_backend')
@@ -744,10 +760,10 @@ def _native_writer_facts(record, outcome):
     return outcome
 
 
-def _automatic_source_from_facts(record, *, policy, intent, outcome):
+def _automatic_source_from_facts(record, *, policy, intent, outcome, job=None):
     """Accepted writer facts already own native failure/activity/session meaning."""
     from . import backends
-    backend = backends.selected(policy)
+    backend = backends.selected(backends.role_settings(policy, job=job))
     if backend.recovery_capability('automatic_recovery').get('status') != 'supported':
         raise ResumeUnavailable('automatic_recovery_unsupported_backend')
     return dict(_native_writer_facts(record, outcome))
@@ -761,7 +777,7 @@ def format_source(root, step, record):
     the positive request rejection, with every other retained fact checked.
     """
     from . import backends
-    policy = configuration_updates.for_step(root, step)
+    policy = _step_settings(root, step)
     backend = backends.selected(policy)
     if backend.recovery_capability('format_fallback').get('status') != 'supported':return None
     outcome = c.read(c.regular(record / 'native-outcome.json'))
@@ -777,9 +793,9 @@ def _format_source_outcome(outcome):
             or outcome.get('native_schema_transport', 'native_flag') != 'native_flag')
 
 
-def _format_source_from_facts(record, *, policy, intent, outcome):
+def _format_source_from_facts(record, *, policy, intent, outcome, job=None):
     from . import backends
-    backend = backends.selected(policy)
+    backend = backends.selected(backends.role_settings(policy, job=job))
     if backend.recovery_capability('format_fallback').get('status') != 'supported' or not _format_source_outcome(outcome):
         return None
     facts = _native_writer_facts(record, outcome)
@@ -788,15 +804,15 @@ def _format_source_from_facts(record, *, policy, intent, outcome):
 
 def _automatic_session(root, step, record, outcome):
     original = c.read(c.regular(record / 'native-intent.json'))
-    policy=configuration_updates.for_step(root,step)
+    policy = _step_settings(root, step)
     return _automatic_session_from_facts(root,step,outcome,original=original,policy=policy)
 
 
-def _automatic_session_from_facts(root, step, outcome, *, original, policy):
+def _automatic_session_from_facts(root, step, outcome, *, original, policy, job=None):
     from . import backends
     from .native_usage import MetadataUnavailable
     identity = outcome.get('native_identity') or {}
-    backend=backends.selected(policy)
+    backend=backends.selected(backends.role_settings(policy, job=job))
     if backend.recovery_capability('resume').get('status')!='supported':
         raise ResumeUnavailable('worker_resume_unsupported_backend')
     retained = original.get('session') or {}
@@ -897,14 +913,12 @@ def _final_boundary_same_scope(root, step, job, original, *, final_barrier=_UNSE
 
 
 def _completed_outcome(record):
+    from . import native_recovery
     outcome_path = Path(record) / 'native-outcome.json'
     if not outcome_path.exists():
         return False
     outcome = c.native_outcome(record)
-    return outcome.get('terminal_observed') is True or (
-        outcome.get('terminal_observed') is not False
-        and outcome.get('returncode') == 0 and not outcome.get('stop_reason')
-    )
+    return native_recovery.completed_outcome(outcome)
 
 
 def _valid_inherited_repair(root, step, paths, original, *, prior_intents=None):
@@ -1215,7 +1229,7 @@ def _completed_work_request(root, step, record, source_attempt, prior_intents, *
     if (outcome.get('returncode') != 0 or outcome.get('stop_reason')
             or outcome.get('output_status') == 'missing'
             or outcome.get('usage', {}).get('unknown_steps') and not budget.native_completion_known(
-                outcome, configuration_updates.for_step(root, step))):
+                outcome, _step_settings(root, step, job=job), job=job)):
         return None
     try:
         science = c.science_payload(record / 'science-output.json', 'W', job.get('handoff_protocol', 1),
@@ -1238,10 +1252,13 @@ def automatic_decision(root, step, *, inventory=None):
     root = Path(root)
     paths = execution.records(root, step)
     last = paths[-1]
-    used = native_recovery.counters(c.read(c.regular(path / 'native-intent.json')) for path in paths)
+    prior_intents = [c.read(c.regular(path / 'native-intent.json')) for path in paths]
+    used = native_recovery.counters(prior_intents)
+    context_reset_used = any(item.get('context_reason') in {
+        'automatic_turn_stalled', 'automatic_context_poisoned'} for item in prior_intents)
     base = dict(action='none', reason='automatic_recovery_disabled', source_attempt=len(paths)-1,
         source_record=str(last), delay_seconds=0., retry_after_seconds=None, counters=used)
-    settings = configuration_updates.for_step(root, step)
+    settings = _step_settings(root, step)
     supplied = (settings.get('resume_policy') or {}).get('automatic_recovery')
     if supplied is None:return base
     limits = native_recovery.policy(supplied)
@@ -1253,7 +1270,8 @@ def automatic_decision(root, step, *, inventory=None):
         return dict(base, reason='automatic_recovery_original_not_terminal')
     job = c.read(c.regular(root / 'jobs' / f'{step:03d}.json'))
     outcome = c.native_outcome(last)
-    completed = outcome.get('terminal_observed') is True
+    report_missing = native_recovery.completed_report_missing(outcome)
+    completed = outcome.get('terminal_observed') is True and not report_missing
     if not completed and native_recovery.provider_quota_exhausted(outcome.get('native_failure')):
         return stop('provider_quota_exhausted')
     work_request = None
@@ -1267,7 +1285,7 @@ def automatic_decision(root, step, *, inventory=None):
                 return dict(base, reason='worker_fragment_review_requested')
     original = c.read(c.regular(last / 'native-intent.json'))
     format_outcome = (format_source(root, step, last)
-        if not completed and (last / 'native.jsonl').exists() else None)
+        if not completed and not report_missing and (last / 'native.jsonl').exists() else None)
     if author_closeout.author_intent(original):
         try:
             author_closeout.validate_intent(root, job, original)
@@ -1279,6 +1297,8 @@ def automatic_decision(root, step, *, inventory=None):
     boundary, same_scope = _final_boundary_same_scope(root, step, job, original)
     if boundary and not same_scope:
         return stop('automatic_recovery_final_boundary')
+    if report_missing and (same_scope or original.get('output_repair') is not None):
+        return dict(base, reason='automatic_recovery_completed_turn')
     if (root / 'pause.request').exists():return stop('worker_resume_paused_or_closeout')
     from . import correction
     if correction.gate(root, step - 1) is not None:return stop('worker_resume_correction_paused')
@@ -1298,11 +1318,17 @@ def automatic_decision(root, step, *, inventory=None):
             raise ValueError('Automatic recovery original process identity changed')
         if runtime.process_matches(receipt, binding):return dict(base, reason='worker_resume_original_running')
     outcome = format_outcome or automatic_source(root, step, last)
+    diag = native_usage.transport_diagnostic(outcome.get('technical_diagnostic'))
+    if diag is not None and diag['original_call_state'] == 'unknown':
+        return stop('automatic_recovery_original_call_unknown')
+    reset_reason = native_recovery.context_reset_reason(outcome)
+    if reset_reason is not None and (diag is None or diag['original_call_state'] != 'terminal'):
+        return stop('automatic_recovery_original_call_unknown')
     try:_automatic_session(root, step, last, outcome);available = True
     except ResumeUnavailable:available = False
-    new_context_ok = (True if available
+    new_context_ok = (True if available and reset_reason is None
         else _automatic_new_context_scope(job, original, root=root, paths=paths, settings=settings))
-    if format_outcome is not None:
+    if format_outcome is not None and reset_reason is None:
         decided = native_recovery.format_decision(limits, used, session_available=available,
             already_fallback=any((c.read(c.regular(path / 'native-intent.json')).get('automatic_recovery') or {}).get('format_fallback')
                 for path in paths))
@@ -1317,7 +1343,8 @@ def automatic_decision(root, step, *, inventory=None):
     decided = native_recovery.decision(outcome, limits, used, session_available=available,
         activity_observed=outcome.get('native_activity_observed', False),
         jitter=((len(paths) * 37 % 101) / 50. - 1),
-        new_context_available=not available and new_context_ok)
+        new_context_available=(not available or reset_reason is not None) and new_context_ok,
+        context_reset_used=context_reset_used)
     if decided.get('action') in {'continue', 'retry'} and decided.get('startup_retry') and not new_context_ok:
         return stop('automatic_recovery_session_unavailable')
     return dict(base, **decided)
@@ -1357,8 +1384,7 @@ def validate_automatic(root, step, intent, *, prior_record=None, prior_intents=N
     if not check_current_session and accepted_intent is None:
         raise ValueError('Historical automatic recovery requires its exact accepted original intent')
     request = intent.get('automatic_recovery')
-    if settings is None:
-        settings = configuration_updates.for_step(root, step)
+    settings = _step_settings(root, step, policy=settings, job=job)
     supplied = (settings.get('resume_policy') or {}).get('automatic_recovery')
     if supplied is None:raise ValueError('Automatic recovery has no independent authorization')
     limits = native_recovery.policy(supplied)
@@ -1383,13 +1409,16 @@ def validate_automatic(root, step, intent, *, prior_record=None, prior_intents=N
         else _final_boundary_same_scope(root, step, job, prior_intent))
     if boundary and not same_scope:
         raise ValueError('Automatic recovery source is outside the active final boundary')
+    report_missing = native_recovery.completed_report_missing(outcome)
+    if report_missing and (same_scope or prior_intent.get('output_repair') is not None):
+        raise ValueError('Automatic recovery source is not an eligible unfinished task')
     first = execution.origin(root, step)
     if prior_paths is None:
         prior_paths = [first] if len(prior_intents) == 1 and prior_record == first else [
             first, *(first / 'continuations' / f'{i:03d}' for i in range(1, len(prior_intents)))]
         if len(prior_paths) != len(prior_intents) or prior_paths[-1] != prior_record:
             prior_paths = execution.records(root, step)[:len(prior_intents)]
-    completed = outcome.get('terminal_observed') is True
+    completed = outcome.get('terminal_observed') is True and not report_missing
     work_request = None
     if completed and intent.get('work_repair') is not None:
         work_request = _accepted_repair_request(root, step, intent, prior_record)
@@ -1441,9 +1470,24 @@ def validate_automatic(root, step, intent, *, prior_record=None, prior_intents=N
         elif 'scope_source_ref' in intent:
             raise ValueError('Ordinary automatic recovery cannot bind a narrow scope source')
     used = native_recovery.counters(prior_intents)
+    context_reset_used = any(item.get('context_reason') in native_recovery.AUTOMATIC_CONTEXT_RESET_REASONS
+        for item in prior_intents)
+    is_auto_new_context = (intent.get('continuation_kind') == 'reentry'
+        and intent.get('context_mode') == 'new_context' and intent.get('recovery_new_context') is True)
+    new_context_available = (is_auto_new_context and _automatic_new_context_scope(job, prior_intent,
+        root=root, paths=prior_paths, settings=settings, final_boundary=(boundary, same_scope)))
     if work_request is not None:
-        expected = native_recovery.work_decision(limits, used, session_available=bool(intent.get('session')))
+        if check_current_session and intent != accepted_intent:
+            try:_automatic_session(root,step,prior_record,outcome);available=True
+            except ResumeUnavailable:available=False
+        else:
+            available=bool(intent.get('session'))
+        expected = native_recovery.work_decision(limits, used, session_available=available)
     elif format_fallback:
+        diag = native_usage.transport_diagnostic(outcome.get('technical_diagnostic'))
+        if (native_recovery.context_reset_reason(outcome) is not None
+                or diag is not None and diag['original_call_state'] == 'unknown'):
+            raise ValueError('Automatic recovery differs from its original bounded failure')
         if intent == accepted_intent:
             # This exact admission already bound its session availability.
             # Re-arbitrating after mutable session cleanup would replace its
@@ -1455,9 +1499,17 @@ def validate_automatic(root, step, intent, *, prior_record=None, prior_intents=N
         expected = native_recovery.format_decision(limits, used, session_available=available,
             already_fallback=any((item.get('automatic_recovery') or {}).get('format_fallback') for item in prior_intents))
     else:
+        if check_current_session and intent != accepted_intent:
+            try:_automatic_session(root,step,prior_record,outcome);available=True
+            except ResumeUnavailable:available=False
+        else:
+            available=bool(intent.get('session'))
+        reset_reason = native_recovery.context_reset_reason(outcome)
         expected = native_recovery.decision(outcome, limits, used,
-            session_available=bool(intent.get('session')), activity_observed=outcome.get('native_activity_observed', False),
-            jitter=((intent['attempt'] * 37 % 101) / 50. - 1))
+            session_available=available, activity_observed=outcome.get('native_activity_observed', False),
+            jitter=((intent['attempt'] * 37 % 101) / 50. - 1),
+            new_context_available=(not available or reset_reason is not None) and new_context_available,
+            context_reset_used=context_reset_used)
         if (expected['reason']=='provider_quota_exhausted' and intent==accepted_intent
                 and intent.get('session')):
             # A new admission stops above. An exact ledger original retains
@@ -1470,9 +1522,13 @@ def validate_automatic(root, step, intent, *, prior_record=None, prior_intents=N
             or type(request.get('wait_seconds')) not in (int, float)
             or not 0 <= request['wait_seconds'] <= limits['max_wait_seconds'] - used['wait_seconds']):
         raise ValueError('Automatic recovery differs from its original bounded failure')
-    if request['startup_retry']:
+    if expected.get('new_context') is not None:
+        if (not is_auto_new_context or intent.get('context_reason') != expected['new_context']
+                or intent.get('session') is not None):
+            raise ValueError('Automatic new-context reentry changed its original scope')
+    if request['startup_retry'] or expected.get('new_context') is not None:
         if intent.get('session') is not None:raise ValueError('Unaccepted startup retry cannot acquire a session')
-        legacy_startup = (intent == accepted_intent and 'context_mode' not in intent
+        legacy_startup = (request['startup_retry'] and intent == accepted_intent and 'context_mode' not in intent
             and 'native_home' not in intent and 'science_resume' not in intent)
         if not legacy_startup:
             if intent.get('context_mode') != 'new_context':
@@ -1506,7 +1562,7 @@ def validate_automatic(root, step, intent, *, prior_record=None, prior_intents=N
         else:
             from . import backends
             expected_session=_accepted_automatic_session(outcome,original=prior_intent,
-                backend=backends.selected(settings),intent=intent)
+                backend=backends.selected(backends.role_settings(settings, job=job)),intent=intent)
         if intent.get('session') != expected_session:
             raise ValueError('Automatic recovery changed its original session')
 
@@ -1534,8 +1590,10 @@ def _automatic_start_locked(root, step, decision, *, inventory=None, recovery_wa
             for later in fork_runtime.local_steps(root, include_native=True) if later > step):
         raise ResumeUnavailable('worker_resume_successor_present')
     waited = (recovery_wait or {}).get('waited_seconds', 0.)
+    from . import backends
     settings = configuration_updates.for_step(root, step)
-    limits = native_recovery.policy(settings['resume_policy']['automatic_recovery'])
+    role_settings = backends.role_settings(settings, job=job)
+    limits = native_recovery.policy(role_settings['resume_policy']['automatic_recovery'])
     if (type(waited) not in (int, float) or not 0 <= waited <= limits['max_wait_seconds']-current['counters']['wait_seconds']):
         raise ResumeUnavailable('automatic_recovery_wait_limit')
     if current['delay_seconds'] and recovery_wait is None:
@@ -1590,12 +1648,12 @@ def _automatic_start_locked(root, step, decision, *, inventory=None, recovery_wa
         if projection_spec is not None:
             intent['repair_source_projection'] = projection_spec
         intent.update(execution.fresh_context_home(root, step, number,
-            policy=settings.get('resume_policy') or {}))
+            policy=role_settings.get('resume_policy') or {}))
     if not request['startup_retry']:
-        intent['session'] = _automatic_session_from_facts(root,step,source_outcome,original=original,policy=settings)
+        intent['session'] = _automatic_session_from_facts(root,step,source_outcome,original=original,policy=role_settings)
     validate_automatic(root, step, intent, prior_record=last,
         prior_intents=[c.read(c.regular(path / 'native-intent.json')) for path in paths], inventory=inventory,
-        settings=settings, job=job, repair_projection=(projection_spec if request['startup_retry'] else _UNSET))
+        settings=role_settings, job=job, repair_projection=(projection_spec if request['startup_retry'] else _UNSET))
     from . import accepted_budget
     accepted_budget.accept_native(root,step,record,intent)
     runtime.start(root, step, number)
@@ -1635,7 +1693,7 @@ def policy(value, launcher, *, backend=None):
 
 def validate_launcher(root, step=None):
     from . import backends
-    settings = configuration_updates.for_step(root, step) if step is not None else configuration_updates.current(root)
+    settings = _step_settings(root, step) if step is not None else configuration_updates.current(root)
     if backends.selected(settings).recovery_capability('resume').get('status') != 'supported':
         raise ResumeUnavailable('worker_resume_unsupported_backend')
     limits = settings.get('resume_policy')
@@ -1717,7 +1775,7 @@ def session(root, step, record, *, home=None, session_path=None, identity_proof=
     """Retain exact hook/session metadata; the transcript is an opaque original."""
     from . import backends
     from .native_usage import MetadataUnavailable
-    backend=backends.selected(configuration_updates.for_step(root, step))
+    backend=backends.selected(_step_settings(root, step))
     if backend.recovery_capability('resume').get('status') != 'supported':
         raise ResumeUnavailable('worker_resume_unsupported_backend')
     if (record/'native-outcome.json').exists():
@@ -1787,7 +1845,8 @@ def interruption(root, job, record):
         unsubmitted=_owner_unsubmitted_outcome(outcome,intent=source)
         if (outcome.get('cleanup')!='observed_group_cleaned' and not unsubmitted
                 or outcome.get('stop_reason')=='cleanup_unknown'
-                or outcome.get('returncode')==0 and outcome.get('terminal_observed') is True and not outcome.get('stop_reason')):
+                or outcome.get('returncode')==0 and outcome.get('terminal_observed') is True
+                    and not outcome.get('stop_reason') and not native_recovery.completed_report_missing(outcome)):
             raise ValueError('Interrupted cleanup has no qualified failed original')
     retained_meter=saved.get('retained_meter')
     if retained_meter is not None:
@@ -1865,7 +1924,7 @@ def validate_reentry_from_facts(root, job, intent, prior, *, saved, original, se
         author_verified=None, prior_paths=None, prior_intents=None, repair_valid=None,
         repair_projection=_UNSET, source_outcome=None):
     """Pure retained reentry validation; the operation owner acquires facts."""
-    from . import author_closeout
+    from . import author_closeout, native_recovery
     _validate_operator_interrupt(source_outcome,prior,job['step'],original)
     _validate_consultation_handoff(original,intent,source_outcome,accepted_intent=accepted_intent)
     anchor = intent.get('budget_slice', {})
@@ -1875,8 +1934,10 @@ def validate_reentry_from_facts(root, job, intent, prior, *, saved, original, se
         previous_seconds=saved['budget_slice']['advance_seconds'])
     if intent.get('explicit_recovery') is True and isinstance(accepted_anchor,dict):
         expected.update({key:accepted_anchor.get(key) for key in ('boot_id','advance_seconds','shared_limits')})
+    from . import backends as _reentry_backends
+    role_settings = _reentry_backends.role_settings(settings, job=job)
     home = str(execution.home_from_intent(root, job['step'], intent=original,
-        policy=settings.get('resume_policy') or {}))
+        policy=role_settings.get('resume_policy') or {}))
     selected = intent.get('session') or {}
     mode=intent.get('context_mode','same_session')
     if (intent.get('interruption') != dict(path=str(prior/'interruption.json'))
@@ -1949,17 +2010,48 @@ def validate_reentry_from_facts(root, job, intent, prior, *, saved, original, se
     elif 'scope_source_ref' in intent:
         raise ValueError('Ordinary reentry cannot bind a narrow scope source')
     if mode=='new_context':
-        policy = settings.get('resume_policy') or {}
+        policy = role_settings.get('resume_policy') or {}
         legacy_home = home if intent == accepted_intent and intent.get('automatic_recovery') is not None else None
         if (intent.get('session') is not None
                 or not execution.fresh_context_home_matches(root, job['step'], intent, policy=policy,
                     legacy_retained_home=legacy_home)
                 or intent.get('explicit_recovery') is not True):
             raise ValueError('New-context reentry changed its explicit original scope')
-    if intent.get('automatic_recovery') is not None and (mode!='new_context'
-            or intent.get('context_reason')!='automatic_session_unavailable'
-            or intent.get('recovery_new_context') is not True):
-        raise ValueError('Automatic new-context reentry changed its original scope')
+    if intent.get('automatic_recovery') is not None:
+        reset_outcome = source_outcome
+        if reset_outcome is None and ((Path(prior) / 'native-outcome.json').exists()
+                or (Path(prior) / 'native-outcome.json').is_symlink()):
+            reset_outcome = c.native_outcome(prior)
+        expected_reset = (native_recovery.context_reset_reason(reset_outcome)
+            if isinstance(reset_outcome, dict) else None)
+        if (reset_outcome is None or mode!='new_context'
+                or intent.get('context_reason') not in native_recovery.AUTOMATIC_NEW_CONTEXT_REASONS
+                or intent.get('recovery_new_context') is not True):
+            raise ValueError('Automatic new-context reentry changed its original scope')
+        if (intent.get('context_reason') in native_recovery.AUTOMATIC_CONTEXT_RESET_REASONS
+                or expected_reset is not None):
+            reset_diag = (native_usage.transport_diagnostic(reset_outcome.get('technical_diagnostic'))
+                if isinstance(reset_outcome, dict) else None)
+            if (reset_outcome is None
+                    or expected_reset != intent.get('context_reason')
+                    or reset_diag is None or reset_diag['original_call_state'] != 'terminal'):
+                raise ValueError('Automatic new-context reentry changed its original scope')
+            history = prior_intents
+            if history is None:
+                if prior_paths is None:
+                    first = execution.origin(root, job['step'])
+                    attempt = intent.get('attempt')
+                    prior_paths = ([first] if attempt == 1 and prior == first else
+                        [first, *(first / 'continuations' / f'{i:03d}' for i in range(1, attempt))]
+                        if type(attempt) is int and attempt >= 1 else [])
+                    if len(prior_paths) != attempt or not prior_paths or prior_paths[-1] != prior:
+                        prior_paths = execution.records(root, job['step'])[:attempt]
+                        if len(prior_paths) != attempt or not prior_paths or prior_paths[-1] != prior:
+                            raise ValueError('Automatic new-context reentry changed its original scope')
+                history = [c.read(c.regular(path / 'native-intent.json')) for path in prior_paths]
+            if any(item.get('context_reason') in native_recovery.AUTOMATIC_CONTEXT_RESET_REASONS
+                    for item in history):
+                raise ValueError('Automatic new-context reentry changed its original scope')
     _validate_new_context_brief(intent, None if is_author else saved_checkpoint, accepted_intent=accepted_intent)
     if mode=='new_context':pass
     elif (selected.get('home') != home or not isinstance(source_session,dict) or selected != source_session):
@@ -2004,7 +2096,11 @@ def _owner_interruption_proof(record, binding, outcome, stamp, *, intent=None, a
     quota_refused=native_recovery.quota_launch_refused(outcome,intent=intent)
     from .native_usage import transport_diagnostic
     diagnostic=transport_diagnostic(outcome.get('technical_diagnostic'))
-    if diagnostic is not None and diagnostic['original_call_state']=='unknown':
+    stalled=(diagnostic is not None and diagnostic['code']=='native_turn_stalled'
+        and native_recovery.context_reset_reason(outcome)=='automatic_turn_stalled')
+    if (diagnostic is not None and diagnostic['original_call_state']=='unknown'
+            or native_recovery.context_reset_reason(outcome) is not None
+                and (diagnostic is None or diagnostic['original_call_state']!='terminal')):
         raise ResumeUnavailable('unexpected_recovery_original_call_unknown')
     prelaunch=native_recovery.attempt_not_submitted(outcome,intent=intent)
     if outcome.get('stop_reason') in native_recovery.PRELAUNCH_REASONS and not prelaunch:
@@ -2036,6 +2132,13 @@ def _owner_interruption_proof(record, binding, outcome, stamp, *, intent=None, a
         raise ResumeUnavailable('unexpected_recovery_original_process_receipt_unavailable')
     if quota_refused and not {'runner-process.json','watchdog-process.json'}<=receipts.keys():
         raise ResumeUnavailable('unexpected_recovery_quota_stop_process_receipt_missing')
+    if stalled:
+        if not {'runner-process.json','native-process.json'}<=receipts.keys():
+            raise ResumeUnavailable('unexpected_recovery_original_process_receipt_unavailable')
+        references=outcome.get('execution_processes') or {}
+        if not isinstance(references,dict) or any(references.get(name)!=c.record_ref(record/name)
+                for name in ('runner-process.json','native-process.json')):
+            raise ResumeUnavailable('unexpected_recovery_original_process_identity_invalid')
     observed={}
     if receipts:
         actual=runtime.probe_owned_processes(receipts,binding,current_boot=stamp['boot_id'])
@@ -2072,9 +2175,11 @@ def _reenter_locked(root, step, *, explicit=False, expected_attempt=None, native
     state = runtime.node_state(root, step)
     original_outcome=(c.native_outcome(prior)
         if (prior/'native-outcome.json').exists() or (prior/'native-outcome.json').is_symlink() else None)
+    from . import native_recovery
     completed=bool(original_outcome and original_outcome.get('returncode')==0
         and original_outcome.get('terminal_observed') is True and not original_outcome.get('stop_reason')
-        and original_outcome.get('cleanup')=='observed_group_cleaned')
+        and original_outcome.get('cleanup')=='observed_group_cleaned'
+        and not native_recovery.completed_report_missing(original_outcome))
     if state in {'running','sealed','waiting','unstarted'} or state=='terminal' and (not explicit or completed):
         return c.read(c.regular(prior / 'native-intent.json'))
     if state != 'interrupted' and not explicit:
@@ -2126,14 +2231,15 @@ def _reenter_locked(root, step, *, explicit=False, expected_attempt=None, native
         raise ResumeUnavailable('worker_resume_interrupted_scope_unavailable')
     if correction.gate(root,step-1) is not None:
         raise ResumeUnavailable('worker_resume_correction_paused')
-    backend=backends.selected(settings).for_job(job)
+    role_settings = backends.role_settings(settings, job=job)
+    backend=backends.selected(role_settings).for_job(job)
     mode='new_context' if explicit and (new_context or not backend.supports_resume) else 'same_session'
     session_ref=None
     if mode=='same_session':
         try:
             validate_launcher(root,step)
             session_ref=(_automatic_session_from_facts(root,step,original_outcome,
-                original=original,policy=settings) if original_outcome is not None
+                original=original,policy=role_settings) if original_outcome is not None
                 else session(root,step,prior))
         except ResumeUnavailable:
             if not explicit:raise
@@ -2211,12 +2317,12 @@ def _reenter_locked(root, step, *, explicit=False, expected_attempt=None, native
     if session_ref is not None:intent['session']=session_ref
     else:
         intent.update(**execution.fresh_context_home(root, step, number,
-                policy=settings.get('resume_policy') or {}),
+                policy=role_settings.get('resume_policy') or {}),
             context_reason=context_reason or ('operator_selected_new_context' if new_context else 'native_resume_unsupported_backend'),
             science_resume=new_context_brief(stopped))
     if automatic is not None:
         intent['automatic_recovery']=automatic
-    validate_reentry_from_facts(root,job,intent,prior,saved=saved,original=original,settings=settings,
+    validate_reentry_from_facts(root,job,intent,prior,saved=saved,original=original,settings=role_settings,
         source_session=session_ref,accepted_anchor=anchor,saved_checkpoint=stopped,
         final_boundary=(boundary, same_scope),author_verified=author_verified,
         prior_paths=paths,repair_valid=repair_valid,repair_projection=repair_projection,
@@ -2291,7 +2397,7 @@ def seal_or_repair(root, step, *, inventory):
             saved = checkpoint.validate(root, job, record,inventory=inventory)
             outcome=inventory.native_outcome
             if (outcome.get('returncode') == 0 and not outcome.get('stop_reason')
-                    and (not outcome['usage']['unknown_steps'] or budget.native_completion_known(outcome, inventory.policy))):
+                    and (not outcome['usage']['unknown_steps'] or budget.native_completion_known(outcome, inventory.policy, job=job))):
                 if saved['science']['status'] != 'present':
                     # The seal consumer provides the bound output diagnosis/repair.
                     return c.seal_result_from_inventory(root, step,inventory=inventory)
@@ -2359,9 +2465,10 @@ def seal_or_repair(root, step, *, inventory):
         except ResumeUnavailable as error:
             return _work_exit(root,job,record,str(error),inventory=inventory)
     except OutputRepairRequired:
-        from . import managed_wait
+        from . import backends as _repair_backends, managed_wait
         managed_wait.check_ended_admission(root,inventory)
-        if not (inventory.policy.get('resume_policy') or {}).get('output_repair', False):
+        role_policy = _repair_backends.role_settings(inventory.policy, job=inventory.job)
+        if not (role_policy.get('resume_policy') or {}).get('output_repair', False):
             raise
         try:return start(root, step,inventory=inventory)
         except ResumeUnavailable as error:
@@ -2382,7 +2489,7 @@ def output_request(root, step, record, *, inventory, source_attempt=None, verify
     outcome = c.native_outcome(record)
     if (type(outcome.get('returncode')) is not int or outcome['returncode'] != 0
             or outcome.get('stop_reason')
-            or outcome['usage']['unknown_steps'] and not budget.native_completion_known(outcome, configuration_updates.for_step(root, step))):
+            or outcome['usage']['unknown_steps'] and not budget.native_completion_known(outcome, _step_settings(root, step, job=job), job=job)):
         raise ValueError('Output repair requires a known completed original turn')
     raw = record / 'science-output.json'
     if outcome.get('output_status') == 'missing':
@@ -2456,7 +2563,7 @@ def _accepted_repair_request(root, step, intent, prior, *, accepted_record=None)
             or request.get('raw_ref') != outcome.get('raw_ref')
             or type(outcome.get('returncode')) is not int or outcome['returncode'] != 0
             or outcome.get('stop_reason')
-            or outcome['usage']['unknown_steps'] and not budget.native_completion_known(outcome, configuration_updates.for_step(root, step))):
+            or outcome['usage']['unknown_steps'] and not budget.native_completion_known(outcome, _step_settings(root, step, job=job), job=job)):
         raise ValueError('Accepted repair changed its exact completed source')
     raw = prior / 'science-output.json'
     raw_present=raw.exists() or raw.is_symlink()
@@ -2489,7 +2596,7 @@ def validate_repair(root, step, intent, *, prior_record=None, prior_intents=None
     attempt = intent.get('attempt')
     if type(attempt) is not int or attempt < 1:
         raise ValueError('Repair lost its original attempt')
-    settings = configuration_updates.for_step(root, step)
+    settings = _step_settings(root, step)
     policy = settings.get('resume_policy') or {}
     automatic_work = (
         kind == 'automatic_recovery'
@@ -2571,7 +2678,7 @@ def validate_repair(root, step, intent, *, prior_record=None, prior_intents=None
 
 def validate_repair_chain(root, step, chain):
     """Terminal execution checks every repair source without replaying projections."""
-    policy=configuration_updates.for_step(root, step).get('resume_policy') or {}
+    policy=_step_settings(root, step).get('resume_policy') or {}
     for number, record in enumerate(chain[1:], 1):
         intent = c.read(c.regular(record / 'native-intent.json'))
         if intent.get('continuation_kind') == 'operator_resume':
@@ -2611,7 +2718,7 @@ def validate_fragment_chain(root, step, chain):
         intent = c.read(c.regular(record / 'native-intent.json'))
         if intent.get('continuation_kind') != 'fragment':
             continue
-        settings = configuration_updates.for_step(root, step)
+        settings = _step_settings(root, step, job=job)
         if not checkpoint.enabled_for_policy(job, settings=settings):
             raise ValueError('Fragment continuation requires the original ordinary W task')
         prior = chain[number - 1]
@@ -2622,7 +2729,7 @@ def validate_fragment_chain(root, step, chain):
         brief = checkpoint.resume(checkpoint=saved)
         if (intent.get('science_resume') != brief or saved['science']['status'] != 'present'
                 or original.get('returncode') != 0 or original.get('stop_reason')
-                or original['usage']['unknown_steps'] and not budget.native_completion_known(original, configuration_updates.for_step(root, step))):
+                or original['usage']['unknown_steps'] and not budget.native_completion_known(original, _step_settings(root, step), job=job)):
             raise ValueError('Fragment continuation has no qualified original continuing turn')
         mode = intent.get('context_mode')
         if mode != checkpoint.policy(settings['worker_fragment_policy'])['context']:
@@ -2653,7 +2760,7 @@ def _eligible_original(root, step, paths, *, successful=False, wait_runner=False
     meter = c.read(c.regular(last / 'usage.json')) if (last/'usage.json').exists() else None
     if meter is not None and native._usage_event(dict(type='turn.completed', usage=meter)) != meter:
         raise ResumeUnavailable('worker_resume_usage_unknown')
-    if meter is None and not budget.native_completion_known(outcome, configuration_updates.for_step(root, step)):
+    if meter is None and not budget.native_completion_known(outcome, _step_settings(root, step)):
         raise ResumeUnavailable('worker_resume_terminal_ineligible')
     binding = execution.identity(root, step, len(paths) - 1)
     for name in ('runner-process.json', 'native-process.json'):
@@ -2696,7 +2803,9 @@ def fragment_start(root, step, *, inventory):
     from . import correction
     if correction.gate(root, step - 1) is not None:
         raise ResumeUnavailable('worker_resume_correction_paused')
+    from . import backends as _frag_backends
     settings = configuration_updates.for_step(root, step)
+    role_settings = _frag_backends.role_settings(settings, job=job)
     from . import fork_runtime
     for later in (number for number in fork_runtime.local_steps(root, include_native=True) if number > step):
         if (execution.origin(root, later) / 'native-intent.json').exists():
@@ -2749,7 +2858,7 @@ def fragment_start(root, step, *, inventory):
         intent['session'] = session_ref
     else:
         intent.update(execution.fresh_context_home(root, step, number,
-            policy=settings.get('resume_policy') or {}))
+            policy=role_settings.get('resume_policy') or {}))
     from . import accepted_budget
     accepted_budget.accept_native(root,step,record,intent)
     runtime.start(root, step, number)
@@ -2872,15 +2981,16 @@ def _start_operator_resume(root, step, *, expected_attempt, native_intent_ref, n
         if runtime.process_matches(receipt,binding):
             raise ResumeUnavailable('worker_resume_original_running')
     worker_execution_bridge.stopped(source,binding)
-    backend=backends.selected(settings).for_job(job)
+    role_settings = backends.role_settings(settings, job=job)
+    backend=backends.selected(role_settings).for_job(job)
     mode='new_context' if new_context or not backend.supports_resume else 'same_session'
     session_ref=None
     if mode=='same_session':
-        limits=settings.get('resume_policy') or {}
+        limits=role_settings.get('resume_policy') or {}
         used=sum(item.get('continuation_kind') in {'repair','operator_resume'} and item.get('session') is not None for item in intents)
         if used >= limits.get('max_attempts',0):
             raise ResumeUnavailable('operator_resume_session_limit_select_new_context')
-        session_ref=_automatic_session_from_facts(root,step,outcome,original=original,policy=settings)
+        session_ref=_automatic_session_from_facts(root,step,outcome,original=original,policy=role_settings)
     profiles.validate_intent(settings,job,intents[0])
     meter=c.read(c.regular(source/'usage.json')) if (source/'usage.json').exists() else None
     current=head['current_native']
@@ -2906,13 +3016,13 @@ def _start_operator_resume(root, step, *, expected_attempt, native_intent_ref, n
         if handoff is not None:intent['worker_continuation']=copy.deepcopy(handoff)
     else:
         intent.update(execution.fresh_context_home(root, step, number,
-            policy=settings.get('resume_policy') or {}))
+            policy=role_settings.get('resume_policy') or {}))
         intent['context_reason']='operator_selected_new_context' if new_context else 'native_resume_unsupported_backend'
         intent['science_resume']=new_context_brief(stopped)
     if missing_process_receipts:
         intent['source_missing_process_receipts']=missing_process_receipts
     validate_operator_resume(root,step,intent,source,source=original,outcome=outcome,
-        interrupt=interrupt,saved_checkpoint=stopped,policy=settings.get('resume_policy') or {})
+        interrupt=interrupt,saved_checkpoint=stopped,policy=role_settings.get('resume_policy') or {})
     record.mkdir(parents=True,exist_ok=True)
     accepted_budget.accept_native(root,step,record,intent)
     (root/'pause.request').unlink(missing_ok=True)
@@ -2921,6 +3031,7 @@ def _start_operator_resume(root, step, *, expected_attempt, native_intent_ref, n
 
 
 def start(root, step, *, inventory=None, expected_attempt=None, after_interrupt=False, native_intent_ref=None, new_context=False):
+    from . import native_recovery
     from .protocol import require_current
     require_current(root)
     from . import contracts as _contracts
@@ -2940,7 +3051,8 @@ def start(root, step, *, inventory=None, expected_attempt=None, after_interrupt=
                 return native.wait_native(root,step,_reentry_started=execution.record(root,step)!=before)
             source_outcome=c.native_outcome(source)
             if (source_outcome.get('returncode')==0 and source_outcome.get('terminal_observed') is True
-                    and not source_outcome.get('stop_reason') and source_outcome.get('cleanup')=='observed_group_cleaned'):
+                    and not source_outcome.get('stop_reason') and source_outcome.get('cleanup')=='observed_group_cleaned'
+                    and not native_recovery.completed_report_missing(source_outcome)):
                 return native.wait_native(root,step)
             if source_outcome.get('stop_reason') not in {'operator_interrupt','provider_quota_exhausted'}:
                 before=paths[-1]
@@ -3185,7 +3297,8 @@ def wake_start(root,step,observations,*,inventory=None):
     outcome=_eligible_original(root,step,paths,successful=True,wait_runner=True)
     from . import backends, profiles
     settings=configuration_updates.for_step(root,step)
-    session_ref,context_reason=_wake_session(root,step,outcome=outcome,backend=backends.selected(settings))
+    role_settings=backends.role_settings(settings,job=job)
+    session_ref,context_reason=_wake_session(root,step,outcome=outcome,backend=backends.selected(role_settings))
     profile_binding=profiles.binding(settings,job)
     profiles.validate_intent(settings,job,c.read(paths[0]/'native-intent.json'))
     number=len(paths)

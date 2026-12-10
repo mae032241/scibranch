@@ -40,12 +40,11 @@ from .launch_contract import validate_launch_contract, validate_runtime_contract
 
 
 def framework_configuration(document, case, config, template):
-    """Normalize inert host bindings; never prepare an instance or start Codex."""
+    """Normalize inert host bindings; never prepare an instance or start a model."""
     from harbor_execution import harbor_agent
-    from scidiscovery.research_loop import backends, research_config
+    from scidiscovery.research_loop import backends, profiles, research_config
 
     profile, budget = document['profile'], document['budget']
-    template_path = case['config_template']
     private = Path(config.trials_dir) / config.trial_name / 'agent/scidiscovery-host'
     bindings = dict(INSTANCE_ROOT=str(private / 'instance'), OBJECTIVE=str(private / 'objective.md'),
         PUBLIC_ROOT=str(private / 'public'), NAVIGATION=str(private / 'navigation.md'),
@@ -61,16 +60,15 @@ def framework_configuration(document, case, config, template):
         closeout_seconds=config.agent.kwargs['closeout_seconds'],
         wall_deadline=dict(boot_id=harbor_agent.boot_id(), at_boottime=harbor_agent.boottime()
             + budget['max_seconds'] - config.agent.kwargs['closeout_seconds']))
-    expected_profile = {key: profile[key] for key in ('model', 'reasoning_effort', 'service_tier')}
-    expected_agent = dict(backend='codex', launcher=['codex'], **expected_profile)
-    roles = parsed.get('agent', {}).get('roles')
-    if roles is not None:
-        if (not isinstance(roles, dict) or set(roles) != {'W'}
-                or not isinstance(roles['W'], dict) or set(roles['W']) != {'subagents'}
-                or type(roles['W']['subagents']) is not bool):
-            raise ValueError('framework template permits only an explicit W subagents boolean override')
-        expected_agent['roles'] = roles
-    if (parsed.get('agent') != expected_agent
+    backend = profile.get('backend', 'codex')
+    profile_fields = ('model', 'reasoning_effort', 'service_tier') if backend == 'codex' else ('model', 'reasoning_effort')
+    expected_profile = {key: profile[key] for key in profile_fields}
+    expected_agent = dict(backend=backend, launcher=[backend], **expected_profile)
+    agent = parsed.get('agent', {})
+    agent_fields = {'roles', 'native'} if backend == 'pi' else {'roles'}
+    # The base launch stays pinned; role declarations use the core contract below.
+    if (not isinstance(agent, dict)
+            or {key: value for key, value in agent.items() if key not in agent_fields} != expected_agent
             or parsed.get('permissions') != profile['native_permissions']):
         raise ValueError('framework template differs from the exact Backend profile or permissions')
     execution = parsed['executor']['config']['configuration']
@@ -78,25 +76,48 @@ def framework_configuration(document, case, config, template):
             or execution.get('python_argv') != shape['argv']
             or execution.get('runner_mode', 'python') != shape['runtime']):
         raise ValueError('framework experiment deadline or original task runtime differs')
-    normalized = research_config.normalize(research_config.from_document(parsed, base=Path(template_path).parent))
+    declaration = research_config.from_document(parsed, base=private)
+    if backend == 'pi' and 'resume_policy' not in declaration:
+        from scidiscovery.research_loop import native_recovery
+        declaration['resume_policy'] = dict(backends.provider(backend).resume_policy_defaults(),
+            automatic_recovery=native_recovery.policy({}))
+    normalized = research_config.normalize(declaration, default_resume=backend != 'pi')
     settings = dict(native_backend=normalized['native_backend'],
         native_launcher_argv=normalized['launcher'], native_options=normalized['native_options'])
     permissions = backends.permission_summary(settings)
-    normalized_roles = normalized.get('role_profiles', {})
-    worker_subagents = normalized_roles.get('W', {}).get('subagents',
+    role_profiles = {role: profiles.selected(normalized, role) for role in profiles.ROLES}
+    normalized_roles_full = profiles.normalize(
+        normalized.get('role_profiles') or {},
+        dict(model=normalized['model'], reasoning_effort=normalized.get('reasoning_effort'),
+             service_tier=normalized.get('service_tier'), native_backend=backend),
+        normalized.get('worker_profiles'),
+        (normalized.get('skills') or {}).get('sets'))
+    role_backends = {role: row.get('backend', backend) for role, row in normalized_roles_full.items()}
+    role_launchers = {
+        role: row.get('launcher') or (normalized['launcher'] if role_backends[role] == backend
+            else backends.provider(role_backends[role]).default_launcher())
+        for role, row in normalized_roles_full.items()}
+    for role, row in normalized_roles_full.items():
+        if row.get('subagents') is True:
+            adapter = backends.selected(dict(native_backend=role_backends[role],
+                native_launcher_argv=role_launchers[role]))
+            if adapter.subagent_capability()['status'] == 'unsupported':
+                raise ValueError(f'Native subagents are unsupported by the selected Backend for {role}')
+    worker_subagents = normalized_roles_full['W'].get('subagents',
         normalized['native_options']['subagents'])
-    if (normalized['native_backend'] != 'codex'
+    expected_options = {**agent.get('native', {}), **profile['native_permissions']}
+    if (normalized['native_backend'] != backend
             or {key: normalized[key] for key in expected_profile} != expected_profile
-            or normalized_roles != (roles or {})
             or type(worker_subagents) is not bool
-            or worker_subagents != (roles['W']['subagents'] if roles else profile['native_permissions']['subagents'])
-            or normalized['native_options'] != profile['native_permissions']
+            or normalized['native_options'] != expected_options
             or permissions['requested'] != profile['native_permissions']
-            or permissions['effective'] != profile['native_permissions']
+            or (backend == 'codex' and permissions['effective'] != profile['native_permissions'])
             or normalized['max_seconds'] != budget['max_seconds'] - config.agent.kwargs['closeout_seconds']
             or normalized['max_tokens'] != budget['max_tokens']):
         raise ValueError('framework normalized profile, permissions or shared budget differs')
-    return dict(profile=expected_profile, permissions=permissions, worker_subagents=worker_subagents,
+    return dict(backend=backend, role_backends=role_backends, role_launchers=role_launchers,
+        profile=expected_profile, role_profiles=role_profiles,
+        permissions=permissions, worker_subagents=worker_subagents,
         budget={key: normalized[key] for key in ('max_seconds', 'max_tokens', 'max_steps')},
         runtime_total_seconds=budget['max_seconds'],
         closeout_seconds=config.agent.kwargs['closeout_seconds'],
@@ -119,14 +140,21 @@ def load_plan(path):
         raise ValueError('forbid_work_probe requires a deferred work config and a boolean value')
     profile, budget = document['profile'], document['budget']
     mode = document.get('mode', 'native')
-    if (document['version'] != 1 or profile['model'] != 'gpt-6.1-sol'
-            or profile['reasoning_effort'] not in ('low', 'medium', 'high', 'xhigh')
-            or profile['service_tier'] != 'default' or mode not in ('native', 'framework')):
+    backend = profile.get('backend', 'codex')
+    if (document['version'] != 1 or mode not in ('native', 'framework')
+            or backend not in ('codex', 'pi') or (backend == 'pi' and mode != 'framework')):
         raise ValueError('unsupported batch profile')
+    if backend == 'codex':
+        if (profile['model'] != 'gpt-6.1-sol'
+                or profile['reasoning_effort'] not in ('low', 'medium', 'high', 'xhigh')
+                or profile['service_tier'] != 'default'):
+            raise ValueError('unsupported batch profile')
+    elif 'service_tier' in profile:
+        raise ValueError('Pi does not support service_tier')
     if mode == 'native':
         if type(profile['ephemeral']) is not bool or profile['native_permissions'] != 'original_defaults':
             raise ValueError('unsupported native batch permissions')
-    elif profile['native_permissions'] != dict(workspace='workspace-write', network=False, web='disabled', subagents=False):
+    elif backend == 'codex' and profile['native_permissions'] != dict(workspace='workspace-write', network=False, web='disabled', subagents=False):
         raise ValueError('unsupported framework native permissions')
     for key in ('max_seconds', 'max_tokens'):
         value = budget[key]
@@ -266,11 +294,19 @@ def load_plan(path):
     return document, jobs
 
 
-def native_home_blockers():
+def native_home_blockers(backend='codex'):
     """Metadata only. Never create a write probe or substitute a native home."""
-    home = Path(os.environ.get('CODEX_HOME') or str(Path.home() / '.codex'))
+    if backend == 'pi':
+        from scidiscovery.research_loop.pi_namespace import agent_directory
+        home = agent_directory()
+        label = 'Pi agent directory'
+    elif backend == 'codex':
+        home = Path(os.environ.get('CODEX_HOME') or str(Path.home() / '.codex'))
+        label = 'CODEX_HOME'
+    else:
+        raise ValueError('unsupported batch backend')
     if not home.is_dir() or not os.access(home, os.W_OK) or os.statvfs(home).f_flag & os.ST_RDONLY:
-        return ['original native CODEX_HOME must be writable in the launching host terminal: ' + str(home)]
+        return ['original native ' + label + ' must be writable in the launching host terminal: ' + str(home)]
     return []
 
 
@@ -288,13 +324,29 @@ async def preflight(document, jobs, *, check_native_home=True):
         native_home_checked=check_native_home,
         remaining_launch_prerequisites=[] if check_native_home else ['original_native_home_writable'],
         no_model_or_container_started=True, scientific_model_qualified=False)
-    blockers = native_home_blockers() if check_native_home else []
+    required_backends = [document['profile'].get('backend', 'codex')]
+    launchers = []
+    for job in jobs:
+        contract = job.get('framework_contract') or {}
+        if contract:
+            launchers.extend(argv[0] for argv in contract['role_launchers'].values())
+        else:
+            launchers.append(document['profile'].get('backend', 'codex'))
+        for name in (contract.get('backend'), *(contract.get('role_backends') or {}).values()):
+            if name and name not in required_backends:
+                required_backends.append(name)
+    blockers = []
+    if check_native_home:
+        for req_backend in required_backends:
+            if req_backend != 'protocol':
+                blockers.extend(native_home_blockers(req_backend))
     if blockers:
         return dict(**scope, ready=False, launch_ready=False, blockers=blockers)
     if version('harbor') != '0.25.0' or sys.platform != 'linux' or list(DockerEnvironment.runtime().engine) != ['docker']:
         raise RuntimeError('original Harbor 0.25.0 Linux Docker is required')
-    if not all(shutil.which(name) for name in ('codex', 'docker')):
-        raise RuntimeError('original codex and docker launchers must exist')
+    for name in dict.fromkeys([*launchers, 'docker']):
+        if not shutil.which(name):
+            raise RuntimeError('original launcher must exist: ' + name)
     if CACHED_COMPOSE.read_text() != CACHED_COMPOSE_TEXT:
         raise RuntimeError('shared cached Compose changed')
     if document['kernel_probe_image'] != DockerEnvironment._EGRESS_CONTROL_KERNEL_PROBE_IMAGE:

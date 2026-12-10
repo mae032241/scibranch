@@ -359,10 +359,11 @@ def test_warning_alone_qualifies_exact_hooks_but_duplicate_does_not(tmp_path):
 def test_metadata_only_hooks_omit_context_limit_and_qualify_native_null(tmp_path):
     declared=notice.definition(tmp_path,0)
     assert declared['PostToolUse'][0]['hooks'][0]['additionalContextLimit']==0
+    assert declared['PostToolUse'][0]['hooks'][0]['timeout']==notice.METADATA_HOOK_TIMEOUT_SECONDS
     for name in ('PostModelRequest','PostCompact'):
         handler=declared[name][0]['hooks'][0]
         assert 'additionalContextLimit' not in handler
-        assert handler['async'] is False and handler['timeout']==5
+        assert handler['async'] is False and handler['timeout']==notice.METADATA_HOOK_TIMEOUT_SECONDS
     candidate=hook_metadata(tmp_path,declared=declared)
     assert {hook['eventName']:hook['additionalContextLimit'] for hook in candidate['data'][0]['hooks']}==dict(
         postToolUse=0,postModelRequest=None,postCompact=None)
@@ -372,6 +373,31 @@ def test_metadata_only_hooks_omit_context_limit_and_qualify_native_null(tmp_path
         next(hook for hook in altered['data'][0]['hooks'] if hook['eventName']==event)['additionalContextLimit']=0
         with pytest.raises(ValueError,match='definition did not qualify'):
             notice.validate_hook_trust(hook_metadata(tmp_path),altered,declared,tmp_path)
+
+
+def test_publish_metadata_atomically_replaces_without_fsync(tmp_path,monkeypatch):
+    path=tmp_path/'metadata.json'
+    previous=dict(version=1,acknowledged=0)
+    value=dict(version=1,acknowledged=1)
+    path.write_text(json.dumps(previous))
+    replace=notice.os.replace
+    replacements=[]
+
+    def fail_fsync(fd):
+        pytest.fail('Ephemeral metadata publication must not call fsync')
+
+    def checked_replace(temporary,destination):
+        assert destination==path and temporary!=path and temporary.parent==path.parent
+        assert notice.read_metadata(path)==previous
+        assert notice.read_metadata(temporary)==value
+        replacements.append(temporary)
+        replace(temporary,destination)
+
+    monkeypatch.setattr(notice.os,'fsync',fail_fsync)
+    monkeypatch.setattr(notice.os,'replace',checked_replace)
+    notice._publish_metadata(path,value)
+    assert notice.read_metadata(path)==value
+    assert len(replacements)==1 and not replacements[0].exists()
 
 
 def test_native_warning_for_old_metadata_context_declaration_remains_unqualified(tmp_path):
@@ -1070,25 +1096,40 @@ def test_worker_shared_time_countdown_is_bounded_and_delivered(tmp_path,remainin
     assert notice.hook_output(tmp_path,1) is None
 
 
-@pytest.mark.parametrize('remaining,lead',[
-    (104.9,'Shared time <=25% (~104s left).'),
-    (0.,'Shared time <=25% (~0s left).'),
-    (10**100,'Shared time <=25% remaining.'),
-    (1e308,'Shared time <=25% remaining.'),
-    (10**1000,'Shared time <=25% remaining.'),
-    (None,'Shared time <=25% remaining.'),
-    (True,'Shared time <=25% remaining.'),
-    (-1.,'Shared time <=25% remaining.'),
-    (float('inf'),'Shared time <=25% remaining.'),
-    (float('nan'),'Shared time <=25% remaining.')])
-def test_worker_shared_time_early_text_is_bounded_and_has_no_assessor(remaining,lead):
-    text=notice.worker_shared_time_early_text(remaining)
+@pytest.mark.parametrize('percent',[25,35])
+@pytest.mark.parametrize('remaining,countdown',[
+    (104.9,104),
+    (0.,0),
+    (10**100,None),
+    (1e308,None),
+    (10**1000,None),
+    (None,None),
+    (True,None),
+    (-1.,None),
+    (float('inf'),None),
+    (float('nan'),None)])
+def test_worker_shared_time_early_text_is_bounded_and_has_no_assessor(remaining,countdown,percent):
+    text=notice.worker_shared_time_early_text(remaining,percent=percent)
+    lead=(f'Shared time <={percent}% (~{countdown}s left).' if countdown is not None
+        else f'Shared time <={percent}% remaining.')
     assert text==lead+(' Prioritize decisive checks, register your best verified candidate, '
         'and avoid oversized runs near cutoff. Permissions hold; unknown usage != 0.')
     assert len(text.encode())<=notice.MAX_NOTICE_BYTES
     assert 'A' not in text and 'handoff' not in text and 'reviewer' not in text
-    if lead=='Shared time <=25% remaining.':
+    assert notice.notice_key('time',dict(cause='shared',text=text),shared_exhausted=False)=='time-shared-early'
+    alert=notice.closeout_notice(dict(role='W',worker_delivery_owner=True),{},dimension='time',
+        target_reached=False,shared_reached=False,shared_early=True,wall_deadline=True,
+        shared_remaining=remaining,shared_early_percent=percent)
+    assert alert==dict(cause='shared',text=text)
+    assert notice.notice_key('time',alert,shared_exhausted=False)=='time-shared-early'
+    if percent==25 and countdown is None:
         assert text==notice.WORKER_SHARED_TIME_EARLY_TEXT
+
+
+@pytest.mark.parametrize('percent',[None,True,False,0,-1,100,101,25.0,'35'])
+def test_worker_shared_time_early_rejects_invalid_percent(percent):
+    with pytest.raises(ValueError):
+        notice.worker_shared_time_early_text(percent=percent)
 
 
 @pytest.mark.parametrize('kind',['worker','delivery_review','delivery_review_resume_closed'])
@@ -1293,23 +1334,38 @@ def test_delivery_correction_node_time_notice_is_unchanged(exhausted):
     assert len(alert['text'].encode('utf-8'))<=notice.MAX_NOTICE_BYTES
 
 
-@pytest.mark.parametrize('remaining',[0.,120.,9999.,10**100,None,float('nan')])
-def test_worker_delivery_owner_shared_time_near_omits_a_handoff_and_skips_consultations(remaining):
+@pytest.mark.parametrize('percent',[10,25])
+@pytest.mark.parametrize('remaining,countdown',[
+    (0.,0),(.99,0),(11.99,11),(104.9,104),(120.,120),(9999.,9999),
+    (99_999_999.,99_999_999),(100_000_000.,None),
+    (10**100,None),(1e308,None),(10**1000,None),
+    (None,None),(True,None),(False,None),(-1.,None),
+    (float('inf'),None),(float('-inf'),None),(float('nan'),None),('120',None)])
+def test_worker_delivery_owner_shared_time_near_omits_a_handoff_and_skips_consultations(remaining,countdown,percent):
     owner_job=dict(role='W',worker_delivery_owner=True)
     alert=notice.closeout_notice(owner_job,{},dimension='time',target_reached=False,shared_reached=False,
-        shared_risk=True,wall_deadline=True,shared_remaining=remaining)
+        shared_risk=True,wall_deadline=True,shared_remaining=remaining,shared_risk_percent=percent)
     text=alert['text']
     assert alert['cause']=='shared'
-    assert text==notice.worker_shared_time_near_text(remaining,worker_delivery_owner=True)
+    assert text==notice.worker_shared_time_near_text(remaining,worker_delivery_owner=True,percent=percent)
+    lead=(f'Shared time <={percent}% (~{countdown}s left).' if countdown is not None
+        else f'Shared time <={percent}% remaining.')
+    assert text==lead+(' Host stops at wall deadline. Stop new checks/consultations; submit retained candidate, '
+        'evidence and gaps via stage_intent=decision now. Never replay unknown calls.')
     assert len(text.encode('utf-8'))<=notice.MAX_NOTICE_BYTES
-    assert 'for A handoff' not in text
-    assert 'Skip heavy checks/consultations' in text
-    assert 'use stage_intent=decision now' in text
-    assert 'Never replay unknown calls.' in text
+    assert 'A' not in text and all(word not in text.lower() for word in ('handoff','reviewer','rework'))
+    assert notice.notice_key('time',alert,shared_exhausted=False)=='time-shared-risk'
     non_owner=notice.closeout_notice(dict(role='W'),{},dimension='time',target_reached=False,shared_reached=False,
-        shared_risk=True,wall_deadline=True,shared_remaining=remaining)
+        shared_risk=True,wall_deadline=True,shared_remaining=remaining,shared_risk_percent=percent)
     assert 'for A handoff' in non_owner['text']
     assert len(non_owner['text'].encode('utf-8'))<=notice.MAX_NOTICE_BYTES
+
+
+@pytest.mark.parametrize('percent',[None,True,False,0,-1,100,101,10.0,'15'])
+@pytest.mark.parametrize('owner',[False,True])
+def test_worker_shared_time_near_rejects_invalid_percent(percent,owner):
+    with pytest.raises(ValueError):
+        notice.worker_shared_time_near_text(worker_delivery_owner=owner,percent=percent)
 
 
 def test_worker_investment_notice_omits_a_when_review_consultation_disabled():

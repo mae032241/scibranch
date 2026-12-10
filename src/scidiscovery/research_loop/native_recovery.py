@@ -48,7 +48,7 @@ _PERMANENT = _HARD_QUOTA | {
     'invalid_request_error', 'invalid_json_schema', 'bad_request', 'model_not_found', 'unsupported_model',
     'invalid_model', 'invalid_configuration', 'configuration_error',
     'context_length_exceeded', 'unsupported_parameter', 'invalid_parameter',
-    'resource_not_found', 'executor_version_incompatible',
+    'resource_not_found', 'executor_version_incompatible', 'native_session_payload_invalid',
 }
 _TEMPORARY = {
     'rate_limit_exceeded', 'rate_limit_error', 'too_many_requests', 'capacity_exceeded',
@@ -57,7 +57,10 @@ _TEMPORARY = {
     'internal_server_error', 'connection_error', 'connection_failed', 'connection_reset',
     'stream_disconnected', 'stream_error', 'timeout', 'request_timeout',
 }
-_INCOMPLETE = {'turn_incomplete', 'turn_interrupted', 'response_incomplete'}
+_INCOMPLETE = {'turn_incomplete', 'turn_interrupted', 'response_incomplete', 'native_turn_stalled'}
+_CONTEXT_RESET_CODES = frozenset({'native_turn_stalled', 'native_session_payload_invalid'})
+AUTOMATIC_CONTEXT_RESET_REASONS = frozenset({'automatic_turn_stalled', 'automatic_context_poisoned'})
+AUTOMATIC_NEW_CONTEXT_REASONS = frozenset({'automatic_session_unavailable'}) | AUTOMATIC_CONTEXT_RESET_REASONS
 _JSON_ERROR_MESSAGE_LIMIT = 16 * 1024
 _JSON_ERROR_MAX_DEPTH = 2
 _JSON_ERROR_MAX_LAYERS = 16
@@ -280,6 +283,11 @@ def combine(failures, *, completed_before=None):
     retry = [item['retry_after_seconds'] for item in failures if item.get('retry_after_seconds') is not None]
     result=dict(selected, retry_after_seconds=max(retry, default=None),
                 not_accepted=all(item.get('not_accepted') is True for item in failures))
+    result['codes'] = list(dict.fromkeys([
+        *selected.get('codes', ()),
+        *(code for item in failures for code in item.get('codes', ())
+            if code in _CONTEXT_RESET_CODES),
+    ]))
     if 'submission_stage' in result and not all(
             'native_rpc_rejected' in (item.get('codes') or ())
             and item.get('submission_stage')==result['submission_stage']
@@ -311,12 +319,49 @@ def counters(intents):
     return result
 
 
+def context_reset_reason(outcome):
+    from .native_usage import transport_diagnostic
+    codes=(outcome.get('native_failure') or {}).get('codes', ())
+    diagnostic=transport_diagnostic(outcome.get('technical_diagnostic'))
+    if ('native_turn_stalled' in codes
+            or diagnostic is not None and diagnostic.get('code')=='native_turn_stalled'):
+        return 'automatic_turn_stalled'
+    if 'native_session_payload_invalid' in codes:
+        return 'automatic_context_poisoned'
+    return None
+
+
+def completed_report_missing(outcome):
+    """The native owner confirmed completion but received no scientific report."""
+    from .native_usage import transport_diagnostic
+    if not isinstance(outcome,dict):return False
+    diagnostic=transport_diagnostic(outcome.get('technical_diagnostic'))
+    return (outcome.get('terminal_observed') is True
+        and type(outcome.get('returncode')) is int and outcome['returncode']==0
+        and outcome.get('output_status') in {'missing','report_missing'}
+        and not outcome.get('stop_reason') and outcome.get('native_failure') is None
+        and outcome.get('cleanup')=='observed_group_cleaned'
+        and (diagnostic is None or diagnostic['original_call_state']=='terminal'))
+
+
+def completed_outcome(outcome):
+    """A finished report boundary, retaining the historical terminal fallback."""
+    return not completed_report_missing(outcome) and (
+        outcome.get('terminal_observed') is True or (
+            outcome.get('terminal_observed') is not False
+            and outcome.get('returncode') == 0 and not outcome.get('stop_reason')))
+
+
 def recoverable_source(outcome):
     from .native_usage import transport_diagnostic
     diagnostic=transport_diagnostic(outcome.get('technical_diagnostic')) if isinstance(outcome,dict) else None
+    if isinstance(outcome,dict) and context_reset_reason(outcome) is not None:
+        if diagnostic is None or diagnostic['original_call_state']!='terminal':return False
     if diagnostic is not None and diagnostic['original_call_state']=='unknown':return False
-    return (isinstance(outcome, dict) and outcome.get('terminal_observed') is False
-        and (outcome.get('native_failure') or {}).get('category') in {'temporary','incomplete','permanent','unknown'}
+    return completed_report_missing(outcome) or (isinstance(outcome, dict) and outcome.get('terminal_observed') is False
+        and ((outcome.get('native_failure') or {}).get('category') in {'temporary','incomplete','permanent','unknown'}
+            or diagnostic is not None and diagnostic.get('code')=='native_turn_stalled'
+                and diagnostic['original_call_state']=='terminal')
         and outcome.get('stop_reason') in {None,'native_failure_event'}
         and outcome.get('cleanup') == 'observed_group_cleaned')
 
@@ -400,24 +445,39 @@ def work_decision(limits, used, *, session_available):
 
 
 def decision(outcome, limits, used, *, session_available, activity_observed=False, jitter=0.,
-        new_context_available=False):
+        new_context_available=False, context_reset_used=False):
     """Choose one action after lifecycle, exact-process and managed-call gates.
 
     new_context_available means the caller verified that the only remaining
-    obstacle is the unavailable original session; the same finite limits then
-    admit one explicit new native context instead of a session resume.
+    obstacle is the original session or a bounded context reset; the same
+    finite limits then admit an explicit new native context.
     """
     result = dict(action='stop', reason='automatic_recovery_unknown_failure', counters=dict(used))
     if not limits['enabled']:return dict(result, action='none', reason='automatic_recovery_disabled')
     failure = outcome.get('native_failure')
-    if outcome.get('terminal_observed') is True:
+    report_missing=completed_report_missing(outcome)
+    if outcome.get('terminal_observed') is True and not report_missing:
         return dict(result, action='none', reason='automatic_recovery_completed_turn')
+    if report_missing:failure=dict(category='incomplete',retry_after_seconds=None)
     if provider_quota_exhausted(failure):
         return dict(result, reason='provider_quota_exhausted')
     from .native_usage import transport_diagnostic
     diagnostic=transport_diagnostic(outcome.get('technical_diagnostic'))
+    reset_reason=context_reset_reason(outcome)
     if diagnostic is not None and diagnostic['original_call_state']=='unknown':
         return dict(result, reason='automatic_recovery_original_call_unknown')
+    if reset_reason is not None:
+        if diagnostic is None or diagnostic['original_call_state']!='terminal':
+            return dict(result, reason='automatic_recovery_original_call_unknown')
+        if context_reset_used:return dict(result, reason='automatic_recovery_context_reset_limit')
+        if not new_context_available:return dict(result, reason='automatic_recovery_context_reset_unavailable')
+        if _attempt_limit_reached(limits, used):return dict(result, reason='automatic_recovery_attempt_limit')
+        if used['retries'] >= limits['max_retries']:return dict(result, reason='automatic_recovery_retry_limit')
+        if used['wait_seconds'] > limits['max_wait_seconds']:return dict(result, reason='automatic_recovery_wait_limit')
+        return dict(result, action='retry',
+            reason='native_turn_stalled' if reset_reason=='automatic_turn_stalled' else 'native_context_poisoned',
+            delay_seconds=0., startup_retry=False, new_context=reset_reason,
+            retry_after_seconds=failure.get('retry_after_seconds') if isinstance(failure,dict) else None)
     if not isinstance(failure, dict):return result
     category = failure.get('category')
     if category not in {'temporary', 'incomplete', 'permanent', 'unknown'}:return result
@@ -449,7 +509,7 @@ def decision(outcome, limits, used, *, session_available, activity_observed=Fals
         return dict(result, reason='automatic_recovery_retry_after_limit')
     if used['wait_seconds'] + delay > limits['max_wait_seconds']:
         return dict(result, reason='automatic_recovery_wait_limit')
-    result = dict(result, action=action, reason='native_' + category, delay_seconds=delay,
+    result = dict(result, action=action, reason='native_report_missing' if report_missing else 'native_' + category, delay_seconds=delay,
                 startup_retry=startup, retry_after_seconds=failure.get('retry_after_seconds'))
     if fresh:result['new_context'] = 'automatic_session_unavailable'
     return result
