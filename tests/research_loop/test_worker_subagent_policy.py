@@ -214,7 +214,7 @@ def test_worker_subagent_role_contract_scoping_for_disabled_fallback_and_deliver
     correction=guidance.role_contract(correction_job)
     assert guidance.purpose(correction_job)=='delivery_correction'
     assert 'bounded focused check' in correction
-    assert 'Do not declare new mechanisms, widen the research or consult other roles.' in correction
+    assert 'Do not declare new mechanisms, widen research or consult other roles.' in correction
     assert 'explore 2-3 materially different routes' not in correction
     assert 'code/<route>/' not in correction
     assert guardrail in correction

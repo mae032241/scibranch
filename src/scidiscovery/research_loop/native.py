@@ -1117,7 +1117,7 @@ def wait_native(root: Path, step: int, *, _reentry_started=False, inventory=None
                 if decision['action'] in {'continue','retry'}:
                     raise continuation.AutomaticRecoveryRequired(decision,inventory=inventory)
                 if (decision['action']=='stop'
-                    and decision['reason'] in {'automatic_recovery_attempt_limit','automatic_recovery_retry_limit',
+                    and decision.get('reason') in {'automatic_recovery_attempt_limit','automatic_recovery_retry_limit',
                         'automatic_recovery_continue_limit','automatic_recovery_wait_limit'}
                     and job.get('purpose')=='worker_consultation' and job.get('role') in {'H','A','E'}
                     and native_recovery.completed_report_missing(inventory.native_outcome)):

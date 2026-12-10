@@ -670,8 +670,8 @@ def test_missing_usage_is_only_a_lower_bound_for_verified_recoverable_source(tmp
     contracts.write(record / 'native-outcome.json', outcome)
     monkeypatch.setattr(budget, 'node_limits', lambda root, job, *, settings=None: policy)
     monkeypatch.setattr(budget.contracts, 'settings', lambda root, job=None: {})
-    monkeypatch.setattr(budget, 'native_completion_known', lambda outcome, settings: False)
-    monkeypatch.setattr(controller.continuation, '_automatic_source_from_facts', lambda record, *, policy, intent, outcome: outcome)
+    monkeypatch.setattr(budget, 'native_completion_known', lambda outcome, settings=None, **kwargs: False)
+    monkeypatch.setattr(controller.continuation, '_automatic_source_from_facts', lambda record, *, policy, intent, outcome, job=None: outcome)
     keyword = dict(automatic_recovery=dict(action='retry')) if automatic else {}
     if allowed:
         assert budget._attempt_consumption(root, job, [record], **keyword) == (0, 2.)
@@ -706,8 +706,8 @@ def accepted_without_source_usage(tmp_path, monkeypatch):
     contracts.write(current / 'native-intent.json', intent)
     monkeypatch.setattr(budget, 'node_limits', lambda root, job, *, settings=None: policy)
     monkeypatch.setattr(budget.contracts, 'settings', lambda root, job=None: {})
-    monkeypatch.setattr(budget, 'native_completion_known', lambda outcome, settings: False)
-    monkeypatch.setattr(controller.continuation, '_automatic_source_from_facts', lambda record, *, policy, intent, outcome: outcome)
+    monkeypatch.setattr(budget, 'native_completion_known', lambda outcome, settings=None, **kwargs: False)
+    monkeypatch.setattr(controller.continuation, '_automatic_source_from_facts', lambda record, *, policy, intent, outcome, job=None: outcome)
     monkeypatch.setattr(budget, 'node_mode', lambda root: 'soft')
     # Lifecycle/source validation owns the records reader. This fixture tests
     # the budget's exact accepted-intent and prior-slice consumption boundary.

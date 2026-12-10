@@ -90,7 +90,7 @@ except ModuleNotFoundError:
  import tomli as tomllib
 args=sys.argv[1:];work=pathlib.Path(os.environ['THIN_HWA_WORKSPACE']);config={}
 assert os.environ['THIN_HWA_ROLE']=='H'
-kind=(work/'work/output-kind').read_text();assert kind in {'valid','badjson','missingfield','wrongtype','empty','missing-final','unknown'}
+kind=(work/'work/output-kind').read_text();assert kind in {'valid','badjson','missingfield','wrongtype','nonobject','empty','missing-final','unknown'}
 def merge(target,update):
  for key,value in update.items():
   if isinstance(value,dict) and isinstance(target.get(key),dict):merge(target[key],value)
@@ -141,7 +141,7 @@ if resumed:
  assert 'Fix only the JSON or layout problem diagnosed below and return the complete JSON.' in prompt
  assert 'Keep the science, plans and limitations as they were.' in prompt
  assert 'Do no new work, rerun nothing and resubmit nothing.' in prompt
- assert '"code":"'+('invalid_json' if kind in {'badjson','empty'} else 'invalid_fields')+'"' in prompt
+ assert '"code":"'+('invalid_json' if kind in {'badjson','nonobject'} else 'invalid_fields')+'"' in prompt
  (work/'work/repair-prompt').write_text(prompt)
 else:
  transcript.parent.mkdir(parents=True,exist_ok=True);transcript.write_bytes(b'opaque native original\n')
@@ -156,7 +156,7 @@ payload=dict(summary='Retained finding',scientific_result='Completed experiment 
  search_plan=None,next_action='wait',route_reason='Bounded output repaired')
 if bad and kind=='missingfield':del payload['summary']
 if bad and kind=='wrongtype':payload['limitations']='not an array'
-raw=('{invalid JSON' if kind=='badjson' else '' if kind=='empty' else json.dumps(payload)) if bad else json.dumps(payload)
+raw=('{invalid JSON' if kind=='badjson' else '[]' if kind=='nonobject' else '' if kind=='empty' else json.dumps(payload)) if bad else json.dumps(payload)
 (work/('work/repaired-final.json' if resumed else 'work/original-final.json')).write_text(raw)
 if kind!='missing-final':
  send(dict(method='item/completed',params=dict(threadId=thread,turnId=turn_id,
@@ -305,10 +305,10 @@ def assert_qualified_h_output_repair(tmp_path,monkeypatch,kind):
     assert (c.workspace(root,1)/'work/launches').read_text()=='exec\nresume\n'
     before={p:p.read_bytes() for p in first.iterdir() if p.is_file()}
     assert intent['continuation_kind']=='repair' and intent['native_profile']==c.read(first/'native-intent.json')['native_profile']
-    assert intent['output_repair']['code']==('invalid_json' if kind in {'badjson','empty'} else 'invalid_fields')
+    assert intent['output_repair']['code']==('invalid_json' if kind in {'badjson','nonobject'} else 'invalid_fields')
     if kind=='missingfield':assert 'summary' not in json.loads((first/'science-output.json').read_text())
     if kind=='wrongtype':assert json.loads((first/'science-output.json').read_text())['limitations']=='not an array'
-    if kind=='empty':assert (first/'science-output.json').read_bytes()==b''
+    if kind=='nonobject':assert (first/'science-output.json').read_bytes()==b'[]'
     for record,name in ((first,'original-final.json'),(current,'repaired-final.json')):
         outcome=c.read(record/'native-outcome.json')
         assert outcome['budget_notification']['status']=='available'
@@ -330,7 +330,7 @@ def assert_qualified_h_output_repair(tmp_path,monkeypatch,kind):
     assert (c.workspace(root,1)/'work/completed-experiment').read_text()=='one completed execution'
 
 
-@pytest.mark.parametrize('kind', ['wrongtype','empty'])
+@pytest.mark.parametrize('kind', ['wrongtype','nonobject'])
 @pytest.mark.process_e2e
 def test_known_output_failure_keeps_execution_facts_and_repairs(tmp_path,monkeypatch,kind):
     assert_qualified_h_output_repair(tmp_path,monkeypatch,kind)
@@ -545,7 +545,8 @@ def test_terminal_repair_rechecks_initial_bad_output_before_seal(tmp_path,monkey
 
 
 @pytest.mark.parametrize('kind,code,phase', [
-    pytest.param('missing-final','final_unavailable','turn_completion',id='missing-final'),
+    pytest.param('missing-final','native_execution_stopped','turn_completion',id='missing-final'),
+    pytest.param('empty','native_execution_stopped','turn_completion',id='empty'),
     pytest.param('unknown','native_terminal_unreported','event_stream',id='unknown')])
 @pytest.mark.process_e2e
 def test_incomplete_native_final_retains_unknown_original_without_repair(tmp_path,monkeypatch,kind,code,phase):
@@ -556,20 +557,28 @@ def test_incomplete_native_final_retains_unknown_original_without_repair(tmp_pat
         native.execute_native(root,1)
     first=wait_runner(root);outcome=c.read(first/'native-outcome.json')
     assert outcome['native_started'] is True and outcome['returncode']==1
-    # Transport diagnostics retain the unknown call; they are not turn.failed.
-    assert outcome['terminal_observed'] is False and outcome['stop_reason'] is None
-    assert outcome['native_failure'] is None
+    if kind=='unknown':
+        # Transport diagnostics retain the unknown call; they are not turn.failed.
+        assert outcome['terminal_observed'] is False and outcome['stop_reason'] is None
+        assert outcome['native_failure'] is None
+        diagnostic=dict(phase=phase,code=code,original_call_state='unknown',thread_bound=True,
+            turn_bound=True,next_action='reconcile_original_without_replay')
+        assert outcome['technical_diagnostic']==diagnostic
+    else:
+        # Completed turns with a missing or empty final emit recoverable turn.incomplete;
+        # without automatic_recovery enabled they stop without output_repair or replay.
+        assert outcome['terminal_observed'] is False and outcome['stop_reason']=='native_failure_event'
+        assert outcome['native_failure']['category']=='incomplete'
+        assert outcome['technical_diagnostic']==dict(phase=phase,code=code,original_call_state='terminal',
+            thread_bound=True,turn_bound=True,next_action='inspect_terminal_original')
     assert outcome['cleanup']=='observed_group_cleaned' and outcome['budget_notification']['status']=='available'
-    diagnostic=dict(phase=phase,code=code,original_call_state='unknown',thread_bound=True,
-        turn_bound=True,next_action='reconcile_original_without_replay')
-    if kind=='missing-final':
-        diagnostic['public_error']=dict(code='ValueError',diagnostic='ValueError: final unavailable')
-    assert outcome['technical_diagnostic']==diagnostic
     assert outcome['native_identity']['session']['source']=='native_metadata_hooks'
-    assert outcome['metering']['coverage']=='unknown' and outcome['metering']['reason']=='terminal_usage_unreported'
+    assert outcome['metering']['coverage']=='unknown' and outcome['metering']['reason']==(
+        'terminal_usage_unreported' if kind=='unknown' else 'native_failure_event')
     assert not (first/'science-output.json').exists() and not (first/'result.pending.json').exists()
     assert 'output_status' not in outcome and outcome.get('raw_ref') is None
     assert (outcome['terminal_evidence']['final'] is None)==(kind=='missing-final')
+    if kind=='empty':assert outcome['terminal_evidence']['final']['size_bytes']==0
     assert native.usage(root)['unknown_steps']==[1] and native.usage(root)['observed_tokens']==14
     original={p:p.read_bytes() for p in first.iterdir() if p.is_file()}
     inputs={p:p.read_bytes() for p in (root/'jobs/001.json',first/'science-result.schema.json',c.workspace(root,1)/'science-task.json',Path(outcome['native_identity']['session']['path']))}

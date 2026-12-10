@@ -48,7 +48,7 @@ _TOOL_BATCHING_GUIDANCE_V1 = (
 _TOOL_BATCHING_GUIDANCE_V2 = _TOOL_BATCHING_GUIDANCE_V1.replace(
     'Prefer apply_patch', 'When available, prefer apply_patch'
 )
-TOOL_BATCHING_GUIDANCE = (
+_TOOL_BATCHING_GUIDANCE_V3 = (
     'Minimize model round-trips on Pi: '
     '(1) When creating a script to run immediately (e.g., code/*.py with python or exp run), write it via a heredoc '
     "(cat <<'EOF' > code/script.py ... EOF) and run it in ONE bash call instead of splitting write and bash across two turns. "
@@ -57,9 +57,19 @@ TOOL_BATCHING_GUIDANCE = (
     '(3) For multi-file or multi-hunk edits without immediate execution, use apply_patch (when available) or batch disjoint hunks in edit.edits[]. '
     '(4) Group closely related diagnostics or ablations into one script and one exp run when they share inputs, and read output_preview before opening log files.'
 )
+TOOL_BATCHING_GUIDANCE = (
+    'Minimize model round-trips on Pi: '
+    '(1) When the current role and task permit writing and execution, create a short script via a heredoc and run it '
+    "through the task's declared execution entry in ONE bash call instead of splitting write and bash across two turns. "
+    '(2) Issue multiple independent tool calls in a single assistant turn whenever reading multiple files '
+    '(parent conclusions, stdout/stderr, metrics) or, when writing is permitted, editing/creating multiple independent files in parallel. '
+    '(3) When writing is permitted, use apply_patch (when available) or batch disjoint hunks in edit.edits[] for multi-file or multi-hunk edits. '
+    "(4) When execution is permitted, group closely related diagnostics or ablations into one script and one run through the task's declared execution entry when they share inputs, and read output_preview before opening log files."
+)
 LEGACY_TOOL_BATCHING_GUIDANCE = _TOOL_BATCHING_GUIDANCE_V1
 ALLOWED_TOOL_BATCHING_GUIDANCES = (
     TOOL_BATCHING_GUIDANCE,
+    _TOOL_BATCHING_GUIDANCE_V3,
     _TOOL_BATCHING_GUIDANCE_V2,
     _TOOL_BATCHING_GUIDANCE_V1,
 )
