@@ -35,17 +35,34 @@ PARTICIPANT_SCOPE = 'pi_controlled_session_v1'
 PARTICIPANT_PROOF = 'pi_controlled_native_v1'
 BASE_TOOLS = 'read,bash,edit,write,grep,find,ls'
 PATCH_TOOLS = BASE_TOOLS + ',apply_patch'
-TOOL_BATCHING_GUIDANCE = (
+_TOOL_BATCHING_GUIDANCE_V1 = (
     'Minimize model round-trips on Pi: '
     '(1) Issue multiple independent tool calls in a single assistant turn whenever reading multiple files '
     '(such as parent conclusions, stdout/stderr, or metrics), writing companion scripts, or running independent checks. '
-    '(2) When available, prefer apply_patch to create or update multiple files in one call, and prefer edit (batching disjoint hunks '
+    '(2) Prefer apply_patch to create or update multiple files in one call, and prefer edit (batching disjoint hunks '
     'in edits[]) over rewriting whole files with write. '
     '(3) When creating or updating small scripts to run immediately, combine writing, running exp run, and printing key metrics '
     'into fewer turns, and read output_preview before opening log files. '
     '(4) Group closely related diagnostics or ablations into one script and one exp run when they share inputs.'
 )
-LEGACY_TOOL_BATCHING_GUIDANCE = TOOL_BATCHING_GUIDANCE.replace('When available, prefer apply_patch', 'Prefer apply_patch')
+_TOOL_BATCHING_GUIDANCE_V2 = _TOOL_BATCHING_GUIDANCE_V1.replace(
+    'Prefer apply_patch', 'When available, prefer apply_patch'
+)
+TOOL_BATCHING_GUIDANCE = (
+    'Minimize model round-trips on Pi: '
+    '(1) When creating a script to run immediately (e.g., code/*.py with python or exp run), write it via a heredoc '
+    "(cat <<'EOF' > code/script.py ... EOF) and run it in ONE bash call instead of splitting write and bash across two turns. "
+    '(2) Issue multiple independent tool calls in a single assistant turn whenever reading multiple files '
+    '(parent conclusions, stdout/stderr, metrics) or editing/creating multiple independent files in parallel. '
+    '(3) For multi-file or multi-hunk edits without immediate execution, use apply_patch (when available) or batch disjoint hunks in edit.edits[]. '
+    '(4) Group closely related diagnostics or ablations into one script and one exp run when they share inputs, and read output_preview before opening log files.'
+)
+LEGACY_TOOL_BATCHING_GUIDANCE = _TOOL_BATCHING_GUIDANCE_V1
+ALLOWED_TOOL_BATCHING_GUIDANCES = (
+    TOOL_BATCHING_GUIDANCE,
+    _TOOL_BATCHING_GUIDANCE_V2,
+    _TOOL_BATCHING_GUIDANCE_V1,
+)
 CATALOG_TIMEOUT_SECONDS = 5
 CATALOG_MAX_BYTES = 1_000_000
 CATALOG_THINKING_ORDER = ('off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')

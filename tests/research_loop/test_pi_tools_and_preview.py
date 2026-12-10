@@ -112,10 +112,11 @@ def test_pi_tools_extension_staging_readonly_and_transport_whitelist(tmp_path):
     bad_argv = [*good_argv[:-1], str(tmp_path / 'rogue.ts')]
     with pytest.raises(pi_transport.TransportFault, match='invalid_launcher'):
         pi_transport._arguments(bad_argv, observation=proof)
-    legacy = list(good_argv)
-    legacy[tool_slot] = 'read,bash,edit,write,grep,find,ls'
-    legacy[legacy.index('--append-system-prompt') + 1] = pi.LEGACY_TOOL_BATCHING_GUIDANCE
-    pi_transport._arguments(legacy, observation=proof)
+    for historical in pi.ALLOWED_TOOL_BATCHING_GUIDANCES:
+        legacy = list(good_argv)
+        legacy[tool_slot] = 'read,bash,edit,write,grep,find,ls'
+        legacy[legacy.index('--append-system-prompt') + 1] = historical
+        pi_transport._arguments(legacy, observation=proof)
 
     # Read-only Pi sessions must NOT stage apply_patch tools extension.
     ro_home = tmp_path / 'ro-home'; ro_work = tmp_path / 'ro-work'

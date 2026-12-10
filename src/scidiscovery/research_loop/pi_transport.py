@@ -667,7 +667,7 @@ def _arguments(argv, *, observation=None, resource_mode='closed'):
     if option('--mode') != 'rpc': raise TransportFault('invalid_launcher')
     provider, model, thinking = option('--provider'), option('--model'), option('--thinking')
     from .pi_backend import (validate_profile, RESOURCE_FLAGS, resource_flags, BASE_TOOLS, PATCH_TOOLS,
-        TOOL_BATCHING_GUIDANCE, LEGACY_TOOL_BATCHING_GUIDANCE)
+        ALLOWED_TOOL_BATCHING_GUIDANCES)
     from . import pi_tools
     flags = resource_flags(resource_mode)
     validate_profile(dict(model=provider + '/' + model, reasoning_effort=thinking))
@@ -698,7 +698,7 @@ def _arguments(argv, *, observation=None, resource_mode='closed'):
             else:
                 raise TransportFault('invalid_launcher')
         elif flag == '--append-system-prompt':
-            if flag in seen or value not in (TOOL_BATCHING_GUIDANCE, LEGACY_TOOL_BATCHING_GUIDANCE):
+            if flag in seen or value not in ALLOWED_TOOL_BATCHING_GUIDANCES:
                 raise TransportFault('invalid_launcher')
             seen.add(flag)
         elif flag == '--skill':
