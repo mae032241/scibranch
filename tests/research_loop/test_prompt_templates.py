@@ -337,7 +337,7 @@ def test_assessor_returns_feasible_primary_gaps_before_accepting_limitations():
         'physical or cross-modal conflicts',
         'unsupported primary claim',
         'leakage or holdout/stress failures beyond tolerance',
-        'premature narrow-route stops with evidenced gaps',
+        'premature narrow-route stops or untested rivals flipping a hard gate',
         'stronger grounded candidates discarded for marginal gains or unchecked shortcuts',
         'runtime near or over target',
     ):
@@ -345,19 +345,15 @@ def test_assessor_returns_feasible_primary_gaps_before_accepting_limitations():
         assert clause not in phase
     for phase_clause in (
         'Beating a baseline never closes a primary or runtime gap.',
-        'On early or narrow-route submissions with budget remaining, probe unverified risks directly:',
-        'within open return routes and budget',
-        'real-data discrepancies',
-        'slice/boundary errors',
-        'recall/coverage gaps',
-        'material logic/code flaws',
-        'runtime bottlenecks',
-        'fragile single-route assumptions with clear headroom',
-        'unverified core probes via `limitations`',
-        'timeouts under tight limits are missing evidence; only adequate-timeout representative runs prove slowness',
-        'return via resume_research on deciding evidence, or deliver promptly once probes confirm solid margin.',
+        "Before accepting W's rationale on a pivotal hard-gate assumption—even if summaries match—steelman the strongest rival from original objective and data.",
+        'An untested rival with a feasible original-data discriminating probe is not irreducible uncertainty:',
+        'early/narrow-route risks (discrepancies, boundary/recall, code/runtime)',
+        'never excuse them via `limitations`',
+        'tight timeouts are missing evidence',
+        "Return via an open route only if probes falsify W's claim or leave a feasible check/fix; otherwise deliver with stated limits.",
     ):
         assert phase_clause in phase
+    assert 'resume_research' not in phase
     assert 'unquantified reproduction mismatches' not in phase
     raw = prompts.sections('role_a')[section]
     assert '{{> role_a#delivery_judgment}}' not in raw
@@ -450,6 +446,7 @@ def test_delivery_review_contracts_and_fixed_responses_fit_frozen_byte_bounds(
     assert probe_size <= contracts.MAX_FIXED_RESPONSE_BYTES - 400
 
 
+@pytest.mark.parametrize('phase', ['initial', 'reassessment', 'unknown'])
 @pytest.mark.parametrize('remaining,used,stateful,section', [
     (300., 0, True, 'delivery_return_routing_correction_only'),
     (600., 0, True, 'delivery_return_routing_full'),
@@ -457,18 +454,22 @@ def test_delivery_review_contracts_and_fixed_responses_fit_frozen_byte_bounds(
     (900., 0, False, 'delivery_return_routing_full'),
     (900., 1, False, 'delivery_return_routing_resume_only'),
 ])
-def test_delivery_review_contract_selects_available_return_routing(remaining, used, stateful, section):
+def test_delivery_review_contract_selects_available_return_routing(phase, remaining, used, stateful, section):
     job = dict(step=3, role='A', evidence_return=delivery_review.make('delivery_review', 2, used))
     if stateful:
         job['delivery_review_state'] = dict(version=1, lineage_known=True, resume_research_used=0,
             max_resume_research=2, window=dict(seconds_remaining=remaining,
                 total_seconds=3600., rework_seconds=600.))
-    rendered = guidance.role_contract(job, review_phase='unknown')
+    expected_phase = (guidance.DELIVERY_REVIEW_CURRENT_EVIDENCE if phase == 'unknown'
+        else guidance.DELIVERY_REASSESSMENT_CONVERGENCE if phase == 'reassessment' or used
+        else guidance.DELIVERY_HIGH_LEVERAGE_GAPS)
+    rendered = guidance.role_contract(job, review_phase=phase)
     assert rendered == prompts.render('role_a', 'contract_delivery_review_open',
-        phase=guidance.DELIVERY_REVIEW_CURRENT_EVIDENCE, return_routing=prompts.load('role_a', section))
+        phase=expected_phase, return_routing=prompts.load('role_a', section))
     assert '{{' not in rendered and '}}' not in rendered
     if section == 'delivery_return_routing_correction_only':
-        assert 'Full resume_research is closed' in rendered
+        assert 'Full resume_research is closed.' in rendered
+        assert rendered.count('resume_research') == 1
         assert 'use resume_research when' not in rendered
         assert 'under resume_research' not in rendered
     elif section == 'delivery_return_routing_resume_only':
