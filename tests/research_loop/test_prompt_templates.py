@@ -264,7 +264,11 @@ def test_worker_delivery_validation_requires_individual_probes_and_runtime_trade
         assert rendered in worker
         assert 'Treat every hard gate, independent primary objective, and runtime target as first-class from day one: strong averages never mask a failing gate or runtime bottleneck.' in worker
         assert 'On tails and outliers, prioritize reproducible structural errors affecting primary objectives (such as ranking reversals or physical model breaks) over irreducible random noise.' in worker
-        assert 'never downgrade open feasible gaps into `limitations`.' in worker
+        assert 'Explore a distinct method family when existing evidence indicates a feasible route could materially change primary outcomes, worst slices, or runtime—not for speculative sweeps unlikely to change the decision.' in worker
+        assert 'Keep exploratory checks fast and bounded. Use a representative full workload when scale could change the decision or to verify an end-to-end claim.' in worker
+        assert 'while a material failure, an unresolved validation gap, or a credible opportunity to improve an open primary objective admits a feasible check or improvement that could change the decision.' in worker
+        assert 'Once no such work remains, submit the verified candidate promptly rather than burning remaining budget on speculative detours.' in worker
+        assert 'Push beyond the first working or baseline-beating candidate:' not in worker
 
 
 @pytest.mark.parametrize('section', ['contract_delivery_review_open', 'contract_delivery_review_closed'])
@@ -333,6 +337,7 @@ def test_assessor_returns_feasible_primary_gaps_before_accepting_limitations():
         'physical or cross-modal conflicts',
         'unsupported primary claim',
         'leakage or holdout/stress failures beyond tolerance',
+        'premature narrow-route stops with evidenced gaps',
         'stronger grounded candidates discarded for marginal gains or unchecked shortcuts',
         'runtime near or over target',
     ):
@@ -340,15 +345,17 @@ def test_assessor_returns_feasible_primary_gaps_before_accepting_limitations():
         assert clause not in phase
     for phase_clause in (
         'Beating a baseline never closes a primary or runtime gap.',
-        'Within open return routes and budget',
+        'On early or narrow-route submissions with budget remaining, probe unverified risks directly:',
+        'within open return routes and budget',
         'real-data discrepancies',
         'slice/boundary errors',
-        'recall gaps',
+        'recall/coverage gaps',
         'material logic/code flaws',
-        'runtime bottlenecks or unverified core probes',
-        'via `limitations`',
+        'runtime bottlenecks',
+        'fragile single-route assumptions with clear headroom',
+        'unverified core probes via `limitations`',
         'timeouts under tight limits are missing evidence; only adequate-timeout representative runs prove slowness',
-        'deliver once feasible rework ends.',
+        'return via resume_research on deciding evidence, or deliver promptly once probes confirm solid margin.',
     ):
         assert phase_clause in phase
     assert 'unquantified reproduction mismatches' not in phase
