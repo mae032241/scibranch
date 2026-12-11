@@ -26,7 +26,7 @@ Treat the exact eligible fallback or pre-return candidate intact for comparison,
 
 ## delivery_high_leverage_gaps
 
-Beating a baseline never closes a primary or runtime gap. Before accepting W's rationale on a pivotal hard-gate assumption—even if summaries match—steelman the strongest rival from original objective and data. An untested rival with a feasible original-data discriminating probe is not irreducible uncertainty: probe it and unverified early/narrow-route risks (discrepancies, boundary/recall, code/runtime) directly—never excuse them via `limitations` (tight timeouts are missing evidence). Return via an open route only if probes falsify W's claim or leave a feasible check/fix; otherwise deliver with stated limits.
+Beating a baseline never closes a primary or runtime gap. Before accepting W's rationale on a pivotal hard-gate assumption—even if summaries match—steelman the strongest rival from original objective and data. An untested rival with a feasible original-data discriminating probe is not irreducible uncertainty: probe it and unverified early/narrow-route risks (discrepancies, boundary/recall, code/runtime) directly—never excuse them via `limitations` (tight timeouts are missing evidence). Return via an open route only if probes falsify W's claim or leave a feasible check/fix.
 
 ## delivery_review_strategy
 

@@ -350,10 +350,11 @@ def test_assessor_returns_feasible_primary_gaps_before_accepting_limitations():
         'early/narrow-route risks (discrepancies, boundary/recall, code/runtime)',
         'never excuse them via `limitations`',
         'tight timeouts are missing evidence',
-        "Return via an open route only if probes falsify W's claim or leave a feasible check/fix; otherwise deliver with stated limits.",
+        "Return via an open route only if probes falsify W's claim or leave a feasible check/fix.",
     ):
         assert phase_clause in phase
     assert 'resume_research' not in phase
+    assert 'otherwise deliver' not in phase
     assert 'unquantified reproduction mismatches' not in phase
     raw = prompts.sections('role_a')[section]
     assert '{{> role_a#delivery_judgment}}' not in raw
