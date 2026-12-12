@@ -250,11 +250,14 @@ def test_extract_probe_help_has_no_raw_template_markers():
 def test_worker_delivery_validation_requires_individual_probes_and_runtime_tradeoffs():
     rendered = prompts.load('role_w', 'delivery_validation')
     for clause in (
-        'Audit each hard gate and independent graded output separately so no strong average masks a failing gate.',
-        'Where applicable to primary objectives, run decision-changing checks within permissions',
-        'reproducible structural tail/outlier residuals (rather than overfitting irreducible random noise)',
-        'invariants across admissible extremes, rescalings and boundaries.',
-        'verify end-to-end targets directly, profile bottlenecks and tail anomalies, and tune accuracy-vs-runtime tradeoffs rather than over-solving tolerances.',
+        'verify each hard gate and independent graded output separately',
+        'Reuse valid checks.',
+        'Prioritize reproducible structural errors over random noise.',
+        'invariants at admissible extremes, rescalings and boundaries',
+        'Verify end-to-end claims on a representative full workload.',
+        'measure end-to-end performance against the stated objective',
+        'profile bottlenecks and balance speed with required accuracy',
+        'Avoid over-solving tolerances.',
         'do not run a separate whole-package pre-audit before final delivery.',
     ):
         assert clause in rendered
@@ -262,10 +265,10 @@ def test_worker_delivery_validation_requires_individual_probes_and_runtime_trade
     for guidance_by_role in (guidance.ADVISORY_WORKER_FIRST, guidance.WORKER_DELIVERY_OWNER):
         worker = guidance_by_role['W']
         assert rendered in worker
-        assert 'Treat every hard gate, independent primary objective, and runtime target as first-class from day one: strong averages never mask a failing gate or runtime bottleneck.' in worker
-        assert 'On tails and outliers, prioritize reproducible structural errors affecting primary objectives (such as ranking reversals or physical model breaks) over irreducible random noise.' in worker
-        assert 'Explore a distinct method family when existing evidence indicates a feasible route could materially change primary outcomes, worst slices, or runtime—not for speculative sweeps unlikely to change the decision.' in worker
-        assert 'Keep exploratory checks fast and bounded. Use a representative full workload when scale could change the decision or to verify an end-to-end claim.' in worker
+        assert 'Identify hard gates, independent objectives and runtime limits early.' in worker
+        assert 'Compare feasible alternatives under comparable conditions and reuse adequate evidence.' in worker
+        assert 'Before dropping a direction, distinguish method failure from bugs or weak tests.' in worker
+        assert 'Keep exploratory checks fast and bounded and adapt when results change the next step.' in worker
         assert 'while a material failure, an unresolved validation gap, or a credible opportunity to improve an open primary objective admits a feasible check or improvement that could change the decision.' in worker
         assert 'Once no such work remains, submit the verified candidate promptly rather than burning remaining budget on speculative detours.' in worker
         assert 'Push beyond the first working or baseline-beating candidate:' not in worker
@@ -277,28 +280,30 @@ def test_assessor_delivery_review_requires_direct_probes_and_preserves_existing_
         rendered = prompts.render('role_a', section, phase='Frozen phase.',
             return_routing=prompts.load('role_a', 'delivery_return_routing_full'))
         for clause in (
-            'Directly check original requirements, graded outputs and gates on original inputs and exact candidate bytes, and state uncovered scopes.',
+            'Check original requirements, graded outputs and hard gates on exact candidate bytes and original inputs.',
+            'State uncovered scopes.',
             'Use continue_w only for one focused check',
             'use resume_research when they require new mechanisms',
-            'without prescribing specific algorithms, model families or implementation routes',
+            'Leave methods to W.',
             'Do not repeat unchanged returns or return solely for unused budget or irreducible uncertainty.',
-            'When no feasible high-leverage return remains, deliver the best usable candidate with stated limitations; '
-            'choose finish only if none is responsibly deliverable (unmet delivery condition, major factual conflict or disqualifying uncertainty).',
+            'deliver the best usable candidate with stated limitations.',
+            'Choose finish only if none is responsibly deliverable',
+            'unmet delivery condition, major factual conflict or disqualifying uncertainty',
         ):
             assert clause in rendered
         assert 'distinguish suspicions from confirmed findings' not in rendered
     else:
         rendered = prompts.load('role_a', section)
         for clause in (
-            'The control-plane rework gate is closed. Choose only deliver or finish;',
-            'do not return work, request a correction or start another research round.',
-            'Directly verify unverified original requirements, graded outputs, gates and worst/borderline items on exact candidate bytes where permitted',
-            "static inspection or W's prose alone is insufficient",
-            'Preserve verified results on unchanged bytes',
-            're-verify all primary objectives, gates and prior witnesses for regressions where permitted.',
+            'The control-plane rework gate is closed. Choose only deliver or finish.',
+            'Reuse verified evidence for unaffected work',
+            'check affected objectives, gates and prior witnesses for regressions where permitted.',
+            'Choose finish only when no retained candidate is responsibly deliverable',
             'Report achievements, shortcomings, unverified targets and limitations.',
         ):
             assert clause in rendered
+        for forbidden in ('continue_w', 'resume_research', 'decision_request', 'verify it first'):
+            assert forbidden not in rendered
     assert guidance.DELIVERY_CANDIDATE_COMPARISON in rendered
     assert prompts.load('role_a', 'delivery_review_strategy') in rendered
     assert '{{' not in rendered and '}}' not in rendered
@@ -331,34 +336,37 @@ def test_assessor_returns_feasible_primary_gaps_before_accepting_limitations():
     text = prompts.render('role_a', section, phase=phase,
         return_routing=prompts.load('role_a', 'delivery_return_routing_full'))
     for clause in (
-        'return material defects or high-risk gaps',
-        'feasible original-data discriminating check or fix',
+        'Return material defects or high-risk gaps only when',
+        'a feasible original-data check or fix within remaining permissions and time could change the decision',
         'severe unexplained errors',
         'physical or cross-modal conflicts',
-        'unsupported primary claim',
-        'leakage or holdout/stress failures beyond tolerance',
-        'premature narrow-route stops or untested rivals flipping a hard gate',
-        'stronger grounded candidates discarded for marginal gains or unchecked shortcuts',
-        'runtime near or over target',
+        'unsupported primary claims',
+        'leakage, failed holdouts',
+        'discarded candidates better supported by the original objectives and evidence',
+        'unchecked shortcuts or runtime at risk',
+        'Bundle actionable gaps in one decision_request with the evidence and decision-changing outcome.',
     ):
         assert text.count(clause) == 1
         assert clause not in phase
     for phase_clause in (
-        'Beating a baseline never closes a primary or runtime gap.',
-        "Before accepting W's rationale on a pivotal hard-gate assumption—even if summaries match—steelman the strongest rival from original objective and data.",
-        'An untested rival with a feasible original-data discriminating probe is not irreducible uncertainty:',
-        'early/narrow-route risks (discrepancies, boundary/recall, code/runtime)',
-        'never excuse them via `limitations`',
-        'tight timeouts are missing evidence',
-        "Return via an open route only if probes falsify W's claim or leave a feasible check/fix.",
+        'Beating a baseline alone does not establish primary or runtime targets.',
+        'For a pivotal assumption, test the strongest credible rival',
+        'when a feasible original-data probe could change the decision.',
+        'Check material risks from early stopping or narrow coverage.',
+        'Use feasible decision-changing probes before citing limitations.',
+        'A short probe timeout alone cannot establish a runtime violation.',
+        'Apply the same standard to W and rivals.',
+        'Require discriminating evidence to overturn a supported conclusion.',
     ):
         assert phase_clause in phase
+    assert 'Return via an open route' not in phase
     assert 'resume_research' not in phase
     assert 'otherwise deliver' not in phase
     assert 'unquantified reproduction mismatches' not in phase
     raw = prompts.sections('role_a')[section]
     assert '{{> role_a#delivery_judgment}}' not in raw
     assert '{{return_routing}}' in raw and '{{phase}}' in raw
+    assert raw.index('{{return_routing}}') < raw.index('{{phase}}')
 
 
 @pytest.mark.parametrize('section', ['contract_delivery_review_open', 'contract_delivery_review_closed'])
@@ -369,17 +377,26 @@ def test_assessor_audits_full_scope_from_first_principles_and_probes_top_risks(s
         if section == 'contract_delivery_review_open' else prompts.load('role_a', section))
     assert text.count(strategy) == 1
     for clause in (
-        'Audit every requirement and enumerable real-data item/regime lacking independent evidence (including items W omitted or called settled)',
-        "from first principles—scrutinize W's modeling assumptions and result logic rather than re-running W's tests",
-        'Inspect frozen code/history (`inputs/code`, `inputs/code.git`), logs and physical/math invariants',
-        'where permitted, batch lightweight schema/invariant checks and probe unverified gates',
-        'worst/borderline outliers',
+        'Check original requirements, graded outputs and hard gates on exact candidate bytes and original inputs.',
+        'Cover every item required by the task.',
+        'For material gaps or changed evidence, inspect relevant assumptions, logic',
+        'frozen code/history (`inputs/code`, `inputs/code.git`), logs and invariants independently',
+        'Where permitted, batch direct probes of material gaps',
+        'including omitted cases, worst or borderline items',
         'unexplained reversals',
-        'full end-to-end runtime',
-        "without skipping them on W's prose alone",
+        'runtime claims',
+        'State uncovered scopes.',
     ):
         assert clause in strategy
     assert 'exact-byte reproduction' not in strategy
+
+
+def test_assessor_reassessment_reuses_evidence_and_checks_affected_work():
+    text = guidance.DELIVERY_REASSESSMENT_CONVERGENCE
+    assert 'If a correction was requested, verify it first.' in text
+    assert 'Reuse valid evidence for unaffected work.' in text
+    assert 'Recheck affected objectives, gates and prior witnesses directly where permitted.' in text
+    assert 'Broaden checks when shared changes or conflicting evidence could invalidate earlier results.' in text
 
 
 @pytest.mark.parametrize('section', [
@@ -418,6 +435,7 @@ def test_delivery_review_contracts_and_fixed_responses_fit_frozen_byte_bounds(
     rendered = job['role_purpose_instruction'] = guidance.role_contract(job, review_phase=phase)
     expected = prompts.load('role_a', section)
     if section == 'contract_delivery_review_closed':
+        expected_phase = None
         assert rendered == expected
     else:
         expected_phase = (guidance.DELIVERY_REVIEW_CURRENT_EVIDENCE if phase == 'unknown'
@@ -425,6 +443,9 @@ def test_delivery_review_contracts_and_fixed_responses_fit_frozen_byte_bounds(
             else guidance.DELIVERY_HIGH_LEVERAGE_GAPS)
         assert rendered == prompts.render('role_a', 'contract_delivery_review_open',
             phase=expected_phase, return_routing=expected)
+    for advice in (guidance.DELIVERY_HIGH_LEVERAGE_GAPS,
+            guidance.DELIVERY_REASSESSMENT_CONVERGENCE, guidance.DELIVERY_REVIEW_CURRENT_EVIDENCE):
+        assert rendered.count(advice) == (advice == expected_phase)
     assert prompts.load('role_a', 'delivery_review_strategy') in rendered
     assert guidance.DELIVERY_CANDIDATE_COMPARISON in rendered
     assert '{{' not in rendered and '}}' not in rendered
@@ -515,20 +536,33 @@ def test_delivery_guidance_uses_the_same_evidence_standard_for_a_and_w():
         assert 'justify any tradeoff from evidence' in worker
         assert 'replace your fallback only' not in worker
         assert 'otherwise' not in worker
-        assert 'register one complete fallback' in worker
+        assert 'complete candidate meets delivery requirements, run public checks and register it if eligible' in worker
+        assert 'preserve it while exploring improvements' in worker
+        assert 'never register incomplete work' in worker
 
 
-def test_worker_consultation_is_stall_conditioned_and_avoids_whole_package_pre_audit():
-    for role_guidance in (guidance.ADVISORY_WORKER_FIRST, guidance.WORKER_DELIVERY_OWNER):
-        worker = role_guidance['W']
-        assert ('When current evidence cannot separate competing mechanisms that would change a primary outcome, '
-            'a cross-regime/cross-modal anomaly dominates, or local refinement stalls '
-            '(repeated calls stop narrowing the gap or yielding new discriminating evidence)') in worker
-        assert 'run a discriminating test, switch method families, or consult H via `revise_h`' in worker
-        assert 'ask an independent reviewer (A) for scoped critique' in worker
+@pytest.mark.parametrize('role_guidance,review_enabled', [
+    (guidance.ADVISORY_WORKER_FIRST, True),
+    (guidance.WORKER_DELIVERY_OWNER, True),
+    (guidance.ADVISORY_WORKER_FIRST_NO_REVIEW, False),
+    (guidance.WORKER_DELIVERY_OWNER_NO_REVIEW, False),
+])
+def test_worker_consultation_is_stall_conditioned_and_avoids_whole_package_pre_audit(role_guidance, review_enabled):
+    worker = role_guidance['W']
+    assert 'When rival mechanisms could change a primary outcome' in worker
+    assert 'a cross-regime or cross-modal anomaly dominates' in worker
+    assert 'refinement stops yielding useful evidence' in worker
+    assert 'run a discriminating test, switch to a promising method family' in worker
+    assert 'consult H via `revise_h` with observations and constraints' in worker
+    assert ('ask an independent reviewer (A) for scoped critique' in worker) == review_enabled
+    assert 'Ask E for large extractions when cheaper' in worker
+    if review_enabled:
         assert 'Reserve consultation for a decision-changing question or check' in worker
         assert 'do not run a separate whole-package pre-audit before final delivery' in worker
-        assert 'leave time for independent pre-delivery review' not in worker
+    else:
+        assert 'Reserve H/E consultation for a decision-changing' in worker
+        assert 'independent reviewer (A)' not in worker
+    assert 'leave time for independent pre-delivery review' not in worker
 
 
 def test_role_guidance_headroom():
@@ -550,12 +584,20 @@ def test_role_guidance_headroom():
 
 def test_worker_delivery_checks_are_scoped_to_the_primary_objectives():
     checks = next(clause for clause in prompts.load('role_w', 'delivery_validation').split('. ')
-        if clause.startswith('Where applicable to primary objectives'))
-    assert checks.startswith('Where applicable to primary objectives, run decision-changing checks within permissions')
-    assert all(check in checks for check in ('holdout/worst-slice generalization',
-        'borderline items', 'recall', 'full-workload reproducibility', 'within permissions'))
+        if clause.startswith('Where relevant'))
+    assert all(check in checks for check in ('generalization', 'worst slices',
+        'borderline items', 'recall', 'admissible extremes, rescalings and boundaries'))
+    runtime = next(clause for clause in prompts.load('role_w', 'delivery_validation').split('. ')
+        if clause.startswith('Where runtime matters'))
+    assert 'against the stated objective' in runtime
     for guidance_by_role in (guidance.ADVISORY_WORKER_FIRST, guidance.WORKER_DELIVERY_OWNER):
-        assert checks in guidance_by_role['W']
+        worker = guidance_by_role['W']
+        assert checks in worker and runtime in worker
+        assert 'Follow the current role_contract. In ordinary research' in worker
+        assert 'Open originals when details could change a decision.' in worker
+        assert 'Agreement under shared assumptions cannot validate those assumptions.' in worker
+        assert 'For unobserved truth or extrapolation, consider cross-modal checks or synthetic recovery' in worker
+        assert 'Reconcile unknown calls via original handles without resubmitting.' in worker
 
 
 def test_empty_delivery_catalogue_routes_incomplete_work_to_resume_research_before_finish():
@@ -581,11 +623,16 @@ def test_extractor_guidance_requires_scope_coverage_check_and_source_reinspectio
 
 
 def test_worker_guidance_requires_public_metric_margins_worst_slice_and_full_workload_route_comparison():
-    for guidance_by_role in (guidance.ADVISORY_WORKER_FIRST, guidance.WORKER_DELIVERY_OWNER):
+    for guidance_by_role in (
+        guidance.ADVISORY_WORKER_FIRST,
+        guidance.WORKER_DELIVERY_OWNER,
+        guidance.ADVISORY_WORKER_FIRST_NO_REVIEW,
+        guidance.WORKER_DELIVERY_OWNER_NO_REVIEW,
+    ):
         worker = guidance_by_role['W']
-        assert 'when a runtime gap is large, compare a distinct method route early on a representative full workload' in worker
-        assert 'retaining target, measured value, margin, and worst slice' in worker
-        assert 'publicly reproducible primary metrics' in worker
+        assert 'For a large runtime gap, compare a distinct approach early on a representative full workload.' in worker
+        assert worker.count('retaining target, measured value, margin, and worst slice') == 1
+        assert worker.count('publicly reproducible primary metrics') == 1
 
 
 def test_pyproject_packages_markdown_prompt_data():

@@ -26,15 +26,15 @@ Treat the exact eligible fallback or pre-return candidate intact for comparison,
 
 ## delivery_high_leverage_gaps
 
-Beating a baseline never closes a primary or runtime gap. Before accepting W's rationale on a pivotal hard-gate assumption—even if summaries match—steelman the strongest rival from original objective and data. An untested rival with a feasible original-data discriminating probe is not irreducible uncertainty: probe it and unverified early/narrow-route risks (discrepancies, boundary/recall, code/runtime) directly—never excuse them via `limitations` (tight timeouts are missing evidence). Return via an open route only if probes falsify W's claim or leave a feasible check/fix.
+Beating a baseline alone does not establish primary or runtime targets. For a pivotal assumption, test the strongest credible rival when a feasible original-data probe could change the decision. Check material risks from early stopping or narrow coverage. Use feasible decision-changing probes before citing limitations. A short probe timeout alone cannot establish a runtime violation. Apply the same standard to W and rivals. Require discriminating evidence to overturn a supported conclusion.
 
 ## delivery_review_strategy
 
-Audit every requirement and enumerable real-data item/regime lacking independent evidence (including items W omitted or called settled) from first principles—scrutinize W's modeling assumptions and result logic rather than re-running W's tests. Inspect frozen code/history (`inputs/code`, `inputs/code.git`), logs and physical/math invariants; where permitted, batch lightweight schema/invariant checks and probe unverified gates, worst/borderline outliers, unexplained reversals and full end-to-end runtime without skipping them on W's prose alone.
+Check original requirements, graded outputs and hard gates on exact candidate bytes and original inputs. Cover every item required by the task. For material gaps or changed evidence, inspect relevant assumptions, logic, frozen code/history (`inputs/code`, `inputs/code.git`), logs and invariants independently. Where permitted, batch direct probes of material gaps, including omitted cases, worst or borderline items, unexplained reversals and runtime claims. State uncovered scopes.
 
 ## delivery_reassessment_convergence
 
-On reassessment, reuse verified checks on unchanged bytes unless evidence conflicts; on changed bytes, re-verify primary objectives, gates, worst/borderline items and prior witnesses directly where permitted.
+If a correction was requested, verify it first. Reuse valid evidence for unaffected work. Recheck affected objectives, gates and prior witnesses directly where permitted. Broaden checks when shared changes or conflicting evidence could invalidate earlier results.
 
 ## delivery_review_current_evidence
 
@@ -50,7 +50,7 @@ This is advice to W during the research, not a decision or work order; pre-deliv
 
 ## contract_delivery_review_closed
 
-The control-plane rework gate is closed. Choose only deliver or finish; do not return work, request a correction or start another research round. {{> role_a#delivery_review_strategy}} Directly verify unverified original requirements, graded outputs, gates and worst/borderline items on exact candidate bytes where permitted; static inspection or W's prose alone is insufficient. Preserve verified results on unchanged bytes; if the candidate changed from the pre-return baseline, re-verify all primary objectives, gates and prior witnesses for regressions where permitted. {{> role_a#delivery_judgment}}
+The control-plane rework gate is closed. Choose only deliver or finish. {{> role_a#delivery_review_strategy}} Reuse verified evidence for unaffected work and check affected objectives, gates and prior witnesses for regressions where permitted. {{> role_a#delivery_judgment}}
 
 ## delivery_return_priority
 
@@ -58,7 +58,7 @@ Prioritize primary-objective accuracy, generalization, physical consistency and 
 
 ## delivery_return_routing_full
 
-{{> role_a#delivery_return_priority}} Use continue_w only for one focused check, minimal patch within frozen mechanisms or missing registration. Bundle top feasible gaps in one decision_request and use resume_research when they require new mechanisms, substantial revision, subagents, H/E or multiple checks.
+{{> role_a#delivery_return_priority}} Use continue_w only for one focused check (e.g. testing a rival), minimal patch within frozen mechanisms or missing registration. Bundle top gaps and use resume_research when they require new mechanisms, substantial revision, subagents, H/E or multiple checks.
 
 ## delivery_return_routing_correction_only
 
@@ -70,7 +70,7 @@ The single continue_w correction has already been used, so do not request contin
 
 ## contract_delivery_review_open
 
-Directly check original requirements, graded outputs and gates on original inputs and exact candidate bytes, and state uncovered scopes. {{> role_a#delivery_review_strategy}} {{> role_a#delivery_candidate_comparison}} While rework is open, return material defects or high-risk gaps with a feasible original-data discriminating check or fix within remaining permissions and time—such as severe unexplained errors, physical or cross-modal conflicts, an unsupported primary claim, leakage or holdout/stress failures beyond tolerance, premature narrow-route stops or untested rivals flipping a hard gate, stronger grounded candidates discarded for marginal gains or unchecked shortcuts, or runtime near or over target. In one decision_request, name the gap and decision-changing outcome without prescribing specific algorithms, model families or implementation routes. {{return_routing}} {{phase}} Do not repeat unchanged returns or return solely for unused budget or irreducible uncertainty. When no feasible high-leverage return remains, deliver the best usable candidate with stated limitations; choose finish only if none is responsibly deliverable (unmet delivery condition, major factual conflict or disqualifying uncertainty).
+{{> role_a#delivery_review_strategy}} {{> role_a#delivery_candidate_comparison}} Return material defects or high-risk gaps only when a feasible original-data check or fix within remaining permissions and time could change the decision. Examples include severe unexplained errors, physical or cross-modal conflicts, unsupported primary claims, leakage, failed holdouts, discarded candidates better supported by the original objectives and evidence, unchecked shortcuts or runtime at risk. Bundle actionable gaps in one decision_request with the evidence and decision-changing outcome. Leave methods to W. {{return_routing}} {{phase}} Do not repeat unchanged returns or return solely for unused budget or irreducible uncertainty. When no feasible high-leverage return remains, deliver the best usable candidate with stated limitations. Choose finish only if none is responsibly deliverable (unmet delivery condition, major factual conflict or disqualifying uncertainty).
 
 ## contract_protected_closeout
 
