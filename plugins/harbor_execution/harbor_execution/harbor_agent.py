@@ -766,22 +766,31 @@ async def bind_main_container(environment, private_root, task_profile="symbolic-
         else item.get("Config", {}).get("User") or "0")
     shape = task_shape(task_profile)
     projection = shape.get("workspace_projection")
+    projection_directories, projection_entries = set(), []
+    if projection is not None:
+        source = PurePosixPath(projection["source"])
+        projection_directories.update((source, *source.parents))
+        for mode in ("copy", "share"):
+            for relative in projection[mode]:
+                original = source / relative
+                projection_directories.update(original.parents)
+                projection_entries.append((mode, str(original)))
     if shape["runtime"] == "shell":
         readiness = (["-e", 'cat("scid-original-environment-ok\\n")']
             if PurePosixPath(shape["argv"][0]).name == "Rscript"
             else ["-c", "printf '%s\\n' scid-original-environment-ok"])
         projection_checks = ""
-        if projection is not None:
-            source = projection["source"]
-            projection_checks = "test ! -L " + shlex.quote(source) + "; test -d " + shlex.quote(source) + "; "
-            for mode in ("copy", "share"):
-                for relative in projection[mode]:
-                    original = shlex.quote(str(PurePosixPath(source) / relative))
-                    projection_checks += "test ! -L " + original + "; "
-                    projection_checks += ("test -f " + original + "; " if mode == "copy" else
-                        "{ test -f " + original + " || test -d " + original + "; }; ")
+        for directory in sorted(projection_directories):
+            original = shlex.quote(str(directory))
+            projection_checks += "test ! -L " + original + "; test -d " + original + "; "
+        for mode, path in projection_entries:
+            original = shlex.quote(path)
+            projection_checks += "test ! -L " + original + "; "
+            projection_checks += ("test -f " + original + "; " if mode == "copy" else
+                "{ test -f " + original + " || test -d " + original + "; }; ")
+        projection_tools = " ln" if projection is not None and projection["share"] else ""
         probe_argv = ["/bin/bash", "-c", 'set -e; test "$(id -u)" = 0; '
-            'for tool in setsid timeout cat stat mkfifo mkdir sleep date rm mv; do '
+            'for tool in setsid timeout cat stat mkfifo mkdir sleep date rm mv chmod' + projection_tools + '; do '
             'command -v "$tool" >/dev/null; done; '
             + projection_checks + '"$@"', "scid-interpreter-probe", *shape["argv"], *readiness]
     else:
@@ -790,13 +799,12 @@ async def bind_main_container(environment, private_root, task_profile="symbolic-
             probe += ("import numpy,scipy,sklearn; "
                 "assert (numpy.__version__,scipy.__version__,sklearn.__version__)==('2.0.0','1.14.0','1.5.0'); ")
         if projection is not None:
-            source = projection["source"]
-            probe += "import stat; assert stat.S_ISDIR(os.lstat(" + repr(source) + ").st_mode); "
-            for mode in ("copy", "share"):
-                for relative in projection[mode]:
-                    original = str(PurePosixPath(source) / relative)
-                    probe += "m=os.lstat(" + repr(original) + ").st_mode; assert stat.S_ISREG(m)"
-                    probe += "; " if mode == "copy" else " or stat.S_ISDIR(m); "
+            probe += "import stat; "
+            for directory in sorted(projection_directories):
+                probe += "assert stat.S_ISDIR(os.lstat(" + repr(str(directory)) + ").st_mode); "
+            for mode, original in projection_entries:
+                probe += "m=os.lstat(" + repr(original) + ").st_mode; assert stat.S_ISREG(m)"
+                probe += "; " if mode == "copy" else " or stat.S_ISDIR(m); "
         probe += "print('scid-original-environment-ok')"
         probe_argv = [shape["argv"][0], "-I", "-c", probe]
     try:

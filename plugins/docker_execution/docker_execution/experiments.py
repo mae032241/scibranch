@@ -93,6 +93,8 @@ class DockerExecution:
             optional_result=dict(protocol=e.LOCAL_RESULT_PROTOCOL, path="artifacts/result.json",
                 schema=RESULT_SCHEMA),
             limitations="Transport completion does not qualify scientific results. The host binds the existing container, interpreter, scratch root, user and environment. No container lifecycle management is provided.")
+        if "workspace_projection" in self.config:
+            contract["limitations"] += " Use ./project for declared workspace inputs and treat shared symlinks as read-only."
         items = (AdapterCapability("docker_container", "execution", "scidiscovery.docker-container.v1", 1,
             "application/json", e.encoded(contract), contract), frozen_code_directory_capability())
         # Omission preserves the exact public contracts of loaded legacy calls.

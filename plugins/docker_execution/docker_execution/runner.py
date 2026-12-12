@@ -127,7 +127,7 @@ project_workspace() {
   mkdir -- "$root/work/project" || return 1
   for kind in copy share; do
     local -n selected=workspace_projection_$kind
-    for relative in "${selected[@]}"; do
+    for relative in ${selected[@]+"${selected[@]}"}; do
       source=${workspace_projection_source%/}
       rest=$relative
       while true; do
