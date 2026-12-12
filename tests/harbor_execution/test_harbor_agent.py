@@ -207,6 +207,21 @@ def test_render_preserves_explicit_provider_identity(entry, provider):
     assert parsed['executor']['config']['executor'] == provider
 
 
+@pytest.mark.parametrize('provider', ['docker_execution:experiment', 'harbor_execution:experiment'])
+def test_render_freezes_profile_projection_for_both_providers(entry, provider):
+    template = _split_template().replace('harbor_execution:experiment', provider)
+    projection = entry.task_shape('finite-free-stam')['workspace_projection']
+    _, original = entry.render_configuration(template, {}, max_seconds=5400, model_name=None)
+    assert 'workspace_projection' not in original['executor']['config']['configuration']
+    text, _ = entry.render_configuration(template, {}, max_seconds=5400, model_name=None,
+        workspace_projection=projection)
+    assert tomllib.loads(text)['executor']['config']['configuration']['workspace_projection'] == projection
+    projection['copy'].append('different.lean')
+    with pytest.raises(ValueError):
+        entry.render_configuration(text, {}, max_seconds=5400, model_name=None,
+            workspace_projection=projection)
+
+
 def test_render_rejects_other_registered_execution_providers(entry):
     template = _split_template().replace('harbor_execution:experiment', 'other:experiment')
     with pytest.raises(ValueError, match='registered docker_execution:experiment'):

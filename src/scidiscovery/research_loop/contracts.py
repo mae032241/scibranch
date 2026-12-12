@@ -297,9 +297,12 @@ def read_scientific_output(path: Path):
     return read_scientific_source(path)['payload']
 
 
+def json_bytes(value):
+    return (json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + '\n').encode('utf-8')
+
+
 def write(path: Path, value):
-    payload = (json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + '\n').encode('utf-8')
-    atomic_files.replace_bytes(path, payload)
+    atomic_files.replace_bytes(path, json_bytes(value))
 
 
 _record_writers = ContextVar('scid_record_writers', default={})

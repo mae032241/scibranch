@@ -6,12 +6,14 @@ from pathlib import PurePosixPath
 import re
 
 from scidiscovery.research_loop.experiments import HOST_CONFIGURATION_FIELDS
+from .runner import validate_workspace_projection
 
 
 _FIELDS = frozenset({"container_id", "docker_argv", "python_argv", "container_root",
     "max_seconds", "default_timeout_seconds", "deadline_epoch", "environment", "user", "max_log_bytes",
     "max_file_bytes", "max_total_bytes", "max_output_files", "max_result_bytes",
-    "collection_seconds", "runner_mode", "same_turn_wait", "research_deadline", "collection_deadline"})
+    "collection_seconds", "runner_mode", "same_turn_wait", "research_deadline", "collection_deadline",
+    "workspace_projection"})
 _DEFAULTS = dict(docker_argv=["docker"], python_argv=["/usr/local/bin/python", "-B", "-u"],
     max_seconds=60, max_log_bytes=None, max_file_bytes=None,
     max_total_bytes=None, max_output_files=128, max_result_bytes=None,
@@ -24,6 +26,8 @@ def validate(configuration, *, host=False):
     if not isinstance(configuration, dict) or set(configuration) - allowed:
         raise ValueError("Docker execution configuration contains unsupported fields")
     value = dict(_DEFAULTS, **configuration)
+    if "workspace_projection" in value:
+        value["workspace_projection"] = validate_workspace_projection(value["workspace_projection"])
     if "default_timeout_seconds" in value and (type(value["default_timeout_seconds"]) is not int
             or value["default_timeout_seconds"] <= 0):
         raise ValueError("default_timeout_seconds requires a positive integer")

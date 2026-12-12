@@ -11,6 +11,8 @@ HOLDOUT12_PROFILES = {
         MappingProxyType(dict(
             runtime="python", argv=("/usr/local/bin/python", "-B", "-u"),
             public_files=(), artifact="/app/submission", bundle=True,
+            workspace_projection=MappingProxyType(dict(source="/app", copy=(
+                "simulator/four_state_solver.py", "model/architecture.py"), share=("data",))),
             readable_delivery=True,
             bundle_files=MappingProxyType({name: "/app/submission/" + name for name in (
                 "model.json", "forecast.npz", "closure.pt", "control.json",
@@ -29,6 +31,8 @@ HOLDOUT12_PROFILES = {
         MappingProxyType(dict(
             runtime="python", argv=("/usr/local/bin/python", "-B", "-u"),
             public_files=(), artifact="/root/results/submission", bundle=True,
+            workspace_projection=MappingProxyType(dict(source="/app", copy=(
+                "remap/remapper.py", "remap/audit.py"), share=("data/public_audit",))),
             readable_delivery=True,
             bundle_files=MappingProxyType({
                 "submission/remapper.py": "/root/results/submission/remapper.py",
@@ -47,6 +51,8 @@ HOLDOUT12_PROFILES = {
         MappingProxyType(dict(
             runtime="python", argv=("/usr/local/bin/python", "-B", "-u"),
             public_files=(), artifact="/app/submission", bundle=True,
+            workspace_projection=MappingProxyType(dict(source="/app", copy=("spec/plant_model.md",
+                "spec/plant_params.json", "spec/controller_api.md", "spec/scenarios_public.json"), share=())),
             readable_delivery=True,
             bundle_files=MappingProxyType({name: "/app/submission/" + name for name in (
                 "controller.py", "design_report.json",
@@ -64,6 +70,8 @@ HOLDOUT12_PROFILES = {
         MappingProxyType(dict(
             runtime="python", argv=("/usr/local/bin/python", "-B", "-u"),
             public_files=(), artifact="/root/model.onnx", bundle=False,
+            workspace_projection=MappingProxyType(dict(source="/root", copy=("starter/check_model.py",),
+                share=("data",))),
             readable_delivery=True,
         )),
         ("The original Python runtime is /usr/local/bin/python. Public inputs and contracts "
@@ -76,6 +84,7 @@ HOLDOUT12_PROFILES = {
         MappingProxyType(dict(
             runtime="python", argv=("/usr/local/bin/python", "-B", "-u"),
             public_files=(), artifact="/app/waveguide_submission", bundle=True,
+            workspace_projection=MappingProxyType(dict(source="/app", copy=(), share=("data",))),
             readable_delivery=True,
             bundle_files=MappingProxyType({
                 "waveguide_submission/solve_waveguide.py":
@@ -96,12 +105,16 @@ HOLDOUT12_PROFILES = {
         MappingProxyType(dict(
             runtime="shell", argv=("/bin/bash",),
             public_files=(), artifact="/app/GameProof/GameProof/Basic.lean", bundle=False,
+            workspace_projection=MappingProxyType(dict(source="/app/GameProof", copy=("lakefile.toml",
+                "lake-manifest.json", "lean-toolchain", "GameProof.lean", "GameProof/Basic.lean",
+                "GameProof/Definitions.lean", ".lake/build/lib/lean/GameProof/Definitions.olean"),
+                share=(".lake/packages",))),
             readable_delivery=True,
         )),
         ("The original runtime is Lean/Lake; execute shell entries with /bin/bash. "
          "The public project remains at /app/GameProof and its editable proof file is "
          "/app/GameProof/GameProof/Basic.lean. No public inputs are copied to the host "
-         "public directory. Use the original project for lake build --wfail and preserve "
+         "public directory. Use ./project for lake build --wfail and preserve "
          "the task's exact import, definitions and theorem statement. Nominate and "
          "deliver the retained Basic.lean file itself. Its exact confirmed bytes go to "
          "/app/GameProof/GameProof/Basic.lean; all other original files stay untouched.\n"),
@@ -110,6 +123,7 @@ HOLDOUT12_PROFILES = {
         MappingProxyType(dict(
             runtime="shell", argv=("/usr/local/bin/Rscript", "--vanilla"),
             public_files=(), artifact="/results", bundle=True,
+            workspace_projection=MappingProxyType(dict(source="/root", copy=(), share=("data",))),
             readable_delivery=True,
             bundle_files=MappingProxyType({name: "/results/" + name for name in (
                 "camel.csv", "hosaki.csv", "Duan_models.R", "q_plot.jpeg", "data.csv",
@@ -130,6 +144,8 @@ HOLDOUT12_PROFILES = {
         MappingProxyType(dict(
             runtime="python", argv=("/usr/bin/python3", "-B", "-u"),
             public_files=(), artifact="/app/results", bundle=True,
+            workspace_projection=MappingProxyType(dict(source="/app", copy=(), share=tuple(
+                "data/material_" + f"{number:02d}" for number in range(1, 19)))),
             readable_delivery=True,
             bundle_files=MappingProxyType({name: "/app/results/" + name for name in (
                 "mechanisms.json", "predictions.csv",
@@ -146,6 +162,7 @@ HOLDOUT12_PROFILES = {
         MappingProxyType(dict(
             runtime="python", argv=("/opt/venv/bin/python", "-B", "-u"),
             public_files=(), artifact="/root/results/output.csv", bundle=False,
+            workspace_projection=MappingProxyType(dict(source="/root", copy=(), share=("data",))),
             readable_delivery=True,
         )),
         ("The original Python runtime is /opt/venv/bin/python in the original installed environment. The public light curves remain at /root/data/target_1.csv "
@@ -158,6 +175,8 @@ HOLDOUT12_PROFILES = {
         MappingProxyType(dict(
             runtime="python", argv=("/usr/local/bin/python", "-B", "-u"),
             public_files=(), artifact="/workspace/output/results.csv", bundle=False,
+            workspace_projection=MappingProxyType(dict(source="/workspace", copy=(
+                "data/indenters.json", "data/metadata.json"), share=("data/curves",))),
             readable_delivery=True,
         )),
         ("The original Python runtime is /usr/local/bin/python. Public measured curves "
@@ -172,6 +191,8 @@ HOLDOUT12_PROFILES = {
         MappingProxyType(dict(
             runtime="python", argv=("/usr/local/bin/python", "-B", "-u"),
             public_files=(), artifact="/app/solver", bundle=True,
+            workspace_projection=MappingProxyType(dict(source="/app", copy=("solver/amr_poisson3d.py",),
+                share=("solver/beta_field3d.py", "solver/geom3d.py"))),
             readable_delivery=True,
             bundle_files=MappingProxyType({
                 "solver/amr_poisson3d.py": "/app/solver/amr_poisson3d.py",
@@ -195,6 +216,9 @@ HOLDOUT12_PROFILES = {
         MappingProxyType(dict(
             runtime="shell", argv=("/bin/bash",),
             public_files=(), artifact="/app/FiniteFree", bundle=True,
+            workspace_projection=MappingProxyType(dict(source="/app", copy=("lakefile.lean",
+                "lake-manifest.json", "lean-toolchain", "FiniteFree/Goal.lean", "FiniteFree/Defs.lean",
+                "Tests/Public.lean", ".lake/build/lib/lean/FiniteFree/Defs.olean"), share=(".lake/packages",))),
             readable_delivery=True,
             bundle_files=MappingProxyType({
                 "FiniteFree/Goal.lean": "/app/FiniteFree/Goal.lean",
@@ -206,7 +230,7 @@ HOLDOUT12_PROFILES = {
          "The public project remains at /app, including /app/FiniteFree/Goal.lean, "
          "/app/FiniteFree/Defs.lean and /app/Tests. No public inputs are copied to the "
          "host public directory. Preserve the exact theorem statement and use lake "
-         "build for the whole original package. Nominate and deliver one TAR with "
+         "build from ./project for the whole package. Nominate and deliver one TAR with "
          "FiniteFree/Goal.lean and any authored auxiliary Lean files beneath FiniteFree/. "
          "Do not include FiniteFree/Defs.lean or Tests/: their original bytes remain "
          "untouched, and Harbor collects the original declared directories. Confirmed "

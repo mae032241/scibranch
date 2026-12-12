@@ -10,6 +10,35 @@ from scidiscovery.research_loop.native_usage import SessionUsage, terminal_attem
 THREAD = '01a13eb3-81b8-74e2-97f7-84e8f170ab5d'
 
 
+def test_live_usage_publication_skips_repeats_and_retries_after_failed_replace(tmp_path, monkeypatch):
+    from scidiscovery.research_loop import atomic_files, native
+    replace = atomic_files.replace_bytes
+    writes = dict.fromkeys(('usage.json', 'usage-observation.json'), 0)
+    fail = False
+    def persist(path, payload, **kwargs):
+        writes[path.name] += 1
+        replace(path, payload, **kwargs)
+        if fail:
+            raise OSError('directory fsync failed after replacement')
+    monkeypatch.setattr(atomic_files, 'replace_bytes', persist)
+    meter = dict(input_tokens=0, cached_input_tokens=0, output_tokens=0)
+    observation, published = dict(coverage='live'), {}
+    def publish():
+        native._publish_live_usage(tmp_path, meter, observation, observed=True, published=published)
+    publish(); publish()
+    assert writes == {'usage.json': 1, 'usage-observation.json': 1}
+    observation['coverage'] = 'unknown'
+    publish()
+    assert writes == {'usage.json': 1, 'usage-observation.json': 2}
+    meter['input_tokens'], fail = 3, True
+    with pytest.raises(OSError, match='directory fsync failed'):
+        publish()
+    meter['input_tokens'], fail = 0, False
+    publish(); publish()
+    assert writes == {'usage.json': 3, 'usage-observation.json': 2}
+    assert json.loads((tmp_path / 'usage.json').read_bytes()) == meter
+
+
 def metadata(tmp_path, *, attempt=0, session=None, context_state=None):
     home, work = tmp_path / 'home', tmp_path / 'work'
     (work / 'work').mkdir(parents=True, exist_ok=True)

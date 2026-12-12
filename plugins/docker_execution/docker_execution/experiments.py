@@ -31,7 +31,8 @@ _RESULT_DECLARATION_BYTES = e.MAX_BYTES
 _TERMINAL = frozenset({"succeeded", "failed", "cancelled"})
 _STATES = _TERMINAL | {"submitted", "running", "cancelling", "unknown"}
 _BACKEND_FIELDS = ("container_id", "docker_argv", "python_argv", "container_root", "max_seconds",
-    "deadline_epoch", "environment", "user", "max_log_bytes", "runner_mode", "research_deadline", "collection_deadline")
+    "deadline_epoch", "environment", "user", "max_log_bytes", "runner_mode", "research_deadline", "collection_deadline",
+    "workspace_projection")
 
 
 @dataclass(frozen=True)
@@ -75,7 +76,8 @@ class DockerExecution:
         # Preserve the existing exact symbolic-call target bytes: the optional
         # new mode is bound only when it was explicitly configured.
         self._target = {key: self.config.get(key) for key in _BACKEND_FIELDS
-                        if key not in {"runner_mode", "research_deadline", "collection_deadline"} or key in self.config}
+                        if key not in {"runner_mode", "research_deadline", "collection_deadline", "workspace_projection"}
+                        or key in self.config}
         self.backend = backend if backend is not None else self._make_backend(
             {key: self.config[key] for key in _BACKEND_FIELDS if key in self.config})
         self._lease = None

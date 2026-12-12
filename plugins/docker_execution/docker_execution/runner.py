@@ -17,6 +17,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import selectors
+import shutil
 import signal
 import stat
 import subprocess
@@ -44,6 +45,7 @@ extract_probe=false
 scoped_selection=false
 review_probe_candidate_size=""
 review_probe_candidate_sha256=""
+workspace_projection_source=""
 source "$control/request.sh"
 log_truncated=false
 
@@ -110,6 +112,46 @@ verify_review_candidate() {
     reason=timeout; code=124; return 1
   fi
   ((verifier_code == 0))
+}
+project_workspace() {
+  local path=/ part relative source target kind rest mode
+  # Inspect only the named components, never enumerate the source tree.
+  rest=${workspace_projection_source#/}
+  while [[ -n "$rest" ]]; do
+    part=${rest%%/*}
+    path=${path%/}/$part
+    [[ -d "$path" && ! -L "$path" ]] || return 1
+    [[ "$rest" == */* ]] || break
+    rest=${rest#*/}
+  done
+  mkdir -- "$root/work/project" || return 1
+  for kind in copy share; do
+    local -n selected=workspace_projection_$kind
+    for relative in "${selected[@]}"; do
+      source=${workspace_projection_source%/}
+      rest=$relative
+      while true; do
+        part=${rest%%/*}
+        source=$source/$part
+        [[ ! -L "$source" ]] || return 1
+        [[ "$rest" == */* ]] || break
+        rest=${rest#*/}
+      done
+      target=$root/work/project/$relative
+      if [[ "$relative" == */* ]]; then mkdir -p -- "${target%/*}" || return 1; fi
+      if [[ "$kind" == copy ]]; then
+        [[ -f "$source" ]] || return 1
+        # A byte copy is independent of the original inode and package links.
+        (set -o noclobber; cat -- "$source" > "$target") || return 1
+        mode=600
+        [[ ! -x "$source" ]] || mode=700
+        chmod "$mode" -- "$target" || return 1
+      else
+        [[ -f "$source" || -d "$source" ]] || return 1
+        ln -s -- "$source" "$target" || return 1
+      fi
+    done
+  done
 }
 elapsed_now() {
   local uptime ignored; read -r uptime ignored < /proc/uptime
@@ -193,6 +235,11 @@ status() {
   emit unknown original_supervisor_missing null false
 }
 case "$operation" in
+  execute)
+    # This operation runs inside the original finite science process group,
+    # after the execution slot is acquired, with its deadline and cancellation.
+    project_workspace || { printf '%s\n' 'Workspace projection failed.' >&2; exit 1; }
+    exec "${science_argv[@]}" ;;
   status) status ;;
   cancel)
     if [[ ! -f "$control/terminal.json" && ! -f "$control/unresolved.json" ]]; then
@@ -263,7 +310,11 @@ case "$operation" in
       # GNU timeout retains the finite deadline even if this supervisor dies.
       # setsid gives this original command its own process group.
       printf -v remaining_seconds '%d.%02d' "$((remaining / 100))" "$((remaining % 100))"
-      setsid timeout --signal=TERM --kill-after=1s "${remaining_seconds}s" "${science_argv[@]}" \
+      command_argv=("${science_argv[@]}")
+      if [[ -n ${workspace_projection_source-} ]]; then
+        command_argv=(/bin/bash "$0" execute "$root")
+      fi
+      setsid timeout --signal=TERM --kill-after=1s "${remaining_seconds}s" "${command_argv[@]}" \
         > "$control/stdout.pipe" 2> "$control/stderr.pipe" & science=$!
       while kill -0 "$science" 2>/dev/null; do
         if [[ -f "$control/cancel" ]]; then
@@ -395,10 +446,81 @@ def open_regular(root, relative):
         os.close(directory)
 
 
+def validate_workspace_projection(value):
+    """Validate the explicit declaration only; no native filesystem reads."""
+    if not isinstance(value, dict) or set(value) != {"source", "copy", "share"}:
+        raise ValueError("workspace_projection requires source, copy and share")
+    source = value["source"]
+    if (not isinstance(source, str) or not source.startswith("/") or "\0" in source
+            or "\\" in source or (source != "/" and any(part in ("", ".", "..")
+                for part in source[1:].split("/")))):
+        raise ValueError("workspace_projection source must be a canonical absolute directory")
+    selected = []
+    for name in ("copy", "share"):
+        if not isinstance(value[name], list):
+            raise ValueError("workspace_projection copy and share must be explicit lists")
+        for relative in value[name]:
+            if (not isinstance(relative, str) or not relative or "\0" in relative
+                    or "\\" in relative or relative.startswith("/")
+                    or any(part in ("", ".", "..") for part in relative.split("/"))):
+                raise ValueError("workspace_projection entries must be canonical relative paths")
+            if any(relative == other or relative.startswith(other + "/")
+                    or other.startswith(relative + "/") for other in selected):
+                raise ValueError("workspace_projection entries overlap")
+            selected.append(relative)
+    return dict(source=source, copy=list(value["copy"]), share=list(value["share"]))
+
+
+def project_workspace(work, projection):
+    """Project named originals without listing or recursively copying a tree."""
+    source = projection["source"]
+    source_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in PurePosixPath(source).parts[1:]:
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=source_fd)
+            os.close(source_fd)
+            source_fd = next_fd
+        target_root = Path(work) / "project"
+        target_root.mkdir()
+        for kind in ("copy", "share"):
+            for relative in projection[kind]:
+                parts = PurePosixPath(relative).parts
+                directory = os.dup(source_fd)
+                try:
+                    for part in parts[:-1]:
+                        next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                        os.close(directory)
+                        directory = next_fd
+                    target = target_root / relative
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    if kind == "share":
+                        mode = os.stat(parts[-1], dir_fd=directory, follow_symlinks=False).st_mode
+                        if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+                            raise ValueError("workspace projection share requires a regular file or directory")
+                        target.symlink_to(str(PurePosixPath(source) / relative))
+                        continue
+                    fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                    with os.fdopen(fd, "rb") as original:
+                        mode = os.fstat(original.fileno()).st_mode
+                        if not stat.S_ISREG(mode):
+                            raise ValueError("workspace projection copy requires a regular file")
+                        with target.open("xb") as destination:
+                            # The original supervisor bounds this whole process,
+                            # including a slow or changing native source.
+                            shutil.copyfileobj(original, destination)
+                        target.chmod(0o700 if mode & 0o111 else 0o600)
+                finally:
+                    os.close(directory)
+    finally:
+        os.close(source_fd)
+
+
 def validate_request(request):
     if not CALL_ID.fullmatch(str(request.get("call_id", ""))):
         raise ValueError("invalid original call identity")
     relative_path(request.get("entry", ""))
+    if "workspace_projection" in request:
+        validate_workspace_projection(request["workspace_projection"])
     if not isinstance(request.get("arguments"), list) or not all(
         isinstance(value, str) and "\x00" not in value for value in request["arguments"]
     ):
@@ -778,6 +900,8 @@ def _execute(call_root):
     if "review_probe_candidate" in request:
         verify_review_probe_candidate(call_root, "candidate", request["review_probe_candidate"],
             deadline_monotonic=deadline_monotonic)
+    if "workspace_projection" in request:
+        project_workspace(Path(call_root) / "work", request["workspace_projection"])
     if "review_probe_candidate" in request or request.get("extract_probe") is True:
         _restrict_review_probe_writes(Path(call_root) / "work")
     argv = request["python_argv"] + [entry] + request["arguments"]

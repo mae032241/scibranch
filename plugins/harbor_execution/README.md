@@ -31,6 +31,14 @@ original container files, including XRD metadata generated into that container.
 An empty host public directory is used when no contract or helper copy is needed.
 The task objective is passed through unchanged.
 
+All twenty current host task profiles also declare an exact `workspace_projection`.
+The host freezes it into either supported provider's configuration and checks
+the named originals in the initial readiness probe. Each call receives
+`work/project/` with the layout relative to the declared absolute `source`.
+Navigation tells W/A which inputs to use through `./project`. Other public inputs
+retain their original absolute paths. The declarations in `harbor_agent.py` and
+`tbs_holdout_profiles.py` supply the exact projection lists without scanning.
+
 | `task_profile` | Public inputs in the original container | Exact host public copies | Confirmed delivery shape and targets |
 | --- | --- | --- | --- |
 | `symbolic-regression` | `/app/regressor.py`, `/app/training_data.npz` | `regressor.py` | Single file → `/app/regressor.py` |
@@ -147,9 +155,22 @@ view, excluding private call records.
 
 Each call has independent `code/`, `work/` and `control/` locations below the
 trial scratch root. The experiment's current directory is `work/`, outside
-`/app`. Read original public task data by its absolute path, for example
-`/app/training_data.npz`. Experiments must not modify other `/app` files; final
-delivery owns publication of the selected task artifact such as
+`/app`. A configured `workspace_projection` adds `./project` with its declared
+relative layout. The provider accepts a declaration such as the following.
+
+```json
+{"source": "/app", "copy": ["lakefile.lean", "FiniteFree/Defs.lean"], "share": [".lake/packages"]}
+```
+
+Both lists are required and either may be empty. Copy entries must name regular
+files. Share entries may name public files or directories. Treat these symlinks as
+read-only by convention. Native same-user permissions do not enforce that rule.
+Run project commands in `./project` and keep builds and authored outputs local.
+Lean profiles copy the prebuilt module for their immutable definitions and share
+only `.lake/packages`. Unconfigured standalone and frozen
+legacy calls retain their previous layout and use original absolute data paths.
+Experiments must not modify original task files. Final delivery owns publication
+of the selected task artifact such as
 `/app/regressor.py`. This preserves the original task user's native permissions
 and remains a same-user soft boundary.
 

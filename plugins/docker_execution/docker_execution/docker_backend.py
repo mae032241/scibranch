@@ -14,7 +14,7 @@ import time
 from scidiscovery.plugin_runtime.collection import CollectionContext, run_bounded
 
 from .runner import (SHELL_RUNNER, validate_review_probe_candidate,
-                     verify_review_probe_candidate)
+                     verify_review_probe_candidate, validate_workspace_projection)
 
 
 class BackendError(RuntimeError):
@@ -184,6 +184,8 @@ class DockerBackend:
 
     def __init__(self, config):
         self.config = dict(config)
+        if "workspace_projection" in config:
+            self.config["workspace_projection"] = validate_workspace_projection(config["workspace_projection"])
         configured_user = config.get("user")
         if configured_user is not None and not self._root_user(configured_user):
             raise ValueError(self._user_error)
@@ -323,6 +325,8 @@ class DockerBackend:
         request = dict(call_id=call_id, container_id=self.container_id, entry=entry,
                        arguments=list(arguments), deadline_epoch=deadline,
                        python_argv=self.python_argv)
+        if "workspace_projection" in self.config:
+            request["workspace_projection"] = self.config["workspace_projection"]
         if scoped_selection:
             request["scoped_selection"] = True
         if extract_probe:
@@ -361,6 +365,11 @@ class DockerBackend:
                           deadline_epoch=str(deadline), deadline_seconds=str(math.floor(deadline)),
                           deadline_centiseconds=str(math.floor(deadline * 100)))
             settings = "\n".join(key + "=" + shlex.quote(value) for key, value in values.items())
+            if "workspace_projection" in request:
+                projection = request["workspace_projection"]
+                settings += "\nworkspace_projection_source=" + shlex.quote(projection["source"])
+                for name in ("copy", "share"):
+                    settings += "\nworkspace_projection_" + name + "=(" + shlex.join(projection[name]) + ")"
             if scoped_selection:
                 settings += "\nscoped_selection=true"
             if extract_probe:

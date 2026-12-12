@@ -29,6 +29,10 @@ class HarborExecution(DockerExecution):
             optional_result=dict(protocol=e.LOCAL_RESULT_PROTOCOL, path="artifacts/result.json",
                 schema=RESULT_SCHEMA),
             limitations="Transport completion does not qualify scientific results. Read task data by its original absolute public path. Do not modify /app during experiments; final delivery owns the selected task artifact.")
+        if "workspace_projection" in self.config:
+            contract["limitations"] = ("Transport completion does not qualify scientific results. "
+                "Follow task navigation to use ./project and treat shared symlinks as read-only. "
+                "Do not modify /app during experiments; final delivery owns the selected task artifact.")
         items = (AdapterCapability("task_container", "execution", "scidiscovery.task-container.v1", 1,
             "application/json", e.encoded(contract), contract), frozen_code_directory_capability())
         # Omission preserves the exact public contracts of loaded legacy calls.

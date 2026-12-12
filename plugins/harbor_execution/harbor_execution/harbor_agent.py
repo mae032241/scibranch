@@ -14,6 +14,7 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shlex
 import signal
 import sys
 import tarfile
@@ -106,6 +107,8 @@ _TASK_PROFILES = MappingProxyType({
     "symbolic-regression": (
         MappingProxyType(dict(runtime="python", argv=(CONTAINER_PYTHON, "-B", "-u"),
             public_files=(("/app/regressor.py", "regressor.py"),),
+            workspace_projection=MappingProxyType(dict(source="/app", copy=("regressor.py",),
+                share=("training_data.npz",))),
             artifact="/app/regressor.py", bundle=False)),
         ("The public regressor.py is /app/regressor.py; training data remains at "
             "/app/training_data.npz. The original runtime is Python. Nominate and deliver the retained "
@@ -115,6 +118,8 @@ _TASK_PROFILES = MappingProxyType({
         MappingProxyType(dict(runtime="shell", argv=("/usr/bin/Rscript", "--vanilla"),
             public_files=tuple(("/root/project/" + name, name) for name in
                 ("starter_code.R", "helper_functions.R", "evaluation_contract.md", "run_public_check.R")),
+            workspace_projection=MappingProxyType(dict(source="/root/project", copy=(
+                "starter_code.R", "helper_functions.R", "evaluation_contract.md", "run_public_check.R"), share=())),
             artifact="/root/project", bundle=True, bundle_files=MappingProxyType({name: "/root/project/" + name
                 for name in ("starter_code.R", "helper_functions.R")}))),
         ("The original runtime is Rscript, not Python; use R entries. The task workspace "
@@ -131,6 +136,8 @@ _TASK_PROFILES = MappingProxyType({
         MappingProxyType(dict(runtime="python", argv=(CONTAINER_PYTHON, "-B", "-u"),
             public_files=tuple(("/root/" + name, name) for name in
                 ("draw_contract.py", "task_contract.json", "validate_submission.py")),
+            workspace_projection=MappingProxyType(dict(source="/root", copy=(
+                "draw_contract.py", "task_contract.json", "validate_submission.py"), share=("development",))),
             artifact="/app/small_area_submission", bundle=True)),
         ("The original runtime is Python. Public task_contract.json, draw_contract.py and "
             "validate_submission.py are exact originals under /root. Development populations remain "
@@ -143,6 +150,9 @@ _TASK_PROFILES = MappingProxyType({
     "diag-chipseq": (
         MappingProxyType(dict(runtime="python", argv=(CONTAINER_PYTHON, "-B", "-u"),
             public_files=(), artifact="/app/output", bundle=True,
+            workspace_projection=MappingProxyType(dict(source="/app", copy=(), share=tuple(
+                "data/" + name + ".tsv" for name in ("sample_metadata", "host_ip_counts", "spikein_ip_counts",
+                    "input_reference_counts", "input_reference_region_counts", "peak_metadata")))),
             bundle_files=MappingProxyType({name: "/app/output/" + name for name in
                 ("sample_qc.tsv", "experiment_summary.tsv", "peak_effects.tsv")}))),
         ("The original runtime is Python; the original environment also provides R, which authored "
@@ -158,6 +168,8 @@ _TASK_PROFILES = MappingProxyType({
     "genomic-model-ranking": (
         MappingProxyType(dict(runtime="python", argv=(CONTAINER_PYTHON, "-B", "-u"),
             public_files=(), artifact="/app/submission", bundle=True,
+            workspace_projection=MappingProxyType(dict(source="/app", copy=(), share=tuple(
+                "data/" + name + ".csv" for name in ("examples", "candidate_scores", "baseline_evaluation")))),
             bundle_files=MappingProxyType({name: "/app/submission/" + name for name in
                 ("predictions.csv", "model_ranking.json", "predict.py")}))),
         ("The original runtime is Python. Public inputs remain at /app/data/examples.csv, "
@@ -171,6 +183,9 @@ _TASK_PROFILES = MappingProxyType({
     "eeg-erp-recovery": (
         MappingProxyType(dict(runtime="python", argv=(CONTAINER_PYTHON, "-B", "-u"),
             public_files=(("/app/data/metadata.json", "metadata.json"),),
+            workspace_projection=MappingProxyType(dict(source="/app", copy=("data/metadata.json",),
+                share=tuple("data/" + name for name in ("eeg.npy", "stimulus_trigger.npy", "events.tsv",
+                    "channels.tsv", "dev_reference_features.csv")))),
             artifact="/app/results", bundle=True,
             bundle_files=MappingProxyType({name: "/app/results/" + name for name in
                 ("erp_features.csv", "erp_waveforms.csv", "qc_report.json")}))),
@@ -187,6 +202,9 @@ _TASK_PROFILES = MappingProxyType({
         MappingProxyType(dict(runtime="python", argv=("/usr/bin/python3", "-B", "-u"),
             public_files=tuple(("/data/" + name, name) for name in
                 ("metadata.json", "grammar.json", "check_submission.py")),
+            workspace_projection=MappingProxyType(dict(source="/data", copy=(
+                "metadata.json", "grammar.json", "check_submission.py"), share=("train_trajectories.csv",
+                    "validation_trajectories.csv", "test_initial_conditions.csv"))),
             artifact="/results", bundle=True,
             bundle_files=MappingProxyType({name: "/results/" + name for name in
                 ("equations.json", "predictions.csv", "report.md")}))),
@@ -203,6 +221,9 @@ _TASK_PROFILES = MappingProxyType({
         MappingProxyType(dict(runtime="python", argv=(CONTAINER_PYTHON, "-B", "-u"),
             public_files=tuple(("/workspace/data/" + name, name) for name in
                 ("grain_size_um.json", "internal_standard.json", "instrument.json", "xrf.json")),
+            workspace_projection=MappingProxyType(dict(source="/workspace", copy=tuple("data/" + name
+                for name in ("grain_size_um.json", "internal_standard.json", "instrument.json", "xrf.json")),
+                share=("data/patterns", "data/cifs"))),
             artifact="/workspace/output/results.csv", bundle=False)),
         ("The original runtime is Python. Public inputs remain under /workspace/data/patterns/ "
             "and /workspace/data/cifs/, and at /workspace/data/grain_size_um.json, "
@@ -225,6 +246,10 @@ def task_shape(profile):
     result = dict(shape)
     result["argv"] = list(shape["argv"])
     result["public_files"] = list(shape["public_files"])
+    if "workspace_projection" in shape:
+        projection = shape["workspace_projection"]
+        result["workspace_projection"] = dict(source=projection["source"],
+            copy=list(projection["copy"]), share=list(projection["share"]))
     for name in ("bundle_files", "bundle_roots"):
         if name in shape:
             result[name] = dict(shape[name])
@@ -236,6 +261,16 @@ def task_navigation(profile):
         navigation = _TASK_PROFILES[profile][1]
     except (KeyError, TypeError):
         raise ValueError("unsupported explicit task_profile") from None
+    projection = task_shape(profile).get("workspace_projection")
+    if projection is not None:
+        navigation += "Use ./project for the declared " + projection["source"] + " inputs and project commands. "
+        if projection["copy"]:
+            navigation += "Each call gets fresh copies of the declared project files. "
+        if projection["share"]:
+            navigation += ("Treat linked public inputs and dependencies as read-only by convention. "
+                "Native same-user permissions do not enforce that convention. ")
+        navigation += ("Keep builds and outputs local. "
+            "Other public inputs remain at their declared absolute container paths.\n")
     return _TASK_NAVIGATION_COMMON + navigation
 
 
@@ -413,7 +448,8 @@ def _toml(value):
 
 def render_configuration(template, bindings, *, max_seconds, model_name,
                          closeout_seconds=None, wall_deadline=None, available_seconds=None,
-                         native_research_deadline=None, native_collection_deadline=None):
+                         native_research_deadline=None, native_collection_deadline=None,
+                         workspace_projection=None):
     """Render explicit host-only bindings into an ordinary user-owned TOML."""
     if not isinstance(template, str) or len(template.encode("utf-8")) > MAX_STATUS_BYTES:
         raise ValueError("configuration template exceeds its read bound")
@@ -441,6 +477,12 @@ def render_configuration(template, bindings, *, max_seconds, model_name,
     if model_name is not None and profile.get("model") != model_name:
         raise ValueError("Harbor model_name must match the declared research model")
     provider = executor["config"].setdefault("configuration", {})
+    if workspace_projection is not None:
+        projection = dict(source=workspace_projection["source"],
+            copy=list(workspace_projection["copy"]), share=list(workspace_projection["share"]))
+        if "workspace_projection" in provider and provider["workspace_projection"] != projection:
+            raise ValueError("template workspace_projection differs from this original task profile")
+        provider["workspace_projection"] = projection
     # This entry owns Harbor's task-artifact policy even when selecting the
     # shared Docker provider. Standalone Docker users may choose /app scratch.
     container_root = provider.get("container_root")
@@ -723,26 +765,45 @@ async def bind_main_container(environment, private_root, task_profile="symbolic-
     user = (str(resolved_user) if resolved_user is not None
         else item.get("Config", {}).get("User") or "0")
     shape = task_shape(task_profile)
+    projection = shape.get("workspace_projection")
     if shape["runtime"] == "shell":
         readiness = (["-e", 'cat("scid-original-environment-ok\\n")']
             if PurePosixPath(shape["argv"][0]).name == "Rscript"
             else ["-c", "printf '%s\\n' scid-original-environment-ok"])
+        projection_checks = ""
+        if projection is not None:
+            source = projection["source"]
+            projection_checks = "test ! -L " + shlex.quote(source) + "; test -d " + shlex.quote(source) + "; "
+            for mode in ("copy", "share"):
+                for relative in projection[mode]:
+                    original = shlex.quote(str(PurePosixPath(source) / relative))
+                    projection_checks += "test ! -L " + original + "; "
+                    projection_checks += ("test -f " + original + "; " if mode == "copy" else
+                        "{ test -f " + original + " || test -d " + original + "; }; ")
         probe_argv = ["/bin/bash", "-c", 'set -e; test "$(id -u)" = 0; '
             'for tool in setsid timeout cat stat mkfifo mkdir sleep date rm mv; do '
             'command -v "$tool" >/dev/null; done; '
-            '"$@"', "scid-interpreter-probe", *shape["argv"], *readiness]
+            + projection_checks + '"$@"', "scid-interpreter-probe", *shape["argv"], *readiness]
     else:
         probe = ("import os,sys; assert sys.platform=='linux' and os.geteuid()==0; ")
         if task_profile == "symbolic-regression":
             probe += ("import numpy,scipy,sklearn; "
                 "assert (numpy.__version__,scipy.__version__,sklearn.__version__)==('2.0.0','1.14.0','1.5.0'); ")
+        if projection is not None:
+            source = projection["source"]
+            probe += "import stat; assert stat.S_ISDIR(os.lstat(" + repr(source) + ").st_mode); "
+            for mode in ("copy", "share"):
+                for relative in projection[mode]:
+                    original = str(PurePosixPath(source) / relative)
+                    probe += "m=os.lstat(" + repr(original) + ").st_mode; assert stat.S_ISREG(m)"
+                    probe += "; " if mode == "copy" else " or stat.S_ISDIR(m); "
         probe += "print('scid-original-environment-ok')"
         probe_argv = [shape["argv"][0], "-I", "-c", probe]
     try:
         checked = await _command([*engine, "exec", "--user", user, container_id,
             *probe_argv], timeout=15)
     except RuntimeError as error:
-        raise ValueError("original task commands, interpreter, or effective root user are unsupported; no components were installed") from error
+        raise ValueError("original task commands, interpreter, declared workspace sources, or effective root user are unsupported; no components were installed") from error
     if checked.strip() != "scid-original-environment-ok":
         raise ValueError("original task interpreter, packages, or effective root user are unsupported")
     # Docker exec already inherits the original container creation environment.
@@ -1072,7 +1133,8 @@ class SciDiscoveryHarborAgent(BaseAgent):
                 native_research_deadline=native_research_deadline,
                 native_collection_deadline=(dict(boot_id=native_research_deadline["boot_id"],
                     at_boottime=self._transport_cutoff - EXPORT_SECONDS - WORKER_STOP_SECONDS)
-                    if native_research_deadline is not None else None))
+                    if native_research_deadline is not None else None),
+                workspace_projection=self.shape.get("workspace_projection"))
             provider = parsed["executor"]["config"].get("configuration", {})
             if (provider.get("python_argv", [CONTAINER_PYTHON, "-B", "-u"]) != self.shape["argv"]
                     or provider.get("runner_mode", "python") != self.shape["runtime"]):

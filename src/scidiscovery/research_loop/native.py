@@ -19,7 +19,7 @@ import subprocess
 import sys
 import time
 
-from . import budget_limits, configuration_updates
+from . import atomic_files, budget_limits, configuration_updates
 from . import budget as control_budget, execution, runtime, search, checkpoint, profiles, backends, native_recovery
 from .output_repair import OutputRepairRequired
 from .experiment_client import child_path as _experiment_child_path
@@ -28,7 +28,7 @@ from . import prompts
 from .guidance import role_contract, purpose, REQUEST_CONVENTIONS
 from .contracts import (ACTIONS, actions, ROLE_INSTRUCTIONS, record_ref, file_ref, host_record, read,
                         seal_result, workspace, write, NATIVE_TASK_INSTRUCTION, decode_scientific_output,
-                        native_outcome, MissingScientificReportError)
+                        native_outcome, MissingScientificReportError, json_bytes)
 
 
 RESUME_INSTRUCTION = prompts.load('runtime_protocol', 'resume_instruction')
@@ -1327,6 +1327,22 @@ def _output_repair_tool(job, session, tool, outcome, *, legacy_argv=None):
     return None
 
 
+def _publish_live_usage(record, meter, observation, *, observed, published):
+    """Skip only identical bytes already persisted by this native attempt."""
+    for name, value in (('usage.json', meter), ('usage-observation.json', observation)):
+        if name == 'usage.json' and not observed:
+            continue
+        # Retain all fields and the same bytes and durable publisher as write.
+        payload = json_bytes(value)
+        if published.get(name) == payload:
+            continue
+        # Replacement can succeed before directory fsync fails. Do not retain
+        # an old generation that might no longer describe the durable slot.
+        published.pop(name, None)
+        atomic_files.replace_bytes(record / name, payload)
+        published[name] = payload
+
+
 def run_native(root: Path, step: int, attempt=0):
     from . import contracts as _contracts, native_execution
     work = workspace(root, step)
@@ -1766,6 +1782,9 @@ def run_native(root: Path, step: int, attempt=0):
             task=intent['task_ref'],scope=hint_scope,native_attempt=hint_attempt,
             research_investment=research_investment,
             final_return=final_return,closeout_preparation_seconds=closeout_preparation_seconds)
+    # This attempt's callback and poll share one last-successful value per file;
+    # final settlement below still publishes its terminal generations directly.
+    published_usage = {}
     def metadata_publication(observation):
         # Native->CONTROL delivery is separate from model-advice delivery. A
         # synchronous source waits for this existing review/admission publisher,
@@ -1774,8 +1793,7 @@ def run_native(root: Path, step: int, attempt=0):
         meter = {key: max(meter[key], observation['tokens'][key]) for key in meter}
         observed = observed or observation['has_observation']
         context_observation = observation
-        if observed: write(record / 'usage.json', meter)
-        write(record / 'usage-observation.json', observation)
+        _publish_live_usage(record, meter, observation, observed=observed, published=published_usage)
         current_limits, current_facts = advice_cut()
         control_budget.write_node_hint(root,job,intent,current_limits,meter,facts=current_facts,observed=observed,
             author_limits=author_limits,author_start_seconds=author_start_seconds,author_start_tokens=author_start_tokens,
@@ -2060,9 +2078,7 @@ def run_native(root: Path, step: int, attempt=0):
                         hint_dirty = True
                     meter = projected
                     observed = observed or observation['has_observation']
-                    if observed:
-                        write(record / 'usage.json', meter)
-                    write(record / 'usage-observation.json', observation)
+                    _publish_live_usage(record, meter, observation, observed=observed, published=published_usage)
                     # Pause is a next-node barrier. Accepted work can finish and
                     # seal; it must not become an unknown submission on resume.
                     limits,advice_facts=advice_cut()

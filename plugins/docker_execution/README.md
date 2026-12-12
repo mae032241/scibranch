@@ -34,6 +34,17 @@ python_argv = ["/usr/local/bin/python", "-B", "-u"]
 
 Prepare and run the instance through the usual SciDiscovery CLI. A Worker can reuse a declared mechanism with `exp run --script code/probe.py --mechanism <ref>`. The container receives the frozen code directory, including sibling modules. Write `artifacts/result.json` in the call's working directory to declare metrics, retained outputs and candidate artifacts. The host retains stdout and stderr as well.
 
+An optional `workspace_projection` declares public container inputs needed by each call, including review probes. For example, add this beneath `executor.config.configuration`:
+
+```toml
+[executor.config.configuration.workspace_projection]
+source = "/app"
+copy = ["lakefile.lean", "FiniteFree/Defs.lean"]
+share = [".lake/packages"]
+```
+
+Both lists are required and may be empty. Each call creates `./project` under its fresh work directory, retaining the usual working directory. Only the named regular files are copied as independent editable files, retaining owner execution permission when the original has an executable bit. Named public regular files or directories in `share` become symlinks for read use. Relative parent directories are preserved, with no source-tree scan or recursive copy. Sources and entries must use canonical paths without symlink components. Missing inputs, overlapping entries and existing projection targets fail before the entry runs. Preparation shares the call's original execution slot, deadline and cancellation. Shared targets retain their original native permissions and must be treated as read-only by convention. Existing Python review probe restrictions remain in effect. Shell execution retains a trusted same-user soft boundary. Omit the field to retain the existing call layout.
+
 When both run limits are omitted, new research uses `max(1, floor(min(initial research seconds / 8, 900)))` seconds by default; unlimited research uses 900 seconds. The separate `max_seconds` hard cap is the initial research allowance, or 86400 seconds for unlimited research. Set `default_timeout_seconds` and `max_seconds` explicitly to override them. With unlimited research and no explicit cap, the automatic cap is at least the explicit default. An explicit `max_seconds` alone preserves its historical default and cap.
 
 Use `--timeout-seconds N` for a longer or shorter per-call limit, within the hard cap and remaining research deadline. For an interrupted submission, query or collect the original call by its ID, or use `exp resume --submission-ref <ref>` if only the submission reference is available. The [managed execution contract](../../docs/RESEARCH_LOOP_CONTRACTS.md) describes these commands and their receipts.

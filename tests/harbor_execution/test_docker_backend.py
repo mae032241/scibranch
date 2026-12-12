@@ -78,6 +78,7 @@ def test_launch_uses_only_bound_id_preserves_exec_projection_and_exact_code_expo
             assert command[command.index(CONTAINER) + 1:command.index(CONTAINER) + 4] == ["/usr/local/bin/python", "-B", "-u"]
     request = json.loads(commands[1][-1])
     assert "scoped_selection" not in request
+    assert "workspace_projection" not in request
     assert request["deadline_epoch"] == 50.
     assert request["arguments"] == ["--x", "1"]
     assert all(kwargs["max_output_bytes"] == module.MAX_RESPONSE_BYTES for _, kwargs in transport.commands)
@@ -460,6 +461,10 @@ def test_extract_probe_reads_original_in_place_with_read_only_slot(tmp_path, mon
     code.mkdir()
     original = tmp_path / "original.csv"
     original.write_text("original bytes\n")
+    original.chmod(0o500)
+    (tmp_path / "public").mkdir()
+    shared = tmp_path / "public/shared.csv"
+    shared.write_text("public dependency")
     call_root = tmp_path / "calls/call-1"
     interpreter = [sys.executable, "-B"]
     entry = "extract.py"
@@ -467,10 +472,15 @@ def test_extract_probe_reads_original_in_place_with_read_only_slot(tmp_path, mon
 from pathlib import Path
 original = Path(sys.argv[1])
 assert Path.cwd().name == 'work'
+assert Path('project/original.csv').read_text() == original.read_text()
+assert os.access('project/original.csv', os.X_OK)
+Path('project/original.csv').write_text('independent scratch')
+assert Path('project/public/shared.csv').read_text() == 'public dependency'
 lock = next(fd for fd in range(3, 256) if Path('/proc/self/fd', str(fd)).is_symlink()
     and os.readlink('/proc/self/fd/' + str(fd)).endswith('/.execution.lock'))
 assert fcntl.fcntl(lock, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
 for action in (
+    lambda: Path('project/public/shared.csv').write_text('forbidden'),
     lambda: os.open(original, os.O_WRONLY),
     lambda: os.truncate(original, 0),
     lambda: os.chmod(original, 0o600),
@@ -511,7 +521,8 @@ print('extraction diagnostic', file=sys.stderr)
 
     monkeypatch.setattr(module, "run_bounded", transport)
     backend = module.DockerBackend(_config(container_root=str(tmp_path / "calls"),
-        runner_mode="python", python_argv=interpreter))
+        runner_mode="python", python_argv=interpreter,
+        workspace_projection=dict(source=str(tmp_path), copy=["original.csv"], share=["public"])))
     backend.launch("call-1", code, entry, [str(original)], deadline_epoch=time.time() + 8, extract_probe=True)
     try:
         terminal = _native_terminal(lambda _: backend.state("call-1"))
@@ -522,6 +533,7 @@ print('extraction diagnostic', file=sys.stderr)
     assert error == "extraction diagnostic\n"
     assert (call_root / "control/stdout.raw").read_text() == "original bytes\n"
     assert original.read_text() == "original bytes\n"
+    assert shared.read_text() == "public dependency"
     assert (call_root / "work/scratch").read_text() == "scratch"
     assert (call_root.parent / ".execution.lock").read_bytes() == b""
     assert uploads == [call_root / "code", call_root / "control/runner.py"]
@@ -532,13 +544,14 @@ def test_shell_runner_ignores_inherited_probe_environment(tmp_path):
     invoke, root, marker, _ = _native_queue_call(
         tmp_path, "shell", scoped=False, seconds=8., environment=dict(os.environ,
             extract_probe="true", review_probe_candidate_size="123",
-            review_probe_candidate_sha256="a" * 64))
+            review_probe_candidate_sha256="a" * 64, workspace_projection_source="/missing/ambient"))
     first = invoke("launch")
     assert first["state"] in {"running", "succeeded"}
     terminal = _native_terminal(lambda _: invoke("status"))
     assert terminal["state"] == "succeeded"
     assert marker.exists()
     assert not (root / "candidate").exists()
+    assert not (root / "work/project").exists()
 
 
 @pytest.mark.process_e2e
@@ -567,7 +580,7 @@ def test_shell_runner_rejects_invalid_probe_request_in_both_entry_points(tmp_pat
     assert not (root / "control/supervisor.pid").exists()
 
 
-def _shell_probe_backend(tmp_path, monkeypatch, *, outcome=None, container_root=None):
+def _shell_probe_backend(tmp_path, monkeypatch, *, outcome=None, container_root=None, workspace_projection=None):
     """Execute shipped shell transport locally, copying only its exact uploads."""
     code = tmp_path / "frozen-code"
     code.mkdir()
@@ -616,7 +629,8 @@ def _shell_probe_backend(tmp_path, monkeypatch, *, outcome=None, container_root=
 
     monkeypatch.setattr(module, "run_bounded", transport)
     backend = module.DockerBackend(_config(container_root=str(container_root),
-        runner_mode="shell", python_argv=["/bin/bash"]))
+        runner_mode="shell", python_argv=["/bin/bash"],
+        **({"workspace_projection": workspace_projection} if workspace_projection is not None else {})))
     return backend, code, root, uploads
 
 
@@ -625,14 +639,21 @@ def _shell_probe_backend(tmp_path, monkeypatch, *, outcome=None, container_root=
 def test_shell_extract_probe_reads_original_in_place_with_shared_slot(tmp_path, monkeypatch, inherited_scoped):
     if inherited_scoped:
         monkeypatch.setenv("scoped_selection", "true")
-    backend, code, root, uploads = _shell_probe_backend(tmp_path, monkeypatch)
+    backend, code, root, uploads = _shell_probe_backend(tmp_path, monkeypatch,
+        workspace_projection=dict(source=str(tmp_path), copy=["original.csv"], share=["frozen-code"]))
     original = tmp_path / "original.csv"
     original.write_text("original bytes\n")
+    original.chmod(0o500)
     ready = tmp_path / "probe-ready"
     gate = tmp_path / "probe-release"
     (code / "probe.sh").write_text('''set -eu
 [[ "$PWD" == */work ]]
 [[ ! -e ../candidate ]]
+[[ -x project/original.csv ]]
+[[ -L project/frozen-code && -f project/frozen-code/probe.sh ]]
+[[ ! -e project/probe-ready ]]
+cmp project/original.csv "$1"
+printf independent > project/original.csv
 printf ready > "$2"
 while [[ ! -e "$3" ]]; do sleep .02; done
 cat "$1"

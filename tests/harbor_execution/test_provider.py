@@ -156,6 +156,24 @@ def test_legacy_container_configuration_has_no_implicit_timeout(tmp_path, regist
     assert "timeout_seconds" not in accepted
 
 
+@pytest.mark.parametrize("executor", ["docker_execution:experiment", "harbor_execution:experiment"])
+@pytest.mark.parametrize("configured", [False, True])
+def test_workspace_projection_reaches_real_backend_and_original_target_only_when_declared(
+        tmp_path, registered, executor, configured):
+    from docker_execution.docker_backend import DockerBackend
+    projection = dict(source="/app", copy=["source/config"], share=[".cache/packages"])
+    extra = dict(workspace_projection=projection) if configured else {}
+    _, adapter, _, _, _ = case(tmp_path, registered, extra, executor=executor)
+    original = e.encoded(adapter.config)
+    real = type(adapter)(adapter.config, frozen_interface=adapter.frozen_interface)
+    assert isinstance(real.backend, DockerBackend)
+    for binding in (real.backend.config, real._target):
+        assert ("workspace_projection" in binding) is configured
+        if configured:
+            assert binding["workspace_projection"] == projection
+    assert e.encoded(real.config) == original
+
+
 @pytest.mark.parametrize("timeout", [None, True, 0, -1, 1.5, "2"])
 def test_container_default_timeout_requires_positive_integer(timeout):
     from docker_execution.config import configure as docker_configure
